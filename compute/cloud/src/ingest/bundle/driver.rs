@@ -499,14 +499,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     // Never stop after 1 node at level > 0 if another node remains — writing a
                     // 1-node copy to L{level+1} creates an infinite copy loop.
                     let min_two = level > 0 && tail.len() >= 2 && folded_nodes == 1;
-                    let vcpu_cap = if min_two {
-                        FINAL_FOLD_VCPU_STOP_MS + 100
+                    let over_vcpu = if min_two {
+                        self.vcpu_seen >= FINAL_FOLD_VCPU_STOP_MS + 50
                     } else {
-                        WRITE_VCPU_STOP_MS
+                        self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS
                     };
                     if self.stop()
                         || self.memory_stop()
-                        || self.vcpu_seen + fold_ms >= vcpu_cap
+                        || over_vcpu
                         || !self.room(write_reserve + 1)
                     {
                         break;
