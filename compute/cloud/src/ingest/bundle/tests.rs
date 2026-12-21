@@ -3193,7 +3193,7 @@ fn resumed_partial_defers_before_folding_on_memory_stop() {
         time::Instant,
     };
 
-    assert_eq!(HEAP_STOP_MIB, 64);
+    assert_eq!(HEAP_STOP_MIB, 88);
 
     struct MockRt {
         objects: RefCell<BTreeMap<String, Vec<u8>>>,

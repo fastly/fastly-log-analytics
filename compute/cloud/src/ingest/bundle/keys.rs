@@ -66,11 +66,11 @@ pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 450;
 pub const DAY_VCPU_STOP_MS: u64 = 350;
 pub const DAY_WRITE_VCPU_STOP_MS: u64 = 320;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
-pub(super) const HEAP_STOP_MIB: u32 = 64;
+pub(super) const HEAP_STOP_MIB: u32 = 88;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
-pub const LINEAR_MEMORY_STOP_BYTES: u64 = 80 * 1024 * 1024;
+pub const LINEAR_MEMORY_STOP_BYTES: u64 = 96 * 1024 * 1024;
 /// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
-pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 64 * 1024 * 1024;
+pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 88 * 1024 * 1024;
 
 /// The fingerprint a `partial=` name carries: its windows, state layout and catalog plan, so a
 /// partial written by a build with another plan is never a candidate. Its decode reads
