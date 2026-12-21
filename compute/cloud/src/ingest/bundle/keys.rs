@@ -66,9 +66,9 @@ pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 450;
 pub const DAY_VCPU_STOP_MS: u64 = 350;
 pub const DAY_WRITE_VCPU_STOP_MS: u64 = 320;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
-pub(super) const HEAP_STOP_MIB: u32 = 48;
+pub(super) const HEAP_STOP_MIB: u32 = 64;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
-pub const LINEAR_MEMORY_STOP_BYTES: u64 = 72 * 1024 * 1024;
+pub const LINEAR_MEMORY_STOP_BYTES: u64 = 80 * 1024 * 1024;
 /// Defer final serialization after folding sources when Wasm linear memory high-water leaves headroom tight.
 pub const FINAL_LINEAR_MEMORY_STOP_BYTES: u64 = 64 * 1024 * 1024;
 
