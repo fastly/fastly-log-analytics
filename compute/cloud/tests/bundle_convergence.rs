@@ -248,12 +248,8 @@ impl Runtime for Fake {
             "PUT" => {
                 // Catalog JSON is cheap to serialize; parquet bundles and partials are encoded.
                 let encoded = !request.key.contains("/_catalog/");
-                let partial = request
-                    .key
-                    .rsplit('/')
-                    .next()
-                    .unwrap()
-                    .starts_with("partial=");
+                let name = request.key.rsplit('/').next().unwrap();
+                let partial = name.starts_with("partial=") && !name.starts_with("partial=sub-");
                 self.charge(match (encoded, partial) {
                     (false, _) => 0,
                     (true, true) => PARTIAL_ENCODE_MS,
@@ -298,7 +294,8 @@ impl Runtime for Fake {
         _max: usize,
         _timeout: std::time::Duration,
     ) -> Result<FosResponse, String> {
-        let partial = key.rsplit('/').next().unwrap().starts_with("partial=");
+        let name = key.rsplit('/').next().unwrap();
+        let partial = name.starts_with("partial=") && !name.starts_with("partial=sub-");
         let fold = match self.fold_ms.get() {
             0 => FOLD_MS,
             ms => ms,
@@ -773,7 +770,12 @@ fn a_closed_hour_of_2880_windows_bundles_in_bounded_executions() {
     let key = hour_bundle(&fake, BASE).unwrap();
     assert!(key.contains("-c2880-n11520-"), "{key}");
     assert!(peak_vcpu <= VCPU_BUDGET_MS, "{peak_vcpu} ms");
-    assert!(fake.gets.get() <= 2880 + runs, "{} GETs", fake.gets.get());
+    // Tree-fold reads each raw window once plus each sub-bundle once into its parent.
+    assert!(
+        fake.gets.get() <= 2880 + 2 * runs,
+        "{} GETs",
+        fake.gets.get()
+    );
     assert_eq!(fake.keys("partial=").len(), 0);
     assert!(peak_bytes < 200_000, "{peak_bytes} B");
 }

@@ -1045,7 +1045,7 @@ impl Acc {
                         if len == 0 {
                             continue;
                         }
-                        entries.reserve_exact(len.next_power_of_two());
+                        entries.reserve_exact(len);
                         entries.resize(len, [0; 5]);
                         cur.read_exact_slice(entries.as_flattened_mut())?;
                         join.edges.count += len;

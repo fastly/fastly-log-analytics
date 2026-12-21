@@ -27,6 +27,10 @@ pub const WORKER_CALL_RESERVE: u32 = 6;
 pub(super) const OPEN_BATCH_SOURCES: usize = 8;
 /// Minimum new closed windows in an open hour before writing an `open_bundle=` Parquet snapshot.
 pub(super) const OPEN_BUNDLE_MIN: usize = 6;
+/// Closed request hours at or above this many windows fold as a balanced tree of `SUB_CHUNK`
+/// sub-bundles so large backlog hours never re-encode a multi-MiB partial every 1–2 files.
+pub(super) const SUB_BUNDLE_MIN: usize = 128;
+pub(super) const SUB_CHUNK: usize = 16;
 /// An hour is closed once ingest has listed raw objects this long past its end plus the log
 /// period, so its windows are all written (late ones are caught by the revisit).
 pub const CLOSE_SLACK_S: i64 = 600;
@@ -217,6 +221,48 @@ pub fn parse_name(key: &str) -> Option<BundleName> {
         kind,
         unit,
         end_ms,
+        count,
+        rows,
+        fp,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SubName {
+    pub(super) level: u8,
+    pub(super) start: usize,
+    pub(super) count: usize,
+    pub(super) rows: u64,
+    pub(super) fp: u64,
+}
+
+pub(super) fn sub_bundle_key(
+    folder: &str,
+    level: u8,
+    start: usize,
+    count: usize,
+    rows: u64,
+    fp: u64,
+) -> String {
+    format!("{folder}partial=sub-L{level}-s{start}-c{count}-n{rows}-h{fp:016x}.parquet")
+}
+
+pub(super) fn parse_sub_name(key: &str) -> Option<SubName> {
+    let rest = file_name(key)
+        .strip_suffix(".parquet")?
+        .strip_prefix("partial=sub-L")?;
+    let mut parts = rest.split('-');
+    let level = parts.next()?.parse().ok()?;
+    let start = parts.next()?.strip_prefix('s')?.parse().ok()?;
+    let count = parts.next()?.strip_prefix('c')?.parse().ok()?;
+    let rows = parts.next()?.strip_prefix('n')?.parse().ok()?;
+    let fp = u64::from_str_radix(parts.next()?.strip_prefix('h')?, 16).ok()?;
+    if parts.next().is_some() || count == 0 {
+        return None;
+    }
+    Some(SubName {
+        level,
+        start,
         count,
         rows,
         fp,

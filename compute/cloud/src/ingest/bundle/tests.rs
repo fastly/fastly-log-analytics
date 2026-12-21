@@ -4605,3 +4605,340 @@ fn chunked_sink_caps_chunk_len_and_capacity_at_limit() {
     assert_eq!(objects[2].len(), limit);
     assert_eq!(objects[3].len(), 123 + PACKED_HEAD);
 }
+
+#[test]
+fn sub_bundle_key_roundtrips_and_parse_name_rejects_it() {
+    use super::keys::{parse_sub_name, sub_bundle_key};
+    let key = sub_bundle_key(
+        "processed/summary/request/year=2026/month=12/day=21/hour=06/",
+        1,
+        32,
+        16,
+        12_345,
+        0x0123_4567_89ab_cdef,
+    );
+    let parsed = parse_sub_name(&key).expect("parse_sub_name should match");
+    assert_eq!(parsed.level, 1);
+    assert_eq!(parsed.start, 32);
+    assert_eq!(parsed.count, 16);
+    assert_eq!(parsed.rows, 12_345);
+    assert_eq!(parsed.fp, 0x0123_4567_89ab_cdef);
+    assert!(parse_name(&key).is_none());
+}
+
+#[test]
+fn tree_fold_matches_direct_merge_resumes_and_cleans_sub_bundles() {
+    use super::driver::{BundleReport, Ctx, Job, Step};
+    use super::keys::{SUB_BUNDLE_MIN, SUB_CHUNK};
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::Head,
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        fetched: RefCell<Vec<String>>,
+        remaining: Cell<u32>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([1u8; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_004_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            match request.method {
+                "PUT" => {
+                    self.objects.borrow_mut().insert(key, request.body.to_vec());
+                    Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                "POST" if request.query.contains("delete") => {
+                    let body = String::from_utf8_lossy(&request.body);
+                    let mut out = String::from("<DeleteResult>");
+                    let mut objs = self.objects.borrow_mut();
+                    for chunk in body.split("<Key>").skip(1) {
+                        if let Some((k, _)) = chunk.split_once("</Key>") {
+                            objs.remove(k);
+                            out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                        }
+                    }
+                    out.push_str("</DeleteResult>");
+                    Ok(FosResponse {
+                        status: 200,
+                        body: out.into_bytes(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    })
+                }
+                _ => {
+                    self.fetched.borrow_mut().push(key.clone());
+                    Ok(match self.objects.borrow().get(&key) {
+                        Some(body) => FosResponse {
+                            status: 200,
+                            body: body.clone(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        None => FosResponse {
+                            status: 404,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                    })
+                }
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = key.trim_start_matches('/').to_owned();
+            self.fetched.borrow_mut().push(key.clone());
+            Ok(match self.objects.borrow().get(&key) {
+                Some(body) => FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                },
+                None => FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                },
+            })
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            Some(48)
+        }
+    }
+
+    let hour = 1_800_000_000;
+    let folder = "processed/summary/request/hour=1800000000/";
+    let bundles = "processed/summary_bundles/";
+    let win = window(0, false);
+    let total = SUB_BUNDLE_MIN + 12; // 140 windows -> 9 L0 sub-bundles -> final hour_bundle
+    let mut sources = Vec::with_capacity(total);
+    let mut objs = BTreeMap::new();
+    for i in 0..total {
+        let key = format!("{folder}summary={hour}-{}-{i:04}-n1.parquet", hour + 60);
+        objs.insert(key.clone(), win.clone());
+        sources.push(key);
+    }
+    let final_key = hour_bundle_key(bundles, hour, &sources);
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let rt = MockRt {
+        objects: RefCell::new(objs),
+        fetched: RefCell::new(Vec::new()),
+        // Only enough calls for ~1 L0 chunk on turn 1 so we verify mid-tree resume.
+        remaining: Cell::new(SUB_CHUNK as u32 + 4),
+    };
+    let store = Store {
+        runtime: &rt,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let step1 = {
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/request/".into(),
+            bundles: bundles.into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        ctx.build::<Acc>(
+            Job {
+                sources: sources.clone(),
+                partials: Vec::new(),
+                final_key: Some(&final_key),
+                folder: folder.into(),
+                start: hour,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap()
+    };
+    assert!(matches!(step1, Step::Pending));
+    let partials_after_1: Vec<String> = rt
+        .objects
+        .borrow()
+        .keys()
+        .filter(|k| k.contains("partial=sub-L0-"))
+        .cloned()
+        .collect();
+    assert_eq!(partials_after_1.len(), 1);
+    rt.fetched.borrow_mut().clear();
+
+    // Turn 2+: ample budget finishes the remaining L0 sub-bundles, folds final, and cleans up.
+    let mut partials = partials_after_1;
+    let mut done = false;
+    for turn in 0..20 {
+        rt.remaining.set(32);
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/request/".into(),
+            bundles: bundles.into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let step = ctx
+            .build::<Acc>(
+                Job {
+                    sources: sources.clone(),
+                    partials: partials.clone(),
+                    final_key: Some(&final_key),
+                    folder: folder.into(),
+                    start: hour,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+            )
+            .unwrap();
+        if turn == 0 {
+            // Must not re-fetch the 16 raw windows already covered by L0 chunk 0.
+            let fetched = rt.fetched.borrow();
+            assert!(
+                sources[..SUB_CHUNK].iter().all(|s| !fetched.contains(s)),
+                "turn 2 re-fetched already-bundled L0 chunk 0"
+            );
+        }
+        partials = rt
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.contains("partial=sub-"))
+            .cloned()
+            .collect();
+        if matches!(step, Step::Done) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "tree-fold should converge to Step::Done");
+    assert!(
+        partials.is_empty(),
+        "expected all partial=sub-* cleaned up, left: {partials:?}"
+    );
+    let tree_bytes = rt.objects.borrow()[&final_key].clone();
+    let refs: Vec<&[u8]> = std::iter::repeat_n(win.as_slice(), total).collect();
+    let direct_bytes = merge(&refs, hour, Unit::Hour).unwrap();
+    let overview_reqs = |bytes: &[u8]| -> i64 {
+        let mut reqs = 0i64;
+        for b in ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap()
+        {
+            let b = b.unwrap();
+            let cols = Cols::new(&b);
+            for i in 0..b.num_rows() {
+                if cols.s(C::Bundle, i) == Some("overview") {
+                    reqs += cols.i(C::Requests, i).unwrap_or(0);
+                }
+            }
+        }
+        reqs
+    };
+    assert_eq!(overview_reqs(&tree_bytes), overview_reqs(&direct_bytes));
+    assert!(overview_reqs(&tree_bytes) > 0);
+}

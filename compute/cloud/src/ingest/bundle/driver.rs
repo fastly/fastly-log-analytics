@@ -1,12 +1,13 @@
 use super::{
     keys::{
         bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key, name_rows,
-        open_bundle_key, parse_name, partial_fp, NameKind, Unit, CLOSE_SLACK_S, CMCD_STATE_KEY,
-        CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
-        FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
-        HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, OPEN_BATCH_SOURCES,
-        OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE,
-        STATE_KEY, TABLE, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        open_bundle_key, parse_name, parse_sub_name, partial_fp, sub_bundle_key, NameKind, SubName,
+        Unit, CLOSE_SLACK_S, CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS,
+        DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
+        FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
+        LOOKBACK_DAYS, MAX_SOURCES, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN, RETIRE_GRACE_S,
+        REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE, STATE_KEY, SUB_BUNDLE_MIN,
+        SUB_CHUNK, TABLE, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
@@ -371,6 +372,214 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         Ok(self.present.get(&day))
     }
 
+    /// Balanced tree-fold for closed request hours with `>= SUB_BUNDLE_MIN` windows: folds up to
+    /// `SUB_CHUNK` contiguous sources per fresh `partial=sub-L{level}-...` Parquet sub-bundle,
+    /// stopping early on vCPU/memory/call budgets so every pass stays under 1,000 ms and large
+    /// backlog hours never re-encode a multi-MiB partial every 1–2 files.
+    #[allow(clippy::too_many_arguments)]
+    fn build_tree<A: Fold>(
+        &mut self,
+        final_key: &str,
+        folder: &str,
+        start_s: i64,
+        partials: Vec<String>,
+        coverage: Option<crate::ingest::catalog::bundles::Coverage>,
+        sources: &[String],
+        names: &[&str],
+        layout: &str,
+    ) -> Result<Step, String> {
+        let mut existing: BTreeMap<(u8, usize), (SubName, String)> = BTreeMap::new();
+        let mut all_sub_keys: BTreeSet<String> = partials.iter().cloned().collect();
+        for key in &partials {
+            let Some(sub) = parse_sub_name(key) else {
+                continue;
+            };
+            if sub.start + sub.count > names.len() {
+                continue;
+            }
+            let expected = partial_fp(
+                layout,
+                names[sub.start..sub.start + sub.count].iter().copied(),
+            );
+            if sub.fp != expected {
+                continue;
+            }
+            match existing.entry((sub.level, sub.start)) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert((sub, key.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if sub.count > o.get().0.count {
+                        o.insert((sub, key.clone()));
+                    }
+                }
+            }
+        }
+        let mut level: u8 = 0;
+        let mut nodes: Vec<(usize, usize, u64, String)> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (i, 1, name_rows(k), k.clone()))
+            .collect();
+        let mut wrote_any = false;
+        loop {
+            let mut covered_nodes: Vec<(usize, usize, u64, String)> = Vec::new();
+            let mut pos = 0usize;
+            let mut all_covered = true;
+            while pos < nodes.len() {
+                let start = nodes[pos].0;
+                if let Some((sub, key)) = existing.get(&(level, start)) {
+                    let mut end = pos;
+                    let mut acc_count = 0usize;
+                    let mut acc_rows = 0u64;
+                    while end < nodes.len() && acc_count < sub.count {
+                        acc_count += nodes[end].1;
+                        acc_rows = acc_rows.saturating_add(nodes[end].2);
+                        end += 1;
+                    }
+                    if acc_count == sub.count && acc_rows == sub.rows {
+                        covered_nodes.push((start, sub.count, sub.rows, key.clone()));
+                        pos = end;
+                        continue;
+                    }
+                }
+                all_covered = false;
+                break;
+            }
+            if all_covered {
+                nodes = covered_nodes;
+                level = level.saturating_add(1);
+                continue;
+            }
+            let tail = &nodes[pos..];
+            let can_finish = pos == 0 && tail.len() <= SUB_CHUNK;
+            let mut acc = A::fresh(Unit::Hour);
+            let mut folded_nodes = 0usize;
+            let mut folded_count = 0usize;
+            let mut folded_rows = 0u64;
+            let mut fold_ms = 0u64;
+            let mut fold_from = None;
+            let write_reserve = if can_finish { 3 } else { 2 };
+            while folded_nodes < tail.len() && folded_nodes < SUB_CHUNK {
+                if folded_nodes > 0 {
+                    if let Some(from) = fold_from {
+                        fold_ms = self.vcpu_seen.saturating_sub(from);
+                    }
+                    if self.stop()
+                        || self.memory_stop()
+                        || self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS
+                        || !self.room(write_reserve + 1)
+                    {
+                        break;
+                    }
+                } else if wrote_any
+                    && (self.stop()
+                        || self.memory_stop()
+                        || self.vcpu_seen >= WRITE_VCPU_STOP_MS
+                        || !self.room(write_reserve + 1))
+                {
+                    self.report.more_pending = true;
+                    return Ok(Step::Pending);
+                } else if !self.room(write_reserve + 1) {
+                    return Ok(Step::Pending);
+                }
+                if self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS {
+                    if folded_nodes == 0 {
+                        if self.report.stopped.is_none() {
+                            self.report.stopped = Some("vcpu");
+                        }
+                        self.report.more_pending = true;
+                        return Ok(Step::Pending);
+                    }
+                    break;
+                }
+                fold_from = Some(self.vcpu_seen);
+                let (_, c, rows, ref key) = tail[folded_nodes];
+                let source = file_name(key);
+                let Some(bytes) = self
+                    .store
+                    .get(self.cdn_key, key, CDN_READ_LIMIT)
+                    .map_err(|e| format!("{e}:{source}"))?
+                else {
+                    self.report
+                        .errors
+                        .push(format!("summary_vanished:{source}"));
+                    self.report.more_pending = true;
+                    return Ok(Step::Pending);
+                };
+                acc.fold_weighted(bytes, c as u64)
+                    .map_err(|e| format!("{e}:{source}"))?;
+                acc.prune_state();
+                folded_nodes += 1;
+                folded_count += c;
+                folded_rows = folded_rows.saturating_add(rows);
+                self.report.sources += 1;
+            }
+            if folded_nodes == 0 {
+                self.report.more_pending = true;
+                return Ok(Step::Pending);
+            }
+            if can_finish && folded_nodes == tail.len() {
+                let body = acc.finish(start_s, Unit::Hour)?;
+                self.report.bytes_written += body.len() as u64;
+                if let Some(mut coverage) = coverage {
+                    let hash = compute_common::crypto::sha256_hex(&body);
+                    let relative = final_key
+                        .strip_prefix(&self.bundles)
+                        .ok_or("catalog_bundle_key_invalid")?;
+                    let canonical = format!("{}sha256={hash}/{relative}", self.bundles);
+                    let bytes = body.len() as u64;
+                    let md5 = self.store.put_verified(&canonical, body)?;
+                    coverage.file = crate::ingest::worker::Output {
+                        key: canonical,
+                        rows: folded_rows,
+                        bytes,
+                        md5,
+                        metadata: None,
+                    };
+                    self.publication = Some(coverage);
+                } else {
+                    self.store.put(final_key, body)?;
+                }
+                let stale: Vec<String> = all_sub_keys.into_iter().collect();
+                if !stale.is_empty() && self.room(1) {
+                    match self.store.delete_objects(&stale) {
+                        Ok(result) => self.report.deleted += result.deleted.len() as u64,
+                        Err(error) => self.report.errors.push(error),
+                    }
+                }
+                self.report.rows += folded_rows;
+                return Ok(Step::Done);
+            }
+            let start = tail[0].0;
+            let body = acc.finish_sub(start_s)?;
+            let fp = partial_fp(layout, names[start..start + folded_count].iter().copied());
+            let key = sub_bundle_key(folder, level, start, folded_count, folded_rows, fp);
+            self.report.bytes_written += body.len() as u64;
+            self.store.put(&key, body)?;
+            all_sub_keys.insert(key.clone());
+            self.report.partials += 1;
+            wrote_any = true;
+            existing.insert(
+                (level, start),
+                (
+                    SubName {
+                        level,
+                        start,
+                        count: folded_count,
+                        rows: folded_rows,
+                        fp,
+                    },
+                    key,
+                ),
+            );
+            if self.stop() || self.memory_stop() || self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS {
+                self.report.more_pending = true;
+                return Ok(Step::Pending);
+            }
+        }
+    }
+
     /// Folds what the job's best partial and its remaining sources allow this execution, then
     /// writes the bundle or a partial to resume from. An open hour folds only its settled
     /// windows into the partial and, once [`OPEN_BUNDLE_MIN`] more have settled, writes an
@@ -408,6 +617,24 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .collect();
         candidates.sort_unstable_by(|a, b| b.cmp(a));
         let covered = candidates.first().map_or(0, |(count, _)| *count);
+        if A::supports_tree_fold()
+            && matches!(job.unit, Unit::Hour)
+            && sources.len() >= SUB_BUNDLE_MIN
+            && covered == 0
+        {
+            if let Some(final_key) = job.final_key {
+                return self.build_tree::<A>(
+                    final_key,
+                    &job.folder,
+                    job.start,
+                    job.partials,
+                    job.coverage,
+                    &sources,
+                    &names,
+                    &layout,
+                );
+            }
+        }
         // An open hour grows incrementally: the partial and the snapshot both cover the settled
         // prefix, so each turn folds only the windows settled since, and a window still being
         // written is never folded (readers fetch those as windows).

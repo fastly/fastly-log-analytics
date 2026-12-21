@@ -2455,7 +2455,13 @@ pub fn merge(sources: &[&[u8]], start: i64, unit: Unit) -> Result<Vec<u8>, Strin
 /// then pruning must give the same state whether or not the build was resumed from a partial.
 pub(super) trait Fold: Sized {
     fn fresh(unit: Unit) -> Self;
+    fn supports_tree_fold() -> bool {
+        false
+    }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String>;
+    fn fold_weighted(&mut self, bytes: Vec<u8>, _weight: u64) -> Result<(), String> {
+        self.fold_source(bytes)
+    }
     fn prune_state(&mut self);
     /// A raw partial, starting with [`PARTIAL_MAGIC`].
     fn encode(&self) -> Result<Vec<u8>, String>;
@@ -2470,6 +2476,9 @@ pub(super) trait Fold: Sized {
         Self::decode(&unpack_partial(&objects)?, unit)
     }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String>;
+    fn finish_sub(self, start: i64) -> Result<Vec<u8>, String> {
+        self.finish(start, Unit::Hour)
+    }
     /// What a partial's bytes mean; it names the partial (see [`partial_fp`]).
     fn layout() -> String;
 }
@@ -2478,8 +2487,14 @@ impl Fold for Acc {
     fn fresh(unit: Unit) -> Self {
         Acc::new(unit)
     }
+    fn supports_tree_fold() -> bool {
+        true
+    }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         self.fold(bytes, 1)
+    }
+    fn fold_weighted(&mut self, bytes: Vec<u8>, weight: u64) -> Result<(), String> {
+        self.fold(bytes, weight)
     }
     fn prune_state(&mut self) {
         self.prune()
@@ -2501,6 +2516,9 @@ impl Fold for Acc {
     }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String> {
         self.write(start, Some(unit), unit.label())
+    }
+    fn finish_sub(self, start: i64) -> Result<Vec<u8>, String> {
+        self.write(start, None, "sub")
     }
     fn layout() -> String {
         let mut layout = format!("request:v{PARTIAL_VERSION}");
