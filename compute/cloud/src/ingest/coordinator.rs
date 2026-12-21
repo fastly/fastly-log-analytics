@@ -424,8 +424,26 @@ fn capped_segment_bytes(segment_bytes: u64, decompressed: u64) -> u64 {
     segment_bytes.max(decompressed.div_ceil(MAX_OBJECT_SEGMENTS).div_ceil(1024) * 1024)
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn json_len_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
+}
+
 fn json_len(text: &str) -> usize {
-    serde_json::to_string(text).map_or(text.len() * 6 + 2, |json| json.len())
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, text).map_or(text.len() * 6 + 2, |()| counter.0)
 }
 
 /// Most JSON the result of pending shard `id` can add to the plan.
@@ -467,7 +485,9 @@ fn projected_bytes(plan: &Plan, scope_json: usize) -> usize {
         .filter(|id| !plan.results.contains_key(*id))
         .map(|id| result_reserve(plan, scope_json, id))
         .sum();
-    serde_json::to_vec(plan).map_or(usize::MAX, |json| json.len()) + PLAN_SLACK_BYTES + pending
+    json_len_bytes(plan)
+        .saturating_add(PLAN_SLACK_BYTES)
+        .saturating_add(pending)
 }
 
 /// Drops the trailing objects (all shards of each) of a new plan until its projected JSON fits
@@ -482,8 +502,7 @@ fn fit_plan(plan: &mut Plan, scope_json: usize) {
         sizes: Vec::new(),
         ..plan.clone()
     };
-    let mut total =
-        serde_json::to_vec(&skeleton).map_or(usize::MAX, |json| json.len()) + PLAN_SLACK_BYTES;
+    let mut total = json_len_bytes(&skeleton).saturating_add(PLAN_SLACK_BYTES);
     let mut objects = 0;
     let mut keep = (0, 0);
     for (i, id) in ids.iter().enumerate() {
@@ -2521,7 +2540,7 @@ fn dispatch<R: Runtime>(
                 let keys = plan.shards[id].clone();
                 match ShardResult::deserialize(&reply["result"]) {
                     Ok(result)
-                        if serde_json::to_vec(&result).map_or(usize::MAX, |r| r.len())
+                        if json_len_bytes(&result)
                             > result_reserve(&plan, json_len(&scope), id) =>
                     {
                         failure(ctx, &mut plan, id, "worker_result_too_large");
@@ -2602,7 +2621,7 @@ fn relay_groups(
     let mut current: Vec<(String, Value)> = Vec::new();
     let mut size = ENVELOPE;
     for (path, body) in shards {
-        let len = path.len() + body.to_string().len() + 8;
+        let len = path.len() + json_len_bytes(&body).saturating_add(8);
         if !current.is_empty() && (current.len() == relay || size + len > worker::RELAY_BODY_LIMIT)
         {
             groups.push(std::mem::take(&mut current));
@@ -3514,6 +3533,19 @@ mod tests {
                 60
             ),
             4
+        );
+    }
+
+    #[test]
+    fn json_len_bytes_matches_serialized_json_without_allocating() {
+        let value = json!({"k": "a\"b\\c\n", "n": [1, 2, 3], "ok": true});
+        assert_eq!(
+            json_len_bytes(&value),
+            serde_json::to_vec(&value).unwrap().len()
+        );
+        assert_eq!(
+            json_len("a\"b\n"),
+            serde_json::to_string("a\"b\n").unwrap().len()
         );
     }
 }

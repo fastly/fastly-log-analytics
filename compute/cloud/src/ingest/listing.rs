@@ -295,17 +295,12 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
         if in_flight {
             return Value::Null;
         }
-        for (key, body) in &self.pending {
+        for (key, body) in self.pending {
             if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
                 break;
             }
-            let _ = runtime.core_cache_put(
-                key,
-                &[cache.surrogate.as_str()],
-                TTL,
-                body.clone(),
-                Vec::new(),
-            );
+            let _ =
+                runtime.core_cache_put(&key, &[cache.surrogate.as_str()], TTL, body, Vec::new());
         }
         if advertise {
             json!({

@@ -15,6 +15,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io::Read,
+    rc::Rc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -40,7 +41,7 @@ pub struct FastlyRuntime {
     usage: crate::telemetry::usage::UsageAgg,
     api_log: crate::telemetry::api::ApiLog,
     cache_ops: std::cell::Cell<u32>,
-    kv_ops: std::cell::Cell<u32>,
+    kv_ops: Rc<std::cell::Cell<u32>>,
     cache_lookups: std::cell::Cell<u32>,
     cache_replaces: std::cell::Cell<u32>,
     purges: std::cell::Cell<u32>,
@@ -53,6 +54,9 @@ pub struct FastlyRuntime {
 impl FastlyRuntime {
     pub fn backend_budget(&self) -> crate::admin::BackendBudget {
         self.budget.clone()
+    }
+    pub fn kv_ops_counter(&self) -> Rc<std::cell::Cell<u32>> {
+        self.kv_ops.clone()
     }
     pub fn open() -> Result<Self, String> {
         let secrets = SecretStore::open("fla_secrets").map_err(|_| "secret_store_unavailable")?;

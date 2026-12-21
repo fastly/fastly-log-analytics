@@ -86,7 +86,11 @@ fn main() -> Result<(), fastly::Error> {
     let send_raw = |output: http::Response| {
         let translated =
             translate_application_response(output.status, output.headers, output.set_cookies);
-        let mut response = fastly::Response::from_status(translated.status).with_body(output.body);
+        let response = fastly::Response::from_status(translated.status);
+        let mut response = match output.static_body {
+            Some(body) => response.with_body(body),
+            None => response.with_body(output.body),
+        };
         let status = apply_application_response(&mut response, translated);
         response.send_to_client();
         status
@@ -112,7 +116,7 @@ fn main() -> Result<(), fastly::Error> {
                     None,
                 )
             } else {
-                let state = FastlyState::open_with_budget(runtime.backend_budget())?;
+                let state = FastlyState::open_with_kv_ops(runtime.kv_ops_counter())?;
                 let shell = Shell::new(&runtime, &state, fastly_log_analytics::ASSETS);
                 match shell.prepare_clock(&input) {
                     // The work's own outcome is recorded in cron_runs and admin events.
@@ -170,15 +174,15 @@ fn stream(
     let mut fetched = match fetched {
         Ok(fetched) => fetched,
         Err(_) => {
-            let failure = upstream_failure(502).unwrap_or(output).server_timing(&fos);
-            let body = failure.body.clone().into();
+            let mut failure = upstream_failure(502).unwrap_or(output).server_timing(&fos);
+            let body = std::mem::take(&mut failure.body).into();
             return send(failure, body);
         }
     };
     let status = fetched.get_status().as_u16();
     if let Some(failure) = upstream_failure(status) {
-        let failure = failure.server_timing(&fos);
-        let body = failure.body.clone().into();
+        let mut failure = failure.server_timing(&fos);
+        let body = std::mem::take(&mut failure.body).into();
         return send(failure, body);
     }
     let mut output = output.server_timing(&fos);
