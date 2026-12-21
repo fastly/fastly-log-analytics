@@ -107,8 +107,12 @@ fn sweep_persists_cursor_when_budget_expires_before_any_deletions() {
     let cursor = fake
         .kv
         .borrow()
-        .get("retention:summary_bundle:request")
-        .and_then(|(_, state)| state["cursor"].as_str().map(str::to_owned));
+        .get(ingest::retention::STATE_KEY)
+        .and_then(|(_, state)| {
+            state["datasets"]["summary_bundle:request"]["cursor"]
+                .as_str()
+                .map(str::to_owned)
+        });
 
     assert!(first.more_pending);
     assert!(
@@ -240,12 +244,12 @@ fn sweep_persists_each_batch_before_deleting_and_resumes_after_a_crash() {
     .unwrap();
     assert_eq!(first.deleted, 0);
     assert!(fake.delete_posts.borrow().is_empty());
-    let state = fake.kv.borrow()["retention:request"].1.clone();
+    let state = fake.kv.borrow()[ingest::retention::STATE_KEY].1["datasets"]["request"].clone();
     assert_eq!(state["pending"].as_array().unwrap().len(), 3);
     let second = sweep(&fake, &svc, &Default::default());
     assert_eq!(second.deleted, 3);
     assert!(keys.iter().all(|k| !fake.bucket.borrow().contains_key(k)));
-    let state = fake.kv.borrow()["retention:request"].1.clone();
+    let state = fake.kv.borrow()[ingest::retention::STATE_KEY].1["datasets"]["request"].clone();
     assert!(state["pending"].as_array().unwrap().is_empty());
     assert_eq!(state["done"], true);
 }
@@ -274,12 +278,14 @@ fn shortening_retention_starts_a_new_generation_from_the_beginning() {
     let mut svc = service();
     sweep(&fake, &svc, &Default::default());
     assert!(fake.bucket.borrow().contains_key(&mid));
-    let before = fake.kv.borrow()["retention:request"].1["generation"].clone();
+    let before = fake.kv.borrow()[ingest::retention::STATE_KEY].1["datasets"]["request"]
+        ["generation"]
+        .clone();
     svc.log_retention_days = 10;
     sweep(&fake, &svc, &Default::default());
     assert!(!fake.bucket.borrow().contains_key(&mid));
     assert_ne!(
-        fake.kv.borrow()["retention:request"].1["generation"],
+        fake.kv.borrow()[ingest::retention::STATE_KEY].1["datasets"]["request"]["generation"],
         before
     );
 }
@@ -306,7 +312,7 @@ fn unsupported_delete_objects_falls_back_to_bounded_worker_fanout() {
     assert_eq!(*fake.worker_calls.borrow(), vec![28, 28]);
     assert_eq!(report.deleted, 56);
     assert_eq!(report.failed, 14);
-    let state = fake.kv.borrow()["retention:request"].1.clone();
+    let state = fake.kv.borrow()[ingest::retention::STATE_KEY].1["datasets"]["request"].clone();
     assert_eq!(state["pending"].as_array().unwrap().len(), 14);
     assert!(report.more_pending);
     settings.retention_fanout = 8;

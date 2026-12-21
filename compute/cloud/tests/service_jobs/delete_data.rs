@@ -688,10 +688,7 @@ fn reset_seeded() -> (Platform, admin::Service) {
         "ingest:quarantine:raw/a.zst",
         "summary:bundle_state",
         "summary:cmcd_bundle_state",
-        "retention:request",
-        "retention:rum",
-        "retention:summary:request",
-        "retention:summary_bundle:request",
+        "retention:state",
     ] {
         seed(
             &platform,
@@ -793,10 +790,7 @@ fn reset_state_moves_cursor_and_floor_to_reset_minute() {
         "ingest:quarantine:raw/a.zst",
         "summary:bundle_state",
         "summary:cmcd_bundle_state",
-        "retention:request",
-        "retention:rum",
-        "retention:summary:request",
-        "retention:summary_bundle:request",
+        "retention:state",
     ] {
         assert!(!records.contains_key(key), "{key}");
     }
@@ -1768,13 +1762,10 @@ fn a_full_audit_outbox_does_not_block_the_marker_clear() {
     assert_eq!(svc["_audit_outbox"].as_array().unwrap().len(), 4096);
 }
 
-const PRE_RESET_STATE: [&str; 6] = [
+const PRE_RESET_STATE: [&str; 3] = [
     "ingest:compact_state",
     "summary:bundle_state",
-    "retention:request",
-    "retention:rum",
-    "retention:summary:request",
-    "retention:summary_bundle:request",
+    "retention:state",
 ];
 
 #[test]

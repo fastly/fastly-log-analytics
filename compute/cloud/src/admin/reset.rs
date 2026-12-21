@@ -599,18 +599,13 @@ fn fence<R: Runtime>(store: &Store<'_, R>, job: &mut ResetJob) -> Result<bool, S
 /// it before its watermark CAS, while nothing writes it: once ingest resumes, these stages write
 /// new state, and a pre-reset bundle publication resumed after the CAS would put deleted rows in
 /// the new head.
-/// `retention:summary_bundle:cmcd_summary` is left out: it is only a listing resume point, the
-/// reset deletes that folder anyway, and one more delete would push the purge to a second tick.
 /// `bundle::RUM_STATE_KEY` is cleared in `cleanup_step` instead (`rum_bundle` stays paused
 /// across both fencing and cleanup while `service.data_reset` is set).
-const STATE_KEYS: [&str; 7] = [
+const STATE_KEYS: [&str; 4] = [
     compaction::STATE_KEY,
     bundle::STATE_KEY,
     bundle::CMCD_STATE_KEY,
-    "retention:request",
-    "retention:rum",
-    "retention:summary:request",
-    "retention:summary_bundle:request",
+    retention::STATE_KEY,
 ];
 const RESET_LIST: u32 = 100;
 

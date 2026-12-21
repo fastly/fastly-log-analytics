@@ -2208,14 +2208,22 @@ fn empty_retention_sweep_persists_done_and_skips_same_day_repeat_lists() {
             break;
         }
     }
-    let done_days = fake
+    let state = fake
         .kv
         .borrow()
-        .get("retention:done_days")
+        .get(ingest::retention::STATE_KEY)
         .map(|(_, v)| v.clone())
-        .expect("retention:done_days must be persisted after empty sweep");
-    let map = done_days.as_object().expect("retention:done_days object");
+        .expect("retention:state must be persisted after empty sweep");
+    let map = state["done_days"]
+        .as_object()
+        .expect("retention:state done_days object");
     assert!(map.contains_key("request") && map.contains_key("rum"));
+    assert!(
+        !fake.kv.borrow().keys().any(|k| k == "retention:done_days"
+            || k == "retention:request"
+            || k == "retention:rum"),
+        "legacy per-dataset retention keys must not be written"
+    );
 
     // Same UTC day: a second sweep short-circuits on every dataset with 0 FOS LISTs.
     fake.now.set((BASE + 3600 + 6 * 3600) as u64);

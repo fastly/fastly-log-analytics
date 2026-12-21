@@ -34,6 +34,8 @@ struct LaggingKv {
     vcpu_per_fos: Cell<u64>,
     /// The next CAS of this key is rejected and not applied.
     drop_cas: RefCell<Option<String>>,
+    admin_gets: RefCell<Vec<String>>,
+    admin_cases: RefCell<Vec<String>>,
 }
 
 impl LaggingKv {
@@ -49,6 +51,8 @@ impl LaggingKv {
         self.calls.set(0);
         self.vcpu.set(0);
         self.before_write.borrow_mut().clear();
+        self.admin_gets.borrow_mut().clear();
+        self.admin_cases.borrow_mut().clear();
     }
 
     fn list(&self, query: &str) -> String {
@@ -141,6 +145,7 @@ impl Runtime for LaggingKv {
     }
     fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
         self.charge()?;
+        self.admin_gets.borrow_mut().push(key.into());
         let record = match self.before_write.borrow().get(key) {
             Some(stale) => stale.clone(),
             None => self.kv.borrow().get(key).cloned(),
@@ -157,6 +162,7 @@ impl Runtime for LaggingKv {
         value: &Value,
     ) -> Result<bool, String> {
         self.charge()?;
+        self.admin_cases.borrow_mut().push(key.into());
         if self.drop_cas.borrow().as_deref() == Some(key) {
             self.drop_cas.borrow_mut().take();
             return Ok(false);
@@ -496,4 +502,92 @@ fn stage_reserve_bounds_backend_calls_and_converges_across_ticks() {
     assert_eq!(total_deleted, expired);
     assert!(peak_calls <= 20, "peak_calls={peak_calls}");
     assert_eq!(fake.bucket.borrow().keys().collect::<Vec<_>>(), vec![live]);
+}
+
+#[test]
+fn retention_sweep_uses_single_state_key_read_and_write_across_datasets() {
+    let fake = LaggingKv::default();
+    for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+        fake.bucket.borrow_mut().insert(
+            format!(
+                "processed/ops/{}/year=2026/month=01/day=01/hour=00/part.parquet",
+                kind.as_str()
+            ),
+            100,
+        );
+    }
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    let first = ingest::retention::retention_sweep_from(
+        &store,
+        &OperationalLogSettings::default(),
+        4,
+        None,
+        0,
+    )
+    .unwrap();
+    assert_eq!(first.deleted, 2);
+    assert!(
+        !fake
+            .admin_gets
+            .borrow()
+            .iter()
+            .any(|k| k == "retention:done_days"
+                || (k.starts_with("retention:")
+                    && k != ingest::retention::STATE_KEY
+                    && k != ingest::retention::PURGE_KEY)),
+        "unexpected per-dataset retention GETs: {:?}",
+        fake.admin_gets.borrow()
+    );
+    assert_eq!(
+        fake.admin_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.as_str() == ingest::retention::STATE_KEY)
+            .count(),
+        1
+    );
+    assert_eq!(
+        fake.admin_cases
+            .borrow()
+            .iter()
+            .filter(|k| k.as_str() == ingest::retention::STATE_KEY)
+            .count(),
+        1
+    );
+    let saved = &fake.kv.borrow()[ingest::retention::STATE_KEY].1;
+    assert!(saved["datasets"].get("ops:cron_runs").is_some(), "{saved}");
+    assert!(
+        saved["datasets"].get("ops:api_telemetry").is_some(),
+        "{saved}"
+    );
+    if !first.more_pending {
+        fake.new_execution();
+        let second = ingest::retention::retention_sweep_from(
+            &store,
+            &OperationalLogSettings::default(),
+            4,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(!second.more_pending);
+        assert_eq!(
+            *fake.admin_gets.borrow(),
+            vec![
+                "ingest:watermark".to_string(),
+                ingest::retention::STATE_KEY.to_string(),
+                ingest::retention::PURGE_KEY.to_string(),
+            ]
+        );
+        assert!(fake.admin_cases.borrow().is_empty());
+    }
 }

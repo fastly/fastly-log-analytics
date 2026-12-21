@@ -35,7 +35,8 @@ pub const VCPU_STOP_MS: u64 = 700;
 pub const STAGE_CALL_RESERVE: u32 = 12;
 /// Present while expired objects were deleted but the front's edge copies are not yet purged.
 pub const PURGE_KEY: &str = "retention:purge";
-const DONE_DAYS_KEY: &str = "retention:done_days";
+/// Single KV document holding `done_days` and per-dataset sweep cursors across all datasets.
+pub const STATE_KEY: &str = "retention:state";
 
 /// Deletes with `DeleteObjects`; if the endpoint itself fails and the fallback is enabled, keys go
 /// to up to `retention_fanout` worker calls of at most `WORKER_KEYS` each. Keys left over are
@@ -544,6 +545,14 @@ struct SweepState {
     updated: u64,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct RetentionState {
+    #[serde(default)]
+    done_days: BTreeMap<String, String>,
+    #[serde(default)]
+    datasets: BTreeMap<String, SweepState>,
+}
+
 /// The datasets a sweep covers: `(name, key prefix, retention days)`.
 pub fn datasets(
     service: &crate::admin::Service,
@@ -723,16 +732,20 @@ pub fn retention_sweep_from<R: Runtime>(
         report.more_pending = true;
         runtime.now().saturating_add(1)
     };
-    let done_record = if only.is_none() && room(2) {
-        runtime.admin_get(DONE_DAYS_KEY)?
+    let state_need = if only.is_some() { 3 } else { 2 };
+    let state_record = if room(state_need) {
+        runtime.admin_get(STATE_KEY)?
     } else {
-        None
+        report.more_pending = true;
+        report.resume_from = from;
+        report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+        return Ok(report);
     };
-    let mut done_days: BTreeMap<String, String> = done_record
+    let mut doc: RetentionState = state_record
         .as_ref()
         .and_then(|r| serde_json::from_value(r.value.clone()).ok())
         .unwrap_or_default();
-    let mut done_days_dirty = false;
+    let mut state_dirty = false;
     for (index, (name, prefix, days)) in datasets(store.service, settings).into_iter().enumerate() {
         if index < from || only.is_some_and(|o| o != name) || days == 0 {
             continue;
@@ -757,7 +770,7 @@ pub fn retention_sweep_from<R: Runtime>(
         let now = runtime.now() as i64;
         let cutoff_ts = (now - days as i64 * DAY_S).div_euclid(3600) * 3600;
         let wanted = format!("{name}@{}", day_name(cutoff_ts));
-        if only.is_none() && done_days.get(&name).map(String::as_str) == Some(wanted.as_str()) {
+        if only.is_none() && doc.done_days.get(&name).map(String::as_str) == Some(wanted.as_str()) {
             report.datasets.push(json!({
                 "dataset": name, "retention_days": days, "complete": true,
                 "deleted": 0, "failed": 0,
@@ -765,26 +778,30 @@ pub fn retention_sweep_from<R: Runtime>(
             continue;
         }
         let before = (report.deleted, report.failed);
-        let finished = sweep_dataset(
+        let (finished, save) = sweep_target(
             store,
             &Target {
                 name: &name,
-                state_key: format!("retention:{name}"),
                 prefix: &prefix,
                 cutoff: None,
                 days,
                 purge: Some(&marked),
             },
+            doc.datasets.get(&name),
             settings,
             &room,
             &mut report,
         )?;
+        if let Some(next) = save {
+            doc.datasets.insert(name.clone(), next);
+            state_dirty = true;
+        }
         if only.is_none()
             && finished
-            && done_days.get(&name).map(String::as_str) != Some(wanted.as_str())
+            && doc.done_days.get(&name).map(String::as_str) != Some(wanted.as_str())
         {
-            done_days.insert(name.clone(), wanted);
-            done_days_dirty = true;
+            doc.done_days.insert(name.clone(), wanted);
+            state_dirty = true;
         }
         report.more_pending |= !finished;
         if !finished {
@@ -795,12 +812,20 @@ pub fn retention_sweep_from<R: Runtime>(
             "deleted": report.deleted - before.0, "failed": report.failed - before.1,
         }));
     }
-    if done_days_dirty && room(1) {
-        let _ = runtime.admin_cas(
-            DONE_DAYS_KEY,
-            done_record.as_ref().map(|r| r.generation.as_str()),
-            &json!(done_days),
-        );
+    if state_dirty {
+        if room(1) {
+            let value =
+                serde_json::to_value(&doc).map_err(|_| "state_encoding_failed".to_string())?;
+            if !runtime.admin_cas(
+                STATE_KEY,
+                state_record.as_ref().map(|r| r.generation.as_str()),
+                &value,
+            )? {
+                return Err("retention_state_conflict".into());
+            }
+        } else {
+            report.more_pending = true;
+        }
     }
     // Purge-pending state is read only when the sweep has room to act on it.
     let pending = marked.get() || (room(4) && runtime.admin_get(PURGE_KEY)?.is_some());
@@ -866,7 +891,6 @@ pub(crate) fn purge_edge<R: Runtime>(store: &Store<'_, R>) -> Result<(), (String
 
 struct Target<'a> {
     name: &'a str,
-    state_key: String,
     prefix: &'a str,
     /// Fixed cutoff for delete-history; `None` derives it from `days` and the clock.
     cutoff: Option<i64>,
@@ -890,42 +914,61 @@ pub fn history_sweep<R: Runtime>(
     let room = |need: u32| store.within_wall() && runtime.admin_remaining_calls() >= reserve + need;
     let prefix = format!("{}processed/ops/{}/", scope(store.service), kind.as_str());
     let name = format!("history:{}", kind.as_str());
-    let finished = sweep_dataset(
+    if !room(1) {
+        report.more_pending = true;
+        report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+        return Ok(report);
+    }
+    let record = runtime.admin_get(&name)?;
+    let stored: Option<SweepState> = record
+        .as_ref()
+        .and_then(|r| Deserialize::deserialize(&r.value).ok());
+    let (finished, save) = sweep_target(
         store,
         &Target {
             name: &name,
-            state_key: name.clone(),
             prefix: &prefix,
             cutoff: Some(cutoff_ts),
             days: 0,
             purge: None,
         },
+        stored.as_ref(),
         settings,
         &room,
         &mut report,
     )?;
+    if let Some(save) = save {
+        if !room(1) {
+            report.more_pending = true;
+            report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+            return Ok(report);
+        }
+        if !runtime.admin_cas(
+            &name,
+            record.as_ref().map(|r| r.generation.as_str()),
+            &state_value(&save),
+        )? {
+            return Err("retention_state_conflict".into());
+        }
+    }
     report.more_pending = !finished;
     report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
     Ok(report)
 }
 
-fn sweep_dataset<R: Runtime>(
+fn sweep_target<R: Runtime>(
     store: &Store<'_, R>,
     target: &Target<'_>,
+    stored: Option<&SweepState>,
     settings: &OperationalLogSettings,
     room: &dyn Fn(u32) -> bool,
     report: &mut SweepReport,
-) -> Result<bool, String> {
+) -> Result<(bool, Option<SweepState>), String> {
     let runtime = store.runtime;
-    if !room(if target.cutoff.is_some() { 1 } else { 3 }) {
-        return Ok(false);
+    if target.cutoff.is_none() && !room(2) {
+        return Ok((false, None));
     }
-    let (name, prefix, key) = (target.name, target.prefix, target.state_key.as_str());
-    let record = runtime.admin_get(key)?;
-    let generation = record.as_ref().map(|r| r.generation.clone());
-    let stored: Option<SweepState> = record
-        .as_ref()
-        .and_then(|r| Deserialize::deserialize(&r.value).ok());
+    let (name, prefix) = (target.name, target.prefix);
     let now = runtime.now() as i64;
     let cutoff_ts = target
         .cutoff
@@ -935,11 +978,11 @@ fn sweep_dataset<R: Runtime>(
         None => format!("{name}@{}", day_name(cutoff_ts)),
     };
     let mut state = match stored {
-        Some(state) if state.generation == wanted => state,
+        Some(state) if state.generation == wanted => state.clone(),
         previous => SweepState {
             generation: wanted,
             cutoff_ts,
-            pending: previous.map(|p| p.pending).unwrap_or_default(),
+            pending: previous.map(|p| p.pending.clone()).unwrap_or_default(),
             ..Default::default()
         },
     };
@@ -957,7 +1000,7 @@ fn sweep_dataset<R: Runtime>(
         save = Some(state.clone());
         Ok(true)
     };
-    let result = (|| loop {
+    let result: Result<bool, String> = (|| loop {
         if !state.pending.is_empty() {
             let mark = target.purge.filter(|marked| !marked.get());
             if !room(2 + u32::from(mark.is_some())) {
@@ -1046,18 +1089,7 @@ fn sweep_dataset<R: Runtime>(
         }
         cursor_dirty = false;
     })();
-    let Some(save) = save else {
-        return result;
-    };
-    if !room(1) {
-        return result.map(|_| false);
-    }
-    let written = runtime.admin_cas(key, generation.as_deref(), &state_value(&save));
-    let finished = result?;
-    if !written? {
-        return Err("retention_state_conflict".into());
-    }
-    Ok(finished)
+    Ok((result?, save))
 }
 
 /// The running reconcile's cursor, or, once it finishes, the completed record (`completed_at`) the
