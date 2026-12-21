@@ -213,6 +213,33 @@ describe("readLogs", () => {
     expect(result.liveTruncated).toBe(true);
   });
 
+  it("pages cache kinds through cache-v1 to avoid CACHE_OP_BUDGET truncation", async () => {
+    const newer = [row(8, "f8"), row(9, "f9")];
+    const older = [row(1, "f1"), row(2, "f2")];
+    const urls: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    src.fetchJson = async <T,>(url: string): Promise<T> => {
+      if (!url.startsWith("/api/logs/")) return (await manifest(url)) as T;
+      urls.push(url);
+      const cursor = new URL(url, "http://x").searchParams.get("cursor");
+      const page =
+        cursor === "cache-v1"
+          ? { rows: newer, next_cursor: "cache-v1:00aa", truncated: false }
+          : cursor === "cache-v1:00aa"
+            ? { rows: older, next_cursor: null, truncated: false }
+            : { rows: newer, next_cursor: null, truncated: true };
+      return page as T;
+    };
+    const result = await readLogs(src, "fos_usage", range);
+    expect(urls.map((u) => new URL(u, "http://x").searchParams.get("cursor"))).toEqual([
+      "cache-v1",
+      "cache-v1:00aa",
+    ]);
+    expect(result.liveTruncated).toBe(false);
+    expect(result.rows.map((r) => r.event_id)).toEqual(["f9", "f8", "f2", "f1"]);
+  });
+
   it("pages outbox kinds through the source cursor instead of the budget-truncated newest-first read", async () => {
     // The live server: the default read drops older outbox sources at its backend-call
     // budget (truncated), whatever the range; `source-v1` pages every source to a terminal page.

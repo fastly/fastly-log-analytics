@@ -19,7 +19,7 @@ describe("ingestCapacity", () => {
   it("models one default segment, whole-object packing and the plan size cap", () => {
     expect(ingestShape(768 * 1024, 1, 1).segments).toBe(1);
     expect(ingestShape(768 * 1024 + 1, 1, 1).segments).toBe(2);
-    expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(2);
+    expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(4);
     expect(ingestShape(2_013_265, 1, 1).segments).toBe(3);
     expect(ingestShape(24 * 1024 * 1024, 1, 1).segments).toBe(30);
   });

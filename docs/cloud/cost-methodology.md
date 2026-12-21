@@ -73,7 +73,7 @@ The calculator's "Compaction" line uses the per-service setting `compaction = { 
 
 Each hour holds `W/24` files of `L × parquet_bytes_per_row / W` bytes. `compactionPlan` merges them level by level:
 
-- Each execution merges up to 13 sources: 4 secret reads, create, complete and 2 calls per source fit the 32-call budget.
+- Each execution models up to 13 small sources within the 32-call HTTP budget (`compaction.rs`: 3 secret reads, state read, lease/job/final read-backs, multipart create/checkpoint/part/complete, and 1 HTTP GET per source; jobs chain up to `MAX_SOURCES = 32` across passes).
 - The output stays within the target size and about 250 MB, the heap and 60 s an execution can stream.
 - Compacts that are still below the target become sources at the next level, until the hour holds `ceil(hour bytes / target)` files or no two files fit in one output.
 
@@ -83,7 +83,7 @@ Priced on the "Compaction" line, per day:
   - The default of 22 ms per MB is the pre-summary worker rate (97 ms per 1,000 lines, before the 64 + 32 ms worker+summary split, ÷ 0.194 MB of Parquet per 1,000 lines ≈ 500 ms per MB written) × 0.044.
   - 0.044 is the native ratio, per output MB, of copying encoded column chunks with `append_column` (3.7 ms per MB for 13 × 42 KB sources) to converting and encoding them (83 ms per MB at 300-row windows).
   - Large sources copy at 0.6 ms per MB, so the default is conservative.
-- **Class A:** per execution, a multipart create, a complete, one part per source and a `DeleteObjects` after the reader grace; plus one LIST per closed hour.
+- **Class A:** per execution, a multipart create, a complete, one part per 8 MiB of output (`INGEST_LIMITS.partBytes`), and a `DeleteObjects` batch per 1,000 merged-away sources after the reader grace; plus one LIST per closed hour.
 - **Class B and front requests:** one source read through `/fos` per source, counted as a miss.
 - **KV:** per execution, a queue write and the delete-queue removal (Class A ×2) and the queue read (Class B).
 - **Minimum-billed storage:** every merged-away byte, including intermediate compacts, is billed `min_billed_days`: `deleted GB a day × min_billed_days`. The surviving compacts replace the sources' retained bytes, so retention storage is unchanged. One level adds 100% at 30-day retention and 33% at 90 days; each further level adds the same again.
@@ -127,7 +127,7 @@ Limits, mirrored from `compute/cloud/src/ingest`:
 From the calculator inputs (lines L/s, raw files F/s, gzip bytes per line g, assumed 8:1 compression):
 
 - Object size: `G = L·g / F` compressed, `R = 8·G` decompressed. Runtime defaults to `6 MiB` segments (`coordinator.rs` `DEFAULT_SEGMENT_BYTES`, configurable via `ingest_segment_kib` up to `24 MiB` `worker::MAX_SEGMENT_BYTES`, bounded by `MAX_OBJECT_SEGMENTS = 30`). The calculator model (`ingestShape.ts`) uses the `24 MiB` upper bound (`INGEST_LIMITS.shardDecompressedBytes`): segments per object `S = ceil(R / 24 MiB)` when R exceeds 2 × 24 MiB and G is at most 24 MiB, else 1 (`coordinator.rs` `segment_count`).
-- Objects per shard `k = min(22, floor(24 MiB / R), floor(8 MiB / G))` (at least 1), or 1 for a segmented object.
+- Objects per shard `k = min(22, floor(24 MiB / R), floor(512 KiB / G))` (at least 1), or 1 for a segmented object.
 - Shard time `t = k × 0.15 s GET + lines per shard × worker vCPU per line + 2 × 0.5 s window PUTs`. Worker vCPU per line is the calculator's conversion plus summary units.
 - Tick time `T = 5 s` fixed coordinator work and clock gap `+ t`.
 - Shards a tick `W = min(8 × max(relay, 1), P(k))`. `P(k)` is how many shards of k objects fit one 2 MiB plan once each reserves room for its worst-case result: up to `min((27 − k) / 2, 12k)` windows, each a window file and a summary entry, plus per object its key, a 512-byte bad-line sample escaped to 3,074 JSON bytes and its window list (`coordinator.rs` `result_reserve`; `ingestShape.ts` `planShards`, assuming 130-byte raw keys). P(1) = 123 and P(22) = 21. In the worked results below the 200-key LIST page or the 24 MiB segment read binds first, so the bound does not change them.

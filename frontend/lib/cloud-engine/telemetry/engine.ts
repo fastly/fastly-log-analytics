@@ -232,6 +232,8 @@ type LivePage = {
 
 const LIVE_LIMIT = 2000;
 const LIVE_SOURCE_CURSOR = "source-v1";
+const LIVE_CACHE_CURSOR = "cache-v1";
+const CACHE_KINDS = ["fos_usage", "api_telemetry", "platform_errors"] as const;
 const MAX_LIVE_RESTARTS = 2;
 const MAX_LIVE_PAGES = 50;
 export const OPS_FETCH_CONCURRENCY = 32;
@@ -312,7 +314,12 @@ async function readLiveUncoalesced(
   let status: LiveStatus | null = null;
   let truncated = false;
   const sourceWalk = (OUTBOX_KINDS as readonly OpsKind[]).includes(kind);
-  let cursor: string | null = sourceWalk ? LIVE_SOURCE_CURSOR : null;
+  const cacheWalk = (CACHE_KINDS as readonly OpsKind[]).includes(kind);
+  let cursor: string | null = sourceWalk
+    ? LIVE_SOURCE_CURSOR
+    : cacheWalk
+      ? LIVE_CACHE_CURSOR
+      : null;
   let seen = new Set<string>();
   let restarts = 0;
   for (let page = 0; page < MAX_LIVE_PAGES; page++) {

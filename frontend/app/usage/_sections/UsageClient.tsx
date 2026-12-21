@@ -393,6 +393,22 @@ export function UsagePageContent({
 
   const totalClassA = ops?.total_class_a ?? null
   const totalClassB = ops?.total_class_b ?? null
+  const sumOptionalOps = (key: 'kv_class_a' | 'kv_class_b'): number | null => {
+    const rows = ops?.data
+    if (!rows || rows.length === 0) return null
+    let seen = false
+    let sum = 0
+    for (const row of rows) {
+      const val = (row as Record<string, unknown>)[key]
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        seen = true
+        sum += val
+      }
+    }
+    return seen ? sum : null
+  }
+  const totalKvClassA = sumOptionalOps('kv_class_a')
+  const totalKvClassB = sumOptionalOps('kv_class_b')
   const totalBwGB = bw?.total_bytes != null ? bw.total_bytes / 1e9 : null
   const totalCdnRequests = bw?.total_requests ?? null
   const selectedMs = Date.parse(queryEndTime ?? '') - Date.parse(queryStartTime ?? '')
@@ -402,6 +418,8 @@ export function UsagePageContent({
   const rateA = rateSettings?.class_a_rate_per_1k ?? LIST_RATES.class_a_rate_per_1k
   const rateBPer10k = rateSettings?.class_b_rate_per_10k ?? LIST_RATES.class_b_rate_per_10k
   const rateB = rateBPer10k / 10
+  const rateKvA = rateSettings?.kv_class_a_rate_per_million ?? LIST_RATES.kv_class_a_rate_per_million
+  const rateKvB = rateSettings?.kv_class_b_rate_per_million ?? LIST_RATES.kv_class_b_rate_per_million
   const rateEgress = rateSettings?.cdn_egress_rate_per_gb ?? LIST_RATES.cdn_egress_rate_per_gb
   const rateCdnRequests = rateSettings?.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k
   const rateStorage = rateSettings?.storage_rate_per_gb_month ?? LIST_RATES.storage_rate_per_gb_month
@@ -427,6 +445,8 @@ export function UsagePageContent({
         isLoadingInitial={isLoadingInitial}
         totalClassA={totalClassA}
         totalClassB={totalClassB}
+        totalKvClassA={totalKvClassA}
+        totalKvClassB={totalKvClassB}
         totalBwGB={totalBwGB}
         totalCdnRequests={totalCdnRequests}
         coveredDays={coveredDays}
@@ -434,6 +454,8 @@ export function UsagePageContent({
         rateA={rateA}
         rateB={rateB}
         rateBPer10k={rateBPer10k}
+        rateKvA={rateKvA}
+        rateKvB={rateKvB}
         rateEgress={rateEgress}
         rateCdnRequests={rateCdnRequests}
         rateStorage={rateStorage}
@@ -447,6 +469,8 @@ export function UsagePageContent({
         storageBillingProvenance={storageWithMeta?.storage_billing_provenance}
         operationsSource={opsWithMeta?.source}
         operationsComplete={opsWithMeta?.complete}
+        operationsNote={opsWithMeta?.note}
+        operationsProvenance={opsWithMeta?.provenance}
         highScale={!useCloudEstimator}
         scorerRates={prefill}
       />

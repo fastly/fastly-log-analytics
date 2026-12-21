@@ -129,7 +129,12 @@ export const DEFAULT_COMPACTION: CompactionInputs = {
   hoursReadPerDay: 0,
 };
 
-/** One execution: 4 secret reads + create + complete + 2 calls per source within 32. */
+/**
+ * Small sources merged per single compaction execution within the 32-call HTTP budget
+ * (`compaction.rs`: 3 secrets + state read + lease/job/final read-backs + multipart create,
+ * checkpoint PUT, last part and complete + 1 HTTP GET per source; jobs chain up to
+ * `MAX_SOURCES = 32` across passes).
+ */
 export const COMPACT_SOURCES_PER_EXECUTION = 13;
 /**
  * The request compaction cron job's active cadence once caught up (`schedule::COMPACT_INTERVAL_S`),
