@@ -1418,6 +1418,129 @@ fn retain_top<K: Ord + Clone + std::hash::Hash, V, S: std::hash::BuildHasher>(
     retain_top_by(map, k, count)
 }
 
+fn col_bit(c: C) -> u128 {
+    1u128 << (c as usize)
+}
+
+fn ops_mask(cols: &[(C, Op)]) -> u128 {
+    cols.iter().fold(0u128, |m, &(c, _)| m | col_bit(c))
+}
+
+fn group_col_mask(name: &str) -> Option<(u128, bool)> {
+    let base = col_bit(C::Bundle);
+    let mask = match name {
+        "overview" => {
+            return Some((
+                base | col_bit(C::Bucket)
+                    | col_bit(C::Requests)
+                    | col_bit(C::IpSketch)
+                    | col_bit(C::IpCountObserved)
+                    | col_bit(C::SampleCapped)
+                    | ops_mask(OV_COLS),
+                true,
+            ));
+        }
+        "time_series" => base | col_bit(C::Bucket) | ops_mask(TS_COLS),
+        "field_totals" | "field_ip_totals" => {
+            base | col_bit(C::FieldName) | col_bit(C::Count) | col_bit(C::Truncated)
+        }
+        "all_fields" => base | col_bit(C::FieldName) | col_bit(C::Value) | col_bit(C::Count),
+        "all_fields_ip" => {
+            base | col_bit(C::FieldName)
+                | col_bit(C::Value)
+                | col_bit(C::Count)
+                | col_bit(C::IpSketch)
+                | col_bit(C::IpCountObserved)
+                | col_bit(C::SampleCapped)
+        }
+        "pivot_totals" => base | col_bit(C::Pivot) | col_bit(C::Count) | col_bit(C::Truncated),
+        "slice_overview" => {
+            base | col_bit(C::Pivot)
+                | col_bit(C::PivotValue)
+                | col_bit(C::Requests)
+                | col_bit(C::IpSketch)
+        }
+        "slice_ts" => {
+            base | col_bit(C::Bucket)
+                | col_bit(C::Pivot)
+                | col_bit(C::PivotValue)
+                | ops_mask(TS_COLS)
+        }
+        "slice_totals" => {
+            base | col_bit(C::Pivot)
+                | col_bit(C::PivotValue)
+                | col_bit(C::FieldName)
+                | col_bit(C::Count)
+                | col_bit(C::Truncated)
+        }
+        "slice_fields" => {
+            base | col_bit(C::Pivot)
+                | col_bit(C::PivotValue)
+                | col_bit(C::FieldName)
+                | col_bit(C::Value)
+                | col_bit(C::Count)
+        }
+        "sessions" => base | col_bit(C::Ip) | col_bit(C::Ja4) | ops_mask(SESSION_COLS),
+        "sample" => base | col_bit(C::SampleKey) | col_bit(C::Bucket) | ops_mask(SAMPLE_COLS),
+        "dim_totals" => {
+            base | col_bit(C::FieldName)
+                | col_bit(C::Value)
+                | col_bit(C::Requests)
+                | col_bit(C::Truncated)
+        }
+        other => {
+            let idx = group_index(other)?;
+            base | col_bit(C::Bucket)
+                | col_bit(C::FieldName)
+                | col_bit(C::Value)
+                | col_bit(C::Requests)
+                | col_bit(C::Truncated)
+                | ops_mask(GROUPS[idx].cols)
+        }
+    };
+    Some((mask, false))
+}
+
+fn layout_rg_mask(groups: &[String]) -> Option<(u128, bool)> {
+    if groups.is_empty() {
+        return None;
+    }
+    let mut mask = 0u128;
+    let mut shield_join = false;
+    for name in groups {
+        let (gm, sj) = group_col_mask(name)?;
+        mask |= gm;
+        shield_join |= sj;
+    }
+    Some((mask, shield_join))
+}
+
+fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> {
+    let raw = metadata
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()?
+        .iter()
+        .find(|kv| kv.key == "flp_summary_layout")?
+        .value
+        .as_deref()?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if val["v"].as_u64() != Some(1) {
+        return None;
+    }
+    let arr = val["rg"].as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let names = entry
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        out.push(names);
+    }
+    Some(out)
+}
+
 impl Acc {
     pub(super) fn new(unit: Unit) -> Self {
         Self {
@@ -1463,6 +1586,14 @@ impl Acc {
         self.foreign |= version != Some(summary::SUMMARY_VERSION);
         let pq_schema = metadata.parquet_schema();
         let flat_schema = pq_schema.num_columns() == metadata.schema().fields().len();
+        let layout_rgs = flat_schema.then(|| parse_layout_rgs(&metadata)).flatten();
+        let col_idx_by_name: Option<FastMap<&str, usize>> = layout_rgs.as_ref().map(|_| {
+            summary::COLS
+                .iter()
+                .enumerate()
+                .map(|(i, &(name, _))| (name, i))
+                .collect()
+        });
         let mut seen = BTreeSet::new();
         let mut seen_field_ips = BTreeMap::new();
         let mut seen_groups = BTreeSet::new();
@@ -1482,13 +1613,33 @@ impl Acc {
             .with_row_groups(vec![rg_idx])
             .with_batch_size(1024);
             if flat_schema && rg_meta.num_columns() == pq_schema.num_columns() {
+                let layout_mask = layout_rgs
+                    .as_ref()
+                    .and_then(|rgs| rgs.get(rg_idx))
+                    .and_then(|names| layout_rg_mask(names));
                 let root_indices: Vec<usize> = (0..pq_schema.num_columns())
                     .filter(|&col_idx| {
-                        rg_meta
+                        let non_null = rg_meta
                             .column(col_idx)
                             .statistics()
                             .and_then(|s| s.null_count_opt())
-                            .is_none_or(|nc| (nc as i64) < num_rows)
+                            .is_none_or(|nc| (nc as i64) < num_rows);
+                        if !non_null {
+                            return false;
+                        }
+                        if let (Some((mask, shield_join)), Some(by_name)) =
+                            (layout_mask, col_idx_by_name.as_ref())
+                        {
+                            let col_desc = pq_schema.column(col_idx);
+                            let col_name = col_desc.name();
+                            if col_name == summary::SHIELD_JOIN {
+                                return shield_join;
+                            }
+                            if let Some(&ci) = by_name.get(col_name) {
+                                return mask & (1u128 << ci) != 0;
+                            }
+                        }
+                        true
                     })
                     .collect();
                 if root_indices.is_empty() {
