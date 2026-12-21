@@ -1466,42 +1466,44 @@ fn rum_receipts(root: &Value) -> BTreeSet<&str> {
 
 fn known_raw_keys<R: Runtime>(runtime: &R) -> Result<BTreeSet<String>, String> {
     let mut known = BTreeSet::new();
-    for prefix in [DELETEQ_PREFIX, super::QUARANTINE_PREFIX] {
-        let mut cursor: Option<String> = None;
-        for _ in 0..2 {
+    // Both prefixes share the colon-truncated `ingest` KV list stem; scan once and filter.
+    let mut cursor: Option<String> = None;
+    for _ in 0..2 {
+        if crate::shell::kv_ops_remaining(runtime) <= 4 {
+            break;
+        }
+        let page = runtime.kv_list("ingest:", cursor.as_deref(), 50)?;
+        for key in &page.keys {
+            if !key.starts_with(DELETEQ_PREFIX) && !key.starts_with(super::QUARANTINE_PREFIX) {
+                continue;
+            }
             if crate::shell::kv_ops_remaining(runtime) <= 4 {
                 break;
             }
-            let page = runtime.kv_list(prefix, cursor.as_deref(), 50)?;
-            for key in &page.keys {
-                if crate::shell::kv_ops_remaining(runtime) <= 4 {
-                    break;
-                }
-                let Some(rec) = runtime.admin_get(key)? else {
-                    continue;
-                };
-                if let Some(arr) = rec.value["keys"].as_array() {
-                    for k in arr.iter().filter_map(Value::as_str) {
-                        known.insert(k.to_owned());
-                    }
-                }
-                for field in ["held", "objects"] {
-                    if let Some(arr) = rec.value[field].as_array() {
-                        for item in arr {
-                            if let Some(k) = item["key"].as_str() {
-                                known.insert(k.to_owned());
-                            }
-                        }
-                    }
-                }
-                if let Some(k) = rec.value["raw_key"].as_str() {
+            let Some(rec) = runtime.admin_get(key)? else {
+                continue;
+            };
+            if let Some(arr) = rec.value["keys"].as_array() {
+                for k in arr.iter().filter_map(Value::as_str) {
                     known.insert(k.to_owned());
                 }
             }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
-                break;
+            for field in ["held", "objects"] {
+                if let Some(arr) = rec.value[field].as_array() {
+                    for item in arr {
+                        if let Some(k) = item["key"].as_str() {
+                            known.insert(k.to_owned());
+                        }
+                    }
+                }
             }
+            if let Some(k) = rec.value["raw_key"].as_str() {
+                known.insert(k.to_owned());
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
         }
     }
     Ok(known)

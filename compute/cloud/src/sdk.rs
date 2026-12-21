@@ -1127,9 +1127,11 @@ impl Runtime for FastlyRuntime {
         if !(200..300).contains(&status) && status != 404 {
             return Err(format!("admin_state_delete_failed_{status}"));
         }
-        if let Some(kv) = &self.kv {
-            if self.charge_kv_class_a().is_ok() {
-                let _ = kv.delete(key);
+        if status != 404 {
+            if let Some(kv) = &self.kv {
+                if self.charge_kv_class_a().is_ok() {
+                    let _ = kv.delete(key);
+                }
             }
         }
         let ts = compute_common::runtime::now_ms();

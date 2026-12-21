@@ -1418,22 +1418,18 @@ impl<R: Runtime> Run<'_, '_, R> {
     }
 
     fn drain(&mut self) {
-        for _ in 0..4 {
-            let Some(key) = self.state.work_cleanup.last().cloned() else {
-                break;
-            };
-            if !self.affordable(1) || !self.within_limits() {
-                break;
-            }
-            match self.store.delete(&key) {
-                Ok(()) => {
-                    self.state.work_cleanup.pop();
-                    self.changed = true;
+        if !self.state.work_cleanup.is_empty() && self.affordable(1) && self.within_limits() {
+            let start = self.state.work_cleanup.len().saturating_sub(4);
+            let keys: Vec<String> = self.state.work_cleanup[start..].to_vec();
+            match self.store.delete_objects(&keys) {
+                Ok(result) => {
+                    let deleted: BTreeSet<&String> = result.deleted.iter().collect();
+                    if !deleted.is_empty() {
+                        self.state.work_cleanup.retain(|k| !deleted.contains(k));
+                        self.changed = true;
+                    }
                 }
-                Err(error) => {
-                    self.report.errors.push(error);
-                    break;
-                }
+                Err(error) => self.report.errors.push(error),
             }
         }
         // A RUM compact merged from compacts hides them, not their sources: each of them goes

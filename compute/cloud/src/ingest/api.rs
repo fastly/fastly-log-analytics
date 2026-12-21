@@ -1764,8 +1764,7 @@ pub fn file<R: Runtime>(
 }
 
 /// Extents and row totals belong to the same committed epoch as file discovery.
-pub fn extents<R: Runtime>(runtime: &R, service: &Service, started: Instant) -> Api {
-    let _store = open(runtime, service, started)?;
+pub fn extents<R: Runtime>(runtime: &R, _service: &Service, _started: Instant) -> Api {
     let watermark = runtime.admin_get(super::WATERMARK_KEY).map_err(failure)?;
     let catalog =
         super::catalog::head(watermark.as_ref().map(|r| &r.value).unwrap_or(&Value::Null))

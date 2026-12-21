@@ -1559,6 +1559,43 @@ fn delete_file(runtime: &impl Runtime, target: &FlushTarget<'_>, key: &str) -> R
     }
 }
 
+fn delete_files(
+    runtime: &impl Runtime,
+    target: &FlushTarget<'_>,
+    keys: &[String],
+) -> Result<(), String> {
+    match keys {
+        [] => Ok(()),
+        [single] => delete_file(runtime, target, single),
+        batch => {
+            for chunk in batch.chunks(1000) {
+                let response = runtime.admin_fos(FosRequest {
+                    query: "delete",
+                    body: crate::ingest::storage::delete_body(chunk),
+                    timeout: FOS_PUT_TIMEOUT,
+                    ..FosRequest::new(
+                        "POST",
+                        target.region,
+                        target.bucket,
+                        "",
+                        target.access_key,
+                        target.secret_key,
+                    )
+                })?;
+                if response.status != 200 {
+                    return Err(format!("object_delete_failed:{}", response.status));
+                }
+                let text = std::str::from_utf8(&response.body)
+                    .map_err(|_| "object_delete_failed:invalid_xml".to_string())?;
+                if text.contains("<Error>") {
+                    return Err("object_delete_failed:partial".into());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 enum AbandonOutcome {
     NotFenced,
     Abandoned,
@@ -1589,15 +1626,14 @@ fn abandon_fenced<R: Runtime>(
     if !lease.can_mutate(started) {
         return Ok(AbandonOutcome::Stopped);
     }
-    if runtime.admin_remaining_calls() < manifest.outputs.len() as u32 + 2 {
+    let delete_calls = manifest.outputs.len().div_ceil(1000) as u32;
+    if runtime.admin_remaining_calls() < delete_calls + 2 {
         return Ok(AbandonOutcome::Deferred);
     }
-    for key in &manifest.outputs {
-        if !lease.can_mutate(started) {
-            return Ok(AbandonOutcome::Stopped);
-        }
-        delete_file(runtime, target, key)?;
+    if !lease.can_mutate(started) {
+        return Ok(AbandonOutcome::Stopped);
     }
+    delete_files(runtime, target, &manifest.outputs)?;
     if !lease.can_mutate(started) {
         return Ok(AbandonOutcome::Stopped);
     }
@@ -2102,22 +2138,15 @@ pub fn log_flush_reserving(
                             lease.release();
                             return Ok(report);
                         }
-                        if runtime.admin_remaining_calls() < live_manifest.outputs.len() as u32 + 2
-                        {
+                        let delete_calls = live_manifest.outputs.len().div_ceil(1000) as u32;
+                        if runtime.admin_remaining_calls() < delete_calls + 2 {
                             report.status = FlushStatus::Deferred;
                             lease.release();
                             return Ok(report);
                         }
-                        for key in &live_manifest.outputs {
-                            if !lease.can_mutate(started) {
-                                report.status = FlushStatus::Stopped;
-                                lease.release();
-                                return Ok(report);
-                            }
-                            if let Err(error) = delete_file(runtime, target, key) {
-                                lease.release();
-                                return Err(error);
-                            }
+                        if let Err(error) = delete_files(runtime, target, &live_manifest.outputs) {
+                            lease.release();
+                            return Err(error);
                         }
                         if !lease.can_mutate(started) {
                             report.status = FlushStatus::Stopped;

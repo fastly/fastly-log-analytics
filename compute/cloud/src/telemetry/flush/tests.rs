@@ -202,9 +202,25 @@ impl Runtime for Rt {
             self.objects
                 .borrow_mut()
                 .insert(request.key.into(), request.body);
-        }
-        if request.method == "DELETE" {
+        } else if request.method == "DELETE" {
             self.objects.borrow_mut().remove(request.key);
+        } else if request.method == "POST" && request.query == "delete" {
+            let body = String::from_utf8_lossy(&request.body);
+            let mut objects = self.objects.borrow_mut();
+            let mut out = String::from("<DeleteResult>");
+            for chunk in body.split("<Key>").skip(1) {
+                if let Some((k, _)) = chunk.split_once("</Key>") {
+                    objects.remove(k);
+                    out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                }
+            }
+            out.push_str("</DeleteResult>");
+            return Ok(FosResponse {
+                status: 200,
+                body: out.into_bytes(),
+                cdn_cache: None,
+                retry_after: None,
+            });
         }
         Ok(FosResponse {
             status: 200,
@@ -3935,9 +3951,9 @@ fn abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak() {
     rt.put_kv(&manifest_key(SID), to_value(&fenced_manifest));
     // Pre-lease reads: cursor(1) + manifest(1) = 2; acquire_lease: get(1) + cas(1) = 2;
     // post-lease re-reads: cursor(1) + manifest(1) = 2 => 6 calls before abandon_fenced.
-    // Give 6 + 3 = 9 calls total so remaining at abandon_fenced is 3 < outputs.len() + 2 (4),
+    // Give 6 + 2 = 8 calls total so remaining at abandon_fenced is 2 < delete_calls + 2 (3),
     // while still leaving enough budget to release the lease (1 call).
-    rt.budget.set(rt.calls.get() + 9);
+    rt.budget.set(rt.calls.get() + 8);
     let rep = log_flush(
         &rt,
         SID,

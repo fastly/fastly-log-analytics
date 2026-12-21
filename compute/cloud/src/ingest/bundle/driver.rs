@@ -1230,31 +1230,55 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             return Ok(Step::Done);
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
-        let listing_prefix = if self.catalog.version == crate::ingest::catalog::VERSION {
-            format!("{folder}partial=")
-        } else {
-            folder.clone()
-        };
-        let Some(listed) = self.list_all(&listing_prefix, None)? else {
-            return Ok(Step::Pending);
-        };
-        let (mut windows, mut partials, mut partial_sizes) =
-            (Vec::new(), Vec::new(), BTreeMap::new());
-        for o in listed {
-            let name = file_name(&o.key);
-            if name.starts_with(self.marker) {
-                windows.push(o.key);
-            } else if name.starts_with("partial=") {
-                partial_sizes.insert(o.key.clone(), o.size);
-                partials.push(o.key);
-            }
-        }
-        if self.catalog.version == crate::ingest::catalog::VERSION {
-            let Some(committed) = self.catalog_windows(state, hour, true)? else {
-                return Ok(Step::Pending);
+        let (windows, partials, partial_sizes) =
+            if self.catalog.version == crate::ingest::catalog::VERSION {
+                let Some(committed) = self.catalog_windows(state, hour, true)? else {
+                    return Ok(Step::Pending);
+                };
+                if committed.is_empty() {
+                    if had.is_some() {
+                        self.retire(state, had, None);
+                        state.hours.remove(&hour);
+                        state.dirty.insert(day);
+                    }
+                    state.inventory = None;
+                    state.open_inventories.remove(&hour);
+                    return Ok(Step::Done);
+                }
+                let key = hour_bundle_key(&self.bundles, hour, &committed);
+                if had.as_deref() == Some(key.as_str()) {
+                    state.inventory = None;
+                    state.open_inventories.remove(&hour);
+                    return Ok(Step::Done);
+                }
+                let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
+                    return Ok(Step::Pending);
+                };
+                let (mut partials, mut partial_sizes) = (Vec::new(), BTreeMap::new());
+                for o in listed {
+                    if file_name(&o.key).starts_with("partial=") {
+                        partial_sizes.insert(o.key.clone(), o.size);
+                        partials.push(o.key);
+                    }
+                }
+                (committed, partials, partial_sizes)
+            } else {
+                let Some(listed) = self.list_all(&folder, None)? else {
+                    return Ok(Step::Pending);
+                };
+                let (mut windows, mut partials, mut partial_sizes) =
+                    (Vec::new(), Vec::new(), BTreeMap::new());
+                for o in listed {
+                    let name = file_name(&o.key);
+                    if name.starts_with(self.marker) {
+                        windows.push(o.key);
+                    } else if name.starts_with("partial=") {
+                        partial_sizes.insert(o.key.clone(), o.size);
+                        partials.push(o.key);
+                    }
+                }
+                (windows, partials, partial_sizes)
             };
-            windows = committed;
-        }
         if windows.is_empty() {
             if had.is_some() {
                 self.retire(state, had, None);
@@ -1325,31 +1349,51 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
-        let listing_prefix = if self.catalog.version == crate::ingest::catalog::VERSION {
-            format!("{folder}partial=")
-        } else {
-            folder.clone()
-        };
-        let Some(listed) = self.list_all(&listing_prefix, None)? else {
-            return Ok(Step::Pending);
-        };
-        let (mut windows, mut partials, mut partial_sizes) =
-            (Vec::new(), Vec::new(), BTreeMap::new());
-        for o in listed {
-            let name = file_name(&o.key);
-            if name.starts_with(self.marker) {
-                windows.push(o.key);
-            } else if name.starts_with("partial=") {
-                partial_sizes.insert(o.key.clone(), o.size);
-                partials.push(o.key);
-            }
-        }
-        if self.catalog.version == crate::ingest::catalog::VERSION {
+        let (windows, partials) = if self.catalog.version == crate::ingest::catalog::VERSION {
             let Some(committed) = self.catalog_windows(state, hour, false)? else {
                 return Ok(Step::Pending);
             };
-            windows = committed;
-        }
+            let open_covered = state
+                .open_bundles
+                .get(&hour)
+                .and_then(|key| parse_name(key))
+                .filter(|name| name.kind == NameKind::Open && name.count <= committed.len())
+                .map_or(0, |name| name.count);
+            let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
+            sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+            let foldable = sorted
+                .iter()
+                .take_while(|k| {
+                    crate::ingest::catalog::file_bounds(k).is_some_and(|(_, end)| end <= settled)
+                })
+                .count();
+            if foldable.saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
+                return Ok(Step::Done);
+            }
+            let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
+                return Ok(Step::Pending);
+            };
+            let partials = listed
+                .into_iter()
+                .map(|o| o.key)
+                .filter(|k| file_name(k).starts_with("partial="))
+                .collect();
+            (committed, partials)
+        } else {
+            let Some(listed) = self.list_all(&folder, None)? else {
+                return Ok(Step::Pending);
+            };
+            let (mut windows, mut partials) = (Vec::new(), Vec::new());
+            for o in listed {
+                let name = file_name(&o.key);
+                if name.starts_with(self.marker) {
+                    windows.push(o.key);
+                } else if name.starts_with("partial=") {
+                    partials.push(o.key);
+                }
+            }
+            (windows, partials)
+        };
         // Progress, not proof: a late window sorting inside the snapshot's coverage must not
         // send the snapshot back to zero, since readers check its exact coverage themselves.
         let open_covered = state
@@ -1416,7 +1460,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             return Ok(Step::Done);
         }
         let folder = format!("{}{}", self.bundles, day_dir(day));
-        let Some(listed) = self.list_all(&folder, None)? else {
+        let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
             return Ok(Step::Pending);
         };
         let partials = listed

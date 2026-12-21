@@ -48,7 +48,7 @@ pub const MAX_PAGE: usize = 2000;
 /// Closed minutes `(scan_min, now_min − 2]` inspected at once; the guard and open minutes are
 /// read separately.
 pub const MAX_SCAN_MIN: u64 = 30;
-const LIST_PAGE: u32 = 100;
+const LIST_PAGE: u32 = 1000;
 const MAX_LIST_PAGES: usize = 50;
 /// Seconds per outbox batch key, the clock tick interval.
 pub const OUTBOX_BUCKET_S: u64 = 120;

@@ -110,7 +110,7 @@ struct KeyOnly {
 }
 
 /// A `DeleteObjects` request body naming `keys`.
-fn delete_body(keys: &[String]) -> Vec<u8> {
+pub(crate) fn delete_body(keys: &[String]) -> Vec<u8> {
     let mut body = String::from("<Delete>");
     for key in keys {
         body.push_str(&format!("<Object><Key>{}</Key></Object>", xml_escape(key)));
