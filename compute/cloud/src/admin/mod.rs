@@ -3448,6 +3448,10 @@ impl StageRow {
         let details = self.details.get_or_insert_with(|| json!({}));
         details["shards_dispatched"] = report.shards_dispatched.into();
         details["shards_done"] = report.shards_done.into();
+        details["unanswered_shards"] = report.unanswered_shards.into();
+        if let Some(reason) = report.busy_reason {
+            details["busy_reason"] = reason.as_str().into();
+        }
         details["worker_vcpu_ms"] = report.worker_vcpu_ms.into();
         details["summary_vcpu_ms"] = report.summary_vcpu_ms.into();
     }
@@ -5047,6 +5051,32 @@ mod query_tests {
         assert_eq!(sid("service_id=a-b&service_id=abc"), None);
         assert_eq!(sid("service_id="), None);
         assert_eq!(sid(""), None);
+    }
+}
+
+#[cfg(test)]
+mod stage_row_tests {
+    use super::*;
+
+    #[test]
+    fn ingest_metrics_emits_unanswered_shards_and_busy_reason() {
+        let mut stage = StageRow::new("request_ingest", 1_700_000_000);
+        let mut report = crate::ingest::Report {
+            shards_dispatched: 4,
+            shards_done: 2,
+            unanswered_shards: 2,
+            ..Default::default()
+        };
+        stage.ingest_metrics(&report);
+        let details = stage.details.as_ref().unwrap();
+        assert_eq!(details["shards_dispatched"], 4);
+        assert_eq!(details["shards_done"], 2);
+        assert_eq!(details["unanswered_shards"], 2);
+        assert!(details.get("busy_reason").is_none());
+
+        report.mark_busy(crate::ingest::BusyReason::PlanLease);
+        stage.ingest_metrics(&report);
+        assert_eq!(stage.details.as_ref().unwrap()["busy_reason"], "plan_lease");
     }
 }
 

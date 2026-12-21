@@ -261,12 +261,29 @@ fn a_live_lease_makes_another_tick_busy_without_writes() {
     fake.worker_faults
         .borrow_mut()
         .push_back(WorkerFault::Unreachable);
-    tick(&fake).unwrap();
+    let start = fake.now.get();
+    let first = tick(&fake).unwrap();
+    assert_eq!(first.shards_dispatched, 1);
+    assert_eq!(first.shards_done, 0);
+    assert_eq!(first.unanswered_shards, 1);
+    assert!(!first.busy);
+    assert_eq!(first.busy_reason, None);
     let before = fake.kv.borrow()[ingest::PLAN_KEY].clone();
+    assert_eq!(
+        before.1["lease_until"],
+        start + ingest::coordinator::LEASE_S,
+        "unanswered shards must keep the full dispatched lease"
+    );
     fake.now
         .set(fake.now.get() + ingest::coordinator::LEASE_S - 1);
     let report = tick(&fake).unwrap();
     assert!(report.busy);
+    assert_eq!(report.busy_reason, Some(ingest::BusyReason::PlanLease));
+    assert_eq!(report.unanswered_shards, 0);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["busy_reason"],
+        "plan_lease"
+    );
     assert_eq!(fake.kv.borrow()[ingest::PLAN_KEY], before);
     assert_eq!(report.shards_dispatched, 0);
 }
@@ -282,6 +299,8 @@ fn a_watermark_conflict_at_commit_releases_the_lease_for_the_next_tick() {
     fake.conflict_watermark.set(true);
     let lost = tick(&fake).unwrap();
     assert!(lost.busy);
+    assert_eq!(lost.busy_reason, Some(ingest::BusyReason::CasConflict));
+    assert_eq!(lost.unanswered_shards, 0);
     assert_eq!(lost.converted, 0);
     let saved = plan(&fake).expect("the finished plan is kept for the next tick");
     assert_eq!(
@@ -293,6 +312,10 @@ fn a_watermark_conflict_at_commit_releases_the_lease_for_the_next_tick() {
     // release the lease the resume just took.
     let lost_again = tick(&fake).unwrap();
     assert!(lost_again.busy);
+    assert_eq!(
+        lost_again.busy_reason,
+        Some(ingest::BusyReason::CasConflict)
+    );
     assert_eq!(lost_again.shards_dispatched, 0);
     let saved = plan(&fake).unwrap();
     assert_eq!(
@@ -302,6 +325,7 @@ fn a_watermark_conflict_at_commit_releases_the_lease_for_the_next_tick() {
     fake.conflict_watermark.set(false);
     let next = tick(&fake).unwrap();
     assert!(!next.busy, "the next tick must not wait out the lease");
+    assert_eq!(next.busy_reason, None);
     assert_eq!(next.converted, 3);
     assert_eq!(next.shards_dispatched, 0, "finished shards are not re-run");
 }

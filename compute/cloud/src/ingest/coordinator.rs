@@ -20,8 +20,8 @@ use super::{
     storage::{Object, Store},
     summary, watermark_value,
     worker::{self, ObjectResult, ShardRequest, ShardResult, SHARD_MAX_OBJECTS},
-    Report, DELETEQ_PREFIX, LIST_PAGE, MAX_SWEPT, MAX_WINDOWS_PER_OBJECT, SWEEP_INTERVAL_S,
-    SWEEP_LISTS, SWEEP_S, TICK_RESERVE,
+    BusyReason, Report, DELETEQ_PREFIX, LIST_PAGE, MAX_SWEPT, MAX_WINDOWS_PER_OBJECT,
+    SWEEP_INTERVAL_S, SWEEP_LISTS, SWEEP_S, TICK_RESERVE,
 };
 use crate::{
     admin::{Record, Service},
@@ -59,7 +59,10 @@ const OBJECT_JSON_BYTES: usize = 256;
 const RESULT_JSON_BYTES: usize = 320;
 /// Room for fields a plan gains while it runs (`abandoning`, `sweep_after`, `sweep_next`).
 const PLAN_SLACK_BYTES: usize = 4096;
-pub const LEASE_S: u64 = 90;
+/// Plan lease duration: exceeds `DRAIN_AT + WORKER_LEASE_MARGIN_S` (62s) with 8s headroom for
+/// rounding, dispatch latency, and POP clock skew so healthy workers never hit
+/// `worker_lease_expired` before their stop deadline.
+pub const LEASE_S: u64 = 70;
 /// Lease a resumed plan takes when every shard already has a result: the commit happens in
 /// this execution, so a tick that dies here only needs to keep the next tick out briefly.
 pub const COMMIT_LEASE_S: u64 = 20;
@@ -91,6 +94,10 @@ const CLEANUP_TAIL: u32 = 5;
 /// Workers stop starting PUTs this long before their plan's lease expires, so an abandon (which
 /// waits for the lease) never races a late write.
 pub const WORKER_LEASE_MARGIN_S: u64 = 30;
+const _: () = assert!(
+    LEASE_S > DRAIN_AT.as_secs() + WORKER_LEASE_MARGIN_S,
+    "LEASE_S must exceed DRAIN_AT + WORKER_LEASE_MARGIN_S"
+);
 /// A raw object counts as a straggler only if FOS dated it this much after the LIST that passed
 /// its key returned, allowing for clock skew between Compute and FOS.
 pub const UPLOAD_SKEW_S: u64 = 30;
@@ -769,7 +776,7 @@ fn step<R: Runtime>(ctx: &mut Ctx<'_, '_, R>) -> Result<(), String> {
         !v.is_null() && v.as_u64() != Some(PLAN_VERSION) && v.as_u64() != Some(SEGMENT_PLAN_VERSION)
     }) {
         // Another release owns this plan; replacing it here would duplicate its rows.
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::PlanVersion);
         return Ok(());
     }
     let watermark = runtime.admin_get(&ctx.watermark_key)?;
@@ -864,7 +871,7 @@ fn commit_fields<R: Runtime>(ctx: &mut Ctx<'_, '_, R>, after: u32) -> Result<boo
     }
     let key = format!("svc:{}", ctx.store.service.service_id);
     let Some(record) = runtime.admin_get(&key)? else {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::ServiceMissing);
         return Ok(false);
     };
     let mut value = record.value;
@@ -872,7 +879,7 @@ fn commit_fields<R: Runtime>(ctx: &mut Ctx<'_, '_, R>, after: u32) -> Result<boo
     if current.pending_job_id.is_some()
         || convert::RequestSchema::for_service(&current).hash() != ctx.schema_hash
     {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::ServiceChanged);
         return Ok(false);
     }
     if !pending(&value["log_fields"]) {
@@ -899,7 +906,7 @@ fn commit_fields<R: Runtime>(ctx: &mut Ctx<'_, '_, R>, after: u32) -> Result<boo
         None => value["_audit_outbox"] = json!([audit]),
     }
     if !runtime.admin_cas(&key, Some(&record.generation), &value)? {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::CasConflict);
         return Ok(false);
     }
     Ok(true)
@@ -979,7 +986,7 @@ fn plan_new<R: Runtime>(
             watermark.map(|r| r.generation.as_str()),
             &value,
         )? {
-            ctx.report.busy = true;
+            ctx.report.mark_busy(BusyReason::CasConflict);
         }
         ctx.report.more_pending = true;
         return Ok(());
@@ -1185,7 +1192,7 @@ fn plan_new<R: Runtime>(
         &serde_json::to_value(&plan).map_err(|_| "ingest_encode")?,
     )?;
     if !saved {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::CasConflict);
         return Ok(());
     }
     dispatch(ctx, plan, watermark)
@@ -1275,7 +1282,7 @@ fn recent_candidates<R: Runtime>(
                     Some(&watermark.generation),
                     &updated,
                 )? {
-                    ctx.report.busy = true;
+                    ctx.report.mark_busy(BusyReason::CasConflict);
                 }
             }
             ctx.report.more_pending = false;
@@ -1319,7 +1326,7 @@ fn recent_candidates<R: Runtime>(
                 &updated,
             )?
         {
-            ctx.report.busy = true;
+            ctx.report.mark_busy(BusyReason::CasConflict);
         }
         ctx.report.more_pending = false;
         return Ok(None);
@@ -1436,7 +1443,7 @@ fn recent_candidates<R: Runtime>(
             .runtime()
             .admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)?
         {
-            ctx.report.busy = true;
+            ctx.report.mark_busy(BusyReason::CasConflict);
         }
         ctx.report.more_pending = more_pending;
         return Ok(None);
@@ -1663,7 +1670,7 @@ fn plan_backfill<R: Runtime>(
         &serde_json::to_value(&plan).map_err(|_| "ingest_encode")?,
     )?;
     if !saved {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::CasConflict);
         return Ok(());
     }
     let _ = runtime.admin_cas(
@@ -1807,7 +1814,7 @@ fn sweep<R: Runtime>(
         let mut updated = value.clone();
         updated["sweep"] = json!({"after": if complete { &cursor } else { &after }, "at": now});
         if !runtime.admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)? {
-            ctx.report.busy = true;
+            ctx.report.mark_busy(BusyReason::CasConflict);
         }
         return Ok(());
     }
@@ -1864,7 +1871,7 @@ fn sweep<R: Runtime>(
         &serde_json::to_value(&plan).map_err(|_| "ingest_encode")?,
     )?;
     if !saved {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::CasConflict);
         return Ok(());
     }
     for (key, size) in chosen {
@@ -1897,7 +1904,7 @@ fn resume<R: Runtime>(
     ctx.report.listed = plan.raw_keys.len() as u64;
     let now = runtime.now();
     if plan.lease_until > now {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::PlanLease);
         return Ok(());
     }
     plan.attempt += 1;
@@ -1921,7 +1928,7 @@ fn resume<R: Runtime>(
         &serde_json::to_value(&plan).map_err(|_| "ingest_encode")?,
     )?;
     if !saved {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::CasConflict);
         return Ok(());
     }
     ctx.report.more_pending = true;
@@ -1972,7 +1979,7 @@ fn save_fenced<R: Runtime>(
     if current.value["plan_id"].as_str() != Some(plan_id)
         || current.value["attempt"].as_u64() != Some(u64::from(attempt))
     {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::FenceLost);
         return Ok(false);
     }
     let saved = runtime.admin_cas(
@@ -1980,7 +1987,9 @@ fn save_fenced<R: Runtime>(
         Some(&current.generation),
         &serde_json::to_value(plan).map_err(|_| "ingest_encode")?,
     )?;
-    ctx.report.busy |= !saved;
+    if !saved {
+        ctx.report.mark_busy(BusyReason::CasConflict);
+    }
     Ok(saved)
 }
 
@@ -2519,6 +2528,7 @@ fn dispatch<R: Runtime>(
             Ok(reply) => reply,
             Err(error) => {
                 answered = false;
+                ctx.report.unanswered_shards += 1;
                 failure(ctx, &mut plan, id, &error);
                 continue;
             }
@@ -2860,7 +2870,7 @@ fn commit<R: Runtime>(
                 || stale_plan_read(record, &plan.plan_id, plan.attempt))
     });
     if !held {
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::FenceLost);
         return Ok(());
     }
     let held: Vec<Value> = objects
@@ -3009,7 +3019,7 @@ fn commit<R: Runtime>(
         // Lost or unknown. If the watermark names this plan, another tick (or this write after
         // all) committed it and owns the queue record; otherwise withdraw it. raw_delete never
         // consumes the record of an uncommitted plan, so leaving it when out of budget is safe.
-        ctx.report.busy = true;
+        ctx.report.mark_busy(BusyReason::CasConflict);
         if matches!(committed, Ok(false)) && (plan.attempt == 1 || plan.attempt.is_multiple_of(10))
         {
             write_log(
