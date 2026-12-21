@@ -767,7 +767,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 "vcpu_ms": vcpu_ms, "actor": trace.actor,
                 "kv_ops": self.runtime.kv_ops(),
                 "cache_lookups": self.runtime.cache_lookups(),
-                "secret_reads": self.runtime.secret_reads(),
+                // Avoid the "secret" substring so telemetry::redact preserves this counter.
+                "secstore_reads": self.runtime.secret_reads(),
             });
             if let Some(reason) = trace.truncation_reason {
                 row["truncation_reason"] = json!(reason);

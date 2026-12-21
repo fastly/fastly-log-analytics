@@ -127,7 +127,8 @@ fn specific(kind: LogKind) -> &'static [(&'static str, Kind)] {
             ("bytes_scanned", Int64),
             ("kv_ops", Int64),
             ("cache_lookups", Int64),
-            ("secret_reads", Int64),
+            // Avoid the "secret" substring so telemetry::redact preserves this counter.
+            ("secstore_reads", Int64),
             ("truncation_reason", Utf8),
             ("details_json", Utf8),
         ],

@@ -1299,6 +1299,12 @@ fn read_live_reports_cache_budget_bytes_limit_and_bucket_limit_reasons() {
     assert_eq!(page.truncation_reason, Some("bucket_limit"));
 }
 
+#[test]
+fn redact_preserves_secstore_reads_counter_but_drops_secret_reads() {
+    let cleaned = redact(json!({"kv_ops": 2, "secstore_reads": 3, "secret_reads": 3}));
+    assert_eq!(cleaned, json!({"kv_ops": 2, "secstore_reads": 3}));
+}
+
 fn sample(column: &crate::ingest::convert::Column) -> Value {
     use crate::ingest::convert::Kind;
     match column.kind {
