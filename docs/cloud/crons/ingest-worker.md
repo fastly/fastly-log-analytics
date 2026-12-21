@@ -4,7 +4,7 @@
 
 ## Purpose
 
-One Compute execution has 32 backend calls and 60 s. A single tick cannot read, convert and write a minute's worth of raw files. Each worker execution brings its own budget, so the coordinator fans a plan out over up to 8 worker calls (`ingest_fanout`, default 4, bounded by the coordinator's own call budget). With `ingest_relay` (default 4 for request ingest, 0 for RUM) each call can be a relay that reaches up to 16 shard workers.
+One Compute execution has 32 backend calls and 60 s. A single tick cannot read, convert and write a minute's worth of raw files. Each worker execution brings its own budget, so the coordinator fans a plan out over up to 8 worker calls (`ingest_fanout`, default 8, bounded by the coordinator's own call budget). With `ingest_relay` (default 4 for request ingest, 0 for RUM) each call can be a relay that reaches up to 16 shard workers.
 
 ## Why it exists
 

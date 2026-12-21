@@ -114,7 +114,7 @@ Limits, mirrored from `compute/cloud/src/ingest`:
 | Worker calls per tick | 8 | `coordinator.rs` `MAX_FANOUT`, bounded in practice by the 32-call budget |
 | Shards per relayed call | 0–16 (`ingest_relay`) | `worker.rs` `MAX_RELAY_SHARDS` |
 | Objects per shard | 22 | `worker.rs` `SHARD_MAX_OBJECTS` |
-| Compressed bytes per shard | 256 KiB | `coordinator.rs` `SHARD_MAX_ZSTD_BYTES` |
+| Compressed bytes per shard | 512 KiB | `coordinator.rs` `SHARD_MAX_ZSTD_BYTES` |
 | Decompressed bytes per shard / max segment | 24 MiB | `mod.rs` `MAX_BATCH_DECOMPRESSED_BYTES` / `worker.rs` `MAX_SEGMENT_BYTES` |
 | Default segment target | 1.5 MiB | `coordinator.rs` `DEFAULT_SEGMENT_BYTES` (configurable `64 KiB`–`24 MiB` via `ingest_segment_kib`) |
 | Compressed bytes one segment reads | 24 MiB | `mod.rs` `SEGMENT_READ_LIMIT` |
