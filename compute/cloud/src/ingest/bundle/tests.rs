@@ -4808,7 +4808,7 @@ fn tree_fold_matches_direct_merge_resumes_and_cleans_sub_bundles() {
     let rt = MockRt {
         objects: RefCell::new(objs),
         fetched: RefCell::new(Vec::new()),
-        // Only enough calls for ~1 L0 chunk on turn 1 so we verify mid-tree resume.
+        // Check the test also handles exact single-chunk call budget (16 GETs + 1 PUT = 17, 3 spare).
         remaining: Cell::new(SUB_CHUNK as u32 + 4),
     };
     let store = Store {

@@ -476,7 +476,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     && (self.stop()
                         || self.memory_stop()
                         || self.vcpu_seen >= WRITE_VCPU_STOP_MS
-                        || !self.room(write_reserve + 1))
+                        || !self.room(write_reserve + 4))
                 {
                     self.report.more_pending = true;
                     return Ok(Step::Pending);
