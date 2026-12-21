@@ -1887,7 +1887,9 @@ impl Acc {
             }
             for slice in pivot.values.values_mut() {
                 for acc in slice.fields.values_mut() {
-                    if retain_top(&mut acc.values, summary::TOP_K, |n| *n) {
+                    // Cap partial slice_fields at HOUR_TOP_K (500, matching Hour/Day output) to
+                    // avoid 4x partial bloat across every (pivot_value, field) pair.
+                    if retain_top(&mut acc.values, super::keys::HOUR_TOP_K, |n| *n) {
                         acc.truncated = true;
                     }
                 }
