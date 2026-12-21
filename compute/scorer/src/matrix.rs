@@ -50,13 +50,17 @@ const FSM1_MAGIC: &[u8; 4] = b"FSM1";
 const MATRIX_CACHE_PREFIX: &str = "fla:scorer:matrix:v1";
 #[cfg(target_arch = "wasm32")]
 const MATRIX_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-const MAX_MATRIX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MATRIX_BYTES: usize = 25 * 1024 * 1024;
 
-fn read_matrix_bounded(mut stream: impl std::io::Read) -> Option<Vec<u8>> {
+fn read_matrix_bounded(stream: impl std::io::Read) -> Option<Vec<u8>> {
+    read_matrix_bounded_with_limit(stream, MAX_MATRIX_BYTES)
+}
+
+fn read_matrix_bounded_with_limit(mut stream: impl std::io::Read, limit: usize) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let remaining = MAX_MATRIX_BYTES - body.len();
+        let remaining = limit - body.len();
         let read_limit = buf.len().min(remaining + 1);
         let n = match stream.read(&mut buf[..read_limit]) {
             Ok(0) => return Some(body),
@@ -72,7 +76,7 @@ fn read_matrix_bounded(mut stream: impl std::io::Read) -> Option<Vec<u8>> {
                 .capacity()
                 .saturating_mul(2)
                 .max(body.len() + n)
-                .min(MAX_MATRIX_BYTES);
+                .min(limit);
             body.try_reserve_exact(cap - body.len()).ok()?;
         }
         body.extend_from_slice(&buf[..n]);
@@ -406,7 +410,13 @@ fn fetch_matrix_from_kv() -> (Vec<u8>, bool) {
             Ok(mut resp) => {
                 return match read_matrix_bounded(resp.take_body()) {
                     Some(body) => (body, true),
-                    None => (Vec::new(), false),
+                    None => {
+                        eprintln!(
+                            "[scoring/dbg] [ERROR] Matrix '{}' exceeded {} bytes or failed to read from KVStore",
+                            MATRIX_KEY, MAX_MATRIX_BYTES
+                        );
+                        (Vec::new(), false)
+                    }
                 };
             }
             Err(KVStoreError::ItemNotFound) => {
@@ -896,12 +906,14 @@ mod tests {
 
     #[test]
     fn read_matrix_bounded_rejects_oversized_body_and_caps_capacity() {
-        let exact = vec![b'x'; MAX_MATRIX_BYTES];
-        let out = read_matrix_bounded(&exact[..]).unwrap();
-        assert_eq!(out.len(), MAX_MATRIX_BYTES);
-        assert!(out.capacity() <= MAX_MATRIX_BYTES);
+        assert_eq!(MAX_MATRIX_BYTES, 25 * 1024 * 1024);
+        let limit = 20_000;
+        let exact = vec![b'x'; limit];
+        let out = read_matrix_bounded_with_limit(&exact[..], limit).unwrap();
+        assert_eq!(out.len(), limit);
+        assert!(out.capacity() <= limit);
 
-        let over = vec![b'x'; MAX_MATRIX_BYTES + 1];
-        assert!(read_matrix_bounded(&over[..]).is_none());
+        let over = vec![b'x'; limit + 1];
+        assert!(read_matrix_bounded_with_limit(&over[..], limit).is_none());
     }
 }
