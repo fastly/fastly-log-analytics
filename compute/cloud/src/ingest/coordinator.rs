@@ -40,7 +40,7 @@ pub const PLAN_VERSION: u64 = 2;
 /// A plan with segment shards; releases without segments see it as another release's plan.
 pub const SEGMENT_PLAN_VERSION: u64 = 3;
 /// Default decompressed bytes per segment (config `ingest_segment_kib`).
-pub const DEFAULT_SEGMENT_BYTES: u64 = 1536 * 1024;
+pub const DEFAULT_SEGMENT_BYTES: u64 = 6144 * 1024;
 pub(super) const MIN_SEGMENT_BYTES: u64 = 64 * 1024;
 const RECOVERY_SEGMENT_BYTES: u64 = 1024 * 1024;
 /// Assumed gzip/zstd ratio of NDJSON logs when pre-cutting an object by its compressed size. A
