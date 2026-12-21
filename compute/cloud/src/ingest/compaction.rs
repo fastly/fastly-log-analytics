@@ -50,9 +50,9 @@ pub const DELETE_GRACE_S: u64 = 660;
 pub const PART_BYTES: usize = 8 * 1024 * 1024;
 /// Larger windows are left alone; this bounds the bytes held at once.
 pub const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
-/// Caps live worker compact output so browser whole-file reads stay fast (< 1.5 s in parallel)
-/// while remaining well above 1 MiB.
-pub const MAX_COMPACT_BYTES: u64 = 3 * 1024 * 1024;
+/// Caps live worker compact output at the single-PUT part boundary (8 MiB) so busy days stay
+/// bounded in file count without multipart overhead.
+pub const MAX_COMPACT_BYTES: u64 = PART_BYTES as u64;
 /// Caps closed day-level Parquet compact output to bound single-execution source reads.
 pub const MAX_DAY_COMPACT_BYTES: u64 = PART_BYTES as u64;
 /// Keeps a compact's sources within the `/api/file` key limit (`api::MAX_KEY_BYTES`).
