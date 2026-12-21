@@ -235,6 +235,30 @@ pub const LIST_PAGE: usize = 200;
 /// Backend calls left for the tick's own bookkeeping (cron state, manual manifest).
 pub const TICK_RESERVE: u32 = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BusyReason {
+    PlanLease,
+    PlanVersion,
+    ServiceMissing,
+    ServiceChanged,
+    FenceLost,
+    CasConflict,
+}
+
+impl BusyReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PlanLease => "plan_lease",
+            Self::PlanVersion => "plan_version",
+            Self::ServiceMissing => "service_missing",
+            Self::ServiceChanged => "service_changed",
+            Self::FenceLost => "fence_lost",
+            Self::CasConflict => "cas_conflict",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub listed: u64,
@@ -247,6 +271,8 @@ pub struct Report {
     pub files: Vec<String>,
     pub resumed: bool,
     pub busy: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_reason: Option<BusyReason>,
     pub more_pending: bool,
     /// Raw objects known to be unconverted remain (a plan in flight, listed candidates not yet
     /// dispatched, or further listing pages). Unlike `more_pending`, scans and sweeps never set it.
@@ -266,6 +292,8 @@ pub struct Report {
     /// Shards dispatched to workers this tick and how many of them answered.
     pub shards_dispatched: u32,
     pub shards_done: u32,
+    /// Shards dispatched to workers this tick whose reply failed or never arrived.
+    pub unanswered_shards: u32,
     /// Peer executions relays started for this tick; a relay whose reply was lost counts its
     /// whole group.
     pub relayed_worker_requests: u32,
@@ -276,6 +304,13 @@ pub struct Report {
     /// Deferred delete-queue record `(key, value)` when `coordinator::Options::defer_deleteq` is set.
     #[serde(skip)]
     pub pending_deleteq: Option<(String, Value)>,
+}
+
+impl Report {
+    pub fn mark_busy(&mut self, reason: BusyReason) {
+        self.busy = true;
+        self.busy_reason.get_or_insert(reason);
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]

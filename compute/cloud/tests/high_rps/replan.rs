@@ -377,7 +377,7 @@ fn segmented_backlog_recovers_within_settle_without_relearning_the_worker_limit(
             "still pending after 480 s ({busy} busy ticks)"
         );
         if minute == BASE {
-            assert_eq!(busy, 14, "one 90 s lease between six-second turns");
+            assert_eq!(busy, 11, "one 70 s lease between six-second turns");
         } else {
             assert_eq!(busy, 0, "the next file hit the same worker limit");
         }
