@@ -504,11 +504,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     } else {
                         self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS
                     };
-                    if self.stop()
-                        || self.memory_stop()
-                        || over_vcpu
-                        || !self.room(write_reserve + 1)
-                    {
+                    let over_mem = if min_two {
+                        self.store
+                            .runtime
+                            .linear_memory_high_water_bytes()
+                            .is_some_and(|b| b >= 104 * 1024 * 1024)
+                    } else {
+                        self.memory_stop()
+                    };
+                    if self.stop() || over_mem || over_vcpu || !self.room(write_reserve + 1) {
+                        if over_mem && self.report.stopped.is_none() {
+                            self.report.stopped = Some("heap");
+                        }
                         break;
                     }
                 } else if wrote_any
