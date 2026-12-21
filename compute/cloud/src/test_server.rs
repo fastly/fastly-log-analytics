@@ -435,11 +435,15 @@ fn to_response(response: Response) -> tiny_http::ResponseBox {
             headers.push(header);
         }
     }
-    let length = response.body.len();
+    let body: std::borrow::Cow<'static, [u8]> = match response.static_body {
+        Some(body) => std::borrow::Cow::Borrowed(body),
+        None => std::borrow::Cow::Owned(response.body),
+    };
+    let length = body.len();
     tiny_http::Response::new(
         tiny_http::StatusCode(response.status),
         headers,
-        std::io::Cursor::new(response.body),
+        std::io::Cursor::new(body),
         Some(length),
         None,
     )
@@ -477,3 +481,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::to_response;
+    use fastly_log_analytics::http::Response;
+    use std::io::Read;
+
+    #[test]
+    fn to_response_preserves_static_and_owned_bodies() {
+        const HTML: &[u8] = b"<script src=\"/_next/static/chunks/app.js\"></script>";
+        let static_resp =
+            to_response(Response::static_bytes(200, HTML).header("content-type", "text/html"));
+        assert_eq!(static_resp.data_length(), Some(HTML.len()));
+        let mut static_bytes = Vec::new();
+        static_resp
+            .into_reader()
+            .read_to_end(&mut static_bytes)
+            .unwrap();
+        assert_eq!(static_bytes, HTML);
+
+        let owned = br#"{"ok":true}"#;
+        let owned_resp = to_response(
+            Response::new(200, owned.to_vec()).header("content-type", "application/json"),
+        );
+        assert_eq!(owned_resp.data_length(), Some(owned.len()));
+        let mut owned_bytes = Vec::new();
+        owned_resp
+            .into_reader()
+            .read_to_end(&mut owned_bytes)
+            .unwrap();
+        assert_eq!(owned_bytes, owned);
+    }
+}
