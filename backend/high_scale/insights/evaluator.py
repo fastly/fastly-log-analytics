@@ -756,7 +756,15 @@ def _evaluate(
         query_params = params
         source: Literal["fact", "mixed"] = "fact"
         if shape and span:
-            sql = rollup_base_sql(detection, definition.id, shape)
+            row_sampled_rollup_ids = {"error_spikes", "new_probe_urls"}
+            sql = rollup_base_sql(
+                detection,
+                definition.id,
+                shape,
+                row_sample_stride=row_sample_stride if definition.id in row_sampled_rollup_ids else 1,
+                window_start=window_start,
+                window_end=now,
+            )
             query_params = {**params, "rollup_start": span[0], "rollup_end": span[1]}
             source = "mixed"
         else:
@@ -768,6 +776,9 @@ def _evaluate(
                 "shield_path_degradation",
                 "crawler_disparity",
                 "low_and_slow",
+                "error_spikes",
+                "new_probe_urls",
+                "origin_ip_failure",
             }
             sql = _base_sql(
                 detection,
@@ -859,6 +870,7 @@ def _evaluate(
                 ("window_hours", window_hours),
                 ("window_start", window_start),
                 ("window_end", now),
+                ("row_sample_stride", row_sample_stride),
             ):
                 if kw_name in cand_params_sig:
                     cand_kwargs[kw_name] = kw_val

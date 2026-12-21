@@ -390,9 +390,11 @@ def _error_spike(
     min_b: int = 10,
     multiplier: int = 2,
     pre_filtered: bool = False,
+    scale_window: bool = False,
 ) -> str:
     grp = group_by or select_col
     key_expr = f"({grp})" if "," in grp else grp
+    w_scale = "__W_SCALE__" if scale_window else ""
     where = (
         ""
         if pre_filtered
@@ -404,7 +406,7 @@ def _error_spike(
     return _base_group_sql(
         f"{select_col}, countIf(is_w AND status >= {status_min}) * 1.0 / nullIf(countIf(is_w), 0) AS w_rate, "
         f"countIf(is_b AND status >= {status_min}) * 1.0 / nullIf(countIf(is_b), 0) AS b_rate, "
-        f"countIf(is_w AND status >= {status_min}) AS w_errors, countIf(is_w) AS w_total, countIf(is_b) AS b_total",
+        f"countIf(is_w AND status >= {status_min}){w_scale} AS w_errors, countIf(is_w){w_scale} AS w_total, countIf(is_b) AS b_total",
         grp,
         where=where,
         having=f"w_total >= {min_w} AND w_rate >= {min_rate} AND (b_total < {min_b} OR w_rate >= b_rate * {multiplier} + 0.05)",
@@ -624,13 +626,17 @@ _SHIELD_IN_WINDOW = (
 
 
 DETECTIONS: dict[str, Detection] = {
-    "error_spikes": Detection(("url", "status"), _error_spike("url", pre_filtered=True)),
+    "error_spikes": Detection(
+        ("url", "status"),
+        _error_spike("url", pre_filtered=True, scale_window=True),
+        window_sampled=True,
+    ),
     "new_country_traffic": Detection(("country",), _new_traffic("country", 3, where="country != ''")),
     "ua_monoculture": Detection(("ua",), _share_spike("ua", "0.25")),
     "new_probe_urls": Detection(
         ("url", "status"),
         _base_group_sql(
-            "url, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt, avgIf(if(status >= 400, 1.0, 0.0), is_w) * 100 AS w_error_pct",
+            "url, countIf(is_w)__W_SCALE__ AS w_cnt, countIf(is_b) AS b_cnt, avgIf(if(status >= 400, 1.0, 0.0), is_w) * 100 AS w_error_pct",
             "url",
             where="url != ''",
             having="w_cnt > 0 AND b_cnt = 0",
@@ -639,6 +645,7 @@ DETECTIONS: dict[str, Detection] = {
         ),
         row_filter="match(url, {probe_regex:String})",
         prewhere=_PROBE_PREWHERE,
+        window_sampled=True,
     ),
     "proxy_surge": Detection(
         ("p_type",),
@@ -737,12 +744,13 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "origin_ip_failure": Detection(
         ("oip", "ost"),
-        """ , stats AS (SELECT oip, count() AS requests, round(countIf(ost >= 500) * 100.0 / nullIf(count(), 0), 1) AS error_pct,
+        """ , stats AS (SELECT oip, count()__W_SCALE__ AS requests, round(countIf(ost >= 500) * 100.0 / nullIf(count(), 0), 1) AS error_pct,
             quantileExactInclusive(0.5)(round(countIf(ost >= 500) * 100.0 / nullIf(count(), 0), 1)) OVER () AS median_rate
             FROM base GROUP BY oip HAVING requests >= 10)
     SELECT s.oip, s.requests, s.error_pct, s.median_rate FROM stats s WHERE s.error_pct > s.median_rate * 3 AND s.error_pct > 5 ORDER BY s.error_pct DESC """,
         row_filter="oip != '' AND ost IS NOT NULL",
         window_only=True,
+        window_sampled=True,
     ),
     "content_discovery": Detection(
         ("ip", "url", "status"),
@@ -1154,7 +1162,7 @@ def _base_sql(
             f"probe_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {detection.prewhere} "
             f"WHERE {scope} AND event_timestamp >= {lower} "
             "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND url != ''{row_filter} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND url != ''{row_filter} "
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )

@@ -20,7 +20,7 @@ from backend.high_scale._common import pk_range_or_expr, visible_fact_clauses
 from backend.high_scale.sampling import clickhouse_sample_weight_sql
 from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour
 
-from .sql_queries import COLUMNS, Detection
+from .sql_queries import COLUMNS, Detection, build_pk_time_sample_clause
 
 ROLLUP_BASE_TABLE = "request_insight_hourly_v2"
 ROLLUP_TABLE = "request_insight_hourly_v2_effective"
@@ -209,15 +209,45 @@ def _rollup_hour_sample_clause_and_weight(
     return clause, weight
 
 
-def rollup_base_sql(detection: Detection, insight_id: str, shape: str) -> str:
+def rollup_base_sql(
+    detection: Detection,
+    insight_id: str,
+    shape: str,
+    *,
+    row_sample_stride: int = 1,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+) -> str:
     """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup.
 
-    Neither branch samples: the raw-only query reads every row, so any sampling here would make
-    the cards depend on how much of the baseline the rollup happens to cover.
+    Baselines are never sampled so results do not depend on rollup coverage. When
+    ``row_sample_stride > 1`` is passed for ``error_spikes`` or ``new_probe_urls``, only the
+    window portion is granule-sampled and weighted identically in ``raw``.
     """
     if problems := rollup_problems(detection, shape):
         raise ValueError(f"{insight_id} cannot use the {shape} rollup: {'; '.join(problems)}")
     is_probe_urls = insight_id == "new_probe_urls"
+    w_stride = max(1, row_sample_stride) if insight_id in ("error_spikes", "new_probe_urls") else 1
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    w_time_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=False,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
     raw_projection = ", ".join(f"{COLUMNS[c]} AS {c}" for c in detection.columns)
     rollup_projection = ", ".join(
         "CAST(NULL, 'Nullable(Int32)') AS status"
@@ -229,14 +259,19 @@ def rollup_base_sql(detection: Detection, insight_id: str, shape: str) -> str:
     rollup_filter = f" AND ({_to_rollup(detection.prewhere)})" if detection.prewhere else ""
     scope = " AND ".join(visible_fact_clauses("request"))
     raw_prewhere = f" PREWHERE {detection.prewhere}" if detection.prewhere else ""
-    raw_weight = f"{clickhouse_sample_weight_sql()} AS n"
+    base_weight = clickhouse_sample_weight_sql()
+    raw_weight = (
+        f"if(event_timestamp >= {{window_start:DateTime64(3)}}, toFloat64({w_stride}), toFloat64(1)) * ({base_weight}) AS n"
+        if w_stride > 1
+        else f"{base_weight} AS n"
+    )
     probe_cte = ""
     if is_probe_urls:
         probe_cte = (
             f"probe_w_urls AS (SELECT DISTINCT url FROM request_facts{raw_prewhere} "
             f"WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
             "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{row_filter} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter} "
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )
@@ -247,7 +282,7 @@ def rollup_base_sql(detection: Detection, insight_id: str, shape: str) -> str:
         probe_cte = (
             f"err_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {COLUMNS['status']} >= 500 "
             f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            "AND event_timestamp < {window_end:DateTime64(3)}), "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
         )
         probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
     else:
@@ -257,7 +292,7 @@ def rollup_base_sql(detection: Detection, insight_id: str, shape: str) -> str:
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
         f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
         f"FROM request_facts{raw_prewhere} WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{row_filter} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter} "
         "AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
         f"{probe_filter}"
     )
@@ -268,7 +303,8 @@ def rollup_base_sql(detection: Detection, insight_id: str, shape: str) -> str:
         f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}"
     )
     return (
-        f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw} UNION ALL {rollup}) {count_to_sum(detection.sql)}"
+        f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw} UNION ALL {rollup}) "
+        f"{count_to_sum(detection.sql).replace('__W_SCALE__', '')}"
     )
 
 
