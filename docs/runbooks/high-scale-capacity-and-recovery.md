@@ -145,6 +145,19 @@ vitals.
 
 ## RC2 measurements
 
+### Latest RC2 measurements
+
+- **High-Scale (Kubernetes, 12 workers, single 8-vCPU / 16 GiB ClickHouse pod, 8 GiB / 6-thread backend):**
+  - **Live (`p=10s`):** **973 RPS** clean pass (0 missing, 0 duplicates). Earlier hybrid run passed at **245 live RPS + 9,749 synthetic rows/s**.
+  - **Seeded (`p=10s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, drain `2.51s`, lag `121.2s`, `100/100` under-load pages `≤ 13.97s`, `/insights` cold run `2.16s`, `/query` cold 1h `1.98s`).
+  - **Seeded (`p=60s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, `100/100` under-load pages `≤ 10.69s`).
+  - The load-generator FOS uploader sustained `~19.7k rows/s` during those 12M-row runs (`~608s` write window), so higher sustained rates require a cloud-side or in-cluster generator.
+- **Cloud (Compute, `ingest_fanout=8`, `ingest_relay=4`, `DEFAULT_SEGMENT_BYTES=6 MiB`):**
+  - **Live:** **2,500 target RPS** (`285,127 / 285,127` matched, lag `259.7s`, `summary_bundle` peak `588 ms / 72 MiB`); clean pass at **252 live RPS**; **498 live RPS** pass with warning.
+  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **819.2 rows/s sustained** (720k rows drained in `879.0s`, `raw_waiting=0`, `max_vcpu 125 ms / 52 MiB`, `summary_bundle max 170 ms / 72 MiB`); reached **2,266 rows/s burst** when uncontended by `busy` plan leases.
+
+### Earlier RC2 measurements (`8b3fa623e`)
+
 These 10-minute tests used one Kubernetes deployment at revision `8b3fa623e`. The logging period was 10 seconds. The live stream went through Fastly. The synthetic stream wrote compressed request logs directly to object storage, with staggered flushes from 54 simulated POPs. We reconciled the two sets of request IDs separately. Only live traffic generated RUM.
 
 | Component | Replicas | Configured CPU / memory per replica | Peak observed CPU / memory per pod at the 10k target |

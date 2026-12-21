@@ -115,7 +115,7 @@ There are no direct public endpoints. The stage runs from `/_tick` or from the a
 - `GET /api/sync-status` (admin) reports the `earliest_log_at`/`latest_log_at` extents and the tick times. Its v3-shaped ingestion fields (`active_run`, `latest_ingested_file_at`) are always `null`.
 - Config `ingest_fanout` (1–8, default 8) caps the worker width.
 - Config `ingest_relay` (0–16, default 4 for request ingest, 0 for RUM) sends up to that many shards through each worker call as a relay; 0 or 1 dispatches directly.
-- Config `ingest_segment_kib` (64–24576, default 1536) sets the decompressed segment size for request ingest (1.5 MiB default, 24 MiB max). RUM is never segmented.
+- Config `ingest_segment_kib` (64–24576, default 6144) sets the decompressed segment size for request ingest (6 MiB default, 24 MiB max). RUM is never segmented.
 
 ## Telemetry
 

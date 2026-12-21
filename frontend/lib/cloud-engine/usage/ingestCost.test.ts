@@ -167,7 +167,7 @@ describe("high-RPS ingest costs", () => {
     expect(feature(small, "multipart")).toBeUndefined();
   });
 
-  it("prices all 25 shards per file even when the daily volume exceeds capacity", () => {
+  it("prices all 7 shards per file even when the daily volume exceeds capacity", () => {
     const inputs = atRps(100_000);
     const { ingest } = estimateMonthly(
       inputs,
@@ -176,8 +176,8 @@ describe("high-RPS ingest costs", () => {
       DEFAULT_COMPACTION,
       { relay: 16 },
     );
-    expect(ingest.segmentsPerFile).toBe(25);
-    expect(ingest.relayRequestsPerDay).toBeCloseTo(2 * rawFilesPerDay(inputs));
+    expect(ingest.segmentsPerFile).toBe(7);
+    expect(ingest.relayRequestsPerDay).toBeCloseTo(0.5 * rawFilesPerDay(inputs));
   });
 
   it("adds a relay execution per group of relayed shards only when relaying", () => {

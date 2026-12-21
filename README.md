@@ -55,9 +55,9 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
 
 | Deployment Topology | Throughput and constraints | Analytical & Control Plane | Ingest Topology | Best For |
 |---|---|---|---|---|
-| **Cloud edition** | **Serverless zero-origin analytics (1 monitored service per install)** *(32 backend calls per execution; 50 ms documented Fastly vCPU allowance with per-path runtime stops of 40 ms compaction / 320–600 ms bundles / 800 ms ingest)* | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
+| **Cloud edition** | **Serverless zero-origin analytics (1 monitored service per install)** *(32 backend calls per execution; 50 ms documented Fastly vCPU allowance with per-path runtime stops of 40 ms compaction / 320–600 ms bundles / 800 ms ingest; see [measured capacity](#measured-capacity))* | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
 | **Single-Host Docker Compose** | Not benchmarked in the RC2 ladder | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
-| **Multi-Pod Kubernetes (Helm)** | 973 live RPS tested; separate [mixed ingestion tests](#measured-capacity) added synthetic rows directly to storage | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
+| **Multi-Pod Kubernetes (Helm)** | 973 live RPS clean pass (`p=10s`); 100,000 target rows/s seeded pass (`12,000,000 / 12,000,000` rows, ~19.7k rows/s uploader-limited write rate); see [measured capacity](#measured-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
 
 > [!NOTE]
 > **Requests per second at your VCL service:**
@@ -69,7 +69,18 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
 
 ### Measured capacity
 
-**RC2:** At 498 live RPS for 10 minutes, Cloud matched all 296,611 requests and 10,726 RUM beacons. Ingest lag reached 385 seconds, and the warm six-hour Insights view failed its readiness check. Don't size for continuous 500 RPS on that result. At 973 live RPS, High-Scale completed all 200 page checks, but one request never reached raw storage. The next live stage hit transport errors before reaching 2,500 RPS.
+**Latest RC2 measurements:**
+
+- **High-Scale (Kubernetes, 12 workers, single 8-vCPU / 16 GiB ClickHouse pod, 8 GiB / 6-thread backend):**
+  - **Live:** **973 RPS** clean pass (`p=10s`, 0 missing, 0 duplicates). Earlier hybrid run passed at **245 live RPS + 9,749 synthetic rows/s**.
+  - **Seeded (`p=10s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, drain `2.51s`, lag `121.2s`, `100/100` under-load pages `≤ 13.97s`, `/insights` cold run `2.16s`, `/query` cold 1h `1.98s`).
+  - **Seeded (`p=60s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, `100/100` under-load pages `≤ 10.69s`).
+  - During both 12M-row seeded runs, the load-generator FOS uploader sustained `~19.7k rows/s` (`~608s` write window); higher sustained rates require a cloud-side or in-cluster generator.
+- **Cloud (Compute, `ingest_fanout=8`, `ingest_relay=4`, `DEFAULT_SEGMENT_BYTES=6 MiB`):**
+  - **Live:** **2,500 target RPS** (`285,127 / 285,127` matched, lag `259.7s`, `summary_bundle` peak `588 ms / 72 MiB`); clean pass at **252 live RPS**; **498 live RPS** passed with warning.
+  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **819.2 rows/s sustained** (720k rows drained in `879.0s`, `raw_waiting=0`, `max_vcpu 125 ms / 52 MiB`, `summary_bundle max 170 ms / 72 MiB`); reached **2,266 rows/s burst** when uncontended by `busy` plan leases.
+
+**Earlier RC2 measurements (`8b3fa623e`):** At 498 live RPS for 10 minutes, Cloud matched all 296,611 requests and 10,726 RUM beacons. Ingest lag reached 385 seconds, and the warm six-hour Insights view failed its readiness check. Don't size for continuous 500 RPS on that result. At 973 live RPS, High-Scale completed all 200 page checks, but one request never reached raw storage. The next live stage hit transport errors before reaching 2,500 RPS.
 
 With 12 workers, High-Scale also passed a 10-minute test at **245 live RPS plus 9,749 synthetic request rows/s**. Page p95 was 5.37 seconds. At the 15,000 combined target, all request IDs matched but the browser completed only 132 of 200 checks. These are short tests, not sustained capacity ratings. See the [RC2 measurements and resource limits](docs/runbooks/high-scale-capacity-and-recovery.md#rc2-measurements).
 

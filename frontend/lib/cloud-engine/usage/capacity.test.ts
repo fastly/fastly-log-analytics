@@ -17,11 +17,11 @@ const atRps = (rps: number, overrides: Partial<EstimateInputs> = {}) => ({
 
 describe("ingestCapacity", () => {
   it("models one default segment, whole-object packing and the plan size cap", () => {
-    expect(ingestShape(192 * 1024, 1, 1).segments).toBe(1);
-    expect(ingestShape(192 * 1024 + 1, 1, 1).segments).toBe(2);
+    expect(ingestShape(768 * 1024, 1, 1).segments).toBe(1);
+    expect(ingestShape(768 * 1024 + 1, 1, 1).segments).toBe(2);
     expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(2);
-    expect(ingestShape(2_013_265, 1, 1).segments).toBe(11);
-    expect(ingestShape(16 * 1024 * 1024, 1, 1).segments).toBe(30);
+    expect(ingestShape(2_013_265, 1, 1).segments).toBe(3);
+    expect(ingestShape(24 * 1024 * 1024, 1, 1).segments).toBe(30);
   });
 
   it("fits the default small service well inside the direct envelope", () => {
@@ -61,8 +61,8 @@ describe("ingestCapacity", () => {
     expect(relayed.status).not.toBe("unsupported");
     expect(relayed.throughputRps).toBeGreaterThan(8_000);
     expect(relayed.throughputRps).toBeLessThan(100_000);
-    expect(relayed.segmentsPerObject).toBe(2);
-    expect(relayed.shardsPerTick).toBe(30);
+    expect(relayed.segmentsPerObject).toBe(1);
+    expect(relayed.shardsPerTick).toBe(31);
   });
 
   it("dispatches no more shards a tick than a plan within the KV read limit holds", () => {
@@ -131,7 +131,7 @@ describe("ingestCapacity", () => {
     expect(capacity.objectRawBytes).toBeGreaterThan(
       INGEST_LIMITS.shardDecompressedBytes,
     );
-    expect(capacity.segmentsPerObject).toBe(30);
+    expect(capacity.segmentsPerObject).toBe(17);
   });
 
   it("reports no load as idle", () => {
