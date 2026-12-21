@@ -1179,10 +1179,14 @@ def _build_ip_outlier_candidates(
     present: set[str],
     rollup_span: tuple[datetime, datetime] | None,
     filter_clause: str,
+    row_sample_stride: int = 1,
 ) -> str:
+    stride = max(1, row_sample_stride)
+    ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
     ip_out_win_from = _window_from(
         filter_clause=filter_clause,
         row_filter="client_ip != '' AND (custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '')",
+        prewhere_clause=ip_hash_pre,
     )
     return (
         f"/* insight:batch_ip_outlier_candidates */ SELECT client_ip AS k {ip_out_win_from} "
@@ -1205,12 +1209,15 @@ def _build_ip_outlier(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     proj = [
         ("ip", COLUMNS["ip"]),
         ("req_header_bytes", COLUMNS["req_header_bytes"]),
         ("conn_requests", COLUMNS["conn_requests"]),
     ]
+    stride = max(1, row_sample_stride)
+    ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
     ip_cands = candidates.get("ip") if candidates is not None else None
     prewhere_clause = (
         _candidate_in_clause("client_ip", ip_cands, "cand_ip", candidate_params)
@@ -1226,6 +1233,7 @@ def _build_ip_outlier(
         ip_out_win_from = _window_from(
             filter_clause=filter_clause,
             row_filter="client_ip != '' AND (custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '')",
+            prewhere_clause=ip_hash_pre,
         )
         win_ips = (
             f"SELECT client_ip {ip_out_win_from} "
@@ -1237,6 +1245,7 @@ def _build_ip_outlier(
             "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
             "(req_header_bytes > 0 OR conn_requests > 0)"
         )
+        prewhere_clause = ip_hash_pre
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     w_stride = _window_sample_stride(window_hours)
@@ -1406,9 +1415,14 @@ def _build_ip_abuse_candidates(
     window_hours: float = 0.0,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> str:
     w_stride = _window_sample_stride(window_hours)
+    stride = max(1, row_sample_stride)
     lowcard_pre = _ip_abuse_lowcard_prewhere(active)
+    if stride > 1:
+        ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0"
+        lowcard_pre = f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre
     prefilter = _ip_abuse_materialized_prefilter(active)
     row_filter = f"client_ip != '' AND ({prefilter})" if prefilter else "client_ip != ''"
     ip_abuse_win_from = _window_from(
@@ -1480,7 +1494,10 @@ def _build_ip_abuse(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    stride = max(1, row_sample_stride)
+    ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
     ip_cands = candidates.get("ip") if candidates is not None else None
     prewhere_clause = (
         _candidate_in_clause("client_ip", ip_cands, "cand_ip", candidate_params)
@@ -1597,6 +1614,8 @@ def _build_ip_abuse(
         )
     else:
         lowcard_pre = _ip_abuse_lowcard_prewhere(eff_active)
+        if ip_hash_pre:
+            lowcard_pre = f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre
         prefilter = _ip_abuse_materialized_prefilter(eff_active)
         fallback_filter = f"client_ip != '' AND ({prefilter})" if prefilter else "client_ip != ''"
         ip_abuse_win_from = _window_from(
@@ -1604,6 +1623,7 @@ def _build_ip_abuse(
         )
         win_ips = f"SELECT client_ip {ip_abuse_win_from} GROUP BY client_ip HAVING {' OR '.join(pre_having)}"
         row_filter = f"client_ip != '' AND client_ip IN ({win_ips})"
+        prewhere_clause = ip_hash_pre
     cte, source = _base_cte(
         "ip_abuse",
         proj,
@@ -1941,8 +1961,9 @@ def _build_network_asn_candidates(
     window_hours: float = 0.0,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> str:
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_count = f"count() * {w_stride}" if w_stride > 1 else "count()"
     metro_col = COLUMNS["metro"]
     branches: list[str] = []
@@ -2083,6 +2104,7 @@ def _build_network_asn(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     proj: list[tuple[str, str]] = []
     sets: list[str] = []
@@ -2114,7 +2136,7 @@ def _build_network_asn(
 
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     win_count = f"count() * {w_stride}" if w_stride > 1 else "count()"
 
@@ -2422,17 +2444,21 @@ def _build_fingerprint_spread_candidates(
     window_hours: float = 0.0,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> str:
     fp = _fp_col(present) or "ja4"
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
     has_cipher = "cipher_spread" in active
     w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
+    stride = max(1, row_sample_stride)
     branches: list[str] = []
     if has_fp:
         fp_col = COLUMNS[fp]
+        fp_hash_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else ""
         fp_win_from = _window_from(
             filter_clause=filter_clause,
             row_filter=f"{fp_col} != '' AND client_ip != ''",
+            prewhere_clause=fp_hash_pre,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
@@ -2443,9 +2469,11 @@ def _build_fingerprint_spread_candidates(
         )
     if has_cipher:
         cipher_col = COLUMNS["tls_ciphers_sha"]
+        cipher_hash_pre = f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else ""
         cipher_win_from = _window_from(
             filter_clause=filter_clause,
             row_filter=f"{cipher_col} != '' AND client_ip != ''",
+            prewhere_clause=cipher_hash_pre,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
@@ -2489,6 +2517,7 @@ def _build_fingerprint_spread(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     fp = _fp_col(present) or "ja4"
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
@@ -2501,6 +2530,7 @@ def _build_fingerprint_spread(
     b_stride = _baseline_sample_stride(baseline_hours)
     w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    stride = max(1, row_sample_stride)
     proj: list[tuple[str, str]] = [("ip_h", "cityHash64(client_ip)")]
     if has_fp:
         proj.append((fp, COLUMNS[fp]))
@@ -2517,15 +2547,18 @@ def _build_fingerprint_spread(
         if isinstance(fp_cands, list) and fp_cands:
             prewhere_preds.append(f"({_candidate_in_clause(fp_col, fp_cands, 'cand_fp', candidate_params)})")
         else:
+            fp_hash_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else ""
             fp_win_from = _window_from(
                 filter_clause=filter_clause,
                 row_filter=f"{fp_col} != '' AND client_ip != ''",
+                prewhere_clause=fp_hash_pre,
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
             )
             win_fps = f"SELECT {fp_col} {fp_win_from} GROUP BY {fp_col} HAVING uniqCombined(client_ip) >= 4"
-            where_preds.append(f"({fp_col} != '' AND {fp_col} IN ({win_fps}))")
+            fp_guard = f"{fp_hash_pre} AND " if fp_hash_pre else f"{fp_col} != '' AND "
+            where_preds.append(f"({fp_guard}{fp_col} IN ({win_fps}))")
     if has_cipher:
         cipher_col = COLUMNS["tls_ciphers_sha"]
         cipher_cands = candidates.get("cipher") if candidates is not None else None
@@ -2534,9 +2567,11 @@ def _build_fingerprint_spread(
                 f"({_candidate_in_clause(cipher_col, cipher_cands, 'cand_cipher', candidate_params)})"
             )
         else:
+            cipher_hash_pre = f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else ""
             cipher_win_from = _window_from(
                 filter_clause=filter_clause,
                 row_filter=f"{cipher_col} != '' AND client_ip != ''",
+                prewhere_clause=cipher_hash_pre,
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
@@ -2544,7 +2579,8 @@ def _build_fingerprint_spread(
             win_ciphers = (
                 f"SELECT {cipher_col} {cipher_win_from} GROUP BY {cipher_col} HAVING uniqCombined(client_ip) >= 4"
             )
-            where_preds.append(f"({cipher_col} != '' AND {cipher_col} IN ({win_ciphers}))")
+            cipher_guard = f"{cipher_hash_pre} AND " if cipher_hash_pre else f"{cipher_col} != '' AND "
+            where_preds.append(f"({cipher_guard}{cipher_col} IN ({win_ciphers}))")
     if prewhere_preds and not where_preds:
         prewhere_clause = " OR ".join(prewhere_preds)
         row_filter = ""

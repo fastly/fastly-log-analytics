@@ -2654,3 +2654,501 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
         assert set(low_exact_rows) == {ip_keep, ip_drop}
         assert set(low_sampled_rows) == {ip_keep}
         assert low_sampled_rows[ip_keep] == low_exact_rows[ip_keep]
+
+
+def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.high_scale.insights import rollup
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: [*ALL_FIELDS, "edge"])
+    hs_dashboard._header_metrics_cache._cache.clear()
+
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_1h = end - timedelta(hours=1)
+    start_24h = end - timedelta(hours=24)
+
+    def _seed(client: Any, sid: str, *, total_rows: int, earliest: datetime, latest: datetime) -> None:
+        hs_dashboard._header_metrics_cache.set(
+            (sid, client_cache_token(client)),
+            {
+                "request": {
+                    "total_rows": total_rows,
+                    "earliest_log_at": earliest.isoformat(),
+                    "latest_log_at": latest.isoformat(),
+                }
+            },
+        )
+
+    class _FinalBatchFakeClient(_BatchFakeClient):
+        def __init__(self) -> None:
+            super().__init__(
+                rows={
+                    "batch_ip_abuse": [{"ip": "198.51.100.1"}],
+                    "batch_ip_outlier": [{"ip": "198.51.100.1"}],
+                    "batch_fingerprint_spread": [{"fp_val": "ja4_keep", "tls_ciphers_sha": "cipher_keep"}],
+                    "batch_network_asn": [{"asn_str": "64500"}],
+                }
+            )
+            self._http = SimpleNamespace(_transport=object())
+
+    def _run_window(
+        client: _FinalBatchFakeClient,
+        sid: str,
+        *,
+        window_hours: float,
+        baseline_hours: float = 12.0,
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        evaluator._INSIGHTS_CACHE.clear()
+        evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+        evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+        evaluator._INSIGHTS_LAST_RESULT.clear()
+        evaluator._INSIGHTS_REFRESH_FAILURES.clear()
+        svc = SimpleNamespace(service_id=sid, client=client)
+        b_start = end - timedelta(hours=window_hours + baseline_hours)
+        req = InsightsRequest(window_size_hrs=window_hours, baseline_hours=baseline_hours)
+        evaluator.insights_endpoint(svc, req, b_start.isoformat(), end.isoformat(), False)  # type: ignore[arg-type]
+        return client.queries()
+
+    try:
+        # (a) <= 1.5M est rows in 1h stays exact (stride=1) across all 7 targets
+        exact_client = _FinalBatchFakeClient()
+        _seed(exact_client, "svc-final-row-exact-1h", total_rows=28_800_000, earliest=start_24h, latest=end)
+        exact_q = _run_window(exact_client, "svc-final-row-exact-1h", window_hours=1.0)
+        for key in (
+            "batch_ip_abuse_candidates",
+            "batch_ip_outlier_candidates",
+            "batch_fingerprint_spread_candidates",
+            "batch_network_asn_candidates",
+            "batch_network_asn",
+            "error_spikes",
+            "new_probe_urls",
+            "origin_ip_failure",
+        ):
+            sql = exact_q[key][0]
+            assert "cityHash64(" not in sql or key.startswith("batch_fingerprint_spread"), key
+            assert " % 20 = 0" not in sql, key
+            assert " * 20" not in sql, key
+        assert "countIf(is_w) * " not in exact_q["new_probe_urls"][0]
+        assert "sumIf(_sample_weight, is_w) * " not in exact_q["error_spikes"][0]
+        assert "sum(_sample_weight) * " not in exact_q["origin_ip_failure"][0]
+
+        # (b) 21M+ est rows in 1h applies row_sample_stride=20 across all 7 targets
+        big_client = _FinalBatchFakeClient()
+        _seed(big_client, "svc-final-row-21m-1h", total_rows=504_000_000, earliest=start_24h, latest=end)
+        big_q = _run_window(big_client, "svc-final-row-21m-1h", window_hours=1.0)
+
+        ip_abuse_cand = big_q["batch_ip_abuse_candidates"][0]
+        assert "client_ip != '' AND cityHash64(client_ip) % 20 = 0" in ip_abuse_cand
+        assert ip_abuse_cand.index("cityHash64(client_ip) % 20 = 0") > ip_abuse_cand.index("PREWHERE")
+
+        ip_out_cand = big_q["batch_ip_outlier_candidates"][0]
+        assert "client_ip != '' AND cityHash64(client_ip) % 20 = 0" in ip_out_cand
+
+        fp_cand = big_q["batch_fingerprint_spread_candidates"][0]
+        assert "cityHash64(custom_fields['ja4']) % 20 = 0" in fp_cand
+        assert "cityHash64(custom_fields['tls_ciphers_sha']) % 20 = 0" in fp_cand
+
+        nah_cand = big_q["batch_network_asn_candidates"][0]
+        nah_sql = big_q["batch_network_asn"][0]
+        assert "count() * 20 >= 50" in nah_cand
+        assert "countIf(is_w) * 20 AS nah_w_total" in nah_sql
+
+        err_sql = big_q["error_spikes"][0]
+        assert "err_w_urls AS (" in err_sql
+        assert "sumIf(_sample_weight, is_w AND status >= 500) * 20 AS w_errors" in err_sql
+        assert "sumIf(_sample_weight, is_w) * 20 AS w_total" in err_sql
+        assert "sumIf(_sample_weight, is_b) AS b_total" in err_sql
+        assert "__W_SCALE__" not in err_sql
+        assert "event_timestamp < {window_start:DateTime64(3)} OR " in err_sql
+
+        probe_sql = big_q["new_probe_urls"][0]
+        assert "probe_w_urls AS (" in probe_sql
+        assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in probe_sql
+        assert "sumIf(_sample_weight, is_b) AS b_cnt" in probe_sql
+        assert probe_sql.count("event_timestamp < {window_start:DateTime64(3)} OR ") == 2
+        assert "__W_SCALE__" not in probe_sql
+
+        oip_sql = big_q["origin_ip_failure"][0]
+        assert "sum(_sample_weight) * 20 AS requests" in oip_sql
+        assert "__W_SCALE__" not in oip_sql
+
+        # (c) Rollup path for error_spikes & new_probe_urls strips __W_SCALE__ and weights window rows only
+        err_rollup_exact = rollup.rollup_base_sql(sql_queries.DETECTIONS["error_spikes"], "error_spikes", "url_status")
+        assert "__W_SCALE__" not in err_rollup_exact
+        assert "toFloat64(20)" not in err_rollup_exact
+
+        err_rollup_sampled = rollup.rollup_base_sql(
+            sql_queries.DETECTIONS["error_spikes"],
+            "error_spikes",
+            "url_status",
+            row_sample_stride=20,
+            window_start=start_1h,
+            window_end=end,
+        )
+        assert "__W_SCALE__" not in err_rollup_sampled
+        assert "if(event_timestamp >= {window_start:DateTime64(3)}, toFloat64(20), toFloat64(1))" in err_rollup_sampled
+        assert "event_timestamp < {window_start:DateTime64(3)} OR " in err_rollup_sampled
+
+        probe_rollup_sampled = rollup.rollup_base_sql(
+            sql_queries.DETECTIONS["new_probe_urls"],
+            "new_probe_urls",
+            "url_status",
+            row_sample_stride=20,
+            window_start=start_1h,
+            window_end=end,
+        )
+        assert "__W_SCALE__" not in probe_rollup_sampled
+        assert (
+            "if(event_timestamp >= {window_start:DateTime64(3)}, toFloat64(20), toFloat64(1))" in probe_rollup_sampled
+        )
+        assert probe_rollup_sampled.count("event_timestamp < {window_start:DateTime64(3)} OR ") == 2
+
+        # (d) Fallback (no-candidates) branches still apply entity-hash filters
+        ip_abuse_fb, _ = batches._build_ip_abuse(
+            {"content_discovery"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        assert ip_abuse_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 2
+
+        ip_out_fb, _ = batches._build_ip_outlier(
+            {"request_size_anomaly"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        assert ip_out_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 2
+
+        fp_fb, _ = batches._build_fingerprint_spread(
+            {"botnet_grouping", "cipher_spread"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        assert fp_fb.count("cityHash64(custom_fields['ja4']) % 20 = 0") == 2
+        assert fp_fb.count("cityHash64(custom_fields['tls_ciphers_sha']) % 20 = 0") == 2
+
+        # (e) Direct 24h window with <= 1.5M est rows keeps error_spikes/new_probe_urls/origin_ip_failure exact
+        exact_24h_client = _FinalBatchFakeClient()
+        _seed(exact_24h_client, "svc-final-row-exact-24h", total_rows=1_000_000, earliest=start_24h, latest=end)
+        exact_24h_q = _run_window(exact_24h_client, "svc-final-row-exact-24h", window_hours=24.0)
+        assert "sumIf(_sample_weight, is_w) * " not in exact_24h_q["error_spikes"][0]
+        assert "sumIf(_sample_weight, is_w) * " not in exact_24h_q["new_probe_urls"][0]
+        assert "sum(_sample_weight) * " not in exact_24h_q["origin_ip_failure"][0]
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+
+def test_final_insights_row_count_sampling_chdb_equivalence() -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights import rollup
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    base_ts = int(datetime(2026, 12, 20, 11, 0, tzinfo=UTC).timestamp())
+    start = datetime.fromtimestamp(base_ts - ((base_ts // 300) % 20) * 300, tz=UTC)
+    end = start + timedelta(hours=1)
+    b_start = start - timedelta(hours=12)
+    fx = _Fixture()
+
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        helper = EmbeddedInsightClient(db)
+
+        def _pick_hash(prefix: str, *, want_zero: bool, stride: int = 20) -> str:
+            for idx in range(500):
+                val = f"{prefix}{idx}"
+                r = helper.execute(f"SELECT toUInt64(cityHash64('{val}') % {stride}) AS m", {})
+                if (int(r[0]["m"]) == 0) == want_zero:
+                    return val
+            raise AssertionError(f"Could not find hash match for {prefix}, want_zero={want_zero}")
+
+        ip_keep = _pick_hash("203.0.113.", want_zero=True)
+        ip_drop = _pick_hash("198.51.100.", want_zero=False)
+        fp_keep = _pick_hash("ja4_fkeep_", want_zero=True)
+        fp_drop = _pick_hash("ja4_fdrop_", want_zero=False)
+        cipher_keep = _pick_hash("cip_keep_", want_zero=True)
+        cipher_drop = _pick_hash("cip_drop_", want_zero=False)
+
+        rows: list[dict[str, Any]] = []
+        # 1. ip_abuse (content_discovery): 20 distinct 404s each for ip_keep and ip_drop
+        for ip in (ip_keep, ip_drop):
+            for i in range(20):
+                rows.append(
+                    fx.request(
+                        start + timedelta(seconds=10 + i),
+                        ip=ip,
+                        url=f"/missing/{i}",
+                        status="404",
+                    )
+                )
+        # 2. ip_outlier (request_size_anomaly): baseline p95=100, window max=1000 (>=3 rows)
+        for ip in (ip_keep, ip_drop):
+            rows.append(fx.request(start - timedelta(minutes=30), ip=ip, req_header_bytes="100"))
+            for i in range(3):
+                rows.append(
+                    fx.request(
+                        start + timedelta(seconds=40 + i),
+                        ip=ip,
+                        req_header_bytes="1000",
+                    )
+                )
+        # 3. fingerprint_spread (botnet_grouping + cipher_spread): 6 distinct IPs each in window
+        for fp, cip in ((fp_keep, cipher_keep), (fp_drop, cipher_drop)):
+            for i in range(6):
+                rows.append(
+                    fx.request(
+                        start + timedelta(seconds=60 + i),
+                        ip=f"192.0.2.{i + 1}",
+                        ja4=fp,
+                        tls_ciphers_sha=cip,
+                    )
+                )
+        # 4. network_asn_health: 50 window + 100 baseline rows on ASN 64500 with high packet loss
+        for i in range(100):
+            rows.append(
+                fx.request(
+                    start - timedelta(minutes=20) + timedelta(seconds=i),
+                    asn="64500",
+                    ploss="0.001",
+                    rtt_var="1000",
+                    retrans="0.01",
+                )
+            )
+        for i in range(50):
+            rows.append(
+                fx.request(
+                    start + timedelta(seconds=100 + i),
+                    asn="64500",
+                    ploss="0.05",
+                    rtt_var="1000",
+                    retrans="0.01",
+                )
+            )
+        # 5. error_spikes: /api/boom has 4/4 500s in window (sample_prob=0.5) and 0/12 500s in baseline
+        for i in range(12):
+            rows.append(fx.request(start - timedelta(minutes=45) + timedelta(seconds=i), url="/api/boom", status="200"))
+        for i in range(4):
+            rows.append(
+                fx.request(start + timedelta(seconds=160 + i), url="/api/boom", status="500", sample_prob="0.5")
+            )
+        # 6. new_probe_urls: /.env is brand new; /wp-login.php appeared 30m before window (must be excluded)
+        rows.append(fx.request(start - timedelta(minutes=30), url="/wp-login.php", status="404"))
+        rows.append(fx.request(start + timedelta(seconds=170), url="/wp-login.php", status="404"))
+        for i in range(2):
+            rows.append(fx.request(start + timedelta(seconds=175 + i), url="/.env", status="404", sample_prob="0.5"))
+        # 7. origin_ip_failure: 10.0.0.1 has 100% 500s (sample_prob=0.5), 10.0.0.2/3 have 0%
+        for i in range(5):
+            rows.append(fx.request(start + timedelta(seconds=180 + i), oip="10.0.0.1", ost="502", sample_prob="0.5"))
+            rows.append(fx.request(start + timedelta(seconds=190 + i), oip="10.0.0.2", ost="200", sample_prob="0.5"))
+            rows.append(fx.request(start + timedelta(seconds=200 + i), oip="10.0.0.3", ost="200", sample_prob="0.5"))
+
+        fx.insert("request_facts", "request", rows)
+        db.query(
+            "CREATE TABLE request_insight_hourly_v2_effective ("
+            "service_id String, bucket_start DateTime64(3), shape String, "
+            "batch_id String, publication_state String, url String, country String, "
+            "cf_status String, cf_cache String, cf_transport String, cf_ost String, "
+            "cf_p_type String, cf_method String, cf_c_type String, cf_c_speed String, "
+            "cf_city String, cf_region String, cf_asn String, cf_ua String, "
+            "cf_referer String, cf_waf_sig String, request_count Float64, row_count UInt64"
+            ") ENGINE = Memory"
+        )
+        db.query(fx.seed)
+        client = EmbeddedInsightClient(db)
+        params: dict[str, Any] = {
+            "service_id": SERVICE,
+            "baseline_start": b_start,
+            "window_start": start,
+            "window_end": end,
+            "baseline_hours": 12.0,
+            "window_hours": 1.0,
+            "rollup_start": start - timedelta(hours=2),
+            "rollup_end": start - timedelta(hours=2),
+            "probe_regex": r"(\.env|wp-login\.php)",
+        }
+
+        # 1. ip_abuse: exact per-IP parity with entity-hash sampling
+        ia_exact_cand = batches._build_ip_abuse_candidates(
+            {"content_discovery"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        ia_samp_cand = batches._build_ip_abuse_candidates(
+            {"content_discovery"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        assert {r["k"] for r in client.execute(ia_exact_cand, params)} == {ip_keep, ip_drop}
+        assert {r["k"] for r in client.execute(ia_samp_cand, params)} == {ip_keep}
+        ia_exact_sql, _ = batches._build_ip_abuse(
+            {"content_discovery"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        ia_samp_sql, _ = batches._build_ip_abuse(
+            {"content_discovery"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        ia_exact_rows = {r["ip"]: r for r in client.execute(ia_exact_sql, params)}
+        ia_samp_rows = {r["ip"]: r for r in client.execute(ia_samp_sql, params)}
+        assert set(ia_exact_rows) == {ip_keep, ip_drop}
+        assert set(ia_samp_rows) == {ip_keep}
+        assert ia_samp_rows[ip_keep] == ia_exact_rows[ip_keep]
+
+        # 2. ip_outlier: exact per-IP parity with entity-hash sampling
+        io_exact_cand = batches._build_ip_outlier_candidates(
+            {"request_size_anomaly"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        io_samp_cand = batches._build_ip_outlier_candidates(
+            {"request_size_anomaly"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        assert {r["k"] for r in client.execute(io_exact_cand, params)} == {ip_keep, ip_drop}
+        assert {r["k"] for r in client.execute(io_samp_cand, params)} == {ip_keep}
+        io_exact_sql, _ = batches._build_ip_outlier(
+            {"request_size_anomaly"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        io_samp_sql, _ = batches._build_ip_outlier(
+            {"request_size_anomaly"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        io_exact_rows = {r["ip"]: r for r in client.execute(io_exact_sql, params)}
+        io_samp_rows = {r["ip"]: r for r in client.execute(io_samp_sql, params)}
+        assert set(io_exact_rows) == {ip_keep, ip_drop}
+        assert set(io_samp_rows) == {ip_keep}
+        assert io_samp_rows[ip_keep] == io_exact_rows[ip_keep]
+
+        # 3. fingerprint_spread: exact per-fp / per-cipher parity with entity-hash sampling
+        fp_exact_cand = batches._build_fingerprint_spread_candidates(
+            {"botnet_grouping", "cipher_spread"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=1,
+        )
+        fp_samp_cand = batches._build_fingerprint_spread_candidates(
+            {"botnet_grouping", "cipher_spread"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        assert {(r["kind"], r["k"]) for r in client.execute(fp_exact_cand, params)} == {
+            ("fp", fp_keep),
+            ("fp", fp_drop),
+            ("cipher", cipher_keep),
+            ("cipher", cipher_drop),
+        }
+        assert {(r["kind"], r["k"]) for r in client.execute(fp_samp_cand, params)} == {
+            ("fp", fp_keep),
+            ("cipher", cipher_keep),
+        }
+        fp_exact_sql, _ = batches._build_fingerprint_spread(
+            {"botnet_grouping", "cipher_spread"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=1,
+        )
+        fp_samp_sql, _ = batches._build_fingerprint_spread(
+            {"botnet_grouping", "cipher_spread"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=20,
+        )
+        fp_exact_rows = {
+            (int(r["g_fp"]), r["fp_val"], r["tls_ciphers_sha"]): r for r in client.execute(fp_exact_sql, params)
+        }
+        fp_samp_rows = {
+            (int(r["g_fp"]), r["fp_val"], r["tls_ciphers_sha"]): r for r in client.execute(fp_samp_sql, params)
+        }
+        assert set(fp_exact_rows) == {
+            (0, fp_keep, ""),
+            (0, fp_drop, ""),
+            (1, "", cipher_keep),
+            (1, "", cipher_drop),
+        }
+        assert set(fp_samp_rows) == {(0, fp_keep, ""), (1, "", cipher_keep)}
+        for k in fp_samp_rows:
+            assert fp_samp_rows[k] == fp_exact_rows[k]
+
+        # 4. network_asn_health: scaled window counts with preserved loss rate
+        nah_exact_sql, _ = batches._build_network_asn(
+            {"network_asn_health"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
+        )
+        nah_samp_sql, _ = batches._build_network_asn(
+            {"network_asn_health"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=20
+        )
+        nah_exact = client.execute(nah_exact_sql, params)[0]
+        nah_samp = client.execute(nah_samp_sql, params)[0]
+        assert int(nah_samp["nah_w_total"]) == int(nah_exact["nah_w_total"]) * 20
+        assert int(nah_samp["nah_b_total"]) == int(nah_exact["nah_b_total"])
+        assert float(nah_samp["w_ploss"]) == pytest.approx(float(nah_exact["w_ploss"]))
+
+        # 5. error_spikes: scaled weighted window counts, exact rates and baseline (both _base_sql & rollup_base_sql)
+        err_exact_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["error_spikes"], "error_spikes", weight_counts=True, row_sample_stride=1
+        )
+        err_samp_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["error_spikes"], "error_spikes", weight_counts=True, row_sample_stride=20
+        )
+        err_exact = client.execute(err_exact_sql, params)[0]
+        err_samp = client.execute(err_samp_sql, params)[0]
+        assert float(err_exact["w_errors"]) == pytest.approx(8.0)
+        assert float(err_samp["w_errors"]) == pytest.approx(160.0)
+        assert float(err_samp["w_total"]) == pytest.approx(160.0)
+        assert float(err_samp["w_rate"]) == pytest.approx(1.0)
+        assert float(err_samp["b_total"]) == pytest.approx(float(err_exact["b_total"]))
+
+        err_r_exact = client.execute(
+            rollup.rollup_base_sql(sql_queries.DETECTIONS["error_spikes"], "error_spikes", "url_status"), params
+        )[0]
+        err_r_samp = client.execute(
+            rollup.rollup_base_sql(
+                sql_queries.DETECTIONS["error_spikes"], "error_spikes", "url_status", row_sample_stride=20
+            ),
+            params,
+        )[0]
+        assert float(err_r_samp["w_errors"]) == pytest.approx(float(err_r_exact["w_errors"]) * 20)
+        assert float(err_r_samp["b_total"]) == pytest.approx(float(err_r_exact["b_total"]))
+
+        # 6. new_probe_urls: scaled weighted window count, exact 2h-lookback exclusion (both _base_sql & rollup)
+        probe_exact_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["new_probe_urls"], "new_probe_urls", weight_counts=True, row_sample_stride=1
+        )
+        probe_samp_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["new_probe_urls"], "new_probe_urls", weight_counts=True, row_sample_stride=20
+        )
+        probe_exact_rows = client.execute(probe_exact_sql, params)
+        probe_samp_rows = client.execute(probe_samp_sql, params)
+        assert [r["url"] for r in probe_exact_rows] == ["/.env"]
+        assert [r["url"] for r in probe_samp_rows] == ["/.env"]
+        assert float(probe_samp_rows[0]["w_cnt"]) == pytest.approx(float(probe_exact_rows[0]["w_cnt"]) * 20)
+        assert float(probe_samp_rows[0]["b_cnt"]) == pytest.approx(0.0)
+
+        probe_r_samp = client.execute(
+            rollup.rollup_base_sql(
+                sql_queries.DETECTIONS["new_probe_urls"], "new_probe_urls", "url_status", row_sample_stride=20
+            ),
+            params,
+        )
+        assert [r["url"] for r in probe_r_samp] == ["/.env"]
+        assert float(probe_r_samp[0]["w_cnt"]) == pytest.approx(float(probe_exact_rows[0]["w_cnt"]) * 20)
+
+        # 7. origin_ip_failure: scaled weighted requests with exact error_pct and median_rate
+        oip_exact_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["origin_ip_failure"], "origin_ip_failure", weight_counts=True, row_sample_stride=1
+        )
+        oip_samp_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["origin_ip_failure"], "origin_ip_failure", weight_counts=True, row_sample_stride=20
+        )
+        oip_exact = client.execute(oip_exact_sql, params)[0]
+        oip_samp = client.execute(oip_samp_sql, params)[0]
+        assert oip_exact["oip"] == "10.0.0.1"
+        assert oip_samp["oip"] == "10.0.0.1"
+        assert float(oip_exact["requests"]) == pytest.approx(10.0)
+        assert float(oip_samp["requests"]) == pytest.approx(200.0)
+        assert float(oip_samp["error_pct"]) == pytest.approx(float(oip_exact["error_pct"]))
+        assert float(oip_samp["median_rate"]) == pytest.approx(float(oip_exact["median_rate"]))
