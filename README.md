@@ -55,9 +55,9 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
 
 | Deployment Topology | Throughput and constraints | Analytical & Control Plane | Ingest Topology | Best For |
 |---|---|---|---|---|
-| **Cloud edition** | **Serverless zero-origin analytics (1 monitored service per install)** *(32 backend calls per execution; 50 ms documented Fastly vCPU allowance with per-path runtime stops of 40 ms compaction / 320–600 ms bundles / 800 ms ingest; see [measured capacity](#measured-capacity))* | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
+| **Cloud edition** | **Serverless zero-origin analytics (1 monitored service per install).** Proven at 244 live RPS. *(32 backend calls per execution; 50 ms documented Fastly vCPU allowance with per-path runtime stops of 40 ms compaction / 320–600 ms bundles / 800 ms ingest; see [measured capacity](#measured-capacity))* | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
 | **Single-Host Docker Compose** | Not benchmarked in the RC2 ladder | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
-| **Multi-Pod Kubernetes (Helm)** | 973 live RPS clean pass (`p=10s`); 100,000 target rows/s seeded pass (`12,000,000 / 12,000,000` rows, ~19.7k rows/s uploader-limited write rate); see [measured capacity](#measured-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
+| **Multi-Pod Kubernetes (Helm)** | Proven at 943 live RPS, and at 19,540 rows/s written straight to storage; see [measured capacity](#measured-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
 
 > [!NOTE]
 > **Requests per second at your VCL service:**
@@ -69,20 +69,24 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
 
 ### Measured capacity
 
-**Latest RC2 measurements:**
+A rate counts as proven when every log arrived exactly once and every page finished in time while the traffic ran. *Live* traffic goes through Fastly. *Direct* writes put log files straight into storage: they test ingest and queries, not edge delivery.
 
-- **High-Scale (Kubernetes, 12 workers, single 8-vCPU / 16 GiB ClickHouse pod, 8 GiB / 6-thread backend):**
-  - **Live:** **973 RPS** clean pass (`p=10s`, 0 missing, 0 duplicates). Earlier hybrid run passed at **245 live RPS + 9,749 synthetic rows/s**.
-  - **Seeded (`p=10s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, drain `2.51s`, lag `121.2s`, `100/100` under-load pages `≤ 13.97s`, `/insights` cold run `2.16s`, `/query` cold 1h `1.98s`).
-  - **Seeded (`p=60s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, `100/100` under-load pages `≤ 10.69s`).
-  - During both 12M-row seeded runs, the load-generator FOS uploader sustained `~19.7k rows/s` (`~608s` write window); higher sustained rates require a cloud-side or in-cluster generator.
-- **Cloud (Compute, `ingest_fanout=8`, `ingest_relay=4`, `DEFAULT_SEGMENT_BYTES=6 MiB`):**
-  - **Live:** **2,500 target RPS** (`285,127 / 285,127` matched, lag `259.7s`, `summary_bundle` peak `588 ms / 72 MiB`); clean pass at **252 live RPS**; **498 live RPS** passed with warning.
-  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **5,888 rows/s sustained**, keeping pace with the uploader (`720,000 / 720,000` matched, 0 missing, 0 duplicates, lag `77.2s`; the last rows were in within `10 s` of the last file, `raw_waiting=0`, `max_vcpu 96 ms / 39 MiB`, `summary_bundle max 669 ms / 80 MiB`).
+| | Edition | Traffic | Log period | Rate | Logs that arrived | Caught up in | Pages in time | Tested |
+|---|---|---|---|---|---|---|---|---|
+| ✅ | High-Scale | Live | `10 s` | **943 RPS** for 10 min | 577,993 of 577,993 | 11 s | 200 of 200 | 2026-12-19 |
+| ✅ | High-Scale | Live and direct | `10 s` | **238 RPS + 9,749 rows/s** for 10 min | All; Fastly delivered one twice | 23 s | 200 of 200 | 2026-12-18 |
+| ✅ | High-Scale | Direct | `10 s` | **19,540 rows/s** for 10 min | 12,000,000 of 12,000,000 | 126 s | 150 of 150 | 2026-12-22 |
+| ✅ | High-Scale | Direct | `60 s` | **18,190 rows/s** for 11 min | 12,000,000 of 12,000,000 | 329 s | 150 of 150 | 2026-12-20 |
+| ✅ | Cloud | Live | `60 s` | **244 RPS** for 10 min | 150,007 of 150,007 | 127 s | 160 of 160 | 2026-12-19 |
+| ⚠️ | Cloud | Live | `60 s` | 484 RPS for 10 min | 296,611 of 296,611 | 385 s | 159 of 160; Insights over 6 h timed out | 2026-12-18 |
+| ⚠️ | Cloud | Direct | `60 s` | 5,888 rows/s for 2 min | 720,000 of 720,000 | 77 s | Failed on Query, Insights, Network and Streaming | 2026-12-22 |
+| ❌ | Cloud | Live | `60 s` | 952 RPS for 15 min | Not checked | | Failed on 9 pages | 2026-12-20 |
 
-**Earlier RC2 measurements (`8b3fa623e`):** At 498 live RPS for 10 minutes, Cloud matched all 296,611 requests and 10,726 RUM beacons. Ingest lag reached 385 seconds, and the warm six-hour Insights view failed its readiness check. Don't size for continuous 500 RPS on that result. At 973 live RPS, High-Scale completed all 200 page checks, but one request never reached raw storage. The next live stage hit transport errors before reaching 2,500 RPS.
+*Caught up in* is the time from the end of the traffic until its last log could be queried.
 
-With 12 workers, High-Scale also passed a 10-minute test at **245 live RPS plus 9,749 synthetic request rows/s**. Page p95 was 5.37 seconds. At the 15,000 combined target, all request IDs matched but the browser completed only 132 of 200 checks. These are short tests, not sustained capacity ratings. See the [RC2 measurements and resource limits](docs/runbooks/high-scale-capacity-and-recovery.md#rc2-measurements).
+**What limits these numbers:** High-Scale's limit isn't known. One laptop generated the load. Aiming for 2,500 RPS, its own connections started failing at about 970, and it wrote to storage as fast as it could upload. On Cloud, pages give out before ingest does. In a 2-minute burst of about 1,700 live RPS, 285,127 of 285,128 logs still arrived, and the last one never reached storage. But over hours that busy, some pages read more than a browser can handle.
+
+These are short tests of one monitored service, not ratings for continuous load. Repeat them with your own traffic and history before you size a deployment. The [capacity runbook](docs/runbooks/high-scale-capacity-and-recovery.md#rc2-measurements) has the hardware and the builds they ran on.
 
 #### Earlier synthetic benchmarks
 
