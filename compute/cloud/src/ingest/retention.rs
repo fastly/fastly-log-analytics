@@ -619,6 +619,19 @@ pub fn datasets(
         format!("{scope}processed/bloom/rum/"),
         service.rum_retention_days,
     ));
+    let ledger_days = settings
+        .retention_days_by_kind
+        .get(LogKind::IngestFiles.as_str())
+        .copied()
+        .unwrap_or_else(|| LogKind::IngestFiles.default_retention_days());
+    out.push((
+        format!("ops:{}", crate::telemetry::billing_rollup::DATASET),
+        format!(
+            "{scope}processed/ops/{}/",
+            crate::telemetry::billing_rollup::DATASET
+        ),
+        ledger_days,
+    ));
     out
 }
 
@@ -1482,8 +1495,7 @@ mod tests {
             let key = format!("pq/processed/bloom/{table}/year=1970/month=01/day=01/compact=a.bf");
             let applicable = datasets
                 .iter()
-                .rev()
-                .take(2)
+                .filter(|(name, ..)| name.starts_with("bloom:"))
                 .filter_map(|(_, prefix, days)| {
                     super::folder_end(&key, prefix).map(|end| (*days, end))
                 })

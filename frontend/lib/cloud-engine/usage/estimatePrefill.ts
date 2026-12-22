@@ -40,6 +40,7 @@ const INGEST_PREFILL_COLUMNS = [
   "raw_size",
   "raw_bytes",
   "rows",
+  "raw_deleted",
 ] as const;
 
 type Reader = (
@@ -161,7 +162,7 @@ async function computeEstimatePrefill(
     : (files?.rows ?? [])
         .filter((row) => {
           const at = number(row.timestamp);
-          return at >= range.from && at <= range.to;
+          return row.raw_deleted !== true && at >= range.from && at <= range.to;
         })
         .map((row) => ({
           timestamp: number(row.timestamp),

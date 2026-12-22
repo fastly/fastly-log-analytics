@@ -859,6 +859,7 @@ export function readIngestLifecycle(
     outputsFromMs?: number | null;
     deletedParquetSinceMs?: number | null;
     omitIntervals?: boolean;
+    convertedOnly?: boolean;
     billingWindow?: { fromMs: number; toMs: number };
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
@@ -874,6 +875,7 @@ export function readIngestLifecycle(
       ? options.deletedParquetSinceMs
       : undefined;
   const omitIntervals = options?.omitIntervals === true;
+  const convertedOnly = options?.convertedOnly === true;
   const billingWindow =
     options?.billingWindow &&
     Number.isFinite(options.billingWindow.fromMs) &&
@@ -890,6 +892,7 @@ export function readIngestLifecycle(
       ...(omitIntervals || billingWindow
         ? [omitIntervals ? 1 : 0, billingWindow?.fromMs ?? null, billingWindow?.toMs ?? null]
         : []),
+      ...(convertedOnly ? ["converted"] : []),
     ],
     options,
     inFlight: inFlightIngestLifecycle,
@@ -903,6 +906,7 @@ export function readIngestLifecycle(
           ...(outputsFromMs !== undefined ? { outputsFromMs } : {}),
           ...(deletedParquetSinceMs !== undefined ? { deletedParquetSinceMs } : {}),
           ...(omitIntervals ? { omitIntervals: true } : {}),
+          ...(convertedOnly ? { convertedOnly: true } : {}),
           ...(billingWindow ? { billingWindow } : {}),
           signal,
           onProgress,
@@ -1082,6 +1086,7 @@ export async function readIngestConvertedFiles(
     if (!match.exact && res.liveTruncated === true) {
       const standalone = await readIngestLifecycle(range, {
         ...options,
+        convertedOnly: true,
         outputsFromMs: Number.isFinite(toMs) ? toMs : undefined,
       });
       return standalone.convertedFiles ?? [];
@@ -1091,6 +1096,7 @@ export async function readIngestConvertedFiles(
 
   const standalone = await readIngestLifecycle(range, {
     ...options,
+    convertedOnly: true,
     outputsFromMs: Number.isFinite(toMs) ? toMs : undefined,
   });
   return standalone.convertedFiles ?? [];

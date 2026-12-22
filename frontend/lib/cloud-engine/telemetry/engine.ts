@@ -22,6 +22,7 @@ import {
   parseCompactTags,
   type CompactTags,
 } from "../parquet-key";
+import { BILLING_PART_COLUMNS, decodeBillingPart } from "./billing-part";
 import {
   OUTBOX_KINDS,
   parseTimestampMs,
@@ -239,6 +240,7 @@ const MAX_LIVE_PAGES = 50;
 export const OPS_FETCH_CONCURRENCY = 32;
 const CONCURRENCY = OPS_FETCH_CONCURRENCY;
 const MINUTE_MS = 60_000;
+const DAY_MS = 86_400_000;
 
 const KEY_PATTERN =
   /^(.*\/year=(\d{4})\/month=(\d{2})\/day=(\d{2})\/)(?:hour=(\d{2})\/)?(?:window=(\d+)-(\d+)-[^/]*-n(\d+)|compact=(\d+)-(\d+)-c(\d+)-n(\d+)(?:-([^/]*))?)\.parquet$/;
@@ -919,6 +921,8 @@ export interface ReadIngestLifecycleOptions {
   outputsFromMs?: number | null;
   deletedParquetSinceMs?: number | null;
   omitIntervals?: boolean;
+  /** Only `convertedFiles` will be used, so any day may be read from its billing summary. */
+  convertedOnly?: boolean;
   billingWindow?: { fromMs: number; toMs: number };
   signal?: AbortSignal;
   onProgress?: (p: RunProgress) => void;
@@ -937,6 +941,9 @@ export interface FosDeletionsResult {
   liveTruncated?: boolean;
   stats?: LogsStats;
 }
+
+/** A summary of some ledger files, naming each with the rows it had. */
+type BillingPartOf<TFold> = { fold: TFold; sources: { key: string; rows: number }[] };
 
 interface FoldedOpsReadSpec<TFold extends { rowCount: number; minTs: number; maxTs: number }> {
   kind: OpsKind;
@@ -964,6 +971,13 @@ interface FoldedOpsReadSpec<TFold extends { rowCount: number; minTs: number; max
   readPersistedFold?: (key: string, signal?: AbortSignal) => Promise<TFold | null>;
   readPersistedForFile?: (file: ManifestFile, signal?: AbortSignal) => Promise<TFold | null>;
   writePersistedFold?: (key: string, fold: TFold, signal?: AbortSignal) => Promise<void>;
+  /** Parts that stand in for the listed files of whole days they summarize. */
+  summaries?: {
+    dataset: "ingest_billing";
+    evictPrefix: string;
+    eligible: (dayEndMs: number) => boolean;
+    decode: (key: string, bytes: ArrayBuffer) => Promise<BillingPartOf<TFold> | null>;
+  };
   dayFold?: {
     fileMode: (file: ManifestFile) => "full" | "raw" | "raw-no-del";
     getCached: (scope: string, key: string) => TFold | undefined;
@@ -977,7 +991,7 @@ const OPS_MANIFEST_WINDOW_MS = 60 * 86_400_000;
 
 async function fetchOpsManifest(
   fetchJson: FetchJson,
-  kind: OpsKind,
+  kind: OpsKind | "ingest_billing",
   from: string,
   to: string,
   signal?: AbortSignal,
@@ -1039,10 +1053,19 @@ async function readCompactedOpsFold<
     liveRows: 0,
   };
 
-  const [live, manifest, cachedKeyList] = await Promise.all([
+  const [live, manifest, cachedKeyList, summaryListing] = await Promise.all([
     readLive(source, spec.kind, fromMs, signal),
     fetchOpsManifest(source.fetchJson, spec.kind, from, to, signal),
     source.cachedKeys(),
+    spec.summaries
+      ? fetchOpsManifest(source.fetchJson, spec.summaries.dataset, from, to, signal)
+          .then((listing) => (listing.complete ? listing.files : null))
+          .catch((error) => {
+            if (signal?.aborted) throw error;
+            console.warn("fla: billing summary listing failed; reading the ledger", error);
+            return null;
+          })
+      : Promise.resolve(null),
   ]);
   if (!manifest.complete) {
     throw new Error(
@@ -1051,10 +1074,15 @@ async function readCompactedOpsFold<
   }
   stats.listed = manifest.files.length;
 
-  const listed = new Set(manifest.files.map((file) => file.key));
+  const summaryFiles = summaryListing ?? [];
+  const listed = new Set([...manifest.files, ...summaryFiles].map((file) => file.key));
   const cachedKeys = new Set(cachedKeyList);
+  const evictPrefixes = [
+    spec.evictPrefix,
+    ...(spec.summaries && summaryListing ? [spec.summaries.evictPrefix] : []),
+  ];
   const evictions = [...cachedKeys].filter((key) => {
-    if (listed.has(key) || !key.startsWith(spec.evictPrefix)) {
+    if (listed.has(key) || !evictPrefixes.some((prefix) => key.startsWith(prefix))) {
       return false;
     }
     const parsed = parseKey(key);
@@ -1212,6 +1240,74 @@ async function readCompactedOpsFold<
     return bySpan || byFileSpan;
   };
 
+  // A part replaces ledger files only while every file it names is still the one to read.
+  const summarized = new Set<string>();
+  if (spec.summaries && summaryFiles.length > 0) {
+    const { eligible, decode } = spec.summaries;
+    const dayOf = (parsed: ParsedKey) => Math.floor(parsed.spanFrom / DAY_MS) * DAY_MS;
+    const candidates = new Map<string, FirstWaveItem>();
+    const days = new Set<number>();
+    for (const item of firstWave) {
+      if (!item.parsed || !isFileInterior(item.file, item.parsed)) continue;
+      if (!eligible(dayOf(item.parsed) + DAY_MS)) continue;
+      candidates.set(item.file.key, item);
+      days.add(dayOf(item.parsed));
+    }
+    const partFiles = summaryFiles.filter((file) => {
+      const parsed = parseKey(file.key);
+      return parsed !== null && days.has(dayOf(parsed));
+    });
+    queueProgress(partFiles);
+    const parts: { key: string; part: BillingPartOf<TFold> }[] = [];
+    await mapLimit(
+      partFiles,
+      async ({ key }) => {
+        try {
+          const { bytes, cached, cdn } = await source.fetchFile(key, signal);
+          if (cached) {
+            stats.cached++;
+            progress.cached++;
+            progress.cachedBytes += bytes.byteLength;
+          } else {
+            progress.downloadedBytes += bytes.byteLength;
+          }
+          if (isCdnHit(cdn)) stats.cdnHits++;
+          stats.read++;
+          const part = await decode(key, bytes);
+          if (part) parts.push({ key, part });
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          console.warn("fla: billing summary unreadable; reading the ledger", error);
+        }
+        progress.done++;
+        onProgress?.({ ...progress });
+      },
+      signal,
+    );
+    // Largest first, so a part left behind by a rebuild never displaces its replacement.
+    parts.sort((a, b) => b.part.sources.length - a.part.sources.length || a.key.localeCompare(b.key));
+    for (const { part } of parts) {
+      const { fold, sources } = part;
+      if (fold.rowCount > 0 && (fold.minTs < fromMs || fold.maxTs >= toMs)) continue;
+      const usable = sources.every(({ key, rows }) => {
+        const item = candidates.get(key);
+        return item !== undefined && !summarized.has(key)
+          && (item.kind !== "compact" || item.parsed.rows === rows);
+      });
+      if (!usable) continue;
+      for (const { key } of sources) {
+        summarized.add(key);
+        const item = candidates.get(key)!;
+        if (item.kind === "compact") {
+          for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+        }
+      }
+      spec.mergeFold(totalFold, fold);
+    }
+  }
+  const ledgerWave = summarized.size > 0
+    ? firstWave.filter((item) => !summarized.has(item.file.key))
+    : firstWave;
   type DayGroupMeta = {
     dir: string;
     mode: "full" | "raw" | "raw-no-del" | "mixed";
@@ -1224,11 +1320,11 @@ async function readCompactedOpsFold<
   };
   const dayGroupByFile = new Map<string, DayGroupMeta>();
   const dayGroups: DayGroupMeta[] = [];
-  let remainingFirstWave = firstWave;
+  let remainingFirstWave = ledgerWave;
 
   if (spec.dayFold && source.cacheScope) {
     const byDir = new Map<string, FirstWaveItem[]>();
-    for (const item of firstWave) {
+    for (const item of ledgerWave) {
       if (!item.parsed || !isFileInterior(item.file, item.parsed)) continue;
       const list = byDir.get(item.parsed.dir) ?? [];
       list.push(item);
@@ -1286,12 +1382,9 @@ async function readCompactedOpsFold<
               for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
             }
           }
-          progress.toDecode += group.items.length;
+          // Not progress: these files are never opened.
           stats.cached += group.items.length;
           stats.read += group.items.length;
-          progress.cached += group.items.length;
-          progress.done += group.items.length;
-          onProgress?.({ ...progress });
           spec.mergeFold(totalFold, hit);
           return;
         }
@@ -1303,7 +1396,7 @@ async function readCompactedOpsFold<
       signal,
     );
     if (dayHitFiles.size > 0) {
-      remainingFirstWave = firstWave.filter((item) => !dayHitFiles.has(item.file.key));
+      remainingFirstWave = ledgerWave.filter((item) => !dayHitFiles.has(item.file.key));
     }
   }
 
@@ -1402,6 +1495,19 @@ export async function readIngestLifecycle(
         : file.key,
     allowFileSpanCache: (file) => !isHistoricalFile(file),
     loadFileFold: loadIngestFileFold,
+    summaries: {
+      dataset: "ingest_billing",
+      evictPrefix: "processed/ops/ingest_billing/",
+      // Summaries leave out output keys, so only days older than both cutoffs can use them.
+      eligible: (dayEndMs) =>
+        options.convertedOnly === true
+        || (options.omitIntervals === true
+          && hasDeletedSinceCutoff
+          && dayEndMs <= deletedParquetSinceMs
+          && (!hasOutputsCutoff || dayEndMs <= outputsFromMs)),
+      decode: async (key, bytes) =>
+        decodeBillingPart(key, await readColumns(bytes, [...BILLING_PART_COLUMNS])),
+    },
     readPersistedForFile: source.readIngestFold
       ? async (file, sig) => {
           const full = await source.readIngestFold!(file.key, sig);

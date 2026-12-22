@@ -15,7 +15,7 @@ use crate::{
     },
     shell::Runtime,
     telemetry::{
-        self, compact,
+        self, billing_rollup, compact,
         flush::{self as log_flush, ClearError, FlushStatus, FlushTarget},
         write_log, LogBuffer, LogKind, OperationalLogSettings, Tier, WritableLogKind,
     },
@@ -1320,11 +1320,53 @@ fn compact_stage<R: Runtime>(
             row.error = Some(error);
         }
     }
+    if !row.more_pending
+        && row.outcome != "error"
+        && store.service.delete_after
+        && runtime.vcpu_ms() < billing_rollup::START_VCPU_MS
+    {
+        roll_up_billing(store, &cdn_key, settings, &mut row);
+    }
     if row.outcome == "idle" {
         return None;
     }
     finish_row(runtime, &mut row, before, began, &span);
     Some(row)
+}
+
+fn roll_up_billing<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    settings: &OperationalLogSettings,
+    row: &mut StageRow,
+) {
+    let report = match billing_rollup::billing_rollup(store, cdn_key, settings, TAIL + 2) {
+        Ok(report) => report,
+        Err(error) => {
+            row.outcome = "error";
+            row.error = Some(error);
+            return;
+        }
+    };
+    let worked = report.parts > 0 || report.deleted > 0;
+    if worked {
+        row.more_pending = report.more_pending;
+        row.outcome = if report.more_pending {
+            "partial"
+        } else {
+            "done"
+        };
+        row.details = Some(json!({"billing_rollup": {
+            "parts": report.parts, "sources": report.sources,
+            "bytes": report.bytes, "deleted": report.deleted,
+        }}));
+    }
+    if let Some(error) = report.errors.into_iter().next() {
+        if !worked {
+            row.outcome = "error";
+        }
+        row.error.get_or_insert(error);
+    }
 }
 
 /// Compaction passes one maintenance turn may chain. Each is a fresh worker execution with its

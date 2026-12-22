@@ -820,6 +820,29 @@ describe("measureEstimate", () => {
     expect(unmeasured.measuredInputs.rawBytesPerGzByte).toBeUndefined();
   });
 
+  it("measures summed ingest rows like the files they stand for", () => {
+    const files = Array.from({ length: 6 }, (_, i) => ({
+      timestamp: i * 20_000,
+      status: "converted",
+      raw_size: 100,
+      rows: 10,
+    }));
+    // Two minutes, each with files at seconds 0, 20 and 40.
+    const seconds: [number, number] = [1 + (1 << 20), 1 << 8];
+    const summed = [0, 60_000].map((timestamp) => ({
+      timestamp,
+      status: "converted",
+      raw_size: 300,
+      rows: 30,
+      count: 3,
+      seconds,
+    }));
+    const one = measureEstimate({ ...base, files });
+    const many = measureEstimate({ ...base, files: summed });
+    expect(many.inputs).toEqual(one.inputs);
+    expect(many.measuredInputs).toEqual(one.measuredInputs);
+  });
+
   it("keeps unavailable edge traffic unmeasured instead of turning it into zero", () => {
     const measured = measureEstimate({ ...base, traffic: [{ requests: 1000 }] });
     expect(measured.inputs.requestsPerDay).toBe(1000);

@@ -24,12 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CHUNK_SOURCES: usize = 24;
 const STATE_KEY: &str = "logs:compact_state";
 const QUEUE_PREFIX: &str = "logs:compact_delete:";
-const DAY_S: i64 = 86_400;
-const CLOSE_GRACE_S: i64 = 2 * 3600;
+pub(super) const DAY_S: i64 = 86_400;
+pub(super) const CLOSE_GRACE_S: i64 = 2 * 3600;
 const LOOKBACK_DAYS: i64 = 30;
 /// Compacted days stay under review this long, so a window flushed late is still picked up.
-const REVISIT_DAYS: i64 = 2;
-const REVISIT_INTERVAL_S: i64 = 6 * 3600;
+pub(super) const REVISIT_DAYS: i64 = 2;
+pub(super) const REVISIT_INTERVAL_S: i64 = 6 * 3600;
 const OPEN_DAY_INTERVAL_S: i64 = 60 * 60;
 const OPEN_DAY_WINDOW_AGE_S: u64 = 5 * 60;
 /// Day LIST, queue read, two source GETs, PUT and queue insert.
@@ -426,7 +426,19 @@ fn day_label(day: i64) -> String {
     format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
 }
 
-fn day_folder_of(day: i64) -> String {
+/// The last unix day `log_compact` has fully compacted for `kind`.
+pub(super) fn compacted_through<R: Runtime>(
+    runtime: &R,
+    kind: LogKind,
+) -> Result<Option<i64>, String> {
+    let record = runtime.admin_get(STATE_KEY)?;
+    let state: State = record
+        .and_then(|r| Deserialize::deserialize(&r.value).ok())
+        .unwrap_or_default();
+    Ok(state.done.get(kind.as_str()).copied())
+}
+
+pub(super) fn day_folder_of(day: i64) -> String {
     let t = time::OffsetDateTime::from_unix_timestamp(day * DAY_S)
         .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     format!(
@@ -976,7 +988,7 @@ pub fn log_compact<R: Runtime>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::telemetry) mod tests {
     use super::*;
 
     #[test]
@@ -1186,7 +1198,7 @@ mod tests {
         assert_eq!(parse_compact_name(&key), None);
     }
 
-    mod open_day_tests {
+    pub(in crate::telemetry) mod open_day_tests {
         use super::*;
         use crate::{
             admin::{FosRequest, FosResponse, Record, Service},
@@ -1199,17 +1211,17 @@ mod tests {
             time::Instant,
         };
 
-        struct OpenDayRt {
-            now: Cell<u64>,
-            remaining: Cell<u32>,
+        pub(in crate::telemetry) struct OpenDayRt {
+            pub(in crate::telemetry) now: Cell<u64>,
+            pub(in crate::telemetry) remaining: Cell<u32>,
             heap_mib: Cell<Option<u32>>,
             linear_memory_high_water_bytes: Cell<Option<u64>>,
-            kv: RefCell<BTreeMap<String, (u64, Value)>>,
-            bucket: RefCell<BTreeMap<String, Vec<u8>>>,
+            pub(in crate::telemetry) kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            pub(in crate::telemetry) bucket: RefCell<BTreeMap<String, Vec<u8>>>,
         }
 
         impl OpenDayRt {
-            fn new(now: u64) -> Self {
+            pub(in crate::telemetry) fn new(now: u64) -> Self {
                 Self {
                     now: Cell::new(now),
                     remaining: Cell::new(200),
@@ -1386,7 +1398,7 @@ mod tests {
             }
         }
 
-        fn test_service() -> Service {
+        pub(in crate::telemetry) fn test_service() -> Service {
             serde_json::from_value(json!({
                 "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
                 "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",

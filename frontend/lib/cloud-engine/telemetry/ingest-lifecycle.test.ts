@@ -196,6 +196,102 @@ describe("readIngestLifecycle", () => {
     expect(finalizeIngestLifecycle(decoded, { omitIntervals: true }).recentDeletedIds).toEqual(["raw_rum:a"]);
   });
 
+  it("counts a converted file once when its raw delete repeats the status", () => {
+    const row = { timestamp: BASE_DAY, raw_key: "a", raw_size: 10, status: "converted" };
+    const fold = createIngestLifecycleFold();
+    foldIngestRows(fold, [row, { ...row, raw_deleted: true, raw_deleted_at: BASE_DAY + 1000, state_version: 2 }]);
+    expect(finalizeIngestLifecycle(fold).convertedFiles).toHaveLength(1);
+  });
+
+  it("reads a day's billing summary only while it covers the listed ledger files", async () => {
+    const hour = 3_600_000;
+    const minute = BASE_DAY / 60_000;
+    const day = "year=2026/month=11/day=10/";
+    const made = `processed/ops/ingest_files/${day}hour=00/window=${minute}-${minute}-aa-n2.parquet`;
+    const gone = `processed/ops/ingest_files/${day}hour=01/window=${minute + 60}-${minute + 60}-bb-n2.parquet`;
+    const part = `processed/ops/ingest_billing/${day}hour=23/window=${minute}-${minute + 1439}-billing00ff-n4.parquet`;
+    const created = [["a", 100, 1000], ["b", 300, 2000]] as const;
+    const column = (name: string, type: "STRING" | "DOUBLE" | "BOOLEAN", data: unknown[]) => ({ name, type, data });
+    const nulls = [null, null, null, null];
+    const files = {
+      [made]: makeIngestParquet(created.map(([raw_key, raw_size, offset]) => (
+        { timestamp: BASE_DAY + offset, event_id: raw_key, raw_key, raw_size, status: "converted" }
+      ))),
+      [gone]: makeIngestParquet(created.map(([raw_key, raw_size]) => (
+        { timestamp: BASE_DAY + hour, event_id: `${raw_key}-gone`, raw_key, raw_size, status: "converted",
+          state_version: 2, raw_deleted: true, raw_deleted_at: BASE_DAY + hour }
+      ))),
+      // Rows: the two source files, their deleted pair, and their conversions.
+      [part]: parquetWriteBuffer({ columnData: [
+        column("rec", "STRING", ["source", "source", "pair", "conv"]),
+        column("name", "STRING", [made, gone, null, null]),
+        column("rum", "BOOLEAN", [null, null, false, false]),
+        column("c_ms", "DOUBLE", [BASE_DAY + 1000, BASE_DAY + hour, BASE_DAY + 1750, BASE_DAY]),
+        column("d_ms", "DOUBLE", [BASE_DAY + 2000, BASE_DAY + hour, BASE_DAY + hour, null]),
+        column("n", "DOUBLE", [2, 2, 2, 2]),
+        column("bytes", "DOUBLE", [null, null, 400, 400]),
+        column("raw_bytes", "DOUBLE", nulls),
+        column("rows", "DOUBLE", nulls),
+        column("sec_lo", "DOUBLE", [null, null, null, 6]),
+        column("sec_hi", "DOUBLE", nulls),
+        column("deleted", "BOOLEAN", nulls),
+        column("seen", "BOOLEAN", nulls),
+        column("row_at", "DOUBLE", nulls),
+        column("version", "DOUBLE", nulls),
+      ] }),
+    };
+    const read = async (listed: string[], extra: Partial<Parameters<typeof readIngestLifecycle>[1]> = {}) => {
+      clearOpsDecodedCache();
+      const { src, fetchCalls } = makeSource({ files, manifestFiles: [] });
+      src.fetchJson = async (url) => {
+        if (url.includes("/live")) return { rows: [], next_cursor: null };
+        const dataset = new URL(url, "http://localhost").searchParams.get("dataset");
+        return {
+          files: listed
+            .filter((key) => key.includes(dataset === "ops:ingest_billing" ? "/ingest_billing/" : "/ingest_files/"))
+            .map((key) => ({ key, start: new Date(BASE_DAY).toISOString(), end: new Date(BASE_DAY + hour).toISOString(),
+              size: files[key].byteLength, rows: 2 })),
+          next_cursor: null,
+          complete: true,
+        };
+      };
+      const result = await readIngestLifecycle(src, {
+        from: new Date(BASE_DAY).toISOString(),
+        to: new Date(BASE_DAY + 31 * DAY_MS).toISOString(),
+        omitIntervals: true,
+        deletedParquetSinceMs: BASE_DAY + 20 * DAY_MS,
+        billingWindow: { fromMs: BASE_DAY, toMs: BASE_DAY + 31 * DAY_MS },
+        ...extra,
+      });
+      return { result, fetched: fetchCalls.sort() };
+    };
+
+    const ledger = await read([made, gone]);
+    const summarized = await read([made, gone, part]);
+    expect(ledger.fetched).toEqual([made, gone]);
+    expect(summarized.fetched).toEqual([part]);
+    expect(ledger.result.intervalCount).toBe(2);
+    for (const key of ["intervalCount", "bytes", "complete", "deletedBytesByDataset", "recentDeletedIds"] as const) {
+      expect(summarized.result[key]).toEqual(ledger.result[key]);
+    }
+    expect(summarized.result.billingSummary!.totalGbHours)
+      .toBeCloseTo(ledger.result.billingSummary!.totalGbHours, 12);
+
+    // One named file is gone, so the whole part is unusable.
+    const stale = await read([made, part]);
+    expect(stale.fetched).toEqual([part, made].sort());
+    expect(stale.result.intervalCount).toBe(0);
+
+    // The read needs output keys and deleted Parquet, which summaries leave out.
+    expect((await read([made, gone, part], { deletedParquetSinceMs: undefined })).fetched).toEqual([made, gone]);
+
+    const converted = await read([made, gone, part], { deletedParquetSinceMs: undefined, convertedOnly: true });
+    expect(converted.fetched).toEqual([part]);
+    expect(converted.result.convertedFiles).toEqual([
+      { timestamp: BASE_DAY, status: "converted", raw_size: 400, rows: 0, count: 2, seconds: [6, 0] },
+    ]);
+  });
+
   beforeEach(() => {
     clearOpsDecodedCache();
   });

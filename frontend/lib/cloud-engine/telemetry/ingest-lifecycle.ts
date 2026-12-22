@@ -28,6 +28,10 @@ export interface IngestConvertedEntry {
   raw_size: number;
   raw_bytes?: number;
   rows: number;
+  /** Files summed into this entry; absent for one file. */
+  count?: number;
+  /** Seconds of the minute at `timestamp` that had a file, as two 32-bit masks. */
+  seconds?: [number, number];
 }
 
 export interface IngestOutput {
@@ -41,6 +45,8 @@ export interface RawLifecycleState {
   earliestTs: number | null;
   sawNonDeleted: boolean;
   knownSize: number | undefined;
+  /** Raw files summed into this state; absent for one file. */
+  count?: number;
   latest: {
     deleted: boolean;
     deletedAt: number | null;
@@ -161,7 +167,8 @@ function foldSingleRecord(
   }
   const size = parseNumericValue(rawSizeVal);
   const validSize = Number.isFinite(size) && size >= 0 ? size : undefined;
-  if (ts !== null && (statusVal === "converted" || statusVal === "split")) {
+  // A raw-delete row repeats the file's `converted` status.
+  if (ts !== null && rawDeletedVal !== true && (statusVal === "converted" || statusVal === "split")) {
     const rawBytes = parseNumericValue(rawBytesVal);
     const validRawBytes = Number.isFinite(rawBytes) && rawBytes >= 0 ? rawBytes : undefined;
     const rowsNum = parseNumericValue(rowsVal);
@@ -372,6 +379,7 @@ export function mergeIngestLifecycleFold(
         earliestTs: src.earliestTs,
         sawNonDeleted: src.sawNonDeleted,
         knownSize: src.knownSize,
+        ...(src.count !== undefined ? { count: src.count } : {}),
         latest: { ...src.latest },
       });
       continue;
@@ -461,7 +469,7 @@ export function finalizeIngestLifecycle(
       complete = false;
     }
     bytes += entry.knownSize;
-    intervalCount += 1;
+    intervalCount += entry.count ?? 1;
     const { dataset } = entry;
     deletedBytesByDataset[dataset] = (deletedBytesByDataset[dataset] ?? 0) + entry.knownSize;
     if (referenceMs !== undefined && deletedAt <= referenceMs) {
@@ -565,17 +573,17 @@ export function finalizeIngestLifecycle(
 }
 
 type SerializedIngestFold = {
-  v: 3;
+  v: 4;
   r: number;
   min: number | null;
   max: number | null;
-  l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number, 0 | 1][];
+  l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number, 0 | 1, number | null][];
   o: [string, number, [string, number][]][];
   d: string[];
-  c: [number, 0 | 1, number, number | null, number][];
+  c: [number, 0 | 1, number, number | null, number, number | null, [number, number] | null][];
 };
 
-const INGEST_DAY_FOLD_VERSION = 1;
+const INGEST_DAY_FOLD_VERSION = 2;
 
 type SerializedIngestDayFold = {
   v: typeof INGEST_DAY_FOLD_VERSION;
@@ -585,7 +593,7 @@ type SerializedIngestDayFold = {
 
 function toSerializedIngestFold(fold: IngestLifecycleFold): SerializedIngestFold {
   return {
-    v: 3,
+    v: 4,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
     max: Number.isFinite(fold.maxTs) ? fold.maxTs : null,
@@ -599,6 +607,7 @@ function toSerializedIngestFold(fold: IngestLifecycleFold): SerializedIngestFold
       state.latest.rowAt,
       state.latest.version,
       state.dataset === "raw_rum" ? 1 : 0,
+      state.count ?? null,
     ]),
     o: [...fold.outputs].map(([key, output]) => [key, output.createdAt, [...output.shares]]),
     d: [...fold.deletedParquetKeys],
@@ -608,6 +617,8 @@ function toSerializedIngestFold(fold: IngestLifecycleFold): SerializedIngestFold
       f.raw_size,
       f.raw_bytes ?? null,
       f.rows,
+      f.count ?? null,
+      f.seconds ?? null,
     ]),
   };
 }
@@ -624,7 +635,7 @@ export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBu
 function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFold | null {
   if (
     !raw ||
-    raw.v !== 3 ||
+    raw.v !== 4 ||
     typeof raw.r !== "number" ||
     !Array.isArray(raw.l) ||
     !Array.isArray(raw.o) ||
@@ -641,7 +652,7 @@ function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFol
     const item = raw.l[i];
     if (
       !Array.isArray(item) ||
-      item.length !== 9 ||
+      item.length !== 10 ||
       typeof item[0] !== "string" ||
       (item[1] !== null && typeof item[1] !== "number") ||
       (item[2] !== 0 && item[2] !== 1) ||
@@ -650,16 +661,19 @@ function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFol
       (item[5] !== null && typeof item[5] !== "number") ||
       typeof item[6] !== "number" ||
       typeof item[7] !== "number" ||
-      (item[8] !== 0 && item[8] !== 1)
+      (item[8] !== 0 && item[8] !== 1) ||
+      (item[9] !== null && typeof item[9] !== "number")
     ) {
       return null;
     }
     const [key, earliestTs, sawNonDeleted, knownSize, deleted, deletedAt, rowAt, version] = item;
+    const count = item[9];
     fold.lifecycles.set(key, {
       dataset: item[8] === 1 ? "raw_rum" : "raw_request",
       earliestTs,
       sawNonDeleted: sawNonDeleted === 1,
       knownSize: knownSize === null ? undefined : knownSize,
+      ...(count !== null ? { count } : {}),
       latest: {
         deleted: deleted === 1,
         deletedAt,
@@ -692,22 +706,26 @@ function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFol
     const item = raw.c[i];
     if (
       !Array.isArray(item) ||
-      item.length !== 5 ||
+      item.length !== 7 ||
       typeof item[0] !== "number" ||
       (item[1] !== 0 && item[1] !== 1) ||
       typeof item[2] !== "number" ||
       (item[3] !== null && typeof item[3] !== "number") ||
-      typeof item[4] !== "number"
+      typeof item[4] !== "number" ||
+      (item[5] !== null && typeof item[5] !== "number") ||
+      (item[6] !== null && !Array.isArray(item[6]))
     ) {
       return null;
     }
-    const [timestamp, statusCode, raw_size, raw_bytes, rows] = item;
+    const [timestamp, statusCode, raw_size, raw_bytes, rows, count, seconds] = item;
     fold.convertedFiles.push({
       timestamp,
       status: statusCode === 1 ? "split" : "converted",
       raw_size,
       ...(raw_bytes !== null ? { raw_bytes } : {}),
       rows,
+      ...(count !== null ? { count } : {}),
+      ...(seconds !== null ? { seconds } : {}),
     });
   }
   return fold;

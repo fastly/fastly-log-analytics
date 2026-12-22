@@ -57,8 +57,13 @@ pub fn dataset_root(service: &Service, dataset: &str) -> Option<String> {
         "cmcd_summary" => Some(format!("{}cmcd_summary/", processed_prefix(service))),
         "rum" => Some(format!("{scope}processed/rum/")),
         _ => {
-            let kind = LogKind::parse(dataset.strip_prefix("ops:")?)?;
-            Some(format!("{scope}processed/ops/{}/", kind.as_str()))
+            let name = dataset.strip_prefix("ops:")?;
+            let name = if name == telemetry::billing_rollup::DATASET {
+                name
+            } else {
+                LogKind::parse(name)?.as_str()
+            };
+            Some(format!("{scope}processed/ops/{name}/"))
         }
     }
 }

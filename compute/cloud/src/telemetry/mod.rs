@@ -18,6 +18,7 @@
 //! ```
 
 pub mod api;
+pub mod billing_rollup;
 pub mod compact;
 pub mod execution;
 pub mod flush;

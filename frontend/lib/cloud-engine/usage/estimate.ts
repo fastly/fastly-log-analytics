@@ -1034,6 +1034,10 @@ export interface IngestFileRow {
   /** Decompressed bytes; absent on rows written before ingest recorded it. */
   raw_bytes?: number;
   rows: number;
+  /** Files summed into this row; absent for one file. */
+  count?: number;
+  /** Seconds of the minute at `timestamp` that had a file, as two 32-bit masks. */
+  seconds?: [number, number];
 }
 
 export interface EstimateMeasurements {
@@ -1156,7 +1160,9 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
   }
 
   const converted = m.files.filter((file) => CONVERTED.has(file.status));
-  const F = converted.length;
+  const countFiles = (files: IngestFileRow[]) =>
+    files.reduce((sum, file) => sum + (file.count ?? 1), 0);
+  const F = countFiles(converted);
   const sized = converted.filter((file) => (file.raw_bytes ?? 0) > 0 && file.raw_size > 0 && file.rows > 0);
   const compressed = sized.length > 0
     ? sized
@@ -1178,11 +1184,19 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     setUnit("windowFilesPerFile", m.parquet.files / F);
   }
   if (F > 0 && inputs.logPeriodS > 0) {
-    const periods = new Set(
-      converted.map((file) =>
-        Math.floor(file.timestamp / 1000 / inputs.logPeriodS),
-      ),
-    );
+    const periods = new Set<number>();
+    for (const file of converted) {
+      const seconds = file.timestamp / 1000;
+      if (!file.seconds) {
+        periods.add(Math.floor(seconds / inputs.logPeriodS));
+        continue;
+      }
+      for (let s = 0; s < 60; s++) {
+        if ((file.seconds[s >> 5] >>> (s & 31)) & 1) {
+          periods.add(Math.floor((seconds + s) / inputs.logPeriodS));
+        }
+      }
+    }
     setInput("filesPerPeriod", Math.max(1, F / periods.size));
   }
 
@@ -1205,7 +1219,7 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
         (file) => file.timestamp >= covered.from && file.timestamp < covered.to,
       )
     : converted;
-  const billedF = billed.length;
+  const billedF = countFiles(billed);
   const billedLines = billed.reduce((sum, file) => sum + file.rows, 0);
   // Splits a billed total into a fixed daily part and the per-file default; a
   // total below the default's share means files cost less, not a negative fixed part.
