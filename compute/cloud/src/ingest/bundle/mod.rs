@@ -64,8 +64,9 @@ mod tests;
 
 pub(super) use driver::handle_authorized_worker;
 pub use driver::{
-    bundle_datasets, cmcd_summary_bundle, rum_summary_bundle, summary_bundle, BundleReport,
-    DatasetReports, WorkerBundleReport, WorkerDatasetReports,
+    bundle_datasets, bundle_datasets_with_checks, cmcd_summary_bundle, rum_summary_bundle,
+    summary_bundle, BundleReport, DatasetReports, OpenCheck, WorkerBundleReport,
+    WorkerDatasetReports,
 };
 pub use keys::{
     bundle_prefix, current_hours, day_bundle_key, day_dir, day_view, fingerprint, hour_bundle_key,

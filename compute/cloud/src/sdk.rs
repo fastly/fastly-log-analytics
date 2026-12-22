@@ -587,6 +587,7 @@ impl FastlyRuntime {
                 },
                 "if_generation_match": generation.to_string(),
                 "generation": gen_hdr,
+                "has_generation": gen_hdr.is_some(),
                 "api_pop": response.get_header_str("x-served-by"),
                 "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
                 "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
@@ -1133,6 +1134,68 @@ impl Runtime for FastlyRuntime {
         self.admin_cas_gen(key, generation, value)
             .map(|(committed, _)| committed)
     }
+    fn finish_cas_precondition_failed(
+        &self,
+        kv: &KVStore,
+        key: &str,
+        g_str: &str,
+        value: &Value,
+        coord: Option<KvCoordState>,
+        rest_err: Option<String>,
+    ) -> Result<(bool, Option<String>), String> {
+        use fastly::kv_store::InsertMode;
+        let now_ms = compute_common::runtime::now_ms();
+        let dead_since = coord
+            .as_ref()
+            .filter(|c| c.dead_generation.as_deref() == Some(g_str))
+            .map(|c| c.dead_since_ms)
+            .unwrap_or(0);
+        if crate::admin::transport::allow_stale_pop_overwrite(
+            key,
+            coord.as_ref().and_then(|c| c.last_written_value.as_ref()),
+            value,
+            coord.as_ref().and_then(|c| c.dead_generation.as_deref()),
+            dead_since,
+            g_str,
+            now_ms,
+        ) && self.kv_ops.get() < crate::shell::KV_OP_BUDGET
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            self.charge_kv_class_a()?;
+            let heal_ts = compute_common::runtime::now_ms();
+            let mut heal_val = value.clone();
+            heal_val["_kv_written_ms"] = heal_ts.into();
+            if kv
+                .build_insert()
+                .mode(InsertMode::Overwrite)
+                .execute(key, heal_val.to_string())
+                .is_ok()
+            {
+                self.admin_writes.borrow_mut().insert(key.into(), heal_ts);
+                let mut state = coord.unwrap_or_default();
+                state.record_local_commit(heal_ts, heal_val);
+                self.kv_coord_put(key, &state);
+                self.admin_event(json!({
+                    "event": "admin.state.healed_stale_pop_cache",
+                    "level": "warn",
+                    "coordination_key": key,
+                    "dead_generation": g_str,
+                    "dead_age_ms": heal_ts.saturating_sub(dead_since),
+                    "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
+                    "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
+                }));
+                return Ok((true, None));
+            }
+        }
+        if let Some(err) = rest_err {
+            return Err(err);
+        }
+        let mut state = coord.unwrap_or_default();
+        if state.record_dead(g_str, now_ms) {
+            self.kv_coord_put(key, &state);
+        }
+        Ok((false, None))
+    }
     fn admin_cas_gen(
         &self,
         key: &str,
@@ -1166,6 +1229,43 @@ impl Runtime for FastlyRuntime {
             Some(g) => Some(g.parse::<u64>().map_err(|_| "invalid_generation")?),
             None => None,
         };
+        let direct_rest_token = if crate::admin::transport::is_compaction_state(key)
+            && parsed_gen.is_some()
+            && self.budget.remaining() > 0
+        {
+            self.kv_rest_token()
+        } else {
+            None
+        };
+        if crate::admin::transport::use_direct_rest_cas(
+            key,
+            parsed_gen.is_some(),
+            self.budget.remaining(),
+            direct_rest_token.is_some(),
+        ) {
+            if let (Some(g), Some(g_str), Some(token)) = (parsed_gen, generation, direct_rest_token)
+            {
+                let rest_ts = now();
+                let mut rest_val = value.clone();
+                rest_val["_kv_written_ms"] = rest_ts.into();
+                match self.admin_cas_fresh(key, g, &rest_val.to_string(), &token) {
+                    Ok(Some(new_gen)) => {
+                        self.admin_writes.borrow_mut().insert(key.into(), rest_ts);
+                        self.kv_core_cache_invalidate(key);
+                        let mut state = coord.unwrap_or_default();
+                        state.record_rest_commit(rest_ts, rest_val, new_gen.clone());
+                        self.kv_coord_put(key, &state);
+                        return Ok((true, new_gen));
+                    }
+                    Ok(None) => {
+                        self.kv_core_cache_invalidate(key);
+                        return self
+                            .finish_cas_precondition_failed(kv, key, g_str, value, coord, None);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         for attempt in 0..3 {
             match attempt {
                 1 => std::thread::sleep(std::time::Duration::from_millis(1_150)),
@@ -1228,56 +1328,9 @@ impl Runtime for FastlyRuntime {
                                     Err(err) => rest_err = Some(err),
                                 }
                             }
-                            let now_ms = now();
-                            let dead_since = coord
-                                .as_ref()
-                                .filter(|c| c.dead_generation.as_deref() == Some(g_str))
-                                .map(|c| c.dead_since_ms)
-                                .unwrap_or(0);
-                            if crate::admin::transport::allow_stale_pop_overwrite(
-                                key,
-                                coord.as_ref().and_then(|c| c.last_written_value.as_ref()),
-                                &value,
-                                coord.as_ref().and_then(|c| c.dead_generation.as_deref()),
-                                dead_since,
-                                g_str,
-                                now_ms,
-                            ) && self.kv_ops.get() < crate::shell::KV_OP_BUDGET
-                            {
-                                std::thread::sleep(std::time::Duration::from_millis(1_100));
-                                self.charge_kv_class_a()?;
-                                let heal_ts = now();
-                                let mut heal_val = value.clone();
-                                heal_val["_kv_written_ms"] = heal_ts.into();
-                                if kv
-                                    .build_insert()
-                                    .mode(InsertMode::Overwrite)
-                                    .execute(key, heal_val.to_string())
-                                    .is_ok()
-                                {
-                                    self.admin_writes.borrow_mut().insert(key.into(), heal_ts);
-                                    let mut state = coord.unwrap_or_default();
-                                    state.record_local_commit(heal_ts, heal_val);
-                                    self.kv_coord_put(key, &state);
-                                    self.admin_event(json!({
-                                        "event": "admin.state.healed_stale_pop_cache",
-                                        "level": "warn",
-                                        "coordination_key": key,
-                                        "dead_generation": g_str,
-                                        "dead_age_ms": heal_ts.saturating_sub(dead_since),
-                                        "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
-                                        "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
-                                    }));
-                                    return Ok((true, None));
-                                }
-                            }
-                            if let Some(err) = rest_err {
-                                return Err(err);
-                            }
-                            let mut state = coord.unwrap_or_default();
-                            if state.record_dead(g_str, now_ms) {
-                                self.kv_coord_put(key, &state);
-                            }
+                            return self.finish_cas_precondition_failed(
+                                kv, key, g_str, &value, coord, rest_err,
+                            );
                         }
                     }
                     return Ok((false, None));

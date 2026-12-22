@@ -259,6 +259,15 @@ pub fn is_compaction_state(key: &str) -> bool {
         || crate::ingest::compaction::RUM_STATE_KEYS.contains(&key)
 }
 
+pub fn use_direct_rest_cas(
+    key: &str,
+    has_gen: bool,
+    budget_remaining: u32,
+    has_token: bool,
+) -> bool {
+    is_compaction_state(key) && has_gen && budget_remaining > 0 && has_token
+}
+
 pub fn confirm_compaction_record(
     api: Record,
     local: Option<Record>,
@@ -2044,5 +2053,30 @@ mod tests {
             .err(),
             Some("admin_state_confirmation_stale"),
         );
+    }
+
+    #[test]
+    fn use_direct_rest_cas_requires_compaction_key_gen_budget_and_token() {
+        for key in [crate::ingest::compaction::STATE_KEY]
+            .into_iter()
+            .chain(crate::ingest::compaction::RUM_STATE_KEYS)
+        {
+            assert!(super::use_direct_rest_cas(key, true, 1, true));
+            assert!(!super::use_direct_rest_cas(key, false, 1, true));
+            assert!(!super::use_direct_rest_cas(key, true, 0, true));
+            assert!(!super::use_direct_rest_cas(key, true, 1, false));
+        }
+        assert!(!super::use_direct_rest_cas(
+            crate::ingest::WATERMARK_KEY,
+            true,
+            4,
+            true,
+        ));
+        assert!(!super::use_direct_rest_cas(
+            crate::ingest::PLAN_KEY,
+            true,
+            4,
+            true,
+        ));
     }
 }
