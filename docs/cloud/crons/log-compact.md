@@ -68,6 +68,8 @@ If a day's ledger file set changes, its parts are deleted and rebuilt. A day wit
 
 **Reader rule** (`telemetry/engine.ts`, `telemetry/billing-part.ts`). A part is used only while every ledger file it names is still listed; everything else is read from the ledger, so a missing or stale part costs requests, not accuracy. Summaries have no output keys or deleted Parquet keys, so billing reads use them only for days that end before the storage snapshot's cutoffs; the Cost Estimator's conversions-only read uses them for any day.
 
+A `pair` has no raw key, so a second delete row for the same file in a later part (possible if `raw_delete` stops between deleting and updating its queue) counts that file's bytes twice.
+
 Parts expire with the `ingest_files` retention ([retention-sweep.md](retention-sweep.md)).
 
 ## Roles and permissions
