@@ -21,9 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const STATE_LIMIT: usize = 4 * 1024 * 1024;
 const IDENTITY_LIMIT: usize = 16_384;
 pub const SNAPSHOT_SECONDS: u64 = 600;
-const INLINE_CURSOR_MAX_BYTES: usize = 3_072;
+const INLINE_CURSOR_MAX_BYTES: usize = 4_096;
 const CURSOR_INLINE_PREFIX: &str = "z1:";
-const CURSOR_CACHE_PREFIX: &str = "cc:";
 const CURSOR_CACHE_RESERVE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +50,15 @@ fn cursor_cache_key(service_id: &str, digest: &str) -> String {
     format!("fla-cat-cur:{service_id}:{digest}")
 }
 
+fn fos_cursor_digest(key: &str) -> Option<&str> {
+    let name = key.rsplit('/').next()?.strip_suffix(".json")?;
+    let digest = name
+        .strip_prefix("cursor-")
+        .or_else(|| name.strip_prefix("forks-"))
+        .or_else(|| name.strip_prefix("delta-"))?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
 pub(super) fn save_ephemeral_cursor<R: Runtime>(
     store: &Store<'_, R>,
     key_prefix: &str,
@@ -64,30 +72,25 @@ pub(super) fn save_ephemeral_cursor<R: Runtime>(
             URL_SAFE_NO_PAD.encode(&compressed)
         ));
     }
-    if crate::shell::cache_ops_remaining(store.runtime) > CURSOR_CACHE_RESERVE {
-        let digest = compute_common::crypto::sha256_hex(&compressed);
-        let cache_key = cursor_cache_key(&store.service.service_id, &digest);
-        let surrogate = format!("fla-cat-cur-{}", store.service.service_id);
-        if store
-            .runtime
-            .core_cache_put(
-                &cache_key,
-                &[surrogate.as_str()],
-                std::time::Duration::from_secs(SNAPSHOT_SECONDS),
-                compressed,
-                Vec::new(),
-            )
-            .is_ok()
-        {
-            return Ok(format!("{CURSOR_CACHE_PREFIX}{digest}"));
-        }
-    }
+    // Larger cursors write through to FOS so cross-site POP cache misses never trigger 409s,
+    // while Core Cache serves the common same-node read without a FOS GET.
     let digest = compute_common::crypto::sha256_hex(&body);
     let key = format!(
         "{}processed/_catalog/{key_prefix}{digest}.json",
         crate::ingest::scope(store.service)
     );
     put_cursor_verified(store, &key, body)?;
+    if crate::shell::cache_ops_remaining(store.runtime) > CURSOR_CACHE_RESERVE {
+        let cache_key = cursor_cache_key(&store.service.service_id, &digest);
+        let surrogate = format!("fla-cat-cur-{}", store.service.service_id);
+        let _ = store.runtime.core_cache_put(
+            &cache_key,
+            &[surrogate.as_str()],
+            std::time::Duration::from_secs(SNAPSHOT_SECONDS),
+            compressed,
+            Vec::new(),
+        );
+    }
     Ok(key)
 }
 
@@ -108,18 +111,18 @@ pub(super) fn load_cursor_bytes<R: Runtime>(
         }
         return decode_zstd_limited(&compressed, limit);
     }
-    if let Some(digest) = key.strip_prefix(CURSOR_CACHE_PREFIX) {
-        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("catalog_cursor_invalid".into());
-        }
-        let cache_key = cursor_cache_key(&store.service.service_id, digest);
-        return match store.runtime.core_cache_lookup(&cache_key) {
-            Ok(Some((compressed, _))) => decode_zstd_limited(&compressed, limit),
-            Ok(None) | Err(_) => Err(expired_err.into()),
-        };
-    }
     if !key.starts_with(fos_prefix) {
         return Err("catalog_cursor_invalid".into());
+    }
+    if let Some(digest) = fos_cursor_digest(key) {
+        if crate::shell::cache_ops_remaining(store.runtime) > CURSOR_CACHE_RESERVE {
+            let cache_key = cursor_cache_key(&store.service.service_id, digest);
+            if let Ok(Some((compressed, _))) = store.runtime.core_cache_lookup(&cache_key) {
+                if let Ok(body) = decode_zstd_limited(&compressed, limit) {
+                    return Ok(body);
+                }
+            }
+        }
     }
     store
         .get_direct(key, limit)?
@@ -3666,7 +3669,7 @@ mod tests {
     }
 
     #[test]
-    fn ephemeral_cursor_inlines_small_and_caches_large_without_fos_puts() {
+    fn ephemeral_cursor_inlines_small_and_caches_large_with_fos_fallback() {
         use crate::{
             admin::{FosRequest, FosResponse, Record},
             setup::SetupStores,
@@ -3681,6 +3684,7 @@ mod tests {
         struct CacheRt {
             cache: RefCell<BTreeMap<String, Vec<u8>>>,
             fos_puts: Cell<u32>,
+            fos_gets: Cell<u32>,
             kv: RefCell<BTreeMap<String, Value>>,
             objects: RefCell<BTreeMap<String, Vec<u8>>>,
         }
@@ -3732,9 +3736,18 @@ mod tests {
             fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
                 if request.method == "PUT" {
                     self.fos_puts.set(self.fos_puts.get() + 1);
-                    return Err("unexpected_fos_put".into());
+                    self.objects
+                        .borrow_mut()
+                        .insert(request.key.to_owned(), request.body);
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        retry_after: None,
+                        cdn_cache: None,
+                    });
                 }
                 if request.method == "GET" {
+                    self.fos_gets.set(self.fos_gets.get() + 1);
                     if let Some(body) = self.objects.borrow().get(request.key) {
                         return Ok(FosResponse {
                             status: 200,
@@ -3751,6 +3764,15 @@ mod tests {
                     });
                 }
                 Err("unexpected_method".into())
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                use md5::{Digest, Md5};
+                let etag = hex::encode(Md5::digest(&request.body));
+                let response = self.admin_fos(request)?;
+                Ok((response, Some(etag)))
             }
             fn core_cache_put(
                 &self,
@@ -3779,6 +3801,7 @@ mod tests {
         let rt = CacheRt {
             cache: RefCell::new(BTreeMap::new()),
             fos_puts: Cell::new(0),
+            fos_gets: Cell::new(0),
             kv: RefCell::new(BTreeMap::new()),
             objects: RefCell::new(BTreeMap::new()),
         };
@@ -3791,11 +3814,11 @@ mod tests {
             vcpu_start: 0,
         };
 
-        // Small cursor inlines with z1: prefix (0 FOS PUTs, 0 cache entries).
+        // Small cursor inlines with z1: prefix (0 FOS PUTs, 0 FOS GETs, 0 cache entries).
         let small = br#"{"hello":"world"}"#.to_vec();
         let tok = save_ephemeral_cursor(&store, "cursor-", small.clone()).unwrap();
         assert!(tok.starts_with(CURSOR_INLINE_PREFIX), "{tok}");
-        assert_eq!(rt.fos_puts.get(), 0);
+        assert_eq!((rt.fos_puts.get(), rt.fos_gets.get()), (0, 0));
         assert!(rt.cache.borrow().is_empty());
         assert_eq!(
             load_cursor_bytes(
@@ -3820,7 +3843,7 @@ mod tests {
             "catalog_cursor_invalid"
         );
 
-        // Incompressible payload > INLINE_CURSOR_MAX_BYTES goes to Core Cache (0 FOS PUTs).
+        // Large payload > INLINE_CURSOR_MAX_BYTES writes through to FOS and warms Core Cache.
         let large: Vec<u8> = (0..16_384u32)
             .map(|i| {
                 let mut x = i.wrapping_mul(0x9e37_79b1);
@@ -3830,13 +3853,18 @@ mod tests {
                 (x & 0xff) as u8
             })
             .collect();
-        let cc_tok = save_ephemeral_cursor(&store, "cursor-", large.clone()).unwrap();
-        assert!(cc_tok.starts_with(CURSOR_CACHE_PREFIX), "{cc_tok}");
-        assert_eq!(rt.fos_puts.get(), 0);
+        let fos_key = save_ephemeral_cursor(&store, "cursor-", large.clone()).unwrap();
+        assert!(
+            fos_key.starts_with("processed/_catalog/cursor-"),
+            "{fos_key}"
+        );
+        assert_eq!(rt.fos_puts.get(), 1);
+        assert_eq!(rt.cache.borrow().len(), 1);
+        // Same-node read hits Core Cache with 0 FOS GETs.
         assert_eq!(
             load_cursor_bytes(
                 &store,
-                &cc_tok,
+                &fos_key,
                 "processed/_catalog/",
                 STATE_LIMIT,
                 "catalog_cursor_expired"
@@ -3844,31 +3872,24 @@ mod tests {
             .unwrap(),
             large
         );
-        assert_eq!(
-            load_cursor_bytes(
-                &store,
-                "cc:not-a-digest",
-                "processed/_catalog/",
-                STATE_LIMIT,
-                "catalog_cursor_expired"
-            )
-            .unwrap_err(),
-            "catalog_cursor_invalid"
-        );
+        assert_eq!(rt.fos_gets.get(), 0);
+        // Cross-site Core Cache miss falls back cleanly to FOS instead of returning 409.
         rt.cache.borrow_mut().clear();
         assert_eq!(
             load_cursor_bytes(
                 &store,
-                &cc_tok,
+                &fos_key,
                 "processed/_catalog/",
                 STATE_LIMIT,
                 "catalog_cursor_expired"
             )
-            .unwrap_err(),
-            "catalog_cursor_expired"
+            .unwrap(),
+            large
         );
+        assert_eq!(rt.fos_gets.get(), 1);
 
         // forked_page_ephemeral returns per-shard inline tokens with 0 FOS PUTs.
+        rt.fos_puts.set(0);
         let day = 1_799_971_200i64;
         let hours = (0..24)
             .map(|h| {
