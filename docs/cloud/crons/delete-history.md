@@ -99,7 +99,7 @@ Admin only (`/api/admin/*` is admin-gated and routed in `Shell::route`, `shell.r
 
 ## Code
 
-- `compute/cloud/src/admin/logs.rs`: constants (`JOB_KEY`, `LAST_SWEEP_KEY`, `MAX_HISTORY_DAYS`).
+- `compute/cloud/src/admin/logs.rs`: constants (`JOB_KEY`, `MAX_HISTORY_DAYS`).
 - `compute/cloud/src/admin/logs.rs`: `HistoryJob`.
 - `compute/cloud/src/admin/logs.rs`: start endpoint (`delete_history`).
 - `compute/cloud/src/admin/logs.rs`: `step_history`.

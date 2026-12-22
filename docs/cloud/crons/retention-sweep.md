@@ -37,18 +37,18 @@ Without it, FOS storage would grow without bound. This retention sweep replaces 
 ## How it works
 
 **Trigger** (`sweep_stage`, `admin/logs.rs`)
-1. On its round-robin turn in the stage worker ([stage-worker.md](stage-worker.md)), require `reserve + 3` calls, where `reserve` is `STAGE_CALL_RESERVE` (12). If there is room, read KV `retention:last_sweep` = `{at, complete, next}`.
+1. On its round-robin turn in the stage worker ([stage-worker.md](stage-worker.md)), require `reserve + 3` calls, where `reserve` is `STAGE_CALL_RESERVE` (12). If there is room, read KV `retention:state` (which stores `last_sweep = {at, complete, next}` and `purge_pending`).
 2. The sweep is due if any of these hold:
-   - there is no record;
+   - there is no `last_sweep`;
    - `complete` is false;
    - at least 6 h have passed since `at` (`SWEEP_INTERVAL_S`, `ingest/retention.rs`).
-3. If due, run `retention_sweep_from(store, settings, reserve, None, next)`. An unfinished sweep resumes at the first unfinished dataset.
-4. On success, deleted keys are written as `ingest_files` rows with `status = parquet_deleted` (`write_parquet_deleted_logs`), and `note_sweep` CASes `{at, complete: !more_pending, next}`. The CAS result is ignored.
+3. If due, run `retention_sweep_from_state(store, settings, reserve, None, next, ...)`. An unfinished sweep resumes at the first unfinished dataset.
+4. On success, deleted keys are written as `ingest_files` rows with `status = parquet_deleted` (`write_parquet_deleted_logs`), and `last_sweep` (`{at, complete: !more_pending, next}`) is saved back into `retention:state` in the same CAS (`admin_cas_gen`).
 
-**Sweep** (`retention_sweep_from`)
+**Sweep** (`retention_sweep_from_state`)
 - A sweep that starts at dataset 0 (not a resumed one) first retires expired request-catalog entries (`catalog::retire_reserving`, needs `room(5)`). While retired entries are still in their grace period, the `request`, `summary:request` and `summary_bundle:request` datasets are skipped and the sweep stays unfinished.
 - After the first dataset that deleted something, the sweep stops once the execution has used 700 ms of vCPU (`VCPU_STOP_MS`).
-- Before its first delete the sweep writes the KV marker `retention:purge` (`PURGE_KEY`). At the end, while the marker is set, it purges the surrogate key `fla-fos-{sid}` on the front service (`purge_edge`) and deletes the marker, so no expired object is still served from the edge. A missing front service id or token is logged and not retried until the next sweep; an API error leaves the sweep unfinished.
+- Before its first delete the sweep records `purge_pending` inside `retention:state` via `admin_cas_gen` (without pre-writing `datasets`). At the end, while `purge_pending` is set, it purges the surrogate key `fla-fos-{sid}` on the front service (`purge_edge`) and clears `purge_pending` in the final `retention:state` CAS, so no expired object is still served from the edge. A missing front service id or token is logged and not retried until the next sweep; an API error leaves `purge_pending` set and the sweep unfinished.
 
 **Datasets** (`datasets`, `ingest/retention.rs`)
 - `request` and `rum`, then `ops:{kind}` for each `LogKind`, then `summary:request`, `summary_bundle:request`, `summary_bundle:cmcd_summary`, `summary:cmcd_summary` (all with `log_retention_days`), `summary_bundle:rum` (`rum_retention_days`), `bloom:request` (`log_retention_days`), `bloom:rum` (`rum_retention_days`) and `ops:ingest_billing` (the `ingest_files` retention; see [log-compact.md](log-compact.md#billing-rollup)). New datasets are added at the end so stored resume indexes keep naming the same datasets.
@@ -81,7 +81,7 @@ Admin only. The manual sweep endpoint is audited. Retention days are edited by a
 
 - `POST /api/admin/logs/sweep` (`sweep`, `admin/logs.rs`):
   - Returns 409 `data_reset_in_progress` while a data reset is fencing the service.
-  - Runs a sweep with a fresh wall clock, resuming at `next` when the last sweep was unfinished (otherwise from dataset 0), keeping `max(STAGE_CALL_RESERVE, AUDIT_TAIL)` calls. It writes the `parquet_deleted` rows when 4 calls above the audit tail remain, then calls `note_sweep`.
+  - Runs a sweep with a fresh wall clock, resuming at `next` when the last sweep was unfinished (otherwise from dataset 0), keeping `max(STAGE_CALL_RESERVE, AUDIT_TAIL)` calls. It writes the `parquet_deleted` rows when 4 calls above the audit tail remain and persists `last_sweep` inside `retention:state`.
   - Returns `{deleted, failed, bytes, more_pending, datasets, backend_calls}`. Returns 502 on error.
   - Audited as `log_retention_sweep_requested`. It writes no `cron_runs` row.
   - No page sends it today. The Cloud adapter maps `POST /api/admin/metadata-cleanup` with `action: "sweep_retention"` to it (`frontend/lib/cloud-engine/adapter.ts`, `sweepRetention` in `telemetry/admin.ts`).
@@ -100,9 +100,9 @@ Admin only. The manual sweep endpoint is audited. Retention days are edited by a
 ## Constraints and gotchas
 
 **Cost**
-- The `retention:last_sweep` GET costs 1 call in the stage execution whenever the turn reaches the sweep, even when no sweep is due.
-- Each dataset costs 1 state GET and one state CAS on the way out. Each page costs 1 LIST, and each page with expired keys 1 DeleteObjects POST (more with the worker fallback).
-- A sweep that deletes anything adds the `retention:purge` CAS, the edge purge API call and the marker delete.
+- The `retention:state` GET costs 1 call in the stage execution whenever the turn reaches the sweep, even when no sweep is due.
+- Each dataset costs 1 LIST per page and 1 DeleteObjects POST per page with expired keys (more with the worker fallback); dataset progress, `last_sweep`, and `purge_pending` share `retention:state`.
+- A sweep that deletes anything adds the `purge_pending` CAS (`admin_cas_gen` to avoid a reread) and the edge purge API call, clearing `purge_pending` in the final `retention:state` CAS.
 
 **Cadence**
 - A finished generation is not rescanned until the cutoff day changes. Folders that expire later the same UTC day therefore wait until the next day's generation, even though the sweep runs every 6 h.
@@ -127,8 +127,8 @@ Admin only. The manual sweep endpoint is audited. Retention days are edited by a
 
 ## Code
 
-- `compute/cloud/src/ingest/retention.rs`: `SWEEP_INTERVAL_S`, `VCPU_STOP_MS`, `STAGE_CALL_RESERVE`, `PURGE_KEY`, `SweepReport`, `SweepState`, `datasets`, `folder_end`, `retention_sweep`, `retention_sweep_from`, `purge_edge`, `sweep_dataset`.
+- `compute/cloud/src/ingest/retention.rs`: `SWEEP_INTERVAL_S`, `VCPU_STOP_MS`, `STAGE_CALL_RESERVE`, `STATE_KEY`, `LastSweep`, `SweepReport`, `SweepState`, `datasets`, `folder_end`, `retention_sweep`, `retention_sweep_from`, `retention_sweep_from_state`, `last_sweep_of`, `purge_edge`, `sweep_dataset`.
 - `compute/cloud/src/ingest/catalog.rs`: `retire_reserving`.
-- `compute/cloud/src/admin/logs.rs`: `LAST_SWEEP_KEY`, `sweep` (endpoint), `note_sweep`, `sweep_stage`, `write_parquet_deleted_logs`.
+- `compute/cloud/src/admin/logs.rs`: `sweep` (endpoint), `sweep_stage`, `write_parquet_deleted_logs`.
 - `compute/cloud/src/admin/model.rs`: `Provision`, `MAX_RETENTION_DAYS`, `deserialize_retention`.
 - `compute/cloud/src/telemetry/mod.rs`: `LogKind::default_retention_days`, `OperationalLogSettings` (defaults and validation).

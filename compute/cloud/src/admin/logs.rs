@@ -22,10 +22,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 const JOB_KEY: &str = "logs:delete_history";
-const LAST_SWEEP_KEY: &str = "retention:last_sweep";
 const MAX_HISTORY_DAYS: u64 = 3650;
 /// CDN key read, state read and write, and the smallest useful chunk.
 const MIN_COMPACT_CALLS: u32 = 6;
@@ -190,7 +190,9 @@ fn status(runtime: &impl Runtime) -> Outcome {
         json!({
             "delete_history": get(JOB_KEY),
             "storage_reconcile": reconcile,
-            "last_sweep": get(LAST_SWEEP_KEY),
+            "last_sweep": get(retention::STATE_KEY)
+                .as_ref()
+                .and_then(retention::last_sweep_of),
             "backfill": get(crate::ingest::BACKFILL_KEY),
         }),
         None,
@@ -428,20 +430,29 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
     }
     caller(runtime, "cron:retention");
     let settings = telemetry::api::operational_settings(runtime);
-    let last = runtime.admin_get(LAST_SWEEP_KEY).ok().flatten();
-    let resume_from = last
+    let state_record = match runtime.admin_get(retention::STATE_KEY) {
+        Ok(record) => record,
+        Err(error) => return fail(503, &error),
+    };
+    let resume_from = state_record
         .as_ref()
-        .filter(|record| !record.value["complete"].as_bool().unwrap_or(true))
-        .map_or(0, |record| {
-            record.value["next"].as_u64().unwrap_or(0) as usize
-        });
+        .and_then(|record| retention::last_sweep_of(&record.value))
+        .filter(|last| !last.complete)
+        .map_or(0, |last| last.next);
     let store = installed.store(runtime, Instant::now());
     let reserve = retention::STAGE_CALL_RESERVE.max(AUDIT_TAIL);
-    let report =
-        match retention::retention_sweep_from(&store, &settings, reserve, None, resume_from) {
-            Ok(report) => report,
-            Err(error) => return fail(502, &error),
-        };
+    let report = match retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        reserve,
+        None,
+        resume_from,
+        Some(state_record),
+        true,
+    ) {
+        Ok(report) => report,
+        Err(error) => return fail(502, &error),
+    };
     if !report.deleted_keys.is_empty() && runtime.admin_remaining_calls() >= AUDIT_TAIL + 4 {
         let buffer = LogBuffer::new(&installed.service.service_id, "manual-retention");
         write_parquet_deleted_logs(
@@ -453,12 +464,6 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
         );
         telemetry::flush_request_buffer(runtime, &buffer);
     }
-    note_sweep(
-        runtime,
-        last.as_ref().map(|r| r.generation.as_str()),
-        report.more_pending,
-        report.resume_from,
-    );
     done(
         json!({
             "deleted": report.deleted, "failed": report.failed, "bytes": report.bytes,
@@ -467,16 +472,6 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
         }),
         Some(("log_retention_sweep_requested", "retention".into())),
     )
-}
-
-fn note_sweep(
-    runtime: &impl Runtime,
-    generation: Option<&str>,
-    more_pending: bool,
-    resume_from: usize,
-) {
-    let value = json!({"at": runtime.now(), "complete": !more_pending, "next": resume_from});
-    let _ = runtime.admin_cas(LAST_SWEEP_KEY, generation, &value);
 }
 
 /// Most hours one billing read may cover: 31 days of hourly buckets per field.
@@ -957,9 +952,9 @@ pub const MAINT_STAGES: [&str; 8] = [
 
 /// Calls kept back for the cron_runs outbox write and the sweep marker after a stage.
 const TAIL: u32 = 3;
-/// Calls kept back on synchronous HTTP admin routes for `note_sweep` (1), `ProjectedStore`
+/// Calls kept back on synchronous HTTP admin routes for `ProjectedStore`
 /// `record_admin_action` (6 KV calls: 2 snapshot reads + 1 root CAS + 2 audit projection calls
-/// + 1 projection marker), and request buffer flush (1).
+/// + 1 projection marker) and request buffer flush (1). (`last_sweep` folds into `retention:state`.)
 const AUDIT_TAIL: u32 = 8;
 
 pub(super) struct MaintOutcome {
@@ -1289,19 +1284,16 @@ fn sweep_stage<R: Runtime>(
     if !admit_stage(runtime.admin_remaining_calls(), reserve + 3) {
         return None;
     }
-    let last = runtime.admin_get(LAST_SWEEP_KEY).ok()?;
+    let state_record = runtime.admin_get(retention::STATE_KEY).ok()?;
+    let last = state_record
+        .as_ref()
+        .and_then(|record| retention::last_sweep_of(&record.value));
     let resume_from = last
         .as_ref()
-        .filter(|record| !record.value["complete"].as_bool().unwrap_or(true))
-        .map_or(0, |record| {
-            record.value["next"].as_u64().unwrap_or(0) as usize
-        });
-    let due = last.as_ref().is_none_or(|record| {
-        !record.value["complete"].as_bool().unwrap_or(false)
-            || runtime
-                .now()
-                .saturating_sub(record.value["at"].as_u64().unwrap_or(0))
-                >= SWEEP_INTERVAL_S
+        .filter(|last| !last.complete)
+        .map_or(0, |last| last.next);
+    let due = last.as_ref().is_none_or(|last| {
+        !last.complete || runtime.now().saturating_sub(last.at) >= SWEEP_INTERVAL_S
     });
     if !due {
         return None;
@@ -1310,7 +1302,15 @@ fn sweep_stage<R: Runtime>(
     let span = VcpuSpan::start(runtime);
     let began = Instant::now();
     let before = runtime.admin_remaining_calls();
-    match retention::retention_sweep_from(store, settings, reserve, None, resume_from) {
+    match retention::retention_sweep_from_state(
+        store,
+        settings,
+        reserve,
+        None,
+        resume_from,
+        Some(state_record),
+        true,
+    ) {
         Ok(report) => {
             if !report.deleted_keys.is_empty() {
                 write_parquet_deleted_logs(
@@ -1331,12 +1331,6 @@ fn sweep_stage<R: Runtime>(
             } else {
                 "done"
             };
-            note_sweep(
-                runtime,
-                last.as_ref().map(|r| r.generation.as_str()),
-                report.more_pending,
-                report.resume_from,
-            );
         }
         Err(error) => {
             row.outcome = "error";
@@ -1739,9 +1733,8 @@ fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool
     (due, verified, min_next_check)
 }
 
-/// Merges small RUM window files of each `due` table, chaining each table's passes in turn
-/// within the stage's remaining wall time and [`MAX_COMPACT_PASSES`] in all, of which each table
-/// but the last takes at most its even share.
+/// Merges small RUM window files of all `due` tables in shared worker executions, chaining
+/// passes within the stage's remaining wall time and [`MAX_COMPACT_PASSES`].
 fn rum_compact_stage<R: Runtime>(
     store: &Store<'_, R>,
     buffer: &LogBuffer,
@@ -1757,27 +1750,13 @@ fn rum_compact_stage<R: Runtime>(
     }
     caller(runtime, "cron:rum_compact");
     let mut chain = PassChain::new(runtime, "rum_compact");
-    outcome.idle.rum_compact = true;
-    let mut pending = false;
-    let share = MAX_COMPACT_PASSES / due.len().max(1) as u32;
-    for (i, table) in due.iter().enumerate() {
-        let turn = format!("{turn}:{table}");
-        let limit = if i + 1 < due.len() {
-            chain.passes + share
-        } else {
-            MAX_COMPACT_PASSES
-        };
-        outcome.idle.rum_compact &= chain.run(
-            store,
-            buffer,
-            &mut outcome.worker_executions_metrics,
-            (Duration::ZERO, limit),
-            Some(table),
-            &turn,
-        );
-        pending |= chain.row.more_pending;
-    }
-    chain.row.more_pending = pending;
+    outcome.idle.rum_compact = chain.run_rum_tables(
+        store,
+        buffer,
+        &mut outcome.worker_executions_metrics,
+        due,
+        turn,
+    );
     chain.finish(runtime)
 }
 
@@ -1829,6 +1808,92 @@ impl PassChain {
             failed: 0,
             next_check_at: None,
         }
+    }
+
+    fn record_worker_meta(
+        &mut self,
+        runtime: &impl Runtime,
+        buffer: &LogBuffer,
+        reply: &Value,
+    ) -> Result<(), String> {
+        self.worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
+        self.worker_kv_ops += reply["kv_ops"].as_u64().unwrap_or(0);
+        self.worker_kv_class_a += reply["kv_class_a"].as_u64().unwrap_or(0);
+        self.worker_kv_class_b += reply["kv_class_b"].as_u64().unwrap_or(0);
+        if let Some(rows) = reply["usage"].as_array() {
+            for value in rows {
+                write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
+            }
+        }
+        if reply["status"] != "ok" {
+            return Err(reply["error"]
+                .as_str()
+                .unwrap_or("compact_worker_failed")
+                .to_owned());
+        }
+        Ok(())
+    }
+
+    fn record_report(
+        &mut self,
+        runtime: &impl Runtime,
+        buffer: &LogBuffer,
+        dataset: &str,
+        turn: &str,
+        report: compaction::Report,
+        first_attempt: bool,
+    ) -> (bool, bool, bool, bool, bool) {
+        let idle = first_attempt
+            && !report.more_pending
+            && report.stopped.is_none()
+            && report.errors.is_empty()
+            && report.failed == 0
+            && report.compacts == 0
+            && report.deleted == 0;
+        if idle {
+            self.next_check_at = report.next_check_at;
+        }
+        for file in &report.created_files {
+            write_log(
+                runtime,
+                buffer,
+                WritableLogKind::IngestFiles,
+                json!({
+                    "run_id": turn,
+                    "dataset": dataset,
+                    "status": "compacted",
+                    "output_keys_json": json!([{"key": file.key, "bytes": file.bytes}]).to_string(),
+                    "timestamp": file.at.saturating_mul(1000),
+                }),
+            );
+        }
+        if !report.deleted_keys.is_empty() {
+            write_parquet_deleted_logs(runtime, buffer, turn, dataset, &report.deleted_keys);
+        }
+        let row = &mut self.row;
+        row.listed += report.sources;
+        row.files += u64::from(report.compacts);
+        row.rows += report.rows;
+        row.bytes += report.bytes_written;
+        row.deleted += report.deleted;
+        self.failed += report.failed;
+        self.read_backs += u64::from(report.read_backs);
+        self.read_back_retries += u64::from(report.read_back_retries);
+        self.state_lag_events += u64::from(report.state_lag_events);
+        self.cas_conflicts += u64::from(report.cas_conflicts);
+        self.bloom_written += u64::from(report.bloom_written);
+        self.sources_skipped += u64::from(report.sources_skipped);
+        // Call, wall, vCPU and heap stops end only that execution; a fresh pass resets them.
+        let blocked = report
+            .stop_classification()
+            .is_some_and(compaction::StopClassification::blocks_pass_chain);
+        let progressed = report.compacts > 0 || report.deleted > 0;
+        let more_pending = report.more_pending;
+        let had_error = !report.errors.is_empty();
+        self.stopped = report.stopped.or(self.stopped.take());
+        self.lease_generation = report.lease_generation.or(self.lease_generation.take());
+        self.errors.extend(report.errors);
+        (idle, more_pending, blocked, progressed, had_error)
     }
 
     /// Chains passes over the request dataset, or the RUM `table`, until one leaves nothing
@@ -1892,21 +1957,7 @@ impl PassChain {
                 reply.as_ref().ok(),
             ));
             let report = reply.and_then(|reply| {
-                self.worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
-                self.worker_kv_ops += reply["kv_ops"].as_u64().unwrap_or(0);
-                self.worker_kv_class_a += reply["kv_class_a"].as_u64().unwrap_or(0);
-                self.worker_kv_class_b += reply["kv_class_b"].as_u64().unwrap_or(0);
-                if let Some(rows) = reply["usage"].as_array() {
-                    for value in rows {
-                        write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
-                    }
-                }
-                if reply["status"] != "ok" {
-                    return Err(reply["error"]
-                        .as_str()
-                        .unwrap_or("compact_worker_failed")
-                        .to_owned());
-                }
+                self.record_worker_meta(runtime, buffer, &reply)?;
                 compaction::Report::deserialize(&reply["report"]).map_err(|e| e.to_string())
             });
             let report = match report {
@@ -1917,64 +1968,216 @@ impl PassChain {
                 }
             };
             let dataset = if table.is_some() { "rum" } else { "request" };
-            idle = pass == 1
-                && !report.more_pending
-                && report.stopped.is_none()
-                && report.errors.is_empty()
-                && report.failed == 0
-                && report.compacts == 0
-                && report.deleted == 0;
-            self.next_check_at = idle.then_some(report.next_check_at).flatten();
-            for file in &report.created_files {
-                write_log(
-                    runtime,
-                    buffer,
-                    WritableLogKind::IngestFiles,
-                    json!({
-                        "run_id": turn,
-                        "dataset": dataset,
-                        "status": "compacted",
-                        "output_keys_json": json!([{"key": file.key, "bytes": file.bytes}]).to_string(),
-                        "timestamp": file.at.saturating_mul(1000),
-                    }),
-                );
-            }
-            if !report.deleted_keys.is_empty() {
-                write_parquet_deleted_logs(runtime, buffer, turn, dataset, &report.deleted_keys);
-            }
-            let row = &mut self.row;
-            row.listed += report.sources;
-            row.files += u64::from(report.compacts);
-            row.rows += report.rows;
-            row.bytes += report.bytes_written;
-            row.deleted += report.deleted;
-            self.failed += report.failed;
-            self.read_backs += u64::from(report.read_backs);
-            self.read_back_retries += u64::from(report.read_back_retries);
-            self.state_lag_events += u64::from(report.state_lag_events);
-            self.cas_conflicts += u64::from(report.cas_conflicts);
-            self.bloom_written += u64::from(report.bloom_written);
-            self.sources_skipped += u64::from(report.sources_skipped);
-            row.more_pending = report.more_pending;
-            // Call, wall, vCPU and heap stops end only that execution; a fresh pass resets them.
-            let blocked = report
-                .stop_classification()
-                .is_some_and(compaction::StopClassification::blocks_pass_chain);
+            let (pass_idle, more_pending, blocked, pass_progressed, had_error) =
+                self.record_report(runtime, buffer, dataset, turn, report, pass == 1);
+            idle = pass_idle;
+            self.row.more_pending = more_pending;
             // Keep blocked work visible as pending, but don't poll a lease or stale state
             // every two seconds. Only progress on this dataset counts, even within one RUM row.
-            progressed |= report.compacts > 0 || report.deleted > 0;
-            catch_up = report.more_pending && (!blocked || progressed);
-            self.stopped = report.stopped.or(self.stopped.take());
-            self.lease_generation = report.lease_generation.or(self.lease_generation.take());
-            let done = !report.more_pending || !report.errors.is_empty();
-            self.errors.extend(report.errors);
-            if done || blocked {
+            progressed |= pass_progressed;
+            catch_up = more_pending && (!blocked || progressed);
+            if !more_pending || had_error || blocked {
                 break;
             }
             handed_off = !is_last;
         }
         self.row.backlog |= catch_up;
         idle
+    }
+
+    /// Runs all `due` RUM tables, batching multiple tables into one worker execution and rotating
+    /// any deferred tables ahead on subsequent chained passes so none starves.
+    fn run_rum_tables<R: Runtime>(
+        &mut self,
+        store: &Store<'_, R>,
+        buffer: &LogBuffer,
+        worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+        due: &[&'static str],
+        turn: &str,
+    ) -> bool {
+        let runtime = store.runtime;
+        let maintenance = self.row.kind;
+        let mut active: Vec<&'static str> = due.to_vec();
+        let mut attempts: BTreeMap<&'static str, u32> = BTreeMap::new();
+        let mut idle_tables: BTreeSet<&'static str> = BTreeSet::new();
+        let mut progressed_tables: BTreeSet<&'static str> = BTreeSet::new();
+        let mut pending_tables: BTreeSet<&'static str> = BTreeSet::new();
+        let mut backlog_tables: BTreeSet<&'static str> = BTreeSet::new();
+        let mut batch_pass = 0u32;
+        let mut handed_off = false;
+        while !active.is_empty() {
+            let left = crate::ingest::storage::WALL_STOP
+                .saturating_sub(runtime.admin_elapsed(store.started));
+            let min_wall = if handed_off {
+                Duration::from_secs(3)
+            } else {
+                MIN_COMPACT_PASS_WALL
+            };
+            if self.passes >= MAX_COMPACT_PASSES
+                || (self.passes > 0 && (left < min_wall || !enough(runtime, 1)))
+            {
+                break;
+            }
+            let wall = left.max(min_wall);
+            batch_pass += 1;
+            self.passes += 1;
+            let is_last = pass_is_last(
+                runtime,
+                store.started,
+                Duration::ZERO,
+                self.passes,
+                MAX_COMPACT_PASSES,
+            );
+            let single = active.len() == 1;
+            let body = if single {
+                let table = active[0];
+                json!({
+                    "maintenance": maintenance,
+                    "service": store.service,
+                    "wall_ms": wall.as_millis() as u64,
+                    "turn": format!("{turn}:{table}"),
+                    "pass": batch_pass,
+                    "last": is_last,
+                    "table": table,
+                })
+            } else {
+                json!({
+                    "maintenance": maintenance,
+                    "service": store.service,
+                    "wall_ms": wall.as_millis() as u64,
+                    "turn": turn,
+                    "pass": batch_pass,
+                    "last": is_last,
+                    "tables": active,
+                })
+            };
+            let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
+            let reply = runtime
+                .worker_dispatch(&requests, wall + COMPACT_REPLY_MARGIN)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| Err("compact_worker_reply_missing".into()));
+            worker_metrics.push(telemetry::execution::WorkerExecutionMetrics::from_reply(
+                maintenance,
+                None,
+                reply.as_ref().ok(),
+            ));
+            let parsed = reply.and_then(|reply| {
+                self.record_worker_meta(runtime, buffer, &reply)?;
+                if single {
+                    let report = compaction::Report::deserialize(&reply["report"])
+                        .map_err(|e| e.to_string())?;
+                    Ok(compaction::BatchReport {
+                        more_pending: report.more_pending,
+                        reports: vec![compaction::TableReport::ok(active[0], report)],
+                        ..compaction::BatchReport::default()
+                    })
+                } else {
+                    compaction::BatchReport::deserialize(&reply).map_err(|e| e.to_string())
+                }
+            });
+            let batch = match parsed {
+                Ok(batch) => batch,
+                Err(error) => {
+                    self.errors.push(error);
+                    break;
+                }
+            };
+            if batch.stopped.is_some() {
+                self.stopped = batch.stopped.or(self.stopped.take());
+            }
+            let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+            let mut retry_after: Vec<&'static str> = Vec::new();
+            for entry in batch.reports {
+                let Some(table) = compaction::RUM_TABLES
+                    .iter()
+                    .copied()
+                    .find(|t| *t == entry.table)
+                else {
+                    self.errors.push("compact_table_unknown".into());
+                    continue;
+                };
+                if !seen.insert(table) {
+                    continue;
+                }
+                let attempt = attempts.entry(table).or_insert(0);
+                *attempt += 1;
+                if entry.status != "ok" {
+                    idle_tables.remove(table);
+                    pending_tables.remove(table);
+                    backlog_tables.remove(table);
+                    self.errors.push(
+                        entry
+                            .error
+                            .unwrap_or_else(|| "compact_worker_failed".to_owned()),
+                    );
+                    continue;
+                }
+                let Some(report) = entry.report else {
+                    idle_tables.remove(table);
+                    pending_tables.remove(table);
+                    backlog_tables.remove(table);
+                    self.errors.push("compact_report_missing".into());
+                    continue;
+                };
+                let table_turn = format!("{turn}:{table}");
+                let (table_idle, more_pending, blocked, progressed, had_error) =
+                    self.record_report(runtime, buffer, "rum", &table_turn, report, *attempt == 1);
+                if table_idle {
+                    idle_tables.insert(table);
+                } else {
+                    idle_tables.remove(table);
+                }
+                if progressed {
+                    progressed_tables.insert(table);
+                }
+                if more_pending {
+                    pending_tables.insert(table);
+                    if !blocked || progressed_tables.contains(table) {
+                        backlog_tables.insert(table);
+                    } else {
+                        backlog_tables.remove(table);
+                    }
+                    if !blocked && !had_error {
+                        retry_after.push(table);
+                    }
+                } else {
+                    pending_tables.remove(table);
+                    backlog_tables.remove(table);
+                }
+            }
+            let mut deferred_front: Vec<&'static str> = Vec::new();
+            for name in batch.remaining_tables {
+                let Some(table) = compaction::RUM_TABLES.iter().copied().find(|t| *t == name)
+                else {
+                    self.errors.push("compact_table_unknown".into());
+                    continue;
+                };
+                if !seen.insert(table) {
+                    continue;
+                }
+                idle_tables.remove(table);
+                pending_tables.insert(table);
+                backlog_tables.insert(table);
+                deferred_front.push(table);
+            }
+            for table in &active {
+                if !seen.contains(table) {
+                    idle_tables.remove(table);
+                    self.errors.push("compact_table_report_missing".into());
+                }
+            }
+            // Stop chaining when the worker could not admit even the first table.
+            if seen.len() == deferred_front.len() && !deferred_front.is_empty() {
+                break;
+            }
+            handed_off = !is_last && deferred_front.is_empty() && !retry_after.is_empty();
+            deferred_front.extend(retry_after);
+            active = deferred_front;
+        }
+        self.row.more_pending = !pending_tables.is_empty();
+        self.row.backlog |= !backlog_tables.is_empty();
+        due.iter().all(|table| idle_tables.contains(table))
     }
 
     fn finish(mut self, runtime: &impl Runtime) -> Option<StageRow> {
@@ -4772,5 +4975,368 @@ mod tests {
         assert_eq!(outcome.response.status, 503);
         assert!(failed.writes.borrow().is_empty());
         assert!(!failed.kv.borrow().contains_key(crate::ingest::BACKFILL_KEY));
+    }
+
+    struct MultiRumRt {
+        base: TestRt,
+        dispatched: RefCell<Vec<Value>>,
+        replies: RefCell<std::collections::VecDeque<Value>>,
+    }
+
+    impl crate::setup::SetupStores for MultiRumRt {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.base.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.base.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.base.state_linked()
+        }
+    }
+
+    impl Runtime for MultiRumRt {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.base.config(k)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.base.secret(name)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.base.random()
+        }
+        fn now(&self) -> u64 {
+            self.base.now()
+        }
+        fn checks(&self, live: bool) -> Result<Value, String> {
+            self.base.checks(live)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.base.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.base.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.base.compute_service_version()
+        }
+        fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+            self.base.admin_get(k)
+        }
+        fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+            self.base.admin_cas(k, g, v)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            32
+        }
+        fn worker_dispatch(
+            &self,
+            requests: &[(String, Value)],
+            _: Duration,
+        ) -> Vec<Result<Value, String>> {
+            self.dispatched.borrow_mut().push(requests[0].1.clone());
+            vec![self
+                .replies
+                .borrow_mut()
+                .pop_front()
+                .ok_or_else(|| "missing_reply".into())]
+        }
+    }
+
+    fn rum_service() -> Service {
+        serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": true, "endpoint_name": "rum", "log_period": 60}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rum_compact_stage_batches_due_tables_in_one_worker_dispatch() {
+        let rt = MultiRumRt {
+            base: TestRt::default(),
+            dispatched: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([json!({
+                "status": "ok",
+                "vcpu_ms": 95,
+                "kv_ops": 5,
+                "kv_class_a": 2,
+                "kv_class_b": 3,
+                "reports": [
+                    {
+                        "table": "client_errors",
+                        "status": "ok",
+                        "report": {
+                            "compacts": 1, "sources": 2, "rows": 10, "bytes_written": 100,
+                            "deleted": 0, "failed": 0, "more_pending": false, "errors": [],
+                            "created_files": [{"key": "processed/rum/client_errors/c1.parquet", "bytes": 100, "at": 10}]
+                        }
+                    },
+                    {
+                        "table": "client_vitals",
+                        "status": "ok",
+                        "report": {
+                            "compacts": 1, "sources": 3, "rows": 20, "bytes_written": 250,
+                            "deleted": 0, "failed": 0, "more_pending": false, "errors": [],
+                            "created_files": [{"key": "processed/rum/client_vitals/c2.parquet", "bytes": 250, "at": 20}]
+                        }
+                    }
+                ],
+                "more_pending": false
+            })])),
+        };
+        let service = rum_service();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let buffer = LogBuffer::new("svc1", "r1");
+        let mut outcome = CompactOutcome {
+            rows: Vec::new(),
+            worker_executions_metrics: Vec::new(),
+            compact_pending: false,
+            idle: Default::default(),
+            next_check_at: None,
+        };
+        let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
+            .unwrap();
+        let sent = rt.dispatched.borrow();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["tables"], json!(compaction::RUM_TABLES));
+        assert_eq!(sent[0]["turn"], "r1");
+        assert_eq!(sent[0]["pass"], 1);
+        assert_eq!(outcome.worker_executions_metrics.len(), 1);
+        assert!(!outcome.idle.rum_compact);
+        assert_eq!(row.files, 2);
+        assert_eq!(row.listed, 5);
+        assert_eq!(row.rows, 30);
+        assert_eq!(row.bytes, 350);
+        assert!(!row.more_pending);
+        assert!(!row.backlog);
+        let details = row.details.unwrap();
+        assert_eq!(details["passes"], 1);
+        assert_eq!(details["worker_vcpu_ms"], 95);
+        assert_eq!(details["worker_kv_ops"], 5);
+        assert_eq!(details["worker_kv_class_a"], 2);
+        assert_eq!(details["worker_kv_class_b"], 3);
+        let _ = telemetry::flush_request_buffer(&rt, &buffer);
+        let run_ids: Vec<String> = rt
+            .base
+            .kv
+            .borrow()
+            .iter()
+            .filter(|(k, _)| k.starts_with("logq_"))
+            .flat_map(|(_, entry)| {
+                entry["ndjson"]
+                    .as_str()
+                    .unwrap_or("")
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter_map(|v| {
+                        (v["status"] == "compacted")
+                            .then(|| v["run_id"].as_str().map(str::to_owned))
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(run_ids.contains(&"r1:client_errors".to_owned()));
+        assert!(run_ids.contains(&"r1:client_vitals".to_owned()));
+    }
+
+    #[test]
+    fn rum_compact_stage_rotates_remaining_tables_and_isolates_errors() {
+        let rt = MultiRumRt {
+            base: TestRt::default(),
+            dispatched: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 300,
+                    "reports": [
+                        {
+                            "table": "client_errors",
+                            "status": "ok",
+                            "report": {
+                                "compacts": 0, "sources": 2, "rows": 0, "bytes_written": 0,
+                                "deleted": 0, "failed": 0, "more_pending": true,
+                                "stopped": "vcpu_limit", "errors": []
+                            }
+                        }
+                    ],
+                    "remaining_tables": ["client_vitals"],
+                    "more_pending": true,
+                    "stopped": "vcpu_limit"
+                }),
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 80,
+                    "reports": [
+                        {
+                            "table": "client_vitals",
+                            "status": "error",
+                            "error": "vitals_boom"
+                        },
+                        {
+                            "table": "client_errors",
+                            "status": "ok",
+                            "report": {
+                                "compacts": 1, "sources": 2, "rows": 12, "bytes_written": 150,
+                                "deleted": 0, "failed": 0, "more_pending": false, "errors": []
+                            }
+                        }
+                    ],
+                    "more_pending": false
+                }),
+            ])),
+        };
+        let service = rum_service();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let buffer = LogBuffer::new("svc1", "r1");
+        let mut outcome = CompactOutcome {
+            rows: Vec::new(),
+            worker_executions_metrics: Vec::new(),
+            compact_pending: false,
+            idle: Default::default(),
+            next_check_at: None,
+        };
+        let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
+            .unwrap();
+        let sent = rt.dispatched.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["tables"], json!(["client_vitals", "client_errors"]));
+        assert_eq!(row.files, 1);
+        assert_eq!(row.error.as_deref(), Some("vitals_boom"));
+        assert!(!row.more_pending);
+        assert!(!outcome.idle.rum_compact);
+        assert_eq!(row.details.unwrap()["passes"], 2);
+    }
+
+    #[test]
+    fn rum_compact_stage_chains_single_pending_table_and_preserves_state_lag() {
+        let rt = MultiRumRt {
+            base: TestRt::default(),
+            dispatched: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "reports": [
+                        {
+                            "table": "client_errors",
+                            "status": "ok",
+                            "report": {
+                                "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                                "deleted": 0, "failed": 0, "more_pending": true,
+                                "stopped": "state_lag", "errors": []
+                            }
+                        },
+                        {
+                            "table": "client_vitals",
+                            "status": "ok",
+                            "report": {
+                                "compacts": 0, "sources": 2, "rows": 0, "bytes_written": 0,
+                                "deleted": 0, "failed": 0, "more_pending": true,
+                                "stopped": "vcpu_limit", "errors": []
+                            }
+                        }
+                    ],
+                    "more_pending": true
+                }),
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 1, "sources": 2, "rows": 8, "bytes_written": 90,
+                        "deleted": 0, "failed": 0, "more_pending": false, "errors": []
+                    }
+                }),
+            ])),
+        };
+        let service = rum_service();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let buffer = LogBuffer::new("svc1", "r1");
+        let mut outcome = CompactOutcome {
+            rows: Vec::new(),
+            worker_executions_metrics: Vec::new(),
+            compact_pending: false,
+            idle: Default::default(),
+            next_check_at: None,
+        };
+        let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
+            .unwrap();
+        let sent = rt.dispatched.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1]["table"], "client_vitals");
+        assert!(sent[1].get("tables").is_none());
+        assert_eq!(sent[1]["turn"], "r1:client_vitals");
+        assert_eq!(sent[1]["pass"], 2);
+        assert_eq!(row.files, 1);
+        assert!(row.more_pending);
+        assert!(!row.backlog);
+        assert!(!outcome.idle.rum_compact);
+    }
+
+    #[test]
+    fn rum_compact_stage_stops_when_worker_admits_zero_tables() {
+        let rt = MultiRumRt {
+            base: TestRt::default(),
+            dispatched: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([json!({
+                "status": "ok",
+                "reports": [],
+                "remaining_tables": compaction::RUM_TABLES,
+                "more_pending": true,
+                "stopped": "heap_limit"
+            })])),
+        };
+        let service = rum_service();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let buffer = LogBuffer::new("svc1", "r1");
+        let mut outcome = CompactOutcome {
+            rows: Vec::new(),
+            worker_executions_metrics: Vec::new(),
+            compact_pending: false,
+            idle: Default::default(),
+            next_check_at: None,
+        };
+        let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
+            .unwrap();
+        assert_eq!(rt.dispatched.borrow().len(), 1);
+        assert!(row.more_pending);
+        assert!(row.backlog);
+        assert_eq!(row.outcome, "partial");
+        assert!(!outcome.idle.rum_compact);
     }
 }

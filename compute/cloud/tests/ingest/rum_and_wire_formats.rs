@@ -4630,8 +4630,8 @@ mod request_compaction {
             fake.kv.borrow_mut().insert(format!("svc:{SID}"), (1, svc));
         }
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": NOW, "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (1, json!({"last_sweep": {"at": NOW, "complete": true}})),
         );
         for _ in 0..16 {
             fake.now.set(fake.now.get() + 120);
@@ -4754,8 +4754,8 @@ mod request_compaction {
         svc["compaction"] = json!({"mode": "size_target", "size_target_mb": 64});
         fake.kv.borrow_mut().insert(format!("svc:{SID}"), (1, svc));
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": NOW, "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (1, json!({"last_sweep": {"at": NOW, "complete": true}})),
         );
         let first = (0..16)
             .find_map(|_| {

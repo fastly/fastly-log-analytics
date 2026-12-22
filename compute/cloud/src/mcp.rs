@@ -665,10 +665,10 @@ pub fn handle_request(
                     "log_retention_days": svc.log_retention_days,
                     "rum_retention_days": svc.rum_retention_days,
                     "last_sweep": runtime
-                        .admin_get("retention:last_sweep")
+                        .admin_get(crate::ingest::retention::STATE_KEY)
                         .ok()
                         .flatten()
-                        .map(|r| r.value),
+                        .and_then(|r| crate::ingest::retention::last_sweep_of(&r.value)),
                     "storage_reconcile": runtime
                         .admin_get("storage:reconcile")
                         .ok()

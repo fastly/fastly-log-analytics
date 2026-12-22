@@ -853,7 +853,8 @@ mod simulation {
                 *wait = (*wait).max(second - *at);
             }
             if second % 60 == 0 {
-                let marker = record(fake, "retention:last_sweep").map_or(Value::Null, |r| r.1);
+                let marker = record(fake, ingest::retention::STATE_KEY)
+                    .map_or(Value::Null, |r| r.1["last_sweep"].clone());
                 let swept = marker["at"].as_i64().unwrap_or(begun);
                 sim.max_sweep_age_s = sim.max_sweep_age_s.max(now - swept);
             }
@@ -2378,8 +2379,11 @@ mod summary_bundles {
         watermark(&fake, BASE + 3 * HOUR);
         seed_hour(&fake, BASE, 3);
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": BASE + 3 * HOUR, "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (
+                1,
+                json!({"last_sweep": {"at": BASE + 3 * HOUR, "complete": true}}),
+            ),
         );
         for _ in 0..16 {
             fake.now.set(fake.now.get() + 120);
@@ -2812,8 +2816,11 @@ mod summary_bundles {
             cmcd_window(&fake, BASE + m * 60, 0, 4);
         }
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": BASE + 3 * HOUR, "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (
+                1,
+                json!({"last_sweep": {"at": BASE + 3 * HOUR, "complete": true}}),
+            ),
         );
         for _ in 0..24 {
             fake.now.set(fake.now.get() + 120);
@@ -2849,8 +2856,11 @@ mod summary_bundles {
             cmcd_window(&fake, BASE + m * 60, 0, 4);
         }
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": BASE + 3 * HOUR, "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (
+                1,
+                json!({"last_sweep": {"at": BASE + 3 * HOUR, "complete": true}}),
+            ),
         );
         for _ in 0..60 {
             fake.now.set(fake.now.get() + 120);
@@ -2877,8 +2887,11 @@ mod summary_bundles {
     /// details and its workers' telemetry.
     fn bundle_tick(fake: &Fake) -> (Value, Vec<Value>) {
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": fake.now.get(), "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (
+                1,
+                json!({"last_sweep": {"at": fake.now.get(), "complete": true}}),
+            ),
         );
         for _ in 0..16 {
             fake.now.set(fake.now.get() + 120);

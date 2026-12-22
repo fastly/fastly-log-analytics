@@ -2802,7 +2802,7 @@ fn idle_ticks_and_flush_probes_run_an_overdue_flush_sweep_and_reconcile_within_a
         .map(|r| r["ran"].clone())
         .collect();
     assert!(ran.contains(&json!("retention_sweep")), "{ran:?}");
-    assert!(fake.kv.borrow()["retention:last_sweep"].1["complete"] == true);
+    assert!(fake.kv.borrow()[ingest::retention::STATE_KEY].1["last_sweep"]["complete"] == true);
 }
 
 #[test]

@@ -1411,8 +1411,8 @@ fn an_idle_tick_is_read_dominated_and_over_reports_its_kv_ops() {
 
     assert_eq!(
         (reads, writes),
-        (5, 2),
-        "steady-state idle tick should perform 5 KV reads and 2 KV writes: {ops:#?}"
+        (4, 2),
+        "steady-state idle tick should perform 4 KV reads and 2 KV writes: {ops:#?}"
     );
     assert!(
         reads > writes,
@@ -1422,13 +1422,9 @@ fn an_idle_tick_is_read_dominated_and_over_reports_its_kv_ops() {
         !ops.iter().any(|(c, _)| *c == "read_api"),
         "an idle tick should not reach the control-plane API: {ops:#?}"
     );
-    // Mutable schedule and ingest-coordination keys remain uncached KV reads every tick.
-    for key in [
-        "cron:state",
-        "ingest:plan",
-        "ingest:watermark",
-        "ingest:backfill",
-    ] {
+    // Mutable schedule and ingest-coordination keys remain uncached KV reads every tick;
+    // `ingest:backfill` is gated by `cron:state.backfill_active`.
+    for key in ["cron:state", "ingest:plan", "ingest:watermark"] {
         assert!(
             ops.iter().any(|(c, k)| *c == "read" && k == key),
             "expected an uncached read of {key}: {ops:#?}"

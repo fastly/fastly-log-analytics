@@ -32,11 +32,9 @@ pub const SWEEP_INTERVAL_S: u64 = 6 * 3600;
 pub const VCPU_STOP_MS: u64 = 700;
 /// Backend calls kept in reserve by `admin::logs::sweep_stage` so each Compute execution
 /// stays well below Compute's 32-call limit (stopping sweep work at <= 20 calls, leaving
-/// 12 calls for `note_sweep` and the stage tail).
+/// 12 calls for the stage tail; `last_sweep` folds into `retention:state`).
 pub const STAGE_CALL_RESERVE: u32 = 12;
-/// Present while expired objects were deleted but the front's edge copies are not yet purged.
-pub const PURGE_KEY: &str = "retention:purge";
-/// Single KV document holding `done_days` and per-dataset sweep cursors across all datasets.
+/// Single KV document holding `done_days`, per-dataset sweep cursors, `last_sweep`, and `purge_pending`.
 pub const STATE_KEY: &str = "retention:state";
 
 /// Deletes with `DeleteObjects`; if the endpoint itself fails and the fallback is enabled, keys go
@@ -568,12 +566,33 @@ struct SweepState {
     updated: u64,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// Completion marker stored under `retention:state.last_sweep` after a scheduled or manual sweep.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LastSweep {
+    pub at: u64,
+    pub complete: bool,
+    #[serde(default)]
+    pub next: usize,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct RetentionState {
     #[serde(default)]
     done_days: BTreeMap<String, String>,
     #[serde(default)]
     datasets: BTreeMap<String, SweepState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sweep: Option<LastSweep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    purge_pending: Option<u64>,
+}
+
+/// Reads `last_sweep` from a `retention:state` value, returning `None` if absent or invalid.
+pub fn last_sweep_of(value: &Value) -> Option<LastSweep> {
+    value
+        .get("last_sweep")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
 /// The datasets a sweep covers: `(name, key prefix, retention days)`.
@@ -751,12 +770,25 @@ pub fn retention_sweep_from<R: Runtime>(
     only: Option<&str>,
     from: usize,
 ) -> Result<SweepReport, String> {
+    retention_sweep_from_state(store, settings, reserve, only, from, None, false)
+}
+
+/// Sweeps expired objects from dataset index `from`, reusing `preloaded` `STATE_KEY` state when
+/// supplied and folding `last_sweep` into the same `STATE_KEY` CAS when `record_last_sweep` is set.
+pub fn retention_sweep_from_state<R: Runtime>(
+    store: &Store<'_, R>,
+    settings: &OperationalLogSettings,
+    reserve: u32,
+    only: Option<&str>,
+    from: usize,
+    preloaded: Option<Option<crate::admin::Record>>,
+    record_last_sweep: bool,
+) -> Result<SweepReport, String> {
     let runtime = store.runtime;
     let started_with = runtime.admin_remaining_calls();
     let mut report = SweepReport::default();
     let room = |need: u32| store.within_wall() && runtime.admin_remaining_calls() >= reserve + need;
     let mut first_unfinished = None;
-    let marked = Cell::new(false);
     // Only retire expired catalog entries at the start of a sweep (or a targeted single-dataset
     // sweep). Resumed ticks (`from > 0`) already cleared `request` at index 0 after retirement
     // succeeded, so repeating `retire_reserving` on every resumed tick wastes KV/FOS calls.
@@ -768,19 +800,30 @@ pub fn retention_sweep_from<R: Runtime>(
         report.more_pending = true;
         runtime.now().saturating_add(1)
     };
-    let state_need = if only.is_some() { 3 } else { 2 };
-    let state_record = if room(state_need) {
-        runtime.admin_get(STATE_KEY)?
-    } else {
-        report.more_pending = true;
-        report.resume_from = from;
-        report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
-        return Ok(report);
+    let state_record = match preloaded {
+        Some(record) => record,
+        None => {
+            let state_need = if only.is_some() { 3 } else { 2 };
+            if room(state_need) {
+                runtime.admin_get(STATE_KEY)?
+            } else {
+                report.more_pending = true;
+                report.resume_from = from;
+                report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+                return Ok(report);
+            }
+        }
     };
     let mut doc: RetentionState = state_record
         .as_ref()
         .and_then(|r| serde_json::from_value(r.value.clone()).ok())
         .unwrap_or_default();
+    let mut state_gen = state_record.as_ref().map(|r| r.generation.clone());
+    let mut state_gen_lost = false;
+    let mut state_gen_pre_mark: Option<String> = None;
+    let mut marked_since: Option<u64> = doc.purge_pending;
+    let mut purge_marked_this_run = false;
+    let marked = Cell::new(doc.purge_pending.is_some());
     let mut state_dirty = false;
     for (index, (name, prefix, days)) in datasets(store.service, settings).into_iter().enumerate() {
         if index < from || only.is_some_and(|o| o != name) || days == 0 {
@@ -814,6 +857,35 @@ pub fn retention_sweep_from<R: Runtime>(
             continue;
         }
         let before = (report.deleted, report.failed);
+        let stored_dataset = doc.datasets.get(&name).cloned();
+        let mut mark_purge = || -> Result<(), String> {
+            if doc.purge_pending.is_some() {
+                return Ok(());
+            }
+            let since = runtime.now();
+            let mut snapshot = doc.clone();
+            snapshot.purge_pending = Some(since);
+            let value =
+                serde_json::to_value(&snapshot).map_err(|_| "state_encoding_failed".to_string())?;
+            let pre_mark = state_gen.clone();
+            let (committed, new_gen) =
+                runtime.admin_cas_gen(STATE_KEY, state_gen.as_deref(), &value)?;
+            if !committed {
+                return Err("retention_state_conflict".into());
+            }
+            doc.purge_pending = Some(since);
+            marked_since = Some(since);
+            purge_marked_this_run = true;
+            match new_gen {
+                Some(gen_id) => state_gen = Some(gen_id),
+                None => {
+                    state_gen_pre_mark = pre_mark;
+                    state_gen = None;
+                    state_gen_lost = true;
+                }
+            }
+            Ok(())
+        };
         let (finished, save) = sweep_target(
             store,
             &Target {
@@ -823,7 +895,8 @@ pub fn retention_sweep_from<R: Runtime>(
                 days,
                 purge: Some(&marked),
             },
-            doc.datasets.get(&name),
+            stored_dataset.as_ref(),
+            Some(&mut mark_purge),
             settings,
             &room,
             &mut report,
@@ -848,29 +921,15 @@ pub fn retention_sweep_from<R: Runtime>(
             "deleted": report.deleted - before.0, "failed": report.failed - before.1,
         }));
     }
-    if state_dirty {
-        if room(1) {
-            let value =
-                serde_json::to_value(&doc).map_err(|_| "state_encoding_failed".to_string())?;
-            if !runtime.admin_cas(
-                STATE_KEY,
-                state_record.as_ref().map(|r| r.generation.as_str()),
-                &value,
-            )? {
-                return Err("retention_state_conflict".into());
-            }
-        } else {
-            report.more_pending = true;
-        }
-    }
-    // Purge-pending state is read only when the sweep has room to act on it.
-    let pending = marked.get() || (room(4) && runtime.admin_get(PURGE_KEY)?.is_some());
-    if pending {
+    if doc.purge_pending.is_some() {
         if !room(3) {
             report.more_pending = true;
         } else {
             match purge_edge(store) {
-                Ok(()) => runtime.kv_delete(PURGE_KEY)?,
+                Ok(()) => {
+                    doc.purge_pending = None;
+                    state_dirty = true;
+                }
                 Err((error, retry)) => {
                     report
                         .logs
@@ -881,6 +940,60 @@ pub fn retention_sweep_from<R: Runtime>(
         }
     }
     report.resume_from = first_unfinished.unwrap_or(0);
+    if state_dirty || record_last_sweep {
+        let need = 1 + u32::from(state_gen_lost);
+        let can_persist = if record_last_sweep {
+            runtime.admin_remaining_calls() >= reserve.max(need)
+        } else {
+            room(need)
+        };
+        if !can_persist {
+            report.more_pending = true;
+        } else {
+            if state_gen_lost {
+                match runtime.admin_get(STATE_KEY)? {
+                    None => {
+                        report.more_pending = true;
+                        report.backend_calls =
+                            started_with.saturating_sub(runtime.admin_remaining_calls());
+                        return Ok(report);
+                    }
+                    Some(current)
+                        if state_gen_pre_mark.as_deref() == Some(current.generation.as_str()) =>
+                    {
+                        report.more_pending = true;
+                        report.backend_calls =
+                            started_with.saturating_sub(runtime.admin_remaining_calls());
+                        return Ok(report);
+                    }
+                    Some(current)
+                        if purge_marked_this_run
+                            && (current.value.get("purge_pending").and_then(Value::as_u64)
+                                != marked_since
+                                || last_sweep_of(&current.value) != doc.last_sweep) =>
+                    {
+                        return Err("retention_state_conflict".into());
+                    }
+                    Some(current) => state_gen = Some(current.generation),
+                }
+            }
+            if record_last_sweep {
+                doc.last_sweep = Some(LastSweep {
+                    at: runtime.now(),
+                    complete: !report.more_pending,
+                    next: report.resume_from,
+                });
+            }
+            let value =
+                serde_json::to_value(&doc).map_err(|_| "state_encoding_failed".to_string())?;
+            if !runtime
+                .admin_cas_gen(STATE_KEY, state_gen.as_deref(), &value)?
+                .0
+            {
+                return Err("retention_state_conflict".into());
+            }
+        }
+    }
     report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
     Ok(report)
 }
@@ -931,7 +1044,7 @@ struct Target<'a> {
     /// Fixed cutoff for delete-history; `None` derives it from `days` and the clock.
     cutoff: Option<i64>,
     days: u32,
-    /// Set once this sweep recorded `PURGE_KEY` ahead of its first delete.
+    /// Set once this sweep recorded `purge_pending` in `STATE_KEY` ahead of its first delete.
     purge: Option<&'a Cell<bool>>,
 }
 
@@ -969,6 +1082,7 @@ pub fn history_sweep<R: Runtime>(
             purge: None,
         },
         stored.as_ref(),
+        None,
         settings,
         &room,
         &mut report,
@@ -992,10 +1106,13 @@ pub fn history_sweep<R: Runtime>(
     Ok(report)
 }
 
+type MarkPurgeFn<'a> = dyn FnMut() -> Result<(), String> + 'a;
+
 fn sweep_target<R: Runtime>(
     store: &Store<'_, R>,
     target: &Target<'_>,
     stored: Option<&SweepState>,
+    mut mark_purge: Option<&mut MarkPurgeFn<'_>>,
     settings: &OperationalLogSettings,
     room: &dyn Fn(u32) -> bool,
     report: &mut SweepReport,
@@ -1044,7 +1161,9 @@ fn sweep_target<R: Runtime>(
             }
             if let Some(marked) = mark {
                 // Recorded before deleting so a crash between delete and purge still purges.
-                runtime.admin_cas(PURGE_KEY, None, &json!({"since": runtime.now()}))?;
+                if let Some(mark_fn) = mark_purge.as_deref_mut() {
+                    mark_fn()?;
+                }
                 marked.set(true);
             }
             let outcome = match delete_keys_with_budget(
