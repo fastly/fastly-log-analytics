@@ -2470,6 +2470,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 request_plan::current_request_catalog_plan_id().to_owned(),
             ),
         ],
+        true,
     )?;
     let mut out = Out::with_sink(OutSink::new(pq_writer, MAX_SUMMARY_RG_ROWS, sink_legs));
 

@@ -359,7 +359,8 @@ impl Hist {
     /// Merges a blob from [`Hist::to_bytes`] without decoding it into a [`Hist`]; false (and no
     /// change) if it is not one.
     pub fn merge_bytes(&mut self, blob: &[u8]) -> bool {
-        let mut buckets = Vec::new();
+        // A bucket is at least two bytes.
+        let mut buckets = Vec::with_capacity(blob.len() / 2);
         let Some((counts, range, n)) = parse(blob, Some(&mut buckets)) else {
             return false;
         };

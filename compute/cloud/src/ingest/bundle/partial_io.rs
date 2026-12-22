@@ -7,10 +7,11 @@ use super::{
     },
 };
 use crate::ingest::{
+    convert::FastMap,
     hist::Hist,
     summary::{self, Hll},
 };
-use std::collections::{btree_map::Entry, BTreeMap, HashMap};
+use std::collections::{btree_map::Entry, BTreeMap};
 
 pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0a";
 /// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE) and the raw length (u64 LE),
@@ -477,7 +478,7 @@ impl Acc {
 
     fn write_sessions_section(
         out: &mut impl PartialSink,
-        sessions: &HashMap<SessionKey, Vec<Cell>>,
+        sessions: &FastMap<SessionKey, Vec<Cell>>,
         scratch: &mut Vec<u8>,
     ) -> Result<(), String> {
         Self::put_u32(out, sessions.len() as u32)?;

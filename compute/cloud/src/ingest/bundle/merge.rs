@@ -24,6 +24,8 @@ use parquet::{
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+    sync::OnceLock,
 };
 
 pub(super) use crate::ingest::summary::MAX_SUMMARY_RG_ROWS;
@@ -736,14 +738,23 @@ pub(super) enum TypedCol<'a> {
     Bin(&'a BinaryArray),
 }
 
+/// The `C` index of each summary column name.
+fn col_index() -> &'static FastMap<&'static str, usize> {
+    static INDEX: OnceLock<FastMap<&str, usize>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let names = COLS.iter().map(|&(name, _)| name);
+        names.enumerate().map(|(i, name)| (name, i)).collect()
+    })
+}
+
 /// A source's columns, pre-downcast once per `RecordBatch` by `C` index.
 pub(super) struct Cols<'a>(pub(super) [TypedCol<'a>; COLS.len()]);
 
 impl<'a> Cols<'a> {
     pub(super) fn new(batch: &'a RecordBatch) -> Self {
         let mut cols = [TypedCol::None; COLS.len()];
-        for (idx, (name, _)) in COLS.iter().enumerate() {
-            let Some(arr) = batch.column_by_name(name) else {
+        for (field, arr) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+            let Some(&idx) = col_index().get(field.name().as_str()) else {
                 continue;
             };
             let any = arr.as_any();
@@ -934,7 +945,7 @@ pub(super) struct FieldVal {
 pub(super) struct FieldAcc {
     pub(super) total: i64,
     pub(super) truncated: bool,
-    pub(super) values: HashMap<String, FieldVal>,
+    pub(super) values: FastMap<String, FieldVal>,
     /// Folded sources (weighted like `Acc::sources`) that summarized this field.
     pub(super) sources: u64,
 }
@@ -947,7 +958,7 @@ pub(super) struct GroupAcc {
     /// Requests of every value, including cut ones.
     pub(super) total: i64,
     pub(super) truncated: bool,
-    pub(super) values: HashMap<String, BTreeMap<i64, Vec<Cell>>>,
+    pub(super) values: FastMap<String, BTreeMap<i64, Vec<Cell>>>,
     /// Folded sources (weighted like `Acc::sources`) with this field's `dim_totals` row.
     pub(super) sources: u64,
 }
@@ -1460,7 +1471,7 @@ pub(super) struct Acc {
     /// Sources with explicit uncut IP coverage. Pruning resets the count so later folds cannot
     /// certify sketches that have already lost contributions.
     pub(super) field_ip_sources: BTreeMap<String, u64>,
-    pub(super) sessions: HashMap<SessionKey, Vec<Cell>>,
+    pub(super) sessions: FastMap<SessionKey, Vec<Cell>>,
     /// Per [`GROUPS`] entry, per field.
     pub(super) groups: [BTreeMap<String, GroupAcc>; GROUPS.len()],
     /// The lowest [`summary::SAMPLE_K`] sample rows, by `(key, timestamp)`.
@@ -1652,7 +1663,7 @@ impl Acc {
             minutes: BTreeMap::new(),
             fields: BTreeMap::new(),
             field_ip_sources: BTreeMap::new(),
-            sessions: HashMap::new(),
+            sessions: FastMap::default(),
             groups: Default::default(),
             sample: Vec::new(),
             pivots: BTreeMap::new(),
@@ -1690,13 +1701,6 @@ impl Acc {
         let pq_schema = metadata.parquet_schema();
         let flat_schema = pq_schema.num_columns() == metadata.schema().fields().len();
         let layout_rgs = flat_schema.then(|| parse_layout_rgs(&metadata)).flatten();
-        let col_idx_by_name: Option<FastMap<&str, usize>> = layout_rgs.as_ref().map(|_| {
-            summary::COLS
-                .iter()
-                .enumerate()
-                .map(|(i, &(name, _))| (name, i))
-                .collect()
-        });
         let mut seen = BTreeSet::new();
         let mut seen_field_ips = BTreeMap::new();
         let mut seen_groups = BTreeSet::new();
@@ -1730,15 +1734,13 @@ impl Acc {
                         if !non_null {
                             return false;
                         }
-                        if let (Some((mask, shield_join)), Some(by_name)) =
-                            (layout_mask, col_idx_by_name.as_ref())
-                        {
+                        if let Some((mask, shield_join)) = layout_mask {
                             let col_desc = pq_schema.column(col_idx);
                             let col_name = col_desc.name();
                             if col_name == summary::SHIELD_JOIN {
                                 return shield_join;
                             }
-                            if let Some(&ci) = by_name.get(col_name) {
+                            if let Some(&ci) = col_index().get(col_name) {
                                 return mask & (1u128 << ci) != 0;
                             }
                         }
@@ -1756,11 +1758,23 @@ impl Acc {
             for batch in reader {
                 let batch = batch.map_err(|_| "summary_unreadable".to_string())?;
                 let cols = Cols::new(&batch);
-                for i in 0..batch.num_rows() {
+                let mut next = 0;
+                while next < batch.num_rows() {
+                    let i = next;
+                    next += 1;
                     let Some(bundle) = cols.s(C::Bundle, i) else {
                         continue;
                     };
                     match bundle {
+                        // Most rows are values of a field or slice, listed together.
+                        "all_fields" => {
+                            next = self.fold_field_values(&cols, i..batch.num_rows());
+                            continue;
+                        }
+                        "slice_fields" => {
+                            next = self.fold_slice_values(&cols, i..batch.num_rows());
+                            continue;
+                        }
                         "overview" => {
                             self.shield_join = self.shield_join.take().and_then(|mut join| {
                                 let index = crate::ingest::arrow::col::<BinaryArray>(
@@ -1885,6 +1899,60 @@ impl Acc {
         self.fields.get_mut(field).expect("inserted")
     }
 
+    /// Folds the `all_fields` rows of one field at the start of `rows`; returns the row after.
+    fn fold_field_values(&mut self, cols: &Cols<'_>, rows: Range<usize>) -> usize {
+        let field = cols.s(C::FieldName, rows.start);
+        let acc = self.field_acc(field.unwrap_or_default());
+        for i in rows.clone() {
+            if cols.s(C::Bundle, i) != Some("all_fields") || cols.s(C::FieldName, i) != field {
+                return i;
+            }
+            let value = cols.s(C::Value, i).unwrap_or_default();
+            let count = cols.i(C::Count, i).unwrap_or_default();
+            if let Some(v) = acc.values.get_mut(value) {
+                v.count = v.count.saturating_add(count);
+            } else {
+                acc.values.insert(
+                    value.to_owned(),
+                    FieldVal {
+                        count,
+                        ..FieldVal::default()
+                    },
+                );
+            }
+        }
+        rows.end
+    }
+
+    /// Folds the `slice_fields` rows of one slice's field at the start of `rows`; returns the row
+    /// after.
+    fn fold_slice_values(&mut self, cols: &Cols<'_>, rows: Range<usize>) -> usize {
+        let key = |i| [C::Bundle, C::Pivot, C::PivotValue, C::FieldName].map(|c| cols.s(c, i));
+        let run = key(rows.start);
+        let Some(slice) = self.slice_acc(cols, rows.start) else {
+            return rows.start + 1;
+        };
+        let field = run[3].unwrap_or_default();
+        if !slice.fields.contains_key(field) {
+            slice.fields.insert(field.to_owned(), SliceField::default());
+        }
+        let acc = slice.fields.get_mut(field).expect("inserted");
+        for i in rows.clone() {
+            if key(i) != run {
+                return i;
+            }
+            let value = cols.s(C::Value, i).unwrap_or_default();
+            let count = cols.i(C::Count, i).unwrap_or_default();
+            match acc.values.get_mut(value) {
+                Some(n) => *n = n.saturating_add(count),
+                None => {
+                    acc.values.insert(value.to_owned(), count);
+                }
+            }
+        }
+        rows.end
+    }
+
     pub(super) fn fold_row(&mut self, cols: &Cols<'_>, i: usize, bundle: &str) {
         let repack_merged = self.step == HOUR_S * 1000;
         let f_str = cols.s(C::FieldName, i).unwrap_or_default();
@@ -1923,19 +1991,10 @@ impl Acc {
                 acc.truncated |= cols.b(C::Truncated, i);
             }
             "all_fields" => {
-                let acc = self.field_acc(f_str);
-                let count = cols.i(C::Count, i).unwrap_or_default();
-                if let Some(v) = acc.values.get_mut(v_str) {
-                    v.count = v.count.saturating_add(count);
-                } else {
-                    acc.values.insert(
-                        v_str.to_owned(),
-                        FieldVal {
-                            count,
-                            ..FieldVal::default()
-                        },
-                    );
-                }
+                self.fold_field_values(cols, i..i + 1);
+            }
+            "slice_fields" => {
+                self.fold_slice_values(cols, i..i + 1);
             }
             "all_fields_ip" => {
                 if !summary::ip_sketch_fields().contains(&f_str) {
@@ -2024,22 +2083,6 @@ impl Acc {
                     .total
                     .saturating_add(cols.i(C::Count, i).unwrap_or_default());
                 acc.truncated |= cols.b(C::Truncated, i);
-            }
-            "slice_fields" => {
-                let Some(slice) = self.slice_acc(cols, i) else {
-                    return;
-                };
-                if !slice.fields.contains_key(f_str) {
-                    slice.fields.insert(f_str.to_owned(), SliceField::default());
-                }
-                let acc = slice.fields.get_mut(f_str).expect("inserted");
-                let count = cols.i(C::Count, i).unwrap_or_default();
-                match acc.values.get_mut(v_str) {
-                    Some(n) => *n = n.saturating_add(count),
-                    None => {
-                        acc.values.insert(v_str.to_owned(), count);
-                    }
-                }
             }
             "sample" => {
                 self.sample.push((
@@ -2234,6 +2277,7 @@ impl Acc {
                     },
                 ),
             ],
+            false,
         )?;
         let mut out = Out::new();
         let mut layout_rg: Vec<&'static [&'static str]> = Vec::new();

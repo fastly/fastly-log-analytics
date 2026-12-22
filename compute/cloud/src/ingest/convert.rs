@@ -1652,7 +1652,8 @@ pub(crate) fn write_with_metadata(
 ///
 /// It encodes one column at a time. `ArrowWriter` opens a row group's columns together, each with
 /// its own zstd contexts (about 140 KiB), and a summary section leaves some hundred of its columns
-/// null; those are written here without a codec.
+/// null; those are written here without a codec. `null_counts` marks them in the footer, about
+/// seven bytes each, so a reader without a section layout can skip them.
 pub(crate) struct SummaryBatchWriter {
     file: SerializedFileWriter<Vec<u8>>,
     schema: SchemaRef,
@@ -1661,17 +1662,20 @@ pub(crate) struct SummaryBatchWriter {
 }
 
 impl SummaryBatchWriter {
-    pub(crate) fn try_new(schema: SchemaRef, metadata: Vec<KeyValue>) -> Result<Self, String> {
+    pub(crate) fn try_new(
+        schema: SchemaRef,
+        metadata: Vec<KeyValue>,
+        null_counts: bool,
+    ) -> Result<Self, String> {
         let mut properties = writer_properties(&schema, metadata, None, true)?;
-        let codecs = [
-            properties.clone(),
-            properties
-                .clone()
-                .into_builder()
-                .set_compression(Compression::UNCOMPRESSED)
-                .build(),
-        ]
-        .map(Arc::new);
+        let mut null = properties
+            .clone()
+            .into_builder()
+            .set_compression(Compression::UNCOMPRESSED);
+        if null_counts {
+            null = null.set_statistics_enabled(EnabledStatistics::Chunk);
+        }
+        let codecs = [properties.clone(), null.build()].map(Arc::new);
         let columns = schema
             .fields()
             .iter()
@@ -1848,7 +1852,7 @@ mod tests {
         };
         let batches = [batch(vec![None, None]), batch(vec![None, Some(7)])];
         let metadata = vec![KeyValue::new("flp_summary".into(), "3".to_owned())];
-        let mut writer = SummaryBatchWriter::try_new(schema.clone(), metadata).unwrap();
+        let mut writer = SummaryBatchWriter::try_new(schema.clone(), metadata, true).unwrap();
         for batch in &batches {
             writer.write_row_group(batch).unwrap();
         }
@@ -1862,6 +1866,11 @@ mod tests {
             .flat_map(|group| group.columns().iter().map(|column| column.compression()))
             .collect();
         assert_eq!(codecs, [zstd, Compression::UNCOMPRESSED, zstd, zstd]);
+        let nulls = |group: usize| {
+            let counts = reader.metadata().row_group(group).column(1).statistics();
+            counts.and_then(|counts| counts.null_count_opt())
+        };
+        assert_eq!((nulls(0), nulls(1)), (Some(2), None));
         assert_eq!(reader.schema().fields(), schema.fields());
         let read: Vec<RecordBatch> = reader
             .with_batch_size(2)

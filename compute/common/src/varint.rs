@@ -6,7 +6,16 @@ pub fn put(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
+#[inline]
 pub fn get(blob: &[u8], at: &mut usize, canonical: bool) -> Option<u64> {
+    if let Some(&b) = blob.get(*at).filter(|&&b| b < 0x80) {
+        *at += 1;
+        return Some(u64::from(b));
+    }
+    get_long(blob, at, canonical)
+}
+
+fn get_long(blob: &[u8], at: &mut usize, canonical: bool) -> Option<u64> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let b = *blob.get(*at)?;

@@ -5,10 +5,10 @@ use super::{
         Unit, CLOSE_SLACK_S, CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS,
         DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
         FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
-        LOOKBACK_DAYS, MAX_SOURCES, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN,
-        RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE, STATE_KEY,
-        SUB_BUNDLE_MIN, SUB_CHUNK, TABLE, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
-        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
+        OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE,
+        STATE_KEY, SUB_BUNDLE_MIN, SUB_CHUNK, TABLE, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS,
+        WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
@@ -315,15 +315,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         reason.is_some()
     }
 
-    /// [`Ctx::stop`] for a tree-fold node about to spend `fold_ms` more: its write is a packed
-    /// partial, small at level 0 and up to a whole hour's state above.
+    /// [`Ctx::stop`] for a tree-fold node about to spend `fold_ms` more.
     fn node_stop(&mut self, level: u8, fold_ms: u64) -> bool {
         let runtime = self.store.runtime;
         self.vcpu_seen = runtime.vcpu_ms();
         let limit = if level == 0 {
             NODE_VCPU_STOP_MS
         } else {
-            WRITE_VCPU_STOP_MS
+            MERGE_VCPU_STOP_MS
         };
         let reason = if runtime.admin_elapsed(self.store.started) >= WALL_STOP {
             Some("wall_time")
