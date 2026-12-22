@@ -202,6 +202,18 @@ impl Runtime for Rt {
             self.objects
                 .borrow_mut()
                 .insert(request.key.into(), request.body);
+        } else if request.method == "HEAD" {
+            let status = if self.objects.borrow().contains_key(request.key) {
+                200
+            } else {
+                404
+            };
+            return Ok(FosResponse {
+                status,
+                body: vec![],
+                cdn_cache: None,
+                retry_after: None,
+            });
         } else if request.method == "DELETE" {
             self.objects.borrow_mut().remove(request.key);
         } else if request.method == "POST" && request.query == "delete" {
@@ -563,16 +575,19 @@ fn manifest_is_deterministic_and_reused_after_a_failed_put() {
     seed_api(&rt, NOW_MIN - 3, &["a", "b"]);
     rt.fail_put.set(true);
     run_err(&rt);
-    let manifest = rt.get_kv("logs:flush_txn:svc1").unwrap();
-    assert_eq!(manifest["committed"], false);
+    let cursor = rt.get_kv("logs:cursor:svc1").unwrap();
+    let txn = cursor["active_txn"].clone();
+    assert!(txn.is_object(), "active_txn embedded in cursor");
     assert_eq!(rt.cursor().pending.rows, 0, "cursor unchanged");
     rt.fail_put.set(false);
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
-    assert_eq!(rt.get_kv("logs:flush_txn:svc1"), None);
-    assert_eq!(rt.cursor().txn_id, manifest["txn_id"]);
+    let after = rt.get_kv("logs:cursor:svc1").unwrap();
+    assert!(after.get("active_txn").is_none());
+    assert_eq!(after["lease_expires_at"], 0);
+    assert_eq!(rt.cursor().txn_id, txn["txn_id"]);
     assert_eq!(
         rt.objects.borrow().keys().next().unwrap(),
-        manifest["outputs"][0].as_str().unwrap()
+        txn["outputs"][0].as_str().unwrap()
     );
 }
 
@@ -608,16 +623,16 @@ fn fresh_flush_prepares_groups_once_and_resume_keeps_exact_outputs() {
     BUILD_FILES_CALLS.with(|calls| calls.set(0));
     assert_eq!(run_err(&resumed), "object_put_failed:503");
     assert_eq!(BUILD_FILES_CALLS.with(|calls| calls.get()), 1);
-    let manifest = resumed.get_kv("logs:flush_txn:svc1").unwrap();
-    assert_eq!(manifest["committed"], false);
+    let txn = resumed.get_kv("logs:cursor:svc1").unwrap()["active_txn"].clone();
+    assert!(txn.is_object());
     assert_eq!(resumed.puts.get(), 1);
     resumed.fail_put.set(false);
     assert_eq!(run(&resumed, true).status, FlushStatus::Committed);
     assert_eq!(BUILD_FILES_CALLS.with(|calls| calls.get()), 2);
-    assert_eq!(resumed.cursor().txn_id, manifest["txn_id"]);
+    assert_eq!(resumed.cursor().txn_id, txn["txn_id"]);
     assert_eq!(*resumed.objects.borrow(), *direct.objects.borrow());
     let keys: Vec<String> = resumed.objects.borrow().keys().cloned().collect();
-    let mut outputs: Vec<String> = serde_json::from_value(manifest["outputs"].clone()).unwrap();
+    let mut outputs: Vec<String> = serde_json::from_value(txn["outputs"].clone()).unwrap();
     outputs.sort();
     assert_eq!(keys, outputs);
 }
@@ -628,47 +643,35 @@ fn held_lease_is_busy_and_stale_commit_is_fenced() {
     rt.set_cursor(NOW_MIN - 4);
     seed_api(&rt, NOW_MIN - 3, &["a"]);
     rt.put_kv(
-        "logs:flush_txn:svc1",
-        json!({"txn_id": "other", "lease_expires_at": NOW_S + 60}),
+        "logs:cursor:svc1",
+        json!({
+            "scan_min": NOW_MIN - 4,
+            "cache_min": NOW_MIN - 4,
+            "lease_expires_at": NOW_S + 60,
+            "active_txn": {"txn_id": "other"},
+        }),
     );
     assert_eq!(run(&rt, true).status, FlushStatus::Busy);
     assert_eq!(rt.puts.get(), 0);
 
-    rt.kv.borrow_mut().remove("logs:flush_txn:svc1");
+    rt.set_cursor(NOW_MIN - 4);
     rt.fail_put.set(true);
     run_err(&rt);
-    let stale: Manifest =
-        serde_json::from_value(rt.get_kv("logs:flush_txn:svc1").unwrap()).unwrap();
+    let (stale_gen, stale_val) = rt.kv.borrow()["logs:cursor:svc1"].clone();
+    let stale_gen_s = stale_gen.to_string();
+    let stale_txn: PendingTxn = serde_json::from_value(stale_val["active_txn"].clone()).unwrap();
     rt.fail_put.set(false);
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
 
     let committed = rt
         .admin_cas(
             "logs:cursor:svc1",
-            stale.cursor_generation.as_deref(),
-            &to_value(&stale.next_cursor),
+            Some(&stale_gen_s),
+            &to_value(&build_next_cursor(&rt.cursor(), &stale_txn, NOW_S)),
         )
         .unwrap();
     assert!(!committed, "a stale generation can never commit");
-    let before = rt.puts.get();
-    let mut again = stale.clone();
-    again.committed = false;
-    let mut report = FlushReport::default();
-    run_txn(
-        &rt,
-        SID,
-        &target(),
-        &mut again,
-        None,
-        Instant::now(),
-        &mut report,
-    )
-    .unwrap();
-    assert_eq!(
-        rt.puts.get(),
-        before,
-        "the generation moved, so only GC remains"
-    );
+    assert!(rt.cursor().active_txn.is_none());
 }
 
 #[test]
@@ -681,20 +684,20 @@ fn commit_then_crash_before_gc_does_not_duplicate_rows() {
     );
     rt.fail_delete.set(true);
     assert!(run_err(&rt).contains("delete_failed"));
-    let txn = rt.get_kv("logs:flush_txn:svc1").unwrap()["txn_id"].clone();
-    assert_eq!(
-        rt.get_kv("logs:cursor:svc1").unwrap()["txn_id"],
-        txn,
-        "the cursor records the commit"
+    let txn = rt.get_kv("logs:cursor:svc1").unwrap()["active_txn"]["txn_id"].clone();
+    assert!(
+        rt.get_kv(&q("aa")).is_some(),
+        "outbox key still present after failed delete"
     );
-    assert!(rt.get_kv(&q("aa")).is_some());
     let files = rt.objects.borrow().len();
     rt.fail_delete.set(false);
     let report = run(&rt, true);
     assert_eq!(report.rows, 0);
     assert_eq!(rt.get_kv(&q("aa")), None);
     assert_eq!(rt.objects.borrow().len(), files, "no second file");
-    assert_eq!(rt.get_kv("logs:flush_txn:svc1"), None);
+    let after = rt.get_kv("logs:cursor:svc1").unwrap();
+    assert!(after.get("active_txn").is_none());
+    assert_eq!(after["txn_id"], txn, "step 6 committed the txn id");
 }
 
 #[test]
@@ -729,10 +732,13 @@ fn wall_time_stop_leaves_manifest_uncommitted_and_resumes() {
     rt.elapsed_s.set(41);
     assert_eq!(run(&rt, true).status, FlushStatus::Stopped);
     assert_eq!(rt.puts.get(), 0);
+    let stopped = rt.get_kv("logs:cursor:svc1").unwrap();
+    assert!(stopped["active_txn"].is_object());
     assert_eq!(
-        rt.get_kv("logs:flush_txn:svc1").unwrap()["committed"],
-        false
+        stopped["lease_expires_at"], 0,
+        "wall-stop persists active_txn with no held lease so next tick resumes immediately"
     );
+    assert!(stopped.get("lease_owner").is_none());
     rt.elapsed_s.set(0);
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
     assert_eq!(rt.puts.get(), 1);
@@ -1016,7 +1022,7 @@ fn first_flush_drains_global_buckets_and_deep_outbox_warns() {
     }
     assert_eq!(string_rows(&rt, "api_telemetry").len(), 1);
 
-    let manifest = Manifest {
+    let txn = PendingTxn {
         notes: Notes {
             outbox_depth: 10_001,
             ..Default::default()
@@ -1024,7 +1030,7 @@ fn first_flush_drains_global_buckets_and_deep_outbox_warns() {
         start_min: NOW_MIN,
         ..Default::default()
     };
-    let rows = note_rows(SID, &manifest);
+    let rows = note_rows(SID, &txn);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].1["code"], "logq_depth_high");
 }
@@ -1160,40 +1166,45 @@ fn flush_after_a_gc_resume_uses_the_fresh_cursor_generation() {
 #[test]
 fn a_lease_is_held_for_exactly_lease_seconds_and_stealable_at_expiry() {
     let rt = Rt::new();
-    let _held = acquire_lease(&rt, None).unwrap().expect("acquired");
-    assert_eq!(
-        rt.get_kv(LEASE_KEY).unwrap()["expires_at"],
-        NOW_S + LEASE_SECONDS
+    rt.put_kv(
+        &cursor_key(SID),
+        json!({
+            "scan_min": NOW_MIN - 4,
+            "cache_min": NOW_MIN - 4,
+            "lease_owner": "owner-a",
+            "lease_expires_at": NOW_S + LEASE_SECONDS,
+            "active_txn": {"txn_id": "t1"},
+        }),
     );
-    assert!(acquire_lease(&rt, None).unwrap().is_none());
+    assert_eq!(run(&rt, true).status, FlushStatus::Busy);
     rt.now.set(NOW_S + LEASE_SECONDS - 1);
-    assert!(acquire_lease(&rt, None).unwrap().is_none());
+    assert_eq!(run(&rt, true).status, FlushStatus::Busy);
     rt.now.set(NOW_S + LEASE_SECONDS);
-    let stolen = acquire_lease(&rt, None).unwrap();
-    assert!(stolen.is_some(), "an expired lease is taken over");
+    let report = run(&rt, true);
+    assert_eq!(
+        report.status,
+        FlushStatus::Committed,
+        "an expired cursor lease is taken over"
+    );
+    assert!(rt.cursor().active_txn.is_none());
 }
 
 #[test]
-fn an_intervening_cursor_write_never_counts_as_a_commit_and_the_txn_is_abandoned() {
+fn an_intervening_cursor_bump_preserves_embedded_active_txn_and_resumes_safely() {
     let rt = Rt::new();
     rt.set_cursor(NOW_MIN - 4);
     rt.put_kv(&q("aa"), cron_line("r1"));
     rt.fail_put.set(true);
     run_err(&rt);
-    let manifest = rt.get_kv("logs:flush_txn:svc1").unwrap();
-    let orphan = manifest["outputs"][0].as_str().unwrap().to_owned();
-    rt.objects.borrow_mut().insert(orphan.clone(), vec![1]);
+    let txn = rt.get_kv("logs:cursor:svc1").unwrap()["active_txn"].clone();
+    assert!(txn.is_object());
     rt.bump("logs:cursor:svc1");
     rt.fail_put.set(false);
-    assert_eq!(run(&rt, true).status, FlushStatus::NotDue);
-    assert!(rt.get_kv(&q("aa")).is_some(), "unarchived key survives");
-    assert_eq!(rt.get_kv("logs:flush_txn:svc1"), None);
-    assert!(
-        !rt.objects.borrow().contains_key(&orphan),
-        "orphan output removed"
-    );
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
     assert_eq!(rt.get_kv(&q("aa")), None);
+    let after = rt.get_kv("logs:cursor:svc1").unwrap();
+    assert!(after.get("active_txn").is_none());
+    assert_eq!(after["txn_id"], txn["txn_id"]);
     assert_eq!(string_rows(&rt, "cron_runs").len(), 1);
 }
 
@@ -1204,23 +1215,30 @@ fn a_cursor_carrying_the_txn_id_is_a_commit_and_only_gc_remains() {
     rt.put_kv(&q("aa"), cron_line("r1"));
     rt.fail_put.set(true);
     run_err(&rt);
-    let manifest = rt.get_kv("logs:flush_txn:svc1").unwrap();
     let mut cursor = rt.get_kv("logs:cursor:svc1").unwrap();
-    cursor["txn_id"] = manifest["txn_id"].clone();
+    cursor["txn_id"] = cursor["active_txn"]["txn_id"].clone();
     rt.put_kv("logs:cursor:svc1", cursor);
     rt.bump("logs:cursor:svc1");
     rt.fail_put.set(false);
     run(&rt, true);
     assert_eq!(rt.puts.get(), 1, "no new PUT after the commit");
     assert_eq!(rt.get_kv(&q("aa")), None);
+    assert!(rt.cursor().active_txn.is_none());
 }
 
 #[test]
 fn cursor_writers_respect_the_lease() {
     let rt = Rt::new();
-    rt.set_cursor(NOW_MIN - 100);
-    rt.put_kv("logs:flush_lease", json!({"expires_at": NOW_S + 60}));
-    run(&rt, false);
+    rt.put_kv(
+        "logs:cursor:svc1",
+        json!({
+            "scan_min": NOW_MIN - 100,
+            "cache_min": NOW_MIN - 100,
+            "lease_owner": "owner-a",
+            "lease_expires_at": NOW_S + 60,
+        }),
+    );
+    assert_eq!(run(&rt, false).status, FlushStatus::Busy);
     assert_eq!(
         rt.cursor().scan_min,
         NOW_MIN - 100,
@@ -1239,12 +1257,12 @@ fn note_rows_survive_a_resume_at_a_later_time() {
     seed_api(&rt, NOW_MIN - 3, &["a"]);
     rt.fail_put.set(true);
     run_err(&rt);
-    let manifest = rt.get_kv("logs:flush_txn:svc1").unwrap();
+    let txn = rt.get_kv("logs:cursor:svc1").unwrap()["active_txn"].clone();
     rt.now.set(NOW_S + 3600);
     rt.fail_put.set(false);
     run(&rt, true);
     let keys: Vec<String> = rt.objects.borrow().keys().cloned().collect();
-    let outputs: Vec<String> = manifest["outputs"]
+    let outputs: Vec<String> = txn["outputs"]
         .as_array()
         .unwrap()
         .iter()
@@ -2083,13 +2101,12 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
         // directly by seeding the committed manifest right before trim (as happens after a transient CAS conflict on svc:svc1).
         let rt_gcp = gcp_rt.unwrap_or_else(|| {
             rt.budget.set(rt.calls.get() + 64);
-            let committed_manifest = Manifest {
+            let committed_txn = PendingTxn {
                 txn_id: "txn-gcp-31a".into(),
                 start_min: NOW_MIN,
+                created_at: NOW_S,
                 svc_range: (10, 90),
                 svc_observed_base: Some(10),
-                committed: true,
-                gc_done: false,
                 ..Default::default()
             };
             rt.put_kv(
@@ -2102,9 +2119,9 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
                     "last_flush_s": NOW_S,
                     "last_svc_flush_s": NOW_S,
                     "txn_id": "txn-gcp-31a",
+                    "active_txn": committed_txn,
                 }),
             );
-            rt.put_kv(&manifest_key(SID), to_value(&committed_manifest));
             rt
         });
 
@@ -2118,7 +2135,7 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             }),
         );
         rt_gcp.budget.set(rt_gcp.calls.get() + 64);
-        // Non-manual resume finishes ONLY the GcPending manifest (last_flush_s == NOW_S, not due for a new flush):
+        // Non-manual resume finishes ONLY the GcPending active_txn (last_flush_s == NOW_S, not due for a new flush):
         let resume_rep = run(&rt_gcp, false);
         assert!(
             matches!(
@@ -2129,8 +2146,8 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             resume_rep.status
         );
         assert!(
-            rt_gcp.get_kv(&manifest_key(SID)).is_none(),
-            "GcPending manifest must be deleted after safe abort of trim_svc_outbox"
+            rt_gcp.cursor().active_txn.is_none(),
+            "GcPending active_txn must be cleared after safe abort of trim_svc_outbox"
         );
         let after_gcp = rt_gcp.get_kv("svc:svc1").unwrap();
         assert_eq!(
@@ -2339,6 +2356,15 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
     // 4. virtual_base = 50 vs reset to raw_base = 10 (len = 5 AND len = 80): never overwrite nonzero raw_base with virtual_base!
     for len in [5usize, 80usize] {
         let rt_vb = Rt::new();
+        let txn_vb = PendingTxn {
+            txn_id: "txn-vb-31a".into(),
+            start_min: NOW_MIN,
+            created_at: NOW_S,
+            svc_range: (50, 55),
+            svc_virtual_base: Some(50),
+            svc_observed_base: Some(0),
+            ..Default::default()
+        };
         rt_vb.put_kv(
             &cursor_key(SID),
             json!({
@@ -2349,19 +2375,9 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
                 "last_flush_s": NOW_S,
                 "last_svc_flush_s": NOW_S,
                 "txn_id": "txn-vb-31a",
+                "active_txn": txn_vb,
             }),
         );
-        let manifest_vb = Manifest {
-            txn_id: "txn-vb-31a".into(),
-            start_min: NOW_MIN,
-            svc_range: (50, 55),
-            svc_virtual_base: Some(50),
-            svc_observed_base: Some(0),
-            committed: true,
-            gc_done: false,
-            ..Default::default()
-        };
-        rt_vb.put_kv(&manifest_key(SID), to_value(&manifest_vb));
         rt_vb.put_kv(
             "svc:svc1",
             json!({
@@ -2377,7 +2393,7 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             "len={len}: unexpected status {:?}",
             rep_vb.status
         );
-        assert!(rt_vb.get_kv(&manifest_key(SID)).is_none(), "len={len}");
+        assert!(rt_vb.cursor().active_txn.is_none(), "len={len}");
         let after_vb = rt_vb.get_kv("svc:svc1").unwrap();
         assert_eq!(
             after_vb["_audit_outbox_base"].as_u64(),
@@ -2696,6 +2712,15 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         // 1D-i: Legacy GcPending manifest (no entry anchor)
         {
             let rt = Rt::new();
+            let txn = PendingTxn {
+                txn_id: "txn-pre-dr".into(),
+                start_min: NOW_MIN,
+                created_at: NOW_S,
+                svc_range: (10, 90),
+                svc_virtual_base: None,
+                svc_observed_base: Some(10),
+                ..Default::default()
+            };
             rt.put_kv(
                 &cursor_key(SID),
                 json!({
@@ -2706,19 +2731,9 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
                     "last_flush_s": NOW_S,
                     "last_svc_flush_s": NOW_S,
                     "txn_id": "txn-pre-dr",
+                    "active_txn": txn,
                 }),
             );
-            let manifest = Manifest {
-                txn_id: "txn-pre-dr".into(),
-                start_min: NOW_MIN,
-                svc_range: (10, 90),
-                svc_virtual_base: None,
-                svc_observed_base: Some(10),
-                committed: true,
-                gc_done: false,
-                ..Default::default()
-            };
-            rt.put_kv(&manifest_key(SID), to_value(&manifest));
             rt.put_kv(
                 "svc:svc1",
                 json!({
@@ -2729,7 +2744,7 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
             );
             rt.budget.set(rt.calls.get() + 64);
             let _ = run(&rt, false);
-            assert!(rt.get_kv(&manifest_key(SID)).is_none());
+            assert!(rt.cursor().active_txn.is_none());
             let after = rt.get_kv("svc:svc1").unwrap();
             assert_eq!(
                 after["_audit_outbox"].as_array().unwrap().len(),
@@ -3289,7 +3304,7 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         rt.budget.set(rt.calls.get() + 64);
         let t1 = run(&rt, true);
         assert_eq!(t1.status, FlushStatus::Stopped);
-        assert!(rt.get_kv(&manifest_key(SID)).is_some());
+        assert!(rt.cursor().active_txn.is_some());
 
         // Swap svc:svc1 while Stopped (raw_base=20, 20 new swap.* entries):
         let swap: Vec<Value> = (0..20)
@@ -3367,15 +3382,15 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
             .collect()
     };
 
-    // Stale pre-lease manifest check:
-    // 1. T1 is written as uncommitted manifest (Stopped) for 60 svc audit entries.
-    // 2. Worker A reads cursor_record + manifest_record (T1) BEFORE acquiring `logs:flush_lease`.
-    // 3. Before Worker A acquires `logs:flush_lease`:
-    //    - Worker B commits T1 (writes 60 FOS Parquet rows, trims svc base 0 -> 10, deletes manifest).
+    // Stale pre-lease claim race:
+    // 1. T1 is written as uncommitted `active_txn` (Stopped) inside `logs:cursor:svc1`.
+    // 2. Worker A reads cursor (with T1) BEFORE issuing its lease-claim CAS on `logs:cursor:svc1`.
+    // 3. Right before Worker A's lease-claim CAS:
+    //    - Worker B commits T1 (writes 60 FOS Parquet rows, trims svc base 0 -> 10, clears active_txn).
     //    - Worker C commits T2 (advances cursor txn_id to T2 != T1).
-    //    - If `with_t3`, Worker D leaves uncommitted manifest T3 (Stopped).
-    // 4. Worker A acquires `logs:flush_lease` and runs -> MUST NOT delete T1's 60 committed FOS
-    //    rows and MUST NOT delete T3's active manifest!
+    //    - If `with_t3`, Worker D leaves uncommitted `active_txn` T3 (Stopped).
+    // 4. Worker A's CAS fails on generation mismatch -> returns Busy, MUST NOT delete T1's 60
+    //    committed FOS rows and MUST NOT delete T3's active transaction!
     for with_t3 in [true, false] {
         struct PreLeaseRaceRt {
             inner: Rt,
@@ -3420,7 +3435,15 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
                 self.inner.compute_service_version()
             }
             fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
-                if key == LEASE_KEY && !self.raced.replace(true) {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                if key == cursor_key(SID) && !self.raced.replace(true) {
                     // Worker B commits T1:
                     self.inner.elapsed_s.set(0);
                     self.inner.budget.set(self.inner.calls.get() + 64);
@@ -3439,7 +3462,7 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
                     assert_ne!(self.inner.cursor().txn_id, t1_cursor_txn);
 
                     if self.with_t3 {
-                        // Worker D starts T3 and hits WALL_STOP -> leaves active uncommitted T3 manifest:
+                        // Worker D starts T3 and hits WALL_STOP -> leaves active uncommitted T3 txn:
                         self.inner.put_kv(
                             &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 38, Some("d")),
                             cron_line("worker-d"),
@@ -3448,23 +3471,15 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
                         self.inner.budget.set(self.inner.calls.get() + 64);
                         let rep_d = run(&self.inner, true);
                         assert_eq!(rep_d.status, FlushStatus::Stopped);
-                        let m_t3 = self.inner.get_kv(&manifest_key(SID)).unwrap();
+                        let cur_t3 = self.inner.get_kv(&cursor_key(SID)).unwrap();
                         *self.t3_txn_id.borrow_mut() =
-                            Some(m_t3["txn_id"].as_str().unwrap().to_owned());
+                            Some(cur_t3["active_txn"]["txn_id"].as_str().unwrap().to_owned());
                     }
 
                     // Restore normal wall-clock and generous budget for Worker A:
                     self.inner.elapsed_s.set(0);
                     self.inner.budget.set(self.inner.calls.get() + 64);
                 }
-                self.inner.admin_get(key)
-            }
-            fn admin_cas(
-                &self,
-                key: &str,
-                generation: Option<&str>,
-                value: &Value,
-            ) -> Result<bool, String> {
                 self.inner.admin_cas(key, generation, value)
             }
             fn kv_list(
@@ -3529,7 +3544,7 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
         inner.elapsed_s.set(WALL_STOP.as_secs());
         inner.budget.set(inner.calls.get() + 64);
         assert_eq!(run(&inner, true).status, FlushStatus::Stopped);
-        assert!(inner.get_kv(&manifest_key(SID)).is_some());
+        assert!(inner.cursor().active_txn.is_some());
 
         inner.elapsed_s.set(0);
         inner.budget.set(inner.calls.get() + 64);
@@ -3549,6 +3564,7 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
         )
         .unwrap();
         assert!(race_rt.raced.get());
+        assert_eq!(rep_a.status, FlushStatus::Busy);
         let rows_after = audit_rows(&race_rt.inner);
         assert_eq!(
             rows_after.len(),
@@ -3559,11 +3575,14 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
         );
         if with_t3 {
             let expected_t3 = race_rt.t3_txn_id.borrow().clone().unwrap();
-            let cur_m = race_rt.inner.get_kv(&manifest_key(SID));
+            let cur_t = race_rt
+                .inner
+                .get_kv(&cursor_key(SID))
+                .and_then(|v| v.get("active_txn").cloned());
             assert_eq!(
-                cur_m.as_ref().and_then(|v| v["txn_id"].as_str()),
+                cur_t.as_ref().and_then(|v| v["txn_id"].as_str()),
                 Some(expected_t3.as_str()),
-                "stale writer deleted or clobbered T3's active manifest! got {cur_m:?}"
+                "stale writer deleted or clobbered T3's active_txn! got {cur_t:?}"
             );
         }
     }
@@ -3752,30 +3771,42 @@ fn svc_outbox_u64_max_base_overflow_resets_cleanly() {
 
 #[test]
 fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
-    // Subcase A: Worker A acquires lease; clock passes expiry; Worker B steals lease;
-    // Worker A calls `release()` -> MUST NOT delete Worker B's active lease!
+    // Subcase A: Worker A claims cursor lease; clock passes expiry; Worker B steals lease;
+    // Worker A calls `release_cursor()` -> MUST NOT clear Worker B's active lease!
     {
         let rt = Rt::new();
-        let lease_a = acquire_lease(&rt, Some("txn-a"))
-            .unwrap()
-            .expect("worker A lease");
-        rt.now.set(NOW_S + LEASE_SECONDS);
-        let _lease_b = acquire_lease(&rt, Some("txn-b"))
-            .unwrap()
-            .expect("worker B stole lease");
-        let b_record = rt.get_kv(LEASE_KEY).expect("worker B lease present");
-        assert_eq!(b_record["txn_id"], "txn-b");
+        let cursor_a = Cursor {
+            scan_min: NOW_MIN - 2,
+            cache_min: NOW_MIN - 2,
+            lease_owner: Some("owner-a".into()),
+            lease_expires_at: NOW_S + LEASE_SECONDS,
+            ..Default::default()
+        };
+        rt.put_kv(&cursor_key(SID), to_value(&cursor_a));
+        let lease_a = Lease::new(&rt, NOW_S + LEASE_SECONDS, "owner-a".into(), None);
 
-        lease_a.release();
+        rt.now.set(NOW_S + LEASE_SECONDS);
+        let cursor_b = Cursor {
+            scan_min: NOW_MIN - 2,
+            cache_min: NOW_MIN - 2,
+            lease_owner: Some("owner-b".into()),
+            lease_expires_at: NOW_S + 2 * LEASE_SECONDS,
+            ..Default::default()
+        };
+        rt.put_kv(&cursor_key(SID), to_value(&cursor_b));
+        rt.bump(&cursor_key(SID));
+        let b_record = rt.get_kv(&cursor_key(SID)).unwrap();
+
+        lease_a.release_cursor(SID, &cursor_a);
         assert_eq!(
-            rt.get_kv(LEASE_KEY),
+            rt.get_kv(&cursor_key(SID)),
             Some(b_record),
-            "A: expired Worker A lease.release() deleted Worker B's active lease!"
+            "A: expired Worker A lease.release_cursor() cleared Worker B's active lease!"
         );
     }
 
-    // Subcase B: Mid-flight lease expiry during `abandon_fenced` / `gc` / `stale_svc`
-    // MUST abort without FOS DELETE, without deleting `manifest_key`, and without deleting Worker B's stolen lease!
+    // Subcase B: Mid-flight lease expiry during `stale_svc` / `gc`
+    // MUST abort without FOS DELETE, without clearing `active_txn`, and without clearing Worker B's stolen lease!
     struct ExpireUnderLeaseRt {
         inner: Rt,
         expired_once: Cell<bool>,
@@ -3818,27 +3849,19 @@ fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
             self.inner.compute_service_version()
         }
         fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
-            let res = self.inner.admin_get(key);
-            // Right after Worker A re-reads `manifest_key(SID)` under its lease, simulate Worker A stalling
-            // past LEASE_SECONDS and Worker B stealing `LEASE_KEY`!
-            if key == manifest_key(SID)
-                && self.inner.get_kv(LEASE_KEY).is_some()
-                && !self.expired_once.replace(true)
-            {
-                self.inner.now.set(NOW_S + LEASE_SECONDS + 10);
-                self.inner.put_kv(
-                    LEASE_KEY,
-                    json!({
-                        "txn_id": "worker-b-active",
-                        "owner": "worker-b-owner",
-                        "expires_at": NOW_S + 2 * LEASE_SECONDS + 10,
-                    }),
-                );
-            }
-            res
+            self.inner.admin_get(key)
         }
         fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
-            self.inner.admin_cas(k, g, v)
+            let ok = self.inner.admin_cas(k, g, v)?;
+            if ok && k == cursor_key(SID) && !self.expired_once.replace(true) {
+                self.inner.now.set(NOW_S + LEASE_SECONDS + 10);
+                let mut stolen = v.clone();
+                stolen["lease_owner"] = "worker-b-owner".into();
+                stolen["lease_expires_at"] = (NOW_S + 2 * LEASE_SECONDS + 10).into();
+                self.inner.put_kv(&cursor_key(SID), stolen);
+                self.inner.bump(&cursor_key(SID));
+            }
+            Ok(ok)
         }
         fn kv_list(&self, p: &str, c: Option<&str>, l: u32) -> Result<KvPage, String> {
             self.inner.kv_list(p, c, l)
@@ -3878,21 +3901,37 @@ fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
         }
     }
 
-    // B1: Fenced manifest (`abandon_fenced` path)
+    // B1: `stale_svc` abort path
     {
         let inner = Rt::new();
-        inner.set_cursor(NOW_MIN - 4);
-        inner.put_kv(&q("aa"), cron_line("r1"));
-        inner.fail_put.set(true);
-        run_err(&inner);
-        let manifest_val = inner.get_kv(&manifest_key(SID)).unwrap();
-        let orphan = manifest_val["outputs"][0].as_str().unwrap().to_owned();
+        inner.put_kv(
+            "svc:svc1",
+            json!({
+                "service_id": SID,
+                "_audit_outbox_base": 0,
+                "_audit_outbox": [{"actor": "a", "at": NOW_S - 10, "event": "new"}],
+            }),
+        );
+        let orphan = "svc1/processed/ops/admin_audit/orphan.parquet".to_string();
         inner
             .objects
             .borrow_mut()
             .insert(orphan.clone(), vec![1, 2, 3]);
-        inner.bump(&cursor_key(SID));
-        inner.fail_put.set(false);
+        inner.put_kv(
+            &cursor_key(SID),
+            json!({
+                "scan_min": NOW_MIN - 4,
+                "cache_min": NOW_MIN - 4,
+                "active_txn": {
+                    "txn_id": "stale-b1",
+                    "start_min": NOW_MIN - 4,
+                    "svc_range": [0, 1],
+                    "svc_observed_base": 0,
+                    "svc_prefix_anchor": "mismatch",
+                    "outputs": ["svc1/processed/ops/admin_audit/missing.parquet"],
+                },
+            }),
+        );
         inner.budget.set(inner.calls.get() + 64);
 
         let rt = ExpireUnderLeaseRt {
@@ -3920,29 +3959,28 @@ fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
             "B1: must NOT call FOS DELETE after lease expiry!"
         );
         assert!(
-            rt.inner.get_kv(&manifest_key(SID)).is_some(),
-            "B1: must NOT delete manifest_key after lease expiry!"
+            rt.inner.cursor().active_txn.is_some(),
+            "B1: must NOT clear active_txn after lease expiry!"
         );
         assert_eq!(
             rt.inner
-                .get_kv(LEASE_KEY)
-                .and_then(|v| v["owner"].as_str().map(str::to_owned))
+                .get_kv(&cursor_key(SID))
+                .and_then(|v| v["lease_owner"].as_str().map(str::to_owned))
                 .as_deref(),
             Some("worker-b-owner"),
-            "B1: must NOT delete Worker B's stolen lease!"
+            "B1: must NOT clear Worker B's stolen lease!"
         );
     }
 
-    // B2: Committed manifest awaiting GC (`gc` path)
+    // B2: Committed txn awaiting GC (`gc` path)
     {
         let inner = Rt::new();
         inner.set_cursor(NOW_MIN - 4);
         inner.put_kv(&q("aa"), cron_line("r1"));
         inner.fail_put.set(true);
         run_err(&inner);
-        let manifest_val = inner.get_kv(&manifest_key(SID)).unwrap();
         let mut cursor_val = inner.get_kv(&cursor_key(SID)).unwrap();
-        cursor_val["txn_id"] = manifest_val["txn_id"].clone();
+        cursor_val["txn_id"] = cursor_val["active_txn"]["txn_id"].clone();
         inner.put_kv(&cursor_key(SID), cursor_val);
         inner.fail_put.set(false);
         inner.budget.set(inner.calls.get() + 64);
@@ -3967,8 +4005,8 @@ fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
             "B2: gc must defer cleanly on expired lease"
         );
         assert!(
-            rt.inner.get_kv(&manifest_key(SID)).is_some(),
-            "B2: gc must NOT delete manifest_key after lease expiry!"
+            rt.inner.cursor().active_txn.is_some(),
+            "B2: gc must NOT clear active_txn after lease expiry!"
         );
         assert!(
             rt.inner.get_kv(&q("aa")).is_some(),
@@ -3976,11 +4014,11 @@ fn expired_lease_never_deletes_new_owner_lease_or_active_manifest_or_fos() {
         );
         assert_eq!(
             rt.inner
-                .get_kv(LEASE_KEY)
-                .and_then(|v| v["owner"].as_str().map(str::to_owned))
+                .get_kv(&cursor_key(SID))
+                .and_then(|v| v["lease_owner"].as_str().map(str::to_owned))
                 .as_deref(),
             Some("worker-b-owner"),
-            "B2: must NOT delete Worker B's stolen lease!"
+            "B2: must NOT clear Worker B's stolen lease!"
         );
     }
 }
@@ -4017,7 +4055,7 @@ fn flush_u64_max_bucket_and_oldest_min_zero_do_not_panic_or_wrap() {
     cur0.pending.nonempty = vec![("api_telemetry".into(), 0, 0, 1, SID.into())];
     cur0.pending.recompute();
     assert_eq!(cur0.pending.oldest_min, Some(0));
-    let next = build_next_cursor(&cur0, &Manifest::default(), NOW_S);
+    let next = build_next_cursor(&cur0, &PendingTxn::default(), NOW_S);
     assert_eq!(next.cache_min, 0);
 
     let rt = Rt::new();
@@ -4028,9 +4066,27 @@ fn flush_u64_max_bucket_and_oldest_min_zero_do_not_panic_or_wrap() {
 }
 
 #[test]
-fn abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak() {
+fn stale_svc_low_budget_defers_without_orphan_upload_or_lease_leak() {
     let rt = Rt::new();
-    // Seed a cursor at a new generation with a different txn_id so the uncommitted manifest is fenced.
+    rt.put_kv(
+        "svc:svc1",
+        json!({
+            "service_id": SID,
+            "_audit_outbox_base": 0,
+            "_audit_outbox": [{"actor": "a", "at": NOW_S - 10, "event": "new"}],
+        }),
+    );
+    let stale_txn = PendingTxn {
+        txn_id: "stale-svc-txn-1".into(),
+        outputs: vec![
+            "processed/telemetry/stale-out-1.parquet".into(),
+            "processed/telemetry/stale-out-2.parquet".into(),
+        ],
+        svc_range: (0, 1),
+        svc_observed_base: Some(0),
+        svc_prefix_anchor: Some("mismatch".into()),
+        ..Default::default()
+    };
     rt.put_kv(
         &cursor_key(SID),
         to_value(&Cursor {
@@ -4039,28 +4095,14 @@ fn abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak() {
             txn_id: "other-committed-txn".into(),
             last_flush_s: NOW_S,
             last_svc_flush_s: Some(NOW_S),
+            active_txn: Some(stale_txn),
             ..Default::default()
         }),
     );
-    let fenced_manifest = Manifest {
-        txn_id: "fenced-txn-1".into(),
-        cursor_generation: Some("stale-old-gen".into()),
-        outputs: vec![
-            "processed/telemetry/fenced-out-1.parquet".into(),
-            "processed/telemetry/fenced-out-2.parquet".into(),
-        ],
-        outbox_keys: vec![],
-        svc_range: (0, 0),
-        committed: false,
-        gc_done: false,
-        ..Default::default()
-    };
-    rt.put_kv(&manifest_key(SID), to_value(&fenced_manifest));
-    // Pre-lease reads: cursor(1) + manifest(1) = 2; acquire_lease: get(1) + cas(1) = 2;
-    // post-lease re-reads: cursor(1) + manifest(1) = 2 => 6 calls before abandon_fenced.
-    // Give 6 + 2 = 8 calls total so remaining at abandon_fenced is 2 < delete_calls + 2 (3),
-    // while still leaving enough budget to release the lease (1 call).
-    rt.budget.set(rt.calls.get() + 8);
+    // get cursor(1) + cas_gen cursor(1) + HEAD(1, stops on first 404 or checks both=2) + get svc(1) = 5 calls.
+    // Give 5 + 2 = 7 calls total so remaining (2) < delete_calls(1) + cur_get_calls(1) + 1 (3),
+    // leaving exactly 2 calls to release the cursor lease (get + cas).
+    rt.budget.set(rt.calls.get() + 7);
     let rep = log_flush(
         &rt,
         SID,
@@ -4073,29 +4115,31 @@ fn abandon_fenced_low_budget_defers_without_orphan_upload_or_lease_leak() {
     assert_eq!(
         rep.status,
         FlushStatus::Deferred,
-        "low-budget abandon_fenced must return Deferred instead of falling through to run_txn_with"
+        "low-budget stale_svc must return Deferred instead of uploading orphan files"
     );
     assert!(
         rt.objects.borrow().is_empty(),
-        "low-budget abandon_fenced must not upload orphan Parquet files!"
+        "low-budget stale_svc must not upload orphan Parquet files!"
     );
+    let cur = rt.cursor();
     assert!(
-        rt.get_kv(&manifest_key(SID)).is_some(),
-        "deferred fenced manifest must remain intact for a later tick with budget"
+        cur.active_txn.is_some(),
+        "deferred stale_svc active_txn must remain intact for a later tick with budget"
     );
-    assert!(
-        rt.get_kv(LEASE_KEY).is_none(),
-        "lease must be released when abandon_fenced returns Deferred"
+    assert_eq!(
+        cur.lease_expires_at, 0,
+        "cursor lease must be released when stale_svc returns Deferred"
     );
 }
 
 #[test]
-fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
-    struct FailSecondManifestGetRt {
+fn not_due_cursor_write_uses_single_cas_without_separate_lease() {
+    struct OpRt {
         inner: Rt,
-        manifest_gets: Cell<u32>,
+        class_a: Cell<u32>,
+        class_b: Cell<u32>,
     }
-    impl SetupStores for FailSecondManifestGetRt {
+    impl SetupStores for OpRt {
         fn config_present(&self, n: &str) -> Result<bool, String> {
             self.inner.config_present(n)
         }
@@ -4106,7 +4150,7 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
             self.inner.state_linked()
         }
     }
-    impl Runtime for FailSecondManifestGetRt {
+    impl Runtime for OpRt {
         fn config(&self, k: &str) -> Result<Option<String>, String> {
             self.inner.config(k)
         }
@@ -4132,13 +4176,7 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
             self.inner.compute_service_version()
         }
         fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
-            if key == manifest_key(SID) {
-                let n = self.manifest_gets.get() + 1;
-                self.manifest_gets.set(n);
-                if n == 2 {
-                    return Err("injected_manifest_get_error".into());
-                }
-            }
+            self.class_b.set(self.class_b.get() + 1);
             self.inner.admin_get(key)
         }
         fn admin_cas(
@@ -4147,6 +4185,7 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
             generation: Option<&str>,
             value: &Value,
         ) -> Result<bool, String> {
+            self.class_a.set(self.class_a.get() + 1);
             self.inner.admin_cas(key, generation, value)
         }
         fn kv_list(
@@ -4155,9 +4194,11 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
             cursor: Option<&str>,
             limit: u32,
         ) -> Result<KvPage, String> {
+            self.class_a.set(self.class_a.get() + 1);
             self.inner.kv_list(prefix, cursor, limit)
         }
         fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.class_a.set(self.class_a.get() + 1);
             self.inner.kv_delete(key)
         }
         fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
@@ -4192,12 +4233,12 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
 
     let inner = Rt::new();
     inner.budget.set(inner.calls.get() + 64);
-    let rt = FailSecondManifestGetRt {
+    let rt = OpRt {
         inner,
-        manifest_gets: Cell::new(0),
+        class_a: Cell::new(0),
+        class_b: Cell::new(0),
     };
-    // Fresh cursor with no due outbox/pending triggers the `!due.due` cursor-write path.
-    let err = log_flush(
+    let rep = log_flush(
         &rt,
         SID,
         Some(&target()),
@@ -4205,17 +4246,13 @@ fn not_due_cursor_write_releases_lease_on_manifest_get_error() {
         false,
         Instant::now(),
     )
-    .err();
-    assert_eq!(
-        err.as_deref(),
-        Some("injected_manifest_get_error"),
-        "injected admin_get error should propagate"
-    );
-    assert_eq!(rt.manifest_gets.get(), 2);
-    assert!(
-        rt.inner.get_kv(LEASE_KEY).is_none(),
-        "lease must be released when admin_get(&manifest_key) fails in !due.due path!"
-    );
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::NotDue);
+    // 1 KV B (get cursor) and 2 KV A (list outbox, cas cursor) — no lease or manifest key ops.
+    assert_eq!(rt.class_b.get(), 1);
+    assert_eq!(rt.class_a.get(), 2);
+    assert_eq!(rt.inner.kv.borrow().len(), 1);
+    assert!(rt.inner.get_kv(&cursor_key(SID)).is_some());
 }
 
 #[test]
@@ -4236,8 +4273,8 @@ fn floor_gate_skips_scan_outbox_list_and_cas_when_caught_up() {
     assert_eq!(report.lookups, 0);
     assert_eq!(rt.cache_ops.get(), 0);
     assert_eq!(report.next_due_at, Some(NOW_S + 180));
-    // Only the 2 initial reads (`cursor`, `manifest`), no outbox listing, no lease, no CAS.
-    assert_eq!(rt.calls.get() - before_calls, 2);
+    // Only the 1 initial read (`cursor`), no manifest read, no outbox listing, no lease, no CAS.
+    assert_eq!(rt.calls.get() - before_calls, 1);
 }
 
 #[test]
@@ -4258,7 +4295,7 @@ fn floor_gate_ignores_unclosed_purge_due_hour_and_opens_when_hour_closes() {
     assert_eq!(report.status, FlushStatus::NotDue);
     assert_eq!(report.lookups, 0);
     assert_eq!(rt.cache_ops.get(), 0);
-    assert_eq!(rt.calls.get() - before, 2);
+    assert_eq!(rt.calls.get() - before, 1);
     assert_eq!(report.next_due_at, Some(NOW_S + 180));
 
     let closed_hour = NOW_MIN / 60 - 1;
@@ -4429,14 +4466,15 @@ fn idle_flush_skips_lease_and_cursor_write_when_scan_finishes_within_lag() {
 }
 
 #[test]
-fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
+fn normal_due_flush_kv_op_counts_and_audit_probe_and_cursor_lease_race() {
     struct OpCountRt {
         inner: Rt,
         class_a: Cell<u32>,
         class_b: Cell<u32>,
         audit_lists: Cell<u32>,
         audit_gets: RefCell<Vec<String>>,
-        race_on_manifest_add: Cell<bool>,
+        race_on_cursor_claim: Cell<bool>,
+        return_cas_gen: bool,
     }
     impl SetupStores for OpCountRt {
         fn config_present(&self, name: &str) -> Result<bool, String> {
@@ -4488,17 +4526,32 @@ fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
             value: &Value,
         ) -> Result<bool, String> {
             self.class_a.set(self.class_a.get() + 1);
-            if key == manifest_key(SID)
-                && generation.is_none()
-                && self.race_on_manifest_add.replace(false)
+            if key == cursor_key(SID)
+                && value.get("active_txn").is_some()
+                && self.race_on_cursor_claim.replace(false)
             {
-                self.inner.put_kv(
-                    key,
-                    json!({"txn_id": "winner", "lease_expires_at": NOW_S + LEASE_SECONDS}),
-                );
+                let mut winner = value.clone();
+                winner["active_txn"]["txn_id"] = "winner".into();
+                winner["lease_expires_at"] = (NOW_S + LEASE_SECONDS).into();
+                self.inner.put_kv(key, winner);
+                self.inner.bump(key);
                 return Ok(false);
             }
             self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            let committed = self.admin_cas(key, generation, value)?;
+            let new_gen = if committed && self.return_cas_gen {
+                self.inner.kv.borrow().get(key).map(|(g, _)| g.to_string())
+            } else {
+                None
+            };
+            Ok((committed, new_gen))
         }
         fn kv_list(
             &self,
@@ -4547,51 +4600,58 @@ fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
     }
 
     // 1. Steady-state due flush: 2 closed outbox keys, known `audit_seq`, already-ready `purge_due`,
-    //    no new audit events -> 6 Class A (list outbox, cas manifest, cas cursor, 2 del outbox,
-    //    del manifest), 6 Class B (get cursor, get manifest, get audit_next, get svc, 2 get outbox),
-    //    0 `audit:` list calls, and the ready hour is purged in the commit cursor CAS.
-    let hour = NOW_MIN / 60 - 2;
-    let inner = Rt::new();
-    inner.put_kv(
-        &cursor_key(SID),
-        json!({
-            "scan_min": NOW_MIN - 2,
-            "cache_min": NOW_MIN - 2,
-            "audit_seq": 7,
-            "purge_due": [["api_telemetry", hour, SID]],
-        }),
-    );
-    inner.put_kv(&q("a"), cron_line("r1"));
-    inner.put_kv(&q("b"), cron_line("r2"));
-    let rt = OpCountRt {
-        inner,
-        class_a: Cell::new(0),
-        class_b: Cell::new(0),
-        audit_lists: Cell::new(0),
-        audit_gets: RefCell::default(),
-        race_on_manifest_add: Cell::new(false),
-    };
-    let rep = log_flush(
-        &rt,
-        SID,
-        Some(&target()),
-        &OperationalLogSettings::default(),
-        true,
-        Instant::now(),
-    )
-    .unwrap();
-    assert_eq!(rep.status, FlushStatus::Committed);
-    assert_eq!(rt.class_a.get(), 6);
-    assert_eq!(rt.class_b.get(), 6);
-    assert_eq!(rt.audit_lists.get(), 0);
-    assert_eq!(*rt.audit_gets.borrow(), vec!["audit:00000000000000000008"]);
-    assert_eq!(rep.purged, 1);
-    assert!(rt.inner.cursor().purge_due.is_empty());
-    assert_eq!(rt.inner.get_kv(LEASE_KEY), None);
-    assert_eq!(rt.inner.get_kv(&manifest_key(SID)), None);
+    //    no new audit events -> 5 Class A (list outbox, cas_gen cursor, 2 del outbox, cas cursor),
+    //    5 Class B when `admin_cas_gen` returns `Some(gen)` (6 Class B on fallback `None`),
+    //    0 `audit:` list calls, and the ready hour is purged against old `cache_min`.
+    for (return_cas_gen, expected_b) in [(true, 5), (false, 6)] {
+        let hour = NOW_MIN / 60 - 2;
+        let inner = Rt::new();
+        inner.put_kv(
+            &cursor_key(SID),
+            json!({
+                "scan_min": NOW_MIN - 2,
+                "cache_min": NOW_MIN - 2,
+                "audit_seq": 7,
+                "purge_due": [["api_telemetry", hour, SID]],
+            }),
+        );
+        inner.put_kv(&q("a"), cron_line("r1"));
+        inner.put_kv(&q("b"), cron_line("r2"));
+        let rt = OpCountRt {
+            inner,
+            class_a: Cell::new(0),
+            class_b: Cell::new(0),
+            audit_lists: Cell::new(0),
+            audit_gets: RefCell::default(),
+            race_on_cursor_claim: Cell::new(false),
+            return_cas_gen,
+        };
+        let rep = log_flush(
+            &rt,
+            SID,
+            Some(&target()),
+            &OperationalLogSettings::default(),
+            true,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(rep.status, FlushStatus::Committed);
+        assert_eq!(rt.class_a.get(), 5, "return_cas_gen={return_cas_gen}");
+        assert_eq!(
+            rt.class_b.get(),
+            expected_b,
+            "return_cas_gen={return_cas_gen}"
+        );
+        assert_eq!(rt.audit_lists.get(), 0);
+        assert_eq!(*rt.audit_gets.borrow(), vec!["audit:00000000000000000008"]);
+        assert_eq!(rep.purged, 1);
+        assert!(rt.inner.cursor().purge_due.is_empty());
+        assert_eq!(rt.inner.kv.borrow().len(), 1);
+        assert!(rt.inner.cursor().active_txn.is_none());
+    }
 
-    // 2. When `audit:{seq+1:020}` exists, it is prefetched once (not re-fetched) while listing
-    //    finds any additional keys.
+    // 2. When 2 new audit events exist (`+1`, `+2`), probing `+1`, `+2`, `+3` stops at `None`
+    //    with 0 `audit:` list calls and prefetches both without re-fetching.
     let inner = Rt::new();
     inner.put_kv(
         &cursor_key(SID),
@@ -4612,7 +4672,8 @@ fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
         class_b: Cell::new(0),
         audit_lists: Cell::new(0),
         audit_gets: RefCell::default(),
-        race_on_manifest_add: Cell::new(false),
+        race_on_cursor_claim: Cell::new(false),
+        return_cas_gen: true,
     };
     let rep = log_flush(
         &rt,
@@ -4624,15 +4685,19 @@ fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
     )
     .unwrap();
     assert_eq!(rep.status, FlushStatus::Committed);
-    assert_eq!(rt.audit_lists.get(), 1);
+    assert_eq!(rt.audit_lists.get(), 0);
     assert_eq!(
         *rt.audit_gets.borrow(),
-        vec!["audit:00000000000000000008", "audit:00000000000000000009"]
+        vec![
+            "audit:00000000000000000008",
+            "audit:00000000000000000009",
+            "audit:00000000000000000010",
+        ]
     );
     assert_eq!(rt.inner.cursor().audit_seq, Some(9));
     assert_eq!(string_rows(&rt.inner, "admin_audit").len(), 2);
 
-    // 3. Losing the create-only manifest claim returns Busy without uploading FOS files.
+    // 3. Losing the cursor claim CAS returns Busy without uploading FOS files.
     let inner = Rt::new();
     inner.set_cursor(NOW_MIN - 4);
     seed_api(&inner, NOW_MIN - 3, &["a"]);
@@ -4642,7 +4707,8 @@ fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
         class_b: Cell::new(0),
         audit_lists: Cell::new(0),
         audit_gets: RefCell::default(),
-        race_on_manifest_add: Cell::new(true),
+        race_on_cursor_claim: Cell::new(true),
+        return_cas_gen: true,
     };
     let rep = log_flush(
         &rt,
@@ -4655,4 +4721,241 @@ fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
     .unwrap();
     assert_eq!(rep.status, FlushStatus::Busy);
     assert_eq!(rt.inner.puts.get(), 0);
+}
+
+#[test]
+fn audit_probe_handles_0_1_2_3_plus_and_error_fallback() {
+    struct AuditProbeRt {
+        inner: Rt,
+        audit_lists: Cell<u32>,
+        audit_gets: RefCell<Vec<String>>,
+        fail_probe_key: Option<&'static str>,
+        fail_probe_once: Cell<bool>,
+    }
+    impl SetupStores for AuditProbeRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for AuditProbeRt {
+        fn checks(&self, front_rl: bool) -> Result<Value, String> {
+            self.inner.checks(front_rl)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.config(key)
+        }
+        fn secret(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.secret(key)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key.starts_with("audit:") {
+                self.audit_gets.borrow_mut().push(key.into());
+                if self.fail_probe_key == Some(key) && self.fail_probe_once.replace(false) {
+                    return Err("injected_audit_probe_error".into());
+                }
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            if prefix.starts_with("audit:") {
+                self.audit_lists.set(self.audit_lists.get() + 1);
+            }
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner
+                .core_cache_replace(key, surrogate_keys, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    for (count, expected_lists, expected_gets) in [
+        (0u64, 0u32, vec!["audit:00000000000000000008"]),
+        (
+            1,
+            0,
+            vec!["audit:00000000000000000008", "audit:00000000000000000009"],
+        ),
+        (
+            2,
+            0,
+            vec![
+                "audit:00000000000000000008",
+                "audit:00000000000000000009",
+                "audit:00000000000000000010",
+            ],
+        ),
+        (
+            4,
+            1,
+            vec![
+                "audit:00000000000000000008",
+                "audit:00000000000000000009",
+                "audit:00000000000000000010",
+                "audit:00000000000000000011",
+            ],
+        ),
+    ] {
+        let inner = Rt::new();
+        inner.put_kv(
+            &cursor_key(SID),
+            json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "audit_seq": 7}),
+        );
+        inner.put_kv(&q("a"), cron_line("r1"));
+        for i in 1..=count {
+            inner.put_kv(
+                &format!("audit:{:020}", 7 + i),
+                json!({"time": NOW_S - 60 + i, "actor": "u", "action": format!("ev{i}")}),
+            );
+        }
+        let rt = AuditProbeRt {
+            inner,
+            audit_lists: Cell::new(0),
+            audit_gets: RefCell::default(),
+            fail_probe_key: None,
+            fail_probe_once: Cell::new(false),
+        };
+        let rep = log_flush(
+            &rt,
+            SID,
+            Some(&target()),
+            &OperationalLogSettings::default(),
+            true,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(rep.status, FlushStatus::Committed, "count={count}");
+        assert_eq!(rt.audit_lists.get(), expected_lists, "count={count}");
+        assert_eq!(*rt.audit_gets.borrow(), expected_gets, "count={count}");
+        assert_eq!(
+            rt.inner.cursor().audit_seq,
+            Some(7 + count),
+            "count={count}"
+        );
+        assert_eq!(
+            string_rows(&rt.inner, "admin_audit").len(),
+            count as usize,
+            "count={count}"
+        );
+    }
+
+    // Probe error falls back to `list_keys("audit:", 11)`.
+    let inner = Rt::new();
+    inner.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "audit_seq": 7}),
+    );
+    inner.put_kv(&q("a"), cron_line("r1"));
+    inner.put_kv(
+        "audit:00000000000000000008",
+        json!({"time": NOW_S - 60, "actor": "u", "action": "err_fallback"}),
+    );
+    let rt = AuditProbeRt {
+        inner,
+        audit_lists: Cell::new(0),
+        audit_gets: RefCell::default(),
+        fail_probe_key: Some("audit:00000000000000000008"),
+        fail_probe_once: Cell::new(true),
+    };
+    let rep = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Committed);
+    assert_eq!(rt.audit_lists.get(), 1);
+    assert_eq!(rt.inner.cursor().audit_seq, Some(8));
+    assert_eq!(string_rows(&rt.inner, "admin_audit").len(), 1);
+}
+
+#[test]
+fn resume_skips_uploaded_outputs_and_repairs_only_missing_ones() {
+    let rt = Rt::new();
+    rt.set_cursor(NOW_MIN - 4);
+    seed_api(&rt, NOW_MIN - 3, &["api-1"]);
+    rt.put_kv(&q("aa"), cron_line("cron-1"));
+    rt.fail_put.set(true);
+    run_err(&rt);
+    let txn = rt.get_kv("logs:cursor:svc1").unwrap()["active_txn"].clone();
+    let outputs: Vec<String> = serde_json::from_value(txn["outputs"].clone()).unwrap();
+    assert_eq!(outputs.len(), 2);
+    // Simulate step 4 having uploaded outputs[0] before crashing prior to outputs[1].
+    rt.objects
+        .borrow_mut()
+        .insert(outputs[0].clone(), vec![1, 2, 3]);
+    rt.puts.set(0);
+    rt.fail_put.set(false);
+    assert_eq!(run(&rt, true).status, FlushStatus::Committed);
+    assert_eq!(
+        rt.puts.get(),
+        1,
+        "resume should HEAD both outputs and PUT only the missing file"
+    );
+    assert_eq!(rt.objects.borrow()[&outputs[0]], vec![1, 2, 3]);
+    assert_eq!(rt.get_kv(&q("aa")), None);
+    assert!(rt.cursor().active_txn.is_none());
 }
