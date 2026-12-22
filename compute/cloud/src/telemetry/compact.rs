@@ -4,10 +4,10 @@
 //! sorted 16-hex-digit FNV-1a hash of every source window's file name, so the key itself records
 //! the exact source set. Legacy 8-hex-digit tags remain readable. A compact is valid once it
 //! exists, skips exactly those windows whether or not they still exist, and never hides a window
-//! outside the set. A chunk is committed with one PUT; only then are its source keys queued in KV
-//! (`logs:compact_delete:{kind}:{day}`) and deleted on this or a later tick. Resumability comes
-//! from the listing itself: a compact whose listed sources are not all queued is verified and
-//! those sources queued again. Names without `tags` (`…-n{rows}.parquet`) keep the older rule:
+//! outside the set. A chunk is committed with one PUT; its source keys are then deleted directly
+//! and queued in KV (`logs:compact_delete:{kind}:{day}`) only when deletion fails. Resumability
+//! comes from the listing itself: a compact whose listed sources are not all queued is verified
+//! and those sources deleted or queued again. Names without `tags` (`…-n{rows}.parquet`) keep the
 //! they cover the day's windows whose start is in `[a, b]` and are valid only while all or none of
 //! `nsrc` of them are listed.
 
@@ -31,6 +31,7 @@ const LOOKBACK_DAYS: i64 = 30;
 pub(super) const REVISIT_DAYS: i64 = 2;
 pub(super) const REVISIT_INTERVAL_S: i64 = 6 * 3600;
 const OPEN_DAY_INTERVAL_S: i64 = 60 * 60;
+const QUIET_OPEN_DAY_INTERVAL_S: i64 = 6 * 3600;
 const OPEN_DAY_WINDOW_AGE_S: u64 = 5 * 60;
 /// Day LIST, queue read, two source GETs, PUT and queue insert.
 const MIN_CHUNK_CALLS: u32 = 6;
@@ -556,6 +557,71 @@ fn merge(rows: Vec<Value>) -> Vec<Value> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn delete_or_enqueue<R: Runtime>(
+    store: &Store<'_, R>,
+    prefix: &str,
+    id: &str,
+    queue_key: &str,
+    queue: Queue,
+    sources: &[Window],
+    cached_objects: &mut Option<Vec<Object>>,
+    state: &mut State,
+    report: &mut CompactReport,
+    deferred: &mut BTreeSet<String>,
+    room: &dyn Fn(u32) -> bool,
+) -> Result<bool, String> {
+    let runtime = store.runtime;
+    if sources
+        .iter()
+        .all(|w| is_compactable(store, prefix, &w.key))
+    {
+        if let Some(usage) = runtime.usage_agg() {
+            usage.note_sizes(sources.iter().map(|w| (w.key.as_str(), w.size)));
+        }
+        let keys: Vec<String> = sources.iter().map(|w| w.key.clone()).collect();
+        match store.delete_objects(&keys) {
+            Ok(outcome) => {
+                report.deleted += outcome.deleted.len() as u64;
+                report.failed += outcome.failed.len() as u64;
+                if let Some(objects) = cached_objects.as_mut() {
+                    let deleted: BTreeSet<&str> =
+                        outcome.deleted.iter().map(String::as_str).collect();
+                    objects.retain(|obj| !deleted.contains(obj.key.as_str()));
+                }
+                if outcome.failed.is_empty() {
+                    return Ok(true);
+                }
+                let failed_set: BTreeSet<&str> =
+                    outcome.failed.iter().map(String::as_str).collect();
+                let remaining: Vec<Window> = sources
+                    .iter()
+                    .filter(|w| failed_set.contains(w.key.as_str()))
+                    .cloned()
+                    .collect();
+                report.more_pending = true;
+                deferred.insert(id.to_owned());
+                if !room(1) {
+                    return Ok(false);
+                }
+                enqueue(runtime, queue_key, queue, &remaining)?;
+                state.pending.insert(id.to_owned());
+                return Ok(true);
+            }
+            Err(_) => {
+                report.more_pending = true;
+                deferred.insert(id.to_owned());
+                if !room(1) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    enqueue(runtime, queue_key, queue, sources)?;
+    state.pending.insert(id.to_owned());
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compact_day<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
@@ -565,6 +631,7 @@ fn compact_day<R: Runtime>(
     now: i64,
     state: &mut State,
     report: &mut CompactReport,
+    deferred: &mut BTreeSet<String>,
     room: &dyn Fn(u32) -> bool,
     stop: &dyn Fn() -> Option<&'static str>,
 ) -> DayOutcome {
@@ -602,28 +669,45 @@ fn compact_day<R: Runtime>(
             if !queue.keys.is_empty() {
                 state.pending.insert(id.clone());
             }
-            for Valid { file, sources, .. } in &analysis.valid {
-                if sources.is_empty()
-                    || unverified.contains(&file.key)
-                    || sources.iter().all(|w| queue.keys.contains(&w.key))
-                {
-                    continue;
-                }
+            let verify_target = analysis
+                .valid
+                .iter()
+                .find(|v| {
+                    !v.sources.is_empty()
+                        && !unverified.contains(&v.file.key)
+                        && !v.sources.iter().all(|w| queue.keys.contains(&w.key))
+                })
+                .map(|v| (v.file.key.clone(), v.file.rows, v.sources.clone()));
+            if let Some((file_key, file_rows, sources)) = verify_target {
+                drop(analysis);
                 if !room(2) {
                     return Ok(Some(DayOutcome::Budget));
                 }
                 let bytes = store
-                    .get(cdn_key, &file.key, CDN_READ_LIMIT)?
-                    .ok_or_else(|| format!("compact_source_missing:{}", file.key))?;
-                if schema::parquet_row_count(kind, bytes)? != file.rows {
-                    unverified.insert(file.key.clone());
+                    .get(cdn_key, &file_key, CDN_READ_LIMIT)?
+                    .ok_or_else(|| format!("compact_source_missing:{file_key}"))?;
+                if schema::parquet_row_count(kind, bytes)? != file_rows {
+                    unverified.insert(file_key.clone());
                     report
                         .errors
-                        .push(format!("compact_rows_mismatch:{}", file.key));
+                        .push(format!("compact_rows_mismatch:{file_key}"));
                     return Ok(None);
                 }
-                enqueue(runtime, &queue_key, queue, sources)?;
-                state.pending.insert(id.clone());
+                if !delete_or_enqueue(
+                    store,
+                    &prefix,
+                    &id,
+                    &queue_key,
+                    queue,
+                    &sources,
+                    &mut cached_objects,
+                    state,
+                    report,
+                    deferred,
+                    room,
+                )? {
+                    return Ok(Some(DayOutcome::Budget));
+                }
                 return Ok(None);
             }
             let mut uncovered: Vec<Window> = analysis
@@ -695,8 +779,21 @@ fn compact_day<R: Runtime>(
             report.sources += chunk.len() as u64;
             report.rows += rows.len() as u64;
             report.bytes_written += written;
-            enqueue(runtime, &queue_key, queue, &chunk)?;
-            state.pending.insert(id.clone());
+            if !delete_or_enqueue(
+                store,
+                &prefix,
+                &id,
+                &queue_key,
+                queue,
+                &chunk,
+                &mut cached_objects,
+                state,
+                report,
+                deferred,
+                room,
+            )? {
+                return Ok(Some(DayOutcome::Budget));
+            }
             Ok(None)
         };
         match step() {
@@ -729,11 +826,19 @@ fn is_compactable<R: Runtime>(store: &Store<'_, R>, prefix: &str, key: &str) -> 
         })
 }
 
+fn open_day_interval_s(kind: LogKind) -> i64 {
+    match kind {
+        LogKind::FosUsage | LogKind::ApiTelemetry => OPEN_DAY_INTERVAL_S,
+        _ => QUIET_OPEN_DAY_INTERVAL_S,
+    }
+}
+
 fn drain<R: Runtime>(
     store: &Store<'_, R>,
     state: &mut State,
     settings: &OperationalLogSettings,
     report: &mut CompactReport,
+    deferred: &BTreeSet<String>,
     room: &dyn Fn(u32) -> bool,
 ) {
     let runtime = store.runtime;
@@ -743,6 +848,9 @@ fn drain<R: Runtime>(
         ..settings.clone()
     };
     for id in state.pending.clone() {
+        if deferred.contains(&id) {
+            continue;
+        }
         if !room(DRAIN_CALLS) {
             report.more_pending = true;
             return;
@@ -869,9 +977,23 @@ pub fn log_compact<R: Runtime>(
             i64::from(days).min(LOOKBACK_DAYS)
         }
     };
+    let dev_telemetry = super::effective_dev_telemetry(runtime);
+    let mut deferred = BTreeSet::new();
     let closed_last = (now - CLOSE_GRACE_S).div_euclid(DAY_S) - 1;
     // Pass 1: closed days (`<= closed_last`) take priority across all kinds before open-day work.
     'closed: for kind in LogKind::ALL {
+        if kind == LogKind::CronTicks {
+            continue;
+        }
+        if !dev_telemetry
+            && matches!(kind, LogKind::FosUsage | LogKind::ApiTelemetry)
+            && state
+                .done
+                .get(kind.as_str())
+                .is_some_and(|done| *done >= closed_last)
+        {
+            continue;
+        }
         let lookback = lookback_for(kind);
         let first = state
             .done
@@ -903,6 +1025,7 @@ pub fn log_compact<R: Runtime>(
                 now,
                 &mut state,
                 &mut report,
+                &mut deferred,
                 &room,
                 &stop,
             ) {
@@ -927,9 +1050,12 @@ pub fn log_compact<R: Runtime>(
     // Pass 2: open days (`> closed_last`) compact full batches (`>= CHUNK_SOURCES`) without advancing `done`.
     if !budget_hit {
         'open: for kind in LogKind::ALL {
-            if kind == LogKind::CronTicks {
+            if kind == LogKind::CronTicks
+                || (!dev_telemetry && matches!(kind, LogKind::FosUsage | LogKind::ApiTelemetry))
+            {
                 continue;
             }
+            let interval_s = open_day_interval_s(kind);
             let lookback = lookback_for(kind);
             let open_days = (closed_last + 1).max(today - lookback)..=today;
             for day in open_days {
@@ -937,7 +1063,7 @@ pub fn log_compact<R: Runtime>(
                 if state
                     .checked
                     .get(&id)
-                    .is_some_and(|at| now - at < OPEN_DAY_INTERVAL_S)
+                    .is_some_and(|at| now - at < interval_s)
                 {
                     continue;
                 }
@@ -950,6 +1076,7 @@ pub fn log_compact<R: Runtime>(
                     now,
                     &mut state,
                     &mut report,
+                    &mut deferred,
                     &room,
                     &stop,
                 ) {
@@ -973,7 +1100,7 @@ pub fn log_compact<R: Runtime>(
         .checked
         .retain(|_, at| now - *at < (REVISIT_DAYS + 2) * DAY_S);
     if report.stopped != Some("wall_time") {
-        drain(store, &mut state, settings, &mut report, &room);
+        drain(store, &mut state, settings, &mut report, &deferred, &room);
     }
     if state != original {
         let value = serde_json::to_value(&state).map_err(|_| "compact_state_encode")?;
@@ -1219,6 +1346,8 @@ pub(in crate::telemetry) mod tests {
             pub(in crate::telemetry) kv: RefCell<BTreeMap<String, (u64, Value)>>,
             pub(in crate::telemetry) bucket: RefCell<BTreeMap<String, Vec<u8>>>,
             pub(in crate::telemetry) fail_deletes: Cell<bool>,
+            no_dev_telemetry: Cell<bool>,
+            list_prefixes: RefCell<Vec<String>>,
         }
 
         impl OpenDayRt {
@@ -1231,6 +1360,8 @@ pub(in crate::telemetry) mod tests {
                     kv: RefCell::new(BTreeMap::new()),
                     bucket: RefCell::new(BTreeMap::new()),
                     fail_deletes: Cell::new(false),
+                    no_dev_telemetry: Cell::new(false),
+                    list_prefixes: RefCell::new(Vec::new()),
                 }
             }
         }
@@ -1248,7 +1379,10 @@ pub(in crate::telemetry) mod tests {
         }
 
         impl Runtime for OpenDayRt {
-            fn config(&self, _: &str) -> Result<Option<String>, String> {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                if key == "dev_telemetry" && self.no_dev_telemetry.get() {
+                    return Ok(Some("0".into()));
+                }
                 Ok(None)
             }
             fn secret(&self, _: &str) -> Result<Option<String>, String> {
@@ -1339,6 +1473,7 @@ pub(in crate::telemetry) mod tests {
                         .find(|(k, _)| k == "prefix")
                         .map(|(_, v)| v.into_owned())
                         .unwrap_or_default();
+                    self.list_prefixes.borrow_mut().push(prefix.clone());
                     let mut xml =
                         String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
                     for (k, v) in self.bucket.borrow().iter() {
@@ -1639,6 +1774,212 @@ pub(in crate::telemetry) mod tests {
                 "expected compact_rows_mismatch, got {:?}",
                 report.errors
             );
+        }
+
+        #[test]
+        fn pass1_and_pass2_skip_cron_ticks_and_disabled_dev_telemetry_after_catchup() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            rt.no_dev_telemetry.set(true);
+            let done: serde_json::Map<String, Value> = LogKind::ALL
+                .iter()
+                .map(|k| (k.as_str().into(), json!(day - 2)))
+                .collect();
+            rt.kv
+                .borrow_mut()
+                .insert(STATE_KEY.into(), (1, json!({"done": done})));
+
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            let first_lists = rt.list_prefixes.borrow().clone();
+            assert!(
+                first_lists.iter().all(|p| !p.contains("/cron_ticks/")),
+                "cron_ticks must be skipped in both passes: {first_lists:?}"
+            );
+            let prev_folder = day_folder_of(day - 1);
+            let open_folder = day_folder_of(day);
+            for kind in ["fos_usage", "api_telemetry"] {
+                assert!(
+                    first_lists
+                        .iter()
+                        .any(|p| p == &format!("processed/ops/{kind}/{prev_folder}")),
+                    "{kind} must catch up closed days before skipping: {first_lists:?}"
+                );
+                assert!(
+                    first_lists
+                        .iter()
+                        .all(|p| p != &format!("processed/ops/{kind}/{open_folder}")),
+                    "{kind} open day must be skipped when dev telemetry is off: {first_lists:?}"
+                );
+            }
+
+            rt.list_prefixes.borrow_mut().clear();
+            rt.now.set(now + REVISIT_INTERVAL_S as u64);
+            rt.remaining.set(200);
+            log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            let second_lists = rt.list_prefixes.borrow().clone();
+            for kind in ["cron_ticks", "fos_usage", "api_telemetry"] {
+                assert!(
+                    second_lists
+                        .iter()
+                        .all(|p| !p.contains(&format!("/{kind}/"))),
+                    "{kind} must stay skipped after catch-up: {second_lists:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn quiet_kinds_use_six_hour_open_day_interval() {
+            assert_eq!(open_day_interval_s(LogKind::ApiTelemetry), 3600);
+            assert_eq!(open_day_interval_s(LogKind::FosUsage), 3600);
+            for kind in [
+                LogKind::CronRuns,
+                LogKind::IngestFiles,
+                LogKind::AdminAudit,
+                LogKind::PlatformErrors,
+                LogKind::StorageInventory,
+            ] {
+                assert_eq!(open_day_interval_s(kind), 6 * 3600);
+            }
+
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for k in LogKind::ALL {
+                done.insert(k.as_str().into(), json!(day - 1));
+                for d in (day - 2)..day {
+                    checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(now));
+                }
+                let at = if matches!(k, LogKind::CronRuns | LogKind::ApiTelemetry) {
+                    now - 3600
+                } else {
+                    now
+                };
+                checked.insert(format!("{}:{}", k.as_str(), day_label(day)), json!(at));
+            }
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.into(),
+                (1, json!({"done": done, "checked": checked})),
+            );
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            let lists = rt.list_prefixes.borrow().clone();
+            assert!(lists.iter().any(|p| p.contains("/api_telemetry/")));
+            assert!(lists.iter().all(|p| !p.contains("/cron_runs/")));
+        }
+
+        #[test]
+        fn direct_delete_skips_enqueue_on_success_and_enqueues_on_failure() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let queue_key = format!("{QUEUE_PREFIX}api_telemetry:{}", day_label(day));
+            let day_id = format!("api_telemetry:{}", day_label(day));
+
+            let rt = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&rt, day, now);
+            for i in 0..24 {
+                put_api_window(&rt, day, base_min + i * 2, i as usize);
+            }
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let ok = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(
+                (ok.chunks, ok.sources, ok.deleted, ok.failed),
+                (1, 24, 24, 0)
+            );
+            assert!(!ok.more_pending);
+            assert!(rt.bucket.borrow().keys().all(|k| !k.contains("/window=")));
+            assert_eq!(
+                rt.bucket
+                    .borrow()
+                    .keys()
+                    .filter(|k| k.contains("/compact="))
+                    .count(),
+                1
+            );
+            assert!(!rt.kv.borrow().contains_key(&queue_key));
+            let state: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert!(state.pending.is_empty());
+
+            let rt_fail = OpenDayRt::new(now);
+            rt_fail.fail_deletes.set(true);
+            seed_state_checked_other_kinds(&rt_fail, day, now);
+            for i in 0..24 {
+                put_api_window(&rt_fail, day, base_min + i * 2, i as usize);
+            }
+            let store_fail = Store {
+                runtime: &rt_fail,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let first =
+                log_compact(&store_fail, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!((first.chunks, first.deleted), (1, 0));
+            assert!(first.more_pending);
+            assert_eq!(
+                rt_fail
+                    .bucket
+                    .borrow()
+                    .keys()
+                    .filter(|k| k.contains("/window="))
+                    .count(),
+                24
+            );
+            assert_eq!(
+                rt_fail.kv.borrow()[&queue_key].1["keys"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                24
+            );
+            let fail_state: State =
+                serde_json::from_value(rt_fail.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert!(fail_state.pending.contains(&day_id));
+
+            rt_fail.fail_deletes.set(false);
+            rt_fail.remaining.set(200);
+            let second =
+                log_compact(&store_fail, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(second.deleted, 24);
+            assert!(rt_fail
+                .bucket
+                .borrow()
+                .keys()
+                .all(|k| !k.contains("/window=")));
+            assert!(!rt_fail.kv.borrow().contains_key(&queue_key));
+            let cleared_state: State =
+                serde_json::from_value(rt_fail.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert!(cleared_state.pending.is_empty());
         }
     }
 }
