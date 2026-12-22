@@ -243,7 +243,7 @@ describe('Cloud cost calculator', () => {
   it('uses configured-fields estimatedBytesPerLine and scales storage accordingly', () => {
     const { rerender } = render(<CloudCostCalculator />)
     const defaultField = screen.getByRole('spinbutton', { name: 'Average bytes per log line' })
-    expect(defaultField).toHaveValue(1320)
+    expect(defaultField).toHaveValue(825)
     const defaultStorage = screen.getByText('Object Storage').closest('[data-estimate-line]')!.textContent
 
     rerender(<CloudCostCalculator estimatedBytesPerLine={2640} />)
