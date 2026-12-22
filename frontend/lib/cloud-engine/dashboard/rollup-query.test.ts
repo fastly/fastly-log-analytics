@@ -1289,6 +1289,8 @@ describe("queryRollup", () => {
       };
     };
     const range = { fromMs: T0, toMs: T0 + 2 * HOUR };
+    // An earlier test's save may still be waiting on the real clock.
+    clearRollupQueryCache();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       await queryRollup(at("idle-first"), range);

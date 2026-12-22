@@ -1707,6 +1707,8 @@ export async function flushIdleWrites(): Promise<void> {
 export function clearRollupQueryCache(): void {
   rollupEpoch += 1;
   idleWrites.length = 0;
+  if (idleWriteTimer) clearTimeout(idleWriteTimer);
+  idleWriteTimer = null;
   for (const controller of activeRollupControllers) {
     controller.abort(abortError());
   }
