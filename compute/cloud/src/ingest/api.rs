@@ -5,12 +5,16 @@ use super::{
 };
 use crate::{
     admin::Service,
-    shell::Runtime,
+    shell::{cache_ops_remaining, Runtime},
     telemetry::{self, write_log, LogBuffer, LogKind, WritableLogKind},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Instant};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 pub const FILES_PAGE: usize = 500;
 pub const MAX_RANGE_S: i64 = 62 * 24 * 3600;
@@ -666,6 +670,42 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
     Ok(json!({"files": files, "next_cursor": next_cursor, "complete": complete}))
 }
 
+/// Strictly below `bundle::RETIRE_GRACE_S` (600 s) so a cached day list never outlives a retired
+/// bundle object.
+const BUNDLE_LIST_CACHE_TTL: Duration = Duration::from_secs(180);
+const CACHE_OPS_RESERVE: u32 = 4;
+const _: () = assert!(BUNDLE_LIST_CACHE_TTL.as_secs() < super::bundle::RETIRE_GRACE_S as u64);
+
+fn open_lister<'a, 's, R: Runtime>(
+    store: &'s Store<'a, R>,
+    dataset: &str,
+    root: &str,
+    cached: bool,
+    bounds: (i64, i64),
+    calls: &mut u32,
+) -> super::listing::Lister<'a, 's, R> {
+    if dataset == super::rum::STREAM {
+        let watermark = super::watermark_key(super::rum::STREAM);
+        let plan = super::plan_key(super::rum::STREAM);
+        super::listing::Lister::for_stream(
+            store,
+            store.service,
+            root,
+            cached,
+            bounds,
+            calls,
+            (
+                &watermark,
+                &plan,
+                store.service.rum.log_period,
+                store.service.rum_retention_days,
+            ),
+        )
+    } else {
+        super::listing::Lister::new(store, store.service, root, cached, bounds, calls)
+    }
+}
+
 /// `files` for hour-partitioned datasets (`request` without a v2 catalog and `rum`), listed hour by
 /// hour resolving hour-level `compact=` files so closed hours of the request dataset come from Core
 /// Cache. Pages end at an hour boundary unless one hour alone overflows a page; `cache` tells
@@ -689,11 +729,11 @@ fn hour_files<R: Runtime>(
         .saturating_sub(2)
         .min(max_calls);
     let first_hour = (from - 3600) - (from - 3600).rem_euclid(3600);
-    let mut lister = super::listing::Lister::new(
+    let mut lister = open_lister(
         store,
-        store.service,
+        dataset,
         root,
-        dataset == "request",
+        dataset == "request" || dataset == super::rum::STREAM,
         (first_hour, last_hour),
         &mut calls,
     );
@@ -1203,7 +1243,7 @@ const CMCD_SUMMARIES: SummaryKind = SummaryKind {
     dataset: "cmcd_summary",
     marker: "window=",
     windows: |scope| super::cmcd_summary::cmcd_summary_prefix(scope, "request"),
-    cached: false,
+    cached: true,
 };
 
 /// RUM window summaries (`processed/rum/summary/`) and their hour/day bundles.
@@ -1211,7 +1251,7 @@ const RUM_SUMMARIES: SummaryKind = SummaryKind {
     dataset: "rum",
     marker: "summary=",
     windows: super::rum_summary::prefix,
-    cached: false,
+    cached: true,
 };
 
 /// `GET /api/files?view=summary&from&to&cursor`: the fewest summary files that answer
@@ -1263,14 +1303,20 @@ fn summary_files<R: Runtime>(
         .min(MAX_LIST_CALLS);
     let first_hour = (from - 3600) - (from - 3600).rem_euclid(3600);
     let last_hour = (to - 1) - (to - 1).rem_euclid(3600);
-    let mut lister = super::listing::Lister::new(
+    let mut lister = open_lister(
         &store,
-        service,
+        kind.dataset,
         &windows_root,
         kind.cached,
         (first_hour, last_hour),
         &mut calls,
     );
+    let bundle_ns = (service.data_reset.is_none()
+        && matches!(kind.dataset, "cmcd_summary" | "rum"))
+    .then(|| {
+        let digest = Sha256::digest(format!("{}\n{bundles_root}", service.fos_bucket).as_bytes());
+        hex::encode(&digest[..8])
+    });
     let mut used = 0;
     let mut files = Vec::new();
     let list_all = |prefix: &str, start_after: Option<&str>, used: &mut u32| {
@@ -1293,8 +1339,41 @@ fn summary_files<R: Runtime>(
     };
     while day < day_count && files.len() < FILES_PAGE && used + 2 <= calls {
         let at = first_day + day as i64 * 86_400;
-        let (bundles, bundles_done) =
-            list_all(&format!("{bundles_root}{}", day_dir(at)), None, &mut used)?;
+        let bundle_cache_key = bundle_ns
+            .as_deref()
+            .map(|ns| format!("fla-bundle-list:{ns}:{at}"));
+        let cached_bundles = bundle_cache_key.as_deref().and_then(|key| {
+            if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
+                return None;
+            }
+            let (body, _) = runtime.core_cache_lookup(key).ok()??;
+            serde_json::from_slice::<Vec<Object>>(&body).ok()
+        });
+        let (bundles, bundles_done) = match cached_bundles {
+            Some(bundles) => (bundles, true),
+            None => {
+                let (bundles, bundles_done) =
+                    list_all(&format!("{bundles_root}{}", day_dir(at)), None, &mut used)?;
+                if bundles_done {
+                    if let Some(key) = bundle_cache_key.as_deref() {
+                        if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+                            if let Ok(body) = serde_json::to_vec(&bundles) {
+                                let surrogate =
+                                    format!("fla-bundle-{}-{}", service.service_id, kind.dataset);
+                                let _ = runtime.core_cache_put(
+                                    key,
+                                    &[surrogate.as_str()],
+                                    BUNDLE_LIST_CACHE_TTL,
+                                    body,
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+                (bundles, bundles_done)
+            }
+        };
         if !bundles_done {
             break;
         }
@@ -2173,4 +2252,349 @@ pub fn quarantine_purge<R: Runtime>(
         }),
         audit: Some(format!("{target}: {purged} purged, {failed} failed")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::{
+        ApiRequest, ApiResponse, DataReset, FosRequest, FosResponse, Record, ResetPhase,
+    };
+    use crate::ingest::{bump_manifest_gen, hour_dir, hour_floor, WATERMARK_KEY};
+    use crate::setup::SetupStores;
+    use crate::shell::{CoreCacheEntry, CoreCacheError, CACHE_OP_BUDGET};
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct MockRt {
+        now: Cell<u64>,
+        remaining_calls: Cell<u32>,
+        kv: RefCell<BTreeMap<String, (u64, Value)>>,
+        keys: RefCell<BTreeSet<String>>,
+        truncated_prefix: RefCell<Option<String>>,
+        cache: RefCell<BTreeMap<String, CoreCacheEntry>>,
+        cache_tags: RefCell<BTreeMap<String, Vec<String>>>,
+        cache_ttls: RefCell<BTreeMap<String, Duration>>,
+        cache_ops: Cell<u32>,
+        cache_lookups: Cell<u32>,
+        cache_puts: Cell<u32>,
+        list_prefixes: RefCell<Vec<String>>,
+    }
+
+    impl MockRt {
+        fn new(now: u64) -> Self {
+            Self {
+                now: Cell::new(now),
+                remaining_calls: Cell::new(100),
+                kv: RefCell::new(BTreeMap::new()),
+                keys: RefCell::new(BTreeSet::new()),
+                truncated_prefix: RefCell::new(None),
+                cache: RefCell::new(BTreeMap::new()),
+                cache_tags: RefCell::new(BTreeMap::new()),
+                cache_ttls: RefCell::new(BTreeMap::new()),
+                cache_ops: Cell::new(0),
+                cache_lookups: Cell::new(0),
+                cache_puts: Cell::new(0),
+                list_prefixes: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("secret-value".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            self.now.get()
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining_calls.get()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                generation: g.to_string(),
+                value: v.clone(),
+            }))
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+            Err("unused".into())
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            let params: BTreeMap<String, String> =
+                url::form_urlencoded::parse(req.query.as_bytes())
+                    .into_owned()
+                    .collect();
+            let prefix = params.get("prefix").cloned().unwrap_or_default();
+            let after = params.get("start-after").map(String::as_str);
+            self.list_prefixes.borrow_mut().push(prefix.clone());
+            let truncated = self
+                .truncated_prefix
+                .borrow()
+                .as_deref()
+                .is_some_and(|p| prefix.starts_with(p));
+            let mut body = if truncated {
+                String::from(
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>",
+                )
+            } else {
+                String::from("<ListBucketResult><IsTruncated>false</IsTruncated>")
+            };
+            for key in self.keys.borrow().iter() {
+                if key.starts_with(&prefix) && after.is_none_or(|a| key.as_str() > a) {
+                    body.push_str(&format!(
+                        "<Contents><Key>{key}</Key><Size>10</Size></Contents>"
+                    ));
+                }
+            }
+            body.push_str("</ListBucketResult>");
+            Ok(FosResponse {
+                status: 200,
+                body: body.into_bytes(),
+                cdn_cache: None,
+                retry_after: None,
+            })
+        }
+        fn admin_fos_etag(
+            &self,
+            req: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            Ok((self.admin_fos(req)?, None))
+        }
+        fn cache_ops(&self) -> u32 {
+            self.cache_ops.get()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            self.cache_lookups.set(self.cache_lookups.get() + 1);
+            Ok(self.cache.borrow().get(key).cloned())
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            self.cache_puts.set(self.cache_puts.get() + 1);
+            let prev = self.cache.borrow().get(key).cloned();
+            self.cache.borrow_mut().insert(key.to_owned(), update(prev));
+            self.cache_tags.borrow_mut().insert(
+                key.to_owned(),
+                surrogate_keys.iter().map(|s| (*s).to_owned()).collect(),
+            );
+            self.cache_ttls.borrow_mut().insert(key.to_owned(), ttl);
+            Ok(())
+        }
+    }
+
+    fn test_service() -> Service {
+        serde_json::from_value(json!({
+            "service_id": "svc-1",
+            "name": "demo",
+            "status": "active",
+            "created_at": 1,
+            "updated_at": 1,
+            "config_version": 1,
+            "logging_enabled": true,
+            "logging_endpoint_name": "ep",
+            "log_period": 60,
+            "sample_rate": 100,
+            "edge_only": false,
+            "custom_condition": "",
+            "fos_bucket": "bucket",
+            "fos_prefix": "logs/",
+            "fos_region": "us-east-1",
+            "fos_endpoint": "us-east.object.fastlystorage.app",
+            "log_fields": {},
+            "field_limits": {},
+            "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak",
+            "fos_secret_key_ref": "sk",
+            "owner": "owner",
+            "bucket_adopted": true,
+            "bucket_checked": true,
+            "log_retention_days": 30,
+            "rum_retention_days": 30,
+            "rum": { "enabled": true, "log_period": 60 }
+        }))
+        .expect("service")
+    }
+
+    fn encode_query(from: i64, to: i64, dataset: &str) -> String {
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("dataset", dataset)
+            .append_pair("view", "summary")
+            .append_pair("from", &rfc3339(from))
+            .append_pair("to", &rfc3339(to))
+            .finish()
+    }
+
+    #[test]
+    fn closed_cmcd_summary_hour_hits_cache_and_manifest_gen_bump_refreshes_it() {
+        let now = 1_800_000_000u64;
+        let hour = hour_floor(now as i64 - 3 * 3600);
+        let rt = MockRt::new(now);
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let w1 = format!(
+            "{prefix}processed/request/cmcd_summary/{}window={hour}-{}-r1-n5.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        rt.keys.borrow_mut().insert(w1.clone());
+        let query = encode_query(hour, hour + 3600, "cmcd_summary");
+
+        let first = files(&rt, &svc, &query, Instant::now()).expect("first");
+        assert_eq!(first["files"].as_array().unwrap().len(), 1);
+        assert_eq!(first["files"][0]["key"], w1);
+
+        rt.list_prefixes.borrow_mut().clear();
+        let second = files(&rt, &svc, &query, Instant::now()).expect("second");
+        assert_eq!(second["files"], first["files"]);
+        assert!(rt.list_prefixes.borrow().is_empty());
+
+        let w2 = format!(
+            "{prefix}processed/request/cmcd_summary/{}window={}-{}-r2-n3.parquet",
+            hour_dir(hour),
+            hour + 60,
+            hour + 120
+        );
+        rt.keys.borrow_mut().insert(w2.clone());
+        let bumped = bump_manifest_gen(None, json!({"run_id": "late"}));
+        rt.kv.borrow_mut().insert(WATERMARK_KEY.into(), (2, bumped));
+
+        let third = files(&rt, &svc, &query, Instant::now()).expect("third");
+        let keys: Vec<&str> = third["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["key"].as_str())
+            .collect();
+        assert_eq!(keys, vec![w1.as_str(), w2.as_str()]);
+    }
+
+    #[test]
+    fn summary_bundle_day_list_caches_and_guards_corrupt_incomplete_reset_and_budget() {
+        let now = 1_800_000_000u64;
+        let hour = hour_floor(now as i64 - 3 * 3600);
+        let day = day_start(hour);
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "cmcd_summary");
+        let digest = Sha256::digest(format!("bucket\n{bundles_root}").as_bytes());
+        let bundle_key = format!("fla-bundle-list:{}:{day}", hex::encode(&digest[..8]));
+        let query = encode_query(hour, hour + 3600, "cmcd_summary");
+        let w = format!(
+            "{prefix}processed/request/cmcd_summary/{}window={hour}-{}-r1-n5.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+
+        let rt = MockRt::new(now);
+        rt.keys.borrow_mut().insert(w.clone());
+        let _ = files(&rt, &svc, &query, Instant::now()).expect("miss");
+        assert!(rt.cache.borrow().contains_key(&bundle_key));
+        assert_eq!(
+            rt.cache_tags.borrow().get(&bundle_key).map(Vec::as_slice),
+            Some(&["fla-bundle-svc-1-cmcd_summary".to_owned()][..])
+        );
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&bundle_key).copied(),
+            Some(Duration::from_secs(180))
+        );
+
+        rt.list_prefixes.borrow_mut().clear();
+        let _ = files(&rt, &svc, &query, Instant::now()).expect("hit");
+        assert!(
+            !rt.list_prefixes
+                .borrow()
+                .iter()
+                .any(|p| p.starts_with(&bundles_root)),
+            "expected bundle day list cache hit"
+        );
+
+        rt.cache
+            .borrow_mut()
+            .insert(bundle_key.clone(), (b"{corrupt".to_vec(), Vec::new()));
+        rt.list_prefixes.borrow_mut().clear();
+        let _ = files(&rt, &svc, &query, Instant::now()).expect("corrupt fallback");
+        assert!(rt
+            .list_prefixes
+            .borrow()
+            .iter()
+            .any(|p| p.starts_with(&bundles_root)));
+
+        let truncated = MockRt::new(now);
+        truncated.keys.borrow_mut().insert(w.clone());
+        truncated.remaining_calls.set(4);
+        *truncated.truncated_prefix.borrow_mut() = Some(bundles_root.clone());
+        assert!(matches!(
+            files(&truncated, &svc, &query, Instant::now()),
+            Err((503, _))
+        ));
+        assert!(!truncated.cache.borrow().contains_key(&bundle_key));
+
+        let reset_rt = MockRt::new(now);
+        reset_rt.keys.borrow_mut().insert(w.clone());
+        let mut reset_svc = test_service();
+        reset_svc.data_reset = Some(DataReset {
+            job_id: "job-1".into(),
+            reset_at: now,
+            phase: ResetPhase::Fencing,
+            started_at: now,
+            actor: "tester".into(),
+            rum_held: false,
+        });
+        let _ = files(&reset_rt, &reset_svc, &query, Instant::now()).expect("reset");
+        assert!(!reset_rt.cache.borrow().contains_key(&bundle_key));
+        reset_rt.list_prefixes.borrow_mut().clear();
+        let _ = files(&reset_rt, &reset_svc, &query, Instant::now()).expect("reset repeat");
+        assert!(reset_rt
+            .list_prefixes
+            .borrow()
+            .iter()
+            .any(|p| p.starts_with(&bundles_root)));
+
+        let low_budget = MockRt::new(now);
+        low_budget.keys.borrow_mut().insert(w);
+        low_budget.cache_ops.set(CACHE_OP_BUDGET - 4);
+        let _ = files(&low_budget, &svc, &query, Instant::now()).expect("low budget");
+        assert_eq!(low_budget.cache_lookups.get(), 0);
+        assert_eq!(low_budget.cache_puts.get(), 0);
+        assert!(!low_budget.cache.borrow().contains_key(&bundle_key));
+    }
 }

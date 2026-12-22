@@ -42,6 +42,7 @@ struct Cache {
     before: i64,
     namespace: String,
     surrogate: String,
+    plan_key: String,
 }
 
 pub struct Lister<'a, 's, R: Runtime> {
@@ -92,14 +93,41 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
         service: &Service,
         root: &str,
         cached: bool,
+        bounds: (i64, i64),
+        calls: &mut u32,
+    ) -> Self {
+        Self::for_stream(
+            store,
+            service,
+            root,
+            cached,
+            bounds,
+            calls,
+            (
+                WATERMARK_KEY,
+                PLAN_KEY,
+                service.log_period,
+                service.log_retention_days,
+            ),
+        )
+    }
+
+    /// Like [`Self::new`], parameterized for a stream's own watermark, plan, log period, and
+    /// retention window (for example RUM).
+    pub fn for_stream(
+        store: &'s Store<'a, R>,
+        service: &Service,
+        root: &str,
+        cached: bool,
         (first_hour, last_hour): (i64, i64),
         calls: &mut u32,
+        (watermark_key, plan_key, log_period, retention_days): (&str, &str, u32, u32),
     ) -> Self {
         let runtime = store.runtime;
         let now = i64::try_from(runtime.now()).unwrap_or(i64::MAX);
-        let settle = i64::try_from(settle_s(service.log_period)).unwrap_or(i64::MAX);
+        let settle = i64::try_from(settle_s(log_period)).unwrap_or(i64::MAX);
         let before = hour_floor(now.saturating_sub(settle).saturating_sub(CLOSE_MARGIN_S));
-        let oldest = now - i64::from(service.log_retention_days) * 86_400 + RETENTION_MARGIN_S;
+        let oldest = now - i64::from(retention_days) * 86_400 + RETENTION_MARGIN_S;
         let from = hour_floor(oldest + 3599);
         let useful = cached
             && first_hour < before
@@ -109,7 +137,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
         let cache = useful
             .then(|| {
                 *calls -= 2;
-                let watermark = runtime.admin_get(WATERMARK_KEY).ok()?;
+                let watermark = runtime.admin_get(watermark_key).ok()?;
                 let value = watermark.map(|r| r.value).unwrap_or(Value::Null);
                 let digest = Sha256::digest(format!("{}\n{root}", service.fos_bucket).as_bytes());
                 Some(Cache {
@@ -119,6 +147,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
                     before,
                     namespace: hex::encode(&digest[..8]),
                     surrogate: format!("fla-manifest-{}", service.service_id),
+                    plan_key: plan_key.to_owned(),
                 })
             })
             .flatten();
@@ -282,7 +311,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
             return Value::Null;
         }
         let runtime = self.store.runtime;
-        let in_flight = match runtime.admin_get(PLAN_KEY) {
+        let in_flight = match runtime.admin_get(&cache.plan_key) {
             Ok(None) => false,
             Ok(Some(record)) => {
                 let id = record.value["plan_id"]
@@ -376,5 +405,320 @@ mod tests {
         );
         assert_eq!(key_hour(root, "s/processed/request/year=2027/x"), None);
         assert_eq!(key_hour(root, "other/year=2027/month=01/day=15/"), None);
+    }
+
+    use crate::admin::{ApiRequest, ApiResponse, FosRequest, FosResponse, Record};
+    use crate::ingest::{plan_key, rum, watermark_key};
+    use crate::setup::SetupStores;
+    use crate::shell::{CoreCacheEntry, CoreCacheError};
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Instant;
+
+    struct MockRt {
+        now: Cell<u64>,
+        kv: RefCell<BTreeMap<String, (u64, Value)>>,
+        keys: RefCell<BTreeSet<String>>,
+        cache: RefCell<BTreeMap<String, CoreCacheEntry>>,
+        cache_ops: Cell<u32>,
+        list_calls: Cell<u32>,
+        kv_gets: RefCell<Vec<String>>,
+    }
+
+    impl MockRt {
+        fn new(now: u64) -> Self {
+            Self {
+                now: Cell::new(now),
+                kv: RefCell::new(BTreeMap::new()),
+                keys: RefCell::new(BTreeSet::new()),
+                cache: RefCell::new(BTreeMap::new()),
+                cache_ops: Cell::new(0),
+                list_calls: Cell::new(0),
+                kv_gets: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("s".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            self.now.get()
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            100
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.kv_gets.borrow_mut().push(key.to_owned());
+            Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                generation: g.to_string(),
+                value: v.clone(),
+            }))
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+            Err("unused".into())
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.list_calls.set(self.list_calls.get() + 1);
+            let params: BTreeMap<String, String> =
+                url::form_urlencoded::parse(req.query.as_bytes())
+                    .into_owned()
+                    .collect();
+            let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+            let after = params.get("start-after").map(String::as_str);
+            let mut body = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            for key in self.keys.borrow().iter() {
+                if key.starts_with(prefix) && after.is_none_or(|a| key.as_str() > a) {
+                    body.push_str(&format!(
+                        "<Contents><Key>{key}</Key><Size>12</Size></Contents>"
+                    ));
+                }
+            }
+            body.push_str("</ListBucketResult>");
+            Ok(FosResponse {
+                status: 200,
+                body: body.into_bytes(),
+                cdn_cache: None,
+                retry_after: None,
+            })
+        }
+        fn admin_fos_etag(
+            &self,
+            req: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            Ok((self.admin_fos(req)?, None))
+        }
+        fn cache_ops(&self) -> u32 {
+            self.cache_ops.get()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            Ok(self.cache.borrow().get(key).cloned())
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            _: &[&str],
+            _: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            let prev = self.cache.borrow().get(key).cloned();
+            self.cache.borrow_mut().insert(key.to_owned(), update(prev));
+            Ok(())
+        }
+    }
+
+    fn test_service() -> Service {
+        serde_json::from_value(json!({
+            "service_id": "svc-1",
+            "name": "demo",
+            "status": "active",
+            "created_at": 1,
+            "updated_at": 1,
+            "config_version": 1,
+            "logging_enabled": true,
+            "logging_endpoint_name": "ep",
+            "log_period": 3600,
+            "sample_rate": 100,
+            "edge_only": false,
+            "custom_condition": "",
+            "fos_bucket": "bucket",
+            "fos_prefix": "logs/",
+            "fos_region": "us-east-1",
+            "fos_endpoint": "us-east.object.fastlystorage.app",
+            "log_fields": {},
+            "field_limits": {},
+            "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak",
+            "fos_secret_key_ref": "sk",
+            "owner": "owner",
+            "bucket_adopted": true,
+            "bucket_checked": true,
+            "log_retention_days": 1,
+            "rum_retention_days": 30,
+            "rum": { "enabled": true, "log_period": 60 }
+        }))
+        .expect("service")
+    }
+
+    fn make_store<'a>(rt: &'a MockRt, svc: &'a Service) -> Store<'a, MockRt> {
+        Store {
+            runtime: rt,
+            service: svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        }
+    }
+
+    #[test]
+    fn for_stream_uses_rum_state_period_retention_and_isolates_namespaces() {
+        let now = 1_800_000_000u64;
+        let rt = MockRt::new(now);
+        let svc = test_service();
+        let store = make_store(&rt, &svc);
+        let wm_rum = watermark_key(rum::STREAM);
+        let pl_rum = plan_key(rum::STREAM);
+
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.into(),
+            (1, json!({"manifest_gen": 1, "run_id": "req-1"})),
+        );
+        rt.kv
+            .borrow_mut()
+            .insert(PLAN_KEY.into(), (1, json!({"plan_id": "req-in-flight"})));
+        rt.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 5, "run_id": "rum-1"})),
+        );
+
+        let hour = hour_floor(now as i64 - 10 * 86_400);
+        let day = hour - hour.rem_euclid(86_400);
+        let errors_root = "processed/rum/client_errors/";
+        let vitals_root = "processed/rum/client_vitals/";
+        let summary_root = "processed/rum/summary/";
+        let key_err = format!(
+            "{errors_root}{}window={hour}-{}-r1-n1.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        rt.keys.borrow_mut().insert(key_err.clone());
+
+        let mut calls = 10;
+        let mut req_lister = Lister::new(&store, &svc, errors_root, true, (hour, hour), &mut calls);
+        assert!(req_lister.cache_key(hour).is_none());
+        let mut used = 0;
+        let _ = req_lister
+            .next_block(day, &req_lister.start(hour), hour, &mut used)
+            .unwrap();
+        req_lister.finish(false);
+        assert!(rt.cache.borrow().is_empty());
+
+        let mut calls = 10;
+        let mut rum_lister = Lister::for_stream(
+            &store,
+            &svc,
+            errors_root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+        );
+        let err_key = rum_lister.cache_key(hour).expect("rum hour cacheable");
+        assert!(err_key.contains(":g5:"), "{err_key}");
+        let mut used = 0;
+        let first = rum_lister
+            .next_block(day, &rum_lister.start(hour), hour, &mut used)
+            .unwrap();
+        assert_eq!(first.objects.len(), 1);
+        assert_eq!(first.objects[0].key, key_err);
+        rum_lister.finish(false);
+        assert!(rt.cache.borrow().contains_key(&err_key));
+        assert!(rt.kv_gets.borrow().contains(&wm_rum));
+        assert!(rt.kv_gets.borrow().contains(&pl_rum));
+
+        rt.list_calls.set(0);
+        let mut calls = 10;
+        let mut rum_cached = Lister::for_stream(
+            &store,
+            &svc,
+            errors_root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+        );
+        let mut used = 0;
+        let second = rum_cached
+            .next_block(day, &rum_cached.start(hour), hour, &mut used)
+            .unwrap();
+        assert_eq!(rt.list_calls.get(), 0);
+        assert_eq!(second.objects[0].key, key_err);
+        rum_cached.finish(false);
+
+        let mut calls = 10;
+        let vit_key = Lister::for_stream(
+            &store,
+            &svc,
+            vitals_root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+        )
+        .cache_key(hour)
+        .expect("vitals key");
+        let mut calls = 10;
+        let sum_key = Lister::for_stream(
+            &store,
+            &svc,
+            summary_root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+        )
+        .cache_key(hour)
+        .expect("summary key");
+        assert_ne!(err_key, vit_key);
+        assert_ne!(err_key, sum_key);
+        assert_ne!(vit_key, sum_key);
+
+        rt.cache.borrow_mut().clear();
+        rt.kv
+            .borrow_mut()
+            .insert(pl_rum.clone(), (1, json!({"plan_id": "rum-in-flight"})));
+        let mut calls = 10;
+        let mut rum_blocked = Lister::for_stream(
+            &store,
+            &svc,
+            errors_root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+        );
+        let mut used = 0;
+        let _ = rum_blocked
+            .next_block(day, &rum_blocked.start(hour), hour, &mut used)
+            .unwrap();
+        rum_blocked.finish(false);
+        assert!(rt.cache.borrow().is_empty());
     }
 }

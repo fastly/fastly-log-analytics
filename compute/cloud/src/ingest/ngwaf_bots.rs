@@ -5,7 +5,10 @@
 //! minute-bucketed bot counts per UTC day in FOS at `{scope}processed/ngwaf_bots/day=YYYY-MM-DD.json`.
 
 use super::{rfc3339, scope, storage::Store};
-use crate::{admin::ApiRequest, shell::Runtime};
+use crate::{
+    admin::ApiRequest,
+    shell::{cache_ops_remaining, Runtime},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,6 +24,11 @@ const MAX_PAGES_PER_RUN: usize = 6;
 const DAY_FILE_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_SEEN_PER_DAY: usize = 50_000;
 const MAX_QUERY_DAYS: usize = 31;
+const CACHE_TAG_ABSENT: u8 = 0;
+const CACHE_TAG_PRESENT: u8 = 1;
+const CACHE_TTL_RECENT: Duration = Duration::from_secs(300);
+const CACHE_TTL_ARCHIVE: Duration = Duration::from_secs(3600);
+const CACHE_OPS_RESERVE: u32 = 4;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SyncState {
@@ -413,6 +421,63 @@ pub fn sync_step<R: Runtime>(
     Ok(Some(report))
 }
 
+fn cached_day_summary<R: Runtime>(
+    store: &Store<'_, R>,
+    day: &str,
+    yesterday: Option<&str>,
+) -> Result<Option<DaySummary>, String> {
+    let runtime = store.runtime;
+    let cache_key = store
+        .service
+        .data_reset
+        .is_none()
+        .then(|| format!("fla:ngwaf-bots:v1:{}:{day}", store.service.service_id));
+    if let Some(c_key) = cache_key.as_deref() {
+        if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+            if let Ok(Some((body, _))) = runtime.core_cache_lookup(c_key) {
+                match body.as_slice() {
+                    [CACHE_TAG_ABSENT] => return Ok(None),
+                    [CACHE_TAG_PRESENT, payload @ ..] => {
+                        if let Ok(summary) = serde_json::from_slice::<DaySummary>(payload) {
+                            return Ok(Some(summary));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let key = day_key(store.service, day);
+    let fetched = store.get_uncached(&key, DAY_FILE_LIMIT)?;
+    let parsed = fetched
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<DaySummary>(bytes).ok());
+    if let Some(c_key) = cache_key.as_deref() {
+        if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+            let entry = match (&fetched, &parsed) {
+                (None, _) => Some(vec![CACHE_TAG_ABSENT]),
+                (Some(bytes), Some(_)) => {
+                    let mut buf = Vec::with_capacity(1 + bytes.len());
+                    buf.push(CACHE_TAG_PRESENT);
+                    buf.extend_from_slice(bytes);
+                    Some(buf)
+                }
+                (Some(_), None) => None,
+            };
+            if let Some(body) = entry {
+                let ttl = if yesterday.is_none_or(|y| day >= y) {
+                    CACHE_TTL_RECENT
+                } else {
+                    CACHE_TTL_ARCHIVE
+                };
+                let surrogate = format!("fla-ngwaf-bots-{}-{day}", store.service.service_id);
+                let _ = runtime.core_cache_put(c_key, &[surrogate.as_str()], ttl, body, Vec::new());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 /// Queries stored NGWAF verified-bot daily summaries over `[from_s, to_s)` and returns the
 /// `ngwaf_configured`, `ngwaf_verified_bots`, `ngwaf_verified_bots_ts`, and `ngwaf_bots` fields.
 pub fn query_range<R: Runtime>(
@@ -450,6 +515,10 @@ pub fn query_range<R: Runtime>(
         days = days.split_off(days.len() - MAX_QUERY_DAYS);
     }
 
+    let now_s = i64::try_from(store.runtime.now()).unwrap_or(i64::MAX);
+    let today_start = now_s - now_s.rem_euclid(86_400);
+    let yesterday = day_string(today_start.saturating_sub(86_400));
+
     let mut ts_totals: BTreeMap<(i64, String), u64> = BTreeMap::new();
     let mut bot_totals: BTreeMap<String, u64> = BTreeMap::new();
     let mut bot_cats: BTreeMap<String, String> = BTreeMap::new();
@@ -458,11 +527,7 @@ pub fn query_range<R: Runtime>(
         if store.runtime.admin_remaining_calls() <= 2 {
             break;
         }
-        let key = day_key(store.service, &day);
-        let Some(bytes) = store.get_uncached(&key, DAY_FILE_LIMIT)? else {
-            continue;
-        };
-        let Ok(summary) = serde_json::from_slice::<DaySummary>(&bytes) else {
+        let Some(summary) = cached_day_summary(store, &day, yesterday.as_deref())? else {
             continue;
         };
         for entry in summary.buckets {
@@ -577,8 +642,11 @@ mod tests {
         assert_eq!(summary.buckets[0].n, 1);
     }
 
-    use crate::admin::{ApiResponse, FosRequest, FosResponse, Record, Service};
+    use crate::admin::{
+        ApiResponse, DataReset, FosRequest, FosResponse, Record, ResetPhase, Service,
+    };
     use crate::setup::SetupStores;
+    use crate::shell::{CoreCacheEntry, CoreCacheError, CACHE_OP_BUDGET};
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::time::Instant;
@@ -587,6 +655,13 @@ mod tests {
         now: Cell<u64>,
         kv: RefCell<BTreeMap<String, (u64, Value)>>,
         fos: RefCell<BTreeMap<String, Vec<u8>>>,
+        fos_gets: Cell<u32>,
+        cache: RefCell<BTreeMap<String, CoreCacheEntry>>,
+        cache_tags: RefCell<BTreeMap<String, Vec<String>>>,
+        cache_ttls: RefCell<BTreeMap<String, Duration>>,
+        cache_ops: Cell<u32>,
+        cache_lookups: Cell<u32>,
+        cache_puts: Cell<u32>,
         api_responses: RefCell<VecDeque<ApiResponse>>,
         api_queries: RefCell<Vec<String>>,
     }
@@ -597,6 +672,13 @@ mod tests {
                 now: Cell::new(now),
                 kv: RefCell::new(BTreeMap::new()),
                 fos: RefCell::new(BTreeMap::new()),
+                fos_gets: Cell::new(0),
+                cache: RefCell::new(BTreeMap::new()),
+                cache_tags: RefCell::new(BTreeMap::new()),
+                cache_ttls: RefCell::new(BTreeMap::new()),
+                cache_ops: Cell::new(0),
+                cache_lookups: Cell::new(0),
+                cache_puts: Cell::new(0),
                 api_responses: RefCell::new(responses.into()),
                 api_queries: RefCell::new(Vec::new()),
             }
@@ -690,20 +772,23 @@ mod tests {
         }
         fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
             match req.method {
-                "GET" => match self.fos.borrow().get(req.key) {
-                    Some(bytes) => Ok(FosResponse {
-                        status: 200,
-                        body: bytes.clone(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    }),
-                    None => Ok(FosResponse {
-                        status: 404,
-                        body: Vec::new(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    }),
-                },
+                "GET" => {
+                    self.fos_gets.set(self.fos_gets.get() + 1);
+                    match self.fos.borrow().get(req.key) {
+                        Some(bytes) => Ok(FosResponse {
+                            status: 200,
+                            body: bytes.clone(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        None => Ok(FosResponse {
+                            status: 404,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                    }
+                }
                 "PUT" => {
                     self.fos
                         .borrow_mut()
@@ -726,6 +811,32 @@ mod tests {
             let etag = (req.method == "PUT")
                 .then(|| format!("\"{}\"", hex::encode(Md5::digest(&req.body))));
             Ok((self.admin_fos(req)?, etag))
+        }
+        fn cache_ops(&self) -> u32 {
+            self.cache_ops.get()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            self.cache_lookups.set(self.cache_lookups.get() + 1);
+            Ok(self.cache.borrow().get(key).cloned())
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            self.cache_puts.set(self.cache_puts.get() + 1);
+            let prev = self.cache.borrow().get(key).cloned();
+            self.cache.borrow_mut().insert(key.to_owned(), update(prev));
+            self.cache_tags.borrow_mut().insert(
+                key.to_owned(),
+                surrogate_keys.iter().map(|s| (*s).to_owned()).collect(),
+            );
+            self.cache_ttls.borrow_mut().insert(key.to_owned(), ttl);
+            Ok(())
         }
     }
 
@@ -984,5 +1095,200 @@ mod tests {
         assert_eq!(out["ngwaf_verified_bots"][0]["name"], "Googlebot");
         assert_eq!(out["ngwaf_bots"][0]["bot_name"], "Googlebot");
         assert_eq!(out["ngwaf_bots"][0]["name"], "Googlebot");
+    }
+
+    #[test]
+    fn query_range_caches_200_and_404_with_recent_and_archive_ttls() {
+        let now = 1_795_800_000u64;
+        let today_start = (now as i64) - (now as i64).rem_euclid(86_400);
+        let day_old = day_string(today_start - 2 * 86_400).expect("day_old");
+        let day_yest = day_string(today_start - 86_400).expect("day_yest");
+        let day_today = day_string(today_start).expect("day_today");
+        let rt = MockRt::new(now, vec![]);
+        let svc = test_service();
+        let store = make_store(&rt, &svc);
+
+        let mut summary = DaySummary {
+            version: 1,
+            day: day_old.clone(),
+            ..Default::default()
+        };
+        merge_records(
+            &mut summary,
+            &[BotRecord {
+                waf_req_id: "req-old".into(),
+                bot_name: "Googlebot".into(),
+                category: Some("SEARCH-ENGINE".into()),
+                user_agent: None,
+                timestamp_s: today_start - 2 * 86_400 + 60,
+                timestamp_iso: rfc3339(today_start - 2 * 86_400 + 60),
+            }],
+        );
+        rt.fos.borrow_mut().insert(
+            day_key(store.service, &day_old),
+            serde_json::to_vec(&summary).expect("serialize old"),
+        );
+
+        let from_s = today_start - 2 * 86_400;
+        let to_s = today_start + 3600;
+        let first = query_range(&store, from_s, to_s, 300).expect("first");
+        assert_eq!(first["ngwaf_verified_bots"][0]["request_count"], 1);
+        assert_eq!(rt.fos_gets.get(), 3);
+
+        let k_old = format!("fla:ngwaf-bots:v1:svc-1:{day_old}");
+        let k_yest = format!("fla:ngwaf-bots:v1:svc-1:{day_yest}");
+        let k_today = format!("fla:ngwaf-bots:v1:svc-1:{day_today}");
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&k_old).copied(),
+            Some(CACHE_TTL_ARCHIVE)
+        );
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&k_yest).copied(),
+            Some(CACHE_TTL_RECENT)
+        );
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&k_today).copied(),
+            Some(CACHE_TTL_RECENT)
+        );
+        assert_eq!(
+            rt.cache_tags.borrow().get(&k_yest).map(Vec::as_slice),
+            Some(&[format!("fla-ngwaf-bots-svc-1-{day_yest}")][..])
+        );
+        assert_eq!(
+            rt.cache.borrow().get(&k_yest).map(|(b, _)| b.as_slice()),
+            Some(&[CACHE_TAG_ABSENT][..])
+        );
+
+        rt.fos_gets.set(0);
+        let second = query_range(&store, from_s, to_s, 300).expect("second");
+        assert_eq!(second, first);
+        assert_eq!(rt.fos_gets.get(), 0);
+    }
+
+    #[test]
+    fn query_range_falls_back_on_corrupt_cache_and_respects_reset_and_budget() {
+        let now = 1_795_800_000u64;
+        let today_start = (now as i64) - (now as i64).rem_euclid(86_400);
+        let day_today = day_string(today_start).expect("day_today");
+        let rt = MockRt::new(now, vec![]);
+        let svc = test_service();
+        let store = make_store(&rt, &svc);
+        let mut summary = DaySummary {
+            version: 1,
+            day: day_today.clone(),
+            ..Default::default()
+        };
+        merge_records(
+            &mut summary,
+            &[BotRecord {
+                waf_req_id: "req-1".into(),
+                bot_name: "Bingbot".into(),
+                category: None,
+                user_agent: None,
+                timestamp_s: today_start + 60,
+                timestamp_iso: rfc3339(today_start + 60),
+            }],
+        );
+        rt.fos.borrow_mut().insert(
+            day_key(store.service, &day_today),
+            serde_json::to_vec(&summary).expect("serialize"),
+        );
+
+        let c_key = format!("fla:ngwaf-bots:v1:svc-1:{day_today}");
+        for bad in [
+            b"bad".to_vec(),
+            vec![CACHE_TAG_ABSENT, 1],
+            b"\x01{broken".to_vec(),
+        ] {
+            rt.cache
+                .borrow_mut()
+                .insert(c_key.clone(), (bad, Vec::new()));
+            rt.fos_gets.set(0);
+            let out = query_range(&store, today_start, today_start + 3600, 300).expect("fallback");
+            assert_eq!(out["ngwaf_verified_bots"][0]["bot_name"], "Bingbot");
+            assert_eq!(rt.fos_gets.get(), 1);
+        }
+
+        let low = MockRt::new(now, vec![]);
+        low.cache_ops.set(CACHE_OP_BUDGET - 4);
+        let low_store = make_store(&low, &svc);
+        let _ = query_range(&low_store, today_start, today_start + 3600, 300).expect("low budget");
+        assert_eq!(low.cache_lookups.get(), 0);
+        assert_eq!(low.cache_puts.get(), 0);
+        assert_eq!(low.fos_gets.get(), 1);
+
+        let reset_rt = MockRt::new(now, vec![]);
+        let mut reset_svc = test_service();
+        reset_svc.data_reset = Some(DataReset {
+            job_id: "job-1".into(),
+            reset_at: now,
+            phase: ResetPhase::Fencing,
+            started_at: now,
+            actor: "tester".into(),
+            rum_held: false,
+        });
+        let reset_store = make_store(&reset_rt, &reset_svc);
+        let _ = query_range(&reset_store, today_start, today_start + 3600, 300).expect("reset");
+        assert_eq!(reset_rt.cache_lookups.get(), 0);
+        assert_eq!(reset_rt.cache_puts.get(), 0);
+        assert_eq!(reset_rt.fos_gets.get(), 1);
+    }
+
+    #[test]
+    fn sync_step_bypasses_core_cache_and_reads_fos_directly() {
+        let now = 1_795_800_000u64;
+        let ts = "2026-11-27T17:00:00Z";
+        let day = day_string(parse_rfc3339_secs(ts).expect("ts")).expect("day");
+        let rt = MockRt::new(
+            now,
+            vec![api_resp(
+                200,
+                json!({
+                    "data": [make_entry("r2", ts, "GoogleBot")],
+                    "meta": {}
+                }),
+            )],
+        );
+        let svc = test_service();
+        let store = make_store(&rt, &svc);
+
+        let mut existing = DaySummary {
+            version: 1,
+            day: day.clone(),
+            ..Default::default()
+        };
+        merge_records(
+            &mut existing,
+            &[BotRecord {
+                waf_req_id: "r1".into(),
+                bot_name: "Bingbot".into(),
+                category: None,
+                user_agent: None,
+                timestamp_s: parse_rfc3339_secs(ts).expect("ts"),
+                timestamp_iso: ts.into(),
+            }],
+        );
+        rt.fos.borrow_mut().insert(
+            day_key(store.service, &day),
+            serde_json::to_vec(&existing).expect("serialize existing"),
+        );
+        let c_key = format!("fla:ngwaf-bots:v1:svc-1:{day}");
+        rt.cache
+            .borrow_mut()
+            .insert(c_key, (vec![CACHE_TAG_ABSENT], Vec::new()));
+
+        let report = sync_step(&store, 0).expect("sync").expect("ran");
+        assert_eq!(report.added, 1);
+        assert_eq!(rt.cache_lookups.get(), 0);
+        assert_eq!(rt.cache_puts.get(), 0);
+        assert_eq!(rt.fos_gets.get(), 1);
+        let stored: DaySummary = serde_json::from_slice(
+            rt.fos
+                .borrow()
+                .get(&day_key(store.service, &day))
+                .expect("stored"),
+        )
+        .expect("parse stored");
+        assert_eq!(stored.buckets.len(), 2);
     }
 }
