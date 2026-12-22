@@ -2858,57 +2858,77 @@ mod summary_bundles {
         panic!("CMCD bundling never ran: {:?}", fake.keys(CMCD_BUNDLES));
     }
 
-    #[test]
-    fn summary_bundle_work_left_brings_the_next_maintenance_tick_forward() {
-        use fastly_log_analytics::admin::schedule;
-        let now = BASE + 6 * HOUR;
-        let fake = Fake::new(now);
-        tick_runtime(&fake);
-        watermark(&fake, now);
-        // More closed hours and windows than one stage execution (inline + chained workers) folds.
-        for h in 0..4 {
-            seed_hour(&fake, BASE + h * HOUR, 40);
-        }
+    /// Runs ticks until the rotation reaches `summary_bundle`, and returns that stage's cron row
+    /// details and its workers' telemetry.
+    fn bundle_tick(fake: &Fake) -> (Value, Vec<Value>) {
         fake.kv.borrow_mut().insert(
             "retention:last_sweep".into(),
-            (1, json!({"at": now, "complete": true})),
+            (1, json!({"at": fake.now.get(), "complete": true})),
         );
         for _ in 0..16 {
             fake.now.set(fake.now.get() + 120);
-            watermark(&fake, fake.now.get() as i64);
+            watermark(fake, fake.now.get() as i64);
             let before = fake.stage_runs.borrow().len();
-            let tick = run_tick(&fake);
+            let tick = run_tick(fake);
             if fake.stage_runs.borrow()[before..]
                 .iter()
                 .any(|reply| reply["ran"] == "summary_bundle")
             {
-                let bundle_run = rows(&fake, LogKind::CronRuns)
+                let row = rows(fake, LogKind::CronRuns)
                     .into_iter()
                     .rev()
                     .find(|row| row["cron_kind"] == "summary_bundle")
                     .expect("summary_bundle cron_runs row");
-                let details: Value =
-                    serde_json::from_str(bundle_run["details_json"].as_str().unwrap()).unwrap();
-                assert_eq!(details["passes"], 7, "{bundle_run}");
-                let children: Vec<_> = tick["worker_telemetry"]["worker_executions_metrics"]
+                let workers = tick["worker_telemetry"]["worker_executions_metrics"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|sample| sample["kind"] == "summary_bundle")
+                    .cloned()
                     .collect();
-                assert_eq!(children.len(), 6);
-                assert_eq!(details["bundle_pass_metrics"], json!(children));
-                let maint = fake.kv.borrow()["cron:state"].1["jobs"]["maint"].clone();
-                assert_eq!(maint["more_pending"], true, "{maint}");
-                assert_eq!(
-                    maint["retry_after"],
-                    fake.now.get() + schedule::MAINT_CATCHUP_S,
-                    "{maint}"
-                );
-                return;
+                let details = row["details_json"].as_str().unwrap();
+                return (serde_json::from_str(details).unwrap(), workers);
             }
         }
         panic!("the rotation never reached summary_bundle");
+    }
+
+    #[test]
+    fn summary_bundle_work_left_brings_the_next_maintenance_tick_forward() {
+        use fastly_log_analytics::admin::schedule;
+        let fake = Fake::new(BASE + 6 * HOUR);
+        tick_runtime(&fake);
+        // More closed hours and windows than one stage execution (inline + chained workers) folds.
+        for h in 0..4 {
+            seed_hour(&fake, BASE + h * HOUR, 80);
+        }
+        let (details, workers) = bundle_tick(&fake);
+        assert!(!workers.is_empty(), "{details}");
+        assert_eq!(details["passes"], 1 + workers.len(), "{details}");
+        assert_eq!(details["bundle_pass_metrics"], json!(workers));
+        let maint = fake.kv.borrow()["cron:state"].1["jobs"]["maint"].clone();
+        assert_eq!(maint["more_pending"], true, "{maint}");
+        assert_eq!(
+            maint["retry_after"],
+            fake.now.get() + schedule::MAINT_CATCHUP_S,
+            "{maint}"
+        );
+    }
+
+    #[test]
+    fn an_inline_bundle_pass_that_spends_its_vcpu_still_chains_every_worker_pass() {
+        let fake = Fake::new(BASE + 6 * HOUR);
+        tick_runtime(&fake);
+        seed_hour(&fake, BASE, 40);
+        // One window's fold takes an execution to the coordinator's stop. Workers have their own.
+        let spent = ingest::coordinator::VCPU_STOP_MS;
+        fake.get_vcpu.borrow_mut().push(("/summary=", spent));
+        let (details, workers) = bundle_tick(&fake);
+        assert_eq!(
+            (details["passes"].as_u64(), workers.len()),
+            (Some(10), 9),
+            "{details}"
+        );
     }
 
     #[test]

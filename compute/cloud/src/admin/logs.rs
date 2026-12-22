@@ -1758,8 +1758,13 @@ impl PassChain {
     }
 }
 
-/// Extra worker passes `bundle_stage` may chain after its inline pass while a backlog remains.
-const MAX_BUNDLE_WORKER_PASSES: u32 = 6;
+/// Extra worker passes `bundle_stage` may chain after its inline pass while a backlog remains: at
+/// about 1.8 s each, under half of [`crate::ingest::storage::WALL_STOP`].
+const MAX_BUNDLE_WORKER_PASSES: u32 = 9;
+/// Stop chaining those passes once the stage's own execution has spent this much vCPU. Each runs in
+/// its own execution and costs this one a few ms, so an inline pass that filled its own stops
+/// (about 800 ms) must not end the chain.
+const BUNDLE_CHAIN_VCPU_STOP_MS: u64 = 1_200;
 
 fn worker_pass_progressed(report: &bundle::WorkerBundleReport) -> bool {
     report.hours + report.days + report.partials > 0
@@ -1871,7 +1876,7 @@ fn bundle_stage<R: Runtime>(
                     .saturating_sub(runtime.admin_elapsed(store.started));
                 if left < MIN_COMPACT_PASS_WALL
                     || !enough(runtime, 1)
-                    || runtime.vcpu_ms() >= crate::ingest::coordinator::VCPU_STOP_MS
+                    || runtime.vcpu_ms() >= BUNDLE_CHAIN_VCPU_STOP_MS
                 {
                     break;
                 }
