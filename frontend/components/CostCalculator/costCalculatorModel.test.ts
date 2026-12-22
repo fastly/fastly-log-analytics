@@ -75,6 +75,15 @@ describe('High-Scale estimator inputs', () => {
     expect(sparse.cdnRequestsPerMonth - withoutRum.cdnRequestsPerMonth).toBeCloseTo(300, -1)
   })
 
+  it('uses the measured log objects per flush as the node count, through traffic edits', () => {
+    const prefill = { requests_per_day: 1_000_000, edge_requests_per_day: 800_000, log_period_seconds: 60 }
+    const measured = reducer(DEFAULTS, { type: 'PREFILL', prefill: { ...prefill, avg_nodes_per_flush: 6 } as never })
+    expect(calculate(measured).logFilesPerMonth).toBeCloseTo(1440 * 6 * 30)
+    expect(reducer(measured, { type: 'SET', key: 'edgeReqDay', value: 8_000_000 }).logNodes).toBe(6)
+    expect(reducer(measured, { type: 'PREFILL', prefill: prefill as never }).logNodes).toBe(6)
+    expect(reducer(DEFAULTS, { type: 'PREFILL', prefill: prefill as never }).logNodes).toBe(100)
+  })
+
   it('uses the configured RUM log period from the prefill', () => {
     const state = reducer(DEFAULTS, { type: 'PREFILL', prefill: { rum_log_period: 600 } as never })
     expect(state.rumLogPeriod).toBe(600)

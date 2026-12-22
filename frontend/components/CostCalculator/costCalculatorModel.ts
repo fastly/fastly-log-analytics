@@ -52,6 +52,8 @@ export interface CalcState {
   rawCompressionRatio: number
   logSizeMeasured: boolean
   logNodes: number
+  /** Log objects per flush measured from the service; it replaces the traffic heuristic. */
+  measuredNodes?: number
   userEditedNodes: boolean
   logsChecksPerDay: number
   cdnEnabled: boolean
@@ -159,8 +161,8 @@ export function scorerPrefillFromUsage(
   }
 }
 
-function suggestNodes(reqDay: number) {
-  return Math.min(120, Math.max(1, Math.ceil(reqDay / 8_000)))
+function suggestNodes(s: Pick<CalcState, 'measuredNodes'>, reqDay: number) {
+  return s.measuredNodes ?? Math.min(120, Math.max(1, Math.ceil(reqDay / 8_000)))
 }
 
 export function reducer(state: CalcState, action: CalcAction): CalcState {
@@ -173,7 +175,7 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
       }
       if (action.key === 'reqDay' || action.key === 'edgeReqDay' || action.key === 'edgeOnly') {
         const effectiveReq = next.edgeOnly ? next.edgeReqDay : next.reqDay
-        next.logNodes = suggestNodes(effectiveReq)
+        next.logNodes = suggestNodes(next, effectiveReq)
       }
       if (action.key === 'logNodes') next.userEditedNodes = true
       return next
@@ -183,7 +185,6 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
       const req = p.requests_per_day ?? state.reqDay
       const edgeReq = p.edge_requests_per_day ?? state.edgeReqDay
       const lp = p.log_period_seconds ?? state.logPeriod
-      const edgeOnly = p.edge_only ?? state.edgeOnly
       const hasMeasuredSize = (p.measured_bytes_per_line ?? 0) > 0 && (p.measured_compressed_bytes_per_line ?? 0) > 0
 
       const rawZone = p.billing_zone
@@ -218,8 +219,7 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         billingZone: resolvedZone,
         ...(p.storage_rate_per_gb_month != null && { rateStorage: p.storage_rate_per_gb_month }),
         ...(p.min_billed_days != null && { minDays: p.min_billed_days }),
-        logNodes: suggestNodes(edgeOnly ? edgeReq : req),
-        userEditedNodes: false,
+        measuredNodes: p.avg_nodes_per_flush ?? state.measuredNodes,
         ...(p.compute_request_rate_per_million != null && { rateComputeReqPerM: p.compute_request_rate_per_million }),
         ...(p.compute_vcpu_free_ms_per_request != null && { vcpuFreeMsPerReq: p.compute_vcpu_free_ms_per_request }),
         vcpuExcessPerSecond: excessVcpuRate(p),
@@ -235,7 +235,7 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         next.edgeReqDay = state.reqDay * p.edge_requests_per_day / p.requests_per_day
       }
       if (next.reqDay > 0) next.edgeReqRatio = next.edgeReqDay / next.reqDay
-      next.logNodes = state.userEditedNodes ? state.logNodes : suggestNodes(next.edgeOnly ? next.edgeReqDay : next.reqDay)
+      next.logNodes = state.userEditedNodes ? state.logNodes : suggestNodes(next, next.edgeOnly ? next.edgeReqDay : next.reqDay)
       next.userEditedNodes = state.userEditedNodes
       return next
     }
@@ -253,7 +253,7 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
       }
     }
     case 'AUTO_NODES':
-      return !state.userEditedNodes ? { ...state, logNodes: suggestNodes(state.reqDay) } : state
+      return !state.userEditedNodes ? { ...state, logNodes: suggestNodes(state, state.reqDay) } : state
     default:
       return state
   }
