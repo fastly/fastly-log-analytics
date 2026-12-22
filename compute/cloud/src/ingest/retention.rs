@@ -25,6 +25,7 @@ use std::{
 };
 
 const QUEUES_PER_TICK: u32 = 20;
+const DELETEQ_LIST_PAGE: u32 = 1000;
 pub const WORKER_KEYS: usize = 28;
 const DAY_S: i64 = 86_400;
 pub const SWEEP_INTERVAL_S: u64 = 6 * 3600;
@@ -321,25 +322,33 @@ pub fn raw_delete_with_inline<R: Runtime>(
         queues.push(decode_queue(key.clone(), String::new(), value)?);
     }
     if check_kv {
-        if !kv_room(5) {
-            report.more_pending = true;
-            if queues.is_empty() {
-                return Ok(report);
+        let mut cursor: Option<String> = None;
+        let mut loaded = 0u32;
+        let mut more = false;
+        let mut committed = BTreeMap::<&str, Option<String>>::new();
+        let mut uncommitted = BTreeMap::<&str, Option<String>>::new();
+        loop {
+            if !kv_room(5)
+                || (cursor.is_some()
+                    && !queues.is_empty()
+                    && runtime.vcpu_ms().saturating_sub(vcpu_start) >= VCPU_STOP_MS)
+            {
+                more = true;
+                break;
             }
-        } else {
-            let page = runtime.kv_list(DELETEQ_PREFIX, None, QUEUES_PER_TICK)?;
-            report.more_pending = page.next_cursor.is_some();
-            let mut committed = std::collections::BTreeMap::<&str, Option<String>>::new();
-            let mut uncommitted = std::collections::BTreeMap::<&str, Option<String>>::new();
+            let page = runtime.kv_list(DELETEQ_PREFIX, cursor.as_deref(), DELETEQ_LIST_PAGE)?;
+            let next = page.next_cursor;
+            let mut stopped = false;
             for key in page.keys {
                 if queues.iter().any(|q| q.key == key) {
                     continue;
                 }
-                if !kv_room(3)
+                if loaded >= QUEUES_PER_TICK
+                    || !kv_room(3)
                     || (!queues.is_empty()
                         && runtime.vcpu_ms().saturating_sub(vcpu_start) >= VCPU_STOP_MS)
                 {
-                    report.more_pending = true;
+                    stopped = true;
                     break;
                 }
                 let Some(record) = runtime.admin_get(&key)? else {
@@ -362,7 +371,7 @@ pub fn raw_delete_with_inline<R: Runtime>(
                 if committed[stream].as_deref() != run {
                     if !uncommitted.contains_key(stream) {
                         if !kv_room(2) {
-                            report.more_pending = true;
+                            stopped = true;
                             break;
                         }
                         uncommitted.insert(
@@ -375,8 +384,22 @@ pub fn raw_delete_with_inline<R: Runtime>(
                     }
                 }
                 queues.push(decode_queue(key, record.generation, &record.value)?);
+                loaded += 1;
             }
+            if stopped {
+                more = true;
+                break;
+            }
+            let Some(next_cursor) = next else {
+                break;
+            };
+            if loaded >= QUEUES_PER_TICK || cursor.as_deref() == Some(next_cursor.as_str()) {
+                more = true;
+                break;
+            }
+            cursor = Some(next_cursor);
         }
+        report.more_pending = more;
     }
     let all: Vec<String> = queues
         .iter()

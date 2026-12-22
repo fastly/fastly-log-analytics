@@ -5,8 +5,8 @@ use fastly_log_analytics::{
     admin::{FosRequest, FosResponse, Record, Service},
     ingest,
     setup::SetupStores,
-    shell::Runtime,
-    telemetry::{LogKind, OperationalLogSettings},
+    shell::{kv_filter_stem_page, kv_list_stem, KvPage, Runtime, KV_OP_BUDGET},
+    telemetry::{LogBuffer, LogKind, OperationalLogSettings},
 };
 use serde_json::{json, Value};
 use std::{
@@ -36,6 +36,9 @@ struct LaggingKv {
     drop_cas: RefCell<Option<String>>,
     admin_gets: RefCell<Vec<String>>,
     admin_cases: RefCell<Vec<String>>,
+    kv_ops: Cell<u32>,
+    kv_class_a: Cell<u32>,
+    kv_lists: RefCell<Vec<(String, Option<String>, u32)>>,
 }
 
 impl LaggingKv {
@@ -53,6 +56,9 @@ impl LaggingKv {
         self.before_write.borrow_mut().clear();
         self.admin_gets.borrow_mut().clear();
         self.admin_cases.borrow_mut().clear();
+        self.kv_ops.set(0);
+        self.kv_class_a.set(0);
+        self.kv_lists.borrow_mut().clear();
     }
 
     fn list(&self, query: &str) -> String {
@@ -143,8 +149,26 @@ impl Runtime for LaggingKv {
     fn admin_remaining_calls(&self) -> u32 {
         32 - self.calls.get()
     }
+    fn kv_ops(&self) -> u32 {
+        self.kv_ops.get()
+    }
+    fn kv_class_a_ops(&self) -> u32 {
+        self.kv_class_a.get()
+    }
+    fn kv_list(&self, prefix: &str, cursor: Option<&str>, limit: u32) -> Result<KvPage, String> {
+        self.charge()?;
+        self.kv_ops.set(self.kv_ops.get() + 1);
+        self.kv_class_a.set(self.kv_class_a.get() + 1);
+        self.kv_lists
+            .borrow_mut()
+            .push((prefix.to_owned(), cursor.map(str::to_owned), limit));
+        let stem = kv_list_stem(prefix);
+        let page = KvPage::from_sorted_keys(self.kv.borrow().keys().cloned(), stem, cursor, limit);
+        Ok(kv_filter_stem_page(prefix, page.keys, page.next_cursor))
+    }
     fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
         self.charge()?;
+        self.kv_ops.set(self.kv_ops.get() + 1);
         self.admin_gets.borrow_mut().push(key.into());
         let record = match self.before_write.borrow().get(key) {
             Some(stale) => stale.clone(),
@@ -162,6 +186,8 @@ impl Runtime for LaggingKv {
         value: &Value,
     ) -> Result<bool, String> {
         self.charge()?;
+        self.kv_ops.set(self.kv_ops.get() + 1);
+        self.kv_class_a.set(self.kv_class_a.get() + 1);
         self.admin_cases.borrow_mut().push(key.into());
         if self.drop_cas.borrow().as_deref() == Some(key) {
             self.drop_cas.borrow_mut().take();
@@ -187,6 +213,8 @@ impl Runtime for LaggingKv {
     }
     fn kv_delete(&self, key: &str) -> Result<(), String> {
         self.charge()?;
+        self.kv_ops.set(self.kv_ops.get() + 1);
+        self.kv_class_a.set(self.kv_class_a.get() + 1);
         let current = self.kv.borrow_mut().remove(key);
         self.before_write
             .borrow_mut()
@@ -856,4 +884,171 @@ fn scheduled_storage_reconcile_falls_back_to_checkpoint_when_folded_chunk_exceed
         fake.kv.borrow()["storage:reconcile"].1["completed_at"],
         BASE
     );
+}
+
+fn seed_delete_queue(fake: &LaggingKv, run_id: &str, raw_key: &str) {
+    fake.bucket.borrow_mut().insert(raw_key.into(), 12);
+    fake.kv.borrow_mut().insert(
+        format!("{}{run_id}", ingest::DELETEQ_PREFIX),
+        (
+            1,
+            json!({
+                "run_id": run_id,
+                "keys": [raw_key],
+                "sizes": [12],
+                "inflight_keys": [],
+                "held": [],
+                "planned_at": BASE,
+            }),
+        ),
+    );
+}
+
+#[test]
+fn raw_delete_drains_queues_past_earlier_ingest_keys_in_one_list_call() {
+    let fake = LaggingKv::default();
+    {
+        let mut kv = fake.kv.borrow_mut();
+        kv.insert("ingest:backfill".into(), (1, json!({"status": "complete"})));
+        for i in 0..15 {
+            kv.insert(format!("ingest:cmcd:{i:02}"), (1, json!({})));
+            kv.insert(format!("ingest:compact_state:{i:02}"), (1, json!({})));
+        }
+        kv.insert(ingest::WATERMARK_KEY.into(), (1, json!({"run_id": "q2"})));
+    }
+    seed_delete_queue(&fake, "q1", "raw/request/r1.zst");
+    seed_delete_queue(&fake, "q2", "raw/request/r2.zst");
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let report = ingest::retention::raw_delete_with_inline(
+        &store,
+        &LogBuffer::new(SID, "del"),
+        4,
+        &OperationalLogSettings::default(),
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report.queues,
+            report.deleted,
+            report.failed,
+            report.more_pending
+        ),
+        (2, 2, 0, false)
+    );
+    assert_eq!(
+        *fake.kv_lists.borrow(),
+        vec![("ingest:deleteq:".into(), None, 1000)]
+    );
+    assert!(!fake.kv.borrow().contains_key("ingest:deleteq:q1"));
+    assert!(!fake.kv.borrow().contains_key("ingest:deleteq:q2"));
+    assert!(!fake.bucket.borrow().contains_key("raw/request/r1.zst"));
+    assert!(!fake.bucket.borrow().contains_key("raw/request/r2.zst"));
+}
+
+#[test]
+fn raw_delete_paginates_past_more_than_one_page_of_earlier_ingest_keys() {
+    let fake = LaggingKv::default();
+    {
+        let mut kv = fake.kv.borrow_mut();
+        for i in 0..1005 {
+            kv.insert(format!("ingest:cmcd:{i:04}"), (1, json!({})));
+        }
+        kv.insert(ingest::WATERMARK_KEY.into(), (1, json!({"run_id": "q2"})));
+    }
+    seed_delete_queue(&fake, "q1", "raw/request/r1.zst");
+    seed_delete_queue(&fake, "q2", "raw/request/r2.zst");
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let report = ingest::retention::raw_delete_with_inline(
+        &store,
+        &LogBuffer::new(SID, "del"),
+        4,
+        &OperationalLogSettings::default(),
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            report.queues,
+            report.deleted,
+            report.failed,
+            report.more_pending
+        ),
+        (2, 2, 0, false)
+    );
+    assert_eq!(
+        *fake.kv_lists.borrow(),
+        vec![
+            ("ingest:deleteq:".into(), None, 1000),
+            (
+                "ingest:deleteq:".into(),
+                Some("ingest:cmcd:0999".into()),
+                1000
+            ),
+        ]
+    );
+    assert!(!fake.kv.borrow().contains_key("ingest:deleteq:q1"));
+    assert!(!fake.kv.borrow().contains_key("ingest:deleteq:q2"));
+    assert!(!fake.bucket.borrow().contains_key("raw/request/r1.zst"));
+    assert!(!fake.bucket.borrow().contains_key("raw/request/r2.zst"));
+}
+
+#[test]
+fn raw_delete_stops_paginating_cleanly_when_kv_budget_runs_out() {
+    let fake = LaggingKv::default();
+    {
+        let mut kv = fake.kv.borrow_mut();
+        for i in 0..1005 {
+            kv.insert(format!("ingest:cmcd:{i:04}"), (1, json!({})));
+        }
+        kv.insert(ingest::WATERMARK_KEY.into(), (1, json!({"run_id": "q1"})));
+    }
+    seed_delete_queue(&fake, "q1", "raw/request/r1.zst");
+    fake.kv_ops.set(KV_OP_BUDGET - 5);
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let report = ingest::retention::raw_delete_with_inline(
+        &store,
+        &LogBuffer::new(SID, "del"),
+        4,
+        &OperationalLogSettings::default(),
+        &[],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (report.queues, report.deleted, report.more_pending),
+        (0, 0, true)
+    );
+    assert_eq!(
+        *fake.kv_lists.borrow(),
+        vec![("ingest:deleteq:".into(), None, 1000)]
+    );
+    assert!(fake.kv.borrow().contains_key("ingest:deleteq:q1"));
+    assert!(fake.bucket.borrow().contains_key("raw/request/r1.zst"));
 }
