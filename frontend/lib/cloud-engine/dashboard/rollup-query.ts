@@ -1676,8 +1676,37 @@ const inflight = new Map<string, SharedRollup>();
 const inflightMerged = new Map<string, Promise<RollupResult | null>>();
 const activeRollupControllers = new Set<AbortController>();
 
+const IDLE_WRITE_DELAY_MS = 250;
+const idleWrites: Array<() => Promise<void>> = [];
+let idleWriteTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Runs `write` once no rollup is being read or merged. Serializing a decoded rollup takes about
+ * as long as decoding it and only helps a later visit, so it must not hold up this one's answer.
+ */
+export function writeWhenIdle(write: () => Promise<void>): void {
+  idleWrites.push(write);
+  if (idleWrites.length > DECODED_LIMIT) idleWrites.shift();
+  idleWriteTimer ??= setTimeout(drainIdleWrites, IDLE_WRITE_DELAY_MS);
+}
+
+async function drainIdleWrites(): Promise<void> {
+  while (idleWrites.length && !activeRollupControllers.size) {
+    await idleWrites.shift()!().catch(() => {});
+    // One file at a time, so a query that arrives meanwhile starts between two of them.
+    await new Promise((resolve) => setTimeout(resolve));
+  }
+  idleWriteTimer = idleWrites.length ? setTimeout(drainIdleWrites, IDLE_WRITE_DELAY_MS) : null;
+}
+
+/** Runs every pending `writeWhenIdle` now; for tests. */
+export async function flushIdleWrites(): Promise<void> {
+  while (idleWrites.length) await idleWrites.shift()!();
+}
+
 export function clearRollupQueryCache(): void {
   rollupEpoch += 1;
+  idleWrites.length = 0;
   for (const controller of activeRollupControllers) {
     controller.abort(abortError());
   }
@@ -2247,14 +2276,12 @@ export function decodeCached(
       );
     }
     if (rollup && derivedId && source.writeDerivedFile) {
-      void source
-        .writeDerivedFile(
-          file.key,
-          derivedId,
-          serializeDecodedRollup(rollup),
-          DECODED_ROLLUP_CACHE_VERSION,
-        )
-        .catch(() => {});
+      writeWhenIdle(async () => source.writeDerivedFile?.(
+        file.key,
+        derivedId,
+        serializeDecodedRollup(rollup),
+        DECODED_ROLLUP_CACHE_VERSION,
+      ));
     }
     return rollup;
   };

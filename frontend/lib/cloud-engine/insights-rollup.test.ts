@@ -15,7 +15,7 @@ vi.mock("./active-log-fields", async () => {
 import { DuckDBAnalyticalEngine as ParquetEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import { BOUNDS, Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
-import { clearRollupQueryCache, decodeRollup, deserializeDecodedRollup, emptyAgg, mergeRollups, serializeDecodedRollup, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
+import { clearRollupQueryCache, flushIdleWrites, decodeRollup, deserializeDecodedRollup, emptyAgg, mergeRollups, serializeDecodedRollup, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
 import {
   FIXTURE_START,
   SUMMARY_FIXTURE_BUFFERS as BUFFERS,
@@ -3068,6 +3068,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       const coldBaseline = await insightsBaselineFromRollup(req, [], coldSource, signal);
       expect(coldBaseline).not.toBeNull();
       expect(coldSource.ranges.length + coldSource.log.files.length).toBeGreaterThan(0);
+      await flushIdleWrites();
 
       // Simulate full reload: drop in-memory rollup caches and keep only the merged insights-baseline derived entry.
       clearRollupQueryCache();

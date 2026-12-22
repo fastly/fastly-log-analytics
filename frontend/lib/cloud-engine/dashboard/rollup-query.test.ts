@@ -1204,6 +1204,7 @@ describe("queryRollup", () => {
     const {
       clearRollupQueryCache,
       deserializeDecodedRollup,
+      flushIdleWrites,
       serializeDecodedRollup,
     } = await import("./rollup-query");
     const { defineSummarySpec } = await import("./summary-projection");
@@ -1245,6 +1246,8 @@ describe("queryRollup", () => {
     });
     expect(first).not.toBeNull();
     expect(fetchFileCalls).toBe(HOURS.length);
+    expect(writeCalls).toBe(0);
+    await flushIdleWrites();
     expect(writeCalls).toBe(HOURS.length);
 
     const roundTripped = deserializeDecodedRollup(serializeDecodedRollup(first!.rollup), spec);
@@ -1268,6 +1271,43 @@ describe("queryRollup", () => {
     expect(fetchFileCalls).toBe(0);
     expect(second!.rollup.dims.get("city")).toEqual(first!.rollup.dims.get("city"));
     expect(second!.rollup.fields).toEqual(first!.rollup.fields);
+  });
+
+  it("saves decoded rollups only once no query is running, and drops unsaved ones with the cache", async () => {
+    const { clearRollupQueryCache } = await import("./rollup-query");
+    const saved: string[] = [];
+    let release!: () => void;
+    const paused = new Promise<void>((resolve) => (release = resolve));
+    const at = (scope: string, wait?: Promise<void>) => {
+      const base = source(HOURS);
+      return {
+        ...base,
+        cacheScope: scope,
+        fetchFile: async (key: string, sig?: AbortSignal) => (await wait, base.fetchFile(key, sig)),
+        readDerivedFile: async () => null,
+        writeDerivedFile: async (key: string) => void saved.push(`${scope} ${key}`),
+      };
+    };
+    const range = { fromMs: T0, toMs: T0 + 2 * HOUR };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await queryRollup(at("idle-first"), range);
+      const second = queryRollup(at("idle-second", paused), range);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(saved).toEqual([]);
+
+      release();
+      await second;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(saved).toEqual(["idle-first", "idle-second"].flatMap((scope) => HOURS.map((f) => `${scope} ${f.key}`)));
+
+      await queryRollup(at("idle-cleared"), range);
+      clearRollupQueryCache();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(saved).toHaveLength(2 * HOURS.length);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("returns null instead of fabricating zero traffic if a summary-first bundle is missing (404)", async () => {

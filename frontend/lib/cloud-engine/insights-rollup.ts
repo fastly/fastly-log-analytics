@@ -22,6 +22,7 @@ import {
   rollupCacheEpoch,
   rollupGroup,
   serializeDecodedRollup,
+  writeWhenIdle,
   type PrefetchedRollupManifest,
   type Rollup,
   type RollupAgg,
@@ -725,7 +726,7 @@ export async function insightsBaselineFromRollup(
     residual: INSIGHTS_ROLLUP_RESIDUAL,
     manifest,
   });
-  await writeDerivedBaselineRollup(source, start, windowStart, spec, manifest, result);
+  writeWhenIdle(() => writeDerivedBaselineRollup(source, start, windowStart, spec, manifest, result));
   setCachedBaselineRollup(key, result, manifestRevision);
   return result?.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? result : null;
 }
@@ -1794,7 +1795,8 @@ export async function insightsFromRollup(
             }),
     ]);
     if (!persistedBaseline && !emptyBaseline) {
-      await writeDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest, computedBaseline);
+      writeWhenIdle(() =>
+        writeDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest, computedBaseline));
     }
     if (!emptyBaseline) {
       setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision);
