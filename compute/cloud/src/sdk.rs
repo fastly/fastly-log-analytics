@@ -283,10 +283,7 @@ impl FastlyRuntime {
     }
 
     fn kv_core_cache_purge_tag(key: &str) -> Option<String> {
-        let per_key = (key.starts_with("svc:") && key.len() > 4)
-            || (key.starts_with("views:") && key.len() > 6)
-            || key == "bot_sources:config";
-        per_key.then(|| format!("fla-kv-{key}"))
+        crate::shell::kv_core_cache_purge_tag(key)
     }
 
     fn kv_core_cache_put(&self, key: &str, record: Option<&crate::admin::Record>) {
@@ -417,6 +414,7 @@ impl FastlyRuntime {
             .into_iter()
             .chain(coord.as_ref().map(|c| c.last_write_ms).filter(|&ts| ts > 0))
             .max();
+        let has_prefetched_local = prefetched_local.is_some();
         let mut local_slot = prefetched_local;
         let mut read_local_kv = || -> Option<crate::admin::Record> {
             if let Some(prefetched) = local_slot.take() {
@@ -478,7 +476,17 @@ impl FastlyRuntime {
             // Compare the KV REST API response against Compute's local KVStore lookup and pick
             // whichever carries the newer `_kv_written_ms` (or escapes a known dead generation).
             // Reject confirmation if every available candidate is already known to be dead.
-            let local_record = read_local_kv();
+            let local_record = if !has_prefetched_local
+                && crate::shell::can_skip_local_kv_lookup(
+                    expected_ts,
+                    min_expected_ts,
+                    &api_record,
+                    coord.as_ref(),
+                ) {
+                None
+            } else {
+                read_local_kv()
+            };
             if compact {
                 return Ok(Some(crate::admin::transport::confirm_compaction_record_at(
                     api_record,
@@ -1122,6 +1130,15 @@ impl Runtime for FastlyRuntime {
         generation: Option<&str>,
         value: &Value,
     ) -> Result<bool, String> {
+        self.admin_cas_gen(key, generation, value)
+            .map(|(committed, _)| committed)
+    }
+    fn admin_cas_gen(
+        &self,
+        key: &str,
+        generation: Option<&str>,
+        value: &Value,
+    ) -> Result<(bool, Option<String>), String> {
         use fastly::kv_store::{InsertMode, KVStoreError};
         let now = compute_common::runtime::now_ms;
         let coordinated = Self::is_coordinated_kv_key(key);
@@ -1173,7 +1190,7 @@ impl Runtime for FastlyRuntime {
                         state.record_local_commit(timestamp, value);
                         self.kv_coord_put(key, &state);
                     }
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 Err(KVStoreError::ItemPreconditionFailed) => {
                     self.kv_core_cache_invalidate(key);
@@ -1199,9 +1216,13 @@ impl Runtime for FastlyRuntime {
                                     Ok(Some(new_gen)) => {
                                         self.admin_writes.borrow_mut().insert(key.into(), rest_ts);
                                         let mut state = coord.unwrap_or_default();
-                                        state.record_rest_commit(rest_ts, rest_val, new_gen);
+                                        state.record_rest_commit(
+                                            rest_ts,
+                                            rest_val,
+                                            new_gen.clone(),
+                                        );
                                         self.kv_coord_put(key, &state);
-                                        return Ok(true);
+                                        return Ok((true, new_gen));
                                     }
                                     Ok(None) => {}
                                     Err(err) => rest_err = Some(err),
@@ -1247,7 +1268,7 @@ impl Runtime for FastlyRuntime {
                                         "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
                                         "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
                                     }));
-                                    return Ok(true);
+                                    return Ok((true, None));
                                 }
                             }
                             if let Some(err) = rest_err {
@@ -1259,7 +1280,7 @@ impl Runtime for FastlyRuntime {
                             }
                         }
                     }
-                    return Ok(false);
+                    return Ok((false, None));
                 }
                 Err(_) if attempt < 2 => continue,
                 Err(_) => {
@@ -1273,9 +1294,9 @@ impl Runtime for FastlyRuntime {
                             {
                                 self.admin_writes.borrow_mut().insert(key.into(), rest_ts);
                                 let mut state = coord.unwrap_or_default();
-                                state.record_rest_commit(rest_ts, rest_val, new_gen);
+                                state.record_rest_commit(rest_ts, rest_val, new_gen.clone());
                                 self.kv_coord_put(key, &state);
-                                return Ok(true);
+                                return Ok((true, new_gen));
                             }
                         }
                     }
@@ -1343,6 +1364,14 @@ impl Runtime for FastlyRuntime {
         token: &str,
     ) -> Result<Option<crate::admin::Record>, String> {
         self.admin_get_fresh_with_local(key, token, None)
+    }
+    fn admin_get_fresh_with_local(
+        &self,
+        key: &str,
+        token: &str,
+        local: Option<Option<crate::admin::Record>>,
+    ) -> Result<Option<crate::admin::Record>, String> {
+        FastlyRuntime::admin_get_fresh_with_local(self, key, token, local)
     }
     fn admin_api(
         &self,

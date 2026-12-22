@@ -1508,28 +1508,42 @@ fn multi_hour_svc_audit_outbox_drains_across_flushes_without_livelocking_behind(
 }
 
 #[test]
-fn a_closed_outbox_bucket_is_due_once_the_interval_floor_passes_not_only_at_max_age() {
+fn closed_outbox_buckets_wait_for_full_batch_or_max_age_after_interval_floor() {
     let settings = OperationalLogSettings::default();
     let now = 1_000_000 * OUTBOX_BUCKET_S;
     let bucket = now / OUTBOX_BUCKET_S - 3;
-    let outbox = vec![format!(
-        "{}{bucket:010}",
-        crate::telemetry::outbox_stem("svc")
-    )];
+    let key = |offset: u64| {
+        format!(
+            "{}{:010}",
+            crate::telemetry::outbox_stem("svc"),
+            bucket - offset
+        )
+    };
     let cursor = Cursor {
         last_flush_s: now - u64::from(settings.flush_min_interval_s),
         ..Cursor::default()
     };
-    let due = check_due(&cursor, &outbox, "svc", now, &settings, false);
+    let one = vec![key(0)];
     assert!(
-        due.due,
-        "a closed bucket cannot gain rows, so it must not wait for flush_max_age_s"
+        !check_due(&cursor, &one, "svc", now, &settings, false).due,
+        "a single fresh closed bucket must wait for MAX_OUTBOX_BATCH or flush_max_age_s"
     );
+    let full: Vec<String> = (0..MAX_OUTBOX_BATCH as u64).map(key).collect();
+    assert!(
+        check_due(&cursor, &full, "svc", now, &settings, false).due,
+        "a full MAX_OUTBOX_BATCH of closed buckets is due once the interval floor passes"
+    );
+    let aged_bucket = (now - u64::from(settings.flush_max_age_s)) / OUTBOX_BUCKET_S;
+    let aged = vec![format!(
+        "{}{aged_bucket:010}",
+        crate::telemetry::outbox_stem("svc")
+    )];
+    assert!(check_due(&cursor, &aged, "svc", now, &settings, false).due);
     let recent = Cursor {
         last_flush_s: now - 1,
         ..Cursor::default()
     };
-    assert!(!check_due(&recent, &outbox, "svc", now, &settings, false).due);
+    assert!(!check_due(&recent, &full, "svc", now, &settings, false).due);
     assert!(!check_due(&cursor, &[], "svc", now, &settings, false).due);
 }
 
@@ -4224,6 +4238,48 @@ fn floor_gate_skips_scan_outbox_list_and_cas_when_caught_up() {
     assert_eq!(report.next_due_at, Some(NOW_S + 180));
     // Only the 2 initial reads (`cursor`, `manifest`), no outbox listing, no lease, no CAS.
     assert_eq!(rt.calls.get() - before_calls, 2);
+}
+
+#[test]
+fn floor_gate_ignores_unclosed_purge_due_hour_and_opens_when_hour_closes() {
+    let open_hour = NOW_MIN / 60;
+    let rt = Rt::new();
+    rt.put_kv(
+        &cursor_key(SID),
+        json!({
+            "scan_min": NOW_MIN - 2,
+            "cache_min": NOW_MIN - 2,
+            "last_flush_s": NOW_S - 60,
+            "purge_due": [["api_telemetry", open_hour, SID]],
+        }),
+    );
+    let before = rt.calls.get();
+    let report = run(&rt, false);
+    assert_eq!(report.status, FlushStatus::NotDue);
+    assert_eq!(report.lookups, 0);
+    assert_eq!(rt.cache_ops.get(), 0);
+    assert_eq!(rt.calls.get() - before, 2);
+    assert_eq!(report.next_due_at, Some(NOW_S + 180));
+
+    let closed_hour = NOW_MIN / 60 - 1;
+    let rt2 = Rt::new();
+    rt2.put_kv(
+        &cursor_key(SID),
+        json!({
+            "scan_min": NOW_MIN - 2,
+            "cache_min": NOW_MIN - 2,
+            "last_flush_s": NOW_S - 60,
+            "purge_due": [["api_telemetry", closed_hour, SID]],
+        }),
+    );
+    let before2 = rt2.calls.get();
+    let report2 = run(&rt2, false);
+    assert_eq!(report2.status, FlushStatus::NotDue);
+    assert!(rt2.calls.get() - before2 > 2);
+    assert_eq!(
+        *rt2.purges.borrow(),
+        vec![format!("fla-log-api_telemetry-{SID}-h{closed_hour}")]
+    );
 }
 
 #[test]

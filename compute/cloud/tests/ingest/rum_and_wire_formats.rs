@@ -2983,6 +2983,32 @@ mod request_compaction {
     }
 
     #[test]
+    fn idle_request_compact_wakes_for_young_open_hour_windows() {
+        let fake = Fake::new(NOW);
+        fake.vcpu_step.set(0);
+        odd_window(&fake, NOW, &[vec![0u8; 16]]);
+        odd_window(&fake, NOW + 60, &[vec![1u8; 16]]);
+        fake.kv
+            .borrow_mut()
+            .get_mut(ingest::WATERMARK_KEY)
+            .unwrap()
+            .1["catalog"]["compaction_due"] = json!(false);
+        fake.kv
+            .borrow_mut()
+            .get_mut(ingest::WATERMARK_KEY)
+            .unwrap()
+            .1["catalog"]["next_compaction_check"] = json!(0);
+        fake.now.set((NOW as u64) + 70);
+        let report = run(&fake, TARGET);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.compacts, 0);
+        assert_eq!(
+            report.next_check_at,
+            Some((NOW as u64) + 60 + compaction::REQUEST_MIN_AGE_S)
+        );
+    }
+
+    #[test]
     fn a_missing_upload_restarts_from_committed_sources_without_losing_rows() {
         for final_part in [false, true] {
             let fake = Fake::new(NOW);
@@ -3998,6 +4024,54 @@ mod request_compaction {
             json!({"request_compact": true, "rum_compact": false})
         );
         assert!(empty["ran"].is_null());
+    }
+
+    #[test]
+    fn idle_request_compact_sets_bounded_backoff_and_wakes_on_new_ingest() {
+        let fake = Fake::new(NOW);
+        compaction_service(&fake);
+        let wm_value = json!({
+            "catalog": {
+                "version": ingest::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": (NOW as u64).saturating_sub(10),
+            }
+        });
+        fake.kv
+            .borrow_mut()
+            .insert(ingest::WATERMARK_KEY.into(), (1, wm_value.clone()));
+        run_tick(&fake);
+        assert_eq!(fake.kv.borrow()[ingest::WATERMARK_KEY], (1, wm_value));
+        assert_eq!(
+            fake.kv.borrow()["cron:state"].1["jobs"]["compact"]["next_check_at"],
+            json!((NOW as u64) + compaction::REQUEST_IDLE_CHECK_S)
+        );
+        let compact_runs = |fake: &Fake| {
+            fake.stage_runs
+                .borrow()
+                .iter()
+                .filter(|r| r.get("compact_pending").is_some())
+                .count()
+        };
+        let before = compact_runs(&fake);
+        fake.now
+            .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
+        run_tick(&fake);
+        assert_eq!(
+            compact_runs(&fake),
+            before,
+            "idle request compaction must stay backed off past COMPACT_INTERVAL_S"
+        );
+
+        fake.now
+            .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
+        put_raw(&fake, NOW, "fresh", &[line(NOW, "a")]);
+        run_tick(&fake);
+        assert!(
+            fake.kv.borrow()["cron:state"].1["jobs"]["compact"]["next_check_at"].is_null(),
+            "new ingest must clear jobs.compact.next_check_at"
+        );
     }
 
     #[test]
@@ -5449,6 +5523,54 @@ mod rum_compaction {
             .find(|row| row["cron_kind"] == "rum_compact")
             .unwrap_or_else(|| panic!("{rows:?}"));
         assert_eq!(row["parquet_files_written"], 2, "{row}");
+    }
+
+    #[test]
+    fn request_compact_backlog_defers_rum_due_reads_for_at_most_60s() {
+        let fake = Fake::new(NOW);
+        compaction_service(&fake, true);
+        run_tick(&fake);
+        fake.now
+            .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
+        request_compaction::seed(&fake, 230);
+        let rum_wm = ingest::watermark_key(ingest::rum::STREAM);
+        let rum_reads = |fake: &Fake| {
+            fake.kv_reads
+                .borrow()
+                .iter()
+                .filter(|k| {
+                    k.as_str() == rum_wm || compaction::RUM_STATE_KEYS.contains(&k.as_str())
+                })
+                .count()
+        };
+
+        fake.kv_reads.borrow_mut().clear();
+        let first = request_compaction::stage_turn(&fake, 0, true);
+        assert_eq!(first["compact_pending"], true, "{first}");
+        assert_eq!(rum_reads(&fake), 3);
+
+        fake.now
+            .set(fake.now.get() + admin::schedule::COMPACT_CATCHUP_S);
+        fake.kv_reads.borrow_mut().clear();
+        let second = request_compaction::stage_turn(&fake, 0, true);
+        assert_eq!(second["compact_pending"], true, "{second}");
+        assert_eq!(
+            rum_reads(&fake),
+            0,
+            "active request backlog must defer redundant rum_compact_due KV reads"
+        );
+
+        fake.now.set(
+            fake.now.get() + admin::schedule::COMPACT_INTERVAL_S
+                - admin::schedule::COMPACT_CATCHUP_S,
+        );
+        fake.kv_reads.borrow_mut().clear();
+        let _third = request_compaction::stage_turn(&fake, 0, true);
+        assert_eq!(
+            rum_reads(&fake),
+            3,
+            "rum_compact_due must re-check once COMPACT_INTERVAL_S elapses"
+        );
     }
 
     #[test]

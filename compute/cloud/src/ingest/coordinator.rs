@@ -1493,6 +1493,8 @@ fn rum_receipts(root: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
+const KNOWN_RAW_KEYS_PAGE: u32 = 1000;
+
 fn known_raw_keys<R: Runtime>(runtime: &R) -> Result<BTreeSet<String>, String> {
     let mut known = BTreeSet::new();
     // Both prefixes share the colon-truncated `ingest` KV list stem; scan once and filter.
@@ -1501,7 +1503,7 @@ fn known_raw_keys<R: Runtime>(runtime: &R) -> Result<BTreeSet<String>, String> {
         if crate::shell::kv_ops_remaining(runtime) <= 4 {
             break;
         }
-        let page = runtime.kv_list("ingest:", cursor.as_deref(), 50)?;
+        let page = runtime.kv_list("ingest:", cursor.as_deref(), KNOWN_RAW_KEYS_PAGE)?;
         for key in &page.keys {
             if !key.starts_with(DELETEQ_PREFIX) && !key.starts_with(super::QUARANTINE_PREFIX) {
                 continue;

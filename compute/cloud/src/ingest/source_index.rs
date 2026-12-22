@@ -213,17 +213,28 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
             Ok(generation == input.base_generation.as_ref()
                 && root_identity(&root)? == input.base_identity)
         };
-        if !matches_base(&current)? && runtime.admin_remaining_calls() > 2 {
-            if let Ok(Some(token)) = runtime.secret("fastly_token") {
-                if !token.is_empty() {
-                    if let Ok(fresh) = runtime.admin_get_fresh(super::WATERMARK_KEY, &token) {
-                        current = fresh;
+        if !matches_base(&current)? {
+            let mut refreshed = None;
+            if runtime.admin_remaining_calls() > 2 {
+                if let Ok(Some(token)) = runtime.secret("fastly_token") {
+                    if !token.is_empty() {
+                        if let Ok(fresh) = runtime.admin_get_fresh_with_local(
+                            super::WATERMARK_KEY,
+                            &token,
+                            Some(current),
+                        ) {
+                            refreshed = Some(fresh);
+                        }
                     }
                 }
             }
-        }
-        if !matches_base(&current)? {
-            return Err(SourceIndexError::BaseMismatch);
+            let Some(fresh) = refreshed else {
+                return Err(SourceIndexError::BaseMismatch);
+            };
+            current = fresh;
+            if !matches_base(&current)? {
+                return Err(SourceIndexError::BaseMismatch);
+            }
         }
         let root = current
             .as_ref()
@@ -599,5 +610,143 @@ mod tests {
             SourceIndexError::from("source_index_capacity").to_string(),
             "source_index_capacity"
         );
+    }
+
+    #[test]
+    fn worker_reuses_initial_watermark_in_fresh_with_local_on_base_mismatch() {
+        use crate::{admin::Record, http, setup::SetupStores, shell::Runtime};
+        use serde_json::{json, Value};
+        use std::cell::RefCell;
+
+        type FreshWithLocalCall = (String, String, Option<Option<(String, Value)>>);
+
+        struct FakeRuntime {
+            watermark: Option<Record>,
+            fresh_result: Result<Option<Record>, String>,
+            fresh_calls: RefCell<Vec<String>>,
+            fresh_with_local_calls: RefCell<Vec<FreshWithLocalCall>>,
+        }
+        impl SetupStores for FakeRuntime {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for FakeRuntime {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "fastly_token").then(|| "tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                0
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                unreachable!()
+            }
+            fn versions(&self) -> Result<Value, String> {
+                unreachable!()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                10
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == crate::ingest::WATERMARK_KEY {
+                    Ok(self.watermark.clone())
+                } else {
+                    Ok(None)
+                }
+            }
+            fn admin_get_fresh(&self, key: &str, _: &str) -> Result<Option<Record>, String> {
+                self.fresh_calls.borrow_mut().push(key.to_owned());
+                panic!("source_index worker must call admin_get_fresh_with_local");
+            }
+            fn admin_get_fresh_with_local(
+                &self,
+                key: &str,
+                token: &str,
+                local: Option<Option<Record>>,
+            ) -> Result<Option<Record>, String> {
+                self.fresh_with_local_calls.borrow_mut().push((
+                    key.to_owned(),
+                    token.to_owned(),
+                    local.map(|opt| opt.map(|r| (r.generation, r.value))),
+                ));
+                self.fresh_result.clone()
+            }
+        }
+
+        let stale = Record {
+            generation: "1".into(),
+            value: json!({"v": 1}),
+        };
+        let target = Record {
+            generation: "2".into(),
+            value: json!({"v": 2}),
+        };
+        let body = serde_json::to_vec(&json!({
+            "maintenance": "source_index",
+            "service_id": "svc1",
+            "region": "us-east-1",
+            "bucket": "fos-abcdefghijklmnopqrst12-logs",
+            "prefix": "",
+            "plan_id": "0123456789ab",
+            "attempt": 1,
+            "base_generation": "2",
+            "base_identity": super::root_identity(&target.value).unwrap(),
+            "root": null,
+            "keys": ["raw/request/2026-12-20/00/00/a.zst"],
+            "stop_ms": 1_000,
+        }))
+        .unwrap();
+        let req = http::Request {
+            body,
+            ..Default::default()
+        };
+
+        for (fresh_result, expected_reason) in [
+            (Ok(Some(stale.clone())), Some("source_index_base_mismatch")),
+            (Ok(Some(target)), None),
+            (
+                Err("network_error".to_owned()),
+                Some("source_index_base_mismatch"),
+            ),
+        ] {
+            let rt = FakeRuntime {
+                watermark: Some(stale.clone()),
+                fresh_result,
+                fresh_calls: Default::default(),
+                fresh_with_local_calls: Default::default(),
+            };
+            let response = super::handle_authorized_worker(&rt, &req, std::time::Instant::now());
+            assert_eq!(response.status, 200);
+            let reply: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(reply["status"], "stale");
+            assert_eq!(reply["noop_reason"].as_str(), expected_reason);
+            assert!(rt.fresh_calls.borrow().is_empty());
+            assert_eq!(
+                *rt.fresh_with_local_calls.borrow(),
+                vec![(
+                    crate::ingest::WATERMARK_KEY.to_owned(),
+                    "tok".to_owned(),
+                    Some(Some((stale.generation.clone(), stale.value.clone()))),
+                )]
+            );
+        }
     }
 }

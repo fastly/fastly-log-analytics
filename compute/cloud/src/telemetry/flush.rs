@@ -488,9 +488,9 @@ fn check_due(
         || now.saturating_sub(cursor.last_flush_s) >= settings.flush_min_interval_s.into();
     let aged = oldest_s
         .is_some_and(|oldest| now.saturating_sub(oldest) >= u64::from(settings.flush_max_age_s));
-    // `outbox` holds closed bucket keys, each carrying up to minutes of rows that can no longer
-    // grow, so counting them against `flush_max_rows` would hold them until `flush_max_age_s`.
-    let closed_outbox = !outbox.is_empty();
+    // Wait for a full `MAX_OUTBOX_BATCH` of closed buckets (or `flush_max_age_s`) so a single
+    // `cron_runs` row written by a flush does not trigger another flush every `flush_min_interval_s`.
+    let closed_outbox = outbox.len() >= MAX_OUTBOX_BATCH;
     Due {
         due: floor_passed
             && (cursor.behind || closed_outbox || rows >= settings.flush_max_rows.into() || aged),
@@ -2313,20 +2313,25 @@ pub fn log_flush_reserving(
     let fresh = cursor_record.is_none();
 
     let dev_telemetry = super::effective_dev_telemetry(runtime);
+    // Keep scan sleep within one Core Cache scan budget (~46 ops after caller and reserve):
+    // 3 kinds × 4 shards = 12 ops/min (3 min in dev); 1 kind × 4 shards = 4 ops/min (10 min in prod).
     let max_scan_sleep_s = if dev_telemetry {
         180u64
     } else {
-        u64::from(settings.flush_min_interval_s)
+        u64::from(settings.flush_min_interval_s).min(600)
     };
-    let floor_scan_max_lag = if dev_telemetry { 2u64 } else { 10u64 };
+    let floor_scan_max_lag = if dev_telemetry { 2u64 } else { 9u64 };
     let closed_end = (now / 60).saturating_sub(2);
+    let has_ready_purge = cursor.purge_due.iter().any(|(_, hour, _)| {
+        hour.saturating_mul(60).saturating_add(59) <= closed_end.max(cursor.cache_min)
+    });
     let floor_at = cursor
         .last_flush_s
         .saturating_add(u64::from(settings.flush_min_interval_s));
     if !manual
         && !cursor.behind
         && !fresh
-        && cursor.purge_due.is_empty()
+        && !has_ready_purge
         && now < floor_at
         && closed_end.saturating_sub(cursor.scan_min) <= floor_scan_max_lag
     {
@@ -2375,7 +2380,7 @@ pub fn log_flush_reserving(
         let mut without_scan = cursor.clone();
         without_scan.scan_min = stored.scan_min;
         without_scan.cache_min = stored.cache_min;
-        let max_scan_lag = if dev_telemetry { 4u64 } else { 8u64 };
+        let max_scan_lag = if dev_telemetry { 4u64 } else { 12u64 };
         let scan_only_advance = !fresh
             && purged == 0
             && matches!(scanned.stop, ScanStop::Done)
