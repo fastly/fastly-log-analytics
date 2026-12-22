@@ -34,7 +34,7 @@ Maintenance originally ran at the end of the clock tick on whatever calls ingest
      2. `log_compact` ([log-compact.md](log-compact.md))
      3. `delete_history` ([delete-history.md](delete-history.md))
      4. `storage_reconcile` ([storage-reconcile.md](storage-reconcile.md))
-     5. `summary_bundle` ([summary-bundle.md](summary-bundle.md)) — folds `request`, `cmcd_summary`, and `rum` bundles across up to `MAX_BUNDLE_WORKER_PASSES` (6)
+     5. `summary_bundle` ([summary-bundle.md](summary-bundle.md)) — folds `request`, `cmcd_summary`, and `rum` bundles in its own pass plus up to `MAX_BUNDLE_WORKER_PASSES` (9)
      6. `request_compact`: always skipped here; request and RUM compaction run in their own `compact_only: true` worker execution ([compaction.md](compaction.md)).
      7. `delete_data` ([delete-data.md](delete-data.md))
      8. `ngwaf_bots` ([ngwaf-bots.md](ngwaf-bots.md))
