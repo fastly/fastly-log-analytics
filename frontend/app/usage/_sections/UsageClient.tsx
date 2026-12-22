@@ -156,7 +156,7 @@ export function UsagePageContent({
   // The Cost Estimator lives below the fold; defer /api/usage/prefill until it nears
   // the viewport so initial /usage loads avoid a second compute-billing call and a 7-day
   // cron_runs scan.
-  const { data: prefillFull, isLoading: loadingPrefillFull, isError: prefillFullFailed } = useQuery({
+  const { data: prefillFull, isError: prefillFullFailed } = useQuery({
     queryKey: queryKeys.usage.prefillFull(activeServiceId),
     queryFn: async ({ signal }) => {
       return unwrapClient(client.GET('/api/usage/prefill', { signal, headers: serviceHeaders }))
@@ -383,7 +383,9 @@ export function UsagePageContent({
     : scorerQuery.isError ? { source: 'unavailable', scope: 'scorer', reason: 'request_failed' }
     : scorerQuery.data
   const rateSettings = cloudPrefill?.rates ?? prefill
-  const pendingEstimate = estimatorVisible && (loadingPrefillFull || (!useCloudEstimator && !scorerUsage && (loadingCompute || scorerQuery.isLoading)))
+  const pendingEstimate =
+    (!prefillFull && !prefillFullFailed) ||
+    (!useCloudEstimator && !scorerUsage && (loadingCompute || scorerQuery.isLoading || !estimatorVisible))
   const loadingPrefill = !prefillRates && !prefillFull
   const estimatedBytesPerLine = prefillFullWire?.estimated_bytes_per_line ?? prefillRatesWire?.estimated_bytes_per_line ?? null
 
@@ -534,7 +536,9 @@ export function UsagePageContent({
             <>
               <div className="min-h-[16px]">
                 {pendingEstimate && (
-                  <p className="text-xs text-muted-foreground" role="status">Loading current service data...</p>
+                  <p className="text-xs text-muted-foreground" role="status">
+                    {estimatorVisible ? 'Loading current service data...' : 'Scroll here to load current service data.'}
+                  </p>
                 )}
               </div>
               {useCloudEstimator ? (

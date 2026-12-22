@@ -570,7 +570,8 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
         return undefined
       })
       renderWithQuery(<UsagePage />, { queryClient })
-      expect(await screen.findByText('Compute (app + worker)')).toBeInTheDocument()
+      expect(await screen.findByText('Scroll here to load current service data.')).toBeInTheDocument()
+      expect(screen.queryByText('Total Estimated Monthly Cost')).not.toBeInTheDocument()
       expect(mockGet).not.toHaveBeenCalledWith('/api/usage/prefill', expect.anything())
       expect(mockGet).not.toHaveBeenCalledWith('/api/services/{service_id}/log-fields', expect.anything())
       expect(mockGet).not.toHaveBeenCalledWith('/api/log-fields/catalog', expect.anything())
