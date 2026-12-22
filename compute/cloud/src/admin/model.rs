@@ -431,6 +431,13 @@ pub struct CronState {
     /// Unix seconds until which idle maintenance ticks may not clear `delete_history_active`.
     #[serde(default)]
     pub delete_history_hold_until: u64,
+    /// Earliest Unix second at which `storage_reconcile` should next read `storage:reconcile`
+    /// (`0` means unknown or in progress).
+    #[serde(default)]
+    pub reconcile_next_at: u64,
+    /// Unix seconds until which idle maintenance ticks may not raise `reconcile_next_at`.
+    #[serde(default)]
+    pub reconcile_hold_until: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

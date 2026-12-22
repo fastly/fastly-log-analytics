@@ -964,7 +964,39 @@ fn mark_backfill_active(runtime: &impl Runtime, now: u64) -> Result<(), String> 
     Err("cron_state_conflict".into())
 }
 
+fn mark_reconcile_requested(runtime: &impl Runtime, now: u64) -> Result<(), String> {
+    let hold_until = now.saturating_add(super::RECONCILE_HOLD_S);
+    for _ in 0..3 {
+        let record = runtime.admin_get("cron:state")?;
+        let (generation, mut state) = match record {
+            Some(record) => (
+                Some(record.generation),
+                if record.value.is_object() {
+                    record.value
+                } else {
+                    serde_json::to_value(super::model::CronState::default())
+                        .unwrap_or_else(|_| json!({}))
+                },
+            ),
+            None => (
+                None,
+                serde_json::to_value(super::model::CronState::default())
+                    .unwrap_or_else(|_| json!({})),
+            ),
+        };
+        state["reconcile_next_at"] = Value::from(0);
+        state["reconcile_hold_until"] = Value::from(hold_until);
+        if runtime.admin_cas("cron:state", generation.as_deref(), &state)? {
+            return Ok(());
+        }
+    }
+    Err("cron_state_conflict".into())
+}
+
 fn reconcile(runtime: &impl Runtime, actor: &str) -> Outcome {
+    if let Err(error) = mark_reconcile_requested(runtime, runtime.now()) {
+        return fail(503, &error);
+    }
     match retention::request_storage_reconcile(runtime, actor) {
         Ok(started) => done(
             json!({"started": started}),
@@ -1023,6 +1055,8 @@ pub(super) struct MaintOutcome {
     /// Whether `delete_history` saw an unfinished job (`Some(true)`), none (`Some(false)`), or
     /// was skipped/unobserved (`None`).
     pub(super) delete_history_active: Option<bool>,
+    /// Earliest Unix second at which `storage_reconcile` should next read `storage:reconcile`.
+    pub(super) reconcile_next_at: Option<u64>,
     /// True only when all maintenance stages were actually checked without hitting budget stops.
     pub(super) idle: bool,
 }
@@ -1052,6 +1086,7 @@ pub(super) fn maintenance_stage(
     settings: &OperationalLogSettings,
     start: usize,
     allow_history: bool,
+    allow_reconcile: bool,
 ) -> MaintOutcome {
     let buffer = LogBuffer::new(&tick.service.service_id, &format!("{}-maint", tick.run_id));
     let store = Store {
@@ -1071,6 +1106,7 @@ pub(super) fn maintenance_stage(
         delete_pending: false,
         bundle_pending: None,
         delete_history_active: None,
+        reconcile_next_at: None,
         idle: false,
     };
     let fencing = reset::fencing(tick.service);
@@ -1109,7 +1145,15 @@ pub(super) fn maintenance_stage(
                     row
                 }
             }
-            3 => reconcile_stage(&store),
+            3 => {
+                if !allow_reconcile {
+                    None
+                } else {
+                    let (row, next_at) = reconcile_stage(&store);
+                    outcome.reconcile_next_at = next_at;
+                    row
+                }
+            }
             4 => bundle_stage(&store, &buffer, &mut outcome.worker_executions_metrics),
             6 => reset::reset_stage(&store),
             7 => ngwaf_bots_stage(&store),
@@ -2642,11 +2686,11 @@ fn history_stage<R: Runtime>(
     (Some(row), Some(active))
 }
 
-fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {
+fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> (Option<StageRow>, Option<u64>) {
     let runtime = store.runtime;
     caller(runtime, "cron:storage_reconcile");
     if !enough(runtime, RECONCILE_CALLS) {
-        return None;
+        return (None, None);
     }
     let began = Instant::now();
     let span = VcpuSpan::start(runtime);
@@ -2654,8 +2698,8 @@ fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {
     let mut row = StageRow::new("storage_reconcile", runtime.now());
     // Usage needs a recent complete inventory snapshot for live storage; one is taken on its own
     // every `RECONCILE_INTERVAL_S` (the retention sweep's 6 hours).
-    match retention::scheduled_storage_reconcile_step(store, TAIL) {
-        Ok(Some(report)) => {
+    let next_at = match retention::scheduled_storage_reconcile_step_checked(store, TAIL) {
+        Ok((Some(report), next_at)) => {
             if let Some(snapshot) = report.snapshot {
                 row.outcome = "done";
                 row.details = Some(snapshot);
@@ -2663,19 +2707,22 @@ fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {
                 row.outcome = "partial";
                 row.more_pending = true;
             }
+            next_at
         }
-        Ok(None) => return None,
+        Ok((None, next_at)) => return (None, next_at),
         Err(retention::StorageReconcileError::Conflict) => {
             row.outcome = "busy";
             row.more_pending = true;
+            Some(0)
         }
         Err(error) => {
             row.outcome = "error";
             row.error = Some(error.to_string());
+            Some(0)
         }
-    }
+    };
     finish_row(runtime, &mut row, before, began, &span);
-    Some(row)
+    (Some(row), next_at)
 }
 
 fn ngwaf_bots_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {

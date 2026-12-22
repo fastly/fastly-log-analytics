@@ -1431,14 +1431,24 @@ pub fn scheduled_storage_reconcile_step<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
 ) -> Result<Option<ReconcileReport>, StorageReconcileError> {
+    scheduled_storage_reconcile_step_checked(store, reserve).map(|(report, _)| report)
+}
+
+/// Like [`scheduled_storage_reconcile_step`], also returning the next Unix second to check
+/// `storage:reconcile` (`0` while a reconcile is running, or `completed_at + RECONCILE_INTERVAL_S`).
+pub fn scheduled_storage_reconcile_step_checked<R: Runtime>(
+    store: &Store<'_, R>,
+    reserve: u32,
+) -> Result<(Option<ReconcileReport>, Option<u64>), StorageReconcileError> {
     let runtime = store.runtime;
     let record = runtime.admin_get(RECONCILE_KEY)?;
     let (state, generation, fresh_snapshot) = match record.as_ref().map(|r| completed_at(&r.value))
     {
         None => (new_reconcile_state(runtime, "system:schedule"), None, true),
         Some(Some(at)) => {
-            if runtime.now().saturating_sub(at) < RECONCILE_INTERVAL_S {
-                return Ok(None);
+            let next_at = at.saturating_add(RECONCILE_INTERVAL_S);
+            if runtime.now() < next_at {
+                return Ok((None, Some(next_at)));
             }
             (
                 new_reconcile_state(runtime, "system:schedule"),
@@ -1453,7 +1463,14 @@ pub fn scheduled_storage_reconcile_step<R: Runtime>(
             (state, Some(record.generation), false)
         }
     };
-    storage_reconcile_step_state(store, reserve, state, generation, fresh_snapshot)
+    let report = storage_reconcile_step_state(store, reserve, state, generation, fresh_snapshot)?;
+    let next_at = report.as_ref().map(|r| {
+        r.snapshot
+            .as_ref()
+            .and_then(|s| s["completed_at"].as_u64())
+            .map_or(0, |at| at.saturating_add(RECONCILE_INTERVAL_S))
+    });
+    Ok((report, next_at))
 }
 
 /// Advances a requested reconcile by as many LIST pages as the budget allows. Resumed and

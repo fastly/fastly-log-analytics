@@ -2911,6 +2911,7 @@ pub fn active_service(runtime: &impl Runtime) -> Result<Option<Service>, String>
 
 const BACKFILL_HOLD_S: u64 = 300;
 const HISTORY_HOLD_S: u64 = 300;
+const RECONCILE_HOLD_S: u64 = 300;
 
 fn apply_observed_backfill(
     state: &mut CronState,
@@ -2939,6 +2940,22 @@ fn apply_observed_delete_history(
         Some(false) if !conflict && now >= state.delete_history_hold_until => {
             state.delete_history_active = Some(false);
             state.delete_history_hold_until = 0;
+        }
+        _ => {}
+    }
+}
+
+fn apply_observed_reconcile_next_at(
+    state: &mut CronState,
+    observed: Option<u64>,
+    now: u64,
+    conflict: bool,
+) {
+    match observed {
+        Some(0) => state.reconcile_next_at = 0,
+        Some(next_at) if !conflict && now >= state.reconcile_hold_until => {
+            state.reconcile_next_at = next_at;
+            state.reconcile_hold_until = 0;
         }
         _ => {}
     }
@@ -3964,6 +3981,7 @@ fn dispatch(
     let mut maint_reply: Option<Option<usize>> = None;
     let mut maint_bundle_pending: Option<bool> = None;
     let mut observed_delete_history_active: Option<bool> = None;
+    let mut observed_reconcile_next_at: Option<u64> = None;
     let mut maint_idle = false;
     let mut delete_pending = false;
     let maint_start = cron_state.maint_next % logs::MAINT_STAGES.len();
@@ -3989,6 +4007,8 @@ fn dispatch(
             compact_only: false,
             allow_history: cron_state.delete_history_active != Some(false)
                 || now < cron_state.delete_history_hold_until,
+            allow_reconcile: now >= cron_state.reconcile_next_at
+                || now < cron_state.reconcile_hold_until,
         })
         .ok()
     })
@@ -4006,6 +4026,7 @@ fn dispatch(
                 start: 0,
                 compact_only: true,
                 allow_history: false,
+                allow_reconcile: false,
             })
             .ok()
         })
@@ -4031,6 +4052,7 @@ fn dispatch(
             stage::reply_delete_pending(reply),
             stage::reply_bundle_pending(reply),
             stage::reply_delete_history_active(reply),
+            stage::reply_reconcile_next_at(reply),
             stage::reply_maint_idle(reply),
         ))
     };
@@ -4249,12 +4271,20 @@ fn dispatch(
                 inline_queues.push(pq);
             }
             // The stage worker may have run even when the ingest step failed.
-            if let Some((next, rows, pending, bundle_pending, history_active, idle_flag)) =
-                answered(&report.extra_results)
+            if let Some((
+                next,
+                rows,
+                pending,
+                bundle_pending,
+                history_active,
+                reconcile_next_at,
+                idle_flag,
+            )) = answered(&report.extra_results)
             {
                 maint_reply = Some(Some(next));
                 maint_bundle_pending = bundle_pending;
                 observed_delete_history_active = history_active;
+                observed_reconcile_next_at = reconcile_next_at;
                 maint_idle = idle_flag;
                 stage_rows = rows;
                 delete_pending = pending;
@@ -4340,12 +4370,20 @@ fn dispatch(
             observe_extras(&replies);
             compact_answered(&replies);
             backend_requests_used += extras.len() as u32;
-            if let Some((next, rows, pending, bundle_pending, history_active, idle_flag)) =
-                answered(&replies)
+            if let Some((
+                next,
+                rows,
+                pending,
+                bundle_pending,
+                history_active,
+                reconcile_next_at,
+                idle_flag,
+            )) = answered(&replies)
             {
                 maint_reply = Some(Some(next));
                 maint_bundle_pending = bundle_pending;
                 observed_delete_history_active = history_active;
+                observed_reconcile_next_at = reconcile_next_at;
                 maint_idle = idle_flag;
                 stage_rows = rows;
                 delete_pending = pending;
@@ -4378,12 +4416,20 @@ fn dispatch(
         if let Some((stage, reply)) = rum_stage {
             if let Some(replies) = reply {
                 compact_answered(&replies);
-                if let Some((next, rows, pending, bundle_pending, history_active, idle_flag)) =
-                    answered(&replies)
+                if let Some((
+                    next,
+                    rows,
+                    pending,
+                    bundle_pending,
+                    history_active,
+                    reconcile_next_at,
+                    idle_flag,
+                )) = answered(&replies)
                 {
                     maint_reply = Some(Some(next));
                     maint_bundle_pending = bundle_pending;
                     observed_delete_history_active = history_active;
+                    observed_reconcile_next_at = reconcile_next_at;
                     maint_idle = idle_flag;
                     stage_rows = rows;
                     delete_pending = pending;
@@ -4832,6 +4878,7 @@ fn dispatch(
             }
             apply_observed_backfill(state, observed_backfill_active, now, conflict);
             apply_observed_delete_history(state, observed_delete_history_active, now, conflict);
+            apply_observed_reconcile_next_at(state, observed_reconcile_next_at, now, conflict);
             if converted_raw_files > 0 {
                 state.last_ingest_at = Some(now);
                 state.last_ingest_service_id = Some(svc.service_id.clone());
@@ -5542,6 +5589,33 @@ mod audit_outbox_tests {
         assert_eq!(hstate.delete_history_hold_until, 0);
         apply_observed_delete_history(&mut hstate, Some(true), now, true);
         assert_eq!(hstate.delete_history_active, Some(true));
+
+        let mut rstate = CronState {
+            reconcile_next_at: 0,
+            reconcile_hold_until: now + RECONCILE_HOLD_S,
+            ..Default::default()
+        };
+        apply_observed_reconcile_next_at(&mut rstate, None, now, false);
+        assert_eq!(rstate.reconcile_next_at, 0);
+        apply_observed_reconcile_next_at(&mut rstate, Some(now + 21_600), now, false);
+        assert_eq!(rstate.reconcile_next_at, 0);
+        apply_observed_reconcile_next_at(
+            &mut rstate,
+            Some(now + 21_600),
+            now + RECONCILE_HOLD_S,
+            true,
+        );
+        assert_eq!(rstate.reconcile_next_at, 0);
+        apply_observed_reconcile_next_at(
+            &mut rstate,
+            Some(now + 21_600),
+            now + RECONCILE_HOLD_S,
+            false,
+        );
+        assert_eq!(rstate.reconcile_next_at, now + 21_600);
+        assert_eq!(rstate.reconcile_hold_until, 0);
+        apply_observed_reconcile_next_at(&mut rstate, Some(0), now, true);
+        assert_eq!(rstate.reconcile_next_at, 0);
     }
 
     #[test]

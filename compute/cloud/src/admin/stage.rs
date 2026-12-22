@@ -43,6 +43,9 @@ pub struct StageRequest {
     /// Whether `delete_history` should read `logs:delete_history` during this maintenance run.
     #[serde(default = "default_true")]
     pub allow_history: bool,
+    /// Whether `storage_reconcile` should read `storage:reconcile` during this maintenance run.
+    #[serde(default = "default_true")]
+    pub allow_reconcile: bool,
 }
 
 fn valid(request: &StageRequest) -> bool {
@@ -100,6 +103,11 @@ pub fn reply_bundle_pending(reply: &Value) -> Option<bool> {
 /// or did not read `logs:delete_history` (`None`).
 pub fn reply_delete_history_active(reply: &Value) -> Option<bool> {
     reply["delete_history_active"].as_bool()
+}
+
+/// Earliest Unix second at which `storage_reconcile` should next read `storage:reconcile`.
+pub fn reply_reconcile_next_at(reply: &Value) -> Option<u64> {
+    reply["reconcile_next_at"].as_u64()
 }
 
 /// The FOS usage and API rows a stage reply carries back for the tick to write.
@@ -183,8 +191,14 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         }));
     }
     let settings = telemetry::api::operational_settings(runtime);
-    let outcome =
-        logs::maintenance_stage(runtime, &tick, &settings, body.start, body.allow_history);
+    let outcome = logs::maintenance_stage(
+        runtime,
+        &tick,
+        &settings,
+        body.start,
+        body.allow_history,
+        body.allow_reconcile,
+    );
     let maint_idle = outcome.idle;
     reply(json!({
         "status": "ok",
@@ -193,6 +207,7 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         "delete_pending": outcome.delete_pending,
         "bundle_pending": outcome.bundle_pending,
         "delete_history_active": outcome.delete_history_active,
+        "reconcile_next_at": outcome.reconcile_next_at,
         "idle": maint_idle,
         "worker_executions_metrics": outcome.worker_executions_metrics,
     }))

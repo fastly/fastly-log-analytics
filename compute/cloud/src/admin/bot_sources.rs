@@ -133,11 +133,14 @@ fn save(
         sources: sources.to_vec(),
     })
     .map_err(|_| Error::new(500, "state_encoding_failed"))?;
-    if !runtime
-        .admin_cas(STATE_KEY, expected, &value)
-        .map_err(|_| Error::new(503, "state_unavailable"))?
-    {
+    let (committed, new_gen) = runtime
+        .admin_cas_gen(STATE_KEY, expected, &value)
+        .map_err(|_| Error::new(503, "state_unavailable"))?;
+    if !committed {
         return Err(Error::new(409, "bot_sources_conflict"));
+    }
+    if let Some(generation) = new_gen {
+        return Ok(generation);
     }
     runtime
         .admin_get(STATE_KEY)

@@ -202,8 +202,9 @@ pub fn publish<R: Runtime>(
 }
 
 /// Like [`publish`], reusing `watermark` when the caller already fetched [`WATERMARK_KEY`].
-/// Returns `(outcome, Some(record))` when [`WATERMARK_KEY`] was not mutated by a CAS, or
-/// `(outcome, None)` when a CAS committed or conflicted (SDK `admin_cas` omits the new generation).
+/// Returns `(outcome, Some(record))` when [`WATERMARK_KEY`] was not mutated by a CAS or when
+/// `admin_cas_gen` returned the committed generation, or `(outcome, None)` when a CAS conflicted
+/// or omitted the new generation.
 pub fn publish_with_watermark<R: Runtime>(
     store: &Store<'_, R>,
     coverage: &Coverage,
@@ -397,8 +398,11 @@ pub fn publish_with_watermark<R: Runtime>(
     super::prune_retired_tombstones(&mut root, runtime.now());
     let mut value = record.value;
     value["catalog"] = serde_json::to_value(&root).map_err(|e| e.to_string())?;
-    if runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
-        Ok((PublishOutcome::Published(root), None))
+    let (committed, new_gen) =
+        runtime.admin_cas_gen(WATERMARK_KEY, Some(&record.generation), &value)?;
+    if committed {
+        let updated = new_gen.map(|generation| crate::admin::Record { generation, value });
+        Ok((PublishOutcome::Published(root), updated))
     } else {
         Ok((PublishOutcome::Deferred, None))
     }
@@ -1170,6 +1174,7 @@ mod tests {
             gets: Cell<u32>,
             cas_calls: Cell<u32>,
             conflict: Cell<bool>,
+            return_cas_gen: Cell<bool>,
             remaining: Cell<u32>,
         }
         impl SetupStores for PubRt {
@@ -1233,6 +1238,21 @@ mod tests {
                 let next_gen = kv.get(key).map_or(1, |(g, _)| g + 1);
                 kv.insert(key.to_owned(), (next_gen, value.clone()));
                 Ok(true)
+            }
+            fn admin_cas_gen(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<(bool, Option<String>), String> {
+                if !self.return_cas_gen.get() {
+                    return self.admin_cas(key, expected, value).map(|ok| (ok, None));
+                }
+                let ok = self.admin_cas(key, expected, value)?;
+                let gen = ok
+                    .then(|| self.kv.borrow().get(key).map(|(g, _)| g.to_string()))
+                    .flatten();
+                Ok((ok, gen))
             }
             fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
                 let rem = self.remaining.get();
@@ -1303,6 +1323,7 @@ mod tests {
             gets: Cell::new(0),
             cas_calls: Cell::new(0),
             conflict: Cell::new(false),
+            return_cas_gen: Cell::new(false),
             remaining: Cell::new(20),
         };
         let store = Store {
@@ -1369,5 +1390,26 @@ mod tests {
         assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("2"));
         assert_eq!(rt.gets.get(), 0);
         assert_eq!(rt.cas_calls.get(), cas_before);
+
+        // Successful CAS with admin_cas_gen returning a generation returns Some(updated record).
+        rt.return_cas_gen.set(true);
+        rt.conflict.set(false);
+        rt.remaining.set(20);
+        let mut cov_gen = cov.clone();
+        cov_gen.start += 3600;
+        cov_gen.end += 3600;
+        cov_gen.file.key = format!(
+            "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=09-c1-n1-h12.parquet",
+            "b".repeat(64)
+        );
+        let (outcome, returned) =
+            publish_with_watermark(&store, &cov_gen, 0, Some(&updated)).unwrap();
+        let committed = match outcome {
+            PublishOutcome::Published(h) => h,
+            _ => panic!("expected Published"),
+        };
+        assert_eq!(committed.generation, 3);
+        assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("3"));
+        assert_eq!(rt.gets.get(), 0);
     }
 }

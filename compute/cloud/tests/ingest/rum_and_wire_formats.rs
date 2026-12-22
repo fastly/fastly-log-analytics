@@ -4311,6 +4311,7 @@ mod request_compaction {
             start: 5,
             compact_only: true,
             allow_history: true,
+            allow_reconcile: true,
         })
         .unwrap();
         fake.new_request();
