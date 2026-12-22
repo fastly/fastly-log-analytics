@@ -1237,6 +1237,68 @@ describe("adapter.ts domain route dispatching", () => {
       expect(body.total_billed_gb_hours).toBe(4);
     });
 
+    it("bills retention-expired files from their creation date, not for 30 days after deletion", async () => {
+      vi.spyOn(Date, "now").mockReturnValue(to);
+      vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
+      const deletion = {
+        ...fixtureUsageInput.rows.fos_usage[0],
+        op: "DELETE_OBJECTS" as const,
+        dataset: "pq_request",
+        timestamp: from + hour / 2,
+        bytes_in: 0,
+        bytes_deleted: BYTES_PER_GB,
+        bytes_deleted_complete: true,
+      };
+      const input = {
+        ...fixtureUsageInput,
+        telemetryCoverage: { fos_usage: true },
+        rows: {
+          ...fixtureUsageInput.rows,
+          fos_usage: [
+            { ...deletion, caller: "cron:retention", created_at: from - 40 * 24 * hour },
+            { ...deletion, caller: "cron:retention", bytes_deleted: 2 * BYTES_PER_GB, created_at: from - 24 * hour },
+            { ...deletion, caller: "worker:request_compact", timestamp: from },
+          ],
+        },
+      };
+      const summary = usage.summarizeUsage(input);
+      vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({
+        ...summary, input, summary, lines: [], totalUsd: 0,
+      });
+      vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({ rows: [], complete: true });
+      vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
+        intervals: [],
+        complete: true,
+        snapshotId: "snap-42",
+        observedAt: from,
+        provenance: "cloud:inventory",
+      });
+      vi.spyOn(usage, "fetchIngestDeletedIntervals").mockResolvedValue({
+        outputs: [],
+        intervals: [],
+        bytes: 0,
+        complete: true,
+        provenance: "cloud:ingest_files",
+      });
+      const params = new URLSearchParams({
+        start: new Date(from).toISOString(),
+        end: new Date(to).toISOString(),
+      });
+
+      const response = await handleCloudAnalyticalRequest(
+        new Request(`http://localhost/api/usage/current-storage?${params}`),
+      );
+
+      // 40-day-old file: live until deleted (0.5 GB-h). Day-old file: minimum billed (4 GB-h).
+      // Compaction without a creation date: billed from deletion (2 GB-h).
+      expect(await response!.json()).toMatchObject({
+        deleted_billed_gb_hours: 2.5,
+        minimum_billed_gb_hours: 4,
+        total_billed_gb_hours: 6.5,
+        deleted_bytes: 4 * BYTES_PER_GB,
+      });
+    });
+
     it("passes bounded deletedParquetSinceMs when inventory observedAt is available", async () => {
       vi.spyOn(Date, "now").mockReturnValue(to);
       vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);

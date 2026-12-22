@@ -666,6 +666,49 @@ it("keeps compaction and retention callers through persisted and live deletion-o
   });
 });
 
+it("dates retention deletions by the deleted key's partition through both read paths", async () => {
+  const hourKey = "processed/request/year=2026/month=10/day=01/hour=03/window=a.parquet";
+  const dayKey = "processed/ops/cron_runs/year=2026/month=10/day=02/compact=b.parquet";
+  const fold = createFosDeletionsFold();
+  foldFosDeletionColumns(fold, {
+    rows: 2,
+    columns: new Map<string, unknown[]>([
+      ["timestamp", [FIXTURE_NOW - 4000, FIXTURE_NOW - 3000]], ["op", ["DELETE_OBJECTS", "DELETE_OBJECTS"]],
+      ["dataset", ["pq_request", "pq_request"]], ["caller", ["cron:retention", "worker:request_compact"]],
+      ["bytes_deleted", [700, 800]], ["sample_key", [hourKey, hourKey]],
+    ]),
+  });
+  const restored = deserializeFosDeletionsFold(serializeFosDeletionsFold(fold))!;
+  foldFosDeletionRows(restored, [
+    { timestamp: FIXTURE_NOW - 2000, op: "DELETE_OBJECTS", dataset: "pq_ops", caller: "harness:cron:retention", bytes_deleted: 900, sample_key: dayKey },
+    { timestamp: FIXTURE_NOW - 1000, op: "DELETE_OBJECTS", dataset: "pq_ops", caller: "cron:retention", bytes_deleted: 100, sample_key: "meta/a.json" },
+  ]);
+  const read = vi.spyOn(ops, "readFosDeletions").mockResolvedValue({
+    rows: restored.rows, complete: true, liveTruncated: false,
+  });
+  onTestFinished(() => read.mockRestore());
+  const window = { from: FIXTURE_NOW - 5000, to: FIXTURE_NOW };
+  const expected = [Date.UTC(2026, 9, 1, 3), undefined, Date.UTC(2026, 9, 2), undefined];
+
+  const { rows } = await fetchUsageKindWithCoverage(
+    "fos_usage", window, undefined, undefined, undefined, { deletionsOnly: true },
+  );
+  expect(rows.map((row) => row.created_at)).toEqual(expected);
+
+  const logged = [
+    [FIXTURE_NOW - 4000, "cron:retention", hourKey],
+    [FIXTURE_NOW - 3000, "worker:request_compact", hourKey],
+    [FIXTURE_NOW - 2000, "harness:cron:retention", dayKey],
+    [FIXTURE_NOW - 1000, "cron:retention", "meta/a.json"],
+  ].map(([timestamp, caller, sample_key]) => ({
+    ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE_OBJECTS", timestamp, caller, sample_key,
+  }));
+  const summaryRead = await fetchUsageKindWithCoverage(
+    "fos_usage", window, undefined, async () => ({ rows: logged, liveTruncated: false }),
+  );
+  expect(summaryRead.rows.map((row) => row.created_at)).toEqual(expected);
+});
+
 describe("summarizeUsage", () => {
   const summary = summarizeUsage(fixtureUsageInput);
 
@@ -2155,7 +2198,7 @@ describe("projected ops reads for /usage", () => {
     expect(calls[1].kind).toBe("fos_usage");
     expect(calls[1].options.dedupe).toBeUndefined();
     expect(calls[1].options.columns).toContain("event_id");
-    expect(calls[1].options.columns).not.toContain("sample_key");
+    expect(calls[1].options.columns).toContain("sample_key");
     expect(fos.rows).toHaveLength(1);
     expect(fos.rows[0].op_count).toBe(5);
   });

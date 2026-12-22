@@ -105,6 +105,12 @@ export function parseHivePartitionPath(key: string): HivePartitionDate | null {
   return { year, month, day, hour };
 }
 
+/** Start of the hour (or day) partition a key lives in, in epoch ms; `null` outside a Hive layout. */
+export function hivePartitionStartMs(key: string): number | null {
+  const date = parseHivePartitionPath(key);
+  return date ? Date.UTC(date.year, date.month - 1, date.day, date.hour ?? 0) : null;
+}
+
 /**
  * Parses a compact UTC timestamp `YYYYMMDDTHHMMSSZ` into epoch milliseconds.
  * Returns `null` if malformed.

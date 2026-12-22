@@ -309,15 +309,19 @@ async function storageBillingIntervals(
     const bytesDeleted = Math.max(0, bytes - available);
     if (bytesDeleted === 0) return;
     if (current) fosExtraBytes += bytesDeleted;
+    const createdAt = row.created_at === undefined ? null : Math.min(row.created_at, row.timestamp);
+    const billedUntil = createdAt === null
+      ? row.timestamp + minWindowMs
+      : Math.max(row.timestamp, createdAt + minWindowMs);
     fosDeletionIntervals.push({
       id: `fos_usage:${row.dataset || "unknown"}:${row.timestamp}:${index}`,
       dataset: row.dataset || "unknown",
-      kind: "deleted",
+      kind: createdAt !== null && billedUntil > row.timestamp ? "minimum_billed" : "deleted",
       bytes: bytesDeleted,
-      createdAt: null,
+      createdAt,
       deletedAt: row.timestamp,
-      billedFrom: row.timestamp,
-      billedUntil: row.timestamp + minWindowMs,
+      billedFrom: createdAt ?? row.timestamp,
+      billedUntil,
       complete: false,
       provenance: "cloud:fos_usage",
     });

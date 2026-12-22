@@ -5,6 +5,7 @@ import type {
   StorageBillingSummary,
 } from "../usage/storageBilling";
 import type { LogsStats } from "./kinds";
+import { hivePartitionStartMs } from "../parquet-key";
 
 const DAY_MS = 86_400_000;
 
@@ -773,6 +774,7 @@ export const FOS_DELETION_COLUMNS = [
   "caller",
   "bytes_deleted",
   "bytes_deleted_complete",
+  "sample_key",
 ] as const;
 
 export interface FosDeletionEntry {
@@ -782,6 +784,18 @@ export interface FosDeletionEntry {
   caller: string;
   bytes_deleted: number;
   bytes_deleted_complete?: boolean;
+  created_at?: number;
+}
+
+/**
+ * Retention removes objects long after they were written, so billing them from deletion would charge
+ * the 30-day minimum twice; the deleted key's date partition says when they were created.
+ */
+export function retentionCreatedAt(caller: unknown, sampleKey: unknown): number | undefined {
+  if (typeof caller !== "string" || !caller.endsWith("cron:retention") || typeof sampleKey !== "string") {
+    return undefined;
+  }
+  return hivePartitionStartMs(sampleKey) ?? undefined;
 }
 
 export interface FosDeletionsFold {
@@ -808,6 +822,7 @@ function foldSingleFosDeletion(
   callerVal: unknown,
   bytesDeletedVal: unknown,
   completeVal: unknown,
+  sampleKeyVal: unknown,
   fromMs?: number,
   toMs?: number,
 ): void {
@@ -822,6 +837,7 @@ function foldSingleFosDeletion(
   if (opVal !== "DELETE" && opVal !== "DELETE_OBJECTS") return;
   if (ts === null) return;
   const parsedBytes = parseNumericValue(bytesDeletedVal);
+  const createdAt = retentionCreatedAt(callerVal, sampleKeyVal);
   fold.rows.push({
     timestamp: ts,
     op: opVal,
@@ -829,6 +845,7 @@ function foldSingleFosDeletion(
     caller: typeof callerVal === "string" ? callerVal : "unknown",
     bytes_deleted: Number.isFinite(parsedBytes) ? parsedBytes : 0,
     ...(typeof completeVal === "boolean" ? { bytes_deleted_complete: completeVal } : {}),
+    ...(createdAt === undefined ? {} : { created_at: createdAt }),
   });
 }
 
@@ -849,6 +866,7 @@ export function foldFosDeletionColumns(
   const callerCol = cols.get("caller");
   const bytesDeletedCol = cols.get("bytes_deleted");
   const completeCol = cols.get("bytes_deleted_complete");
+  const sampleKeyCol = cols.get("sample_key");
 
   for (let i = 0; i < n; i++) {
     foldSingleFosDeletion(
@@ -859,6 +877,7 @@ export function foldFosDeletionColumns(
       callerCol?.[i],
       bytesDeletedCol ? bytesDeletedCol[i] : undefined,
       completeCol ? completeCol[i] : undefined,
+      sampleKeyCol?.[i],
       fromMs,
       toMs,
     );
@@ -882,6 +901,7 @@ export function foldFosDeletionRows(
       row.caller,
       row.bytes_deleted,
       row.bytes_deleted_complete,
+      row.sample_key,
       fromMs,
       toMs,
     );
@@ -898,16 +918,16 @@ export function mergeFosDeletionsFold(target: FosDeletionsFold, part: FosDeletio
 }
 
 type SerializedFosDeletionsFold = {
-  v: 2;
+  v: 3;
   r: number;
   min: number | null;
   max: number | null;
-  d: [number, "DELETE" | "DELETE_OBJECTS", string, number, -1 | 0 | 1, string][];
+  d: [number, "DELETE" | "DELETE_OBJECTS", string, number, -1 | 0 | 1, string, number | null][];
 };
 
 export function serializeFosDeletionsFold(fold: FosDeletionsFold): ArrayBuffer {
   const payload: SerializedFosDeletionsFold = {
-    v: 2,
+    v: 3,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
     max: Number.isFinite(fold.maxTs) ? fold.maxTs : null,
@@ -918,6 +938,7 @@ export function serializeFosDeletionsFold(fold: FosDeletionsFold): ArrayBuffer {
       row.bytes_deleted,
       row.bytes_deleted_complete === undefined ? -1 : row.bytes_deleted_complete ? 1 : 0,
       row.caller,
+      row.created_at ?? null,
     ]),
   };
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
@@ -931,7 +952,7 @@ export function deserializeFosDeletionsFold(bytes: ArrayBuffer): FosDeletionsFol
   } catch {
     return null;
   }
-  if (!raw || raw.v !== 2 || typeof raw.r !== "number" || !Array.isArray(raw.d)) {
+  if (!raw || raw.v !== 3 || typeof raw.r !== "number" || !Array.isArray(raw.d)) {
     return null;
   }
   const fold = createFosDeletionsFold();
@@ -939,7 +960,7 @@ export function deserializeFosDeletionsFold(bytes: ArrayBuffer): FosDeletionsFol
   fold.minTs = typeof raw.min === "number" ? raw.min : Infinity;
   fold.maxTs = typeof raw.max === "number" ? raw.max : -Infinity;
   for (let i = 0; i < raw.d.length; i++) {
-    const [timestamp, op, dataset, bytesDeleted, completeFlag, caller] = raw.d[i];
+    const [timestamp, op, dataset, bytesDeleted, completeFlag, caller, createdAt] = raw.d[i];
     if (op !== "DELETE" && op !== "DELETE_OBJECTS") continue;
     fold.rows.push({
       timestamp,
@@ -952,6 +973,7 @@ export function deserializeFosDeletionsFold(bytes: ArrayBuffer): FosDeletionsFol
         : completeFlag === 0
           ? { bytes_deleted_complete: false }
           : {}),
+      ...(typeof createdAt === "number" ? { created_at: createdAt } : {}),
     });
   }
   return fold;

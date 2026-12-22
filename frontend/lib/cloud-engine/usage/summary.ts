@@ -11,6 +11,7 @@ import {
   createIngestLifecycleFold,
   finalizeIngestLifecycle,
   foldIngestRows,
+  retentionCreatedAt,
 } from "../telemetry/ingest-lifecycle";
 import { reconcileStorage, adminRequest } from "../telemetry/admin";
 import { parseTimestampMs, snapshotRequestedAtMs, type LogsRange } from "../telemetry/kinds";
@@ -98,6 +99,7 @@ const FOS_USAGE_COLUMNS = [
   "bytes_deleted",
   "bytes_deleted_complete",
   "est_cost_usd",
+  "sample_key",
 ] as const;
 
 const API_TELEMETRY_COLUMNS = [
@@ -651,6 +653,8 @@ export interface FosUsageRow {
   bytes_out: number;
   bytes_deleted: number;
   bytes_deleted_complete?: boolean;
+  /** Dated from the deleted key, for retention deletions only. */
+  created_at?: number;
   est_cost_usd: number;
 }
 
@@ -1842,6 +1846,7 @@ function parseRows(
         typeof row.bytes_deleted_complete === "boolean"
           ? row.bytes_deleted_complete
           : undefined,
+      created_at: retentionCreatedAt(row.caller, row.sample_key),
       est_cost_usd: num(row, "est_cost_usd", "fos_usage"),
     })),
     api_telemetry: rows(raw.api_telemetry, "api_telemetry", (row) => ({
@@ -2050,6 +2055,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
         ...(row.bytes_deleted_complete !== undefined
           ? { bytes_deleted_complete: row.bytes_deleted_complete }
           : {}),
+        ...(row.created_at !== undefined ? { created_at: row.created_at } : {}),
         est_cost_usd: 0,
       }));
     return {

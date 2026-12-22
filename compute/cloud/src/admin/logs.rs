@@ -426,6 +426,7 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
     if reset::fencing(&installed.service) {
         return fail(409, "data_reset_in_progress");
     }
+    caller(runtime, "cron:retention");
     let settings = telemetry::api::operational_settings(runtime);
     let last = runtime.admin_get(LAST_SWEEP_KEY).ok().flatten();
     let resume_from = last

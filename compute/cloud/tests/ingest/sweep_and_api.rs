@@ -1745,6 +1745,16 @@ fn sweep_and_reconcile_endpoints_run_on_demand_and_are_audited() {
     );
     assert!(body["deleted"].as_u64().unwrap_or(0) >= 1, "{body}");
     assert!(!fake.bucket.borrow().contains_key(&old));
+    let deletes: Vec<_> = fake
+        .usage
+        .drain_rows(&fastly_log_analytics::auth::settings::UsageLogging::default())
+        .into_iter()
+        .filter(|row| row["op"] == "DELETE_OBJECTS")
+        .collect();
+    assert!(
+        !deletes.is_empty() && deletes.iter().all(|row| row["caller"] == "cron:retention"),
+        "{deletes:?}"
+    );
     assert!(
         fake.kv.borrow().contains_key("retention:last_sweep"),
         "sweep must reserve budget to persist retention:last_sweep"
