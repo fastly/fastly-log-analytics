@@ -138,10 +138,15 @@ def _refresh_all_usage_storage() -> None:
             logger.warning("[fastapi] Service %s: usage-storage periodic refresh failed: %s", sid, e)
 
 
+# Storage cost reads the whole source ledger, minutes of disk after a month of small objects. A visitor gets the last
+# answer at once and starts a refresh behind it, so this only has to keep that answer from growing a day old.
+_USAGE_STORAGE_REFRESH_S = 6 * 3600.0
+
+
 def _start_usage_storage_refresher(
     stop_event: threading.Event,
     *,
-    interval_seconds: float = 300.0,
+    interval_seconds: float = _USAGE_STORAGE_REFRESH_S,
 ) -> threading.Thread:
     from backend.utils.telemetry import process_context_scope
 
@@ -548,7 +553,7 @@ async def _application_lifespan(app: FastAPI):
     if "pytest" not in sys.modules:
         threading.Thread(target=_background_startup, daemon=True).start()
         if os.environ.get("FLA_DISABLE_STARTUP_PREWARM", "").strip().lower() not in {"1", "true", "yes", "on"}:
-            prewarm_thread = _start_usage_storage_refresher(prewarm_stop, interval_seconds=300.0)
+            prewarm_thread = _start_usage_storage_refresher(prewarm_stop)
 
     # Rehydrate any persisted analyst sessions so a uvicorn restart does not
     # silently log every analyst out mid-engagement.

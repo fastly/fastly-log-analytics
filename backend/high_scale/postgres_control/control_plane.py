@@ -2303,7 +2303,10 @@ class PostgresControlPlane:
                 "OR (r.updated_at > w.s AND r.discovered_at <= w.mc) "
                 "OR (r.discovered_at IS NULL AND r.updated_at > w.mc))"
             )
-            del_inc = "CASE WHEN r.discovered_at IS NULL OR r.status = 'source_missing' OR r.updated_at IS NULL THEN 1 ELSE 0 END"
+            # A month of small objects is millions of rows, and each would be weighed against every window. The
+            # expressions are linear in both timestamps, so one row per minute at its size-weighted mean times adds
+            # up to the same total; only the minute a window starts or ends in is a few seconds off.
+            mean_time = "COALESCE(to_timestamp(SUM(GREATEST(size_bytes, 0) * EXTRACT(EPOCH FROM {0})::float8) / NULLIF(SUM(GREATEST(size_bytes, 0)), 0)), MIN({0}))"
             sql = (
                 "WITH win AS ("
                 "SELECT idx::int AS idx, s::timestamptz AS s, e::timestamptz AS e, mc::timestamptz AS mc "
@@ -2325,13 +2328,21 @@ class PostgresControlPlane:
                 "SELECT status, size_bytes, discovered_at, updated_at FROM high_scale_source_objects "
                 "WHERE service_id = %s AND status IN ('source_deleted', 'source_missing') "
                 "AND discovered_at IS NULL AND updated_at > %s"
+                "), src_minutes AS ("
+                "SELECT status IN ('source_deleted', 'source_missing') AS gone, "
+                f"SUM(GREATEST(size_bytes, 0)) AS size_bytes, {mean_time.format('discovered_at')} AS discovered_at, "
+                f"{mean_time.format('updated_at')} AS updated_at, "
+                "COUNT(*) FILTER (WHERE discovered_at IS NULL OR (status IN ('source_deleted', 'source_missing') "
+                "AND (status = 'source_missing' OR updated_at IS NULL))) AS unknown "
+                "FROM src_rows GROUP BY 1, date_trunc('minute', discovered_at), "
+                "CASE WHEN status IN ('source_deleted', 'source_missing') THEN date_trunc('minute', updated_at) END"
                 ") "
                 "SELECT w.idx, "
-                f"COALESCE(SUM(CASE WHEN r.status IN ('discovered', 'claimed', 'appended', 'archived', 'acknowledged') AND (r.discovered_at IS NULL OR r.discovered_at < w.e) THEN {live_expr} ELSE 0.0 END), 0.0), "
-                f"COALESCE(SUM(CASE WHEN r.status IN ('source_deleted', 'source_missing') AND {src_win_match} THEN {del_expr} ELSE 0.0 END), 0.0), "
-                f"COALESCE(SUM(CASE WHEN r.status IN ('source_deleted', 'source_missing') AND {src_win_match} THEN {min_expr} ELSE 0.0 END), 0.0), "
-                f"COALESCE(SUM(CASE WHEN r.status IN ('discovered', 'claimed', 'appended', 'archived', 'acknowledged') AND (r.discovered_at IS NULL OR r.discovered_at < w.e) THEN CASE WHEN r.discovered_at IS NULL THEN 1 ELSE 0 END WHEN r.status IN ('source_deleted', 'source_missing') AND {src_win_match} THEN {del_inc} ELSE 0 END), 0) "
-                "FROM win w LEFT JOIN src_rows r ON true GROUP BY w.idx ORDER BY w.idx"
+                f"COALESCE(SUM(CASE WHEN NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e) THEN {live_expr} ELSE 0.0 END), 0.0), "
+                f"COALESCE(SUM(CASE WHEN r.gone AND {src_win_match} THEN {del_expr} ELSE 0.0 END), 0.0), "
+                f"COALESCE(SUM(CASE WHEN r.gone AND {src_win_match} THEN {min_expr} ELSE 0.0 END), 0.0), "
+                f"COALESCE(SUM(CASE WHEN (NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e)) OR (r.gone AND {src_win_match}) THEN r.unknown ELSE 0 END), 0) "
+                "FROM win w LEFT JOIN src_minutes r ON true GROUP BY w.idx ORDER BY w.idx"
             )
             params = (
                 idxs,
@@ -2358,6 +2369,8 @@ class PostgresControlPlane:
                 gb_hour_denom,
             )
             with self.transaction(read_only=True) as connection:
+                # A month has some 100,000 minute groups; the default 4 MB would send them to disk.
+                connection.execute("SET LOCAL work_mem = '64MB'")
                 rows = connection.execute(sql, params).fetchall()
             return {
                 int(r[0]): (float(r[1] or 0.0), float(r[2] or 0.0), float(r[3] or 0.0), int(r[4] or 0)) for r in rows
@@ -2417,7 +2430,8 @@ class PostgresControlPlane:
                 f"COALESCE(SUM(CASE WHEN r.archive_expired_at IS NULL AND (r.created_at IS NULL OR r.created_at < w.e) THEN {live_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN r.archive_expired_at IS NOT NULL AND {arc_win_match} THEN {del_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN r.archive_expired_at IS NOT NULL AND {arc_win_match} THEN {min_expr} ELSE 0.0 END), 0.0), "
-                "COALESCE(SUM(CASE WHEN r.archive_expired_at IS NULL AND (r.created_at IS NULL OR r.created_at < w.e) THEN CASE WHEN r.created_at IS NULL THEN 1 ELSE 0 END WHEN r.created_at IS NULL AND r.archive_expired_at > w.mc THEN 1 ELSE 0 END), 0) "
+                # A service without archives joins one row of nulls, which is no archive of unknown age.
+                "COALESCE(SUM(CASE WHEN r.artifact_size IS NULL THEN 0 WHEN r.archive_expired_at IS NULL AND (r.created_at IS NULL OR r.created_at < w.e) THEN CASE WHEN r.created_at IS NULL THEN 1 ELSE 0 END WHEN r.created_at IS NULL AND r.archive_expired_at > w.mc THEN 1 ELSE 0 END), 0) "
                 "FROM win w LEFT JOIN arc_rows r ON true GROUP BY w.idx ORDER BY w.idx"
             )
             params = (

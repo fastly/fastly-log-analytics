@@ -1991,6 +1991,7 @@ def test_archive_checkpoint_accepts_empty_rum_body(tmp_path) -> None:
 
 import dataclasses
 import json
+import random
 import re
 import shutil
 import subprocess
@@ -4042,6 +4043,48 @@ def _insert_source_objects(control: PostgresControlPlane, sid: str, objects: lis
                 "size_bytes, status, accepted_rows, discovered_at) VALUES (%s, %s, %s, %s, 'c', %s, %s, %s, %s)",
                 (f"{sid}:{key}", sid, domain, key, size, status, rows, discovered_at),
             )
+
+
+def test_storage_billing_of_several_windows_at_once_matches_each_window_on_its_own() -> None:
+    """The batch weighs one row per minute instead of one per object; a random ledger must cost the same."""
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid, rng = f"svc-billing-{uuid.uuid4().hex[:10]}", random.Random(20261222)
+    now = datetime(2026, 12, 22, 9, 30, 12, 345678, tzinfo=UTC)
+    windows = [(now - timedelta(hours=h), now) for h in (1, 6, 24, 168, 720)]
+    windows.append((now - timedelta(days=12, minutes=7), now - timedelta(days=3, seconds=41)))
+    rows = []
+    for i in range(6000):
+        found = now - timedelta(seconds=rng.uniform(-3600, 75 * 86_400))
+        status = rng.choices(("source_deleted", "acknowledged", "discovered"), (80, 18, 2))[0]
+        ended = found + timedelta(seconds=rng.choice((rng.uniform(600, 1800), rng.uniform(0, 40 * 86_400))))
+        rows.append((f"{sid}-{i}", sid, f"raw/{i}", status, rng.choice((0, rng.randrange(1, 5_000_000))), found, ended))
+    try:
+        with control.transaction() as connection:
+            connection.cursor().executemany(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, status, "
+                "size_bytes, discovered_at, updated_at) VALUES (%s, %s, 'request', %s, 'c', %s, %s, %s, %s)",
+                rows,
+            )
+        batch = control.storage_billing_summaries_multi(sid, windows)
+        for window in windows:
+            alone = control.storage_billing_summary(sid, *window)
+            assert batch[window][:3] == pytest.approx(alone[:3], rel=1e-5)
+            assert (batch[window][3], alone[3]) == (True, True), (window, batch[window], alone)
+            assert min(alone[:3]) > 0
+        with control.transaction() as connection:
+            connection.execute(
+                "UPDATE high_scale_source_objects SET status = 'source_missing' WHERE object_key = 'raw/7' AND service_id = %s",
+                (sid,),
+            )
+        assert [r[3] for r in control.storage_billing_summaries_multi(sid, windows).values()] == [
+            control.storage_billing_summary(sid, *window)[3] for window in windows
+        ]
+    finally:
+        with control.transaction() as connection:
+            connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
 
 
 def test_source_activity_buckets_processed_rows_and_bytes_by_discovery_time_in_the_inclusive_window() -> None:

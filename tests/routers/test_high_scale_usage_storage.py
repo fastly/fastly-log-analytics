@@ -402,7 +402,7 @@ def test_storage_billing_summaries_multi_batches_source_and_archive_queries():
 
     cp = PostgresControlPlane(pool=_Pool())
     out = cp.storage_billing_summaries_multi("svc-pg", windows, minimum_days=30)
-    data_sql = [s for s in executed_sql if s != "SET TRANSACTION READ ONLY"]
+    data_sql = [s for s in executed_sql if not s.startswith("SET ")]
     assert len(data_sql) == 2
     assert any("high_scale_source_objects" in s and "UNNEST" in s for s in data_sql)
     assert any("high_scale_archive_manifests" in s and "UNNEST" in s for s in data_sql)
