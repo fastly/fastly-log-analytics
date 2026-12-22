@@ -147,6 +147,35 @@ function shapeResourceLatency(row: Record<string, unknown>): RumResourceLatencyI
   };
 }
 
+type BeaconEdges = Awaited<ReturnType<NonNullable<RumQueryParams["loadRequestEdges"]>>>;
+
+const MAX_BEACON_LOOKUPS = 10_000;
+// The page reports a request some time after the edge logged it.
+const BEACON_LOOKUP_MARGIN_MS = 600_000;
+
+/** Edge timings of the newest beacons' own requests, reading request logs only over the span those beacons cover. */
+async function newestBeaconEdges(
+  engine: Pick<DuckDBReadContext, "executeSql">,
+  ttlbWhere: string,
+  loadRequestEdges: NonNullable<RumQueryParams["loadRequestEdges"]>,
+  signal: AbortSignal | undefined,
+): Promise<{ edges: BeaconEdges; capped: boolean }> {
+  const requestId = "coalesce(nullif(req_id, ''), nullif(request_event_id, ''))";
+  const rows = await engine.executeSql<{ rid: string; ts: number }>(
+    `SELECT ${requestId} AS rid, ts_ms AS ts FROM client_vitals
+     WHERE ${ttlbWhere} AND ${requestId} IS NOT NULL
+     ORDER BY ts_ms DESC LIMIT ${MAX_BEACON_LOOKUPS}`,
+    [], signal,
+  );
+  if (!rows.length) return { edges: new Map(), capped: false };
+  const edges = await loadRequestEdges(
+    Math.floor(Number(rows[rows.length - 1].ts)) - BEACON_LOOKUP_MARGIN_MS,
+    Math.ceil(Number(rows[0].ts)) + BEACON_LOOKUP_MARGIN_MS,
+    [...new Set(rows.map((row) => String(row.rid)))],
+  );
+  return { edges, capped: rows.length >= MAX_BEACON_LOOKUPS };
+}
+
 export async function queryRumResourceTimings(params: RumQueryParams): Promise<{
   slowest_urls: RumSlowestUrlRow[];
   slowest_networks: RumSlowestNetworkRow[];
@@ -248,37 +277,9 @@ export async function queryRumResourceTimings(params: RumQueryParams): Promise<{
   let netRows: Record<string, unknown>[] = [];
   let capped = false;
   if (params.loadRequestEdges) {
-    const boundsRows = await engine.executeSql<{ min_ts: number | null; max_ts: number | null }>(
-      `SELECT MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM client_vitals WHERE ${ttlbWhere}`,
-      [],
-      params.signal,
-    );
-    const minTs = boundsRows[0]?.min_ts != null ? Number(boundsRows[0].min_ts) : NaN;
-    const maxTs = boundsRows[0]?.max_ts != null ? Number(boundsRows[0].max_ts) : NaN;
-    if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) {
-      return { slowest_urls: [], slowest_networks: [] };
-    }
-    const ridRows = await engine.executeSql<{ rid: string }>(
-      `SELECT DISTINCT coalesce(nullif(req_id, ''), nullif(request_event_id, '')) AS rid
-       FROM client_vitals
-       WHERE ${ttlbWhere}
-         AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) IS NOT NULL
-         AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) != ''
-       LIMIT 10000`,
-      [],
-      params.signal,
-    );
-    if (ridRows.length >= 10000) capped = true;
-    const rids = ridRows.map((r) => String(r.rid)).filter(Boolean);
-    let matchedEdges = new Map<string, { edgeMs: number | null; asn: number | null }>();
-    if (rids.length > 0) {
-      matchedEdges = await params.loadRequestEdges(
-        Math.floor(minTs) - 600_000,
-        Math.ceil(maxTs) + 600_000,
-        rids,
-      );
-    }
-    [urlRows, netRows] = await runTtlbQueries(true, matchedEdges);
+    const { edges, capped: more } = await newestBeaconEdges(engine, ttlbWhere, params.loadRequestEdges, params.signal);
+    capped = more;
+    [urlRows, netRows] = await runTtlbQueries(true, edges);
   } else {
     [urlRows, netRows] = await runTtlbQueries(true);
   }
@@ -331,28 +332,11 @@ async function accumulateRumResourceChunk(
   });
   const vitalsWeight = await rumRowWeightExpr(engine, "client_vitals", params.signal);
   const ttlbWhere = `${buildRumWhere(params, "client_vitals", { includeTtlb: true })} AND metric_name = 'ttlb'`;
-  let matchedEdges = new Map<string, { edgeMs: number | null; asn: number | null }>();
+  let matchedEdges: BeaconEdges = new Map();
   if (params.loadRequestEdges) {
-    const boundsRows = await engine.executeSql<{ min_ts: number | null; max_ts: number | null }>(
-      `SELECT MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts FROM client_vitals WHERE ${ttlbWhere}`,
-      [], params.signal,
-    );
-    const minTs = boundsRows[0]?.min_ts != null ? Number(boundsRows[0].min_ts) : NaN;
-    const maxTs = boundsRows[0]?.max_ts != null ? Number(boundsRows[0].max_ts) : NaN;
-    if (!Number.isFinite(minTs) || !Number.isFinite(maxTs)) return;
-    const ridRows = await engine.executeSql<{ rid: string }>(
-      `SELECT DISTINCT coalesce(nullif(req_id, ''), nullif(request_event_id, '')) AS rid
-       FROM client_vitals WHERE ${ttlbWhere}
-         AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) IS NOT NULL
-         AND coalesce(nullif(req_id, ''), nullif(request_event_id, '')) != ''
-       LIMIT 10000`,
-      [], params.signal,
-    );
-    if (ridRows.length >= 10000) acc.capped = true;
-    const rids = ridRows.map((r) => String(r.rid)).filter(Boolean);
-    if (rids.length > 0) {
-      matchedEdges = await params.loadRequestEdges(Math.floor(minTs) - 600_000, Math.ceil(maxTs) + 600_000, rids);
-    }
+    const { edges, capped } = await newestBeaconEdges(engine, ttlbWhere, params.loadRequestEdges, params.signal);
+    matchedEdges = edges;
+    if (capped) acc.capped = true;
   }
   const reqCte = matchedEdges.size > 0
     ? `req_edge AS (SELECT * FROM (VALUES ${[...matchedEdges.entries()].map(([rid, edge]) =>

@@ -927,6 +927,37 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     }
   });
 
+  it("looks up the newest beacons' requests, over only the time those beacons cover", async () => {
+    // A month of beacons looked up its oldest 10,000 and read the whole month of request logs to do it.
+    const engine = new DuckDBAnalyticalEngine();
+    const T0 = 1700000000000, MINUTE = 60_000, beacons = 10_050;
+    const lookups: Array<{ fromMs: number; toMs: number; rids: readonly string[] }> = [];
+    const loadRequestEdges = async (fromMs: number, toMs: number, rids: readonly string[]) => {
+      lookups.push({ fromMs, toMs, rids });
+      return new Map([["rid-10049", { edgeMs: 40, asn: 13335 }]]);
+    };
+    try {
+      await engine.executeSql(`INSERT INTO client_vitals (scoped_key, ts_ms, metric_name, metric_value, resource_url, req_id)
+        SELECT 'v', ${T0} + i * ${MINUTE}, 'ttlb', 100, '/app.js', 'rid-' || i FROM range(${beacons}) t(i)`);
+      const { queryRumResourceTimingsChunked } = await import("./rum-wire");
+      const whole = await queryRumResourceTimings({ engine, loadRequestEdges });
+      const chunked = await queryRumResourceTimingsChunked({ loadRequestEdges }, (onChunk) => onChunk(engine.readContext()));
+      for (const timings of [whole, chunked]) {
+        expect(timings.capped).toBe(true);
+        expect(timings.slowest_urls).toMatchObject([{ url: "/app.js", requests: beacons, matched_requests: 1, edge_avg: 40 }]);
+      }
+      expect(lookups).toHaveLength(2);
+      for (const { fromMs, toMs, rids } of lookups) {
+        expect(new Set(rids).size).toBe(10_000);
+        expect(rids).toContain("rid-10049");
+        expect(rids).not.toContain("rid-49");
+        expect([fromMs, toMs]).toEqual([T0 + 50 * MINUTE - 10 * MINUTE, T0 + 10_049 * MINUTE + 10 * MINUTE]);
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("backfills synthetic beacon ttfb (without scaling ms < 15) and navigation req_id onto pageview/error live events", async () => {
     const engine = new DuckDBAnalyticalEngine();
     try {

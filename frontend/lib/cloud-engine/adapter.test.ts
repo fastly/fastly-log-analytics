@@ -6112,11 +6112,8 @@ describe("adapter.ts domain route dispatching", () => {
     const t1 = Date.parse("2026-11-05T11:20:00.000Z");
 
     const runMockSql = (sql: string) => {
-      if (sql.includes("MIN(ts_ms) AS min_ts") && sql.includes("FROM client_vitals")) {
-        return [{ min_ts: t0, max_ts: t1 }];
-      }
-      if (sql.includes("SELECT DISTINCT") && sql.includes("FROM client_vitals")) {
-        return [{ rid: "rid-url-1" }];
+      if (sql.includes("ORDER BY ts_ms DESC LIMIT 10000") && sql.includes("FROM client_vitals")) {
+        return [{ rid: "rid-url-1", ts: t1 }, { rid: "rid-url-1", ts: t0 }];
       }
       if (sql.includes("SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE)") && sql.includes("FROM requests")) {
         return [{ rid: "rid-url-1", edge_ms: 55.25, req_asn: 15169 }];
@@ -6923,15 +6920,14 @@ describe("adapter.ts domain route dispatching", () => {
         `http://localhost/api/services/svc-1/rum/analytics?start_time=${encodeURIComponent(from)}&end_time=${encodeURIComponent(to)}&resources_only=1`,
       ))).rejects.toThrow("boom-rum-ttlb");
 
-      const manyRids = Array.from({ length: 10000 }, (_, i) => ({ rid: `rid-${i}` }));
+      const manyRids = Array.from({ length: 10000 }, (_, i) => ({ rid: `rid-${i}`, ts: Date.parse(to) - i }));
       vi.mocked(ensureCloudRange).mockImplementation(async (_f, _t, _s, kinds) => ({
         assertCurrent: () => {},
         release: vi.fn(),
         getPresentColumns: async () => new Set<string>(),
         getCustomColumnTypes: () => new Map(),
         executeSql: async (sql: string) => {
-          if (kinds?.includes("rum") && sql.includes("MIN(ts_ms) AS min_ts")) return [{ min_ts: Date.parse(from), max_ts: Date.parse(to) }];
-          if (kinds?.includes("rum") && sql.includes("SELECT DISTINCT")) return manyRids;
+          if (kinds?.includes("rum") && sql.includes("LIMIT 10000")) return manyRids;
           if (kinds?.includes("request") && sql.includes("SELECT rid, AVG")) return [{ rid: "rid-0", edge_ms: 12, req_asn: 15169 }];
           return [];
         },

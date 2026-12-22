@@ -7,17 +7,14 @@ vi.mock("./chunk-runner", () => ({ streamCloudRange: vi.fn() }));
 
 it("asks request logs only for the beacons' own requests, however many there are", async () => {
   const T0 = 1_700_000_000_000;
-  const rids = Array.from({ length: 6_000 }, (_, i) => ({ rid: `rid-${i}` }));
+  const rids = Array.from({ length: 6_000 }, (_, i) => ({ rid: `rid-${i}`, ts: T0 + 1 }));
   const requestSql: string[] = [];
   const read = (answer: (sql: string) => unknown[]) => ({
     assertCurrent: () => {},
     getPresentColumns: async () => new Set<string>(),
     executeSql: async (sql: string) => answer(sql),
   });
-  const beacons = read((sql) => {
-    if (sql.includes("MIN(ts_ms)")) return [{ min_ts: T0, max_ts: T0 + 1 }];
-    return sql.includes("SELECT DISTINCT") ? rids : [];
-  });
+  const beacons = read((sql) => (sql.includes("LIMIT 10000") ? rids : []));
   const requests = read((sql) => {
     requestSql.push(sql);
     return [];
