@@ -99,6 +99,13 @@ enum DayOutcome {
     Stop,
 }
 
+pub struct Prepared {
+    window: (i64, i64),
+    record: Option<Record>,
+    state: State,
+    pub backlogged: bool,
+}
+
 pub fn billing_rollup<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
@@ -111,12 +118,29 @@ pub fn billing_rollup<R: Runtime>(
         report.more_pending = true;
         return Ok(report);
     }
-    let Some((first, last)) = day_window(runtime, settings)? else {
+    let Some(prepared) = check_backlog(runtime, settings, None)? else {
         return Ok(report);
     };
+    billing_rollup_with_state(store, cdn_key, reserve, prepared)
+}
+
+pub fn billing_rollup_with_state<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    prepared: Prepared,
+) -> Result<BillingReport, String> {
+    let runtime = store.runtime;
+    let mut report = BillingReport::default();
+    if runtime.admin_remaining_calls() < reserve + MIN_CALLS {
+        report.more_pending = true;
+        return Ok(report);
+    }
+    let (first, last) = prepared.window;
     let now = runtime.now() as i64;
     let today = now.div_euclid(DAY_S);
-    let (record, mut state) = load_state(runtime)?;
+    let record = prepared.record;
+    let mut state = prepared.state;
     let original = state.clone();
     state.days.retain(|day, _| *day >= first);
     for day in (first..=last).rev() {
@@ -158,9 +182,14 @@ pub fn billing_rollup<R: Runtime>(
 fn day_window<R: Runtime>(
     runtime: &R,
     settings: &OperationalLogSettings,
+    compacted_through: Option<i64>,
 ) -> Result<Option<(i64, i64)>, String> {
-    let Some(compacted) = compact::compacted_through(runtime, LogKind::IngestFiles)? else {
-        return Ok(None);
+    let compacted = match compacted_through {
+        Some(day) => day,
+        None => match compact::compacted_through(runtime, LogKind::IngestFiles)? {
+            Some(day) => day,
+            None => return Ok(None),
+        },
     };
     let now = runtime.now() as i64;
     let retention = settings
@@ -186,21 +215,38 @@ fn load_state<R: Runtime>(runtime: &R) -> Result<(Option<Record>, State), String
     Ok((record, state))
 }
 
+/// Loads billing rollup state once and reports whether more than one turn's work is waiting:
+/// two or more unfinished days, or one partly summarized.
+pub fn check_backlog<R: Runtime>(
+    runtime: &R,
+    settings: &OperationalLogSettings,
+    compacted_through: Option<i64>,
+) -> Result<Option<Prepared>, String> {
+    let Some((first, last)) = day_window(runtime, settings, compacted_through)? else {
+        return Ok(None);
+    };
+    let (record, state) = load_state(runtime)?;
+    let unfinished: Vec<Option<&Day>> = (first..=last)
+        .map(|day| state.days.get(&day))
+        .filter(|entry| !entry.is_some_and(|d| d.complete))
+        .collect();
+    let backlogged =
+        unfinished.len() > 1 || unfinished.iter().any(|d| d.is_some_and(|d| d.next > 0));
+    Ok(Some(Prepared {
+        window: (first, last),
+        record,
+        state,
+        backlogged,
+    }))
+}
+
 /// Whether more than one turn's work is waiting: two or more unfinished days, or one partly
 /// summarized.
 pub fn backlogged<R: Runtime>(
     runtime: &R,
     settings: &OperationalLogSettings,
 ) -> Result<bool, String> {
-    let Some((first, last)) = day_window(runtime, settings)? else {
-        return Ok(false);
-    };
-    let (_, state) = load_state(runtime)?;
-    let unfinished: Vec<Option<&Day>> = (first..=last)
-        .map(|day| state.days.get(&day))
-        .filter(|entry| !entry.is_some_and(|d| d.complete))
-        .collect();
-    Ok(unfinished.len() > 1 || unfinished.iter().any(|d| d.is_some_and(|d| d.next > 0)))
+    Ok(check_backlog(runtime, settings, None)?.is_some_and(|p| p.backlogged))
 }
 
 /// One rollup pass in its own worker execution, with the whole call and vCPU budget.

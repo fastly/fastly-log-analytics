@@ -1334,7 +1334,7 @@ fn compact_stage<R: Runtime>(
     let before = runtime.admin_remaining_calls();
     // `TAIL + 2` leaves `TAIL + 1` (4) calls after `log_compact`'s trailing state CAS, keeping
     // `backend_requests_used <= 28` out of 32.
-    match compact::log_compact(store, &cdn_key, settings, TAIL + 2) {
+    let compacted_through = match compact::log_compact(store, &cdn_key, settings, TAIL + 2) {
         Ok(report) => {
             row.listed = report.sources;
             row.files = u64::from(report.chunks);
@@ -1354,19 +1354,28 @@ fn compact_stage<R: Runtime>(
             } else if report.more_pending {
                 row.outcome = "partial";
             }
+            report.compacted_through
         }
         Err(error) => {
             row.outcome = "error";
             row.error = Some(error);
+            None
         }
-    }
+    };
     // A kind that cannot compact stays pending for weeks, so only a clean backlog defers it.
-    if (!row.more_pending || row.error.is_some())
-        && store.service.delete_after
-        && !chain_billing_rollup(store, settings, buffer, worker_metrics, &mut row)
-        && runtime.vcpu_ms() < billing_rollup::START_VCPU_MS
-    {
-        roll_up_billing(store, &cdn_key, settings, &mut row);
+    if (!row.more_pending || row.error.is_some()) && store.service.delete_after {
+        if let BillingChain::Inline(prepared) = chain_billing_rollup(
+            store,
+            settings,
+            compacted_through,
+            buffer,
+            worker_metrics,
+            &mut row,
+        ) {
+            if runtime.vcpu_ms() < billing_rollup::START_VCPU_MS {
+                roll_up_billing(store, &cdn_key, prepared, &mut row);
+            }
+        }
     }
     if row.outcome == "idle" {
         return None;
@@ -1375,13 +1384,19 @@ fn compact_stage<R: Runtime>(
     Some(row)
 }
 
+enum BillingChain {
+    Handled,
+    NotReady,
+    Inline(billing_rollup::Prepared),
+}
+
 fn roll_up_billing<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
-    settings: &OperationalLogSettings,
+    prepared: billing_rollup::Prepared,
     row: &mut StageRow,
 ) {
-    match billing_rollup::billing_rollup(store, cdn_key, settings, TAIL + 2) {
+    match billing_rollup::billing_rollup_with_state(store, cdn_key, TAIL + 2, prepared) {
         Ok(report) => record_billing(row, report, None),
         Err(error) => {
             row.outcome = "error";
@@ -1390,25 +1405,27 @@ fn roll_up_billing<R: Runtime>(
     }
 }
 
-/// Hands a billing backlog to chained worker passes. Returns false when there is no backlog or a
-/// worker cannot be dispatched, so the caller rolls up in this execution instead.
+/// Hands a billing backlog to chained worker passes, or returns the loaded state for inline
+/// execution when there is no backlog or a worker cannot be dispatched.
 fn chain_billing_rollup<R: Runtime>(
     store: &Store<'_, R>,
     settings: &OperationalLogSettings,
+    compacted_through: Option<i64>,
     buffer: &LogBuffer,
     worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
     row: &mut StageRow,
-) -> bool {
+) -> BillingChain {
     let runtime = store.runtime;
-    match billing_rollup::backlogged(runtime, settings) {
-        Ok(true) => {}
-        Ok(false) => return false,
+    let prepared = match billing_rollup::check_backlog(runtime, settings, compacted_through) {
+        Ok(Some(prepared)) if prepared.backlogged => prepared,
+        Ok(Some(prepared)) => return BillingChain::Inline(prepared),
+        Ok(None) => return BillingChain::NotReady,
         Err(error) => {
             row.outcome = "error";
             row.error = Some(error);
-            return true;
+            return BillingChain::Handled;
         }
-    }
+    };
     let mut total = billing_rollup::BillingReport::default();
     let mut passes = 0u32;
     let mut worker_vcpu = 0u64;
@@ -1474,10 +1491,10 @@ fn chain_billing_rollup<R: Runtime>(
         }
     }
     if passes == 0 {
-        return false;
+        return BillingChain::Inline(prepared);
     }
     record_billing(row, total, Some((passes, worker_vcpu)));
-    true
+    BillingChain::Handled
 }
 
 /// Adds a rollup to the compaction row. `workers` holds the dispatched passes and their vCPU,
@@ -3800,6 +3817,169 @@ mod tests {
             rum_reads(&rt),
             3,
             "cleared defer must re-enable immediate rum_compact_due checks"
+        );
+    }
+
+    #[test]
+    fn compact_stage_reuses_compact_and_billing_state_reads() {
+        struct BillingRt {
+            base: TestRt,
+            kv_reads: RefCell<Vec<String>>,
+            forbid_worker: std::cell::Cell<bool>,
+            worker_calls: std::cell::Cell<u32>,
+        }
+        impl crate::setup::SetupStores for BillingRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for BillingRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.kv_reads.borrow_mut().push(k.to_owned());
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.base.admin_fos(request)
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                self.worker_calls.set(self.worker_calls.get() + 1);
+                if self.forbid_worker.get() {
+                    vec![Err(crate::shell::WORKER_DISPATCH_FORBIDDEN.into())]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let day_label = |day: i64| {
+            let t = time::OffsetDateTime::from_unix_timestamp(day * 86_400).unwrap();
+            format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
+        };
+        let rt = BillingRt {
+            base: TestRt::default(),
+            kv_reads: RefCell::new(Vec::new()),
+            forbid_worker: std::cell::Cell::new(false),
+            worker_calls: std::cell::Cell::new(0),
+        };
+        let now = rt.now() as i64;
+        let today = now.div_euclid(86_400);
+        let closed_last = (now - 2 * 3600).div_euclid(86_400) - 1;
+        let mut done = serde_json::Map::new();
+        let mut checked = serde_json::Map::new();
+        for kind in LogKind::ALL {
+            done.insert(kind.as_str().to_owned(), json!(closed_last));
+            for day in (today - 2)..=today {
+                checked.insert(format!("{}:{}", kind.as_str(), day_label(day)), json!(now));
+            }
+        }
+        rt.base.kv.borrow_mut().insert(
+            "logs:compact_state".into(),
+            json!({"done": done, "checked": checked}),
+        );
+        let mut days = serde_json::Map::new();
+        for day in (today - 31)..=closed_last {
+            days.insert(day.to_string(), json!({"complete": true, "checked": now}));
+        }
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert("logs:billing_state".into(), json!({"days": days.clone()}));
+
+        let mut service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        service.delete_after = true;
+        let settings = OperationalLogSettings::default();
+        let buffer = LogBuffer::new("svc1", "t1");
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let count = |key: &str| {
+            rt.kv_reads
+                .borrow()
+                .iter()
+                .filter(|k| k.as_str() == key)
+                .count()
+        };
+
+        let mut metrics = Vec::new();
+        assert!(compact_stage(&store, &settings, &buffer, &mut metrics).is_none());
+        assert_eq!(count("logs:compact_state"), 1);
+        assert_eq!(count("logs:billing_state"), 1);
+        assert_eq!(rt.worker_calls.get(), 0);
+
+        days.insert(
+            closed_last.to_string(),
+            json!({"complete": false, "next": 1, "checked": now}),
+        );
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert("logs:billing_state".into(), json!({"days": days}));
+        rt.forbid_worker.set(true);
+        rt.kv_reads.borrow_mut().clear();
+        assert!(compact_stage(&store, &settings, &buffer, &mut metrics).is_none());
+        assert_eq!(rt.worker_calls.get(), 1);
+        assert_eq!(count("logs:compact_state"), 1);
+        assert_eq!(count("logs:billing_state"), 1);
+        assert_eq!(
+            rt.base.kv.borrow()["logs:billing_state"]["days"][closed_last.to_string()]["complete"],
+            true
         );
     }
 }

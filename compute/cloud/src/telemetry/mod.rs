@@ -1097,6 +1097,17 @@ fn audit_rows(
     rows: &mut Vec<Value>,
 ) -> Result<Option<&'static str>, String> {
     let archived_seq = cursor["audit_seq"].as_u64();
+    let mut prefetched = None;
+    if let Some(next_seq) = archived_seq.and_then(|archived| archived.checked_add(1)) {
+        // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys and GC only
+        // removes `seq <= archived`, so probing `archived + 1` avoids listing when caught up.
+        let next_key = format!("audit:{next_seq:020}");
+        match runtime.admin_get(&next_key) {
+            Ok(None) => return Ok(None),
+            Ok(Some(record)) => prefetched = Some((next_key, record)),
+            Err(_) => {}
+        }
+    }
     let mut truncation_reason = None;
     let mut keys = match list_all(runtime, "audit:") {
         Ok(keys) => keys,
@@ -1114,12 +1125,24 @@ fn audit_rows(
         if archived_seq.is_some_and(|archived| seq <= archived) {
             continue;
         }
-        if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
-            truncation_reason = Some("kv_budget");
-            break;
-        }
-        let Some(record) = runtime.admin_get(&key)? else {
-            continue;
+        let prefetched_record = match &prefetched {
+            Some((prefetched_key, _)) if prefetched_key.as_str() == key => {
+                prefetched.take().map(|(_, record)| record)
+            }
+            _ => None,
+        };
+        let record = match prefetched_record {
+            Some(record) => record,
+            None => {
+                if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
+                    truncation_reason = Some("kv_budget");
+                    break;
+                }
+                let Some(record) = runtime.admin_get(&key)? else {
+                    continue;
+                };
+                record
+            }
         };
         rows.push(auth_audit_row(sid, seq, &record.value));
     }
@@ -1532,5 +1555,160 @@ impl OperationalLogSettings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod audit_rows_tests {
+    use super::*;
+    use crate::admin::Record;
+    use crate::setup::SetupStores;
+    use crate::shell::KvPage;
+
+    #[derive(Default)]
+    struct AuditRt {
+        kv: RefCell<BTreeMap<String, Record>>,
+        gets: RefCell<Vec<String>>,
+        lists: Cell<u32>,
+        fail_get_key: Option<String>,
+    }
+
+    impl SetupStores for AuditRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for AuditRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_700_000_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn kv_ops(&self) -> u32 {
+            self.gets.borrow().len() as u32 + self.lists.get()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.gets.borrow_mut().push(key.into());
+            if self.fail_get_key.as_deref() == Some(key) {
+                return Err("transient_error".into());
+            }
+            Ok(self.kv.borrow().get(key).cloned())
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.lists.set(self.lists.get() + 1);
+            Ok(KvPage::from_sorted_keys(
+                self.kv.borrow().keys().cloned(),
+                prefix,
+                cursor,
+                limit,
+            ))
+        }
+    }
+
+    fn seed_audit(rt: &AuditRt, seq: u64) {
+        rt.kv.borrow_mut().insert(
+            format!("audit:{seq:020}"),
+            Record {
+                generation: "1".into(),
+                value: json!({
+                    "actor": "a",
+                    "action": "login",
+                    "target": "t",
+                    "time": 100,
+                    "ip": "1.1.1.1",
+                }),
+            },
+        );
+    }
+
+    #[test]
+    fn audit_rows_skips_list_when_next_seq_missing() {
+        let rt = AuditRt::default();
+        seed_audit(&rt, 5);
+        let mut rows = Vec::new();
+        let reason = audit_rows(&rt, "svc1", &json!({"audit_seq": 5}), &mut rows).unwrap();
+        assert_eq!(reason, None);
+        assert!(rows.is_empty());
+        assert_eq!(rt.lists.get(), 0);
+        assert_eq!(*rt.gets.borrow(), vec!["audit:00000000000000000006"]);
+    }
+
+    #[test]
+    fn audit_rows_falls_back_to_list_and_reuses_prefetched_next_seq() {
+        let rt = AuditRt::default();
+        seed_audit(&rt, 5);
+        seed_audit(&rt, 6);
+        seed_audit(&rt, 7);
+        let mut rows = Vec::new();
+        let reason = audit_rows(&rt, "svc1", &json!({"audit_seq": 5}), &mut rows).unwrap();
+        assert_eq!(reason, None);
+        let seqs: Vec<u64> = rows
+            .iter()
+            .map(|r| r["source_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![7, 6]);
+        assert_eq!(rt.lists.get(), 1);
+        assert_eq!(
+            *rt.gets.borrow(),
+            vec!["audit:00000000000000000006", "audit:00000000000000000007"]
+        );
+    }
+
+    #[test]
+    fn audit_rows_lists_without_probe_when_cursor_seq_missing() {
+        let rt = AuditRt::default();
+        seed_audit(&rt, 1);
+        let mut rows = Vec::new();
+        let reason = audit_rows(&rt, "svc1", &json!({}), &mut rows).unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source_seq"], 1);
+        assert_eq!(rt.lists.get(), 1);
+        assert_eq!(*rt.gets.borrow(), vec!["audit:00000000000000000001"]);
+    }
+
+    #[test]
+    fn audit_rows_falls_back_to_list_on_probe_error() {
+        let rt = AuditRt {
+            fail_get_key: Some("audit:00000000000000000006".into()),
+            ..AuditRt::default()
+        };
+        seed_audit(&rt, 6);
+        let mut rows = Vec::new();
+        // Second read of key 6 also fails here, proving probe error fell back to list_all.
+        let err = audit_rows(&rt, "svc1", &json!({"audit_seq": 5}), &mut rows).unwrap_err();
+        assert_eq!(err, "transient_error");
+        assert_eq!(rt.lists.get(), 1);
     }
 }

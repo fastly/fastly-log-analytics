@@ -1450,6 +1450,17 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 if path != "/api/header-badge" {
                     authorize_admin(user.role)?;
                 }
+                if path == "/api/header-badge" {
+                    let (body, from_cache) = self.cached_header_badge();
+                    let response = Response::new(200, body)
+                        .header("content-type", "application/json")
+                        .private();
+                    return Ok(if from_cache {
+                        response
+                    } else {
+                        response.compress_hint()
+                    });
+                }
                 let fresh = if path == "/api/sync-status" {
                     let query = crate::http::query_of(&request.path);
                     crate::http::query_value(query, "fresh")
@@ -1475,14 +1486,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 }
                 let payload = match path {
                     "/api/sync-status" => self.sync_status(),
-                    "/api/header-badge" => {
-                        let status = self.sync_status();
-                        json!({
-                            "configured": status["configured"],
-                            "request": status["request"],
-                            "rum": status["rum"],
-                        })
-                    }
                     _ => self.cron_runs(),
                 };
                 if let (Some(key), Some(sid)) = (&cache_key, &sid) {
@@ -1695,6 +1698,36 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 "error": last_error.unwrap_or_else(|| "unknown".into()),
             }));
         }
+    }
+
+    fn cached_header_badge(&self) -> (Vec<u8>, bool) {
+        let sid = crate::admin::installed_service_id(self.runtime);
+        let cache_key = sid
+            .as_deref()
+            .map(|sid| crate::admin::status_cache_key("header-badge", sid));
+        if let Some(key) = &cache_key {
+            if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(key) {
+                return (body, true);
+            }
+        }
+        let status = self.sync_status();
+        let payload = json!({
+            "configured": status["configured"],
+            "request": status["request"],
+            "rum": status["rum"],
+        });
+        let body = payload.to_string().into_bytes();
+        if let (Some(key), Some(sid)) = (&cache_key, &sid) {
+            let surrogate = crate::admin::status_surrogate(sid);
+            let _ = self.runtime.core_cache_put(
+                key,
+                &[surrogate.as_str()],
+                crate::admin::STATUS_CACHE_TTL,
+                body.clone(),
+                Vec::new(),
+            );
+        }
+        (body, false)
     }
 
     fn sync_status(&self) -> Value {
@@ -1988,10 +2021,11 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             .transpose()?
             .unwrap_or_default();
         let header_badge = if matches!(user.role, Role::Analyst | Role::AnalystNoPii) {
-            let status = self.sync_status();
+            let (body, _) = self.cached_header_badge();
+            let badge: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             Some(json!({
-                "request": status["request"],
-                "rum": status["rum"],
+                "request": badge["request"],
+                "rum": badge["rum"],
             }))
         } else {
             None
@@ -3728,12 +3762,94 @@ mod tests {
 
     #[test]
     fn bootstrap_redacts_analyst_services_and_filters_no_pii_views() {
-        let platform = platform(true);
-        seed_bootstrap_service(&platform);
-        seed_bootstrap_views(&platform);
-        let shell_cases = [(Role::Analyst, 2), (Role::AnalystNoPii, 1)];
+        struct CachedPlatform {
+            inner: Platform,
+            cache: RefCell<BTreeMap<String, (CoreCacheEntry, Vec<String>)>>,
+            get_keys: RefCell<Vec<String>>,
+            cache_lookups: std::cell::Cell<u32>,
+            cache_puts: std::cell::Cell<u32>,
+        }
+        impl SetupStores for CachedPlatform {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CachedPlatform {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.inner)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(&self.inner)
+            }
+            fn checks(&self, deep: bool) -> Result<Value, String> {
+                self.inner.checks(deep)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.get_keys.borrow_mut().push(key.into());
+                Runtime::admin_get(&self.inner, key)
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                let mut cache = self.cache.borrow_mut();
+                let existing = cache.get(key).map(|(entry, _)| entry.clone());
+                let keys = surrogate_keys.iter().map(|k| k.to_string()).collect();
+                cache.insert(key.into(), (update(existing), keys));
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                self.cache_lookups.set(self.cache_lookups.get() + 1);
+                Ok(self.cache.borrow().get(key).map(|(entry, _)| entry.clone()))
+            }
+        }
 
-        for (role, expected_views) in shell_cases {
+        let inner = platform(true);
+        seed_bootstrap_service(&inner);
+        seed_bootstrap_views(&inner);
+        let platform = CachedPlatform {
+            inner,
+            cache: RefCell::new(BTreeMap::new()),
+            get_keys: RefCell::new(Vec::new()),
+            cache_lookups: std::cell::Cell::new(0),
+            cache_puts: std::cell::Cell::new(0),
+        };
+        let badge_key = crate::admin::status_cache_key("header-badge", "fixtureService");
+        let shell_cases = [(Role::Analyst, 2, true), (Role::AnalystNoPii, 1, false)];
+        let mut first_gets = 0usize;
+
+        for (role, expected_views, expect_miss) in shell_cases {
+            platform.get_keys.borrow_mut().clear();
+            platform.cache_lookups.set(0);
+            platform.cache_puts.set(0);
             let (state, cookie) = signed_bootstrap_state(role);
             let shell = Shell::new(&platform, &state, &[]);
             let response = shell.handle(&bootstrap_request(
@@ -3753,11 +3869,49 @@ mod tests {
             assert_eq!(service["ngwaf_configured"], false);
             assert_eq!(body["settings"]["analyst_name"], "Bootstrap User");
             assert!(body["header_badge"].is_object());
+            assert!(body["header_badge"].get("configured").is_none());
+            assert!(body["header_badge"].get("request").is_some());
+            assert!(body["header_badge"].get("rum").is_some());
             assert!(!service["active_log_field_ids"]
                 .as_array()
                 .unwrap()
                 .is_empty());
             assert!(!body.to_string().contains("PRIVATE_"));
+            let gets = platform.get_keys.borrow();
+            assert_eq!(platform.cache_lookups.get(), 1);
+            if expect_miss {
+                first_gets = gets.len();
+                assert_eq!(platform.cache_puts.get(), 1);
+                for key in [
+                    crate::ingest::WATERMARK_KEY,
+                    "cron:state",
+                    "ingest:rum:watermark",
+                ] {
+                    assert!(gets.iter().any(|k| k == key), "miss should read {key}");
+                }
+                let cache = platform.cache.borrow();
+                let ((cached_body, _), surrogates) = cache.get(&badge_key).unwrap();
+                assert_eq!(
+                    surrogates,
+                    &vec![crate::admin::status_surrogate("fixtureService")]
+                );
+                let cached_json: Value = serde_json::from_slice(cached_body).unwrap();
+                assert_eq!(cached_json["configured"], true);
+            } else {
+                assert_eq!(platform.cache_puts.get(), 0);
+                for key in [
+                    crate::ingest::WATERMARK_KEY,
+                    "cron:state",
+                    "ingest:rum:watermark",
+                ] {
+                    assert!(!gets.iter().any(|k| k == key), "hit must skip {key}");
+                }
+                assert!(
+                    first_gets.saturating_sub(gets.len()) >= 3,
+                    "expected cache hit to save at least 3 KV reads: miss={first_gets}, hit={}",
+                    gets.len()
+                );
+            }
         }
     }
 

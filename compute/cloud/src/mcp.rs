@@ -627,7 +627,11 @@ pub fn handle_request(
                 .collect();
             let service_history = crate::admin::service_history(snapshot.service_audit);
             let ingest_watermark = watermark_summary(runtime);
-            let rum_extents = crate::ingest::rum_extents(runtime).ok().flatten();
+            let rum_extents = if active.is_some() {
+                crate::ingest::rum_extents(runtime).ok().flatten()
+            } else {
+                None
+            };
             items.push(json!({
                 "service": active.as_ref().map(sanitized_service_summary),
                 "clock": snapshot.clock,
@@ -1574,5 +1578,90 @@ mod tests {
         let acct_redacted = call_tool(&runtime, "fla_log_accounting");
         assert_eq!(acct_redacted["content"][0]["text"], "[REDACTED_SECRET]");
         assert_eq!(acct_redacted["metadata"]["limitation"], "redacted");
+    }
+
+    #[test]
+    fn test_log_accounting_skips_rum_extents_when_no_active_service() {
+        struct TrackingRuntime {
+            inner: MockRuntime,
+            get_keys: std::cell::RefCell<Vec<String>>,
+        }
+        impl SetupStores for TrackingRuntime {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for TrackingRuntime {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, deep: bool) -> Result<Value, String> {
+                self.inner.checks(deep)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.get_keys.borrow_mut().push(key.into());
+                self.inner.admin_get(key)
+            }
+        }
+
+        let mut records = BTreeMap::new();
+        records.insert(
+            "ingest:rum:watermark".into(),
+            Record {
+                generation: "1".into(),
+                value: json!({
+                    "rum_stats": { "latest_log": 1700000450, "rows": 77, "at": 1700000460 }
+                }),
+            },
+        );
+        let runtime = TrackingRuntime {
+            inner: MockRuntime {
+                records,
+                checks: json!({}),
+            },
+            get_keys: std::cell::RefCell::new(Vec::new()),
+        };
+
+        let result = call_tool_with(
+            &runtime,
+            Role::Admin,
+            None,
+            json!({ "name": "fla_log_accounting" }),
+        )
+        .result
+        .expect("tool result");
+        let items: Vec<Value> =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(items[0]["service"].is_null());
+        assert!(items[0]["rum_extents"].is_null());
+        assert!(!runtime
+            .get_keys
+            .borrow()
+            .iter()
+            .any(|k| k == "ingest:rum:watermark"));
     }
 }
