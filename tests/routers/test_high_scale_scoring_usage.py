@@ -194,6 +194,8 @@ def test_storage_billing_summary_uses_any_status_predicate():
             executed_sql.append(sql)
             res = MagicMock()
             res.fetchone.return_value = (1.5, 0.5, 0.25, 0)
+            if "high_scale_source_objects" in sql:
+                res.fetchone.return_value += (None,)
             return res
 
     class FakePool:

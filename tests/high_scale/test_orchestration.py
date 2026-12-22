@@ -3952,6 +3952,65 @@ def test_prune_expired_ledger_rows_respects_retention_bounds_fks_and_pending() -
         _cleanup()
 
 
+def test_storage_billing_reports_windows_reaching_pruned_ledger_rows_as_incomplete() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-pruned-window"
+    now = datetime.now(UTC)
+
+    def _cleanup() -> None:
+        with control.transaction() as conn:
+            conn.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            conn.execute("DELETE FROM high_scale_billing_prune_horizons WHERE service_id = %s", (sid,))
+
+    _cleanup()
+    try:
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, discovered_at, updated_at) VALUES (%s, %s, 'request', 'k', 'c', 1000000000, "
+                "'source_deleted', %s, %s)",
+                (f"{sid}:k", sid, now - timedelta(days=70), now - timedelta(days=40)),
+            )
+        old = (now - timedelta(days=50), now - timedelta(days=45))
+        recent = (now - timedelta(days=20), now)
+        before = control.storage_billing_summary(sid, *old)
+        assert before[1] == pytest.approx(120.0) and before[3] is True
+
+        assert control.prune_expired_ledger_rows(sid, {"request": 10})["source_objects"] == 1
+
+        after = control.storage_billing_summary(sid, *old)
+        assert after[1] == 0.0 and after[3] is False
+        assert "high-scale:pruned_ledger_rows" in after[4]
+        assert control.storage_billing_summary(sid, *recent)[3] is True
+        multi = control.storage_billing_summaries_multi(sid, [old, recent])
+        assert (multi[old][3], multi[recent][3]) == (False, True)
+    finally:
+        _cleanup()
+
+
+def test_schema_marks_services_that_may_have_pruned_rows_before_the_horizon_table_existed() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-horizon-seed"
+    now = datetime.now(UTC)
+    with control.transaction() as conn:
+        conn.execute("DROP TABLE high_scale_billing_prune_horizons")
+        conn.execute(
+            "INSERT INTO high_scale_ownership (service_id, owner_epoch, current_owner, source_cursor) "
+            "VALUES (%s, 1, 'owner', '') ON CONFLICT (service_id) DO NOTHING",
+            (sid,),
+        )
+    try:
+        control.create_schema()
+        assert control.storage_billing_summary(sid, now - timedelta(days=40), now)[3] is False
+        assert control.storage_billing_summary(sid, now - timedelta(days=30), now)[3] is True
+    finally:
+        with control.transaction() as conn:
+            conn.execute("DELETE FROM high_scale_billing_prune_horizons")
+            conn.execute("DELETE FROM high_scale_ownership WHERE service_id = %s", (sid,))
+
+
 def test_deletion_sweeper_also_runs_the_archive_expirer() -> None:
     expirer = MagicMock()
     controller = MagicMock()

@@ -356,6 +356,8 @@ def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
             executed.append((sql, tuple(params or ())))
             res = MagicMock()
             res.fetchone.return_value = (1.5, 0.5, 0.25, 0)
+            if "high_scale_source_objects" in sql:
+                res.fetchone.return_value += (None,)
             return res
 
     class FakePool:

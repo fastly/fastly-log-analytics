@@ -70,6 +70,8 @@ ARCHIVE_EXPIRY_MARGIN_DAYS = 1
 FOS_MINIMUM_BILLING_DAYS = 30
 USAGE_BILLING_LOOKBACK_DAYS = 30
 BILLING_LEDGER_RETENTION_DAYS = FOS_MINIMUM_BILLING_DAYS + USAGE_BILLING_LOOKBACK_DAYS
+# A pruned ledger row stopped being billed at least this long before it was pruned.
+PRUNED_BILLING_AGE_DAYS = FOS_MINIMUM_BILLING_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
 _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
     "request": "request",
     "request_aggregate": "request",
@@ -98,6 +100,19 @@ CREATE TABLE IF NOT EXISTS high_scale_ownership (
     drain_complete BOOLEAN NOT NULL DEFAULT FALSE, cutover_committed BOOLEAN NOT NULL DEFAULT FALSE,
     rollback_allowed BOOLEAN NOT NULL DEFAULT FALSE, updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+-- How late pruned ledger rows were still billed, so usage windows reaching past it report incomplete.
+DO $$
+BEGIN
+    IF to_regclass('high_scale_billing_prune_horizons') IS NULL THEN
+        CREATE TABLE high_scale_billing_prune_horizons (
+            service_id TEXT PRIMARY KEY, billed_through TIMESTAMPTZ NOT NULL
+        );
+        -- Rows may already have been pruned before this table existed.
+        INSERT INTO high_scale_billing_prune_horizons
+        SELECT service_id, clock_timestamp() - make_interval(days => {PRUNED_BILLING_AGE_DAYS})
+        FROM high_scale_ownership;
+    END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS high_scale_source_cursors (
     service_id TEXT NOT NULL, domain TEXT NOT NULL, source_cursor TEXT NOT NULL,
     reinspection_cursor TEXT NOT NULL DEFAULT '__initial__',
@@ -2135,7 +2150,8 @@ class PostgresControlPlane:
             with self.transaction(read_only=True) as connection:
                 return connection.execute(
                     "SELECT COALESCE(SUM(live_gbh), 0.0), COALESCE(SUM(del_gbh), 0.0), "
-                    "COALESCE(SUM(min_gbh), 0.0), COALESCE(SUM(incomplete_cnt), 0) FROM ("
+                    "COALESCE(SUM(min_gbh), 0.0), COALESCE(SUM(incomplete_cnt), 0), "
+                    "(SELECT billed_through FROM high_scale_billing_prune_horizons WHERE service_id = %s) FROM ("
                     f"SELECT COALESCE(SUM({live_expr}), 0.0) AS live_gbh, "
                     "0.0::double precision AS del_gbh, "
                     "0.0::double precision AS min_gbh, "
@@ -2167,6 +2183,7 @@ class PostgresControlPlane:
                     "AND discovered_at IS NULL AND updated_at > %s"
                     ") AS src_billing",
                     (
+                        service_id,
                         end_utc,
                         start_utc,
                         start_utc,
@@ -2287,15 +2304,14 @@ class PostgresControlPlane:
             src_row = fut_src.result()
             arc_row = fut_arc.result()
 
-        src_live, src_del, src_min, src_incomplete = src_row or (0.0, 0.0, 0.0, 0)
+        src_live, src_del, src_min, src_incomplete, pruned_through = src_row or (0.0, 0.0, 0.0, 0, None)
         arc_live, arc_del, arc_min, arc_incomplete = arc_row or (0.0, 0.0, 0.0, 0)
         complete = int(src_incomplete or 0) == 0 and int(arc_incomplete or 0) == 0
         return (
             float(src_live or 0.0) + float(arc_live or 0.0),
             float(src_del or 0.0) + float(arc_del or 0.0),
             float(src_min or 0.0) + float(arc_min or 0.0),
-            complete,
-            ["high-scale:archive_manifests", "high-scale:source_objects"],
+            *_billing_completeness(complete, start_utc, pruned_through),
         )
 
     def storage_billing_summaries_multi(
@@ -2330,7 +2346,7 @@ class PostgresControlPlane:
         max_end = max(ends)
         min_cutoff_all = min_start - timedelta(days=min_days)
 
-        def _query_source_multi() -> dict[int, tuple[float, float, float, int]]:
+        def _query_source_multi() -> dict[int, tuple[float, float, float, int, datetime | None]]:
             live_expr = (
                 "GREATEST(r.size_bytes, 0)::double precision * GREATEST(0.0, EXTRACT(EPOCH FROM ("
                 "w.e - GREATEST(COALESCE(r.discovered_at, w.s), w.s)"
@@ -2401,7 +2417,8 @@ class PostgresControlPlane:
                 f"COALESCE(SUM(CASE WHEN NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e) THEN {live_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN r.gone AND {src_win_match} THEN {del_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN r.gone AND {src_win_match} THEN {min_expr} ELSE 0.0 END), 0.0), "
-                f"COALESCE(SUM(CASE WHEN (NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e)) OR (r.gone AND {src_win_match}) THEN r.unknown ELSE 0 END), 0) "
+                f"COALESCE(SUM(CASE WHEN (NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e)) OR (r.gone AND {src_win_match}) THEN r.unknown ELSE 0 END), 0), "
+                "(SELECT billed_through FROM high_scale_billing_prune_horizons WHERE service_id = %s) "
                 "FROM win w LEFT JOIN src_minutes r ON true GROUP BY w.idx ORDER BY w.idx"
             )
             params = (
@@ -2427,13 +2444,15 @@ class PostgresControlPlane:
                 min_days,
                 min_days,
                 gb_hour_denom,
+                service_id,
             )
             with self.transaction(read_only=True) as connection:
                 # A month has some 100,000 minute groups; the default 4 MB would send them to disk.
                 connection.execute("SET LOCAL work_mem = '64MB'")
                 rows = connection.execute(sql, params).fetchall()
             return {
-                int(r[0]): (float(r[1] or 0.0), float(r[2] or 0.0), float(r[3] or 0.0), int(r[4] or 0)) for r in rows
+                int(r[0]): (float(r[1] or 0.0), float(r[2] or 0.0), float(r[3] or 0.0), int(r[4] or 0), r[5])
+                for r in rows
             }
 
         def _query_archive_multi() -> dict[int, tuple[float, float, float, int]]:
@@ -2529,15 +2548,14 @@ class PostgresControlPlane:
             src_map = fut_src.result()
             arc_map = fut_arc.result()
 
-        for idx, (orig_key, _, _, _) in enumerate(active):
-            s_live, s_del, s_min, s_inc = src_map.get(idx, (0.0, 0.0, 0.0, 0))
+        for idx, (orig_key, s_utc, _, _) in enumerate(active):
+            s_live, s_del, s_min, s_inc, pruned_through = src_map.get(idx, (0.0, 0.0, 0.0, 0, None))
             a_live, a_del, a_min, a_inc = arc_map.get(idx, (0.0, 0.0, 0.0, 0))
             out[orig_key] = (
                 s_live + a_live,
                 s_del + a_del,
                 s_min + a_min,
-                (s_inc == 0 and a_inc == 0),
-                list(sources),
+                *_billing_completeness(s_inc == 0 and a_inc == 0, s_utc, pruned_through),
             )
         return out
 
@@ -2815,12 +2833,13 @@ class PostgresControlPlane:
         if not prunable_base and not prunable_pub:
             return counts
 
+        billed_ends: list[datetime] = []
         with self.transaction() as connection:
             connection.execute("SET LOCAL lock_timeout = '5s'")
             connection.execute("SET LOCAL statement_timeout = '30s'")
             if prunable_base:
                 base_domains = sorted(prunable_base)
-                archive_expired_cutoff_days = FOS_MINIMUM_BILLING_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+                archive_expired_cutoff_days = PRUNED_BILLING_AGE_DAYS
                 archive_created_cutoff_days = BILLING_LEDGER_RETENTION_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
                 # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
                 # cascades are bounded explicitly instead of deleting unbounded children in one statement.
@@ -2871,10 +2890,20 @@ class PostgresControlPlane:
                     "FOR UPDATE OF am SKIP LOCKED"
                     ") "
                     "DELETE FROM high_scale_archive_manifests target "
-                    "USING doomed WHERE target.ctid = doomed.ctid",
-                    (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
+                    "USING doomed WHERE target.ctid = doomed.ctid "
+                    "RETURNING GREATEST(target.archive_expired_at, target.created_at + make_interval(days => %s))",
+                    (
+                        service_id,
+                        base_domains,
+                        archive_expired_cutoff_days,
+                        archive_created_cutoff_days,
+                        row_limit,
+                        FOS_MINIMUM_BILLING_DAYS,
+                    ),
                 )
                 counts["archive_manifests"] = int(cur.rowcount or 0)
+                if counts["archive_manifests"]:
+                    billed_ends.extend(row[0] for row in cur.fetchall())
 
                 source_cutoffs: dict[tuple[int, int], list[str]] = {}
                 for dom, days in sorted(prunable_base.items()):
@@ -2903,14 +2932,33 @@ class PostgresControlPlane:
                         "FOR UPDATE OF so SKIP LOCKED"
                         ") "
                         "DELETE FROM high_scale_source_objects target "
-                        "USING doomed WHERE target.ctid = doomed.ctid",
-                        (service_id, doms, updated_cutoff_days, discovered_cutoff_days, remaining),
+                        "USING doomed WHERE target.ctid = doomed.ctid "
+                        "RETURNING GREATEST(target.updated_at, target.discovered_at + make_interval(days => %s))",
+                        (
+                            service_id,
+                            doms,
+                            updated_cutoff_days,
+                            discovered_cutoff_days,
+                            remaining,
+                            FOS_MINIMUM_BILLING_DAYS,
+                        ),
                     )
-                    counts["source_objects"] += int(cur.rowcount or 0)
+                    deleted = int(cur.rowcount or 0)
+                    counts["source_objects"] += deleted
+                    if deleted:
+                        billed_ends.extend(row[0] for row in cur.fetchall())
                 connection.execute(
                     "DELETE FROM high_scale_source_activity_hours WHERE service_id = %s "
                     "AND hour < statement_timestamp() - make_interval(days => %s)",
                     (service_id, BILLING_LEDGER_RETENTION_DAYS),
+                )
+
+            if billed_ends:
+                connection.execute(
+                    "INSERT INTO high_scale_billing_prune_horizons (service_id, billed_through) VALUES (%s, %s) "
+                    "ON CONFLICT (service_id) DO UPDATE SET billed_through = "
+                    "GREATEST(high_scale_billing_prune_horizons.billed_through, EXCLUDED.billed_through)",
+                    (service_id, max(billed_ends)),
                 )
 
             pub_cutoffs: dict[int, list[str]] = {}
@@ -4000,6 +4048,15 @@ def _require_text(value: str, name: str) -> None:
 def _require_texts(**fields: str) -> None:
     for name, value in fields.items():
         _require_text(value, name)
+
+
+def _billing_completeness(
+    rows_complete: bool, start: datetime, pruned_through: datetime | None
+) -> tuple[bool, list[str]]:
+    sources = ["high-scale:archive_manifests", "high-scale:source_objects"]
+    if pruned_through is not None and start < pruned_through:
+        return False, [*sources, "high-scale:pruned_ledger_rows"]
+    return rows_complete, sources
 
 
 def _observed_utc(now: datetime | None) -> datetime:

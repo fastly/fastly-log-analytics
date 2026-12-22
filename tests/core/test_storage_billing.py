@@ -222,7 +222,7 @@ def test_postgres_control_plane_storage_billing_summary_aggregates_in_sql() -> N
         def execute(self, sql: str, _params=()):
             self.queries.append(sql)
             if "high_scale_source_objects" in sql:
-                return FakeCursor((4.0, 4.0, 6.0, 0))
+                return FakeCursor((4.0, 4.0, 6.0, 0, None))
             if "high_scale_archive_manifests" in sql:
                 return FakeCursor((8.0, 0.0, 4.0, 1))
             raise AssertionError(f"unexpected query: {sql}")
@@ -277,7 +277,7 @@ def test_postgres_control_plane_storage_billing_summary_runs_table_scans_concurr
             seen_sql.append(sql)
             barrier.wait()
             if "high_scale_source_objects" in sql:
-                return FakeCursor((1.0, 2.0, 3.0, 0))
+                return FakeCursor((1.0, 2.0, 3.0, 0, None))
             if "high_scale_archive_manifests" in sql:
                 return FakeCursor((4.0, 5.0, 6.0, 0))
             raise AssertionError(f"unexpected query: {sql}")
@@ -297,6 +297,8 @@ def test_postgres_control_plane_storage_billing_summary_runs_table_scans_concurr
     import re
 
     for sql in seen_sql:
+        # The prune-horizon primary-key lookup is not a ledger scan.
+        sql = re.sub(r"\(SELECT billed_through FROM [^)]*\)", "", sql)
         expected_branches = sql.count("UNION ALL") + 1
         assert expected_branches >= 3
         where_clauses = re.findall(r"\bWHERE\s+(.*?)(?=\s+UNION ALL\b|\)\s*AS\b|$)", sql, flags=re.DOTALL)
