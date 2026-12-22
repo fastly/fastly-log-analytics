@@ -139,6 +139,29 @@ fn sweep_persists_cursor_when_budget_expires_before_any_deletions() {
 }
 
 #[test]
+fn keys_a_sweep_leaves_pending_keep_their_sizes_for_a_later_request() {
+    let fake = Fake::new(BASE + 40 * DAY);
+    let expired = put_processed(&fake, "processed/request/", BASE, "1-2-a-n1");
+    fake.fail_delete_keys.borrow_mut().insert(expired.clone());
+    sweep_request(&fake);
+    assert!(fake.bucket.borrow().contains_key(&expired));
+
+    // A new request has listed nothing, so the size must come from the saved state.
+    fake.usage.forget_sizes(std::slice::from_ref(&expired));
+    fake.usage.drain_rows(&Default::default());
+    fake.fail_delete_keys.borrow_mut().clear();
+    sweep_request(&fake);
+    assert!(!fake.bucket.borrow().contains_key(&expired));
+    let deleted: u64 = fake
+        .usage
+        .drain_rows(&Default::default())
+        .iter()
+        .map(|row| row["bytes_deleted"].as_u64().unwrap())
+        .sum();
+    assert_eq!(deleted, 10);
+}
+
+#[test]
 fn sweep_purges_the_service_edge_cache_only_after_deleting() {
     let fake = Fake::new(BASE + 40 * DAY);
     let fresh = put_processed(&fake, "processed/request/", BASE + 39 * DAY, "1-2-a-n1");

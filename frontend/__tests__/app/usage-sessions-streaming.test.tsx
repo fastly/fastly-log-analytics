@@ -634,7 +634,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     renderWithQuery(<UsagePage />, { queryClient })
     const label = async (text: string) => (await screen.findByText(text)).closest('tr') as HTMLElement
     const order = ['Live Storage:', '↳ Request data:', '↳ RUM data:', '↳ Other:', 'Deleted (Still Billed):',
-      '↳ Raw request logs:', '↳ Raw RUM logs:', '↳ Compaction:', '↳ Expired by retention:']
+      '↳ Raw request logs:', '↳ Raw RUM logs:', '↳ Compaction:', '↳ Retention and Delete Data:']
     const rows = await Promise.all(order.map(label))
     for (let i = 1; i < rows.length; i++) {
       expect(rows[i - 1].compareDocumentPosition(rows[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()

@@ -576,8 +576,27 @@ struct SweepState {
     cutoff_ts: i64,
     cursor: Option<String>,
     pending: Vec<String>,
+    /// Sizes of the leading `pending` keys, so a later execution can still record their bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_sizes: Vec<u64>,
     done: bool,
     updated: u64,
+}
+
+impl SweepState {
+    fn retain_pending(&mut self, keys: Vec<String>) {
+        let sizes: BTreeMap<&str, u64> = self
+            .pending
+            .iter()
+            .map(String::as_str)
+            .zip(self.pending_sizes.iter().copied())
+            .collect();
+        self.pending_sizes = keys
+            .iter()
+            .map_while(|key| sizes.get(key.as_str()).copied())
+            .collect();
+        self.pending = keys;
+    }
 }
 
 /// Completion marker stored under `retention:state.last_sweep` after a scheduled or manual sweep.
@@ -1150,6 +1169,9 @@ fn sweep_target<R: Runtime>(
             generation: wanted,
             cutoff_ts,
             pending: previous.map(|p| p.pending.clone()).unwrap_or_default(),
+            pending_sizes: previous
+                .map(|p| p.pending_sizes.clone())
+                .unwrap_or_default(),
             ..Default::default()
         },
     };
@@ -1180,6 +1202,15 @@ fn sweep_target<R: Runtime>(
                 }
                 marked.set(true);
             }
+            if let Some(usage) = runtime.usage_agg() {
+                usage.note_sizes(
+                    state
+                        .pending
+                        .iter()
+                        .map(String::as_str)
+                        .zip(state.pending_sizes.iter().copied()),
+                );
+            }
             let outcome = match delete_keys_with_budget(
                 store,
                 &state.pending,
@@ -1198,7 +1229,7 @@ fn sweep_target<R: Runtime>(
             report.deleted += outcome.deleted.len() as u64;
             report.failed += outcome.failed.len() as u64;
             report.deleted_keys.extend(outcome.deleted.iter().cloned());
-            state.pending = outcome.failed;
+            state.retain_pending(outcome.failed);
             if !persist(&mut state)? {
                 return Ok(false);
             }
@@ -1227,11 +1258,13 @@ fn sweep_target<R: Runtime>(
         };
         let page = store.list(prefix, start_after, None, 1000, None)?;
         let mut expired = Vec::new();
+        let mut expired_sizes = Vec::new();
         let mut reached_live = false;
         for object in &page.objects {
             match folder_end(&object.key, prefix) {
                 Some(end) if end <= state.cutoff_ts => {
                     expired.push(object.key.clone());
+                    expired_sizes.push(object.size);
                     report.bytes += object.size;
                 }
                 Some(_) => reached_live = true,
@@ -1253,6 +1286,7 @@ fn sweep_target<R: Runtime>(
             continue;
         }
         state.pending = expired;
+        state.pending_sizes = expired_sizes;
         if !persist(&mut state)? {
             return Ok(false);
         }

@@ -11,7 +11,7 @@ import {
   createIngestLifecycleFold,
   finalizeIngestLifecycle,
   foldIngestRows,
-  retentionCreatedAt,
+  deletedKeyCreatedAt,
 } from "../telemetry/ingest-lifecycle";
 import { reconcileStorage, adminRequest } from "../telemetry/admin";
 import { parseTimestampMs, snapshotRequestedAtMs, type LogsRange } from "../telemetry/kinds";
@@ -1843,7 +1843,7 @@ function parseRows(
         typeof row.bytes_deleted_complete === "boolean"
           ? row.bytes_deleted_complete
           : undefined,
-      created_at: retentionCreatedAt(row.caller, row.sample_key),
+      created_at: deletedKeyCreatedAt(row.caller, row.sample_key),
       est_cost_usd: num(row, "est_cost_usd", "fos_usage"),
     })),
     api_telemetry: rows(raw.api_telemetry, "api_telemetry", (row) => ({

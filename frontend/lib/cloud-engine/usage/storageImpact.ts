@@ -1,3 +1,4 @@
+import { isRetentionOrDeleteData } from "../telemetry/ingest-lifecycle";
 import type { StorageBillingInterval } from "./storageBilling";
 import type { FosUsageRow, IngestOutput } from "./summary";
 
@@ -14,7 +15,7 @@ export interface StorageImpactBreakdown {
   processedRequestObjects: number;
   /** Parquet compaction deleted inside the window and still billed. */
   compactionDeletedBytes: number;
-  /** Parquet the retention job expired inside the window and still billed. */
+  /** Parquet retention expired or Delete Data removed inside the window and still billed. */
   retentionDeletedBytes: number;
   /**
    * False when the service keeps raw logs (`delete_after` off): the raw files are then live objects and the
@@ -49,12 +50,14 @@ export function storageImpactBreakdown(input: {
     input.live.filter((interval) => interval.dataset === dataset).reduce((total, interval) => total + interval.bytes, 0);
   const rawDeletions = deletions.filter((row) => row.dataset.startsWith("raw_"));
   // With deletion on, raw files are live only until ingest picks them up; kept raw outweighs what was deleted.
+  // Delete Data removes raw files either way, so its deletions say nothing about that setting.
   const liveRaw = liveBytes("raw_request") + liveBytes("raw_rum");
   const exact = input.deletedBytesByDataset ?? rawDeletionBytes(input.ingestDeleted, input.window);
   const recent = input.recentDeletedBytesByDataset ?? (input.ingestDeleted.length
     ? rawDeletionBytes(input.ingestDeleted, { ...input.window, includeExpired: true })
     : exact);
-  const rawLogsDeleted = Object.keys(recent).length > 0 || rawDeletions.length > 0 || liveRaw === 0;
+  const rawLogsDeleted = Object.keys(recent).length > 0 ||
+    rawDeletions.some((row) => !row.caller.endsWith("cron:delete_data")) || liveRaw === 0;
   const rawBytes = (dataset: string) => {
     if (!rawLogsDeleted) return liveBytes(dataset);
     const reported = sum(rawDeletions.filter((row) => row.dataset === dataset));
@@ -74,7 +77,11 @@ export function storageImpactBreakdown(input: {
     compactionDeletedBytes: sum(
       deletions.filter((row) => PROCESSED.has(row.dataset) && row.caller.includes("compact")),
     ),
-    retentionDeletedBytes: sum(deletions.filter((row) => row.caller === "cron:retention")),
+    retentionDeletedBytes: sum(
+      deletions.filter(
+        (row) => isRetentionOrDeleteData(row.caller) && !(rawLogsDeleted && row.dataset.startsWith("raw_")),
+      ),
+    ),
     rawLogsDeleted,
   };
 }

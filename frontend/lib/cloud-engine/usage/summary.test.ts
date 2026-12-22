@@ -666,7 +666,7 @@ it("keeps compaction and retention callers through persisted and live deletion-o
   });
 });
 
-it("dates retention deletions by the deleted key's partition through both read paths", async () => {
+it("dates retention and Delete Data deletions by the deleted key's partition through both read paths", async () => {
   const hourKey = "processed/request/year=2026/month=10/day=01/hour=03/window=a.parquet";
   const dayKey = "processed/ops/cron_runs/year=2026/month=10/day=02/compact=b.parquet";
   const fold = createFosDeletionsFold();
@@ -680,7 +680,7 @@ it("dates retention deletions by the deleted key's partition through both read p
   });
   const restored = deserializeFosDeletionsFold(serializeFosDeletionsFold(fold))!;
   foldFosDeletionRows(restored, [
-    { timestamp: FIXTURE_NOW - 2000, op: "DELETE_OBJECTS", dataset: "pq_ops", caller: "harness:cron:retention", bytes_deleted: 900, sample_key: dayKey },
+    { timestamp: FIXTURE_NOW - 2000, op: "DELETE_OBJECTS", dataset: "pq_ops", caller: "harness:cron:delete_data", bytes_deleted: 900, sample_key: dayKey },
     { timestamp: FIXTURE_NOW - 1000, op: "DELETE_OBJECTS", dataset: "pq_ops", caller: "cron:retention", bytes_deleted: 100, sample_key: "meta/a.json" },
   ]);
   const read = vi.spyOn(ops, "readFosDeletions").mockResolvedValue({
@@ -698,7 +698,7 @@ it("dates retention deletions by the deleted key's partition through both read p
   const logged = [
     [FIXTURE_NOW - 4000, "cron:retention", hourKey],
     [FIXTURE_NOW - 3000, "worker:request_compact", hourKey],
-    [FIXTURE_NOW - 2000, "harness:cron:retention", dayKey],
+    [FIXTURE_NOW - 2000, "harness:cron:delete_data", dayKey],
     [FIXTURE_NOW - 1000, "cron:retention", "meta/a.json"],
   ].map(([timestamp, caller, sample_key]) => ({
     ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE_OBJECTS", timestamp, caller, sample_key,
