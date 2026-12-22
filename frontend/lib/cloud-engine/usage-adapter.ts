@@ -308,11 +308,11 @@ async function storageBillingIntervals(
     if (available > 0) remaining.set(row.dataset, Math.max(0, available - bytes));
     const bytesDeleted = Math.max(0, bytes - available);
     if (bytesDeleted === 0) return;
-    if (current) fosExtraBytes += bytesDeleted;
     const createdAt = row.created_at === undefined ? null : Math.min(row.created_at, row.timestamp);
     const billedUntil = createdAt === null
       ? row.timestamp + minWindowMs
       : Math.max(row.timestamp, createdAt + minWindowMs);
+    if (current && billedUntil > currentWindow.to) fosExtraBytes += bytesDeleted;
     fosDeletionIntervals.push({
       id: `fos_usage:${row.dataset || "unknown"}:${row.timestamp}:${index}`,
       dataset: row.dataset || "unknown",

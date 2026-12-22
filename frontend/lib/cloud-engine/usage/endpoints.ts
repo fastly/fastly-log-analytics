@@ -63,6 +63,7 @@ export interface CloudStorageBillingInput {
     processedRequestBytes: number;
     processedRumBytes: number;
     processedObjects: number;
+    processedRequestObjects: number;
     compactionDeletedBytes: number;
     retentionDeletedBytes: number;
   };
@@ -203,7 +204,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         regular_log_bytes: sb?.impact.requestLogBytes ?? 0,
         processed_request_bytes: sb?.impact.processedRequestBytes ?? 0,
         processed_rum_bytes: sb?.impact.processedRumBytes ?? 0,
-        processed_objects: archiveObjects,
+        processed_objects: sb?.impact.processedRequestObjects ?? 0,
         raw_logs_deleted: sb?.impact.rawLogsDeleted ?? true,
         compute_requests: summary.computeRequests,
         compute_vcpu_ms: summary.computeVcpuMs,

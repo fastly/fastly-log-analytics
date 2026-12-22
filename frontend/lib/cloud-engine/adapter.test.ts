@@ -571,6 +571,39 @@ describe("adapter.ts domain route dispatching", () => {
     }
   });
 
+  it("leaves expired files older than the minimum billing term out of the deleted-but-billed bytes", async () => {
+    const now = fixtureUsageInput.now;
+    const day = 86_400_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
+    const expired = [[1_000, 45], [60, 7]].map(([bytes_deleted, age]) => ({
+      ...fixtureUsageInput.rows.fos_usage[0], op: "DELETE_OBJECTS" as const, dataset: "pq_request",
+      caller: "cron:retention", timestamp: now - day, created_at: now - age * day, bytes_deleted,
+      bytes_deleted_complete: true,
+    }));
+    const input = {
+      ...fixtureUsageInput,
+      telemetryCoverage: { fos_usage: true },
+      rows: { ...fixtureUsageInput.rows, fos_usage: expired },
+    };
+    const summary = usage.summarizeUsage(input);
+    vi.spyOn(usage, "fetchUsageSummary").mockResolvedValue({ ...summary, input, summary, lines: [], totalUsd: 0 });
+    vi.spyOn(usage, "fetchCloudStorageInventory").mockResolvedValue({
+      intervals: [], complete: true, snapshotId: "snap-1", observedAt: now, provenance: "cloud:inventory",
+    });
+    vi.spyOn(usage, "fetchIngestDeletedIntervals").mockResolvedValue({
+      outputs: [], deletedParquetKeys: new Set(), intervals: [], bytes: 0, complete: true,
+      provenance: "cloud:ingest_files",
+    });
+    vi.spyOn(usage, "fetchUsageKindWithCoverage").mockResolvedValue({ rows: [], complete: true });
+
+    const response = await handleCloudAnalyticalRequest(
+      new Request("http://localhost/api/usage/current-storage?days=31"),
+    );
+
+    expect(await response!.json()).toMatchObject({ deleted_bytes: 60, archive_expired_bytes: 60 });
+  });
+
   it("marks legacy deletion usage as incomplete instead of proving a measured zero", async () => {
     vi.spyOn(usage, "fetchUsageSettings").mockResolvedValue(fixtureUsageInput.settings);
     const now = fixtureUsageInput.now;
@@ -1289,13 +1322,13 @@ describe("adapter.ts domain route dispatching", () => {
         new Request(`http://localhost/api/usage/current-storage?${params}`),
       );
 
-      // 40-day-old file: live until deleted (0.5 GB-h). Day-old file: minimum billed (4 GB-h).
+      // 40-day-old file: live until deleted (0.5 GB-h), no longer billed. Day-old file: minimum billed (4 GB-h).
       // Compaction without a creation date: billed from deletion (2 GB-h).
       expect(await response!.json()).toMatchObject({
         deleted_billed_gb_hours: 2.5,
         minimum_billed_gb_hours: 4,
         total_billed_gb_hours: 6.5,
-        deleted_bytes: 4 * BYTES_PER_GB,
+        deleted_bytes: 3 * BYTES_PER_GB,
       });
     });
 

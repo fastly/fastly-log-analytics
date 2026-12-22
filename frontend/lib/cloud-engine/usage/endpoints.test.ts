@@ -125,6 +125,7 @@ describe("buildCloudUsageEndpoints", () => {
         processedRequestBytes: 4_000,
         processedRumBytes: 500,
         processedObjects: 3,
+        processedRequestObjects: 2,
         compactionDeletedBytes: 200,
         retentionDeletedBytes: 100,
       },
