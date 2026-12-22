@@ -62,6 +62,8 @@ pub struct CompactReport {
     pub stopped: Option<&'static str>,
     pub backend_calls: u32,
     pub errors: Vec<String>,
+    /// Committed `ingest_files` `done` day when `logs:compact_state` was read without a CAS conflict.
+    pub compacted_through: Option<i64>,
 }
 
 /// Which window files a reader skips (`covered`) or must read (`read`) given a listing.
@@ -1102,13 +1104,18 @@ pub fn log_compact<R: Runtime>(
     if report.stopped != Some("wall_time") {
         drain(store, &mut state, settings, &mut report, &deferred, &room);
     }
-    if state != original {
+    let committed = if state != original {
         let value = serde_json::to_value(&state).map_err(|_| "compact_state_encode")?;
         runtime.admin_cas(
             STATE_KEY,
             record.as_ref().map(|r| r.generation.as_str()),
             &value,
-        )?;
+        )?
+    } else {
+        true
+    };
+    if committed {
+        report.compacted_through = state.done.get(LogKind::IngestFiles.as_str()).copied();
     }
     report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
     Ok(report)

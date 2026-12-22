@@ -1060,28 +1060,6 @@ fn plan_new<R: Runtime>(
         }
         return Ok(());
     }
-    // One bounded lookahead distinguishes a page boundary from a window boundary. If the
-    // lookahead cannot establish one, hold the final window rather than split its summary.
-    let following_window = if let Some(token) = next_token.as_deref() {
-        let next = ctx
-            .store
-            .list(&raw_prefix, None, Some(token), LIST_PAGE, None)?;
-        let next_candidate = next.objects.into_iter().find(|object| {
-            start_after.as_deref() < Some(object.key.as_str())
-                && super::is_raw_key(&object.key)
-                && !super::below_floor(&object.key, watermark.map(|r| &r.value))
-        });
-        let last_window = candidates
-            .last()
-            .and_then(|object| primary_window(&object.key, &raw_prefix, window_s));
-        match next_candidate {
-            Some(object) => primary_window(&object.key, &raw_prefix, window_s).or(last_window),
-            None if next.next_token.is_none() => None,
-            None => last_window,
-        }
-    } else {
-        None
-    };
     ctx.report.backlog = true;
     if !commit_fields(ctx, 2 + AFTER_DISPATCH)? {
         return Ok(());
@@ -1130,6 +1108,36 @@ fn plan_new<R: Runtime>(
     // A run that cannot take every listed object stops at a window boundary, so the next run
     // converts the rest of that window instead of both writing a summary for it.
     let mut laid = lay(&objects);
+    // One bounded lookahead distinguishes a page boundary from a window boundary. If the
+    // lookahead cannot establish one, hold the final window rather than split its summary.
+    let following_window = if laid.taken == objects.len() {
+        if let Some(token) = next_token.as_deref() {
+            if ctx.width_room(2) == 0 {
+                ctx.report.more_pending = true;
+                return Ok(());
+            }
+            let next = ctx
+                .store
+                .list(&raw_prefix, None, Some(token), LIST_PAGE, None)?;
+            let next_candidate = next.objects.into_iter().find(|object| {
+                start_after.as_deref() < Some(object.key.as_str())
+                    && super::is_raw_key(&object.key)
+                    && !super::below_floor(&object.key, watermark.map(|r| &r.value))
+            });
+            let last_window = objects
+                .last()
+                .and_then(|(key, _)| primary_window(key, &raw_prefix, window_s));
+            match next_candidate {
+                Some(object) => primary_window(&object.key, &raw_prefix, window_s).or(last_window),
+                None if next.next_token.is_none() => None,
+                None => last_window,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let cut = window_cut(
         &objects,
         laid.taken,
@@ -3642,5 +3650,165 @@ mod tests {
             json_len("a\"b\n"),
             serde_json::to_string("a\"b\n").unwrap().len()
         );
+    }
+
+    #[test]
+    fn plan_new_skips_lookahead_list_when_layout_does_not_take_entire_page() {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct PlanRt {
+            kv: RefCell<BTreeMap<String, Record>>,
+            list_tokens: RefCell<Vec<Option<String>>>,
+        }
+        impl crate::setup::SetupStores for PlanRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PlanRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([7; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != generation {
+                    return Ok(false);
+                }
+                let next = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next.to_string(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                let token = crate::http::query_value(request.query, "continuation-token");
+                if request.query.contains("list-type=2") {
+                    self.list_tokens.borrow_mut().push(token.clone());
+                }
+                let body = if token.is_none() {
+                    let contents: String = (0..LIST_PAGE)
+                        .map(|i| {
+                            format!(
+                                "<Contents><Key>{PREFIX}year=2027/month=01/day=15/hour=08/minute={:02}/f{i:03}.zst</Key><Size>1000</Size></Contents>",
+                                i / 20
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "<ListBucketResult>{contents}<IsTruncated>true</IsTruncated><NextContinuationToken>page2</NextContinuationToken></ListBucketResult>"
+                    )
+                } else {
+                    format!(
+                        "<ListBucketResult><Contents><Key>{PREFIX}year=2027/month=01/day=15/hour=08/minute=59/f000.zst</Key><Size>1000</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"
+                    )
+                };
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: body.into_bytes(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let rt = PlanRt::default();
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+            "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+            "last_activated_version": null, "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let buffer = LogBuffer::new("svc", "t1");
+        let options = Options {
+            max_width: 1,
+            relay: 1,
+            segment_bytes: 0,
+            ..Options::request(&rt)
+        };
+        let schema = convert::RequestSchema::for_service(&service);
+        let mut report = Report::default();
+        let mut ctx = Ctx {
+            store: &store,
+            buffer: &buffer,
+            options: &options,
+            report: &mut report,
+            extras_sent: false,
+            schema_hash: schema.hash().to_owned(),
+            custom: schema.custom().to_vec(),
+            plan_key: super::super::plan_key(&options.stream),
+            watermark_key: super::super::watermark_key(&options.stream),
+            watermark_updated: false,
+            vcpu_start: 0,
+        };
+
+        plan_new(&mut ctx, None, None).unwrap();
+
+        assert_eq!(rt.list_tokens.borrow().as_slice(), &[None]);
+        assert_eq!(report.listed, LIST_PAGE as u64);
+        assert_eq!(report.shards_dispatched, 1);
+        assert!(report.backlog);
+        assert!(report.more_pending);
     }
 }
