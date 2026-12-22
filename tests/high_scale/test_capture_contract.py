@@ -82,6 +82,26 @@ def test_extract_custom_fields_preserves_top_level_null_insight_fields_and_bitma
 
 
 @pytest.mark.no_postgres
+def test_capture_masks_retrans_fast_path_matches_wire_decoder() -> None:
+    from backend.high_scale.capture import capture_masks
+
+    for row, expected in [
+        ({"retrans": 0, "raw_json": '{"url":"/","retrans":0}'}, True),
+        ({"retrans": 5, "raw_json": '{"url":"/","retrans":5.0}'}, True),
+        ({"custom_fields": {"retrans": 2}, "raw_json": '{"custom_fields":{"retrans":2}}'}, True),
+        ({"retrans": 1, "raw_json": '{"url":"/","retrans":1.5}'}, False),
+        ({"retrans": 1, "raw_json": '{"url":"/","retrans":true}'}, False),
+        ({"retrans": 1, "raw_json": '{"url":"/","retrans":"1"}'}, True),
+        ({"retrans": 1, "raw_json": '{"url":"/retrans","retrans":1}'}, True),
+        ({"retrans": 1, "raw_json": '{"url":"/","retrans":2}'}, False),
+        ({"retrans": 1, "raw_json": '{"retrans":0,"custom_fields":{"retrans":1}}'}, False),
+        ({"retrans": 1, "raw_json": '{"url":"/\\"retrans\\":1"}'}, False),
+    ]:
+        mask, _ = capture_masks(row, verify_retrans=True)
+        assert covers(mask, "retrans_verified") is expected, row
+
+
+@pytest.mark.no_postgres
 def test_extract_custom_fields_preserves_nested_empty_string_and_maps_none_to_empty() -> None:
     captured_empty = _extract_custom_fields({"custom_fields": {"referer": ""}})
     assert "referer" in captured_empty

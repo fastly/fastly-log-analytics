@@ -77,6 +77,7 @@ PROXY_TYPE_OBSERVED = 1 << 21
 ALL_CAPTURED = (1 << len(_FIELDS_V1)) - 1
 _WIRE_COUNTERS = json.JSONDecoder(parse_float=str, parse_int=str)
 _COUNTER = re.compile(r" *0*([0-9]{1,19})(?:\.0+)? *")
+_RAW_RETRANS_VAL = re.compile(r"\s*:\s*(0|[1-9][0-9]{0,18})(?:\.0+)?(?=[,}\s])")
 
 
 def capture_mask(*fields: str) -> int:
@@ -119,19 +120,28 @@ def capture_masks(row: Mapping[str, Any], *, verify_retrans: bool = False) -> tu
     counter = _retrans_counter(row) if verify_retrans else None
     if replay or (counter is not None and "raw_json" in row):
         raw = row.get("raw_json")
-        source = None
-        if isinstance(raw, str):
-            try:
-                # Normalization truncates fractions and converts booleans to integers. Check the original token.
-                source = _WIRE_COUNTERS.decode(raw) if counter is not None else json_compat.loads(raw)
-            except (ValueError, RecursionError):
-                source = None
-        if replay:
-            if not isinstance(source, dict):
-                return 0, 0
-            row = source
-        if counter is not None and (not isinstance(source, dict) or _retrans_counter(source) != counter):
-            counter = None
+        # Fast path on live ingest: avoid a pure-Python JSON decode when `retrans` appears once unambiguously.
+        fast_verified = False
+        if not replay and counter is not None and isinstance(raw, str) and raw.count("retrans") == 1:
+            idx = raw.find('"retrans"')
+            if idx > 0 and raw[idx - 1] != "\\" and (match := _RAW_RETRANS_VAL.match(raw, idx + 9)):
+                val = int(match[1])
+                if val < 2**63 and val == counter:
+                    fast_verified = True
+        if not fast_verified:
+            source = None
+            if isinstance(raw, str):
+                try:
+                    # Normalization truncates fractions and converts booleans to integers. Check the original token.
+                    source = _WIRE_COUNTERS.decode(raw) if counter is not None else json_compat.loads(raw)
+                except (ValueError, RecursionError):
+                    source = None
+            if replay:
+                if not isinstance(source, dict):
+                    return 0, 0
+                row = source
+            if counter is not None and (not isinstance(source, dict) or _retrans_counter(source) != counter):
+                counter = None
     nested = row.get("custom_fields") or {}
     if not isinstance(nested, Mapping):
         return 0, 0
