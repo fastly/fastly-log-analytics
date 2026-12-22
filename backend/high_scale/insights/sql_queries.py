@@ -104,7 +104,7 @@ _P95 = "quantileTDigestIf(0.95)"
 COMPRESSION_SCAN_MAX_ROWS = 1_000_000
 
 
-def compression_snapshot_sql(scope: str) -> str:
+def compression_snapshot_sql(scope: str, *, sample_clause: str = "") -> str:
     """Derive coverage and rates from one bounded fact stream, without sampled proof."""
     eligible = "status = 200 AND resp_bytes >= 1024 AND url != '' AND match(url, {compress_regex:String})"
     uncompressed = "NOT multiSearchAnyCaseInsensitive(encoding, ['gzip', 'br', 'zstd', 'deflate'])"
@@ -133,7 +133,8 @@ def compression_snapshot_sql(scope: str) -> str:
         f"assumeNotNull(1.0 / ({clickhouse_sample_weight_sql()})) AS sample_prob "
         f"FROM request_facts PREWHERE {scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-        "AND event_timestamp < {window_end:DateTime64(3)} "
+        "AND event_timestamp < {window_end:DateTime64(3)}"
+        f"{sample_clause} "
         f"LIMIT {COMPRESSION_SCAN_MAX_ROWS + 1}) GROUP BY GROUPING SETS ((url), ())) "
         "WHERE proof = 1 OR (w_total >= 10 AND b_total >= 50 AND b_rate <= 0.20 "
         "AND w_rate >= 0.50 AND w_rate >= b_rate + 0.30) "

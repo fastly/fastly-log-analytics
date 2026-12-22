@@ -276,6 +276,92 @@ def test_evaluator_compression_captured_empty_vs_uncaptured_vs_truncated(monkeyp
 
 
 @pytest.mark.no_postgres
+def test_evaluator_compression_samples_when_history_exceeds_scan_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.insights.sql_queries import COMPRESSION_SCAN_MAX_ROWS
+
+    class _LargeHistoryClient(_FakeCompressionClient):
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            settings: dict[str, str] | None = None,
+        ) -> list[dict[str, Any]]:
+            rows = super().execute(sql, params=params, settings=settings)
+            if "GROUP BY hour" in sql or "hour_rows" in sql or "hours" in sql:
+                now = datetime.now(UTC)
+                return [
+                    {
+                        "earliest": now - timedelta(hours=60),
+                        "latest": now,
+                        "has_prior": 1,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_total": 10_800_000,
+                        "hours": [int((now - timedelta(hours=h)).timestamp()) for h in range(48, 0, -1)],
+                        "hour_rows": [450_000] * 48,
+                        "hour_checksums": ["c"] * 48,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                    }
+                ]
+            return rows
+
+    client = _LargeHistoryClient(
+        [
+            {
+                "proof": 1,
+                "url": "",
+                "scanned": 745_000,
+                "missing_encoding": 0,
+                "invalid_values": 0,
+                "invalid_sampling": 0,
+                "min_sample_prob": 1.0,
+                "w_total": 0.0,
+                "b_total": 0.0,
+                "w_rate": None,
+                "b_rate": None,
+            },
+            {
+                "proof": 0,
+                "url": "/bundle.js",
+                "scanned": 745_000,
+                "missing_encoding": 0,
+                "invalid_values": 0,
+                "invalid_sampling": 0,
+                "min_sample_prob": 1.0,
+                "w_total": 100.0,
+                "b_total": 200.0,
+                "w_rate": 0.90,
+                "b_rate": 0.05,
+            },
+        ]
+    )
+    service = SimpleNamespace(service_id="svc-big", client=client)
+    monkeypatch.setattr(evaluator, "is_real_clickhouse_client", lambda _c: False)
+    envelope, has_error = evaluator._evaluate(
+        service,  # type: ignore[arg-type]
+        window_hours=24.0,
+        baseline_hours=24.0,
+        clamp_start=None,
+        clamp_end=None,
+        mask_ips=False,
+        filter_clause="",
+        filter_params={},
+        enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+    )
+    assert not has_error
+    card = {c["id"]: c for c in envelope["insights"]}["payload_compression_regression"]
+    assert "not_evaluated" not in card
+    assert card["items"][0]["label"] == "/bundle.js"
+    snap_calls = [c for c in client.calls if "insight:compression_snapshot" in c[0]]
+    assert len(snap_calls) == 1
+    assert "OR (" in snap_calls[0][0]
+    assert int(snap_calls[0][2]["max_rows_to_read"]) <= COMPRESSION_SCAN_MAX_ROWS * 2
+    assert card.get("_approx") is True
+
+
+@pytest.mark.no_postgres
 def test_extract_custom_fields_normalizes_content_encoding_alias() -> None:
     top_alias = _extract_custom_fields({"content_encoding": "br"})
     assert top_alias["resp_header_content_encoding"] == "br"

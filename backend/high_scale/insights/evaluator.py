@@ -6,6 +6,7 @@ import contextvars
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -77,6 +78,7 @@ from .sql_queries import (
     Detection,
     _base_sql,
     _detection_for,
+    build_pk_time_sample_clause,
     compression_snapshot_sql,
     rewrite_materialized_cf,
 )
@@ -718,6 +720,23 @@ def _evaluate(
 
     def _prepare_standalone(definition: InsightDefinition, detection: Detection) -> _QueryUnit:
         if definition.id == "payload_compression_regression":
+            total_est_rows = sum(int(r) for r in (proof.get("hour_rows") or [])) or max(window_total, 0)
+            compression_stride = (
+                max(2, math.ceil(total_est_rows / (COMPRESSION_SCAN_MAX_ROWS * 0.75)))
+                if total_est_rows > COMPRESSION_SCAN_MAX_ROWS
+                else 1
+            )
+            compression_sample_clause = (
+                build_pk_time_sample_clause(
+                    b_stride=compression_stride,
+                    w_stride=compression_stride,
+                    baseline_start=baseline_start,
+                    window_start=window_start,
+                    window_end=now,
+                )
+                if compression_stride > 1
+                else ""
+            )
 
             def _compression_not_evaluated(
                 summary: str, reason: str = "source_coverage"
@@ -736,35 +755,54 @@ def _evaluate(
             def _finish_compression(
                 raw_rows: list[dict[str, Any]],
             ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
-                proof = next((row for row in raw_rows if row.get("proof") == 1), None)
+                proof_row = next((row for row in raw_rows if row.get("proof") == 1), None)
                 reason = "source_coverage"
-                if proof is None or int(proof["scanned"]) > COMPRESSION_SCAN_MAX_ROWS:
+                if proof_row is None or int(proof_row["scanned"]) > COMPRESSION_SCAN_MAX_ROWS:
                     summary = "Not evaluated: complete compression coverage exceeds the bounded fact-scan budget."
-                elif int(proof["missing_encoding"]):
+                elif int(proof_row["missing_encoding"]):
                     summary = (
                         "Not evaluated: response Content-Encoding capture is missing or not verifiable for this range."
                     )
-                elif int(proof["invalid_values"]):
+                elif int(proof_row["invalid_values"]):
                     summary = "Not evaluated: response status or size values are missing, invalid, or not verifiable."
                     reason = "value_coverage"
-                elif proof["invalid_sampling"]:
+                elif proof_row["invalid_sampling"]:
                     summary = "Not evaluated: sampling weights or weighted totals are not finite for this range."
                     reason = "sampling"
                 else:
-                    minimum = float(proof.get("min_sample_prob") or 1.0)
+                    minimum = float(proof_row.get("min_sample_prob") or 1.0)
                     unit_sampling: dict[str, Any] | None = None
-                    if minimum < 1:
+                    if minimum < 1 or compression_stride > 1:
+                        notes: list[str] = []
+                        if minimum < 1:
+                            notes.append("Request counts are inverse-probability estimates from sample_prob.")
+                        if compression_stride > 1:
+                            notes.append(
+                                f"Compression rates estimated from a ~1/{compression_stride} time-block sample "
+                                f"(range exceeds {COMPRESSION_SCAN_MAX_ROWS:,} requests)."
+                            )
                         unit_sampling = {
                             "_approx": True,
-                            "_approx_note": "Request counts are inverse-probability estimates from sample_prob.",
-                            "sampling": {"weighted": True, "min_sample_prob": minimum},
+                            "_approx_note": " ".join(notes),
+                            "sampling": {
+                                "weighted": minimum < 1,
+                                "min_sample_prob": minimum,
+                                **({"time_sample_stride": compression_stride} if compression_stride > 1 else {}),
+                            },
                         }
                     rows = [
                         (row["url"], row["w_rate"], row["b_rate"], row["w_total"], row["b_total"])
                         for row in raw_rows
                         if row.get("proof") == 0
                     ]
-                    return [(definition.id, _shape(definition, rows))], unit_sampling
+                    card = _shape(definition, rows)
+                    if compression_stride > 1:
+                        card["_approx"] = True
+                        card["_approx_note"] = (
+                            f"Compression rates estimated from a ~1/{compression_stride} time-block sample "
+                            f"(range exceeds {COMPRESSION_SCAN_MAX_ROWS:,} requests)."
+                        )
+                    return [(definition.id, card)], unit_sampling
                 return _compression_not_evaluated(summary, reason), None
 
             def _on_compression_error(exc: Exception) -> list[tuple[str, dict[str, Any]]]:
@@ -779,7 +817,9 @@ def _evaluate(
                 read_limit = COMPRESSION_SCAN_MAX_ROWS * 2
             return _QueryUnit(
                 key="compression_snapshot",
-                sql=rewrite_materialized_cf(compression_snapshot_sql(scope), params, use_cf=use_cf),
+                sql=rewrite_materialized_cf(
+                    compression_snapshot_sql(scope, sample_clause=compression_sample_clause), params, use_cf=use_cf
+                ),
                 query_params=params,
                 source="fact",
                 finish=lambda raw_rows: _finish_compression(raw_rows)[0],

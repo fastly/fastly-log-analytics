@@ -753,15 +753,19 @@ def _extract_custom_fields(row: Mapping[str, Any], *, masks: tuple[int, int] | N
             base[key] = str(value)
         else:
             raise ValueError("custom_fields keys and values must be scalar strings or numbers")
+    captured, insight_mask = masks if masks is not None else capture_masks(row)
     for k, v in row.items():
         if k not in _CORE_FACT_KEYS and not k.startswith("_"):
-            if isinstance(v, (str, int, float, bool)):
+            if v is None:
+                # Preserve explicit null insight fields proven present on the wire without padding replay nulls.
+                if k not in WAF_RULE_FIELDS and (insight_mask & insight_capture_mask((k,))):
+                    base[k] = ""
+            elif isinstance(v, (str, int, float, bool)):
                 base[k] = str(v)
     if not base.get("resp_header_content_encoding"):
         alias = base.get("content_encoding")
         if alias:
             base["resp_header_content_encoding"] = alias
-    captured, insight_mask = masks if masks is not None else capture_masks(row)
     if covers(captured, "resp_header_content_encoding"):
         base["_fla_encoding_captured_v1"] = "1"
     # A key must exist in both the original wire record and the normalized serving map.

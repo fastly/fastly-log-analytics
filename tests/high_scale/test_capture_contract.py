@@ -55,6 +55,33 @@ def test_extract_custom_fields_preserves_top_level_empty_string_and_excludes_non
 
 
 @pytest.mark.no_postgres
+def test_extract_custom_fields_preserves_top_level_null_insight_fields_and_bitmask() -> None:
+    from backend.high_scale.capture import capture_masks, insight_capture_mask
+
+    row = {"url": "/ok", "hits": None, "age": None, "oretries": None, "metro": None}
+    stored = _extract_custom_fields(row)
+    for field in ("hits", "age", "oretries", "metro"):
+        assert stored[field] == ""
+    expected_mask = insight_capture_mask(("hits", "age", "oretries", "metro"))
+    assert (int(stored["_fla_insight_capture_v1"]) & expected_mask) == expected_mask
+
+    # Parquet replay padding (absent from raw_json) must not invent capture bits or empty map entries.
+    replay = {
+        "_record_kind": "event",
+        "raw_json": '{"url":"/ok"}',
+        "url": "/ok",
+        "hits": None,
+        "age": None,
+        "oretries": None,
+        "metro": None,
+    }
+    replay_stored = _extract_custom_fields(replay, masks=capture_masks(replay))
+    for field in ("hits", "age", "oretries", "metro"):
+        assert field not in replay_stored
+    assert "_fla_insight_capture_v1" not in replay_stored
+
+
+@pytest.mark.no_postgres
 def test_extract_custom_fields_preserves_nested_empty_string_and_maps_none_to_empty() -> None:
     captured_empty = _extract_custom_fields({"custom_fields": {"referer": ""}})
     assert "referer" in captured_empty

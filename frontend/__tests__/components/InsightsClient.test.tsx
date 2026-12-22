@@ -506,6 +506,26 @@ describe('InsightsClient notices', () => {
     expect(screen.queryAllByRole('alert')).toEqual([])
   })
 
+  it('names each unavailable optional-field insight and its missing fields', async () => {
+    const missingField = {
+      id: 'session_id_harvesting', title: 'Session-ID Harvesting', description: 'Tracks edge_sid harvesting',
+      category: 'security', required_fields: ['edge_sid'], required_groups: [],
+      available: false, missing_fields: ['edge_sid'], reason: 'missing_fields',
+    }
+    server.use(http.get(`${getApiBase()}/api/insight-availability`, () => HttpResponse.json({
+      insights: [missingField], unavailable: [missingField], available: true,
+    })))
+    serveInsights([envelope({ computed_at: new Date().toISOString(), insights: [card('ddos', 'warning', 'Spike')] })])
+    useServiceStore.setState({ activeServiceId: 'svc-1' })
+    renderWithQuery(<InsightsClient />, { withNuqs: true })
+
+    const notice = await screen.findByText(/1 insight is unavailable/)
+    const status = notice.closest('[role="status"]')
+    expect(status).not.toBeNull()
+    expect(status).toHaveTextContent(/Session-ID Harvesting/)
+    expect(status).toHaveTextContent(/edge_sid/)
+  })
+
   it('says when the baseline came from log summaries, through when, and what ≈ and ≥ mean', async () => {
     const dataThrough = new Date(Date.now() - 25 * 3600_000).toISOString()
     serveInsights([

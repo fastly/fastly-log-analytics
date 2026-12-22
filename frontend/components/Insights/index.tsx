@@ -274,7 +274,14 @@ function InsightsBody({
   const unsupportedInsights = availability?.unavailable?.filter(
     (entry) => 'reason' in entry && entry.reason === 'cloud_detector_unsupported',
   ) ?? []
-  const missingFieldCount = (availability?.unavailable?.length ?? 0) - unsupportedInsights.length
+  const missingFieldInsights = availability?.unavailable?.filter(
+    (entry) => !('reason' in entry && entry.reason === 'cloud_detector_unsupported'),
+  ) ?? []
+  const missingFieldCount = missingFieldInsights.length
+  const formatMissingInsight = (entry: { title: string; missing_fields?: string[] | null }) =>
+    entry.missing_fields && entry.missing_fields.length > 0
+      ? `${entry.title} (missing ${entry.missing_fields.join(', ')})`
+      : entry.title
   const rollupMeta = readRollupMeta(data)
   const limitationHint = rollupMeta ? 'Baseline estimated from log summaries' : undefined
   const timezone = useTimezone()
@@ -477,11 +484,11 @@ function InsightsBody({
                   <>
                     Evaluated {availableInsights.length} detectors using local Parquet data.
                     {` ${unsupportedInsights.length} detector algorithms are not implemented in Cloud; enabling log fields will not enable them.`}
-                    {missingFieldCount > 0 && ` ${missingFieldCount} additional detectors need log fields that are missing from the loaded data.`}
+                    {missingFieldCount > 0 && ` ${missingFieldCount} additional ${missingFieldCount === 1 ? 'detector needs' : 'detectors need'} log fields missing from the loaded data: ${missingFieldInsights.map(formatMissingInsight).join('; ')}.`}
                     {' '}Detectors without enough baseline history are marked as not evaluated, not clean.
                   </>
                 ) : (
-                  <>{availability.unavailable.length} {availability.unavailable.length === 1 ? 'detector requires' : 'detectors require'} optional log fields to be enabled. Check service configuration.</>
+                  <>{missingFieldInsights.map(formatMissingInsight).join('; ')} {missingFieldCount === 1 ? 'requires' : 'require'} optional log fields to be enabled. Check service configuration.</>
                 )}
               </span>
               {(unsupportedInsights.length === 0 || missingFieldCount > 0) && <Link
