@@ -139,7 +139,8 @@ export function AssetsOverviewGrid({
       {isLoading ? (
         ['Images', 'Documents', 'JavaScript/CSS', 'Fonts', 'Video', 'API/Dynamic'].map((type) => (
           <div
-            key={type}
+            // Not the card's own key: reusing the node would slide it to a new row and shift the layout.
+            key={`loading-${type}`}
             className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm flex flex-col justify-between h-[140px]"
           >
             <div className="flex items-center justify-between mb-2">

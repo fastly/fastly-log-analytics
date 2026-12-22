@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { renderWithQuery, stubIntersectionObserver } from '@/__tests__/helpers/page-smoke'
-import { act, cleanup, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw/http'
 import { server } from '@/__tests__/helpers/msw/handlers'
@@ -10,6 +10,7 @@ import { getApiBase, queryKeys } from '@/lib/api'
 import { createTestQueryClient } from '@/__tests__/helpers/page-smoke'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import AssetsClient, { buildAssetFilterQueryString } from '@/app/assets-shield/_sections/AssetsClient'
+import { AssetsOverviewGrid } from '@/app/assets-shield/_sections/AssetsSummaryAndHelp'
 import { compileFilters } from '@/lib/cloud-engine/dashboard/filters'
 import { filtersPayloadToPredicates } from '@/lib/cloud-engine/query-params'
 import FastlyValueClient from '@/app/fastly-value/_sections/FastlyValueClient'
@@ -499,5 +500,31 @@ describe('FastlyValueClient on Cloud', () => {
     renderBootstrapped(<FastlyValueClient />)
     expect(await screen.findByText(/logs \+0\.0%/)).toBeInTheDocument()
     expect(screen.queryByText(/−0\.0%/)).not.toBeInTheDocument()
+  })
+})
+
+describe('Assets overview cards', () => {
+  it('draws a new card instead of moving its placeholder up when other types have no data', () => {
+    const grid = (props: Partial<React.ComponentProps<typeof AssetsOverviewGrid>>) => (
+      <AssetsOverviewGrid
+        breakdown={[]}
+        isLoading={false}
+        activeServiceId="svc-1"
+        getTimeQueryString={() => ''}
+        getFilterQueryString={() => ''}
+        onSelectHelp={() => {}}
+        {...props}
+      />
+    )
+    const { rerender } = render(grid({ isLoading: true }))
+    const cards = () => screen.getByTestId('assets-overview-grid').children
+    const placeholder = cards()[5]
+    expect(placeholder).toHaveTextContent('API/Dynamic')
+    rerender(grid({ breakdown: [{
+      asset_type: 'API/Dynamic', requests: 10, egress_bytes: 1, hit_ratio: 0, compression_rate: 0, avg_latency_ms: 1,
+    } as never] }))
+    expect(cards()).toHaveLength(1)
+    expect(cards()[0]).toHaveTextContent('API/Dynamic')
+    expect(placeholder).not.toBeInTheDocument()
   })
 })
