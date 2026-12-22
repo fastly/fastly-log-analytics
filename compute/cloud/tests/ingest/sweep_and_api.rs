@@ -1127,6 +1127,54 @@ fn storage_reconcile_paginates_over_1000_objects_into_inventory_snapshot() {
 }
 
 #[test]
+fn scheduled_storage_reconcile_uses_one_read_and_two_writes_when_single_step() {
+    let fake = Fake::new(BASE);
+    put_processed(&fake, "processed/request/", BASE, "1-2-a-n1");
+    fake.new_request();
+    fake.kv_reads.borrow_mut().clear();
+    let report = ingest::retention::scheduled_storage_reconcile_step(&store(&fake, &service()), 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.snapshot.unwrap()["datasets"]["pq_request"],
+        json!({"bytes": 10, "objects": 1})
+    );
+    assert_eq!(*fake.kv_reads.borrow(), vec!["storage:reconcile"]);
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 1);
+    assert_eq!(
+        fake.kv.borrow()["storage:reconcile"].1["completed_at"],
+        BASE
+    );
+    let outbox: Vec<_> = fake
+        .kv
+        .borrow()
+        .iter()
+        .filter(|(key, _)| key.starts_with("logq_"))
+        .map(|(key, (_, value))| (key.clone(), value.clone()))
+        .collect();
+    assert_eq!(outbox.len(), 1);
+    let rows: Vec<Value> = outbox[0].1["ndjson"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .any(|row| row["complete"] == false && row["size"] == 10));
+    assert!(rows.iter().any(|row| {
+        row["complete"] == true
+            && row["expected_objects"] == 1
+            && row["expected_bytes"] == 10
+            && row["completed_at"] == BASE * 1000
+    }));
+    // 1 KV GET + 8 LISTs + 1 outbox CAS + 1 state CAS; backend_calls excludes the initial GET.
+    assert_eq!(fake.calls.get(), 11);
+    assert_eq!(report.backend_calls, 10);
+}
+
+#[test]
 fn operational_settings_patch_merges_validates_persists_and_reports_changes() {
     let fake = Fake::new(BASE);
     let (saved, changed) = patch_settings(

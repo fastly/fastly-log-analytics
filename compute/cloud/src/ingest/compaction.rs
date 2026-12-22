@@ -39,6 +39,8 @@ pub const RUM_STATE_KEYS: [&str; 2] = [
     "ingest:compact_state:rum:client_errors",
     "ingest:compact_state:rum:client_vitals",
 ];
+/// Field on `ingest:rum:watermark` tracking per-table commit sequences for targeted compaction wakes.
+pub const RUM_TABLE_SEQS_FIELD: &str = "rum_table_seqs";
 /// How long a RUM table with nothing left to merge waits before it is listed again.
 pub const RUM_CHECK_S: u64 = 300;
 /// A finished RUM scan starts its next one this far back, so windows written late into an hour
@@ -148,6 +150,33 @@ impl Dataset {
             Dataset::Rum(_) => "worker:rum_compact",
         }
     }
+}
+
+/// Per-table sequence map for `ingest:rum:watermark` after committing `outputs`.
+pub(crate) fn next_rum_table_seqs(
+    prev: Option<&Value>,
+    outputs: &[super::worker::Output],
+) -> Value {
+    let mut seqs = serde_json::Map::new();
+    for table in RUM_TABLES {
+        let prev_seq = prev
+            .and_then(|v| v[RUM_TABLE_SEQS_FIELD][table].as_u64())
+            .unwrap_or(0);
+        let prefix = format!("processed/rum/{table}/");
+        let nested = format!("/{prefix}");
+        let touched = outputs
+            .iter()
+            .any(|o| o.key.starts_with(&prefix) || o.key.contains(&nested));
+        seqs.insert(table.to_owned(), (prev_seq + u64::from(touched)).into());
+    }
+    Value::Object(seqs)
+}
+
+/// Table-specific wake marker read from `ingest:rum:watermark`'s [`RUM_TABLE_SEQS_FIELD`].
+/// Returns `None` when the field is absent or the table sequence is `0`.
+pub fn rum_table_marker(table: &str, watermark: Option<&crate::admin::Record>) -> Option<String> {
+    let seq = watermark?.value[RUM_TABLE_SEQS_FIELD][table].as_u64()?;
+    (seq > 0).then(|| format!("seq:{seq}"))
 }
 
 /// Whether a RUM table's state (`None` when it has none yet) asks for a pass at `now`.
@@ -445,10 +474,10 @@ pub struct State {
     /// RUM: whether at least one full scan has completed.
     #[serde(default)]
     pub rum_scanned: bool,
-    /// RUM: `ingest:rum:watermark` generation observed at the start of the last completed scan.
+    /// RUM: per-table wake marker observed at the start of the last completed scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rum_watermark_gen: Option<String>,
-    /// RUM: `ingest:rum:watermark` generation observed when the in-progress scan started.
+    /// RUM: per-table wake marker observed when the in-progress scan started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rum_scan_watermark_gen: Option<String>,
     /// RUM: earliest timestamp at which skipped/open-hour files seen during scanning may become eligible.
@@ -519,7 +548,7 @@ struct Run<'s, 'a, R: Runtime> {
     bump: bool,
     /// vCPU spent restoring a resumed job's checkpoint, exempt from [`VCPU_STOP_MS`].
     restore_vcpu: u64,
-    /// RUM: `ingest:rum:watermark` generation read at the start of this pass.
+    /// RUM: per-table wake marker derived from `ingest:rum:watermark` at the start of this pass.
     rum_watermark_gen: Option<String>,
     /// Request: `ingest:watermark` catalog generation read at the start of this pass.
     watermark_gen: Option<u64>,
@@ -674,11 +703,9 @@ fn compact_pass_inner<R: Runtime>(
         }
     }
     let (record, state) = initial?;
-    let (watermark, rum_watermark_gen) = if rum {
-        let gen = runtime
-            .admin_get(&watermark_key(super::rum::STREAM))?
-            .map(|r| r.generation);
-        (None, gen)
+    let (mut watermark, rum_watermark_gen) = if let Dataset::Rum(table) = dataset {
+        let wm = runtime.admin_get(&watermark_key(super::rum::STREAM))?;
+        (None, rum_table_marker(table, wm.as_ref()))
     } else {
         (runtime.admin_get(WATERMARK_KEY)?, None)
     };
@@ -688,6 +715,7 @@ fn compact_pass_inner<R: Runtime>(
         .as_ref()
         .and_then(|r| super::catalog::head(&r.value).ok());
     let watermark_gen = watermark_head.as_ref().map(|h| h.generation);
+    let watermark_compaction_due = watermark_head.as_ref().map(|h| h.compaction_due);
     let watermark_days = watermark_head
         .map(|h| h.days.keys().copied().collect())
         .unwrap_or_default();
@@ -847,7 +875,7 @@ fn compact_pass_inner<R: Runtime>(
         run.changed = true;
     } else if run.bump {
         let (committed, new_catalog_gen) =
-            match commit_watermark(store, watermark, &mut pending, tail + 2) {
+            match commit_watermark(store, watermark.take(), &mut pending, tail + 2) {
                 Ok((new, committed_gen)) => {
                     if new {
                         run.report
@@ -1007,18 +1035,39 @@ fn compact_pass_inner<R: Runtime>(
         && run.state.catalog_to.is_none()
         && run.state.catalog_objects.is_empty()
         && run.state.catalog_cursor.is_none()
-        && run.remaining() >= run.tail + 3
     {
-        let current = runtime.admin_get(WATERMARK_KEY)?;
-        if let Some(record) = current {
-            let mut value = record.value;
-            let mut catalog = super::catalog::head(&value)?;
-            if run.state.catalog_generation == Some(catalog.generation) {
-                catalog.compaction_due = false;
-                catalog.next_compaction_check = now.saturating_add(REQUEST_MIN_AGE_S);
-                value["catalog"] = serde_json::to_value(catalog).map_err(|e| e.to_string())?;
-                if !runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
-                    run.report.more_pending = true;
+        if run.state.catalog_generation == watermark_gen && watermark_gen.is_some() {
+            if watermark_compaction_due == Some(true) && run.remaining() >= run.tail + 2 {
+                if let Some(record) = watermark.take() {
+                    let mut value = record.value;
+                    let mut catalog = super::catalog::head(&value)?;
+                    if run.state.catalog_generation == Some(catalog.generation)
+                        && catalog.compaction_due
+                    {
+                        catalog.compaction_due = false;
+                        catalog.next_compaction_check = now.saturating_add(REQUEST_MIN_AGE_S);
+                        value["catalog"] =
+                            serde_json::to_value(catalog).map_err(|e| e.to_string())?;
+                        if !runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
+                            run.report.more_pending = true;
+                        }
+                    }
+                }
+            }
+        } else if run.remaining() >= run.tail + 3 {
+            let current = runtime.admin_get(WATERMARK_KEY)?;
+            if let Some(record) = current {
+                let mut value = record.value;
+                let mut catalog = super::catalog::head(&value)?;
+                if run.state.catalog_generation == Some(catalog.generation)
+                    && catalog.compaction_due
+                {
+                    catalog.compaction_due = false;
+                    catalog.next_compaction_check = now.saturating_add(REQUEST_MIN_AGE_S);
+                    value["catalog"] = serde_json::to_value(catalog).map_err(|e| e.to_string())?;
+                    if !runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
+                        run.report.more_pending = true;
+                    }
                 }
             }
         }
@@ -2317,6 +2366,20 @@ impl<R: Runtime> Run<'_, '_, R> {
                 return Ok(Outcome::Consumed(1));
             }
         }
+        let total_size: u64 = group.iter().map(|c| c.size).sum();
+        let total_rows: u64 = group.iter().map(|c| c.rows).sum();
+        let fast_eligible = total_size <= PART_BYTES as u64
+            && total_size <= MAX_EXECUTION_SOURCE_BYTES
+            && total_rows <= MAX_EXECUTION_ROWS
+            && group
+                .iter()
+                .all(|c| c.size <= MAX_SOURCE_BYTES && c.rows <= MAX_EXECUTION_ROWS);
+        if fast_eligible {
+            if !self.checkpointable(3) {
+                return Ok(Outcome::Stop);
+            }
+            return self.merge_single_put(key, group, pending);
+        }
         // The upload, the job's save and a first source read with its checkpoint.
         if !self.checkpointable(5) {
             return Ok(Outcome::Stop);
@@ -2350,6 +2413,231 @@ impl<R: Runtime> Run<'_, '_, R> {
         } else {
             Ok(Outcome::Stop)
         }
+    }
+
+    fn merge_single_put(
+        &mut self,
+        key: String,
+        group: &[Candidate],
+        pending: &mut Vec<Queued>,
+    ) -> Result<Outcome, String> {
+        if !self.within_limits() {
+            self.report.more_pending = true;
+            if let Some(reason) = self.exceeded() {
+                self.report.stopped.get_or_insert_with(|| reason.into());
+            }
+            return Ok(Outcome::Stop);
+        }
+        let mut writer: Option<checkpoint::Writer> = None;
+        let mut next = 0usize;
+        let mut bytes_read = 0u64;
+        let mut rows_read = 0u64;
+        let mut merge: Vec<(Bytes, ParquetMetaData)> = Vec::new();
+        let mut merge_rows = 0u64;
+        while next + merge.len() < group.len() {
+            if writer
+                .as_ref()
+                .is_some_and(|w| w.buffer.len() >= PART_BYTES)
+            {
+                break;
+            }
+            let source = &group[next + merge.len()];
+            let mergeable = source.rows <= MERGE_SOURCE_ROWS;
+            if !merge.is_empty() && (!mergeable || merge_rows + source.rows > MERGE_GROUP_ROWS) {
+                let w = writer.as_mut().ok_or("compact_writer_missing")?;
+                if let Err((appended, error)) = append_merged(w, &merge) {
+                    next += appended;
+                    let key = group[next].key.clone();
+                    self.record_rejected_input(group, next, next, &key, error);
+                    return Ok(Outcome::Stop);
+                }
+                next += std::mem::take(&mut merge).len();
+                merge_rows = 0;
+                continue;
+            }
+            if !self.checkpointable(2)
+                || !self.within_limits()
+                || bytes_read.saturating_add(source.size) > MAX_EXECUTION_SOURCE_BYTES
+                || rows_read.saturating_add(source.rows) > MAX_EXECUTION_ROWS
+            {
+                break;
+            }
+            let bytes = self
+                .store
+                .get(self.cdn_key, &source.key, MAX_SOURCE_BYTES as usize)?;
+            let Some(bytes) = bytes else {
+                self.report.errors.push("compact_source_missing".into());
+                self.report.more_pending = true;
+                return Ok(Outcome::Stop);
+            };
+            if bytes.len() as u64 != source.size {
+                self.report
+                    .errors
+                    .push("compact_source_identity_changed".into());
+                self.report.more_pending = true;
+                return Ok(Outcome::Stop);
+            }
+            let bytes = Bytes::from(bytes);
+            let reader = SerializedFileReader::new(bytes.clone()).map_err(|e| e.to_string())?;
+            if reader.metadata().file_metadata().num_rows() as u64 != source.rows {
+                self.report
+                    .errors
+                    .push("compact_source_row_count_mismatch".into());
+                self.report.more_pending = true;
+                return Ok(Outcome::Stop);
+            }
+            let w = writer.get_or_insert_with(|| checkpoint::Writer::new(reader.metadata()));
+            if mergeable {
+                if !w.accepts(reader.metadata()) {
+                    let matched = next + merge.len();
+                    self.record_rejected_input(
+                        group,
+                        next,
+                        matched,
+                        &source.key,
+                        "compact_schema_mismatch".into(),
+                    );
+                    return Ok(Outcome::Stop);
+                }
+                bytes_read += source.size;
+                rows_read += source.rows;
+                merge_rows += source.rows;
+                merge.push((bytes, reader.metadata().clone()));
+                continue;
+            }
+            let bf_hashes = crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone());
+            if let Err(error) = w.append(&bytes, reader.metadata(), bf_hashes) {
+                self.record_rejected_input(group, next, next, &source.key, error);
+                return Ok(Outcome::Stop);
+            }
+            bytes_read += source.size;
+            rows_read += source.rows;
+            next += 1;
+        }
+        let mut stop = self.exceeded();
+        if !merge.is_empty() && stop != Some("heap_limit") {
+            let w = writer.as_mut().ok_or("compact_writer_missing")?;
+            if let Err((appended, error)) = append_merged(w, &merge) {
+                next += appended;
+                let key = group[next].key.clone();
+                self.record_rejected_input(group, next, next, &key, error);
+                return Ok(Outcome::Stop);
+            }
+            next += merge.len();
+        }
+        drop(merge);
+        let Some(mut writer) = writer else {
+            self.report.more_pending = true;
+            if let Some(reason) = stop {
+                self.report.stopped.get_or_insert_with(|| reason.into());
+            }
+            return Ok(Outcome::Stop);
+        };
+        if stop.is_none() {
+            stop = self.exceeded();
+        }
+        let at_end = next == group.len();
+        let mut output_too_large = false;
+        if at_end
+            && stop.is_none()
+            && self.remaining() >= self.tail + 2
+            && writer.flushed == 0
+            && writer.buffer.len() < PART_BYTES
+        {
+            let footer = writer.footer()?;
+            let total_out = writer.buffer.len() as u64 + footer.len() as u64;
+            if total_out <= PART_BYTES as u64 {
+                let metadata = super::file_metadata::from_metadata(writer.metadata());
+                let bloom_hashes = std::mem::take(&mut writer.bloom_hashes);
+                writer.buffer.extend_from_slice(&footer);
+                self.store.put_verified(&key, writer.buffer)?;
+                let job = Job {
+                    version: 1,
+                    sources: group.to_vec(),
+                    upload: Upload {
+                        key: key.clone(),
+                        id: String::new(),
+                    },
+                    next: group.len(),
+                    etags: Vec::new(),
+                    checkpoint: None,
+                    complete: true,
+                    bytes: total_out,
+                    metadata,
+                    aborting: false,
+                    copying: None,
+                };
+                self.completed_job(&job, pending);
+                self.write_bloom_sidecar(&key, job.metadata.as_ref(), bloom_hashes);
+                return Ok(Outcome::Consumed(group.len()));
+            }
+            output_too_large = true;
+        }
+        if stop == Some("heap_limit") {
+            self.report.more_pending = true;
+            self.report
+                .stopped
+                .get_or_insert_with(|| "heap_limit".into());
+            if next >= 1 {
+                self.apply_heap_limit_split(group, next);
+                self.changed = true;
+            }
+            return Ok(Outcome::Stop);
+        }
+        if next == 0 || !self.checkpointable(1) {
+            self.report.more_pending = true;
+            if let Some(reason) = stop {
+                self.report.stopped.get_or_insert_with(|| reason.into());
+            } else if at_end && !output_too_large {
+                self.report
+                    .stopped
+                    .get_or_insert_with(|| "call_budget".into());
+            }
+            return Ok(Outcome::Stop);
+        }
+        if let Some(reason) = stop {
+            self.report.stopped.get_or_insert_with(|| reason.into());
+        } else if at_end && !output_too_large {
+            self.report
+                .stopped
+                .get_or_insert_with(|| "call_budget".into());
+        }
+        self.fallback_to_multipart(key, group, next, writer)?;
+        Ok(Outcome::Stop)
+    }
+
+    fn fallback_to_multipart(
+        &mut self,
+        key: String,
+        group: &[Candidate],
+        next: usize,
+        writer: checkpoint::Writer,
+    ) -> Result<(), String> {
+        let id = self.store.multipart_create(&key)?;
+        let mut job = Job {
+            version: 1,
+            sources: group.to_vec(),
+            upload: Upload {
+                key: key.clone(),
+                id: id.clone(),
+            },
+            next,
+            etags: Vec::new(),
+            checkpoint: None,
+            complete: false,
+            bytes: 0,
+            metadata: None,
+            aborting: false,
+            copying: None,
+        };
+        if let Err(error) = self.checkpoint_job_owned(&mut job, writer, false) {
+            if let Err(abort) = self.store.multipart_abort(&key, &id) {
+                self.report.errors.push(abort);
+            }
+            return Err(error);
+        }
+        self.report.more_pending = true;
+        Ok(())
     }
 
     /// Stores the job's writer and records it in the state, saving the state when `save` (the
@@ -2447,10 +2735,17 @@ impl<R: Runtime> Run<'_, '_, R> {
         self.report.more_pending = true;
     }
 
-    fn reject_input(&mut self, job: Job, matched_count: usize, source: &str, error: String) {
+    fn record_rejected_input(
+        &mut self,
+        sources: &[Candidate],
+        next: usize,
+        matched_count: usize,
+        source: &str,
+        error: String,
+    ) {
         if error == "compact_schema_mismatch" {
             if matched_count <= 1 {
-                let first_key = &job.sources[0].key;
+                let first_key = &sources[0].key;
                 if !self.state.skip.contains(first_key) {
                     self.state.skip.push(first_key.clone());
                     self.report.sources_skipped += 1;
@@ -2461,7 +2756,8 @@ impl<R: Runtime> Run<'_, '_, R> {
             self.report
                 .stopped
                 .get_or_insert_with(|| "schema_mismatch".to_owned());
-            self.discard_job(job);
+            self.changed = true;
+            self.report.more_pending = true;
             return;
         }
         if !matches!(
@@ -2470,16 +2766,12 @@ impl<R: Runtime> Run<'_, '_, R> {
         ) {
             self.state.skip.push(source.to_owned());
             self.report.sources_skipped += 1;
-            self.abort_job(job, error);
+            self.report.errors.push(error);
+            self.changed = true;
+            self.report.more_pending = true;
             return;
         }
-        // A full output is planning, not a failure. The key names its sources, so the job can't
-        // be cut short in place: replan with the sources that fit, or leave a first source that
-        // fits with no other (a full compact) as it is. A failed pair probe (two sources under
-        // the limit whose sum is over it) makes the heavier one the limit, so like sources are
-        // left alone from now on without being skipped.
-        let weights = job
-            .sources
+        let weights = sources
             .iter()
             .map(|source| source_weight(&source.key))
             .collect::<Vec<_>>();
@@ -2487,21 +2779,107 @@ impl<R: Runtime> Run<'_, '_, R> {
             && self.state.group_limit != 0
             && weights.iter().all(|w| *w < self.state.group_limit)
             && weights.iter().sum::<usize>() > self.state.group_limit;
-        let stopped = if job.next > 1 {
-            self.state.group_limit = weights[..job.next].iter().sum();
+        let stopped = if next > 1 {
+            self.state.group_limit = weights[..next].iter().sum();
             error.trim_start_matches("compact_")
         } else if probe {
             self.state.group_limit = weights.iter().copied().max().unwrap_or(1);
             error.trim_start_matches("compact_")
         } else {
-            self.state.skip.push(job.sources[0].key.clone());
+            self.state.skip.push(sources[0].key.clone());
             self.report.sources_skipped += 1;
             "source_full"
         };
         self.report
             .stopped
             .get_or_insert_with(|| stopped.to_owned());
+        self.changed = true;
+        self.report.more_pending = true;
+    }
+
+    fn reject_input(&mut self, job: Job, matched_count: usize, source: &str, error: String) {
+        self.record_rejected_input(&job.sources, job.next, matched_count, source, error);
         self.discard_job(job);
+    }
+
+    fn apply_heap_limit_split(&mut self, sources: &[Candidate], next: usize) {
+        let at_end = next == sources.len();
+        if sources.len() <= 2 {
+            let largest = sources
+                .iter()
+                .max_by_key(|source| source.size)
+                .map_or_else(|| sources[0].key.clone(), |source| source.key.clone());
+            if !self.state.skip.contains(&largest) {
+                self.state.skip.push(largest);
+                self.report.sources_skipped += 1;
+            }
+        } else {
+            let fit_len = if !at_end && next >= 2 {
+                next
+            } else {
+                (sources.len() / 2).max(2)
+            };
+            let fit_bytes: u64 = sources[..fit_len].iter().map(|source| source.size).sum();
+            let next_limit = if self.state.heap_byte_limit > 0 {
+                fit_bytes.min(self.state.heap_byte_limit.saturating_sub(1))
+            } else {
+                fit_bytes
+            };
+            self.state.heap_byte_limit = next_limit.max(1);
+            self.state.split_sources_once = fit_len;
+        }
+    }
+
+    fn write_bloom_sidecar(
+        &mut self,
+        key: &str,
+        metadata: Option<&super::file_metadata::Metadata>,
+        bloom_hashes: Vec<BTreeMap<String, Vec<u64>>>,
+    ) {
+        let num_rgs = metadata.map(|m| m.row_groups.len()).unwrap_or(0);
+        let has_bf_hashes = bloom_hashes.iter().any(|m| !m.is_empty());
+        if num_rgs == 0 || !has_bf_hashes || bloom_hashes.len() != num_rgs || !self.affordable(12) {
+            return;
+        }
+        let Some(bf_key) = key
+            .strip_suffix(".parquet")
+            .and_then(|stem| stem.replacen("processed/", "processed/bloom/", 1).into())
+            .filter(|k| k.contains("processed/bloom/"))
+            .map(|s| format!("{s}.bf"))
+        else {
+            return;
+        };
+        let mut encoder = super::bloom_sidecar::O2bfEncoder::new(num_rgs as u32);
+        let mut column_hashes: BTreeMap<String, Vec<Vec<u64>>> = BTreeMap::new();
+        for (rg_idx, hashes_in_rg) in bloom_hashes.into_iter().enumerate() {
+            for (col, hashes) in hashes_in_rg {
+                let per_rg = column_hashes
+                    .entry(col)
+                    .or_insert_with(|| vec![Vec::new(); num_rgs]);
+                per_rg[rg_idx] = hashes;
+            }
+        }
+        for (col, hashes_by_rg) in column_hashes {
+            let max_rg = hashes_by_rg
+                .iter()
+                .filter(|v| !super::bloom_sidecar::is_unbounded_rg(v))
+                .map(|v| v.len())
+                .max()
+                .unwrap_or(0);
+            if max_rg == 0 {
+                continue;
+            }
+            let m = max_rg
+                .saturating_mul(10)
+                .clamp(64, super::bloom_sidecar::MAX_O2BF_BITS as usize) as u32;
+            encoder.add_column(&col, 2, m, &hashes_by_rg);
+        }
+        let mut bf_bytes = Vec::new();
+        if encoder.write(&mut bf_bytes).is_ok()
+            && self.store.put_verified(&bf_key, bf_bytes).is_ok()
+        {
+            self.report.bloom_written += 1;
+        }
     }
 
     fn upload_parts(
@@ -2755,34 +3133,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             let stop = self.exceeded();
             let at_end = job.next == job.sources.len();
             if stop == Some("heap_limit") && !progressed && job.next >= 1 {
-                if job.sources.len() <= 2 {
-                    let largest = job
-                        .sources
-                        .iter()
-                        .max_by_key(|source| source.size)
-                        .map_or_else(|| job.sources[0].key.clone(), |source| source.key.clone());
-                    if !self.state.skip.contains(&largest) {
-                        self.state.skip.push(largest);
-                        self.report.sources_skipped += 1;
-                    }
-                } else {
-                    let fit_len = if !at_end && job.next >= 2 {
-                        job.next
-                    } else {
-                        (job.sources.len() / 2).max(2)
-                    };
-                    let fit_bytes: u64 = job.sources[..fit_len]
-                        .iter()
-                        .map(|source| source.size)
-                        .sum();
-                    let next_limit = if self.state.heap_byte_limit > 0 {
-                        fit_bytes.min(self.state.heap_byte_limit.saturating_sub(1))
-                    } else {
-                        fit_bytes
-                    };
-                    self.state.heap_byte_limit = next_limit.max(1);
-                    self.state.split_sources_once = fit_len;
-                }
+                self.apply_heap_limit_split(&job.sources, job.next);
                 self.discard_job(job);
             }
             if let Some(reason) = stop {
@@ -2811,64 +3162,11 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
         job.complete = true;
         self.completed_job(&job, pending);
-
-        let num_rgs = job
-            .metadata
-            .as_ref()
-            .map(|m| m.row_groups.len())
-            .unwrap_or(0);
-        let has_bf_hashes = writer.bloom_hashes.iter().any(|m| !m.is_empty());
-        if num_rgs > 0
-            && has_bf_hashes
-            && writer.bloom_hashes.len() == num_rgs
-            && self.affordable(12)
-        {
-            if let Some(bf_key) = job
-                .upload
-                .key
-                .strip_suffix(".parquet")
-                .and_then(|stem| stem.replacen("processed/", "processed/bloom/", 1).into())
-                .filter(|k| k.contains("processed/bloom/"))
-                .map(|s| format!("{s}.bf"))
-            {
-                let mut encoder = super::bloom_sidecar::O2bfEncoder::new(num_rgs as u32);
-                let mut column_hashes: std::collections::BTreeMap<String, Vec<Vec<u64>>> =
-                    std::collections::BTreeMap::new();
-                for (rg_idx, hashes_in_rg) in std::mem::take(&mut writer.bloom_hashes)
-                    .into_iter()
-                    .enumerate()
-                {
-                    for (col, hashes) in hashes_in_rg {
-                        let per_rg = column_hashes
-                            .entry(col)
-                            .or_insert_with(|| vec![Vec::new(); num_rgs]);
-                        per_rg[rg_idx] = hashes;
-                    }
-                }
-                for (col, hashes_by_rg) in column_hashes {
-                    let max_rg = hashes_by_rg
-                        .iter()
-                        .filter(|v| !super::bloom_sidecar::is_unbounded_rg(v))
-                        .map(|v| v.len())
-                        .max()
-                        .unwrap_or(0);
-                    if max_rg == 0 {
-                        continue;
-                    }
-                    let m = max_rg
-                        .saturating_mul(10)
-                        .clamp(64, super::bloom_sidecar::MAX_O2BF_BITS as usize)
-                        as u32;
-                    encoder.add_column(&col, 2, m, &hashes_by_rg);
-                }
-                let mut bf_bytes = Vec::new();
-                if encoder.write(&mut bf_bytes).is_ok()
-                    && self.store.put_verified(&bf_key, bf_bytes).is_ok()
-                {
-                    self.report.bloom_written += 1;
-                }
-            }
-        }
+        self.write_bloom_sidecar(
+            &job.upload.key,
+            job.metadata.as_ref(),
+            std::mem::take(&mut writer.bloom_hashes),
+        );
 
         Ok(())
     }
@@ -3229,18 +3527,70 @@ mod tests {
         .unwrap();
         assert_eq!(rt.fos_lists.get(), 0, "idle rum_compact must not LIST FOS");
 
-        // When ingest:rum:watermark changes (new RUM commit), rum_due becomes true and it scans once.
+        // When ingest:rum:watermark advances only client_vitals, client_errors stays asleep;
+        // when client_errors advances, only client_errors wakes and scans once.
+        let vitals_only = serde_json::json!({
+            "run_id": "r0",
+            RUM_TABLE_SEQS_FIELD: {
+                super::super::rum::ERRORS: 0,
+                super::super::rum::VITALS: 1,
+            },
+        });
         rt.admin_cas(
             &watermark_key(super::super::rum::STREAM),
             None,
-            &serde_json::json!({"run_id": "r1"}),
+            &vitals_only,
         )
         .unwrap();
         let wm = rt
             .admin_get(&watermark_key(super::super::rum::STREAM))
             .unwrap()
             .unwrap();
-        assert!(rum_due(Some(&state.value), Some(&wm.generation), rt.now()));
+        assert!(!rum_due(
+            Some(&state.value),
+            rum_table_marker(super::super::rum::ERRORS, Some(&wm)).as_deref(),
+            rt.now()
+        ));
+        assert!(rum_due(
+            None,
+            rum_table_marker(super::super::rum::VITALS, Some(&wm)).as_deref(),
+            rt.now()
+        ));
+        rt.fos_lists.set(0);
+        compact_pass(
+            &store,
+            "ck",
+            64 << 20,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert_eq!(rt.fos_lists.get(), 0, "unrelated table bump must not scan");
+
+        let with_errors = serde_json::json!({
+            "run_id": "r1",
+            RUM_TABLE_SEQS_FIELD: {
+                super::super::rum::ERRORS: 1,
+                super::super::rum::VITALS: 1,
+            },
+        });
+        rt.admin_cas(
+            &watermark_key(super::super::rum::STREAM),
+            Some(&wm.generation),
+            &with_errors,
+        )
+        .unwrap();
+        let wm = rt
+            .admin_get(&watermark_key(super::super::rum::STREAM))
+            .unwrap()
+            .unwrap();
+        let errors_marker = rum_table_marker(super::super::rum::ERRORS, Some(&wm));
+        assert!(rum_due(
+            Some(&state.value),
+            errors_marker.as_deref(),
+            rt.now()
+        ));
 
         compact_pass(
             &store,
@@ -3253,13 +3603,17 @@ mod tests {
         .unwrap();
         assert_eq!(rt.fos_lists.get(), 1);
 
-        // Once caught up at that watermark generation, it goes back to 0 FOS LISTs.
+        // Once caught up at that table sequence, it goes back to 0 FOS LISTs.
         rt.now.set(rt.now.get() + RUM_CHECK_S * 10);
         let state = rt
             .admin_get(Dataset::Rum(super::super::rum::ERRORS).state_key())
             .unwrap()
             .unwrap();
-        assert!(!rum_due(Some(&state.value), Some(&wm.generation), rt.now()));
+        assert!(!rum_due(
+            Some(&state.value),
+            errors_marker.as_deref(),
+            rt.now()
+        ));
         rt.fos_lists.set(0);
         compact_pass(
             &store,
@@ -3271,6 +3625,168 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rt.fos_lists.get(), 0);
+    }
+
+    #[test]
+    fn next_rum_table_seqs_and_marker_track_each_table_independently() {
+        let out = |key: &str| super::super::worker::Output {
+            key: key.to_owned(),
+            ..Default::default()
+        };
+        let vitals = out(
+            "processed/rum/client_vitals/year=2026/month=12/day=01/hour=00/window=1-2-a-n1.parquet",
+        );
+        let errors = out("tenant/processed/rum/client_errors/year=2026/month=12/day=01/hour=00/window=1-2-a-n1.parquet");
+        let s1 = next_rum_table_seqs(None, std::slice::from_ref(&vitals));
+        assert_eq!(s1[super::super::rum::VITALS], 1);
+        assert_eq!(s1[super::super::rum::ERRORS], 0);
+        let wm1 = crate::admin::Record {
+            generation: "1".into(),
+            value: serde_json::json!({ RUM_TABLE_SEQS_FIELD: s1 }),
+        };
+        assert_eq!(
+            rum_table_marker(super::super::rum::VITALS, Some(&wm1)).as_deref(),
+            Some("seq:1")
+        );
+        assert_eq!(
+            rum_table_marker(super::super::rum::ERRORS, Some(&wm1)),
+            None
+        );
+
+        let s2 = next_rum_table_seqs(Some(&wm1.value), &[errors]);
+        assert_eq!(s2[super::super::rum::VITALS], 1);
+        assert_eq!(s2[super::super::rum::ERRORS], 1);
+        let wm2 = crate::admin::Record {
+            generation: "2".into(),
+            value: serde_json::json!({ RUM_TABLE_SEQS_FIELD: s2 }),
+        };
+        assert_eq!(
+            rum_table_marker(super::super::rum::VITALS, Some(&wm2)).as_deref(),
+            Some("seq:1")
+        );
+        assert_eq!(
+            rum_table_marker(super::super::rum::ERRORS, Some(&wm2)).as_deref(),
+            Some("seq:1")
+        );
+
+        // No outputs leaves both counters unchanged.
+        let s3 = next_rum_table_seqs(Some(&wm2.value), &[]);
+        assert_eq!(s3, wm2.value[RUM_TABLE_SEQS_FIELD]);
+
+        // Missing rum_table_seqs returns None (no legacy generation fallback).
+        let legacy = crate::admin::Record {
+            generation: "9".into(),
+            value: serde_json::json!({ "run_id": "legacy" }),
+        };
+        assert_eq!(
+            rum_table_marker(super::super::rum::ERRORS, Some(&legacy)),
+            None
+        );
+    }
+
+    #[test]
+    fn request_compact_skips_watermark_cas_when_compaction_due_is_already_false() {
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let wm_value = serde_json::json!({
+            "catalog": {
+                "version": super::super::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": 1_699_999_000u64,
+            }
+        });
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value.clone()));
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            Dataset::Request.state_key().into(),
+            (1, serde_json::to_value(&state).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            rt.kv.borrow()[WATERMARK_KEY],
+            (1, wm_value),
+            "WATERMARK_KEY generation must not bump when compaction_due is already false"
+        );
+        // Only lease acquire + final state save on compact_state (no WATERMARK_KEY CAS).
+        assert_eq!(rt.cas_calls.get(), 2);
+    }
+
+    #[test]
+    fn request_compact_clears_compaction_due_without_rereading_when_generation_matches() {
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let wm_value = serde_json::json!({
+            "catalog": {
+                "version": super::super::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": true,
+                "next_compaction_check": 0u64,
+            }
+        });
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value));
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            Dataset::Request.state_key().into(),
+            (1, serde_json::to_value(&state).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let (wm_gen, wm_after) = &rt.kv.borrow()[WATERMARK_KEY];
+        assert_eq!(*wm_gen, 2);
+        assert_eq!(wm_after["catalog"]["compaction_due"], false);
+        assert_eq!(
+            wm_after["catalog"]["next_compaction_check"],
+            rt.now.get() + REQUEST_MIN_AGE_S
+        );
+        assert_eq!(rt.cas_calls.get(), 3);
     }
 
     #[test]

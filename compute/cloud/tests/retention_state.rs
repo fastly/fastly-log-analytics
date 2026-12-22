@@ -591,3 +591,269 @@ fn retention_sweep_uses_single_state_key_read_and_write_across_datasets() {
         assert!(fake.admin_cases.borrow().is_empty());
     }
 }
+
+#[test]
+fn scheduled_storage_reconcile_starts_in_memory_and_folds_terminal_marker() {
+    let fake = LaggingKv::default();
+    fake.bucket.borrow_mut().insert(
+        "processed/request/year=2027/month=01/day=15/hour=08/part.parquet".into(),
+        100,
+    );
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    let report = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    let snapshot = report.snapshot.expect("completes in one execution");
+    assert_eq!(
+        snapshot["datasets"]["pq_request"],
+        json!({"bytes": 100, "objects": 1})
+    );
+    assert_eq!(snapshot["completed_at"], BASE);
+    assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
+    let cases = fake.admin_cases.borrow().clone();
+    assert_eq!(cases.len(), 2, "{cases:?}");
+    assert_eq!(
+        cases.iter().filter(|k| k.starts_with("logq_")).count(),
+        1,
+        "{cases:?}"
+    );
+    assert_eq!(
+        cases
+            .iter()
+            .filter(|k| k.as_str() == "storage:reconcile")
+            .count(),
+        1,
+        "{cases:?}"
+    );
+    let (generation, saved) = fake.kv.borrow()["storage:reconcile"].clone();
+    assert_eq!(generation, 1);
+    assert_eq!(saved["completed_at"], BASE);
+    assert!(saved.get("pending_completion_at").is_none());
+    let outbox_key = cases.iter().find(|k| k.starts_with("logq_")).unwrap();
+    let outbox_rows: Vec<Value> = fake.kv.borrow()[outbox_key].1["ndjson"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(outbox_rows.len(), 2);
+    assert!(outbox_rows
+        .iter()
+        .any(|row| row["complete"] == false && row["size"] == 100));
+    assert!(outbox_rows.iter().any(|row| {
+        row["complete"] == true
+            && row["expected_objects"] == 1
+            && row["expected_bytes"] == 100
+            && row["completed_at"] == BASE * 1000
+    }));
+
+    fake.new_execution();
+    assert!(
+        ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
+    assert!(fake.admin_cases.borrow().is_empty());
+
+    fake.clock.set(ingest::retention::RECONCILE_INTERVAL_S);
+    fake.new_execution();
+    let next = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        next.snapshot.unwrap()["completed_at"],
+        BASE + ingest::retention::RECONCILE_INTERVAL_S
+    );
+    assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
+    assert_eq!(fake.admin_cases.borrow().len(), 2);
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 2);
+}
+
+#[test]
+fn scheduled_storage_reconcile_lost_final_cas_leaves_complete_snapshot_and_retries() {
+    let fake = LaggingKv::default();
+    fake.bucket.borrow_mut().insert(
+        "processed/request/year=2027/month=01/day=15/hour=08/part.parquet".into(),
+        100,
+    );
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    *fake.drop_cas.borrow_mut() = Some("storage:reconcile".into());
+    assert_eq!(
+        ingest::retention::scheduled_storage_reconcile_step(&store, 0),
+        Err(ingest::retention::StorageReconcileError::Conflict)
+    );
+    assert!(!fake.kv.borrow().contains_key("storage:reconcile"));
+
+    fake.clock.set(120);
+    fake.new_execution();
+    let report = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.snapshot.unwrap()["completed_at"], BASE + 120);
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 1);
+
+    let mut markers_by_snapshot: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, (_, value)) in fake.kv.borrow().iter() {
+        if !key.starts_with("logq_") {
+            continue;
+        }
+        for line in value["ndjson"].as_str().unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["complete"] == true {
+                let id = row["snapshot_id"].as_str().unwrap().to_owned();
+                *markers_by_snapshot.entry(id).or_default() += 1;
+            }
+        }
+    }
+    assert_eq!(markers_by_snapshot.len(), 2, "{markers_by_snapshot:?}");
+    assert!(markers_by_snapshot.values().all(|&count| count == 1));
+}
+
+#[test]
+fn scheduled_storage_reconcile_falls_back_to_checkpoint_when_partial_then_resumed() {
+    let fake = LaggingKv::default();
+    fake.bucket.borrow_mut().insert(
+        "processed/request/year=2027/month=01/day=15/hour=08/part.parquet".into(),
+        100,
+    );
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    fake.calls.set(32 - 5);
+    let first = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    assert!(first.snapshot.is_none());
+    assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
+    assert_eq!(*fake.admin_cases.borrow(), vec!["storage:reconcile"]);
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 1);
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].1["index"], 2);
+
+    fake.new_execution();
+    let second = ingest::retention::scheduled_storage_reconcile_step(&store, 0);
+    assert_eq!(
+        second,
+        Err(ingest::retention::StorageReconcileError::Conflict)
+    );
+    assert_eq!(
+        *fake.admin_gets.borrow(),
+        vec!["storage:reconcile", "storage:reconcile"]
+    );
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 2);
+    assert_eq!(
+        fake.kv.borrow()["storage:reconcile"].1["pending_completion_at"],
+        BASE
+    );
+    assert!(fake.kv.borrow()["storage:reconcile"].1["completed_at"].is_null());
+
+    fake.new_execution();
+    let third = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        third.snapshot.unwrap()["datasets"]["pq_request"],
+        json!({"bytes": 100, "objects": 1})
+    );
+    assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 3);
+    assert_eq!(
+        fake.kv.borrow()["storage:reconcile"].1["completed_at"],
+        BASE
+    );
+    assert!(fake.kv.borrow()["storage:reconcile"]
+        .1
+        .get("pending_completion_at")
+        .is_none());
+}
+
+#[test]
+fn scheduled_storage_reconcile_falls_back_to_checkpoint_when_folded_chunk_exceeds_cap() {
+    let fake = LaggingKv::default();
+    let pad = "a".repeat(3700);
+    for i in 0..140 {
+        fake.bucket
+            .borrow_mut()
+            .insert(format!("raw/request/{pad}-{i:04}"), 100);
+    }
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    let first = ingest::retention::scheduled_storage_reconcile_step(&store, 0);
+    assert_eq!(
+        first,
+        Err(ingest::retention::StorageReconcileError::Conflict)
+    );
+    assert_eq!(
+        *fake.admin_gets.borrow(),
+        vec!["storage:reconcile", "storage:reconcile"]
+    );
+    assert_eq!(
+        fake.admin_cases
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("logq_"))
+            .count(),
+        2
+    );
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 1);
+    assert_eq!(
+        fake.kv.borrow()["storage:reconcile"].1["pending_completion_at"],
+        BASE
+    );
+    assert!(fake.kv.borrow()["storage:reconcile"].1["completed_at"].is_null());
+
+    fake.new_execution();
+    let second = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second.snapshot.unwrap()["datasets"]["raw_request"],
+        json!({"bytes": 14_000, "objects": 140})
+    );
+    assert_eq!(
+        fake.admin_cases
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("logq_"))
+            .count(),
+        1
+    );
+    assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 2);
+    assert_eq!(
+        fake.kv.borrow()["storage:reconcile"].1["completed_at"],
+        BASE
+    );
+}

@@ -1172,19 +1172,23 @@ pub fn request_storage_reconcile(runtime: &impl Runtime, actor: &str) -> Result<
     start_reconcile(runtime, actor, record.map(|r| r.generation).as_deref())
 }
 
-fn start_reconcile(
-    runtime: &impl Runtime,
-    actor: &str,
-    generation: Option<&str>,
-) -> Result<bool, String> {
+fn new_reconcile_state(runtime: &impl Runtime, actor: &str) -> ReconcileState {
     let requested_at = runtime.now();
-    let state = ReconcileState {
+    ReconcileState {
         snapshot_id: new_snapshot_id(runtime, requested_at),
         requested_at,
         actor: actor.into(),
         totals: vec![(0, 0); RECONCILE_LIST.len()],
         ..Default::default()
-    };
+    }
+}
+
+fn start_reconcile(
+    runtime: &impl Runtime,
+    actor: &str,
+    generation: Option<&str>,
+) -> Result<bool, String> {
+    let state = new_reconcile_state(runtime, actor);
     let value = serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
     runtime.admin_cas(RECONCILE_KEY, generation, &value)
 }
@@ -1238,47 +1242,40 @@ impl std::fmt::Display for StorageReconcileError {
 impl std::error::Error for StorageReconcileError {}
 
 /// Reads `storage:reconcile` once for the scheduled maintenance stage: skips when not due,
-/// starts a new snapshot when due, or resumes an active snapshot without a second KV read.
+/// initializes a new snapshot in memory when due (persisting it once listing starts), or
+/// resumes an active snapshot without a second KV read.
 pub fn scheduled_storage_reconcile_step<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
 ) -> Result<Option<ReconcileReport>, StorageReconcileError> {
     let runtime = store.runtime;
     let record = runtime.admin_get(RECONCILE_KEY)?;
-    let record = match record.as_ref().map(|r| completed_at(&r.value)) {
-        None => {
-            if !start_reconcile(runtime, "system:schedule", None)? {
-                return Err(StorageReconcileError::Conflict);
-            }
-            let Some(fresh) = runtime.admin_get(RECONCILE_KEY)? else {
-                return Ok(None);
-            };
-            fresh
-        }
+    let (state, generation, fresh_snapshot) = match record.as_ref().map(|r| completed_at(&r.value))
+    {
+        None => (new_reconcile_state(runtime, "system:schedule"), None, true),
         Some(Some(at)) => {
             if runtime.now().saturating_sub(at) < RECONCILE_INTERVAL_S {
                 return Ok(None);
             }
-            if !start_reconcile(
-                runtime,
-                "system:schedule",
-                record.as_ref().map(|r| r.generation.as_str()),
-            )? {
-                return Err(StorageReconcileError::Conflict);
-            }
-            let Some(fresh) = runtime.admin_get(RECONCILE_KEY)? else {
-                return Ok(None);
-            };
-            fresh
+            (
+                new_reconcile_state(runtime, "system:schedule"),
+                record.map(|r| r.generation),
+                true,
+            )
         }
-        Some(None) => record.expect("Some checked above"),
+        Some(None) => {
+            let record = record.expect("Some checked above");
+            let state: ReconcileState = serde_json::from_value(record.value)
+                .map_err(|_| "reconcile_state_invalid".to_string())?;
+            (state, Some(record.generation), false)
+        }
     };
-    storage_reconcile_step_record(store, reserve, record)
+    storage_reconcile_step_state(store, reserve, state, generation, fresh_snapshot)
 }
 
-/// Advances a requested reconcile by as many LIST pages as the budget allows. The last
-/// cursor pins the completion time before the terminal outbox write, so a lost final
-/// CAS replays exactly the same marker without repeating the last LISTs.
+/// Advances a requested reconcile by as many LIST pages as the budget allows. Resumed and
+/// manually requested reconciles pin the completion time before the terminal outbox write,
+/// so a lost final CAS replays exactly the same marker without repeating the last LISTs.
 pub fn storage_reconcile_step<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
@@ -1286,18 +1283,63 @@ pub fn storage_reconcile_step<R: Runtime>(
     let Some(record) = store.runtime.admin_get(RECONCILE_KEY)? else {
         return Ok(None);
     };
-    storage_reconcile_step_record(store, reserve, record)
+    let state: ReconcileState =
+        serde_json::from_value(record.value).map_err(|_| "reconcile_state_invalid".to_string())?;
+    storage_reconcile_step_state(store, reserve, state, Some(record.generation), false)
 }
 
-fn storage_reconcile_step_record<R: Runtime>(
+fn build_completion_marker(state: &ReconcileState, completed: u64) -> Value {
+    json!({
+        "snapshot_id": state.snapshot_id,
+        "completed_at": completed.saturating_mul(1000),
+        "expected_objects": state.totals.iter().map(|t| t.1).sum::<u64>(),
+        "expected_bytes": state.totals.iter().map(|t| t.0).sum::<u64>(),
+        "dataset": Value::Null,
+        "key": Value::Null,
+        "size": 0,
+        "last_modified": Value::Null,
+        "complete": true,
+    })
+}
+
+fn build_snapshot(state: &ReconcileState, completed: u64) -> Value {
+    let mut datasets = serde_json::Map::new();
+    for (index, (name, _)) in RECONCILE_LIST.iter().enumerate() {
+        let (mut bytes, mut objects) = state.totals[index];
+        if let Some(seen) = datasets.get(*name) {
+            bytes += seen["bytes"].as_u64().unwrap_or(0);
+            objects += seen["objects"].as_u64().unwrap_or(0);
+        }
+        let mut entry = json!({"bytes": bytes, "objects": objects});
+        if *name == "pq_ops" {
+            entry["by_kind"] = state
+                .by_kind
+                .iter()
+                .map(|(kind, (bytes, objects))| {
+                    (kind.clone(), json!({"bytes": bytes, "objects": objects}))
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
+        datasets.insert((*name).into(), entry);
+    }
+    json!({
+        "snapshot_id": state.snapshot_id,
+        "datasets": datasets,
+        "requested_at": state.requested_at,
+        "completed_at": completed,
+    })
+}
+
+fn storage_reconcile_step_state<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
-    record: crate::admin::Record,
+    mut state: ReconcileState,
+    mut generation: Option<String>,
+    fresh_snapshot: bool,
 ) -> Result<Option<ReconcileReport>, StorageReconcileError> {
     let runtime = store.runtime;
     let started_with = runtime.admin_remaining_calls();
-    let mut state: ReconcileState =
-        serde_json::from_value(record.value).map_err(|_| "reconcile_state_invalid".to_string())?;
     if state.completed_at.is_some() {
         return Ok(None);
     }
@@ -1379,15 +1421,66 @@ fn storage_reconcile_step_record<R: Runtime>(
         inventory_rows,
         ..Default::default()
     };
-    let mut generation = record.generation;
     if listed {
-        if !report.inventory_rows.is_empty() {
-            telemetry::publish_inventory(
+        let rows_ndjson = if report.inventory_rows.is_empty() {
+            String::new()
+        } else {
+            telemetry::encode_inventory(
                 runtime,
                 &store.service.service_id,
                 &state.snapshot_id,
                 state.requested_at,
                 &report.inventory_rows,
+            )
+        };
+        // Only a fresh in-memory snapshot has no persisted snapshot_id to pin across a lost
+        // final CAS; a failed CAS leaves KV on None or the prior completed record, so the
+        // next scheduled tick starts a new snapshot_id rather than emitting a duplicate marker.
+        if fresh_snapshot && state.index >= RECONCILE_LIST.len() && room(2) {
+            let completed = runtime.now();
+            let marker = build_completion_marker(&state, completed);
+            let marker_ndjson = telemetry::encode_inventory(
+                runtime,
+                &store.service.service_id,
+                &state.snapshot_id,
+                state.requested_at,
+                std::slice::from_ref(&marker),
+            );
+            let combined_len = if rows_ndjson.is_empty() {
+                marker_ndjson.len()
+            } else {
+                rows_ndjson.len() + 1 + marker_ndjson.len()
+            };
+            if combined_len <= telemetry::OUTBOX_VALUE_CAP {
+                let mut combined = rows_ndjson;
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&marker_ndjson);
+                telemetry::publish_inventory_ndjson(
+                    runtime,
+                    &store.service.service_id,
+                    completed,
+                    &combined,
+                )?;
+                state.completed_at = Some(completed);
+                let value = serde_json::to_value(&state)
+                    .map_err(|_| "state_encoding_failed".to_string())?;
+                if !runtime.admin_cas(RECONCILE_KEY, generation.as_deref(), &value)? {
+                    return Err(StorageReconcileError::Conflict);
+                }
+                report.inventory_rows.push(marker);
+                report.snapshot = Some(build_snapshot(&state, completed));
+                report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+                return Ok(Some(report));
+            }
+        }
+        if !rows_ndjson.is_empty() {
+            telemetry::publish_inventory_ndjson(
+                runtime,
+                &store.service.service_id,
+                runtime.now(),
+                &rows_ndjson,
             )?;
         }
         if state.index >= RECONCILE_LIST.len() {
@@ -1395,7 +1488,7 @@ fn storage_reconcile_step_record<R: Runtime>(
         }
         let value =
             serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
-        if !runtime.admin_cas(RECONCILE_KEY, Some(&generation), &value)? {
+        if !runtime.admin_cas(RECONCILE_KEY, generation.as_deref(), &value)? {
             return Err(StorageReconcileError::Conflict);
         }
         if state.pending_completion_at.is_some() && room(3) {
@@ -1408,7 +1501,7 @@ fn storage_reconcile_step_record<R: Runtime>(
             {
                 return Err(StorageReconcileError::Conflict);
             }
-            generation = current.generation;
+            generation = Some(current.generation);
         } else {
             report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
             return Ok(Some(report));
@@ -1420,17 +1513,7 @@ fn storage_reconcile_step_record<R: Runtime>(
             .take()
             .unwrap_or_else(|| runtime.now());
         state.completed_at = Some(completed);
-        let marker = json!({
-            "snapshot_id": state.snapshot_id,
-            "completed_at": completed.saturating_mul(1000),
-            "expected_objects": state.totals.iter().map(|t| t.1).sum::<u64>(),
-            "expected_bytes": state.totals.iter().map(|t| t.0).sum::<u64>(),
-            "dataset": Value::Null,
-            "key": Value::Null,
-            "size": 0,
-            "last_modified": Value::Null,
-            "complete": true,
-        });
+        let marker = build_completion_marker(&state, completed);
         telemetry::publish_inventory(
             runtime,
             &store.service.service_id,
@@ -1439,35 +1522,10 @@ fn storage_reconcile_step_record<R: Runtime>(
             std::slice::from_ref(&marker),
         )?;
         report.inventory_rows.push(marker);
-        let mut datasets = serde_json::Map::new();
-        for (index, (name, _)) in RECONCILE_LIST.iter().enumerate() {
-            let (mut bytes, mut objects) = state.totals[index];
-            if let Some(seen) = datasets.get(*name) {
-                bytes += seen["bytes"].as_u64().unwrap_or(0);
-                objects += seen["objects"].as_u64().unwrap_or(0);
-            }
-            let mut entry = json!({"bytes": bytes, "objects": objects});
-            if *name == "pq_ops" {
-                entry["by_kind"] = state
-                    .by_kind
-                    .iter()
-                    .map(|(kind, (bytes, objects))| {
-                        (kind.clone(), json!({"bytes": bytes, "objects": objects}))
-                    })
-                    .collect::<serde_json::Map<_, _>>()
-                    .into();
-            }
-            datasets.insert((*name).into(), entry);
-        }
-        report.snapshot = Some(json!({
-            "snapshot_id": state.snapshot_id,
-            "datasets": datasets,
-            "requested_at": state.requested_at,
-            "completed_at": completed,
-        }));
+        report.snapshot = Some(build_snapshot(&state, completed));
         let value =
             serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
-        if !runtime.admin_cas(RECONCILE_KEY, Some(&generation), &value)? {
+        if !runtime.admin_cas(RECONCILE_KEY, generation.as_deref(), &value)? {
             return Err(StorageReconcileError::Conflict);
         }
     }
