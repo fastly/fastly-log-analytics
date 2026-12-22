@@ -637,6 +637,7 @@ struct Ctx<'a, 'b, R: Runtime> {
     custom: Vec<convert::CustomColumn>,
     plan_key: String,
     watermark_key: String,
+    watermark_updated: bool,
     vcpu_start: u64,
 }
 
@@ -752,6 +753,7 @@ pub fn coordinate_reporting<R: Runtime>(
         custom,
         plan_key: super::plan_key(&options.stream),
         watermark_key: super::watermark_key(&options.stream),
+        watermark_updated: false,
         vcpu_start: runtime.vcpu_ms(),
     };
     let result = step(&mut ctx);
@@ -828,9 +830,10 @@ fn step<R: Runtime>(ctx: &mut Ctx<'_, '_, R>) -> Result<(), String> {
     let idle =
         report.listed == 0 && report.shards_dispatched == 0 && !report.busy && !report.more_pending;
     if ctx.options.sweep && idle {
-        if watermark
-            .as_ref()
-            .is_some_and(|r| r.value["raw_scan_due"] == true)
+        if ctx.watermark_updated
+            || watermark
+                .as_ref()
+                .is_some_and(|r| r.value["raw_scan_due"] == true)
         {
             let latest = runtime.admin_get(&ctx.watermark_key)?;
             sweep(ctx, record.as_ref(), latest.as_ref())?;
@@ -1463,10 +1466,12 @@ fn recent_candidates<R: Runtime>(
             ctx.report.more_pending = more_pending;
             return Ok(None);
         }
-        if !ctx
+        if ctx
             .runtime()
             .admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)?
         {
+            ctx.watermark_updated = true;
+        } else {
             ctx.report.mark_busy(BusyReason::CasConflict);
         }
         ctx.report.more_pending = more_pending;

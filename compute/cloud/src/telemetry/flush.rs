@@ -2461,18 +2461,20 @@ pub fn log_flush_reserving(
     // CAS clears them with zero extra KV round-trips and never purges uncommitted data.
     report.purged = purge_ready_up_to(runtime, &mut manifest.next_cursor, cursor.cache_min);
     let committed_scan_min = manifest.next_cursor.scan_min;
-    if over_wall_time(runtime, started) {
-        report.status = FlushStatus::Stopped;
-        return Ok(report);
-    }
+    let timed_out = over_wall_time(runtime, started);
     let lease_now = runtime.now();
     let expires_at = lease_now.saturating_add(LEASE_SECONDS);
-    let owner = runtime
-        .random()
-        .map(hex::encode)
-        .unwrap_or_else(|_| format!("{lease_now}-{}", manifest.txn_id));
-    manifest.lease_owner = Some(owner.clone());
-    manifest.lease_expires_at = expires_at;
+    let owner = if timed_out {
+        String::new()
+    } else {
+        let owner = runtime
+            .random()
+            .map(hex::encode)
+            .unwrap_or_else(|_| format!("{lease_now}-{}", manifest.txn_id));
+        manifest.lease_owner = Some(owner.clone());
+        manifest.lease_expires_at = expires_at;
+        owner
+    };
     // Create-only CAS on `logs:flush_txn:{sid}` atomically claims the fresh-flush lease and
     // persists the immutable manifest without a separate `logs:flush_lease` key.
     let claimed = runtime.admin_cas(
@@ -2493,8 +2495,12 @@ pub fn log_flush_reserving(
         });
         return Ok(report);
     }
+    if timed_out {
+        report.status = FlushStatus::Stopped;
+        return Ok(report);
+    }
     let lease = Lease::manifest(runtime, expires_at, owner);
-    let outcome = (|| {
+    let outcome: Result<(), String> = (|| {
         if run_txn_with(
             runtime,
             sid,
