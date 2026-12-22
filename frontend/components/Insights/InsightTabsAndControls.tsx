@@ -243,6 +243,8 @@ export interface InsightsHeaderControlsProps {
   setWindowHours: (val: string) => void
   baselineHours: string
   setBaselineHours: (val: string) => void
+  /** Someone hovered or focused the baseline picker, so a comparison is likely next. */
+  onBaselineIntent?: () => void
   isRemoteAnalyst: boolean
   isRescanning: boolean
   activeServiceId: string | null | undefined
@@ -256,6 +258,7 @@ export function InsightsHeaderControls({
   setWindowHours,
   baselineHours,
   setBaselineHours,
+  onBaselineIntent,
   isRemoteAnalyst,
   isRescanning,
   activeServiceId,
@@ -328,7 +331,12 @@ export function InsightsHeaderControls({
           </TooltipProvider>
         </div>
         <Select value={baselineHours} onValueChange={(val) => val && setBaselineHours(val)}>
-          <SelectTrigger className="w-[160px]">
+          <SelectTrigger
+            className="w-[160px]"
+            aria-label="Baseline period"
+            onPointerEnter={onBaselineIntent}
+            onFocus={onBaselineIntent}
+          >
             <SelectValue placeholder="Baseline" />
           </SelectTrigger>
           <SelectContent>

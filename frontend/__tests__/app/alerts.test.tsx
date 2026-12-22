@@ -764,7 +764,7 @@ describe('Alerts & Insights Pages', () => {
       )
     })
 
-    test('defers the 720h month prefetch until the primary insights request completes', async () => {
+    test('prefetches the 720h month only once someone reaches for the baseline picker and the first scan is done', async () => {
       vi.useFakeTimers({ shouldAdvanceTime: true })
       try {
         apiGet.mockImplementation((url) =>
@@ -788,14 +788,40 @@ describe('Alerts & Insights Pages', () => {
         renderWithQuery(<InsightsClient />, { queryClient })
         await waitFor(() => expect(resolvers.length).toBeGreaterThan(0))
         expect(apiPost.mock.calls[0][1]?.body?.baseline_hours).toBe(168)
-        await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
-        expect(monthCalls()).toBe(0)
-
-        await act(async () => {
-          resolvers.forEach((resolve) => resolve({ data: { insights: [], computed_at: new Date().toISOString() } }))
-          await vi.advanceTimersByTimeAsync(5_000)
+        const settle = () => act(async () => {
+          resolvers.splice(0).forEach((resolve) => resolve({ data: { insights: [], computed_at: new Date().toISOString() } }))
+          await vi.advanceTimersByTimeAsync(10_000)
         })
+        const reach = () => act(async () => { fireEvent.pointerEnter(screen.getByLabelText('Baseline period')) })
+        await reach()
+        expect(monthCalls()).toBe(0)
+        await settle()
         await waitFor(() => expect(monthCalls()).toBe(1))
+        await reach()
+        expect(monthCalls()).toBe(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    test('never prefetches the 720h month for a visitor who leaves the baseline alone', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      try {
+        apiGet.mockImplementation((url) =>
+          url === '/api/log-extents'
+            ? Promise.resolve({
+                data: {
+                  earliest_log_at: new Date(Date.now() - 40 * 24 * 3600_000).toISOString(),
+                  latest_log_at: new Date().toISOString(),
+                },
+              })
+            : Promise.resolve({ data: { unavailable: [] } }),
+        )
+        apiPost.mockImplementation(() => Promise.resolve({ data: { insights: [], computed_at: new Date().toISOString() } }))
+        renderWithQuery(<InsightsClient />, { queryClient })
+        await waitFor(() => expect(apiPost.mock.calls.length).toBeGreaterThan(0))
+        await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+        expect(apiPost.mock.calls.map(([, opts]) => opts?.body?.baseline_hours)).not.toContain(720)
       } finally {
         vi.useRealTimers()
       }

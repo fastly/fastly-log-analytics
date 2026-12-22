@@ -177,42 +177,40 @@ function InsightsBody({
   })
   const followUpSettled = deferredIds.length === 0 || ((followUp.isSuccess || followUp.isError) && !followUp.isFetching)
 
-  // The 24h/720h month comparison is a full-retention scan; start it only after the
-  // selected scan has finished so the two never compete for the same backend.
+  // The 24h/720h month comparison is a full-retention scan; start it only once someone
+  // reaches for the baseline picker, and after the selected scan has finished so the two
+  // never compete for the same backend.
   const queryClient = useQueryClient()
   const primarySettled = isSuccess && !isFetching && !isEvaluating(data) && followUpSettled
   const monthPrefetchedFor = React.useRef<string | null>(null)
   React.useEffect(() => {
     if (!activeServiceId || !prefetchMonthBaseline || !primarySettled) return
     if (monthPrefetchedFor.current === activeServiceId) return
-    const timer = setTimeout(() => {
-      monthPrefetchedFor.current = activeServiceId
-      void queryClient.prefetchQuery({
-        queryKey: queryKeys.insights.window(activeServiceId, '24', '720'),
-        queryFn: async ({ signal }) => {
-          const body: components['schemas']['InsightsRequest'] & { earliest_log_at?: string | null } = {
-            window_size_hrs: 24,
-            baseline_hours: 720,
-            filters: {},
-            force_refresh: false,
-            ...(cloudMode && hasLogExtents
-              ? {
-                  ...(latestLogAt ? { end_time: latestLogAt } : {}),
-                  earliest_log_at: earliestLogAt,
-                }
-              : {}),
-          }
-          return unwrapClient(client.POST('/api/insights', {
-            signal,
-            // Cloud loads a speculative prefetch only within its own smaller budget.
-            headers: { 'x-fla-cloud-prefetch': '1' },
-            body,
-          }))
-        },
-        staleTime: 60_000,
-      })
-    }, 3000)
-    return () => clearTimeout(timer)
+    monthPrefetchedFor.current = activeServiceId
+    void queryClient.prefetchQuery({
+      queryKey: queryKeys.insights.window(activeServiceId, '24', '720'),
+      queryFn: async ({ signal }) => {
+        const body: components['schemas']['InsightsRequest'] & { earliest_log_at?: string | null } = {
+          window_size_hrs: 24,
+          baseline_hours: 720,
+          filters: {},
+          force_refresh: false,
+          ...(cloudMode && hasLogExtents
+            ? {
+                ...(latestLogAt ? { end_time: latestLogAt } : {}),
+                earliest_log_at: earliestLogAt,
+              }
+            : {}),
+        }
+        return unwrapClient(client.POST('/api/insights', {
+          signal,
+          // Cloud loads a speculative prefetch only within its own smaller budget.
+          headers: { 'x-fla-cloud-prefetch': '1' },
+          body,
+        }))
+      },
+      staleTime: 60_000,
+    })
   }, [activeServiceId, prefetchMonthBaseline, primarySettled, queryClient, cloudMode, hasLogExtents, earliestLogAt, latestLogAt])
 
   const { data: availability, error: availabilityError } = useQuery({
@@ -556,8 +554,9 @@ export function InsightsClient({
     staleTime: 60_000,
   })
 
+  const [baselineIntent, setBaselineIntent] = useState(false)
   const monthHistory = historyHoursFromExtents(extentsData?.earliest_log_at)
-  const prefetchMonthBaseline = monthHistory !== null && monthHistory >= 720
+  const prefetchMonthBaseline = baselineIntent && monthHistory !== null && monthHistory >= 720
 
   // Debounce user-initiated window/baseline changes so chained dropdown
   // edits (e.g. switching both window AND baseline in succession) only fire
@@ -615,6 +614,7 @@ export function InsightsClient({
       setWindowHours={setWindowHours}
       baselineHours={baselineHours}
       setBaselineHours={setBaselineHours}
+      onBaselineIntent={() => setBaselineIntent(true)}
       isRemoteAnalyst={isRemoteAnalyst}
       isRescanning={isRescanning}
       activeServiceId={activeServiceId}

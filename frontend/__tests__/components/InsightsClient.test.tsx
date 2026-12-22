@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { renderWithQuery } from '@/__tests__/helpers/page-smoke'
-import { cleanup, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw/http'
 import { delay } from 'msw/utils/delay'
@@ -24,8 +24,14 @@ const layout = vi.hoisted(() => ({
 
 vi.mock('@/components/ReportLayout', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/ReportLayout')>()
-  const ReportLayout = (props: { children: (ctx: { activeServiceId: string; filterPayload?: Record<string, unknown> }) => React.ReactNode }) => (
-    <div>{props.children({ activeServiceId: 'svc-1', filterPayload: layout.filterPayload })}</div>
+  const ReportLayout = (props: {
+    headerActions?: React.ReactNode
+    children: (ctx: { activeServiceId: string; filterPayload?: Record<string, unknown> }) => React.ReactNode
+  }) => (
+    <div>
+      {props.headerActions}
+      {props.children({ activeServiceId: 'svc-1', filterPayload: layout.filterPayload })}
+    </div>
   )
   return { ...actual, default: ReportLayout, ReportLayout }
 })
@@ -75,6 +81,7 @@ describe('InsightsClient first load', () => {
     )
     useServiceStore.setState({ activeServiceId: 'svc-1' })
     renderWithQuery(<InsightsClient />, { withNuqs: true })
+    fireEvent.focus(screen.getByLabelText('Baseline period'))
     await waitFor(() => expect(calls.some((call) => call.baseline === 720)).toBe(true), { timeout: 6000 })
     expect(calls.filter((call) => call.baseline === 720).every((call) => call.prefetch === '1')).toBe(true)
     expect(calls.filter((call) => call.baseline !== 720).map((call) => call.prefetch)).toEqual([null])
