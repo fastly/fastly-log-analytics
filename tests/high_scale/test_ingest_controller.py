@@ -4469,6 +4469,65 @@ def test_pending_payload_cache_evicts_oldest_entries_and_skips_oversized() -> No
 
 
 @pytest.mark.no_postgres
+def test_deferred_flush_reuses_decoded_rows_without_second_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    import backend.high_scale.ingest_controller.deferred_archive as deferred_mod
+
+    ownership = OwnershipStore()
+    ownership.initialize("svc-nodecode", owner="high_scale", source_cursor="cursor-0")
+    ledger = HighScaleLedger()
+    objects = InMemoryObjectStore()
+    clickhouse = _ClickHouse()
+    archive = ArchivePublication(objects)
+
+    decode_calls: list[str] = []
+    real_decode = deferred_mod.decode_source_object
+
+    def _counting_decode(source, payload, *args, **kwargs):
+        decode_calls.append(source.object_key)
+        return real_decode(source, payload, *args, **kwargs)
+
+    monkeypatch.setattr(deferred_mod, "decode_source_object", _counting_decode)
+
+    controller = HighScaleIngestController(
+        ownership=ownership,
+        ledger=ledger,
+        archive=archive,
+        serving=ClickHousePublication(InMemoryBatchManifestStore(), clickhouse),
+        worker_id="worker-1",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=1024 * 1024,
+    )
+
+    t0 = datetime(2026, 11, 20, 12, 0, 0, tzinfo=UTC)
+    payload = b'{"timestamp":"2026-11-20T12:00:00Z","url":"/ok","status":200}\n'
+    key = "raw/request/once.log"
+    desc = SourceObjectDescriptor(key, f"sha256:{key}", len(payload), "v1")
+    ledger.discover("svc-nodecode", "request", key, desc.checksum, size_bytes=len(payload), version="v1")
+    ledger.claim("svc-nodecode", key, "worker-1", now=t0)
+    controller.ingest_batch(
+        service_id="svc-nodecode",
+        domain="request",
+        sources_payloads=[(desc, payload)],
+        now=t0,
+    )
+    assert decode_calls == [key]
+
+    reader = _DictReader({})
+    flushed = controller.flush_archive_snapshot(
+        service_id="svc-nodecode",
+        domain="request",
+        reader=reader,
+        force=True,
+        now=t0 + timedelta(minutes=5),
+    )
+    assert flushed.manifest is not None
+    assert flushed.rows_archived == 1
+    assert reader.read_calls == []
+    assert decode_calls == [key]
+    assert controller._pending_decoded_cache_bytes == 0
+
+
+@pytest.mark.no_postgres
 def test_deferred_flush_archives_empty_source_in_mixed_batch_for_deletion() -> None:
     ownership = OwnershipStore()
     ownership.initialize("svc-mix", owner="high_scale", source_cursor="cursor-0")

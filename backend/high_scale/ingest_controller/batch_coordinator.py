@@ -50,6 +50,7 @@ from backend.high_scale.ingest_controller.deferred_archive import (
     claim_unarchived_with_affinity,
     flush_archive_snapshot,
     hold_sources_on_archive,
+    pop_cached_decoded,
     pop_cached_payload,
     rebuild_archived_events,
     retry_archived_manifest,
@@ -300,6 +301,10 @@ class HighScaleIngestController:
         )
         self._pending_payload_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
         self._pending_payload_cache_bytes = 0
+        self._pending_decoded_cache: OrderedDict[tuple[str, str, str], tuple[list[dict[str, Any]], int, bool]] = (
+            OrderedDict()
+        )
+        self._pending_decoded_cache_bytes = 0
         self._publication_retry_backoff: dict[str, tuple[float, int]] = {}
 
     def ingest_batch(
@@ -451,7 +456,7 @@ class HighScaleIngestController:
                     accepted_rows=decoded.accepted_rows,
                     malformed_rows=decoded.quarantined_rows,
                 )
-            if self._defer_archive_flush:
+            if self._defer_archive_flush and self._snapshot_cache_max_bytes <= 0:
                 archive_rows: list[dict[str, Any]] = []
             else:
                 archive_rows = [dict(event, _record_kind="event") for event in decoded.events]
@@ -465,7 +470,8 @@ class HighScaleIngestController:
                     }
                     for item in decoded.dead_letters
                 )
-                source_batches.append((archive_source, archive_rows))
+                if not self._defer_archive_flush:
+                    source_batches.append((archive_source, archive_rows))
             all_events.extend(decoded.events)
             sibling_quarantined += src_sibling_quarantined
             sibling_events.extend(src_sibling_events)
@@ -605,6 +611,13 @@ class HighScaleIngestController:
 
         if self._defer_archive_flush:
             source_batches.clear()
+            decoded_by_key: dict[str, tuple[list[dict[str, Any]], int, bool]] = {}
+            if self._snapshot_cache_max_bytes > 0:
+                for it in per_source_decoded:
+                    rows = it[4]
+                    if domain == "request":
+                        _mark_ngwaf_enrichment(rows, ngwaf_bots)
+                    decoded_by_key[it[0].object_key] = (rows, it[3].decoded_bytes, True)
             per_source_decoded.clear()
             publication_id = _build_ingest_publication_id(
                 service_id, domain, sources_payloads, self._schema_version, self._transform_version
@@ -671,7 +684,7 @@ class HighScaleIngestController:
                     gen = cur_src.lease_generation if cur_src is not None else 1
                     if cur_src is None or cur_src.status not in {"appended", "acknowledged"}:
                         self._ledger.mark_appended(service_id, desc.object_key, gen)
-            self._cache_pending_payloads(service_id, domain, sources_payloads)
+            self._cache_pending_payloads(service_id, domain, sources_payloads, decoded_by_key=decoded_by_key)
             return BatchIngestResult(
                 None,
                 publication,
@@ -825,11 +838,17 @@ class HighScaleIngestController:
         service_id: str,
         domain: str,
         sources_payloads: Sequence[tuple[SourceObjectDescriptor, bytes]],
+        decoded_by_key: Mapping[str, tuple[list[dict[str, Any]], int, bool]] | None = None,
     ) -> None:
-        cache_pending_payloads(self, service_id, domain, sources_payloads)
+        cache_pending_payloads(self, service_id, domain, sources_payloads, decoded_by_key=decoded_by_key)
 
     def _pop_cached_payload(self, service_id: str, domain: str, object_key: str) -> bytes | None:
         return pop_cached_payload(self, service_id, domain, object_key)
+
+    def _pop_cached_decoded(
+        self, service_id: str, domain: str, object_key: str
+    ) -> tuple[list[dict[str, Any]], int, bool] | None:
+        return pop_cached_decoded(self, service_id, domain, object_key)
 
     def _cached_payload_summary(self, service_id: str, domain: str) -> tuple[tuple[str, ...], int]:
         return cached_payload_summary(self, service_id, domain)
