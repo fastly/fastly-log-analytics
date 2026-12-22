@@ -91,6 +91,10 @@ pub(super) struct State {
     /// When [`Ctx::heal`] last checked every catalog bundle's file.
     #[serde(default)]
     pub(super) healed: i64,
+    /// The catalog generation of this bundler's last commit. A KV read can lag it by seconds, and
+    /// a catalog from before it says nothing about what is listed now.
+    #[serde(default)]
+    pub(super) committed: u64,
 }
 
 pub(super) enum Step {
@@ -2251,6 +2255,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         };
         match crate::ingest::catalog::bundles::publish(store, publication, reserve + 1) {
             Ok(crate::ingest::catalog::bundles::PublishOutcome::Published(committed)) => {
+                state.committed = committed.generation;
                 published_catalog = Some(committed);
                 if publication.end - publication.start == DAY_S {
                     ctx.report.days += 1;
@@ -2364,7 +2369,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
     }
     let mut next = state.next_hour.unwrap_or(floor).max(floor);
     state.next_hour = Some(next);
-    let healing = spec.catalog && ctx.catalog.version == crate::ingest::catalog::VERSION;
+    let healing = spec.catalog
+        && ctx.catalog.version == crate::ingest::catalog::VERSION
+        && ctx.catalog.generation >= state.committed;
     if healing {
         ctx.requeue_lost(&mut state, (next - REVISIT_S).max(floor), next);
     }
