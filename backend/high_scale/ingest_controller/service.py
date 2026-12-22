@@ -42,6 +42,7 @@ from backend.high_scale._common import (  # noqa: F401
     build_clickhouse_filters,
     build_published_facts_where,
     build_published_projection_where,
+    event_time_order,
     finite_float,
     format_iso_utc,
     format_iso_utc_or_empty,
@@ -358,46 +359,28 @@ def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epo
     if hasattr(client, "rewrite_publication_fence"):
         fence_sql = client.rewrite_publication_fence(fence_sql, params)
     event_id_column = "projection_key" if domain == "cmcd" else "event_id"
-    is_real_ch = is_real_clickhouse_client(client)
-    if is_real_ch and "batch_id NOT IN" in fence_sql:
-        rows = client.execute(
-            f"WITH bounds AS ("
-            f"SELECT min(event_timestamp) AS min_ts, max(event_timestamp) AS max_ts "
-            f"FROM {table} WHERE service_id={{service_id:String}}"
-            f") "
-            f"SELECT "
-            f"(SELECT min(event_timestamp) FROM {table} "
-            f" WHERE service_id={{service_id:String}} AND event_timestamp <= (SELECT min_ts + INTERVAL 2 MINUTE FROM bounds) AND {fence_sql}) AS coverage_start, "
-            f"(SELECT max(event_timestamp) FROM {table} "
-            f" WHERE service_id={{service_id:String}} AND event_timestamp >= (SELECT max_ts - INTERVAL 2 MINUTE FROM bounds) AND {fence_sql}) AS coverage_end",
-            params,
-        )
-    else:
-        rows = client.execute(
-            f"SELECT min(event_timestamp) AS coverage_start, max(event_timestamp) AS coverage_end FROM {table} "
-            f"WHERE service_id={{service_id:String}} AND {fence_sql}",
-            params,
-        )
-    row = rows[0] if rows else {}
-    coverage_end = _datetime_or_none(row.get("coverage_end"))
-    last_visible_event_id: str | None = None
-    if coverage_end is not None:
-        latest_rows = client.execute(
-            f"SELECT toString({event_id_column}) AS last_visible_event_id FROM {table} "
-            f"WHERE service_id={{service_id:String}} AND {fence_sql} "
-            f"AND event_timestamp={{coverage_end:DateTime64(3)}} ORDER BY {event_id_column} DESC LIMIT 1",
-            {**params, "coverage_end": coverage_end},
-        )
-        last_visible_event_id = _string_or_none((latest_rows[0] if latest_rows else {}).get("last_visible_event_id"))
+    published = (
+        f"SELECT event_timestamp, toString({event_id_column}) AS row_id FROM {table} "
+        f"WHERE service_id={{service_id:String}} AND {fence_sql}"
+    )
+    rows = client.execute(
+        f"SELECT 'first' AS edge, event_timestamp, row_id FROM "
+        f"({published} ORDER BY {event_time_order('ASC')} LIMIT 1) UNION ALL "
+        f"SELECT 'last' AS edge, event_timestamp, row_id FROM "
+        f"({published} ORDER BY {event_time_order('DESC')} LIMIT 1)",
+        params,
+    )
+    edges = {row["edge"]: row for row in rows}
+    first, last = edges.get("first", {}), edges.get("last", {})
     wm = ServingWatermark(
         service_id=service_id,
         domain=domain,
         owner_epoch=owner_epoch,
-        coverage_start=_datetime_or_none(row.get("coverage_start")),
-        coverage_end=coverage_end,
+        coverage_start=_datetime_or_none(first.get("event_timestamp")),
+        coverage_end=_datetime_or_none(last.get("event_timestamp")),
         last_accepted_cursor=None,
         last_archived_event_id=None,
-        last_visible_event_id=last_visible_event_id,
+        last_visible_event_id=_string_or_none(last.get("row_id")),
         exact=True,
     )
     if can_cache:

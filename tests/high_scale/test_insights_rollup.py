@@ -920,10 +920,25 @@ def test_real_clickhouse_slo_burn_counts_only_published_batches_and_follows_batc
     assert _slo_rows("slo_burn_hourly") == 200
 
 
+def _explained(client: ClickHouseClient, containing: str = "") -> list[str]:
+    """Collects ClickHouse's plan for each query ``client`` runs from here on that contains ``containing``."""
+    plans: list[str] = []
+    real_execute = client.execute
+
+    def execute(sql: str, params: dict[str, Any] | None = None, **kwargs: Any) -> list[dict[str, Any]]:
+        if containing in sql:
+            plans.append("\n".join(row["explain"] for row in real_execute(f"EXPLAIN actions = 1 {sql}", params)))
+        return real_execute(sql, params, **kwargs)
+
+    client.execute = execute  # type: ignore[method-assign]
+    return plans
+
+
 @_CH_GATE
 @pytest.mark.no_postgres
 def test_real_clickhouse_header_extents_count_only_published_rows_even_at_the_edges(server: _Server) -> None:
     from backend.high_scale.dashboard import _query_all_source_extents
+    from backend.high_scale.ingest_controller.service import _watermark
 
     service_id = f"extent-fence-{uuid.uuid4()}"
     visible, pending = str(uuid.uuid4()), str(uuid.uuid4())
@@ -966,6 +981,15 @@ def test_real_clickhouse_header_extents_count_only_published_rows_even_at_the_ed
     )
 
     extents = _query_all_source_extents(server.client(), service_id)
+    client = server.client()
+    plan = _explained(client)
+    watermark = _watermark(client, service_id, "request", owner_epoch=1)
+
+    assert watermark.coverage_start == base + timedelta(minutes=10)
+    assert watermark.coverage_end == base + timedelta(minutes=30)
+    assert "Read type: InOrder" in plan[0] and "Read type: InReverseOrder" in plan[0]
+    empty = _watermark(client, f"{service_id}-other", "request", owner_epoch=1)
+    assert (empty.coverage_start, empty.coverage_end, empty.last_visible_event_id) == (None, None, None)
 
     total, earliest, latest = extents["request"]
     assert total == 3
@@ -992,19 +1016,14 @@ def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shar
                 for row, hour in zip(rows, hours, strict=True)
             ],
         )
-    client, scans = server.client(), []
-    real_execute = client.execute
-
-    def _execute(sql: str, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
-        scans.extend(["edge"] if " AS edge FROM request_facts" in sql else [])
-        return real_execute(sql, *args, **kwargs)
-
-    client.execute = _execute  # type: ignore[method-assign]
+    client = server.client()
+    scans = _explained(client, " AS edge FROM request_facts")
     for service_id, first, last, count in ((busy, -30, 30, 7), (idle, -2, 3, 3)):
         total, earliest, latest = _query_all_source_extents(client, service_id)["request"]
         assert total == count
         assert earliest is not None and datetime.fromisoformat(earliest) == base + timedelta(hours=first)
         assert latest is not None and datetime.fromisoformat(latest) == base + timedelta(hours=last)
+    assert all("Read type: InOrder" in scan or "Read type: InReverseOrder" in scan for scan in scans)
     # Each far end is looked for once, not on every refresh of the header.
     assert len(scans) >= 2
     looked_for = len(scans)

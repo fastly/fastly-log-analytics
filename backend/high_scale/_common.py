@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Protocol, overload
+from typing import TYPE_CHECKING, Any, Literal, Protocol, overload
 from urllib.parse import unquote
 
 import pyarrow as pa
@@ -414,6 +414,15 @@ def visible_fact_clauses(domain: str, *, client: Any = None, service_id: str | N
         "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
         f"WHERE service_id={{service_id:String}} AND domain='{domain}' AND publication_state='visible')",
     ]
+
+
+def event_time_order(direction: Literal["ASC", "DESC"]) -> str:
+    """ORDER BY terms for fact rows by time, spelled like the tables' sort key so a LIMIT stops at the first rows.
+
+    Ordering by ``event_timestamp`` alone reads the time of every row the service has, and one more term after these
+    reads most of them.
+    """
+    return f"toStartOfHour(event_timestamp) {direction}, event_timestamp {direction}"
 
 
 def parse_time_window(

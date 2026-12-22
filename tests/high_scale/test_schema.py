@@ -2453,23 +2453,25 @@ class FakeClickHouse:
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
         assert params is not None and params["service_id"] == "svc"
         self.calls.append(sql)
-        if "max(event_timestamp)" in sql:
-            return [{"coverage_start": datetime(2026, 9, 1, tzinfo=UTC), "coverage_end": self.request_coverage_end}]
-        if "last_visible_event_id" in sql:
-            return [{"last_visible_event_id": "00000000-0000-0000-0000-000000000123"}]
-        return []
+        return [
+            {"edge": "first", "event_timestamp": datetime(2026, 9, 1, tzinfo=UTC), "row_id": "oldest"},
+            {
+                "edge": "last",
+                "event_timestamp": self.request_coverage_end,
+                "row_id": "00000000-0000-0000-0000-000000000123",
+            },
+        ]
 
 
 class EmptyClickHouse:
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
-        return [{"coverage_start": None, "coverage_end": None, "last_visible_event_id": None}]
+        return []
 
 
 class StringClickHouse:
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
-        if "max(event_timestamp)" in sql:
-            return [{"coverage_start": "2026-09-12 20:50:12.123", "coverage_end": "2026-09-12 20:50:12.123"}]
-        return [{"last_visible_event_id": "a4dc715f-733c-4535-8090-3dd5637e9e0b"}]
+        only = {"event_timestamp": "2026-09-12 20:50:12.123", "row_id": "a4dc715f-733c-4535-8090-3dd5637e9e0b"}
+        return [{"edge": edge, **only} for edge in ("first", "last")]
 
 
 class FakeCatalog:
@@ -2500,7 +2502,7 @@ def test_register_high_scale_services_exposes_and_updates_clickhouse_watermark()
     assert wm.coverage_start == datetime(2026, 9, 1, tzinfo=UTC)
     assert wm.coverage_end == datetime(2026, 9, 12, tzinfo=UTC)
     assert wm.last_visible_event_id == "00000000-0000-0000-0000-000000000123"
-    assert len(client.calls) == 2 and all("argMax" not in sql for sql in client.calls)
+    assert len(client.calls) == 1 and "argMax" not in client.calls[0]
 
     client.request_coverage_end = datetime(2026, 9, 22, 4, 20, tzinfo=UTC)
     assert svc.watermark().coverage_end == datetime(2026, 9, 22, 4, 20, tzinfo=UTC)

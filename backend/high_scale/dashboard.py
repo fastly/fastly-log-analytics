@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio
 from backend.core.catalog import VALID_NAME_RE, get_hs_dashboard_bucket_groups
@@ -25,6 +25,7 @@ from backend.high_scale._common import (
     _VIRTUAL_CSV_COLUMNS,
     _column,
     coerce_dashboard_card_value,
+    event_time_order,
     is_real_clickhouse_client,
     normalize_cache_bound,
     normalize_request_dimension_values,
@@ -246,12 +247,15 @@ def _iso_at_or_past(hidden: str | None, edge: str | None, *, earlier: bool) -> b
     return h <= e if earlier else h >= e
 
 
-def _published_edge(client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: str) -> str | None:
+def _published_edge(
+    client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: Literal["ASC", "DESC"]
+) -> str | None:
     unpublished_pred = _unpublished_predicate(client, str(params["service_id"]), src.domain, param)
+    in_order = event_time_order(order) if src.ts_col == "event_timestamp" else f"{src.ts_col} {order}"
     rows = client.execute(
         f"SELECT {src.ts_col} AS edge FROM {src.table} WHERE service_id={{service_id:String}} "
         f"AND publication_state = 'visible' AND NOT ({unpublished_pred}) "
-        f"ORDER BY {src.ts_col} {order} LIMIT 1",
+        f"ORDER BY {in_order} LIMIT 1",
         params,
     )
     return _normalize_extent_iso(rows[0].get("edge")) if rows else None
@@ -262,7 +266,9 @@ _far_edges: BoundedTTLCache[tuple[int, str, str, str], str] = BoundedTTLCache(ma
 CacheRegistry.register("high_scale.dashboard._far_edges", _far_edges)
 
 
-def _far_edge(client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: str) -> str | None:
+def _far_edge(
+    client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: Literal["ASC", "DESC"]
+) -> str | None:
     """An end of a service that started later than the table's first hour or has been quiet for its last one."""
     key = (client_cache_token(client), str(params["service_id"]), src.label, order)
     if (known := _far_edges.get(key)) is not None:

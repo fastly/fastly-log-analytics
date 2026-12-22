@@ -4696,10 +4696,8 @@ def test_watermark_and_header_metrics_ttl_caches_reuse_results() -> None:
     class _CountingClient:
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             calls.append(sql)
-            if "coverage_start" in sql:
-                return [{"coverage_start": "2026-01-01T00:00:00Z", "coverage_end": "2026-01-02T00:00:00Z"}]
-            if "last_visible_event_id" in sql:
-                return [{"last_visible_event_id": "evt-1"}]
+            if "AS row_id" in sql:
+                return [{"edge": "last", "event_timestamp": "2026-01-02T00:00:00Z", "row_id": "evt-1"}]
             return [
                 {
                     "domain": domain,
@@ -4715,7 +4713,7 @@ def test_watermark_and_header_metrics_ttl_caches_reuse_results() -> None:
     wm1 = _watermark(client, "svc-cache", "request", owner_epoch=1)
     wm2 = _watermark(client, "svc-cache", "request", owner_epoch=1)
     assert wm1 == wm2
-    assert len(calls) == 2
+    assert len(calls) == 1
 
     calls.clear()
     svc = SimpleNamespace(service_id="svc-cache", client=client)

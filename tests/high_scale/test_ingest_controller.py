@@ -3793,49 +3793,27 @@ def test_sharded_partition_prefix_and_partition_id_cursor_isolation() -> None:
     assert [c["partition_id"] for c in ctrl.calls] == ["shard-00", "shard-01"]
 
 
-def test_watermark_rewrites_publication_fence_when_client_supports_it() -> None:
-    from backend.high_scale.ingest_controller.service import _watermark
-
-    class _FenceClient:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, dict[str, Any]]] = []
-
-        def rewrite_publication_fence(self, sql: str, params: dict[str, Any] | None = None) -> str:
-            return "publication_state = 'visible'"
-
-        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-            self.calls.append((sql, dict(params or {})))
-            if "min(event_timestamp)" in sql:
-                return [{"coverage_start": "2026-09-14T00:00:00Z", "coverage_end": "2026-09-14T00:10:00Z"}]
-            return [{"last_visible_event_id": "evt-1"}]
-
-    client = _FenceClient()
-    wm = _watermark(client, "svc-fence", "request", owner_epoch=1)
-    assert wm.last_visible_event_id == "evt-1"
-    assert len(client.calls) == 2
-    assert all("high_scale_batch_publications" not in sql for sql, _ in client.calls)
-
-
 @pytest.mark.no_postgres
 @pytest.mark.parametrize("by_domain", [{}, {"request": ("00000000-0000-4000-8000-000000000001",)}])
-def test_watermark_uses_the_bounded_coverage_query_once_the_fence_is_rewritten(
+def test_watermark_finds_both_ends_in_one_query_through_the_rewritten_fence(
     by_domain: dict[str, tuple[str, ...]],
 ) -> None:
     from backend.core.clickhouse.client import PendingBatchSnapshot
     from backend.high_scale.ingest_controller.service import _watermark
     from tests.high_scale._ch_test_helpers import FakeRealCHClient
 
-    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "coverage_start" in sql:
-            return [{"coverage_start": "2026-09-14T00:00:00Z", "coverage_end": "2026-09-14T00:10:00Z"}]
-        return [{"last_visible_event_id": "evt-1"}]
-
-    client = FakeRealCHClient(_handler, pending=PendingBatchSnapshot(datetime.now(UTC), by_domain))
-    _watermark(client, f"svc-wm-{len(by_domain)}", "request", owner_epoch=1)
-    coverage_sql = next(sql for sql, _, _ in client.calls if "coverage_start" in sql)
-    assert coverage_sql.startswith("WITH bounds AS (")
-    assert "high_scale_batch_publications PREWHERE updated_at >= " in coverage_sql
-    assert "high_scale_batch_publications FINAL" not in coverage_sql
+    ends = [
+        {"edge": "last", "event_timestamp": "2026-09-14T00:10:00Z", "row_id": "evt-9"},
+        {"edge": "first", "event_timestamp": "2026-09-14T00:00:00Z", "row_id": "evt-1"},
+    ]
+    client = FakeRealCHClient(lambda _sql, _params: ends, pending=PendingBatchSnapshot(datetime.now(UTC), by_domain))
+    watermark = _watermark(client, f"svc-wm-{len(by_domain)}", "request", owner_epoch=1)
+    assert watermark.coverage_start == datetime(2026, 9, 14, tzinfo=UTC)
+    assert watermark.coverage_end == datetime(2026, 9, 14, 0, 10, tzinfo=UTC)
+    assert watermark.last_visible_event_id == "evt-9"
+    ((sql, _, _),) = client.calls
+    assert sql.count("high_scale_batch_publications PREWHERE updated_at >= ") == 2
+    assert "high_scale_batch_publications FINAL" not in sql
 
 
 def test_ingest_batch_isolates_poison_pill_source_object_in_multi_object_batch() -> None:
