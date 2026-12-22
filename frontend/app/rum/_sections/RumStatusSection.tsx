@@ -74,6 +74,7 @@ export function RumFaroVersionCard({ serviceId }: RumFaroVersionCardProps) {
   }
 
   const { available = [], current = null, latest = null, update_available: updateAvailable = false } = data ?? {}
+  const managedExternally = Boolean((data as (RumVersionsResponse & { managed_externally?: boolean }) | undefined)?.managed_externally)
   const handleComplete = () => {
     queryClient.invalidateQueries({ queryKey: queryKeys.rumVersions(serviceId) })
     queryClient.invalidateQueries({ queryKey: queryKeys.rumStatus(serviceId) })
@@ -87,13 +88,19 @@ export function RumFaroVersionCard({ serviceId }: RumFaroVersionCardProps) {
           <span className="font-mono font-medium text-foreground bg-muted/60 px-1.5 py-0.5 rounded border border-muted-foreground/10" data-testid="admin-rum-faro-version">
             {current ?? 'Not pinned'}
           </span>
-          {updateAvailable && <Badge variant="warning" className="text-[9px] py-0 px-1.5 h-4.5 font-medium ml-1 shrink-0">Update available</Badge>}
+          {managedExternally ? (
+            <Badge variant="secondary" className="text-[9px] py-0 px-1.5 h-4.5 font-medium ml-1 shrink-0">Managed externally</Badge>
+          ) : (
+            updateAvailable && <Badge variant="warning" className="text-[9px] py-0 px-1.5 h-4.5 font-medium ml-1 shrink-0">Update available</Badge>
+          )}
         </div>
-        <Button onClick={() => setIsUpgradeOpen(true)} variant={updateAvailable ? 'default' : 'outline'} size="sm" className="h-8 text-xs font-semibold px-3" data-testid="admin-rum-settings-btn">
-          RUM Settings
-        </Button>
+        {!managedExternally && (
+          <Button onClick={() => setIsUpgradeOpen(true)} variant={updateAvailable ? 'default' : 'outline'} size="sm" className="h-8 text-xs font-semibold px-3" data-testid="admin-rum-settings-btn">
+            RUM Settings
+          </Button>
+        )}
       </div>
-      {isUpgradeOpen && (
+      {!managedExternally && isUpgradeOpen && (
         <RumSettingsDialog
           serviceId={serviceId} open={isUpgradeOpen} onOpenChange={setIsUpgradeOpen}
           availableVersions={available} currentVersion={current} latestVersion={latest} onComplete={handleComplete}

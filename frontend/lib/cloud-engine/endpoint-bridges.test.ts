@@ -448,6 +448,22 @@ describe("Cloud RUM status and versions services lookup", () => {
     expect(servicesCalls()).toBe(1);
   });
 
+  it("marks attached services as externally managed without advertising an update", async () => {
+    const attached = {
+      services: [{ service_id: "fixture-a", capture: "attached", rum: { enabled: true, faro_version: "2.18.0" } }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input) === "/api/services"
+        ? Response.json(attached)
+        : Response.json({ versions: ["2.17.0", "2.13.0"], default: "2.17.0" })));
+    const versions = await cloudServiceStatus(request("/api/services/fixture-a/rum/versions"), { role: "admin" });
+    expect(await versions!.json()).toMatchObject({
+      current: "2.18.0",
+      update_available: false,
+      managed_externally: true,
+    });
+  });
+
   it("uses native bootstrap to satisfy /api/services without extra lookups across cold RUM reads", async () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input);

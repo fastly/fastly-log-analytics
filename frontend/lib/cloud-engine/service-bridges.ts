@@ -19,6 +19,7 @@ export async function cloudServiceStatus(
   if (!response.ok) return response;
   const payload = await response.json() as { services?: Array<{
     service_id: string;
+    capture?: string;
     rum?: Record<string, unknown>;
     scoring?: Record<string, unknown>;
     rum_enabled?: boolean;
@@ -42,11 +43,13 @@ export async function cloudServiceStatus(
     if (!versions.ok) return versions;
     const available = await versions.json() as components["schemas"]["RumVersionsResponse"];
     const current = service.rum?.faro_version ?? service.faro_version ?? null;
+    const managedExternally = service.capture === "attached";
     return Response.json({
       available: available.versions,
       current,
       latest: available.default,
-      update_available: current !== null && current !== available.default,
+      update_available: !managedExternally && current !== null && current !== available.default,
+      ...(managedExternally ? { managed_externally: true } : {}),
     });
   }
   const config = service.rum;

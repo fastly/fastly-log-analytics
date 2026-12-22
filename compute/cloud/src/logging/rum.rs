@@ -1040,3 +1040,43 @@ pub fn generate_rum_tracker_js(_service_id: &str, config: &Config) -> String {
 "#
     )
 }
+
+/// Extracts the Faro SDK version from Fastly VCL snippets referencing `faro-web-sdk-vX.Y.Z.iife.js`.
+pub fn faro_version_from_snippets(snippets: &[Value]) -> Option<String> {
+    const PREFIX: &str = "faro-web-sdk-v";
+    const SUFFIX: &str = ".iife.js";
+    for snippet in snippets {
+        let content = snippet.get("content").and_then(Value::as_str).unwrap_or("");
+        let mut rest = content;
+        while let Some(start) = rest.find(PREFIX) {
+            let after = &rest[start + PREFIX.len()..];
+            if let Some(end) = after.find(SUFFIX) {
+                let candidate = &after[..end];
+                if validate_faro_version(candidate).is_ok() {
+                    return Some(candidate.to_owned());
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_live_faro_version_from_snippets_including_unlisted_versions() {
+        let snippets = vec![
+            json!({"name": "other", "content": "set req.http.X-Test = \"1\";"}),
+            json!({"name": "rum_fetch", "content": "set bereq.url = \"/rum/faro-web-sdk-v2.18.0.iife.js\";"}),
+        ];
+        assert_eq!(faro_version_from_snippets(&snippets), Some("2.18.0".into()));
+
+        let invalid = vec![json!({"content": "/rum/faro-web-sdk-vnot-a-semver.iife.js"})];
+        assert_eq!(faro_version_from_snippets(&invalid), None);
+        assert_eq!(faro_version_from_snippets(&[]), None);
+    }
+}

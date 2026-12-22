@@ -1033,6 +1033,21 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
       expect(await screen.findByRole('button', { name: /rum settings/i })).toBeEnabled()
     })
 
+    it('hides the RUM settings/upgrade button when managed externally', async () => {
+      server.use(
+        http.get(`${getApiBase()}/api/services/:service_id/rum/versions`, () =>
+          HttpResponse.json({
+            ...faroVersions({ current: '2.18.0', latest: '2.17.0', update_available: false }),
+            managed_externally: true,
+          }),
+        ),
+      )
+      renderCard()
+      expect(await screen.findByText('2.18.0')).toBeInTheDocument()
+      expect(screen.getByText(/managed externally/i)).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /rum settings/i })).toBeNull()
+    })
+
     it('degrades gracefully on a registry 503 without breaking the page', async () => {
       server.use(
         http.get(`${getApiBase()}/api/services/:service_id/rum/versions`, () =>

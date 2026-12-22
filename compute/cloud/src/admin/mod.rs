@@ -550,6 +550,27 @@ fn query_sid(query: &str) -> Result<String, Error> {
         .filter(|v| valid_service_id(v))
         .ok_or_else(|| Error::new(400, "invalid_service_id"))
 }
+fn attached_live_faro_version(
+    context: &Context<'_, impl Runtime>,
+    service: &Service,
+) -> Option<String> {
+    if service.capture != Capture::Attached || !service.rum.enabled {
+        return None;
+    }
+    let token = context.secret(&service.fastly_token_ref).ok()?;
+    let active = reconcile::active_version(context, &service.service_id, &token).ok()?;
+    let snippets = context
+        .api(
+            "GET",
+            &format!("/service/{}/version/{active}/snippet", service.service_id),
+            &token,
+            None,
+        )
+        .ok()?;
+    let items = list(&snippets).ok()?;
+    crate::logging::rum::faro_version_from_snippets(items)
+}
+
 fn services(context: &Context<'_, impl Runtime>) -> Result<Value, Error> {
     let (_, install) = install(context)?;
     let mut result = Vec::new();
@@ -558,6 +579,12 @@ fn services(context: &Context<'_, impl Runtime>) -> Result<Value, Error> {
             Ok((record, service)) => {
                 let mut value = service_value(&service, &record.generation);
                 value["active_log_field_ids"] = json!(service.active_log_field_ids());
+                if let Some(live_version) = attached_live_faro_version(context, &service) {
+                    value["faro_version"] = json!(live_version);
+                    if let Some(rum_obj) = value.get_mut("rum").and_then(Value::as_object_mut) {
+                        rum_obj.insert("faro_version".into(), json!(live_version));
+                    }
+                }
                 result.push(value);
             }
             Err(error) if error.status == 404 => (),
