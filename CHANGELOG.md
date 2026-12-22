@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **High-Scale `/usage` accounting** — Fastly's log-object uploads now count as Class A operations, and "Log Lines Ingested" counts raw log lines (a RUM beacon line once) instead of expanded rows.
+- **High-Scale `/usage` accounting** — Fastly's log-object uploads now count as Class A operations, "Log Lines Ingested" counts raw log lines (a RUM beacon line once) instead of expanded rows, and RUM operations count beacon requests with one Class A operation per log object instead of one per page view. The cost estimator batches RUM beacons into log objects the same way.
 
 ## [3.0.0-rc2] - 2026-12-15
 

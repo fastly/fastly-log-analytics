@@ -154,6 +154,7 @@ class _PrefillRatesBase(_BillingRatesMixin, BaseResponse):
     estimated_bytes_per_line: int | None = None
     data_days: int = 0
     log_period_seconds: int | None = None
+    rum_log_period: int | None = None
     sample_rate: int = 100
     edge_only: bool = False
     delete_after: bool = True

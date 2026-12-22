@@ -65461,6 +65461,17 @@
             ],
             "title": "Log Period Seconds"
           },
+          "rum_log_period": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rum Log Period"
+          },
           "sample_rate": {
             "type": "integer",
             "title": "Sample Rate",
@@ -65764,6 +65775,17 @@
               }
             ],
             "title": "Log Period Seconds"
+          },
+          "rum_log_period": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rum Log Period"
           },
           "sample_rate": {
             "type": "integer",

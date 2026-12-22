@@ -250,10 +250,13 @@ def test_page_level_queries_exclude_resource_timings_and_avg_load_is_real_page_l
         sql for sql in vitals_queries if "rum_analytics_slowest" in sql and "metric_name = 'ttlb'" in sql
     ]
     live_queries = [sql for sql in vitals_queries if "rum_live_events" in sql]
-    assert len(page_queries) == 6
+    usage_queries = [sql for sql in vitals_queries if "rum_beacons_by_date" in sql]
+    assert len(page_queries) == 5
     assert len(resource_queries) == 1
     assert len(live_queries) == 1
     assert "metric_name != 'ttlb'" not in live_queries[0]
+    # A beacon that carries only resource timings is still a billed beacon request.
+    assert len(usage_queries) == 1 and "metric_name != 'ttlb'" not in usage_queries[0]
 
     pages_sql = next(sql for sql, _ in client.calls if "rum_analytics_pages" in sql)
     assert "avgOrNullIf(metric_value, metric_name = 'page_load') AS avg_load" in pages_sql
@@ -887,8 +890,7 @@ def test_beacon_identity_prefers_req_id_before_request_event_id_and_client_secon
 
     mock_client = _EnvClient()
     rum_analytics(service_for(mock_client), START, END)
-    rum_beacons_by_date(service_for(mock_client), START, END)
-    for marker in ("rum_analytics_counts", "rum_analytics_environments", "rum_analytics_trends", "rum_beacons_by_date"):
+    for marker in ("rum_analytics_counts", "rum_analytics_environments", "rum_analytics_trends"):
         sql, _ = mock_client.sql(marker)
         assert "nullIf(req_id, '')" in sql, f"{marker} missing req_id beacon identity"
 
@@ -1191,30 +1193,48 @@ def test_real_sql_beacon_identity_groups_multi_flush_page_visit_by_req_id(run_an
     assert result["worst_pages"][0]["views"] == 1
     assert result["worst_pages"][0]["error_rate"] == 50.0
     assert result["environments"]["browsers"] == {"Chrome": 1}
-    assert run_analytics(
-        vitals, errors, start="2026-09-01T11:00:00Z", end="2026-09-01T13:00:00Z", beacons_by_date=True
-    ) == {"2026-09-01": 1}
 
 
 @_skip_unless_real_ch
-def test_real_sql_beacons_by_date_count_distinct_visible_beacons_per_utc_day(run_analytics) -> None:
-    shared_id = str(uuid4())
+def test_real_sql_beacons_by_date_count_visible_log_lines_and_objects_per_utc_day(run_analytics) -> None:
     day1, day2 = "2026-09-01T23:59:59Z", "2026-09-02T00:00:01Z"
+    a, b = "raw/rum/a.gz", "raw/rum/b.gz"
     result = run_analytics(
         [
-            _ch_vital(day1, "LCP", 1000, request_id=shared_id),
-            _ch_vital(day1, "CLS", 0.1, request_id=shared_id),
-            _ch_vital(day2, "LCP", 2000, client_id="second"),
-            _ch_vital(day2, "LCP", 2000, state="pending", client_id="hidden"),
-            _ch_vital(day2, "LCP", 2000, service_id="TestOther", client_id="other"),
-            _ch_vital("2026-09-02T00:00:03Z", "LCP", 2000, client_id="after-end"),
+            _ch_vital(day1, "LCP", 1000, source_object_key=a, line_ordinal=0),
+            _ch_vital(day1, "CLS", 0.1, source_object_key=a, line_ordinal=0),
+            _ch_vital(day2, "LCP", 2000, source_object_key=a, line_ordinal=1),
+            _ch_vital(day2, "LCP", 2000, state="pending", source_object_key=b, line_ordinal=1),
+            _ch_vital(day2, "LCP", 2000, service_id="TestOther", source_object_key=b, line_ordinal=2),
+            _ch_vital("2026-09-02T00:00:03Z", "LCP", 2000, source_object_key=b, line_ordinal=3),
         ],
-        [_ch_error(day1, request_id=shared_id), _ch_error(day2, client_id="third")],
+        [
+            _ch_error(day1, source_object_key=a, line_ordinal=0),
+            _ch_error(day2, source_object_key=b, line_ordinal=0),
+        ],
         start="2026-09-01T12:00:00Z",
         end="2026-09-02T00:00:02Z",
         beacons_by_date=True,
     )
-    assert result == {"2026-09-01": 1, "2026-09-02": 2}
+    # Object ``a`` spans midnight and was delivered once, so it counts on its first day only.
+    assert result == {"2026-09-01": (1, 1), "2026-09-02": (2, 1)}
+
+
+@_skip_unless_real_ch
+def test_real_sql_beacons_by_date_count_beacon_requests_not_page_views(run_analytics) -> None:
+    ts = "2026-09-01T12:00:00Z"
+    result = run_analytics(
+        [
+            _ch_vital(ts, "lcp", 1100, req_id="Cwnaat1v", source_object_key="raw/rum/a.gz", line_ordinal=0),
+            _ch_vital(ts, "cls", 0.02, req_id="Cwnaat1v", source_object_key="raw/rum/a.gz", line_ordinal=1),
+            _ch_vital(ts, "ttlb", 80, req_id="res-only", source_object_key="raw/rum/b.gz", line_ordinal=0),
+        ],
+        [],
+        start="2026-09-01T11:00:00Z",
+        end="2026-09-01T13:00:00Z",
+        beacons_by_date=True,
+    )
+    assert result == {"2026-09-01": (3, 2)}
 
 
 @_skip_unless_real_ch

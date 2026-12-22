@@ -1564,7 +1564,7 @@ def test_usage_rum_breakdown_counts_high_scale_beacons_in_the_exact_window(clien
     class BeaconClient:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             calls.append((sql, params or {}))
-            return [{"date": "2026-11-07", "beacons": 3900}] if "rum_beacons_by_date" in sql else []
+            return [{"date": "2026-11-07", "beacons": 3900, "log_objects": 12}] if "rum_beacons_by_date" in sql else []
 
     watermark = ServingWatermark(svc, "request", 0, None, None, None, None, None, True)
     registry = HighScaleServiceRegistry({svc: HighScaleService(svc, BeaconClient(), b"test-secret", watermark)})
@@ -1583,9 +1583,10 @@ def test_usage_rum_breakdown_counts_high_scale_beacons_in_the_exact_window(clien
     assert r.status_code == 200
     body = r.json()
     assert body["data"] == [
-        {"date": "2026-11-07", "beacon_count": 3900, "estimated_class_a_ops": 3900, "estimated_cost_usd": 0.039}
+        {"date": "2026-11-07", "beacon_count": 3900, "estimated_class_a_ops": 12, "estimated_cost_usd": 0.00012}
     ]
-    assert body["total_beacons"] == 3900
+    assert (body["total_beacons"], body["total_estimated_class_a"]) == (3900, 12)
+    assert "log line" in body["note"] and "Each beacon is one FOS Class A operation" not in body["note"]
     ((_sql, params),) = calls
     assert params["service_id"] == svc
     assert (params["start"], params["end"]) == (
@@ -1652,7 +1653,10 @@ def test_prefill_rum_beacons_per_day_averages_high_scale_beacons_over_the_rum_re
                 raise RuntimeError("clickhouse unavailable")
             calls.append(params or {})
             assert "rum_beacons_by_date" in sql
-            return [{"date": "2026-11-06", "beacons": 100}, {"date": "2026-11-07", "beacons": 50}]
+            return [
+                {"date": "2026-11-06", "beacons": 100, "log_objects": 4},
+                {"date": "2026-11-07", "beacons": 50, "log_objects": 2},
+            ]
 
     beacon_client = BeaconClient()
     cfg = {"provisioning": {"cron_sync": {"data_retention_days": 14, "rum_retention_days": 7}}}

@@ -35,9 +35,9 @@ const ARCHIVE_DELETION_GRACE_MINUTES = 15
 // Measured live on Fastly NDJSON edge log batches (`ops:ingest_files` raw_bytes / raw_size = 5.42×
 // on request logs, 2.68–2.73× on smaller/RUM batches); 5× avoids under-predicting raw log volume.
 export const RAW_LOG_COMPRESSION_RATIO = 5
-// RUM beacons are batched client-side (~4 metrics per /rum-beacon flush) and written as ZSTD-compressed
-// objects (~0.11 S3 objects per unpacked beacon row, down from 0.44 before client-side batching).
-const RUM_OBJECTS_PER_BEACON = 0.11
+// RUM beacons are batched client-side: about 4 vital and error rows per /rum-beacon request, which Fastly
+// writes as one log line. Archive artifacts are sized per row; raw RUM objects per line, like request logs.
+const RUM_ROWS_PER_BEACON = 4
 
 export interface CalcState {
   reqDay: number
@@ -47,6 +47,7 @@ export interface CalcState {
   edgeReqRatio: number
   rumBeaconsDay: number
   logPeriod: number
+  rumLogPeriod: number
   bytesPerLine: number
   rawCompressionRatio: number
   logSizeMeasured: boolean
@@ -101,7 +102,7 @@ export type CalcAction =
 
 export const DEFAULTS: CalcState = {
   reqDay: 1_000_000, sampleRate: SERVICE_DEFAULTS.sampleRatePercent, edgeOnly: true, edgeReqDay: 800_000, edgeReqRatio: 0.8, rumBeaconsDay: 0,
-  logPeriod: SERVICE_DEFAULTS.logPeriodSeconds, bytesPerLine: 1320,
+  logPeriod: SERVICE_DEFAULTS.logPeriodSeconds, rumLogPeriod: SERVICE_DEFAULTS.rumLogPeriodSeconds, bytesPerLine: 1320,
   rawCompressionRatio: RAW_LOG_COMPRESSION_RATIO, logSizeMeasured: false,
   logNodes: 1, userEditedNodes: false,
   logsChecksPerDay: 2,
@@ -198,6 +199,7 @@ export function reducer(state: CalcState, action: CalcAction): CalcState {
         reqDay: req,
         edgeReqDay: edgeReq,
         logPeriod: lp,
+        rumLogPeriod: p.rum_log_period ?? state.rumLogPeriod,
         bytesPerLine: hasMeasuredSize
           ? Math.max(1, Math.round(p.measured_bytes_per_line!))
           : p.estimated_bytes_per_line != null ? Math.max(10, Math.round(p.estimated_bytes_per_line)) : DEFAULTS.bytesPerLine,
@@ -315,15 +317,19 @@ export function priceQuantities(s: CalcState, q: MonthlyQuantities): PricedQuant
   return { costA, costB, costStorage, costEgress, totalCost: costA + costB + costStorage + costEgress }
 }
 
+/** Objects Fastly writes a day: each node with lines in a log period uploads one object. */
+function logObjectsPerDay(linesPerDay: number, periodSeconds: number, nodes: number): number {
+  if (linesPerDay <= 0) return 0
+  const periods = 86400 / periodSeconds
+  return periods * nodes * -Math.expm1(-linesPerDay / periods / nodes)
+}
+
 export function calculate(s: CalcState): CalcResults {
   const baseReqs = s.edgeOnly ? s.edgeReqDay : s.reqDay
   const reqDayEffective = baseReqs * (s.sampleRate / 100)
 
-  const periods = 86400 / s.logPeriod
   const nodes = Math.max(1, s.logNodes)
-  const logFilesPerDay = reqDayEffective > 0
-    ? periods * nodes * -Math.expm1(-reqDayEffective / periods / nodes)
-    : 0
+  const logFilesPerDay = logObjectsPerDay(reqDayEffective, s.logPeriod, nodes)
   const logFilesPerMonth = logFilesPerDay * 30
 
   const totalBytesPerDay = reqDayEffective * s.bytesPerLine
@@ -347,7 +353,7 @@ export function calculate(s: CalcState): CalcResults {
   )
   const archiveObjectsPerDay = archivePagesPerDay * 3
   const parquetFilesPerMonth = archivePagesPerDay * 30
-  const rumObjectsPerDay = s.rumBeaconsDay * RUM_OBJECTS_PER_BEACON
+  const rumObjectsPerDay = logObjectsPerDay(s.rumBeaconsDay, Math.max(1, s.rumLogPeriod), nodes)
   const rumPagesPerDay = rumObjectsPerDay > 0
     ? Math.ceil(
         rumObjectsPerDay /
@@ -392,7 +398,8 @@ export function calculate(s: CalcState): CalcResults {
   const archiveBytesPerMonth = archivePagesPerDay * 30 * ARCHIVE_FIXED_BYTES + reqDayEffective * 30 * ARCHIVE_BYTES_PER_ROW
   const archiveGBMonths = (archiveBytesPerMonth / 1e9) * (archiveBilledH / 720)
   const rumArchiveBilledH = Math.max((s.rumRetentionDays + ARCHIVE_RETENTION_MARGIN_DAYS) * 24, minChargeHours)
-  const rumArchiveBytesPerMonth = rumPagesPerDay * 30 * RUM_ARCHIVE_FIXED_BYTES + s.rumBeaconsDay * 30 * RUM_ARCHIVE_BYTES_PER_ROW
+  const rumArchiveBytesPerMonth = rumPagesPerDay * 30 * RUM_ARCHIVE_FIXED_BYTES +
+    s.rumBeaconsDay * RUM_ROWS_PER_BEACON * 30 * RUM_ARCHIVE_BYTES_PER_ROW
   const rumArchiveGBMonths = rumObjectsPerDay > 0 ? (rumArchiveBytesPerMonth / 1e9) * (rumArchiveBilledH / 720) : 0
   const totalGBStored = rawLogGBMonths + archiveGBMonths + rumArchiveGBMonths
 

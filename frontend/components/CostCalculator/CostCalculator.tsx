@@ -189,7 +189,7 @@ export function Inputs({ s, set }: InputsProps) {
         <Row label='Log sample rate (%)' tooltip="Percentage of requests logged. 100 = all requests, 1 = 1% of requests.">
           <NumInput value={s.sampleRate} onChange={set('sampleRate')} min={1} max={100} />
         </Row>
-        <Row label='Estimated RUM Beacons / day' tooltip="Estimated RUM metric events collected by Real User Monitoring (RUM) scripts on client browsers. Client browsers batch vitals and errors into a single beacon per pageview, written as ZSTD-compressed (.zst) RUM log files.">
+        <Row label='Estimated RUM Beacons / day' tooltip={`Beacon requests per day. Browsers batch vitals, errors and resource timings and send a few per page view. Fastly writes each as one line of a ZSTD-compressed (.zst) RUM log file, uploaded every ${s.rumLogPeriod} seconds by each node that received beacons.`}>
           <NumInput value={s.rumBeaconsDay} onChange={set('rumBeaconsDay')} wide />
         </Row>
         <EdgeInputs edgeOnly={s.edgeOnly} edgeRequests={s.edgeReqDay} share={s.scorerMeasured ? s.scorerSharePct : null}

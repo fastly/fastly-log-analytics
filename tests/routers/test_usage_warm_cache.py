@@ -127,7 +127,7 @@ def test_prefill_caches_endpoint_chain_stats_and_edge_ratio_while_reflecting_loc
     monkeypatch.setattr(svcconfig, "get_status", lambda _name: {})
     monkeypatch.setattr(svcconfig, "load_usage_logging_config", lambda: {})
     monkeypatch.setattr(postgres_control, "PostgresControlPlane", _FakePG)
-    monkeypatch.setattr(hs_rum, "rum_beacons_by_date", lambda *a, **kw: {"2026-11-20": 100})
+    monkeypatch.setattr(hs_rum, "rum_beacons_by_date", lambda *a, **kw: {"2026-11-20": (100, 5)})
 
     first = asyncio.run(usage.prefill(source_a))
     assert first.log_period_seconds == 60
@@ -312,10 +312,10 @@ def test_usage_rum_breakdown_high_scale_warm_hit_across_seconds_in_same_minute(m
     src_b = {"name": "svc-b", "service_id": "svc-b"}
     ch_calls = 0
 
-    def fake_beacons(hs_service: Any, start_str: str, end_str: str) -> dict[str, int]:
+    def fake_beacons(hs_service: Any, start_str: str, end_str: str) -> dict[str, tuple[int, int]]:
         nonlocal ch_calls
         ch_calls += 1
-        return {"2026-11-24": 420}
+        return {"2026-11-24": (420, 7)}
 
     monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_registry({"svc-a", "svc-b"}))
     monkeypatch.setattr(hs_rum, "rum_beacons_by_date", fake_beacons)
@@ -425,6 +425,22 @@ def test_usage_get_endpoints_emit_cache_control(monkeypatch):
         assert resp.headers.get("cache-control") == usage._USAGE_CACHE_CONTROL
 
 
+def test_usage_prefill_rates_exposes_the_rum_log_period(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(usage.router)
+    app.dependency_overrides[usage.get_source] = lambda: {"name": "svc-rum-period", "service_id": "svc-rum-period"}
+    monkeypatch.setattr(svcconfig, "load_config", lambda _name: {"rum": {"enabled": True, "log_period": 600}})
+    monkeypatch.setattr(svcconfig, "get_status", lambda _name: {})
+    monkeypatch.setattr(svcconfig, "load_usage_logging_config", lambda: {})
+
+    resp = TestClient(app).get("/api/usage/prefill/rates")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["rum_log_period"] == 600
+
+
 def test_usage_bandwidth_degrades_on_fastly_401_and_403_keeps_502_on_500(monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -507,9 +523,9 @@ def test_prefill_runs_metadata_fastly_and_edge_ratio_concurrently(monkeypatch):
             barrier.wait()
             return 6.0
 
-    def _concurrent_rum(*_a: Any, **_kw: Any) -> dict[str, int]:
+    def _concurrent_rum(*_a: Any, **_kw: Any) -> dict[str, tuple[int, int]]:
         barrier.wait()
-        return {"2026-11-24": 250}
+        return {"2026-11-24": (250, 9)}
 
     def _concurrent_metrics(**_kw: Any) -> dict[str, Any]:
         barrier.wait()
@@ -589,12 +605,12 @@ def test_usage_rum_breakdown_coalesces_concurrent_requests_and_invalidates(monke
     release = threading.Event()
     ch_calls = 0
 
-    def slow_beacons(hs_service: Any, start_str: str, end_str: str) -> dict[str, int]:
+    def slow_beacons(hs_service: Any, start_str: str, end_str: str) -> dict[str, tuple[int, int]]:
         nonlocal ch_calls
         ch_calls += 1
         entered.set()
         release.wait(timeout=2.0)
-        return {"2026-11-24": 333}
+        return {"2026-11-24": (333, 3)}
 
     monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_registry({"svc-rum-sf"}))
     monkeypatch.setattr(hs_rum, "rum_beacons_by_date", slow_beacons)

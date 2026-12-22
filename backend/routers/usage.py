@@ -372,7 +372,7 @@ def _compute_prefill_rates(
                     hs_read_failed = True
                     result["rum_beacons_per_day"] = None
                 else:
-                    rum_beacons = round(sum(per_day.values()) / len(per_day)) if per_day else 0
+                    rum_beacons = round(sum(n for n, _ in per_day.values()) / len(per_day)) if per_day else 0
                     result["rum_beacons_per_day"] = rum_beacons
             else:
                 try:
@@ -421,7 +421,7 @@ def _compute_prefill_metadata_averages(
             except Exception:
                 logger.warning("prefill: high-scale RUM beacons per day unavailable for %s", svc_name, exc_info=True)
                 return None, True
-            return (round(sum(per_day.values()) / len(per_day)) if per_day else 0), False
+            return (round(sum(n for n, _ in per_day.values()) / len(per_day)) if per_day else 0), False
 
         def _run_prefill_nodes() -> tuple[int | None, bool]:
             from backend.core.metadata import pg_pool
@@ -1631,14 +1631,15 @@ def usage_rum_breakdown(
         if (cached_inner := _USAGE_RESPONSE_MEMO.get_with_telemetry(rum_memo_key)) is not None:
             return dict(cached_inner)
 
-        beacons_by_date: dict[str, int]
+        ops_by_date: dict[str, tuple[int, int]]  # {date: (beacons, Class A operations)}
         cacheable = True
         if hs_service is not None:
             # High-scale ingest records RUM in ClickHouse facts only; it never writes ``ingested_files``.
             from backend.high_scale.rum import rum_beacons_by_date
 
-            beacons_by_date = rum_beacons_by_date(hs_service, start_str, end_str)
+            ops_by_date = rum_beacons_by_date(hs_service, start_str, end_str)
         else:
+            beacons_by_date: dict[str, int]
             try:
                 start_date = start_str.split("T")[0]
                 end_date = end_str.split("T")[0]
@@ -1655,15 +1656,15 @@ def usage_rum_breakdown(
             except Exception:
                 beacons_by_date = {}
                 cacheable = False
+            ops_by_date = {date: (count, count) for date, count in beacons_by_date.items()}
 
         data: list[RumBreakdownPoint] = []
         total_beacons = 0
         total_class_a = 0
         total_cost = 0.0
 
-        for date_str in sorted(beacons_by_date.keys()):
-            beacon_count = beacons_by_date[date_str]
-            class_a_ops = beacon_count
+        for date_str in sorted(ops_by_date):
+            beacon_count, class_a_ops = ops_by_date[date_str]
             cost = (class_a_ops / 1000.0) * class_a_rate
 
             data.append(
@@ -1682,11 +1683,18 @@ def usage_rum_breakdown(
         days = (to_ts - from_ts) / 86400.0
         avg_beacons_per_day = total_beacons / days if days > 0 else 0
 
-        note = (
-            "RUM beacon volume is tracked separately. Each beacon is one FOS Class A operation. "
-            "This estimate assumes current beacon volume; actual costs depend on user traffic. "
-            "These operations are also included in the total FOS Class A operations shown elsewhere."
-        )
+        if hs_service is not None:
+            note = (
+                "Each beacon request is one RUM log line. Fastly batches lines into log objects, and each object "
+                "written to FOS is one Class A operation. These operations are also included in the total FOS "
+                "Class A operations shown elsewhere."
+            )
+        else:
+            note = (
+                "RUM beacon volume is tracked separately. Each beacon is one FOS Class A operation. "
+                "This estimate assumes current beacon volume; actual costs depend on user traffic. "
+                "These operations are also included in the total FOS Class A operations shown elsewhere."
+            )
         if clamped_from_sub_hour:
             note += (
                 f" The chart interval you selected ({requested_by}) was adjusted to daily granularity "

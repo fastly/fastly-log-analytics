@@ -12815,6 +12815,8 @@ export interface components {
             data_days: number;
             /** Log Period Seconds */
             log_period_seconds?: number | null;
+            /** Rum Log Period */
+            rum_log_period?: number | null;
             /**
              * Sample Rate
              * @default 100
@@ -12914,6 +12916,8 @@ export interface components {
             data_days: number;
             /** Log Period Seconds */
             log_period_seconds?: number | null;
+            /** Rum Log Period */
+            rum_log_period?: number | null;
             /**
              * Sample Rate
              * @default 100
