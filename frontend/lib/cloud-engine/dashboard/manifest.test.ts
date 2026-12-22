@@ -1951,6 +1951,15 @@ describe("forked catalog listing", () => {
     expect(manifest.catalogGeneration).toBe(5);
   });
 
+  it("lists a month of a busy service, whose hours take far more than 64 pages", async () => {
+    const chains = Array.from({ length: 16 }, (_, fork) =>
+      Array.from({ length: 18 }, (_, page) => [file(T0 + fork * 48 * H + page * H)]));
+    const { fetchJson } = forkingServer(chains);
+    const manifest = await fetchManifest(fetchJson, iso(T0), iso(T0 + 32 * 24 * H));
+    expect(fetchJson).toHaveBeenCalledTimes(1 + 16 * 18);
+    expect(keys(manifest.files)).toEqual(keys(chains.flat(2)));
+  });
+
   it("rejects a fork page from another catalog generation", async () => {
     const { fetchJson } = forkingServer(
       [[[file(T0)]], [[file(T0 + 8 * H)]]],

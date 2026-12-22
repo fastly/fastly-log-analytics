@@ -45,7 +45,8 @@ export type FetchJson = ((
   manifestCacheScope?: () => string;
 };
 
-const MAX_PAGES = 64;
+/** Stops a server that never ends its listing. 62 days of a busy service can take about 600 pages. */
+const MAX_PAGES = 1024;
 const HOUR_MS = 3_600_000;
 const SEGMENT_MAX_AGE_MS = HOUR_MS;
 
