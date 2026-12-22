@@ -673,6 +673,7 @@ def _get_storage_stats(src: dict[str, Any], start_str: str, end_str: str) -> dic
             "total_files": window["files"],
             "total_bytes": window["bytes"],
             "rum_bytes": window["rum_bytes"],
+            **{k: v for k, v in window.items() if k.startswith("stored_")},
             "_debug_queries": [],
             "_debug_calls": [],
         }
@@ -879,9 +880,6 @@ def usage_current_storage(
 
             retention_end_str = now.strftime("%Y-%m-%d %H:%M:%S")
             MIN_BILLING_DAYS = 30
-            query_days = MIN_BILLING_DAYS if delete_after else retention_days
-            retention_start_str = (now - timedelta(days=query_days)).strftime("%Y-%m-%d %H:%M:%S")
-
             cache_key = (src.get("name"), src.get("bucket"), src.get("prefix"))
             cached_insp = _STORAGE_INSPECTION_CACHE.get(cache_key)
 
@@ -892,6 +890,10 @@ def usage_current_storage(
                 high_scale_service = None
                 archive_storage_complete = False
                 logger.debug("usage_current_storage: archive applicability failed (ignored)", exc_info=True)
+
+            # High-Scale counts stored raw files of any age, so its window only selects deleted ones still billed.
+            query_days = MIN_BILLING_DAYS if delete_after or high_scale_service is not None else retention_days
+            retention_start_str = (now - timedelta(days=query_days)).strftime("%Y-%m-%d %H:%M:%S")
 
             def _read_quarantine() -> int:
                 try:
@@ -1103,14 +1105,21 @@ def usage_current_storage(
                 rum_bytes = int(stats["rum_bytes"])
             regular_log_bytes = total_bytes - rum_bytes
 
-            if delete_after:
-                live_bytes = storage_bytes + quarantine_bytes + archive_bytes
-                live_files = storage_files + archive_objects
-                deleted_bytes = total_bytes + archive_expired_bytes + cloud_copy_deleted_bytes
+            raw_stored_request_bytes: int | None = None
+            raw_stored_rum_bytes: int | None = None
+            if "stored_bytes" in stats:
+                # High-Scale's ledger knows which raw files are still stored; the rest were deleted.
+                stored_bytes, stored_files = int(stats["stored_bytes"]), int(stats["stored_files"])
+                raw_stored_rum_bytes = int(stats["stored_rum_bytes"])
+                raw_stored_request_bytes = stored_bytes - raw_stored_rum_bytes
+                regular_log_bytes -= raw_stored_request_bytes
+                rum_bytes -= raw_stored_rum_bytes
             else:
-                live_bytes = total_bytes + storage_bytes + quarantine_bytes + archive_bytes
-                live_files = total_files + storage_files + archive_objects
-                deleted_bytes = archive_expired_bytes + cloud_copy_deleted_bytes
+                stored_bytes, stored_files = (0, 0) if delete_after else (total_bytes, total_files)
+
+            live_bytes = stored_bytes + storage_bytes + quarantine_bytes + archive_bytes
+            live_files = stored_files + storage_files + archive_objects
+            deleted_bytes = total_bytes - stored_bytes + archive_expired_bytes + cloud_copy_deleted_bytes
 
             billed_bytes = (
                 total_bytes
@@ -1196,6 +1205,8 @@ def usage_current_storage(
                 "total_bytes": total_bytes,
                 "rum_bytes": rum_bytes,
                 "regular_log_bytes": regular_log_bytes,
+                "raw_stored_request_bytes": raw_stored_request_bytes,
+                "raw_stored_rum_bytes": raw_stored_rum_bytes,
                 "processed_request_bytes": archive_bytes - archive_rum_bytes,
                 "processed_rum_bytes": archive_rum_bytes,
                 "processed_objects": archive_objects,

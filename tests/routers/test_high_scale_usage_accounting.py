@@ -608,6 +608,43 @@ def test_log_activity_counts_raw_log_lines_not_expanded_rows():
     assert sum(rows for _, rows, _ in activity) == 11
 
 
+@pytest.mark.parametrize("delete_after", [True, False], ids=["delete_after", "keep_raw"])
+def test_storage_breakdown_splits_raw_files_by_whether_they_are_still_stored(monkeypatch, delete_after):
+    from backend import config as svcconfig
+    from backend.routers import usage
+
+    control, sid, _fence = _discovery_owner()
+    now = datetime.now(UTC)
+    objects = [
+        ("kept-old", "request", "acknowledged", 1000, 45),
+        ("pending", "rum_vitals", "discovered", 200, 0),
+        ("deleted", "request", "source_deleted", 30, 1),
+        ("deleted-rum", "rum_errors", "source_deleted", 4, 1),
+        ("deleted-past-minimum", "request", "source_deleted", 9999, 45),
+    ]
+    with control.transaction() as connection:
+        for key, domain, status, size, age_days in objects:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, discovered_at) VALUES (%s, %s, %s, %s, 'c', %s, %s, %s)",
+                (f"{sid}:{key}", sid, domain, key, size, status, now - timedelta(days=age_days, minutes=1)),
+            )
+    cfg = {"provisioning": {"cron_sync": {"delete_after": delete_after}}}
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: SimpleNamespace(resolve=lambda _: sid))
+    monkeypatch.setattr(svcconfig, "load_config", lambda _: cfg)
+    monkeypatch.setattr(svcconfig, "get_status", lambda _: {})
+
+    response = usage.usage_current_storage(
+        start=(now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:00Z"),
+        end=now.strftime("%Y-%m-%dT%H:%M:00Z"),
+        source={"name": sid, "service_id": sid, "bucket": "b", "prefix": ""},
+    )
+
+    assert (response.raw_stored_request_bytes, response.raw_stored_rum_bytes) == (1000, 200)
+    assert (response.regular_log_bytes, response.rum_bytes) == (30, 4)
+    assert (response.live_bytes, response.live_files, response.deleted_bytes) == (1200, 2, 34)
+
+
 @pytest.mark.parametrize("fails", [False, True], ids=["ok", "clickhouse_error"])
 def test_archive_query_records_clickhouse_object_storage_requests(monkeypatch, fails):
     from backend import config

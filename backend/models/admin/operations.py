@@ -253,6 +253,9 @@ class CurrentStorageResponse(BaseResponse):
     processed_objects: int = 0
     # True when raw logs are deleted after ingest, so rum_bytes / regular_log_bytes are deleted-but-billed.
     raw_logs_deleted: bool = True
+    # High-Scale only: raw files still stored. When set, rum_bytes / regular_log_bytes are only the deleted ones.
+    raw_stored_request_bytes: int | None = None
+    raw_stored_rum_bytes: int | None = None
     compute_requests: int | None = None
     compute_vcpu_ms: float | None = None
     compute_billed_vcpu_ms: float | None = None

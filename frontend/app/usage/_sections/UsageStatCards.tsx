@@ -344,21 +344,29 @@ export function UsageStatCards({
             value: <strong>{formatBytes(value)}{extra}</strong>,
           }]
         : []
-    const rawRows = (suffix: string, className?: string) => [
-      ...sub(`raw-request${suffix}`, `Raw request logs${suffix ? ' (kept)' : ''}`, storage?.regular_log_bytes, undefined, className),
-      ...sub(`raw-rum${suffix}`, `Raw RUM logs${suffix ? ' (kept)' : ''}`, storage?.rum_bytes, undefined, className),
+    const deletedTint = 'text-amber-700/80 dark:text-amber-500/80'
+    const rawRows = (kind: string, request: number | null | undefined, rum: number | null | undefined, suffix = '', className?: string) => [
+      ...sub(`raw-request-${kind}`, `Raw request logs${suffix}`, request, undefined, className),
+      ...sub(`raw-rum-${kind}`, `Raw RUM logs${suffix}`, rum, undefined, className),
     ]
-    const keptRaw = rawDeleted ? 0 : (storage?.regular_log_bytes ?? 0) + (storage?.rum_bytes ?? 0)
+    // High-Scale reports stored raw files separately; otherwise the raw bytes are all stored or all deleted.
+    const split = storage?.raw_stored_request_bytes != null
+    const stored = split
+      ? { request: storage?.raw_stored_request_bytes ?? 0, rum: storage?.raw_stored_rum_bytes ?? 0 }
+      : rawDeleted
+        ? { request: 0, rum: 0 }
+        : { request: storage?.regular_log_bytes ?? 0, rum: storage?.rum_bytes ?? 0 }
+    const rawGone = split || rawDeleted
     const other =
       storage?.live_bytes != null
         ? storage.live_bytes -
           (storage.processed_request_bytes ?? 0) -
           (storage.processed_rum_bytes ?? 0) -
           (storage.quarantine_bytes ?? 0) -
-          keptRaw
+          stored.request -
+          stored.rum
         : null
     const objects = storage?.processed_objects ?? null
-    const deletedTint = 'text-amber-700/80 dark:text-amber-500/80'
     return [
       {
         id: 'live',
@@ -378,7 +386,7 @@ export function UsageStatCards({
         ) : undefined,
       ),
       ...sub('processed-rum', 'RUM data', storage?.processed_rum_bytes, undefined, 'text-blue-700 dark:text-blue-400'),
-      ...(rawDeleted ? [] : rawRows(' (kept)')),
+      ...rawRows('stored', stored.request, stored.rum, rawDeleted ? ' (awaiting deletion)' : ' (kept)'),
       ...sub('quarantine', 'Quarantine', storage?.quarantine_bytes),
       ...sub('other', 'Other', other),
       {
@@ -409,7 +417,7 @@ export function UsageStatCards({
             <strong>—</strong>
           ),
       },
-      ...(rawDeleted ? rawRows('', deletedTint) : []),
+      ...(rawGone ? rawRows('deleted', storage?.regular_log_bytes, storage?.rum_bytes, '', deletedTint) : []),
       ...sub('deleted-compaction', 'Compaction', storage?.cloud_copy_deleted_bytes, undefined, deletedTint),
       ...sub('deleted-retention', 'Expired by retention', storage?.archive_expired_bytes, undefined, deletedTint),
     ]

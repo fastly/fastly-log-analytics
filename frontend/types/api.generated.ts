@@ -7135,6 +7135,10 @@ export interface components {
              * @default true
              */
             raw_logs_deleted: boolean;
+            /** Raw Stored Request Bytes */
+            raw_stored_request_bytes?: number | null;
+            /** Raw Stored Rum Bytes */
+            raw_stored_rum_bytes?: number | null;
             /** Compute Requests */
             compute_requests?: number | null;
             /** Compute Vcpu Ms */

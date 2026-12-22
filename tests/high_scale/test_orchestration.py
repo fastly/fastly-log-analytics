@@ -4224,7 +4224,7 @@ def test_stored_activity_hours_go_with_the_ledger_rows_they_count(activity_ledge
     assert led.activity("hour") == []
 
 
-def test_source_storage_window_counts_every_discovered_object_and_splits_rum_bytes() -> None:
+def test_source_storage_window_counts_stored_objects_and_recently_deleted_ones() -> None:
     control = PostgresControlPlane()
     control.create_schema()
     sid = "svc-source-storage"
@@ -4237,15 +4237,16 @@ def test_source_storage_window_counts_every_discovered_object_and_splits_rum_byt
             ("raw/request/b", "request", "discovered", 200, 0, datetime(2026, 11, 1, tzinfo=UTC)),
             ("raw/rum/c", "rum_vitals", "source_deleted", 30, 3, datetime(2026, 11, 2, tzinfo=UTC)),
             ("raw/rum/d", "rum_errors", "source_missing", 4, 0, end),
+            ("raw/rum/kept", "rum_errors", "acknowledged", 7, 1, start - timedelta(days=40)),
             ("raw/request/before", "request", "source_deleted", 9999, 1, start - timedelta(milliseconds=1)),
             ("raw/rum/after", "rum_vitals", "source_deleted", 9999, 1, end + timedelta(milliseconds=1)),
         ],
     )
     try:
-        assert control.source_storage_window(sid, start, end) == {"files": 4, "bytes": 1234, "rum_bytes": 34}
-        assert control.source_storage_window("svc-with-no-sources", start, end) == {
-            "files": 0, "bytes": 0, "rum_bytes": 0
+        assert control.source_storage_window(sid, start, end) == {
+            "files": 5, "bytes": 1241, "rum_bytes": 41, "stored_files": 2, "stored_bytes": 207, "stored_rum_bytes": 7
         }  # fmt: skip
+        assert set(control.source_storage_window("svc-with-no-sources", start, end).values()) == {0}
     finally:
         with control.transaction() as connection:
             connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))

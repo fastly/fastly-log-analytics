@@ -2652,19 +2652,36 @@ class PostgresControlPlane:
         return counted
 
     def source_storage_window(self, service_id: str, start: datetime, end: datetime) -> dict[str, int]:
-        """Source objects discovered in the inclusive window: count, bytes, and the RUM share of those bytes.
+        """Raw source objects FOS bills: every one still stored, plus deleted ones discovered in the window.
 
-        Every discovered object was written to FOS, so each one counts whatever its processing state.
+        The ``stored_*`` values are the still-stored share; the window is the minimum billing window.
         """
         _require_text(service_id, "service_id")
+        rum = sorted(RUM_SOURCE_DOMAINS)
         with self.transaction(read_only=True) as connection:
             row = connection.execute(
                 "SELECT count(*), coalesce(sum(size_bytes), 0), "
-                "coalesce(sum(size_bytes) FILTER (WHERE domain = ANY(%s)), 0) FROM high_scale_source_objects "
-                "WHERE service_id=%s AND discovered_at >= %s AND discovered_at <= %s",
-                (sorted(RUM_SOURCE_DOMAINS), service_id, start, end),
+                "coalesce(sum(size_bytes) FILTER (WHERE domain = ANY(%s)), 0), "
+                "count(*) FILTER (WHERE stored), coalesce(sum(size_bytes) FILTER (WHERE stored), 0), "
+                "coalesce(sum(size_bytes) FILTER (WHERE stored AND domain = ANY(%s)), 0) FROM ("
+                "SELECT domain, size_bytes, TRUE AS stored FROM high_scale_source_objects "
+                "WHERE service_id=%s "
+                "AND status = ANY(ARRAY['discovered', 'claimed', 'appended', 'archived', 'acknowledged']) "
+                "UNION ALL "
+                "SELECT domain, size_bytes, FALSE FROM high_scale_source_objects "
+                "WHERE service_id=%s AND status IN ('source_deleted', 'source_missing') "
+                "AND discovered_at >= %s AND discovered_at <= %s"
+                ") AS raw_objects",
+                (rum, rum, service_id, service_id, start, end),
             ).fetchone()
-        return {"files": int(row[0]), "bytes": int(row[1]), "rum_bytes": int(row[2])}
+        return {
+            "files": int(row[0]),
+            "bytes": int(row[1]),
+            "rum_bytes": int(row[2]),
+            "stored_files": int(row[3]),
+            "stored_bytes": int(row[4]),
+            "stored_rum_bytes": int(row[5]),
+        }
 
     def request_log_size_sample(self, service_id: str) -> tuple[int, int, int] | None:
         _require_text(service_id, "service_id")

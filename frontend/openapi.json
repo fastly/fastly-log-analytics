@@ -47356,6 +47356,28 @@
             "title": "Raw Logs Deleted",
             "default": true
           },
+          "raw_stored_request_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Raw Stored Request Bytes"
+          },
+          "raw_stored_rum_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Raw Stored Rum Bytes"
+          },
           "compute_requests": {
             "anyOf": [
               {

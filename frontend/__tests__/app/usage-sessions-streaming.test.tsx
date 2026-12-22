@@ -668,6 +668,37 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(screen.queryByText('↳ Other:')).toBeNull()
   })
 
+  test('storage breakdown splits raw logs into those still stored and those deleted when High-Scale reports both', async () => {
+    const GB = 1024 ** 3
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === '/api/usage/current-storage') {
+        return {
+          data: {
+            live_bytes: 6 * GB, live_files: 0, quarantine_bytes: 0, total_billed_bytes: 0, total_billed_gb_hours: 0,
+            total_files: 0, total_bytes: 0, start: '', end: '',
+            processed_request_bytes: 3 * GB, processed_rum_bytes: 0, processed_objects: 3,
+            raw_logs_deleted: true, raw_stored_request_bytes: 2 * GB, raw_stored_rum_bytes: 1 * GB,
+            regular_log_bytes: 5 * GB, rum_bytes: 4 * GB, deleted_bytes: 9 * GB,
+          },
+        } as never
+      }
+      return undefined
+    })
+    renderWithQuery(<UsagePage />, { queryClient })
+    const label = async (text: string) => (await screen.findByText(text)).closest('tr') as HTMLElement
+    const order = ['Live Storage:', '↳ Raw request logs (awaiting deletion):', '↳ Raw RUM logs (awaiting deletion):',
+      'Deleted (Still Billed):', '↳ Raw request logs:', '↳ Raw RUM logs:']
+    const rows = await Promise.all(order.map(label))
+    for (let i = 1; i < rows.length; i++) {
+      expect(rows[i - 1].compareDocumentPosition(rows[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    }
+    expect(rows[1]).toHaveTextContent('2 GB')
+    expect(rows[2]).toHaveTextContent('1 GB')
+    expect(rows[4]).toHaveTextContent('5 GB')
+    expect(rows[5]).toHaveTextContent('4 GB')
+    expect(screen.queryByText('↳ Other:')).toBeNull()
+  })
+
   test('UsagePage keeps local selected-period storage authoritative when Platform storage is present and flags incomplete operations', async () => {
     useMockAdminFetch = true
     mockAdminFetch.mockImplementation(async () => Response.json({ source: 'not_applicable', data: [] }))
