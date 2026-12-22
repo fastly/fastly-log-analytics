@@ -625,6 +625,34 @@ fn service_stats(runtime: &impl Runtime, query: &str) -> Outcome {
 
 /// Complete UTC days of logged-service traffic the cost estimate averages, as in v3's prefill.
 const TRAFFIC_DAYS: u64 = 3;
+const TRAFFIC_ROWS_TODAY_TTL: Duration = Duration::from_secs(60);
+const TRAFFIC_ROWS_YESTERDAY_TTL: Duration = Duration::from_secs(300);
+const TRAFFIC_ROWS_CLOSED_TTL: Duration = Duration::from_secs(3_600);
+const TRAFFIC_ROWS_CACHE_RESERVE: u32 = 8;
+
+pub(super) fn traffic_rows_surrogate(service_id: &str) -> String {
+    format!("fla-traffic-rows-{service_id}")
+}
+
+fn traffic_rows_cache_key(service: &Service, day_dir: &str) -> String {
+    format!(
+        "fla-traffic-rows:v1:{}:{}:{}:{}:{day_dir}",
+        transport::encode(&service.service_id),
+        transport::encode(&service.fos_region),
+        transport::encode(&service.fos_bucket),
+        transport::encode(&service.fos_prefix),
+    )
+}
+
+fn traffic_rows_cache_ttl(today: u64, day_ts: u64) -> Duration {
+    if day_ts >= today {
+        TRAFFIC_ROWS_TODAY_TTL
+    } else if today.saturating_sub(day_ts) <= 86_400 {
+        TRAFFIC_ROWS_YESTERDAY_TTL
+    } else {
+        TRAFFIC_ROWS_CLOSED_TTL
+    }
+}
 
 /// The logged service's daily Fastly-reported requests over the last complete UTC days, with the
 /// logging settings that turn them into raw files and per-day ingested Parquet row accounting.
@@ -675,19 +703,37 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                     if let Some(store) = store.as_ref() {
                         let min_dir = crate::ingest::minute_dir(day_ts as i64);
                         let day_dir = min_dir.split("/hour=").next().unwrap_or(&min_dir);
+                        let use_cache = service.data_reset.is_none();
+                        let cache_key = traffic_rows_cache_key(&service, day_dir);
+                        if use_cache
+                            && crate::shell::cache_ops_remaining(runtime)
+                                > TRAFFIC_ROWS_CACHE_RESERVE
+                        {
+                            if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
+                                if let Ok(rows) = serde_json::from_slice::<u64>(&body) {
+                                    day["ingested_rows"] = json!(rows);
+                                    continue;
+                                }
+                            }
+                        }
                         let prefix = format!("{}processed/request/{day_dir}/", scope(&service));
                         if runtime.admin_remaining_calls() > 2 {
                             if let Ok(page) = store.list(&prefix, None, None, 1000, None) {
                                 let mut keys: Vec<String> =
                                     page.objects.into_iter().map(|o| o.key).collect();
-                                if let Some(token) = page
-                                    .next_token
-                                    .filter(|_| runtime.admin_remaining_calls() > 2)
-                                {
-                                    if let Ok(page2) =
-                                        store.list(&prefix, None, Some(&token), 1000, None)
-                                    {
-                                        keys.extend(page2.objects.into_iter().map(|o| o.key));
+                                let mut cacheable = true;
+                                if let Some(token) = page.next_token {
+                                    if runtime.admin_remaining_calls() > 2 {
+                                        match store.list(&prefix, None, Some(&token), 1000, None) {
+                                            Ok(page2) => {
+                                                keys.extend(
+                                                    page2.objects.into_iter().map(|o| o.key),
+                                                );
+                                            }
+                                            Err(_) => cacheable = false,
+                                        }
+                                    } else {
+                                        cacheable = false;
                                     }
                                 }
                                 let rows: u64 = crate::ingest::processed_spans(&keys)
@@ -695,6 +741,20 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                                     .map(|(_, _, rows)| rows)
                                     .sum();
                                 day["ingested_rows"] = json!(rows);
+                                if use_cache
+                                    && cacheable
+                                    && crate::shell::cache_ops_remaining(runtime)
+                                        > TRAFFIC_ROWS_CACHE_RESERVE
+                                {
+                                    let surrogate = traffic_rows_surrogate(&service.service_id);
+                                    let _ = runtime.core_cache_put(
+                                        &cache_key,
+                                        &[surrogate.as_str()],
+                                        traffic_rows_cache_ttl(today, day_ts),
+                                        rows.to_string().into_bytes(),
+                                        Vec::new(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2981,5 +3041,59 @@ mod tests {
         assert_eq!(details["cas_conflicts"], 1);
         assert_eq!(details["bloom_written"], 1);
         assert_eq!(details["sources_skipped"], 1);
+    }
+
+    #[test]
+    fn traffic_rows_cache_key_scopes_storage_and_ttl_distinguishes_day_age() {
+        let base_svc: crate::admin::Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket-a", "fos_prefix": "p1", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let day_dir = "year=2027/month=01/day=15";
+        let key_a = traffic_rows_cache_key(&base_svc, day_dir);
+
+        let mut other_svc = base_svc.clone();
+        other_svc.service_id = "svc2".into();
+        assert_ne!(key_a, traffic_rows_cache_key(&other_svc, day_dir));
+
+        let mut other_prefix = base_svc.clone();
+        other_prefix.fos_prefix = "p2".into();
+        assert_ne!(key_a, traffic_rows_cache_key(&other_prefix, day_dir));
+
+        let mut other_bucket = base_svc.clone();
+        other_bucket.fos_bucket = "bucket-b".into();
+        assert_ne!(key_a, traffic_rows_cache_key(&other_bucket, day_dir));
+
+        let mut other_region = base_svc;
+        other_region.fos_region = "eu-central-1".into();
+        assert_ne!(key_a, traffic_rows_cache_key(&other_region, day_dir));
+
+        let today = 1_800_000_000 / 86_400 * 86_400;
+        assert_eq!(traffic_rows_cache_ttl(today, today), TRAFFIC_ROWS_TODAY_TTL);
+        assert_eq!(
+            traffic_rows_cache_ttl(today, today + 3_600),
+            TRAFFIC_ROWS_TODAY_TTL
+        );
+        assert_eq!(
+            traffic_rows_cache_ttl(today, today - 86_400),
+            TRAFFIC_ROWS_YESTERDAY_TTL
+        );
+        assert_eq!(
+            traffic_rows_cache_ttl(today, today - 2 * 86_400),
+            TRAFFIC_ROWS_CLOSED_TTL
+        );
+        assert_eq!(
+            traffic_rows_cache_ttl(today, today - 3 * 86_400),
+            TRAFFIC_ROWS_CLOSED_TTL
+        );
+        assert_eq!(traffic_rows_surrogate("svc1"), "fla-traffic-rows-svc1");
     }
 }

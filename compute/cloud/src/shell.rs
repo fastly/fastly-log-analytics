@@ -81,7 +81,9 @@ pub const KV_READ_CACHE_TTL_S: u64 = 300;
 pub fn is_cacheable_kv_key(key: &str) -> bool {
     key == "settings:operational_logs"
         || key == "admin:install"
+        || key == "bot_sources:config"
         || (key.starts_with("svc:") && key.len() > 4)
+        || (key.starts_with("views:") && key.len() > 6)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4542,12 +4544,15 @@ mod tests {
         for key in [
             "settings:operational_logs",
             "admin:install",
+            "bot_sources:config",
             "svc:fixtureService",
+            "views:fixtureService",
         ] {
             assert!(is_cacheable_kv_key(key), "expected {key} to be cacheable");
         }
         for key in [
             "svc:",
+            "views:",
             "cron:state",
             "ingest:plan",
             "ingest:plan:rum",

@@ -282,6 +282,13 @@ impl FastlyRuntime {
         serde_json::from_slice(&body).ok().map(Some)
     }
 
+    fn kv_core_cache_purge_tag(key: &str) -> Option<String> {
+        let per_key = (key.starts_with("svc:") && key.len() > 4)
+            || (key.starts_with("views:") && key.len() > 6)
+            || key == "bot_sources:config";
+        per_key.then(|| format!("fla-kv-{key}"))
+    }
+
     fn kv_core_cache_put(&self, key: &str, record: Option<&crate::admin::Record>) {
         if self.cache_ops.get() + 8 >= crate::shell::CACHE_OP_BUDGET {
             return;
@@ -296,11 +303,10 @@ impl FastlyRuntime {
             None => (Vec::new(), b"miss".to_vec()),
         };
         let cache_key = Self::kv_core_cache_key(key);
-        let svc_tag;
+        let extra_tag = Self::kv_core_cache_purge_tag(key);
         let tags: [&str; 2];
-        let surrogate_keys: &[&str] = if key.starts_with("svc:") {
-            svc_tag = format!("fla-kv-{key}");
-            tags = ["fla-kvcache", svc_tag.as_str()];
+        let surrogate_keys: &[&str] = if let Some(ref tag) = extra_tag {
+            tags = ["fla-kvcache", tag.as_str()];
             &tags
         } else {
             &["fla-kvcache"]
@@ -329,8 +335,8 @@ impl FastlyRuntime {
             Vec::new(),
             b"gone".to_vec(),
         );
-        if key.starts_with("svc:") {
-            let _ = self.core_cache_purge(&format!("fla-kv-{key}"));
+        if let Some(tag) = Self::kv_core_cache_purge_tag(key) {
+            let _ = self.core_cache_purge(&tag);
         }
     }
 
@@ -352,6 +358,171 @@ impl FastlyRuntime {
             .flatten()
             .and_then(|record| record.value["last_tick"].as_u64());
         (durable, false)
+    }
+
+    fn admin_get_fresh_with_local(
+        &self,
+        key: &str,
+        token: &str,
+        prefetched_local: Option<Option<crate::admin::Record>>,
+    ) -> Result<Option<crate::admin::Record>, String> {
+        self.budget.charge()?;
+        self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        self.record_kv_class(false);
+        let store = self.required("kv_store_id")?;
+        let coordinated = Self::is_coordinated_kv_key(key);
+        let coord = coordinated.then(|| self.kv_coord_get(key)).flatten();
+        let compact = crate::admin::transport::is_compaction_state(key);
+        // The API can keep serving the rejected generation despite no-cache.
+        // Use the equivalent escaped path on recovery without adding another call.
+        let alternate =
+            crate::admin::transport::should_use_alternate_kv_path(coordinated, coord.as_ref());
+        let encoded = if alternate {
+            crate::admin::transport::encode(key)
+        } else {
+            crate::admin::transport::encode_kv_key(key)
+        };
+        let path = format!("/resources/stores/kv/{store}/keys/{encoded}");
+        let started = Instant::now();
+        let mut response = bounded_send_with_timeout(
+            Request::get(format!("https://api.fastly.com{path}"))
+                .with_header("fastly-key", token)
+                .with_header("cache-control", "no-cache, no-store, max-age=0")
+                .with_header("pragma", "no-cache"),
+            "api_fastly",
+            STATE_CONFIRMATION_TIMEOUT,
+        )?;
+        let status = response.get_status().as_u16();
+        let expected_ts = self.admin_writes.borrow().get(key).copied();
+        self.admin_event(json!({
+            "event": "admin.state.confirm",
+            "alternate_path": alternate,
+            "level": if status == 200 { "info" } else { "error" },
+            "status": status,
+            "duration_ms": started.elapsed().as_millis(),
+            "coordination_key": match key {
+                crate::ingest::PLAN_KEY
+                | crate::ingest::WATERMARK_KEY
+                | crate::ingest::compaction::STATE_KEY => key,
+                _ => "other",
+            },
+            "generation": response.get_header_str("generation"),
+            "expected_written_ms": expected_ts,
+            "api_cache": response.get_header_str("x-cache"),
+            "api_pop": response.get_header_str("x-served-by"),
+            "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
+            "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
+        }));
+        let min_expected_ts = expected_ts
+            .into_iter()
+            .chain(coord.as_ref().map(|c| c.last_write_ms).filter(|&ts| ts > 0))
+            .max();
+        let mut local_slot = prefetched_local;
+        let mut read_local_kv = || -> Option<crate::admin::Record> {
+            if let Some(prefetched) = local_slot.take() {
+                return prefetched;
+            }
+            let kv = self.kv.as_ref()?;
+            if self.charge_kv_class_b().is_err() {
+                return None;
+            }
+            let mut local = kv.lookup(key).ok()?;
+            let generation = local.current_generation().to_string();
+            let value = bounded_json_with_limit(local.take_body(), KV_VALUE_MAX_BYTES).ok()?;
+            Some(crate::admin::Record { generation, value })
+        };
+        if status == 404 {
+            if alternate && compact {
+                return Err("admin_state_confirmation_stale".into());
+            }
+            if let Some(record) = min_expected_ts.and_then(|expected| {
+                read_local_kv().filter(|r| {
+                    r.value["_kv_written_ms"]
+                        .as_u64()
+                        .is_some_and(|ts| ts >= expected)
+                })
+            }) {
+                if coordinated
+                    && coord
+                        .as_ref()
+                        .is_some_and(|c| c.is_dead(&record.generation))
+                {
+                    return Err("admin_state_confirmation_stale".into());
+                }
+                if Self::is_cacheable_kv_key(key) {
+                    self.kv_cache
+                        .borrow_mut()
+                        .insert(key.into(), Some(record.clone()));
+                    self.kv_core_cache_put(key, Some(&record));
+                }
+                return Ok(Some(record));
+            }
+            if expected_ts.is_none() && Self::is_cacheable_kv_key(key) {
+                self.kv_cache.borrow_mut().insert(key.into(), None);
+                self.kv_core_cache_put(key, None);
+            }
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err("admin_state_confirmation_rejected".into());
+        }
+        let generation = response
+            .get_header_str("generation")
+            .ok_or("admin_state_generation_missing")?
+            .parse::<u64>()
+            .map_err(|_| "admin_state_generation_invalid")?
+            .to_string();
+        let value = bounded_json_with_limit(response.take_body(), KV_VALUE_MAX_BYTES)?;
+        let api_record = crate::admin::Record { generation, value };
+        if coordinated {
+            // Compare the KV REST API response against Compute's local KVStore lookup and pick
+            // whichever carries the newer `_kv_written_ms` (or escapes a known dead generation).
+            // Reject confirmation if every available candidate is already known to be dead.
+            let local_record = read_local_kv();
+            if compact {
+                return Ok(Some(crate::admin::transport::confirm_compaction_record_at(
+                    api_record,
+                    local_record,
+                    coord.as_ref(),
+                    compute_common::runtime::now_ms(),
+                )?));
+            }
+            let record = crate::admin::transport::confirm_coordinated_record(
+                api_record,
+                local_record,
+                coord.as_ref(),
+            )?;
+            return Ok(Some(record));
+        }
+        if min_expected_ts.is_some_and(|expected| {
+            api_record.value["_kv_written_ms"]
+                .as_u64()
+                .is_none_or(|ts| ts < expected)
+        }) {
+            if let Some(record) = min_expected_ts.and_then(|expected| {
+                read_local_kv().filter(|r| {
+                    r.value["_kv_written_ms"]
+                        .as_u64()
+                        .is_some_and(|ts| ts >= expected)
+                })
+            }) {
+                if Self::is_cacheable_kv_key(key) {
+                    self.kv_cache
+                        .borrow_mut()
+                        .insert(key.into(), Some(record.clone()));
+                    self.kv_core_cache_put(key, Some(&record));
+                }
+                return Ok(Some(record));
+            }
+            return Ok(Some(api_record));
+        }
+        if Self::is_cacheable_kv_key(key) {
+            self.kv_cache
+                .borrow_mut()
+                .insert(key.into(), Some(api_record.clone()));
+            self.kv_core_cache_put(key, Some(&api_record));
+        }
+        Ok(Some(api_record))
     }
 
     fn admin_cas_fresh(
@@ -886,12 +1057,20 @@ impl Runtime for FastlyRuntime {
                             if mutated {
                                 self.kv_coord_put(key, &coord);
                             }
-                            generation = eff_gen;
-                            value = eff_val;
+                            let raw_gen = std::mem::replace(&mut generation, eff_gen);
+                            let raw_val = std::mem::replace(&mut value, eff_val);
                             let cur_is_dead = coord.is_dead(&generation);
                             if needs_fresh && self.budget.remaining() > 2 {
                                 if let Some(token) = self.kv_rest_token() {
-                                    if let Ok(Some(fresh)) = self.admin_get_fresh(key, &token) {
+                                    let local = crate::admin::Record {
+                                        generation: raw_gen,
+                                        value: raw_val,
+                                    };
+                                    if let Ok(Some(fresh)) = self.admin_get_fresh_with_local(
+                                        key,
+                                        &token,
+                                        Some(Some(local)),
+                                    ) {
                                         if crate::admin::transport::should_adopt_fresh_record(
                                             &generation,
                                             cur_is_dead,
@@ -930,7 +1109,7 @@ impl Runtime for FastlyRuntime {
         }
         if Self::is_coordinated_kv_key(key) && self.budget.remaining() > 1 {
             if let Some(token) = self.kv_rest_token() {
-                if let Ok(record) = self.admin_get_fresh(key, &token) {
+                if let Ok(record) = self.admin_get_fresh_with_local(key, &token, Some(None)) {
                     return Ok(record);
                 }
             }
@@ -1163,152 +1342,7 @@ impl Runtime for FastlyRuntime {
         key: &str,
         token: &str,
     ) -> Result<Option<crate::admin::Record>, String> {
-        self.budget.charge()?;
-        self.kv_ops.set(self.kv_ops.get().saturating_add(1));
-        self.record_kv_class(false);
-        let store = self.required("kv_store_id")?;
-        let coordinated = Self::is_coordinated_kv_key(key);
-        let coord = coordinated.then(|| self.kv_coord_get(key)).flatten();
-        let compact = crate::admin::transport::is_compaction_state(key);
-        // The API can keep serving the rejected generation despite no-cache.
-        // Use the equivalent escaped path on recovery without adding another call.
-        let alternate =
-            crate::admin::transport::should_use_alternate_kv_path(coordinated, coord.as_ref());
-        let encoded = if alternate {
-            crate::admin::transport::encode(key)
-        } else {
-            crate::admin::transport::encode_kv_key(key)
-        };
-        let path = format!("/resources/stores/kv/{store}/keys/{encoded}");
-        let started = Instant::now();
-        let mut response = bounded_send_with_timeout(
-            Request::get(format!("https://api.fastly.com{path}"))
-                .with_header("fastly-key", token)
-                .with_header("cache-control", "no-cache, no-store, max-age=0")
-                .with_header("pragma", "no-cache"),
-            "api_fastly",
-            STATE_CONFIRMATION_TIMEOUT,
-        )?;
-        let status = response.get_status().as_u16();
-        let expected_ts = self.admin_writes.borrow().get(key).copied();
-        self.admin_event(json!({
-            "event": "admin.state.confirm",
-            "alternate_path": alternate,
-            "level": if status == 200 { "info" } else { "error" },
-            "status": status,
-            "duration_ms": started.elapsed().as_millis(),
-            "coordination_key": match key {
-                crate::ingest::PLAN_KEY
-                | crate::ingest::WATERMARK_KEY
-                | crate::ingest::compaction::STATE_KEY => key,
-                _ => "other",
-            },
-            "generation": response.get_header_str("generation"),
-            "expected_written_ms": expected_ts,
-            "api_cache": response.get_header_str("x-cache"),
-            "api_pop": response.get_header_str("x-served-by"),
-            "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
-            "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
-        }));
-        let min_expected_ts = expected_ts
-            .into_iter()
-            .chain(coord.as_ref().map(|c| c.last_write_ms).filter(|&ts| ts > 0))
-            .max();
-        let read_local_kv = || -> Option<crate::admin::Record> {
-            let kv = self.kv.as_ref()?;
-            let mut local = kv.lookup(key).ok()?;
-            let generation = local.current_generation().to_string();
-            let value = bounded_json_with_limit(local.take_body(), KV_VALUE_MAX_BYTES).ok()?;
-            Some(crate::admin::Record { generation, value })
-        };
-        let fallback_local_kv = || -> Option<crate::admin::Record> {
-            let expected = min_expected_ts?;
-            let record = read_local_kv()?;
-            record.value["_kv_written_ms"]
-                .as_u64()
-                .is_some_and(|ts| ts >= expected)
-                .then_some(record)
-        };
-        if status == 404 {
-            if alternate && compact {
-                return Err("admin_state_confirmation_stale".into());
-            }
-            if let Some(record) = fallback_local_kv() {
-                if coordinated
-                    && coord
-                        .as_ref()
-                        .is_some_and(|c| c.is_dead(&record.generation))
-                {
-                    return Err("admin_state_confirmation_stale".into());
-                }
-                if Self::is_cacheable_kv_key(key) {
-                    self.kv_cache
-                        .borrow_mut()
-                        .insert(key.into(), Some(record.clone()));
-                    self.kv_core_cache_put(key, Some(&record));
-                }
-                return Ok(Some(record));
-            }
-            if expected_ts.is_none() && Self::is_cacheable_kv_key(key) {
-                self.kv_cache.borrow_mut().insert(key.into(), None);
-                self.kv_core_cache_put(key, None);
-            }
-            return Ok(None);
-        }
-        if status != 200 {
-            return Err("admin_state_confirmation_rejected".into());
-        }
-        let generation = response
-            .get_header_str("generation")
-            .ok_or("admin_state_generation_missing")?
-            .parse::<u64>()
-            .map_err(|_| "admin_state_generation_invalid")?
-            .to_string();
-        let value = bounded_json_with_limit(response.take_body(), KV_VALUE_MAX_BYTES)?;
-        let api_record = crate::admin::Record { generation, value };
-        if coordinated {
-            // Compare the KV REST API response against Compute's local KVStore lookup and pick
-            // whichever carries the newer `_kv_written_ms` (or escapes a known dead generation).
-            // Reject confirmation if every available candidate is already known to be dead.
-            let local_record = read_local_kv();
-            if compact {
-                return Ok(Some(crate::admin::transport::confirm_compaction_record_at(
-                    api_record,
-                    local_record,
-                    coord.as_ref(),
-                    compute_common::runtime::now_ms(),
-                )?));
-            }
-            let record = crate::admin::transport::confirm_coordinated_record(
-                api_record,
-                local_record,
-                coord.as_ref(),
-            )?;
-            return Ok(Some(record));
-        }
-        if min_expected_ts.is_some_and(|expected| {
-            api_record.value["_kv_written_ms"]
-                .as_u64()
-                .is_none_or(|ts| ts < expected)
-        }) {
-            if let Some(record) = fallback_local_kv() {
-                if Self::is_cacheable_kv_key(key) {
-                    self.kv_cache
-                        .borrow_mut()
-                        .insert(key.into(), Some(record.clone()));
-                    self.kv_core_cache_put(key, Some(&record));
-                }
-                return Ok(Some(record));
-            }
-            return Ok(Some(api_record));
-        }
-        if Self::is_cacheable_kv_key(key) {
-            self.kv_cache
-                .borrow_mut()
-                .insert(key.into(), Some(api_record.clone()));
-            self.kv_core_cache_put(key, Some(&api_record));
-        }
-        Ok(Some(api_record))
+        self.admin_get_fresh_with_local(key, token, None)
     }
     fn admin_api(
         &self,

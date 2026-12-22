@@ -286,6 +286,13 @@ fn advance_job<R: Runtime>(store: &Store<'_, R>) -> Option<(Result<(), String>, 
 }
 
 fn sync_dr_after_complete<R: Runtime>(store: &Store<'_, R>) {
+    if crate::shell::cache_ops_remaining(store.runtime) > 4 {
+        let _ = store
+            .runtime
+            .core_cache_purge(&super::logs::traffic_rows_surrogate(
+                &store.service.service_id,
+            ));
+    }
     let mut cleared_service = store.service.clone();
     cleared_service.data_reset = None;
     cleared_service.updated_at = store.runtime.now();
