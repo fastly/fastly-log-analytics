@@ -124,6 +124,9 @@ fn optional_bytes(path: Option<PathBuf>) -> String {
 
 type AssetEntry = (String, Vec<String>);
 
+/// The largest compressible asset, other than a page, that also ships uncompressed.
+const RAW_COPY_MAX: usize = 16 * 1024;
+
 fn asset_entry(root: &Path, path: &Path, cache_dir: &Path) -> AssetEntry {
     let relative = path.strip_prefix(root).expect("static export path");
     let mime = mime_for(path.extension().and_then(|value| value.to_str()));
@@ -143,11 +146,10 @@ fn asset_entry(root: &Path, path: &Path, cache_dir: &Path) -> AssetEntry {
         // DuckDB's 36 MB module is ~8 MB gzipped but ~5.4 MB as Brotli 11; the encode is slow
         // (about a minute, build scripts run at opt-level 3) but cached by content digest.
         br = precompress(&raw, cache_dir, &digest, Codec::Brotli);
-        // Large binary/tabular assets (DuckDB wasm, ASN lookup table) would bloat the Compute
-        // package if shipped uncompressed, so ship only Brotli/gzip variants (front VCL always
-        // negotiates br/gzip and caches the compressed response).
-        let omit_identity =
-            mime == "application/wasm" || relative == Path::new("geo/asn-names.tsv");
+        // Embedded assets sit in the 128 MiB of every execution, ingest workers included, so only
+        // pages and small files keep a raw copy for a client that takes neither encoding (front
+        // VCL always negotiates br/gzip and caches the compressed response).
+        let omit_identity = mime != "text/html" && raw.len() > RAW_COPY_MAX;
         if omit_identity && (gzip.is_some() || br.is_some()) {
             keep_identity = false;
         }
