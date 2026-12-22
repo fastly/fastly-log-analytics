@@ -3255,7 +3255,7 @@ mod tests {
                 self.base.random()
             }
             fn now(&self) -> u64 {
-                self.base.now()
+                1_700_000_000
             }
             fn checks(&self, live: bool) -> Result<Value, String> {
                 self.base.checks(live)
@@ -3357,11 +3357,11 @@ mod tests {
                     "vcpu_ms": 10,
                     "reports": {
                         "request": null,
-                        "cmcd": {
+                        "cmcd": { "Ok": {
                             "hours": 1, "days": 0, "partials": 0, "sources": 1,
                             "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
                             "more_pending": true, "backend_calls": 2,
-                        },
+                        }},
                         "rum": null,
                         "cmcd_first": true,
                         "open_checks": expected_pass2.clone(),
@@ -3372,11 +3372,11 @@ mod tests {
                     "vcpu_ms": 10,
                     "reports": {
                         "request": null,
-                        "cmcd": {
+                        "cmcd": { "Ok": {
                             "hours": 0, "days": 0, "partials": 0, "sources": 0,
                             "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
                             "more_pending": false, "backend_calls": 1,
-                        },
+                        }},
                         "rum": null,
                         "cmcd_first": true,
                     },
@@ -3437,7 +3437,13 @@ mod tests {
         };
         let mut metrics = Vec::new();
         let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
-        assert_eq!(row.details.unwrap()["passes"], 3);
+        assert_eq!(
+            row.details.as_ref().unwrap()["passes"],
+            3,
+            "error={:?} details={:?}",
+            row.error,
+            row.details
+        );
         let bodies = rt.worker_bodies.borrow();
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["open_checks"], expected_pass1);

@@ -3834,7 +3834,10 @@ mod tests {
             .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
             .unwrap();
         assert!(matches!(step, Step::Done));
-        assert_eq!(rt.kv_reads.borrow().as_slice(), &[rum_wm_key.clone()]);
+        assert_eq!(
+            rt.kv_reads.borrow().as_slice(),
+            std::slice::from_ref(&rum_wm_key)
+        );
         assert_eq!(rt.folder_lists.get(), 1);
         assert!(check_ctx.checks.is_empty());
 

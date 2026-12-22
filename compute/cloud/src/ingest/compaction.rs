@@ -840,12 +840,16 @@ fn compact_pass_inner<R: Runtime>(
     // catalog files and publishes by watermark CAS, and the plan's commit re-reads the watermark
     // (or retries on `source_index_base_mismatch`), so both publications land.
     let mut pending = Vec::new();
+    let mut rum_did_scan = false;
     let scanned = if run.state.job.is_some() {
         run.resume_job(&mut pending)
     } else if rum && !run.rum_scan_due() {
         Ok(())
     } else {
-        run.scan(watermark.as_ref()).map(|found| pending = found)
+        run.scan(watermark.as_ref()).map(|found| {
+            pending = found;
+            rum_did_scan = rum;
+        })
     };
     match scanned {
         Err(error) if error == STATE_LAG => {
@@ -1070,7 +1074,7 @@ fn compact_pass_inner<R: Runtime>(
             }
         }
     }
-    let rum_clean_scan = rum
+    let rum_clean_scan = rum_did_scan
         && run.state.list_after.is_none()
         && run.state.job.is_none()
         && run.state.upload.is_none()
@@ -3719,6 +3723,33 @@ mod tests {
                 request.method, request.query
             ))
         }
+        fn admin_cdn_get(
+            &self,
+            _service_id: &str,
+            key: &str,
+            _cdn_key: &str,
+            _max_bytes: usize,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::admin::FosResponse, String> {
+            let key = key.trim_start_matches('/');
+            if let Some(body) = self.fos.borrow().get(key).cloned() {
+                if let Some(bytes) = self.trip_linear_memory_on_get.get() {
+                    self.linear_memory_high_water_bytes.set(Some(bytes));
+                }
+                return Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body,
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            Ok(crate::admin::FosResponse {
+                status: 404,
+                body: Vec::new(),
+                cdn_cache: None,
+                retry_after: None,
+            })
+        }
         fn admin_fos_etag(
             &self,
             request: crate::admin::FosRequest<'_>,
@@ -5225,7 +5256,7 @@ mod tests {
         run.save().unwrap();
         assert_eq!(run.report.cas_conflicts, 0);
         assert_eq!(run.report.read_backs, 1);
-        assert_eq!(rt.fresh_gets.get(), 2);
+        assert_eq!(rt.fresh_gets.get(), 1);
         assert_eq!(run.generation.as_deref(), Some("7"));
 
         // (false, None) with landed write: increments cas_conflicts and recovers via read_back.
@@ -5273,7 +5304,7 @@ mod tests {
         run.save().unwrap();
         assert_eq!(run.report.cas_conflicts, 1);
         assert_eq!(run.report.read_backs, 1);
-        assert_eq!(rt.fresh_gets.get(), 2);
+        assert_eq!(rt.fresh_gets.get(), 1);
         assert_eq!(run.generation.as_deref(), Some("9"));
         assert!(rt.kv.borrow().contains_key(state_key));
     }

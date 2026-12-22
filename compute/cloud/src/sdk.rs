@@ -823,6 +823,69 @@ impl FastlyRuntime {
         }
         Ok(remaining_count)
     }
+
+    fn finish_cas_precondition_failed(
+        &self,
+        kv: &fastly::kv_store::KVStore,
+        key: &str,
+        g_str: &str,
+        value: &Value,
+        coord: Option<crate::admin::transport::KvCoordState>,
+        rest_err: Option<String>,
+    ) -> Result<(bool, Option<String>), String> {
+        use fastly::kv_store::InsertMode;
+        let now_ms = compute_common::runtime::now_ms();
+        let dead_since = coord
+            .as_ref()
+            .filter(|c| c.dead_generation.as_deref() == Some(g_str))
+            .map(|c| c.dead_since_ms)
+            .unwrap_or(0);
+        if crate::admin::transport::allow_stale_pop_overwrite(
+            key,
+            coord.as_ref().and_then(|c| c.last_written_value.as_ref()),
+            value,
+            coord.as_ref().and_then(|c| c.dead_generation.as_deref()),
+            dead_since,
+            g_str,
+            now_ms,
+        ) && self.kv_ops.get() < crate::shell::KV_OP_BUDGET
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1_100));
+            self.charge_kv_class_a()?;
+            let heal_ts = compute_common::runtime::now_ms();
+            let mut heal_val = value.clone();
+            heal_val["_kv_written_ms"] = heal_ts.into();
+            if kv
+                .build_insert()
+                .mode(InsertMode::Overwrite)
+                .execute(key, heal_val.to_string())
+                .is_ok()
+            {
+                self.admin_writes.borrow_mut().insert(key.into(), heal_ts);
+                let mut state = coord.unwrap_or_default();
+                state.record_local_commit(heal_ts, heal_val);
+                self.kv_coord_put(key, &state);
+                self.admin_event(json!({
+                    "event": "admin.state.healed_stale_pop_cache",
+                    "level": "warn",
+                    "coordination_key": key,
+                    "dead_generation": g_str,
+                    "dead_age_ms": heal_ts.saturating_sub(dead_since),
+                    "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
+                    "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
+                }));
+                return Ok((true, None));
+            }
+        }
+        if let Some(err) = rest_err {
+            return Err(err);
+        }
+        let mut state = coord.unwrap_or_default();
+        if state.record_dead(g_str, now_ms) {
+            self.kv_coord_put(key, &state);
+        }
+        Ok((false, None))
+    }
 }
 
 impl SetupStores for FastlyRuntime {
@@ -1133,68 +1196,6 @@ impl Runtime for FastlyRuntime {
     ) -> Result<bool, String> {
         self.admin_cas_gen(key, generation, value)
             .map(|(committed, _)| committed)
-    }
-    fn finish_cas_precondition_failed(
-        &self,
-        kv: &KVStore,
-        key: &str,
-        g_str: &str,
-        value: &Value,
-        coord: Option<KvCoordState>,
-        rest_err: Option<String>,
-    ) -> Result<(bool, Option<String>), String> {
-        use fastly::kv_store::InsertMode;
-        let now_ms = compute_common::runtime::now_ms();
-        let dead_since = coord
-            .as_ref()
-            .filter(|c| c.dead_generation.as_deref() == Some(g_str))
-            .map(|c| c.dead_since_ms)
-            .unwrap_or(0);
-        if crate::admin::transport::allow_stale_pop_overwrite(
-            key,
-            coord.as_ref().and_then(|c| c.last_written_value.as_ref()),
-            value,
-            coord.as_ref().and_then(|c| c.dead_generation.as_deref()),
-            dead_since,
-            g_str,
-            now_ms,
-        ) && self.kv_ops.get() < crate::shell::KV_OP_BUDGET
-        {
-            std::thread::sleep(std::time::Duration::from_millis(1_100));
-            self.charge_kv_class_a()?;
-            let heal_ts = compute_common::runtime::now_ms();
-            let mut heal_val = value.clone();
-            heal_val["_kv_written_ms"] = heal_ts.into();
-            if kv
-                .build_insert()
-                .mode(InsertMode::Overwrite)
-                .execute(key, heal_val.to_string())
-                .is_ok()
-            {
-                self.admin_writes.borrow_mut().insert(key.into(), heal_ts);
-                let mut state = coord.unwrap_or_default();
-                state.record_local_commit(heal_ts, heal_val);
-                self.kv_coord_put(key, &state);
-                self.admin_event(json!({
-                    "event": "admin.state.healed_stale_pop_cache",
-                    "level": "warn",
-                    "coordination_key": key,
-                    "dead_generation": g_str,
-                    "dead_age_ms": heal_ts.saturating_sub(dead_since),
-                    "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
-                    "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
-                }));
-                return Ok((true, None));
-            }
-        }
-        if let Some(err) = rest_err {
-            return Err(err);
-        }
-        let mut state = coord.unwrap_or_default();
-        if state.record_dead(g_str, now_ms) {
-            self.kv_coord_put(key, &state);
-        }
-        Ok((false, None))
     }
     fn admin_cas_gen(
         &self,

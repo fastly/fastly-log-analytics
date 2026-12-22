@@ -2977,8 +2977,8 @@ mod request_compaction {
                 .iter()
                 .filter(|k| k.as_str() == ingest::WATERMARK_KEY)
                 .count(),
-            2,
-            "WATERMARK_KEY read once at pass entry and once by discovery, not re-read at end of pass"
+            1,
+            "WATERMARK_KEY read once at pass entry and reused by discovery"
         );
     }
 

@@ -3105,6 +3105,12 @@ mod tests {
                 "catalog": {
                     "version": VERSION,
                     "generation": 7,
+                    "recent": [{
+                        "cursor": "svc:1",
+                        "generation": 7,
+                        "committed_at": null,
+                        "manifest": "processed/_catalog/m.json",
+                    }],
                 }
             }),
         };
