@@ -8,7 +8,10 @@ use fastly_log_analytics::ingest::{
     summary::{self, Hll},
 };
 use md5::{Digest, Md5};
-use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, basic::Compression as Codec};
+use parquet::{
+    arrow::arrow_reader::ParquetRecordBatchReaderBuilder,
+    basic::{Compression as Codec, ZstdLevel},
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -845,16 +848,27 @@ fn summaries_are_reproducible_and_zstd_compressed() {
     let first = summary::write_summary(&[&b], BASE).unwrap();
     let again = summary::write_summary(&[&batch(&rows)], BASE).unwrap();
     assert_eq!(first, again);
-    for bytes in [first, convert::write_parquet(&[&b]).unwrap()] {
-        let builder =
-            ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
-        for group in builder.metadata().row_groups() {
-            for column in group.columns() {
-                assert!(
-                    matches!(column.compression(), Codec::ZSTD(level) if level.compression_level() == 1),
-                    "{:?}",
-                    column.compression()
-                );
+    // A summary's row groups leave most columns null; only those skip the codec.
+    for (bytes, plain_when_null) in [
+        (first, true),
+        (convert::write_parquet(&[&b]).unwrap(), false),
+    ] {
+        let open =
+            || ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(&bytes)).unwrap();
+        for (i, group) in open().metadata().row_groups().iter().enumerate() {
+            let rows = group.num_rows() as usize;
+            let reader = open()
+                .with_row_groups(vec![i])
+                .with_batch_size(rows)
+                .build();
+            let values = reader.unwrap().next().unwrap().unwrap();
+            for (column, array) in group.columns().iter().zip(values.columns()) {
+                let expected = if plain_when_null && array.null_count() == rows {
+                    Codec::UNCOMPRESSED
+                } else {
+                    Codec::ZSTD(ZstdLevel::try_new(1).unwrap())
+                };
+                assert_eq!(column.compression(), expected, "{}", column.column_path());
             }
         }
     }

@@ -9,11 +9,16 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::{
-    arrow::ArrowWriter,
+    arrow::{
+        add_encoded_arrow_schema_to_metadata,
+        arrow_writer::{compute_leaves, ArrowRowGroupWriterFactory},
+        ArrowSchemaConverter, ArrowWriter,
+    },
     basic::{Compression, Encoding, ZstdLevel},
     file::{
         metadata::{KeyValue, SortingColumn},
         properties::{EnabledStatistics, WriterProperties},
+        writer::SerializedFileWriter,
     },
     schema::types::ColumnPath,
 };
@@ -1644,35 +1649,111 @@ pub(crate) fn write_with_metadata(
 
 /// Streaming Parquet writer for summary bundles: writes and flushes one row group at a time
 /// so the caller can drop each `RecordBatch` before building the next, keeping Wasm heap bounded.
+///
+/// It encodes one column at a time. `ArrowWriter` opens a row group's columns together, each with
+/// its own zstd contexts (about 140 KiB), and a summary section leaves some hundred of its columns
+/// null; those are written here without a codec.
 pub(crate) struct SummaryBatchWriter {
-    writer: ArrowWriter<Vec<u8>>,
+    file: SerializedFileWriter<Vec<u8>>,
+    schema: SchemaRef,
+    /// Per column, its writer when it has values and when it is all null.
+    columns: Vec<[ArrowRowGroupWriterFactory; 2]>,
 }
 
 impl SummaryBatchWriter {
     pub(crate) fn try_new(schema: SchemaRef, metadata: Vec<KeyValue>) -> Result<Self, String> {
-        let properties = writer_properties(&schema, metadata, None, true)?;
-        let writer = ArrowWriter::try_new(Vec::new(), schema, Some(properties))
-            .map_err(|_| "parquet_writer")?;
-        Ok(Self { writer })
+        let mut properties = writer_properties(&schema, metadata, None, true)?;
+        let codecs = [
+            properties.clone(),
+            properties
+                .clone()
+                .into_builder()
+                .set_compression(Compression::UNCOMPRESSED)
+                .build(),
+        ]
+        .map(Arc::new);
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let column = Arc::new(Schema::new(vec![field.clone()]));
+                let [valued, null] = &codecs;
+                Ok([
+                    column_writers(&column, valued)?,
+                    column_writers(&column, null)?,
+                ])
+            })
+            .collect::<Result<_, String>>()?;
+        add_encoded_arrow_schema_to_metadata(&schema, &mut properties);
+        Ok(Self {
+            file: file_writer(Vec::new(), &schema, Arc::new(properties))?,
+            schema,
+            columns,
+        })
     }
 
     pub(crate) fn write_row_group(&mut self, batch: &RecordBatch) -> Result<(), String> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        self.writer.write(batch).map_err(|_| "parquet_write")?;
-        self.writer.flush().map_err(|_| "parquet_flush".to_owned())
+        let mut row_group = self.file.next_row_group().map_err(|_| "parquet_write")?;
+        for ((field, values), [valued, null]) in self
+            .schema
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .zip(&self.columns)
+        {
+            let factory = if values.null_count() == values.len() {
+                null
+            } else {
+                valued
+            };
+            let mut writer = factory
+                .create_column_writers(0)
+                .ok()
+                .and_then(|mut writers| writers.pop())
+                .ok_or("parquet_writer")?;
+            for leaf in compute_leaves(field, values).map_err(|_| "parquet_write")? {
+                writer.write(&leaf).map_err(|_| "parquet_write")?;
+            }
+            writer
+                .close()
+                .and_then(|chunk| chunk.append_to_row_group(&mut row_group))
+                .map_err(|_| "parquet_flush")?;
+        }
+        row_group.close().map_err(|_| "parquet_flush")?;
+        Ok(())
     }
 
     pub(crate) fn append_metadata(&mut self, kv: KeyValue) {
-        self.writer.append_key_value_metadata(kv);
+        self.file.append_key_value_metadata(kv);
     }
 
     pub(crate) fn finish(self) -> Result<Vec<u8>, String> {
-        self.writer
-            .into_inner()
-            .map_err(|_| "parquet_finish".into())
+        self.file.into_inner().map_err(|_| "parquet_finish".into())
     }
+}
+
+fn file_writer<W: std::io::Write + Send>(
+    out: W,
+    schema: &SchemaRef,
+    properties: Arc<WriterProperties>,
+) -> Result<SerializedFileWriter<W>, String> {
+    let root = ArrowSchemaConverter::new()
+        .convert(schema)
+        .map_err(|_| "parquet_writer")?
+        .root_schema_ptr();
+    SerializedFileWriter::new(out, root, properties).map_err(|_| "parquet_writer".into())
+}
+
+/// Opens writers for a one-column `schema`, whose chunks fit the same column of a wider file.
+fn column_writers(
+    schema: &SchemaRef,
+    properties: &Arc<WriterProperties>,
+) -> Result<ArrowRowGroupWriterFactory, String> {
+    let template = file_writer(std::io::sink(), schema, properties.clone())?;
+    Ok(ArrowRowGroupWriterFactory::new(&template, schema.clone()))
 }
 
 fn writer_properties(
@@ -1749,6 +1830,50 @@ fn write_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    #[test]
+    fn summary_row_groups_open_no_codec_for_empty_columns() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("bundle", DataType::Utf8, true),
+            Field::new("count", DataType::Int64, true),
+        ]));
+        let batch = |count: Vec<Option<i64>>| {
+            let bundle: ArrayRef = Arc::new(StringArray::from(vec!["dims"; count.len()]));
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![bundle, Arc::new(Int64Array::from(count))],
+            )
+            .unwrap()
+        };
+        let batches = [batch(vec![None, None]), batch(vec![None, Some(7)])];
+        let metadata = vec![KeyValue::new("flp_summary".into(), "3".to_owned())];
+        let mut writer = SummaryBatchWriter::try_new(schema.clone(), metadata).unwrap();
+        for batch in &batches {
+            writer.write_row_group(batch).unwrap();
+        }
+        let file = bytes::Bytes::from(writer.finish().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let zstd = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
+        let codecs: Vec<Compression> = reader
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|group| group.columns().iter().map(|column| column.compression()))
+            .collect();
+        assert_eq!(codecs, [zstd, Compression::UNCOMPRESSED, zstd, zstd]);
+        assert_eq!(reader.schema().fields(), schema.fields());
+        let read: Vec<RecordBatch> = reader
+            .with_batch_size(2)
+            .build()
+            .unwrap()
+            .map(|batch| batch.unwrap())
+            .collect();
+        assert_eq!(
+            read.iter().map(RecordBatch::columns).collect::<Vec<_>>(),
+            batches.iter().map(RecordBatch::columns).collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn scoring_schema_hash_is_stable_across_type_aliases() {
