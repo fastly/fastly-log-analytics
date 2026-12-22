@@ -48,6 +48,69 @@ pub struct BundleReport {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCheck {
+    pub marker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_settle_at: Option<i64>,
+}
+
+struct OpenCheckCtx<'a> {
+    dataset: &'static str,
+    checks: &'a mut BTreeMap<i64, OpenCheck>,
+    marker: Option<String>,
+    rum_watermark_loaded: bool,
+}
+
+fn request_marker(watermark: Option<&crate::admin::Record>) -> Option<String> {
+    watermark?.value["run_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn rum_marker(watermark: Option<&crate::admin::Record>) -> Option<String> {
+    let value = &watermark?.value;
+    if let Some(seqs) = value
+        .get(crate::ingest::compaction::RUM_TABLE_SEQS_FIELD)
+        .and_then(serde_json::Value::as_object)
+    {
+        let canonical: BTreeMap<&str, &serde_json::Value> =
+            seqs.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        if !canonical.is_empty() {
+            if let Ok(encoded) = serde_json::to_string(&canonical) {
+                return Some(format!("seqs:{encoded}"));
+            }
+        }
+    }
+    value["run_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|id| format!("run:{id}"))
+}
+
+fn open_bundle_covered(state: &State, hour: i64, window_count: usize) -> usize {
+    state
+        .open_bundles
+        .get(&hour)
+        .and_then(|key| parse_name(key))
+        .filter(|name| name.kind == NameKind::Open && name.count <= window_count)
+        .map_or(0, |name| name.count)
+}
+
+fn next_open_settle_at(sorted_windows: &[&str], open_covered: usize) -> Option<i64> {
+    if sorted_windows.len().saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
+        return None;
+    }
+    let end_idx = open_covered + OPEN_BUNDLE_MIN - 1;
+    let mut max_end = i64::MIN;
+    for key in &sorted_windows[..=end_idx] {
+        let (_, end) = crate::ingest::catalog::file_bounds(key)?;
+        max_end = max_end.max(end);
+    }
+    Some(max_end)
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 pub(super) struct State {
     /// First hour (start, seconds) the forward pass has not bundled yet.
@@ -1498,11 +1561,22 @@ impl<R: Runtime> Ctx<'_, '_, R> {
 
     /// Pre-folds full batches of an open hour's windows into a resumable `partial=` without
     /// writing `hour_bundle=`, so closing the hour only has the final tail left to fold.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn open_hour<A: Fold>(
         &mut self,
         state: &mut State,
         hour: i64,
         settled: i64,
+    ) -> Result<Step, String> {
+        self.open_hour_with_check::<A>(state, hour, settled, None)
+    }
+
+    fn open_hour_with_check<A: Fold>(
+        &mut self,
+        state: &mut State,
+        hour: i64,
+        settled: i64,
+        mut check: Option<&mut OpenCheckCtx<'_>>,
     ) -> Result<Step, String> {
         let day = hour.div_euclid(DAY_S) * DAY_S;
         if let Some(hours) = self.present.get(&day) {
@@ -1517,12 +1591,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let Some(committed) = self.catalog_windows(state, hour, false)? else {
                 return Ok(Step::Pending);
             };
-            let open_covered = state
-                .open_bundles
-                .get(&hour)
-                .and_then(|key| parse_name(key))
-                .filter(|name| name.kind == NameKind::Open && name.count <= committed.len())
-                .map_or(0, |name| name.count);
+            let open_covered = open_bundle_covered(state, hour, committed.len());
             let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
             sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
             let foldable = sorted
@@ -1556,6 +1625,28 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             };
             (committed, partials, cached_partials)
         } else {
+            if let Some(check) = check.as_deref_mut() {
+                if !check.rum_watermark_loaded && check.dataset == RUM_TABLE {
+                    if !self.room(1) {
+                        return Ok(Step::Pending);
+                    }
+                    check.rum_watermark_loaded = true;
+                    let wm = self
+                        .store
+                        .runtime
+                        .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))?;
+                    check.marker = rum_marker(wm.as_ref());
+                }
+                if let Some(marker) = check.marker.as_deref() {
+                    if check.checks.get(&hour).is_some_and(|prev| {
+                        prev.marker == marker && prev.next_settle_at.is_none_or(|t| settled < t)
+                    }) {
+                        return Ok(Step::Done);
+                    }
+                }
+                // Drop any prior entry once we commit to re-listing so Pending/Err cannot leave it stale.
+                check.checks.remove(&hour);
+            }
             let Some(listed) = self.list_all(&folder, None)? else {
                 return Ok(Step::Pending);
             };
@@ -1570,14 +1661,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             (windows, partials, false)
         };
+        let window_keys = check
+            .as_ref()
+            .is_some_and(|c| c.marker.is_some())
+            .then(|| windows.clone());
         // Progress, not proof: a late window sorting inside the snapshot's coverage must not
         // send the snapshot back to zero, since readers check its exact coverage themselves.
-        let open_covered = state
-            .open_bundles
-            .get(&hour)
-            .and_then(|key| parse_name(key))
-            .filter(|name| name.kind == NameKind::Open && name.count <= windows.len())
-            .map_or(0, |name| name.count);
+        let open_covered = open_bundle_covered(state, hour, windows.len());
         let step = self.build::<A>(
             Job {
                 sources: windows,
@@ -1595,6 +1685,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 cached_partials,
             }),
         )?;
+        if let (Step::Done, Some(check), Some(keys)) = (&step, check, window_keys) {
+            if let Some(marker) = check.marker.clone() {
+                let open_covered_after = open_bundle_covered(state, hour, keys.len());
+                let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
+                sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+                let next_settle_at = next_open_settle_at(&sorted, open_covered_after);
+                check.checks.insert(
+                    hour,
+                    OpenCheck {
+                        marker,
+                        next_settle_at,
+                    },
+                );
+            }
+        }
         Ok(step)
     }
 
@@ -1763,6 +1868,7 @@ fn request_bundle<R: Runtime>(
         lead,
         watermark,
         Spec {
+            dataset: TABLE,
             windows: summary::summary_prefix(&scope, TABLE),
             bundles: bundle_prefix(&scope, TABLE),
             marker: "summary=",
@@ -1770,6 +1876,7 @@ fn request_bundle<R: Runtime>(
             catalog: true,
             caller: "cron:summary_bundle",
             idle_out,
+            open_checks: None,
         },
     )
 }
@@ -1784,9 +1891,19 @@ pub fn cmcd_summary_bundle<R: Runtime>(
     reserve: u32,
 ) -> Result<BundleReport, String> {
     let mut watermark = None;
-    cmcd_bundle(store, cdn_key, reserve, None, false, &mut watermark, None)
+    cmcd_bundle(
+        store,
+        cdn_key,
+        reserve,
+        None,
+        false,
+        &mut watermark,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmcd_bundle<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
@@ -1795,6 +1912,7 @@ fn cmcd_bundle<R: Runtime>(
     lead: bool,
     watermark: &mut Option<Option<crate::admin::Record>>,
     idle_out: Option<&mut Option<(Option<String>, State)>>,
+    open_checks: Option<&mut BTreeMap<i64, OpenCheck>>,
 ) -> Result<BundleReport, String> {
     // Its windows are listed from the bucket rather than a reset catalog head, so a bundle written
     // before Delete Data cleanup finishes could fold pre-reset windows and outlive the reset.
@@ -1810,6 +1928,7 @@ fn cmcd_bundle<R: Runtime>(
         lead,
         watermark,
         Spec {
+            dataset: CMCD_TABLE,
             windows: cmcd_summary::cmcd_summary_prefix(&scope, TABLE),
             bundles: bundle_prefix(&scope, CMCD_TABLE),
             marker: "window=",
@@ -1817,6 +1936,7 @@ fn cmcd_bundle<R: Runtime>(
             catalog: false,
             caller: "cron:summary_bundle",
             idle_out,
+            open_checks,
         },
     )
 }
@@ -1831,9 +1951,19 @@ pub fn rum_summary_bundle<R: Runtime>(
     reserve: u32,
 ) -> Result<BundleReport, String> {
     let mut watermark = None;
-    rum_bundle(store, cdn_key, reserve, None, false, &mut watermark, None)
+    rum_bundle(
+        store,
+        cdn_key,
+        reserve,
+        None,
+        false,
+        &mut watermark,
+        None,
+        None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rum_bundle<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
@@ -1842,6 +1972,7 @@ fn rum_bundle<R: Runtime>(
     lead: bool,
     watermark: &mut Option<Option<crate::admin::Record>>,
     idle_out: Option<&mut Option<(Option<String>, State)>>,
+    open_checks: Option<&mut BTreeMap<i64, OpenCheck>>,
 ) -> Result<BundleReport, String> {
     if store.service.data_reset.is_some() {
         return Ok(BundleReport::default());
@@ -1855,6 +1986,7 @@ fn rum_bundle<R: Runtime>(
         lead,
         watermark,
         Spec {
+            dataset: RUM_TABLE,
             windows: rum_summary::prefix(&scope),
             bundles: bundle_prefix(&scope, RUM_TABLE),
             marker: "summary=",
@@ -1862,6 +1994,7 @@ fn rum_bundle<R: Runtime>(
             catalog: false,
             caller: "cron:summary_bundle",
             idle_out,
+            open_checks,
         },
     )
 }
@@ -1922,6 +2055,8 @@ pub struct WorkerDatasetReports {
     pub cmcd: Option<Result<WorkerBundleReport, String>>,
     pub rum: Option<Result<WorkerBundleReport, String>>,
     pub cmcd_first: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub open_checks: BTreeMap<String, BTreeMap<i64, OpenCheck>>,
 }
 
 impl From<DatasetReports> for WorkerDatasetReports {
@@ -1931,6 +2066,7 @@ impl From<DatasetReports> for WorkerDatasetReports {
             cmcd: r.cmcd.map(|res| res.map(WorkerBundleReport::from)),
             rum: r.rum.map(|res| res.map(WorkerBundleReport::from)),
             cmcd_first: r.cmcd_first,
+            open_checks: BTreeMap::new(),
         }
     }
 }
@@ -1985,6 +2121,14 @@ pub(in crate::ingest) fn handle_authorized_worker<R: Runtime>(
         let wall = std::time::Duration::from_millis(ms).min(WALL_STOP);
         started.checked_sub(WALL_STOP - wall).unwrap_or(started)
     });
+    let mut open_checks: BTreeMap<String, BTreeMap<i64, OpenCheck>> = match body.get("open_checks")
+    {
+        Some(v) if !v.is_null() => match Deserialize::deserialize(v) {
+            Ok(checks) => checks,
+            Err(_) => return crate::http::Response::new(400, "Invalid open_checks").private(),
+        },
+        _ => BTreeMap::new(),
+    };
     let store = Store {
         runtime,
         service: &service,
@@ -1993,11 +2137,15 @@ pub(in crate::ingest) fn handle_authorized_worker<R: Runtime>(
         started: pass_started,
         vcpu_start: 0,
     };
-    match bundle_datasets(&store, &cdn_key, WORKER_CALL_RESERVE, 6) {
-        Ok(reports) => response(serde_json::json!({
-            "status": "ok",
-            "reports": WorkerDatasetReports::from(reports),
-        })),
+    match bundle_datasets_with_checks(&store, &cdn_key, WORKER_CALL_RESERVE, 6, &mut open_checks) {
+        Ok(reports) => {
+            let mut worker_reports = WorkerDatasetReports::from(reports);
+            worker_reports.open_checks = open_checks;
+            response(serde_json::json!({
+                "status": "ok",
+                "reports": worker_reports,
+            }))
+        }
         Err(error) => response(serde_json::json!({"status":"error","error":error})),
     }
 }
@@ -2056,6 +2204,27 @@ pub fn bundle_datasets<R: Runtime>(
     reserve: u32,
     min_calls: u32,
 ) -> Result<DatasetReports, String> {
+    bundle_datasets_inner(store, cdn_key, reserve, min_calls, None)
+}
+
+/// [`bundle_datasets`] with in-memory non-catalog open-hour check state carried across passes.
+pub fn bundle_datasets_with_checks<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    min_calls: u32,
+    open_checks: &mut BTreeMap<String, BTreeMap<i64, OpenCheck>>,
+) -> Result<DatasetReports, String> {
+    bundle_datasets_inner(store, cdn_key, reserve, min_calls, Some(open_checks))
+}
+
+fn bundle_datasets_inner<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    reserve: u32,
+    min_calls: u32,
+    mut open_checks: Option<&mut BTreeMap<String, BTreeMap<i64, OpenCheck>>>,
+) -> Result<DatasetReports, String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
         Request,
@@ -2076,6 +2245,14 @@ pub fn bundle_datasets<R: Runtime>(
     let reset = store.service.data_reset.is_some();
     let cmcd_enabled = !reset && store.service.cmcd_active();
     let rum_enabled = !reset && store.service.rum.enabled;
+    if let Some(map) = open_checks.as_deref_mut() {
+        if !cmcd_enabled {
+            map.remove(CMCD_TABLE);
+        }
+        if !rum_enabled {
+            map.remove(RUM_TABLE);
+        }
+    }
     let mut cmcd_record = if cmcd_enabled {
         Some(runtime.admin_get(CMCD_STATE_KEY)?)
     } else {
@@ -2191,6 +2368,9 @@ pub fn bundle_datasets<R: Runtime>(
             }
             Kind::Cmcd => {
                 let rec = cmcd_record.take();
+                let mut checks = open_checks
+                    .as_deref_mut()
+                    .map(|map| map.remove(CMCD_TABLE).unwrap_or_default());
                 let rep = cmcd_bundle(
                     store,
                     cdn_key,
@@ -2199,11 +2379,20 @@ pub fn bundle_datasets<R: Runtime>(
                     lead,
                     &mut watermark,
                     Some(&mut idle_state),
+                    checks.as_mut(),
                 );
+                if let (Some(map), Some(checks)) = (open_checks.as_deref_mut(), checks) {
+                    if !checks.is_empty() {
+                        map.insert(CMCD_TABLE.to_owned(), checks);
+                    }
+                }
                 (CMCD_STATE_KEY, rep)
             }
             Kind::Rum => {
                 let rec = rum_record.take();
+                let mut checks = open_checks
+                    .as_deref_mut()
+                    .map(|map| map.remove(RUM_TABLE).unwrap_or_default());
                 let rep = rum_bundle(
                     store,
                     cdn_key,
@@ -2212,7 +2401,13 @@ pub fn bundle_datasets<R: Runtime>(
                     lead,
                     &mut watermark,
                     Some(&mut idle_state),
+                    checks.as_mut(),
                 );
+                if let (Some(map), Some(checks)) = (open_checks.as_deref_mut(), checks) {
+                    if !checks.is_empty() {
+                        map.insert(RUM_TABLE.to_owned(), checks);
+                    }
+                }
                 (RUM_STATE_KEY, rep)
             }
         };
@@ -2274,6 +2469,7 @@ pub fn bundle_datasets<R: Runtime>(
 /// One dataset's bundling: where its windows and bundles live, how window files are named, its
 /// state key, and whether its windows are committed through the catalog.
 pub(super) struct Spec<'a> {
+    pub(super) dataset: &'static str,
     pub(super) windows: String,
     pub(super) bundles: String,
     pub(super) marker: &'static str,
@@ -2281,6 +2477,7 @@ pub(super) struct Spec<'a> {
     pub(super) catalog: bool,
     pub(super) caller: &'static str,
     pub(super) idle_out: Option<&'a mut Option<(Option<String>, State)>>,
+    pub(super) open_checks: Option<&'a mut BTreeMap<i64, OpenCheck>>,
 }
 
 /// `record` is the dataset's state when the caller already read it; a `lead` run that had work
@@ -2295,6 +2492,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
     spec: Spec<'_>,
 ) -> Result<BundleReport, String> {
     let idle_out = spec.idle_out;
+    let open_checks = spec.open_checks;
     let runtime = store.runtime;
     let started_with = runtime.admin_remaining_calls();
     let state_key = spec.state_key;
@@ -2412,6 +2610,21 @@ pub(super) fn run<R: Runtime, A: Fold>(
         fresh
     } else {
         watermark_cache.clone().flatten()
+    };
+    let mut open_check_ctx = match (spec.catalog, open_checks) {
+        (false, Some(checks)) if spec.dataset == CMCD_TABLE => Some(OpenCheckCtx {
+            dataset: spec.dataset,
+            checks,
+            marker: request_marker(watermark.as_ref()),
+            rum_watermark_loaded: true,
+        }),
+        (false, Some(checks)) if spec.dataset == RUM_TABLE => Some(OpenCheckCtx {
+            dataset: spec.dataset,
+            checks,
+            marker: None,
+            rum_watermark_loaded: false,
+        }),
+        _ => None,
     };
     let fetched_catalog = if spec.catalog {
         crate::ingest::catalog::head(
@@ -2553,7 +2766,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     ctx.report.more_pending = true;
                     return Ok(());
                 }
-                match ctx.open_hour::<A>(state, open, settled) {
+                match ctx.open_hour_with_check::<A>(state, open, settled, open_check_ctx.as_mut()) {
                     Ok(Step::Done) => {}
                     Ok(Step::Pending) => {
                         ctx.report.more_pending = true;
@@ -2711,6 +2924,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
     state
         .open_partials
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
+    if let Some(check) = open_check_ctx.as_mut() {
+        check.checks.retain(|h, _| *h >= next && *h <= now + HOUR_S);
+    }
     state
         .days
         .retain(|d, _| *d >= keep_from || dirty.contains(d));
@@ -2828,6 +3044,9 @@ mod tests {
 
     struct GateRt {
         objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        kv: RefCell<BTreeMap<String, crate::admin::Record>>,
+        kv_reads: RefCell<Vec<String>>,
+        folder_lists: Cell<u32>,
         partial_lists: Cell<u32>,
         remaining: Cell<u32>,
         vcpu: Cell<u64>,
@@ -2837,6 +3056,9 @@ mod tests {
         fn new(remaining: u32) -> Self {
             Self {
                 objects: RefCell::new(BTreeMap::new()),
+                kv: RefCell::new(BTreeMap::new()),
+                kv_reads: RefCell::new(Vec::new()),
+                folder_lists: Cell::new(0),
                 partial_lists: Cell::new(0),
                 remaining: Cell::new(remaining),
                 vcpu: Cell::new(0),
@@ -2900,12 +3122,19 @@ mod tests {
         fn admin_remaining_calls(&self) -> u32 {
             self.remaining.get()
         }
+        fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+            self.spend()?;
+            self.kv_reads.borrow_mut().push(key.to_owned());
+            Ok(self.kv.borrow().get(key).cloned())
+        }
         fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
             self.spend()?;
             if request.method == "GET" && request.query.contains("list-type=2") {
                 let prefix = query_param(request.query, "prefix").unwrap_or_default();
                 if prefix.contains("partial=") {
                     self.partial_lists.set(self.partial_lists.get() + 1);
+                } else {
+                    self.folder_lists.set(self.folder_lists.get() + 1);
                 }
                 let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
                 for (key, body) in self.objects.borrow().iter() {
@@ -3418,5 +3647,272 @@ mod tests {
         let cached = state.open_partials.get(&HOUR).unwrap();
         assert_eq!(cached.len(), 1);
         assert!(cached[0].contains("partial=c6-"));
+    }
+
+    #[test]
+    fn non_catalog_open_hour_skips_on_same_marker_and_relists_on_change_or_settle() {
+        let svc = test_service();
+        let rt = GateRt::new(64);
+        for i in 0..OPEN_BUNDLE_MIN as i64 {
+            rt.objects.borrow_mut().insert(win_key(i), b"w".to_vec());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = make_ctx(&store, 1, Head::default());
+        let mut state = State::default();
+        let mut checks = BTreeMap::new();
+        let mut check_ctx = OpenCheckCtx {
+            dataset: CMCD_TABLE,
+            checks: &mut checks,
+            marker: Some("run-1".into()),
+            rum_watermark_loaded: true,
+        };
+
+        // 6 windows ending at HOUR+60..=HOUR+360; index 0 + OPEN_BUNDLE_MIN - 1 = 5 ends at HOUR+360.
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 300, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 1);
+        assert_eq!(
+            check_ctx.checks.get(&HOUR),
+            Some(&OpenCheck {
+                marker: "run-1".into(),
+                next_settle_at: Some(HOUR + 360),
+            })
+        );
+
+        // Same marker and settled < next_settle_at skips LIST completely.
+        rt.remaining.set(64);
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 359, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 1);
+
+        // Same marker and settled == next_settle_at re-lists and builds open_bundle=c6.
+        rt.remaining.set(64);
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 360, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 2);
+        assert_eq!(open_bundle_covered(&state, HOUR, OPEN_BUNDLE_MIN), 6);
+        assert_eq!(
+            check_ctx.checks.get(&HOUR),
+            Some(&OpenCheck {
+                marker: "run-1".into(),
+                next_settle_at: None,
+            })
+        );
+
+        // Same marker and next_settle_at == None skips even when settled advances.
+        rt.remaining.set(64);
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 720, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 2);
+
+        // Marker change re-lists; with open_covered=6 and 12 windows, index 6 + 6 - 1 = 11 ends at HOUR+720.
+        for i in OPEN_BUNDLE_MIN as i64..(2 * OPEN_BUNDLE_MIN) as i64 {
+            rt.objects.borrow_mut().insert(win_key(i), b"w".to_vec());
+        }
+        check_ctx.marker = Some("run-2".into());
+        rt.remaining.set(64);
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 719, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 3);
+        assert_eq!(
+            check_ctx.checks.get(&HOUR),
+            Some(&OpenCheck {
+                marker: "run-2".into(),
+                next_settle_at: Some(HOUR + 720),
+            })
+        );
+
+        // Same marker below HOUR+720 skips, then settled == HOUR+720 re-lists and advances to c12.
+        rt.remaining.set(64);
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 719, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 3);
+
+        rt.remaining.set(64);
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 720, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 4);
+        assert_eq!(open_bundle_covered(&state, HOUR, 2 * OPEN_BUNDLE_MIN), 12);
+        assert!(rt.kv_reads.borrow().is_empty());
+
+        // Closing the hour unconditionally lists regardless of cached OpenCheck.
+        ctx.present.insert(DAY, BTreeSet::from([HOUR]));
+        rt.remaining.set(64);
+        let step = ctx.hour::<FakeFold>(&mut state, HOUR).unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 5);
+    }
+
+    #[test]
+    fn non_catalog_open_hour_rum_marker_pending_and_missing_watermark() {
+        let rum_wm_key = crate::ingest::watermark_key(crate::ingest::rum::STREAM);
+        let mut seqs_a = serde_json::Map::new();
+        seqs_a.insert("client_vitals".into(), serde_json::json!(2));
+        seqs_a.insert("client_errors".into(), serde_json::json!(5));
+        let mut seqs_b = serde_json::Map::new();
+        seqs_b.insert("client_errors".into(), serde_json::json!(5));
+        seqs_b.insert("client_vitals".into(), serde_json::json!(2));
+        let rec_a = crate::admin::Record {
+            generation: "1".into(),
+            value: serde_json::json!({
+                crate::ingest::compaction::RUM_TABLE_SEQS_FIELD: seqs_a,
+                "run_id": "r1",
+            }),
+        };
+        let rec_b = crate::admin::Record {
+            generation: "2".into(),
+            value: serde_json::json!({
+                crate::ingest::compaction::RUM_TABLE_SEQS_FIELD: seqs_b,
+                "run_id": "r2",
+            }),
+        };
+        assert_eq!(rum_marker(Some(&rec_a)), rum_marker(Some(&rec_b)));
+        let rec_legacy = crate::admin::Record {
+            generation: "3".into(),
+            value: serde_json::json!({ "run_id": "legacy-1" }),
+        };
+        assert_eq!(
+            rum_marker(Some(&rec_legacy)).as_deref(),
+            Some("run:legacy-1")
+        );
+        assert_eq!(
+            request_marker(Some(&rec_legacy)).as_deref(),
+            Some("legacy-1")
+        );
+        assert_eq!(
+            request_marker(Some(&crate::admin::Record {
+                generation: "4".into(),
+                value: serde_json::json!({ "run_id": "" }),
+            })),
+            None
+        );
+
+        let svc = test_service();
+        let rt = GateRt::new(64);
+        rt.objects.borrow_mut().insert(win_key(0), b"w".to_vec());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = make_ctx(&store, 1, Head::default());
+        let mut state = State::default();
+
+        // Missing ingest:rum:watermark reads KV once per pass, never skips, and never inserts.
+        let mut checks = BTreeMap::new();
+        let mut check_ctx = OpenCheckCtx {
+            dataset: RUM_TABLE,
+            checks: &mut checks,
+            marker: None,
+            rum_watermark_loaded: false,
+        };
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.kv_reads.borrow().as_slice(), &[rum_wm_key.clone()]);
+        assert_eq!(rt.folder_lists.get(), 1);
+        assert!(check_ctx.checks.is_empty());
+
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.kv_reads.borrow().len(), 1);
+        assert_eq!(rt.folder_lists.get(), 2);
+        assert!(check_ctx.checks.is_empty());
+
+        // Present rum_table_seqs caches on matching marker and re-lists on seq change.
+        rt.kv.borrow_mut().insert(rum_wm_key.clone(), rec_a);
+        let mut check_ctx = OpenCheckCtx {
+            dataset: RUM_TABLE,
+            checks: &mut checks,
+            marker: None,
+            rum_watermark_loaded: false,
+        };
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 3);
+        assert!(check_ctx.checks.contains_key(&HOUR));
+
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 3);
+
+        rt.kv.borrow_mut().insert(
+            rum_wm_key,
+            crate::admin::Record {
+                generation: "5".into(),
+                value: serde_json::json!({
+                    crate::ingest::compaction::RUM_TABLE_SEQS_FIELD: {
+                        "client_errors": 5,
+                        "client_vitals": 3,
+                    }
+                }),
+            },
+        );
+        let mut check_ctx = OpenCheckCtx {
+            dataset: RUM_TABLE,
+            checks: &mut checks,
+            marker: None,
+            rum_watermark_loaded: false,
+        };
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.folder_lists.get(), 4);
+
+        // Step::Pending clears any stale entry and does not record a new OpenCheck.
+        for i in 1..OPEN_BUNDLE_MIN as i64 {
+            rt.objects.borrow_mut().insert(win_key(i), b"w".to_vec());
+        }
+        checks.insert(
+            HOUR,
+            OpenCheck {
+                marker: "stale".into(),
+                next_settle_at: None,
+            },
+        );
+        rt.remaining.set(ctx.reserve + 3);
+        let mut check_ctx = OpenCheckCtx {
+            dataset: CMCD_TABLE,
+            checks: &mut checks,
+            marker: Some("run-pending".into()),
+            rum_watermark_loaded: true,
+        };
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 360, Some(&mut check_ctx))
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert!(check_ctx.checks.is_empty());
     }
 }

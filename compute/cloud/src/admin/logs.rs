@@ -1555,7 +1555,7 @@ fn pass_is_last(
     let left = crate::ingest::storage::WALL_STOP
         .saturating_sub(runtime.admin_elapsed(started))
         .saturating_sub(reserve);
-    passes >= limit.min(MAX_COMPACT_PASSES) || !enough(runtime, 2) || left < Duration::from_secs(9)
+    passes >= limit.min(MAX_COMPACT_PASSES) || !enough(runtime, 2) || left < MIN_COMPACT_PASS_WALL
 }
 
 /// Merges small request window files when the service's `compaction` setting asks for it,
@@ -2019,7 +2019,17 @@ fn bundle_stage<R: Runtime>(
     let before = runtime.admin_remaining_calls();
     // The datasets share the execution's calls and vCPU; `bundle_datasets` alternates which
     // goes first, so a backlog in one cannot hold the others back until it clears.
-    let reports = bundle::bundle_datasets(store, &cdn_key, reserve, MIN_BUNDLE_CALLS);
+    let mut open_checks = std::collections::BTreeMap::<
+        String,
+        std::collections::BTreeMap<i64, bundle::OpenCheck>,
+    >::new();
+    let reports = bundle::bundle_datasets_with_checks(
+        store,
+        &cdn_key,
+        reserve,
+        MIN_BUNDLE_CALLS,
+        &mut open_checks,
+    );
     let (request, cmcd, rum, cmcd_first) = match reports {
         Ok(r) => (
             r.request
@@ -2102,11 +2112,14 @@ fn bundle_stage<R: Runtime>(
                     break;
                 }
                 let wall = left.max(MIN_COMPACT_PASS_WALL);
-                let body = json!({
+                let mut body = json!({
                     "maintenance": "summary_bundle",
                     "service": store.service,
                     "wall_ms": wall.as_millis() as u64,
                 });
+                if !open_checks.is_empty() {
+                    body["open_checks"] = json!(&open_checks);
+                }
                 let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
                 let reply = runtime
                     .worker_dispatch(&requests, wall + COMPACT_REPLY_MARGIN)
@@ -2145,6 +2158,7 @@ fn bundle_stage<R: Runtime>(
                     }
                 };
                 passes += 1;
+                open_checks = next.open_checks;
                 let mut progressed = false;
                 if let Some(res) = next.request {
                     match res {
@@ -2420,6 +2434,7 @@ mod tests {
         }
         for value in [
             json!({"request": {"Err": "x"}, "cmcd": null, "rum": null, "cmcd_first": true}),
+            json!({"request": null, "cmcd": null, "rum": null, "cmcd_first": false, "open_checks": {"cmcd_summary": {"1800000000": {"marker": "r1", "next_settle_at": 1800000360}}}}),
             json!({"request": {"Ok": 1, "Err": 2}, "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": "Ok", "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": 7, "cmcd": null, "rum": null, "cmcd_first": true}),
@@ -3169,12 +3184,21 @@ mod tests {
     }
 
     #[test]
-    fn pass_chain_marks_last_true_when_remaining_wall_is_below_two_pass_threshold() {
+    fn pass_chain_aligns_last_with_min_compact_pass_wall() {
         let rt = TestRt::default();
-        let started = Instant::now() - (crate::ingest::storage::WALL_STOP - Duration::from_secs(7));
+        let below = Instant::now() - (crate::ingest::storage::WALL_STOP - Duration::from_secs(4));
         assert!(pass_is_last(
             &rt,
-            started,
+            below,
+            Duration::ZERO,
+            1,
+            MAX_COMPACT_PASSES
+        ));
+        let in_window =
+            Instant::now() - (crate::ingest::storage::WALL_STOP - Duration::from_secs(7));
+        assert!(!pass_is_last(
+            &rt,
+            in_window,
             Duration::ZERO,
             1,
             MAX_COMPACT_PASSES
@@ -3187,6 +3211,237 @@ mod tests {
             1,
             MAX_COMPACT_PASSES
         ));
+    }
+
+    #[test]
+    fn bundle_stage_threads_open_checks_across_chained_worker_passes() {
+        struct BundleRt {
+            base: TestRt,
+            remaining: std::cell::Cell<u32>,
+            win_key: String,
+            worker_bodies: RefCell<Vec<Value>>,
+            replies: RefCell<std::collections::VecDeque<Value>>,
+        }
+        impl BundleRt {
+            fn spend(&self) -> Result<(), String> {
+                let left = self
+                    .remaining
+                    .get()
+                    .checked_sub(1)
+                    .ok_or("backend_budget_exhausted")?;
+                self.remaining.set(left);
+                Ok(())
+            }
+        }
+        impl crate::setup::SetupStores for BundleRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for BundleRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(32)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.spend()?;
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.spend()?;
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.spend()?;
+                let prefix = crate::http::query_value(request.query, "prefix").unwrap_or_default();
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                if self.win_key.starts_with(&prefix) {
+                    xml.push_str(&format!(
+                        "<Contents><Key>{}</Key><Size>10</Size></Contents>",
+                        self.win_key
+                    ));
+                }
+                xml.push_str("</ListBucketResult>");
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: xml.into_bytes(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn worker_dispatch(
+                &self,
+                requests: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                self.worker_bodies.borrow_mut().push(requests[0].1.clone());
+                vec![Ok(self.replies.borrow_mut().pop_front().unwrap())]
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let hour = now - now.rem_euclid(3600);
+        let dt = time::OffsetDateTime::from_unix_timestamp(hour + 600).unwrap();
+        let raw_key = format!(
+            "raw/request/year={:04}/month={:02}/day={:02}/hour={:02}/minute={:02}/a.gz",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+        );
+        let win_key = crate::ingest::cmcd_summary::cmcd_summary_key(
+            &crate::ingest::cmcd_summary::cmcd_summary_prefix("", "request"),
+            hour,
+            hour + 60,
+            "r1",
+            1,
+        );
+        let hour_s = hour.to_string();
+        let expected_pass1 = json!({
+            "cmcd_summary": Value::Object(serde_json::Map::from_iter([(
+                hour_s.clone(),
+                json!({ "marker": "req-1" }),
+            )])),
+        });
+        let expected_pass2 = json!({
+            "cmcd_summary": Value::Object(serde_json::Map::from_iter([(
+                hour_s,
+                json!({ "marker": "req-2", "next_settle_at": hour + 900 }),
+            )])),
+        });
+        let reserve = bundle::STAGE_CALL_RESERVE.max(TAIL + 1);
+        let rt = BundleRt {
+            base: TestRt::default(),
+            remaining: std::cell::Cell::new(reserve + MIN_BUNDLE_CALLS),
+            win_key,
+            worker_bodies: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": null,
+                        "cmcd": {
+                            "hours": 1, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
+                            "more_pending": true, "backend_calls": 2,
+                        },
+                        "rum": null,
+                        "cmcd_first": true,
+                        "open_checks": expected_pass2.clone(),
+                    },
+                }),
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": null,
+                        "cmcd": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 1,
+                        },
+                        "rum": null,
+                        "cmcd_first": true,
+                    },
+                }),
+            ])),
+        };
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({ "key": raw_key, "run_id": "req-1" }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::CMCD_STATE_KEY.into(),
+            json!({
+                "led": 0,
+                "next_hour": hour,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "retire": {},
+            }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            json!({
+                "led": 100,
+                "next_hour": hour + 3600,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "retire": { "processed/summary_bundle/request/old.parquet": hour },
+            }),
+        );
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "cmcd": {"enabled": true},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc1", "t1");
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut metrics = Vec::new();
+        let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
+        assert_eq!(row.details.unwrap()["passes"], 3);
+        let bodies = rt.worker_bodies.borrow();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["open_checks"], expected_pass1);
+        assert_eq!(bodies[1]["open_checks"], expected_pass2);
     }
 
     #[test]
