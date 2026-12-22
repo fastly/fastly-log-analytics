@@ -2014,15 +2014,15 @@ class PostgresControlPlane:
             return tuple(_archive_from_row(row).manifest for row in rows)
 
     def archive_storage_summary(self, service_id: str) -> dict[str, int]:
-        """FOS footprint of a service's archive: live bytes and objects, and bytes expired in the last 30 days.
+        """FOS footprint of a service's archive: live bytes and objects, and expired bytes still billed.
 
-        Each non-expired manifest is three objects (artifact, manifest, commit marker). FOS bills a deleted object
-        for 30 days, so recently expired artifacts still count towards the bill.
+        Each non-expired manifest is three objects (artifact, manifest, commit marker). FOS bills every object
+        for at least 30 days from creation, so only expired artifacts younger than that are still billed.
         """
         _require_text(service_id, "service_id")
         with self.transaction(read_only=True) as connection:
             # Two disjoint branches avoid an OR on archive_expired_at so Postgres can execute pure
-            # Index Only Scans on high_scale_archive_manifests_expired_billing_idx.
+            # Index Only Scans on the live and expired billing indexes.
             row = connection.execute(
                 "SELECT "
                 "coalesce(sum(live_bytes), 0), "
@@ -2044,8 +2044,8 @@ class PostgresControlPlane:
                 "coalesce(sum(artifact_size), 0), "
                 "0::bigint "
                 "FROM high_scale_archive_manifests "
-                "WHERE service_id = %s AND state <> 'artifact_uploading' "
-                "AND archive_expired_at > statement_timestamp() - interval '30 days'"
+                "WHERE service_id = %s AND state <> 'artifact_uploading' AND archive_expired_at IS NOT NULL "
+                "AND created_at > statement_timestamp() - interval '30 days'"
                 ") AS arc_summary",
                 (service_id, service_id),
             ).fetchone()

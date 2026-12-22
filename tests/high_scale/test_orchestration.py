@@ -4009,28 +4009,28 @@ def test_expirable_archive_manifests_selects_only_old_source_deleted_rows_of_ret
             connection.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
 
 
-def test_archive_storage_summary_separates_live_recently_expired_and_old_expired_bytes() -> None:
+def test_archive_storage_summary_counts_expired_bytes_only_while_their_30_day_minimum_runs() -> None:
     control = PostgresControlPlane()
     control.create_schema()
     sid = "svc-archive-summary"
 
-    def insert(manifest_id, state, size, expired_days_ago=None, domain="request"):
+    def insert(manifest_id, state, size, age_days=0, expired_days_ago=None, domain="request"):
         with control.transaction() as connection:
             connection.execute(
                 "INSERT INTO high_scale_archive_manifests (manifest_id, service_id, domain, source_key, source_checksum, "
                 "source_size, artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
                 "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
-                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, archive_expired_at) VALUES "
+                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, created_at, archive_expired_at) VALUES "
                 "(%s, %s, %s, %s, 'c', 1, %s, 'c', %s, 1, 1, 'd', 'v', 'v', clock_timestamp(), clock_timestamp(), "
-                "clock_timestamp(), clock_timestamp(), 0, 1, %s, "
+                "clock_timestamp(), clock_timestamp(), 0, 1, %s, clock_timestamp() - make_interval(days => %s::int), "
                 "CASE WHEN %s::int IS NULL THEN NULL ELSE clock_timestamp() - make_interval(days => %s::int) END)",
-                (manifest_id, sid, domain, f"raw/{manifest_id}", f"s3://a/{manifest_id}.parquet", size, state, expired_days_ago, expired_days_ago),
+                (manifest_id, sid, domain, f"raw/{manifest_id}", f"s3://a/{manifest_id}.parquet", size, state, age_days, expired_days_ago, expired_days_ago),
             )
 
     try:
         insert("live", "source_deleted", 100)
-        insert("recent", "source_deleted", 200, expired_days_ago=1)
-        insert("old", "source_deleted", 400, expired_days_ago=40)
+        insert("expired-young", "source_deleted", 200, age_days=10, expired_days_ago=1)
+        insert("expired-old", "source_deleted", 400, age_days=45, expired_days_ago=1)
         insert("uploading", "artifact_uploading", 800)
         insert("vitals", "source_deleted", 30, domain="rum_vitals")
         insert("errors", "source_deleted", 20, domain="rum_errors")

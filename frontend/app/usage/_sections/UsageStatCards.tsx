@@ -394,8 +394,8 @@ export function UsageStatCards({
               </TooltipTrigger>
               <TooltipContent side="top" className="max-w-[280px] text-xs">
                 Objects deleted early: raw logs after ingest, data files compaction (or High-Scale&apos;s cloud
-                copy) replaced, and data the retention job expired in the last 30 days. Fastly Object Storage
-                bills every object for a minimum of 30 days.
+                copy) replaced, and data the retention job expired before it was 30 days old. Fastly Object
+                Storage bills every object for a minimum of 30 days.
               </TooltipContent>
             </Tooltip>
           </TooltipProvider>

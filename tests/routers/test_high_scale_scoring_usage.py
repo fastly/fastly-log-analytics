@@ -168,7 +168,7 @@ def test_archive_storage_summary_filters_to_live_and_30d_expired():
     select_sql = [s for s in executed_sql if "FROM high_scale_archive_manifests" in s][0]
     assert "UNION ALL" in select_sql
     assert "archive_expired_at IS NULL" in select_sql
-    assert "archive_expired_at > statement_timestamp() - interval '30 days'" in select_sql
+    assert "created_at > statement_timestamp() - interval '30 days'" in select_sql
     assert " OR " not in select_sql
 
 
