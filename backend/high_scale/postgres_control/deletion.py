@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -394,6 +395,8 @@ class HighScaleDeletionSweeper:
 
     # A sweep runs once a minute across all workers, and a busy service lands more than one page of objects in that time.
     SWEEP_BUDGET_SECONDS = 20.0
+    # Most of a batch's time is waiting on storage to prove its archive is there.
+    SWEEP_THREADS = 4
 
     def __init__(
         self,
@@ -475,17 +478,28 @@ class HighScaleDeletionSweeper:
             manifest_id = getattr(source, "archive_manifest_id", None)
             if manifest_id:
                 manifest_to_keys.setdefault(manifest_id, []).append(source.object_key)
-        deleted = skipped = 0
-        kept: dict[str, list[str]] = {}
-        for manifest_id, keys in manifest_to_keys.items():
+
+        def _delete(manifest_id: str, keys: list[str]) -> tuple[int, str | None]:
             record = self._control.archive_manifest(manifest_id)
             try:
                 deleted_keys = self._controller.delete_manifest_sources(
                     record.manifest, current_owner_epoch=record.owner_epoch, source_keys=keys, now=now
                 )
-                deleted += len(deleted_keys)
-                skipped += len(keys) - len(deleted_keys)
             except ValueError as exc:
-                skipped += len(keys)
-                kept.setdefault(str(exc), []).extend(keys)
+                return 0, str(exc)
+            return len(deleted_keys), None
+
+        deleted = skipped = 0
+        kept: dict[str, list[str]] = {}
+        with ThreadPoolExecutor(max_workers=self.SWEEP_THREADS, thread_name_prefix="hs-raw-delete") as pool:
+            pending = [
+                (keys, pool.submit(contextvars.copy_context().run, _delete, manifest_id, keys))
+                for manifest_id, keys in manifest_to_keys.items()
+            ]
+            for keys, future in pending:
+                count, reason = future.result()
+                deleted += count
+                skipped += len(keys) - count
+                if reason is not None:
+                    kept.setdefault(reason, []).extend(keys)
         return DeletionSweepResult(deleted, skipped), kept

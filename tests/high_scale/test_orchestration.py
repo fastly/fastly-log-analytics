@@ -2956,16 +2956,23 @@ def test_sweeper_deletes_eligible_sources_and_skips_ineligible_ones() -> None:
         manifests={"first": _ManifestRecord(first, 3), "second": _ManifestRecord(second, 3)},
     )
     controller = MagicMock()
-    controller.delete_manifest_sources.side_effect = [
-        ["raw/1.gz"],
-        ValueError("source deletion grace period has not elapsed"),
-    ]
+
+    def _delete(manifest, *, source_keys, **_):
+        if manifest is second:
+            raise ValueError("source deletion grace period has not elapsed")
+        return source_keys
+
+    controller.delete_manifest_sources.side_effect = _delete
     result = HighScaleDeletionSweeper(control=control, controller=controller).sweep(service_id="svc", now=now)
     assert result == DeletionSweepResult(deleted=1, skipped=1)
-    assert controller.delete_manifest_sources.call_args_list == [
-        call(first, current_owner_epoch=3, source_keys=["raw/1.gz"], now=now),
-        call(second, current_owner_epoch=3, source_keys=["raw/2.gz"], now=now),
-    ]
+    assert controller.delete_manifest_sources.call_count == 2
+    controller.delete_manifest_sources.assert_has_calls(
+        [
+            call(first, current_owner_epoch=3, source_keys=["raw/1.gz"], now=now),
+            call(second, current_owner_epoch=3, source_keys=["raw/2.gz"], now=now),
+        ],
+        any_order=True,
+    )
     assert control.kept == [("svc", ["raw/2.gz"], "source deletion grace period has not elapsed")]
 
 
