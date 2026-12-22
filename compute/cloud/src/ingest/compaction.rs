@@ -235,7 +235,30 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
         return crate::http::Response::new(400, "Invalid service").private();
     }
     let configured = service.compaction.target_bytes();
+    let maintenance = body["maintenance"].as_str();
+    let rum_tables = if maintenance == Some("rum_compact") {
+        if let Some(tables_value) = body.get("tables") {
+            match parse_rum_tables(tables_value) {
+                Some(tables) => Some(tables),
+                None => return crate::http::Response::new(400, "Invalid table").private(),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let Some(target) = worker_target_bytes(configured) else {
+        if let Some(tables) = rum_tables {
+            let batch = BatchReport {
+                reports: tables
+                    .into_iter()
+                    .map(|table| TableReport::ok(table, Report::default()))
+                    .collect(),
+                ..BatchReport::default()
+            };
+            return batch_response(&batch, response);
+        }
         return response(serde_json::json!({"status":"ok","report":Report::default()}));
     };
     let day_target = worker_day_target_bytes(configured).unwrap_or(MAX_DAY_COMPACT_BYTES);
@@ -246,16 +269,6 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
         Ok(Some(key)) if !key.is_empty() => key,
         _ => return response(serde_json::json!({"status":"error","error":"cdn_key_unavailable"})),
     };
-    let dataset = match body["maintenance"].as_str() {
-        Some("rum_compact") => match body["table"].as_str().and_then(Dataset::rum) {
-            Some(dataset) => dataset,
-            None => return crate::http::Response::new(400, "Invalid table").private(),
-        },
-        _ => Dataset::Request,
-    };
-    if let Some(usage) = runtime.usage_agg() {
-        usage.set_caller(dataset.caller());
-    }
     // A chained pass stops within the maintenance stage's remaining `wall_ms`: the storage helpers
     // stop at `WALL_STOP` after `started`, so backdating it shortens (never extends) the pass.
     let wall_stop = super::storage::WALL_STOP;
@@ -277,9 +290,59 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
         pass: pass as u32,
         last: body["last"].as_bool().unwrap_or(true),
     });
+    if let Some(tables) = rum_tables {
+        if let Some(usage) = runtime.usage_agg() {
+            usage.set_caller(Dataset::Rum(tables[0]).caller());
+        }
+        return match compact_rum_batch(&store, &cdn_key, target, day_target, 1, turn, &tables) {
+            Ok(batch) => batch_response(&batch, response),
+            Err(error) => response(serde_json::json!({"status":"error","error":error})),
+        };
+    }
+    let dataset = match maintenance {
+        Some("rum_compact") => match body["table"].as_str().and_then(Dataset::rum) {
+            Some(dataset) => dataset,
+            None => return crate::http::Response::new(400, "Invalid table").private(),
+        },
+        _ => Dataset::Request,
+    };
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller(dataset.caller());
+    }
     match compact_pass_inner(&store, &cdn_key, target, day_target, 1, turn, dataset) {
         Ok(report) => response(serde_json::json!({"status":"ok","report":report})),
         Err(error) => response(serde_json::json!({"status":"error","error":error})),
+    }
+}
+
+fn parse_rum_tables(value: &Value) -> Option<Vec<&'static str>> {
+    let entries = value.as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut tables = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.as_str()?;
+        let Some(Dataset::Rum(canonical)) = Dataset::rum(name) else {
+            return None;
+        };
+        if !tables.contains(&canonical) {
+            tables.push(canonical);
+        }
+    }
+    Some(tables)
+}
+
+fn batch_response(
+    batch: &BatchReport,
+    response: impl FnOnce(Value) -> crate::http::Response,
+) -> crate::http::Response {
+    match serde_json::to_value(batch) {
+        Ok(mut value) => {
+            value["status"] = "ok".into();
+            response(value)
+        }
+        Err(error) => response(serde_json::json!({"status":"error","error":error.to_string()})),
     }
 }
 
@@ -326,6 +389,46 @@ pub struct Report {
     pub sources_skipped: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_check_at: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct TableReport {
+    pub table: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl TableReport {
+    pub fn ok(table: &str, report: Report) -> Self {
+        Self {
+            table: table.to_owned(),
+            status: "ok".into(),
+            report: Some(report),
+            error: None,
+        }
+    }
+
+    fn err(table: &str, error: String) -> Self {
+        Self {
+            table: table.to_owned(),
+            status: "error".into(),
+            report: None,
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct BatchReport {
+    pub reports: Vec<TableReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_tables: Vec<String>,
+    pub more_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,6 +648,8 @@ struct Run<'s, 'a, R: Runtime> {
     rum_watermark_gen: Option<String>,
     /// RUM: initial `ingest:rum:watermark` record reused by `RumPublication::read_with_watermark`.
     rum_watermark: Option<Option<crate::admin::Record>>,
+    /// RUM: cached `RumPublication::uncommitted()` reused across hours and batched tables.
+    rum_uncommitted: Option<Option<String>>,
     /// RUM: earliest hour pushed into closing with >= 2 compacts during this pass.
     rum_revisit_hour: Option<i64>,
     /// Request: `ingest:watermark` catalog generation read at the start of this pass.
@@ -659,6 +764,163 @@ pub fn compact_pass<R: Runtime>(
     )
 }
 
+struct RumBatchContext {
+    token: String,
+    watermark: Option<crate::admin::Record>,
+    uncommitted: Option<Option<String>>,
+}
+
+fn execution_limit_stop<R: Runtime>(
+    store: &Store<'_, R>,
+    tail: u32,
+    calls: u32,
+) -> Option<&'static str> {
+    if store.runtime.admin_remaining_calls() < tail + COMMIT_RESERVE + calls {
+        Some("call_budget")
+    } else if !store.within_wall() {
+        Some("wall_limit")
+    } else if store.vcpu_ms() >= VCPU_STOP_MS {
+        Some("vcpu_limit")
+    } else if store
+        .runtime
+        .heap_mib()
+        .is_some_and(|heap| heap >= HEAP_STOP_MIB)
+        || store
+            .runtime
+            .linear_memory_high_water_bytes()
+            .is_some_and(|bytes| bytes >= LINEAR_MEMORY_STOP_BYTES)
+    {
+        Some("heap_limit")
+    } else {
+        None
+    }
+}
+
+fn is_execution_resource_stop(stopped: Option<&str>) -> bool {
+    matches!(
+        stopped,
+        Some("call_budget" | "wall_limit" | "vcpu_limit" | "heap_limit")
+    )
+}
+
+/// Runs multiple due RUM tables inside one worker execution, sharing the execution's token,
+/// `ingest:rum:watermark` read, cached `RumPublication::uncommitted()`, and `VCPU_STOP_MS` budget.
+/// Stops cleanly between tables whenever remaining calls, wall time, vCPU, or memory cannot
+/// safely admit the next table, returning unattempted tables in `remaining_tables`.
+pub fn compact_rum_batch<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    target: u64,
+    day_target: u64,
+    tail: u32,
+    turn: Option<Turn<'_>>,
+    tables: &[&str],
+) -> Result<BatchReport, String> {
+    if tables.is_empty() {
+        return Err("compact_dataset_invalid".into());
+    }
+    let mut canonical = Vec::with_capacity(tables.len());
+    for table in tables {
+        let Some(Dataset::Rum(name)) = Dataset::rum(table) else {
+            return Err("compact_dataset_invalid".into());
+        };
+        if !canonical.contains(&name) {
+            canonical.push(name);
+        }
+    }
+    let mut batch = BatchReport {
+        reports: Vec::with_capacity(canonical.len()),
+        ..BatchReport::default()
+    };
+    if store.service.data_reset.is_some() {
+        batch.reports = canonical
+            .into_iter()
+            .map(|table| {
+                TableReport::ok(
+                    table,
+                    Report {
+                        stopped: Some("data_reset".into()),
+                        ..Report::default()
+                    },
+                )
+            })
+            .collect();
+        return Ok(batch);
+    }
+    let runtime = store.runtime;
+    let token = runtime
+        .secret(&store.service.fastly_token_ref)?
+        .filter(|token| !token.is_empty())
+        .ok_or("fastly_token_missing")?;
+    let watermark = runtime.admin_get(&watermark_key(super::rum::STREAM))?;
+    // All tables in this batch share a single VCPU_STOP_MS budget captured after startup reads.
+    let batch_store = Store {
+        runtime,
+        service: store.service,
+        access_key: store.access_key.clone(),
+        secret_key: store.secret_key.clone(),
+        started: store.started,
+        vcpu_start: runtime.vcpu_ms(),
+    };
+    let mut ctx = RumBatchContext {
+        token,
+        watermark,
+        uncommitted: None,
+    };
+    for (i, table) in canonical.iter().enumerate() {
+        let wall_left =
+            super::storage::WALL_STOP.saturating_sub(runtime.admin_elapsed(batch_store.started));
+        let stop = if i > 0 && wall_left < std::time::Duration::from_secs(HANDOFF_MIN_WALL_S) {
+            Some("wall_limit")
+        } else {
+            execution_limit_stop(&batch_store, tail, 4)
+        };
+        if let Some(stop) = stop {
+            batch.remaining_tables = canonical[i..].iter().map(|t| (*t).to_owned()).collect();
+            batch.more_pending = true;
+            batch.stopped = Some(stop.into());
+            break;
+        }
+        let turn_id = turn.map(|t| format!("{}:{table}", t.id));
+        let table_turn = turn.zip(turn_id.as_deref()).map(|(t, id)| Turn {
+            id,
+            pass: t.pass,
+            last: t.last,
+        });
+        match compact_dataset_pass(
+            &batch_store,
+            cdn_key,
+            target,
+            day_target,
+            tail,
+            table_turn,
+            Dataset::Rum(table),
+            Some(&mut ctx),
+        ) {
+            Ok(report) => {
+                let resource_stop = is_execution_resource_stop(report.stopped.as_deref())
+                    .then(|| report.stopped.clone())
+                    .flatten();
+                batch.more_pending |= report.more_pending;
+                batch.reports.push(TableReport::ok(table, report));
+                if let Some(stop) = resource_stop {
+                    if i + 1 < canonical.len() {
+                        batch.remaining_tables =
+                            canonical[i + 1..].iter().map(|t| (*t).to_owned()).collect();
+                        batch.more_pending = true;
+                        batch.stopped = Some(stop);
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                batch.reports.push(TableReport::err(table, error));
+            }
+        }
+    }
+    Ok(batch)
+}
+
 fn compact_pass_inner<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
@@ -667,6 +929,22 @@ fn compact_pass_inner<R: Runtime>(
     tail: u32,
     turn: Option<Turn<'_>>,
     dataset: Dataset,
+) -> Result<Report, String> {
+    compact_dataset_pass(
+        store, cdn_key, target, day_target, tail, turn, dataset, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_dataset_pass<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    target: u64,
+    day_target: u64,
+    tail: u32,
+    turn: Option<Turn<'_>>,
+    dataset: Dataset,
+    rum_ctx: Option<&mut RumBatchContext>,
 ) -> Result<Report, String> {
     let runtime = store.runtime;
     let now = runtime.now();
@@ -684,10 +962,13 @@ fn compact_pass_inner<R: Runtime>(
             });
         }
     }
-    let token = runtime
-        .secret(&store.service.fastly_token_ref)?
-        .filter(|token| !token.is_empty())
-        .ok_or("fastly_token_missing")?;
+    let token = match rum_ctx.as_deref() {
+        Some(ctx) => ctx.token.clone(),
+        None => runtime
+            .secret(&store.service.fastly_token_ref)?
+            .filter(|token| !token.is_empty())
+            .ok_or("fastly_token_missing")?,
+    };
     let state_key = dataset.state_key();
     let mut initial = read_state(runtime, state_key, &token);
     if initial.as_ref().is_err_and(|e| e == STALE_CONFIRMATION) {
@@ -704,8 +985,11 @@ fn compact_pass_inner<R: Runtime>(
         }
     }
     let (record, state) = initial?;
-    let (mut watermark, rum_watermark, rum_watermark_gen) = if let Dataset::Rum(table) = dataset {
-        let wm = runtime.admin_get(&watermark_key(super::rum::STREAM))?;
+    let (watermark, rum_watermark, rum_watermark_gen) = if let Dataset::Rum(table) = dataset {
+        let wm = match rum_ctx.as_deref() {
+            Some(ctx) => ctx.watermark.clone(),
+            None => runtime.admin_get(&watermark_key(super::rum::STREAM))?,
+        };
         let marker = rum_table_marker(table, wm.as_ref());
         (None, Some(wm), marker)
     } else {
@@ -722,14 +1006,20 @@ fn compact_pass_inner<R: Runtime>(
         .as_ref()
         .map(|h| h.days.keys().copied().collect())
         .unwrap_or_default();
+    let vcpu_start = if rum_ctx.is_some() {
+        store.vcpu_start
+    } else {
+        runtime.vcpu_ms()
+    };
     let store = &Store {
         runtime,
         service: store.service,
         access_key: store.access_key.clone(),
         secret_key: store.secret_key.clone(),
         started: store.started,
-        vcpu_start: runtime.vcpu_ms(),
+        vcpu_start,
     };
+    let rum_uncommitted = rum_ctx.as_deref().and_then(|ctx| ctx.uncommitted.clone());
     let mut run = Run {
         store,
         cdn_key,
@@ -751,6 +1041,7 @@ fn compact_pass_inner<R: Runtime>(
         restore_vcpu: 0,
         rum_watermark_gen,
         rum_watermark,
+        rum_uncommitted,
         rum_revisit_hour: None,
         watermark_gen,
         watermark_days,
@@ -758,6 +1049,36 @@ fn compact_pass_inner<R: Runtime>(
         lease_held: false,
         lease_secs: if turn.is_some() { 35 } else { 70 },
     };
+    let result = execute_compact_run(
+        &mut run,
+        watermark,
+        watermark_head.as_ref(),
+        watermark_gen,
+        watermark_compaction_due,
+        turn,
+        rum,
+    );
+    if let Some(ctx) = rum_ctx {
+        if ctx.uncommitted.is_none() {
+            ctx.uncommitted = run.rum_uncommitted.take();
+        }
+    }
+    result
+}
+
+fn execute_compact_run<R: Runtime>(
+    run: &mut Run<'_, '_, R>,
+    mut watermark: Option<crate::admin::Record>,
+    watermark_head: Option<&super::catalog::Head>,
+    watermark_gen: Option<u64>,
+    watermark_compaction_due: Option<bool>,
+    turn: Option<Turn<'_>>,
+    rum: bool,
+) -> Result<Report, String> {
+    let store = run.store;
+    let runtime = store.runtime;
+    let now = run.now;
+    let tail = run.tail;
     // Only the final state write sets a handoff, so a stale read can't show one meant for this
     // pass: an earlier pass's handoff names an earlier pass.
     let handed = run.state.lease_until > now
@@ -767,12 +1088,12 @@ fn compact_pass_inner<R: Runtime>(
     if run.state.lease_until > now && !handed {
         run.report.more_pending = true;
         run.report.stopped = Some("lease_held".into());
-        return Ok(run.report);
+        return Ok(std::mem::take(&mut run.report));
     }
     if let Some(stop) = run.limit_stop(4) {
         run.report.more_pending = true;
         run.report.stopped = Some(stop.into());
-        return Ok(run.report);
+        return Ok(std::mem::take(&mut run.report));
     }
     if rum
         && !handed
@@ -782,23 +1103,23 @@ fn compact_pass_inner<R: Runtime>(
         && run.state.queue.is_empty()
         && !run.rum_scan_due()
     {
-        return Ok(run.report);
+        return Ok(std::mem::take(&mut run.report));
     }
     run.lease_held = handed;
     if handed {
         run.state.handoff = None;
     } else if rum {
         match run.ensure_lease() {
-            Err(error) if error == LEASE_ABORT => return Ok(run.report),
+            Err(error) if error == LEASE_ABORT => return Ok(std::mem::take(&mut run.report)),
             result => result?,
         }
     }
-    if let (false, Some(head)) = (rum, watermark_head.as_ref()) {
+    if let (false, Some(head)) = (rum, watermark_head) {
         run.recover_last_compaction(head);
     }
     if run.state.upload.is_some() {
         match run.ensure_lease() {
-            Err(error) if error == LEASE_ABORT => return Ok(run.report),
+            Err(error) if error == LEASE_ABORT => return Ok(std::mem::take(&mut run.report)),
             result => result?,
         }
         if let Some(upload) = run.state.upload.take() {
@@ -810,12 +1131,12 @@ fn compact_pass_inner<R: Runtime>(
         }
     }
     match run.drain() {
-        Err(error) if error == LEASE_ABORT => return Ok(run.report),
+        Err(error) if error == LEASE_ABORT => return Ok(std::mem::take(&mut run.report)),
         result => result?,
     }
     if !rum && run.state.state_epoch < STATE_EPOCH {
         match run.ensure_lease() {
-            Err(error) if error == LEASE_ABORT => return Ok(run.report),
+            Err(error) if error == LEASE_ABORT => return Ok(std::mem::take(&mut run.report)),
             result => result?,
         }
         if run.state.state_epoch == 0 && run.state.clean_target == Some(MAX_COMPACT_BYTES) {
@@ -857,7 +1178,7 @@ fn compact_pass_inner<R: Runtime>(
         })
     };
     match scanned {
-        Err(error) if error == LEASE_ABORT => return Ok(run.report),
+        Err(error) if error == LEASE_ABORT => return Ok(std::mem::take(&mut run.report)),
         Err(error) if error == STATE_LAG => {
             // Nothing this pass merged is published yet; the next pass resumes the landed job.
             run.report.compacts = 0;
@@ -865,7 +1186,7 @@ fn compact_pass_inner<R: Runtime>(
             run.report.rows = 0;
             run.report.more_pending = true;
             run.report.stopped = Some("state_lag".into());
-            return Ok(run.report);
+            return Ok(std::mem::take(&mut run.report));
         }
         result => result?,
     }
@@ -974,7 +1295,7 @@ fn compact_pass_inner<R: Runtime>(
                     run.report.rows = 0;
                     run.report.more_pending = true;
                     run.report.stopped = Some("watermark_conflict".into());
-                    return Ok(run.report);
+                    return Ok(std::mem::take(&mut run.report));
                 }
                 Err(error) => return Err(error),
             };
@@ -1196,12 +1517,12 @@ fn compact_pass_inner<R: Runtime>(
             Err(error) if !run.lease_held && error == "compact_state_conflict" => {
                 run.report.more_pending = true;
                 run.report.stopped = Some("lease_conflict".into());
-                run.report.lease_generation = run.generation;
+                run.report.lease_generation = run.generation.clone();
             }
             result => result?,
         }
     }
-    Ok(run.report)
+    Ok(std::mem::take(&mut run.report))
 }
 
 fn without_written_ms(mut value: Value) -> Value {
@@ -2205,7 +2526,6 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.changed = true;
             }
         }
-        let mut uncommitted: Option<Option<String>> = None;
         loop {
             if let Some(stop) = self.limit_stop(4) {
                 self.report.more_pending = true;
@@ -2249,7 +2569,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             };
             let first = hours.keys().next().copied();
             for (hour, objects) in hours {
-                if !self.rum_hour(hour, &objects, &mut uncommitted, &mut pending)? {
+                if !self.rum_hour(hour, &objects, &mut pending)? {
                     let resume_hour = self.rum_revisit_hour.map_or(hour, |rh| rh.min(hour));
                     if Some(resume_hour) != first {
                         self.state.list_after =
@@ -2287,7 +2607,6 @@ impl<R: Runtime> Run<'_, '_, R> {
         &mut self,
         hour: i64,
         objects: &[Object],
-        uncommitted: &mut Option<Option<String>>,
         pending: &mut Vec<Queued>,
     ) -> Result<bool, String> {
         let (valid, uncovered) = compact::covering(objects);
@@ -2343,17 +2662,15 @@ impl<R: Runtime> Run<'_, '_, R> {
                     self.note_rum_recheck(at.saturating_add(MIN_AGE_S));
                     continue;
                 }
-                let plan = match uncommitted {
-                    Some(plan) => plan.as_deref(),
-                    None => {
-                        let loaded = super::RumPublication::read_with_watermark(
-                            self.store,
-                            self.rum_watermark.take(),
-                        )?
-                        .uncommitted();
-                        uncommitted.insert(loaded).as_deref()
-                    }
-                };
+                if self.rum_uncommitted.is_none() {
+                    let loaded = super::RumPublication::read_with_watermark(
+                        self.store,
+                        self.rum_watermark.take(),
+                    )?
+                    .uncommitted();
+                    self.rum_uncommitted = Some(loaded);
+                }
+                let plan = self.rum_uncommitted.as_ref().and_then(Option::as_deref);
                 if super::uncommitted_rum_output(&object.key, plan) {
                     self.note_rum_recheck(self.now.saturating_add(RUM_CHECK_S));
                     continue;
@@ -5430,6 +5747,7 @@ mod tests {
             restore_vcpu: 0,
             rum_watermark_gen: None,
             rum_watermark: None,
+            rum_uncommitted: None,
             rum_revisit_hour: None,
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
@@ -5485,6 +5803,7 @@ mod tests {
             restore_vcpu: 0,
             rum_watermark_gen: None,
             rum_watermark: None,
+            rum_uncommitted: None,
             rum_revisit_hour: None,
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
@@ -5535,6 +5854,7 @@ mod tests {
             restore_vcpu: 0,
             rum_watermark_gen: None,
             rum_watermark: None,
+            rum_uncommitted: None,
             rum_revisit_hour: None,
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
@@ -5856,5 +6176,655 @@ mod tests {
         assert_eq!(rt.watermark_cas_calls.get(), 0);
         assert_eq!(rt.compact_state_cas_calls.get(), 1);
         assert_eq!(rt.kv.borrow()[WATERMARK_KEY], (1, wm_value));
+    }
+
+    struct RumBatchTestRt {
+        base: TestRt,
+        rum_wm_gets: Cell<u32>,
+        remaining_calls: Cell<u32>,
+        vcpu_ms: Cell<u64>,
+        elapsed_secs: Cell<u64>,
+        stale_fresh_key: RefCell<Option<String>>,
+        error_fresh_key: RefCell<Option<String>>,
+        call_drop_on_cas_key: RefCell<Option<(String, u32)>>,
+        vcpu_bump_on_cas_key: RefCell<Option<(String, u64)>>,
+        elapsed_bump_on_cas_key: RefCell<Option<(String, u64)>>,
+        heap_bump_on_cas_key: RefCell<Option<(String, u32)>>,
+        linear_bump_on_cas_key: RefCell<Option<(String, u64)>>,
+        secret_reads: Cell<u32>,
+    }
+
+    impl RumBatchTestRt {
+        fn new(now: u64) -> Self {
+            Self {
+                base: TestRt::new(now),
+                rum_wm_gets: Cell::new(0),
+                remaining_calls: Cell::new(32),
+                vcpu_ms: Cell::new(55),
+                elapsed_secs: Cell::new(0),
+                stale_fresh_key: RefCell::new(None),
+                error_fresh_key: RefCell::new(None),
+                call_drop_on_cas_key: RefCell::new(None),
+                vcpu_bump_on_cas_key: RefCell::new(None),
+                elapsed_bump_on_cas_key: RefCell::new(None),
+                heap_bump_on_cas_key: RefCell::new(None),
+                linear_bump_on_cas_key: RefCell::new(None),
+                secret_reads: Cell::new(0),
+            }
+        }
+    }
+
+    impl crate::setup::SetupStores for RumBatchTestRt {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.base.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.base.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.base.state_linked()
+        }
+    }
+
+    impl Runtime for RumBatchTestRt {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.base.config(k)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.secret_reads.set(self.secret_reads.get() + 1);
+            match name {
+                "ak" => Ok(Some("ak".into())),
+                "sk" => Ok(Some("sk".into())),
+                _ => self.base.secret(name),
+            }
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.base.random()
+        }
+        fn now(&self) -> u64 {
+            self.base.now()
+        }
+        fn checks(&self, live: bool) -> Result<Value, String> {
+            self.base.checks(live)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.base.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.base.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.base.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+            if key == watermark_key(super::super::rum::STREAM) {
+                self.rum_wm_gets.set(self.rum_wm_gets.get() + 1);
+            }
+            self.base.admin_get(key)
+        }
+        fn admin_get_fresh(
+            &self,
+            key: &str,
+            token: &str,
+        ) -> Result<Option<crate::admin::Record>, String> {
+            if self.stale_fresh_key.borrow().as_deref() == Some(key) {
+                return Err(STALE_CONFIRMATION.into());
+            }
+            if self.error_fresh_key.borrow().as_deref() == Some(key) {
+                return Err("state_read_boom".into());
+            }
+            self.base.admin_get_fresh(key, token)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            let res = self.base.admin_cas(key, generation, value);
+            if let Some((target, calls)) = self.call_drop_on_cas_key.borrow().as_ref() {
+                if key == target {
+                    self.remaining_calls.set(*calls);
+                }
+            }
+            if let Some((target, vcpu)) = self.vcpu_bump_on_cas_key.borrow().as_ref() {
+                if key == target {
+                    self.vcpu_ms.set(*vcpu);
+                }
+            }
+            if let Some((target, elapsed)) = self.elapsed_bump_on_cas_key.borrow().as_ref() {
+                if key == target {
+                    self.elapsed_secs.set(*elapsed);
+                }
+            }
+            if let Some((target, heap)) = self.heap_bump_on_cas_key.borrow().as_ref() {
+                if key == target {
+                    self.base.heap_mib.set(Some(*heap));
+                }
+            }
+            if let Some((target, bytes)) = self.linear_bump_on_cas_key.borrow().as_ref() {
+                if key == target {
+                    self.base.linear_memory_high_water_bytes.set(Some(*bytes));
+                }
+            }
+            res
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining_calls.get()
+        }
+        fn admin_wait(&self, _: u64) {}
+        fn vcpu_ms(&self) -> u64 {
+            self.vcpu_ms.get()
+        }
+        fn admin_elapsed(&self, _: std::time::Instant) -> std::time::Duration {
+            std::time::Duration::from_secs(self.elapsed_secs.get())
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            self.base.heap_mib()
+        }
+        fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+            self.base.linear_memory_high_water_bytes()
+        }
+        fn admin_fos(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<crate::admin::FosResponse, String> {
+            self.base.admin_fos(request)
+        }
+        fn admin_cdn_get(
+            &self,
+            service_id: &str,
+            key: &str,
+            cdn_key: &str,
+            max_bytes: usize,
+            timeout: std::time::Duration,
+        ) -> Result<crate::admin::FosResponse, String> {
+            self.base
+                .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+        }
+        fn admin_fos_etag(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
+            self.base.admin_fos_etag(request)
+        }
+    }
+
+    fn seed_rum_hour_pair(rt: &RumBatchTestRt, svc: &crate::admin::Service, hour: i64) {
+        let body = test_parquet_bytes(2);
+        for table in RUM_TABLES {
+            let root = Dataset::Rum(table).root(svc);
+            let w0 = super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2);
+            let w1 = super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2);
+            rt.base.fos.borrow_mut().insert(w0, body.clone());
+            rt.base.fos.borrow_mut().insert(w1, body.clone());
+        }
+    }
+
+    #[test]
+    fn rum_batch_compacts_multiple_tables_and_reuses_shared_reads() {
+        let now = 1_700_000_000u64;
+        let hour = (now as i64) - (now as i64).rem_euclid(3600) - 7200;
+        let svc = test_service();
+        let rt = RumBatchTestRt::new(now);
+        seed_rum_hour_pair(&rt, &svc, hour);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let batch = compact_rum_batch(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            Some(Turn {
+                id: "r1",
+                pass: 1,
+                last: true,
+            }),
+            &RUM_TABLES,
+        )
+        .unwrap();
+        assert!(batch.remaining_tables.is_empty());
+        assert_eq!(batch.stopped, None);
+        assert_eq!(batch.reports.len(), 2);
+        for (entry, table) in batch.reports.iter().zip(RUM_TABLES) {
+            assert_eq!(entry.table, table);
+            assert_eq!(entry.status, "ok", "{table}: {:?}", entry.error);
+            let report = entry.report.as_ref().unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.compacts, 1);
+            assert_eq!(report.created_files.len(), 1);
+            assert!(report.created_files[0]
+                .key
+                .starts_with(&Dataset::Rum(table).root(&svc)));
+            assert!(rt
+                .base
+                .kv
+                .borrow()
+                .contains_key(Dataset::Rum(table).state_key()));
+        }
+        assert_eq!(
+            rt.rum_wm_gets.get(),
+            1,
+            "batched RUM pass must read ingest:rum:watermark once (saves 1 KV B)"
+        );
+        assert_eq!(
+            rt.base.fresh_plan_gets.get(),
+            1,
+            "batched RUM pass must reuse RumPublication plan read (saves 1 KV B)"
+        );
+        assert_eq!(
+            rt.base.fresh_wm_gets.get(),
+            1,
+            "batched RUM pass must reuse RumPublication watermark read (saves 1 KV B)"
+        );
+
+        let make_req = |payload: Value| crate::http::Request {
+            method: "POST".into(),
+            path: super::super::worker::PATH.into(),
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&payload).unwrap(),
+        };
+        let invalid_req = make_req(serde_json::json!({
+            "maintenance": "rum_compact",
+            "service": svc,
+            "tables": [],
+        }));
+        assert_eq!(
+            handle_authorized_worker(&rt, &invalid_req, std::time::Instant::now()).status,
+            400
+        );
+
+        let bad_name_req = make_req(serde_json::json!({
+            "maintenance": "rum_compact",
+            "service": svc,
+            "tables": ["client_errors", "not_a_table"],
+        }));
+        assert_eq!(
+            handle_authorized_worker(&rt, &bad_name_req, std::time::Instant::now()).status,
+            400
+        );
+
+        // Single-table wire schema stays backward-compatible.
+        let single_req = make_req(serde_json::json!({
+            "maintenance": "rum_compact",
+            "service": svc,
+            "table": super::super::rum::ERRORS,
+        }));
+        let single_resp = handle_authorized_worker(&rt, &single_req, std::time::Instant::now());
+        assert_eq!(single_resp.status, 200);
+        let single_json: Value = serde_json::from_slice(&single_resp.body).unwrap();
+        assert_eq!(single_json["status"], "ok");
+        assert!(single_json.get("report").is_some());
+        assert!(single_json.get("reports").is_none());
+
+        // Multi-table wire schema returns per-table reports with deduplicated table names.
+        let multi_req = make_req(serde_json::json!({
+            "maintenance": "rum_compact",
+            "service": svc,
+            "tables": [
+                super::super::rum::ERRORS,
+                super::super::rum::VITALS,
+                super::super::rum::ERRORS,
+            ],
+        }));
+        let multi_resp = handle_authorized_worker(&rt, &multi_req, std::time::Instant::now());
+        assert_eq!(multi_resp.status, 200);
+        let multi_json: Value = serde_json::from_slice(&multi_resp.body).unwrap();
+        assert_eq!(multi_json["status"], "ok");
+        assert_eq!(multi_json["reports"].as_array().unwrap().len(), 2);
+        assert!(multi_json.get("report").is_none());
+    }
+
+    #[test]
+    fn rum_batch_stops_between_tables_on_budget_vcpu_wall_or_heap() {
+        let now = 1_700_000_000u64;
+        let svc = test_service();
+        fn make_store<'a>(
+            rt: &'a RumBatchTestRt,
+            svc: &'a crate::admin::Service,
+        ) -> Store<'a, RumBatchTestRt> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: std::time::Instant::now(),
+                vcpu_start: 0,
+            }
+        }
+
+        // Below tail(1) + COMMIT_RESERVE(10) + 4 = 15 before even table 1.
+        let rt = RumBatchTestRt::new(now);
+        rt.remaining_calls.set(14);
+        let batch = compact_rum_batch(
+            &make_store(&rt, &svc),
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            None,
+            &RUM_TABLES,
+        )
+        .unwrap();
+        assert!(batch.reports.is_empty());
+        assert_eq!(batch.remaining_tables, RUM_TABLES);
+        assert!(batch.more_pending);
+        assert_eq!(batch.stopped.as_deref(), Some("call_budget"));
+
+        let err_key = Dataset::Rum(super::super::rum::ERRORS)
+            .state_key()
+            .to_owned();
+        type Arm = (&'static str, Box<dyn Fn(&RumBatchTestRt)>);
+        let cases: Vec<Arm> = vec![
+            (
+                "call_budget",
+                Box::new({
+                    let err_key = err_key.clone();
+                    move |rt| {
+                        *rt.call_drop_on_cas_key.borrow_mut() = Some((err_key.clone(), 14));
+                    }
+                }),
+            ),
+            (
+                "vcpu_limit",
+                Box::new({
+                    let err_key = err_key.clone();
+                    move |rt| {
+                        // Startup was 55 ms; 55 + VCPU_STOP_MS proves vcpu_start isn't reset.
+                        *rt.vcpu_bump_on_cas_key.borrow_mut() =
+                            Some((err_key.clone(), 55 + VCPU_STOP_MS));
+                    }
+                }),
+            ),
+            (
+                "wall_limit",
+                Box::new({
+                    let err_key = err_key.clone();
+                    move |rt| {
+                        let elapsed =
+                            super::super::storage::WALL_STOP.as_secs() - HANDOFF_MIN_WALL_S + 1;
+                        *rt.elapsed_bump_on_cas_key.borrow_mut() = Some((err_key.clone(), elapsed));
+                    }
+                }),
+            ),
+            (
+                "heap_limit",
+                Box::new({
+                    let err_key = err_key.clone();
+                    move |rt| {
+                        *rt.heap_bump_on_cas_key.borrow_mut() =
+                            Some((err_key.clone(), HEAP_STOP_MIB));
+                    }
+                }),
+            ),
+            (
+                "heap_limit",
+                Box::new(move |rt| {
+                    *rt.linear_bump_on_cas_key.borrow_mut() =
+                        Some((err_key.clone(), LINEAR_MEMORY_STOP_BYTES));
+                }),
+            ),
+        ];
+
+        for (expected_stop, arm) in cases {
+            let rt = RumBatchTestRt::new(now);
+            arm(&rt);
+            let batch = compact_rum_batch(
+                &make_store(&rt, &svc),
+                "ck",
+                MAX_COMPACT_BYTES,
+                MAX_DAY_COMPACT_BYTES,
+                1,
+                None,
+                &RUM_TABLES,
+            )
+            .unwrap();
+            assert_eq!(batch.reports.len(), 1, "expected stop on {expected_stop}");
+            assert_eq!(batch.reports[0].table, super::super::rum::ERRORS);
+            assert_eq!(
+                batch.remaining_tables,
+                vec![super::super::rum::VITALS.to_owned()],
+                "expected stop on {expected_stop}"
+            );
+            assert!(batch.more_pending, "expected stop on {expected_stop}");
+            assert_eq!(batch.stopped.as_deref(), Some(expected_stop));
+            assert!(
+                !rt.base
+                    .kv
+                    .borrow()
+                    .contains_key(Dataset::Rum(super::super::rum::VITALS).state_key()),
+                "table 2 must not be started after {expected_stop}"
+            );
+        }
+    }
+
+    #[test]
+    fn rum_batch_isolates_per_table_errors_state_lag_and_leases() {
+        let now = 1_700_000_000u64;
+        let hour = (now as i64) - (now as i64).rem_euclid(3600) - 7200;
+        let svc = test_service();
+        let err_key = Dataset::Rum(super::super::rum::ERRORS).state_key();
+        let vit_key = Dataset::Rum(super::super::rum::VITALS).state_key();
+
+        // state_lag on table 1 does not block table 2.
+        let rt = RumBatchTestRt::new(now);
+        seed_rum_hour_pair(&rt, &svc, hour);
+        *rt.stale_fresh_key.borrow_mut() = Some(err_key.into());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let batch = compact_rum_batch(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            None,
+            &RUM_TABLES,
+        )
+        .unwrap();
+        assert!(batch.remaining_tables.is_empty());
+        assert!(batch.more_pending);
+        assert_eq!(batch.reports.len(), 2);
+        assert_eq!(
+            batch.reports[0].report.as_ref().unwrap().stopped.as_deref(),
+            Some("state_lag")
+        );
+        assert_eq!(batch.reports[1].status, "ok");
+        assert_eq!(batch.reports[1].report.as_ref().unwrap().compacts, 1);
+
+        // Hard error on table 1 does not swallow table 2's success.
+        let rt = RumBatchTestRt::new(now);
+        seed_rum_hour_pair(&rt, &svc, hour);
+        *rt.error_fresh_key.borrow_mut() = Some(err_key.into());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let batch = compact_rum_batch(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            None,
+            &RUM_TABLES,
+        )
+        .unwrap();
+        assert_eq!(batch.reports[0].status, "error");
+        assert_eq!(batch.reports[0].error.as_deref(), Some("state_read_boom"));
+        assert_eq!(batch.reports[1].status, "ok");
+        assert_eq!(batch.reports[1].report.as_ref().unwrap().compacts, 1);
+
+        // Active lease on table 1 does not block table 2.
+        let rt = RumBatchTestRt::new(now);
+        seed_rum_hour_pair(&rt, &svc, hour);
+        rt.base.kv.borrow_mut().insert(
+            err_key.into(),
+            (
+                1,
+                serde_json::json!({"lease_until": now + 60, "lease_id": "other"}),
+            ),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let batch = compact_rum_batch(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            None,
+            &RUM_TABLES,
+        )
+        .unwrap();
+        assert_eq!(
+            batch.reports[0].report.as_ref().unwrap().stopped.as_deref(),
+            Some("lease_held")
+        );
+        assert_eq!(batch.reports[1].status, "ok");
+        assert_eq!(batch.reports[1].report.as_ref().unwrap().compacts, 1);
+        assert!(rt.base.kv.borrow().contains_key(vit_key));
+    }
+
+    #[test]
+    fn rum_batch_handoff_matches_single_table_next_pass() {
+        let now = 1_700_000_000u64;
+        let hour = (now as i64) - (now as i64).rem_euclid(3600) - 7200;
+        let svc = test_service();
+        let rt = RumBatchTestRt::new(now);
+        seed_rum_hour_pair(&rt, &svc, hour);
+        let err_key = Dataset::Rum(super::super::rum::ERRORS)
+            .state_key()
+            .to_owned();
+        *rt.vcpu_bump_on_cas_key.borrow_mut() = Some((err_key.clone(), 55 + VCPU_STOP_MS));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let batch = compact_rum_batch(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            Some(Turn {
+                id: "r1",
+                pass: 1,
+                last: false,
+            }),
+            &RUM_TABLES,
+        )
+        .unwrap();
+        let err_report = batch.reports[0].report.as_ref().unwrap();
+        assert!(err_report.more_pending);
+        assert_eq!(err_report.stopped.as_deref(), Some("vcpu_limit"));
+        assert_eq!(
+            batch.remaining_tables,
+            vec![super::super::rum::VITALS.to_owned()]
+        );
+        let handoff = rt.base.kv.borrow()[err_key.as_str()].1["handoff"]
+            .as_str()
+            .map(str::to_owned);
+        assert_eq!(
+            handoff.as_deref(),
+            Some("r1:client_errors:2"),
+            "batch handoff must match the single-table turn id format"
+        );
+        *rt.vcpu_bump_on_cas_key.borrow_mut() = None;
+        rt.vcpu_ms.set(55);
+        let cas_before = rt.base.cas_calls.get();
+        let follow = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            1,
+            Some(Turn {
+                id: "r1:client_errors",
+                pass: 2,
+                last: true,
+            }),
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert!(follow.errors.is_empty());
+        assert_eq!(
+            rt.base.cas_calls.get() - cas_before,
+            1,
+            "handed-off pass must skip writing a fresh lease CAS"
+        );
+    }
+
+    #[test]
+    fn rum_batch_respects_data_reset_with_zero_kv_reads() {
+        let now = 1_700_000_000u64;
+        let mut svc = test_service();
+        svc.data_reset = Some(
+            serde_json::from_value(serde_json::json!({
+                "job_id": "rst1",
+                "reset_at": now,
+                "phase": "fencing",
+                "started_at": now,
+                "actor": "admin",
+            }))
+            .unwrap(),
+        );
+        let rt = RumBatchTestRt::new(now);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let batch = compact_rum_batch(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            1,
+            None,
+            &RUM_TABLES,
+        )
+        .unwrap();
+        assert!(!batch.more_pending);
+        assert_eq!(batch.reports.len(), 2);
+        for entry in &batch.reports {
+            assert_eq!(
+                entry.report.as_ref().unwrap().stopped.as_deref(),
+                Some("data_reset")
+            );
+        }
+        assert_eq!(rt.rum_wm_gets.get(), 0);
+        assert_eq!(rt.base.fresh_plan_gets.get(), 0);
+        assert_eq!(rt.base.fresh_wm_gets.get(), 0);
+        assert_eq!(rt.secret_reads.get(), 0);
     }
 }
