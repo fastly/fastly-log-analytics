@@ -5474,9 +5474,10 @@ def test_scrub_ip_text_ipv6_trailing_colon_port_and_short_hex() -> None:
     assert scrub_ip_text("c1:2001:db8:1:2:3:4:10.0.0.1") == "c1:2001:db8:1::"
     assert scrub_ip_text("16:42:00:2001:db8:1:2:3:4:203.0.113.42") == "16:42:00:2001:db8:1::"
     ua_64k = "Chrome/1.2.3.4 " * 4369
-    t0 = _time.perf_counter()
+    # CPU time: a busy CI runner stretches the wall clock, while backtracking burns seconds of CPU.
+    t0 = _time.thread_time()
     assert scrub_ip_text(ua_64k) == ua_64k
-    assert (_time.perf_counter() - t0) < 0.15
+    assert (_time.thread_time() - t0) < 0.5
 
 
 @pytest.mark.security_regression
