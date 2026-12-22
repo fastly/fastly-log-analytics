@@ -154,7 +154,7 @@ def test_cmcd_aggregates_compute_clamps_bucket_seconds_and_pad() -> None:
     assert len(res["startup_ts"]) == 8640
 
 
-def test_security_request_model_and_bundle_get_enforce_bucket_seconds() -> None:
+def test_security_request_model_clamps_and_bundle_get_rejects_a_zero_bucket() -> None:
     assert SecurityAggregatesRequest(bucket_seconds=0).bucket_seconds == 1
     assert SecurityAggregatesRequest(bucket_seconds=99999).bucket_seconds == 14400
 
@@ -167,10 +167,7 @@ def test_security_request_model_and_bundle_get_enforce_bucket_seconds() -> None:
         analyst_session=None,
     )
     with TestClient(app) as client:
-        r_low = client.get("/api/security/bundle?bucket_seconds=0")
-        r_high = client.get("/api/security/bundle?bucket_seconds=14401")
-    assert r_low.status_code == 422
-    assert r_high.status_code == 422
+        assert client.get("/api/security/bundle?bucket_seconds=0").status_code == 422
 
 
 def test_high_scale_security_aggregates_clamps_bucket_seconds() -> None:

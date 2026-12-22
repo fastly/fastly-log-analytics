@@ -81,7 +81,7 @@ def security_bundle_get(
     end_time: str | None = None,
     range_token: str | None = None,
     anchor: str | None = None,
-    bucket_seconds: int = Query(default=300, ge=1, le=14400),
+    bucket_seconds: int = Query(default=300, ge=1),  # the request model clamps the top end, as for POST
     sections: list[SecuritySectionName] | None = Query(default=None),
     ctx: RequestContext = Depends(build_request_context),
 ):

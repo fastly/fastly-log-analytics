@@ -1769,7 +1769,6 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "maximum": 14400,
               "minimum": 1,
               "default": 300,
               "title": "Bucket Seconds"

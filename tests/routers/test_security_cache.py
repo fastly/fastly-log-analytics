@@ -56,6 +56,18 @@ def test_security_bundle_get_forwards_sections_and_sets_cache_control(monkeypatc
     assert captured["expanded_sections"] == frozenset({"wellknown_bots", "tls_fingerprints", "fingerprint_coverage"})
 
 
+def test_security_bundle_get_clamps_a_day_bucket_like_post(monkeypatch):
+    """The 30 day view asks for 86400; rejecting it failed the whole page."""
+    asked: list[int] = []
+    monkeypatch.setattr(security, "require_high_scale", lambda _ctx: SimpleNamespace(service_id="svc-a"))
+    monkeypatch.setattr(security, "hs_aggregates", lambda _svc, req, *_a, **_k: asked.append(req.bucket_seconds) or {})
+
+    client = _make_client()
+    assert client.get("/api/security/bundle?bucket_seconds=86400&sections=ipv6_adoption").status_code == 200
+    assert client.post("/api/security/bundle", json={"bucket_seconds": 86400}).status_code == 200
+    assert asked == [14400, 14400]
+
+
 def test_security_threat_intel_sets_cache_control(monkeypatch):
     monkeypatch.setattr(security, "require_high_scale", lambda _ctx: SimpleNamespace(service_id="svc-a"))
     monkeypatch.setattr(security, "hs_threat_intel", lambda _svc, _s, _e: {"data": []})
