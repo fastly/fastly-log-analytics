@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **High-Scale `/usage` accounting** — Fastly's log-object uploads now count as Class A operations, "Log Lines Ingested" counts raw log lines (a RUM beacon line once) instead of expanded rows, and RUM operations count beacon requests with one Class A operation per log object instead of one per page view. The cost estimator batches RUM beacons into log objects the same way. A cold-start restore keeps raw and archive objects' original write times, so it no longer bills them again as new. "Deleted (Still Billed)" counts retention-expired archive objects only while their 30-day minimum is running.
+- **High-Scale `/usage` accounting** — ClickHouse queries, Fastly API calls and other non-storage requests are no longer counted as Object Storage Class B operations, and admin raw-file downloads are counted exactly once. Fastly's log-object uploads now count as Class A operations, "Log Lines Ingested" counts raw log lines (a RUM beacon line once) instead of expanded rows, and RUM operations count beacon requests with one Class A operation per log object instead of one per page view. The cost estimator batches RUM beacons into log objects the same way. A cold-start restore keeps raw and archive objects' original write times, so it no longer bills them again as new. "Deleted (Still Billed)" counts retention-expired archive objects only while their 30-day minimum is running.
 
 ## [3.0.0-rc2] - 2026-12-15
 

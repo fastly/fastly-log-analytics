@@ -420,15 +420,8 @@ def test_record_call_stores_bytes():
             "download",
             2048,
         ),
-        (
-            {"service": "Fastly API", "method": "GET", "path": "/api/services", "time_ms": 8.0, "status": "OK"},
-            None,
-            "B",
-            "GET",
-            None,
-        ),
     ],
-    ids=["fos_put_object_class_a", "cdn_download_class_cdn", "non_fos_fastly_api_class_b"],
+    ids=["fos_put_object_class_a", "cdn_download_class_cdn"],
 )
 @patch("backend.config.is_usage_logging_enabled", return_value=True)
 def test_log_usage_calls_single_call_classification(

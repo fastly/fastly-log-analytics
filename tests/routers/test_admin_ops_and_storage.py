@@ -589,13 +589,9 @@ def test_download_file_from_local_cache_fos_and_cdn(client, override_source, tmp
         fake_body.iter_chunks.return_value = [b"fos-data"]
         fake_fos = MagicMock()
         fake_fos.get_object.return_value = {"Body": fake_body, "ContentType": "text/plain", "ContentLength": 8}
-        with (
-            patch("backend.core.fos_client._get_fos_client", return_value=fake_fos),
-            patch("backend.utils.telemetry.record_call") as mock_record,
-        ):
+        with patch("backend.core.fos_client._get_fos_client", return_value=fake_fos):
             resp_fos = client.get("/api/download?key=raw_prefix/file.log")
             assert resp_fos.status_code == 200 and b"".join(resp_fos.iter_bytes()) == b"fos-data"
-            mock_record.assert_called_once()
             fake_body.close.assert_called_once()
 
         override_source["cdn_url"], override_source["cdn_secret"] = "https://mycdn.global.ssl.fastly.net", "secret123"
@@ -2461,6 +2457,51 @@ def test_download_file_streams_from_fos_when_no_cdn(client, test_service_source)
     assert 'filename="file.log"' in resp.headers.get("content-disposition", "")
     assert "no-store" in resp.headers.get("cache-control", "")
     fake_s3.get_object.assert_called_once_with(Bucket="test-bucket", Key="raw/file.log")
+
+
+@pytest.mark.parametrize("via_cdn", [False, True], ids=["native_fos", "cdn_stream"])
+def test_download_file_is_metered_exactly_once(client, test_service_source, via_cdn):
+    import boto3
+    from moto import mock_aws
+
+    from backend.core.metadata import usage_log as usage_log_db
+    from backend.utils import telemetry
+    from backend.utils.telemetry import fos_metering
+
+    service_id = test_service_source["service_id"]
+    usage_log_db.clear_usage_log(service_id)
+    source = {**test_service_source, "name": service_id, "bucket": "test-bucket"}
+    if via_cdn:
+        source |= {"cdn_url": "https://cdn.global.ssl.fastly.net", "cdn_secret": "secret123"}
+    app.dependency_overrides[get_source] = lambda: source
+
+    telemetry._reset_for_tests()
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+        s3.create_bucket(Bucket="test-bucket")
+        s3.put_object(Bucket="test-bucket", Key="raw/file.log", Body=b"helloworld")
+        fos_metering.install_fos_metering(s3, service_id=service_id, service="FOS")
+        cdn_response = MagicMock()
+        cdn_response.headers = {"Content-Length": "10", "X-Cache": "HIT"}
+        cdn_response.read = MagicMock(side_effect=[b"helloworld", b""])
+        with (
+            patch("backend.config.is_usage_logging_enabled", return_value=True),
+            patch("backend.utils.telemetry.metrics._load_service_source", return_value=source),
+            patch("backend.core.fos_client._cache_dir", return_value="/nonexistent"),
+            patch("backend.core.fos_client._get_fos_client", return_value=s3),
+            patch("urllib.request.urlopen", return_value=cdn_response),
+        ):
+            resp = client.get("/api/download", headers=SVC_HEADERS, params={"key": "raw/file.log"})
+            telemetry._flush_log_writes_for_tests()
+    telemetry._reset_for_tests()
+
+    assert resp.content == b"helloworld"
+    rows = usage_log_db.get_con(service_id).execute(
+        "SELECT operation_class, operation_type FROM usage_log WHERE service_id = ?", (service_id,)
+    )
+    assert [(r["operation_class"], r["operation_type"]) for r in rows.fetchall()] == [
+        ("CDN", "GET") if via_cdn else ("B", "GET")
+    ]
 
 
 def test_download_file_502s_when_fos_raises(client, test_service_source):

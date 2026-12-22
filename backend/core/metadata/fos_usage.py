@@ -172,6 +172,9 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
         op_type = (c.get("method") or "").upper()
         details = c.get("details") or ""
         svc = c.get("service", "FOS")
+        if svc not in ("FOS", "CDN"):
+            # Request tracking also records ClickHouse, Fastly API and registry calls; none are billed operations.
+            continue
 
         # Fastly Object Storage S3 API billing classification:
         # https://www.fastly.com/documentation/guides/platform/object-storage/working-with-object-storage/#using-the-s3-compatible-api
@@ -181,14 +184,10 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
         normalized_op = op_type.replace("_", "")
         if svc == "CDN":
             op_class = "CDN"
-        elif svc == "FOS":
+        else:
             op_class = (
                 "B" if normalized_op in ("GET", "HEAD", "GETOBJECT", "HEADOBJECT") and "Class A" not in details else "A"
             )
-        elif "Class A" in details:
-            op_class = "A"
-        else:
-            op_class = "B"
 
         op_bytes = c.get("bytes")
         if op_class == "CDN" and op_bytes is not None:
@@ -225,6 +224,8 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
             summary_map[key][0] += 1
             summary_map[key][1] += op_bytes or 0
 
+    if not rows:
+        return
     try:
         tx_ctx = con.transaction() if hasattr(con, "transaction") else con
         with tx_ctx:

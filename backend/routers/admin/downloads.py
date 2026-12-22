@@ -214,8 +214,6 @@ def download_file(
             filename=_sanitize_download_filename(os.path.basename(local_path), fallback="download"),
         )
 
-    from backend.utils.telemetry import record_call as _record_call
-
     cdn = (source.get("cdn_url") or "").strip().rstrip("/")
     if cdn:
         safe_cdn = _validated_admin_cdn_url(cdn)
@@ -229,7 +227,9 @@ def download_file(
         import time as _time
         import urllib.request
 
+        from backend.utils.telemetry import flush_usage_log as _flush
         from backend.utils.telemetry import record_cdn_call as _rcdn
+        from backend.utils.telemetry import start_call_tracking as _sct
 
         url = f"{safe_cdn}/{urllib.parse.quote(key)}"
         req = urllib.request.Request(url)
@@ -268,6 +268,8 @@ def download_file(
                 except Exception:
                     logger.debug("_iter_cdn: cdn_resp.close failed (ignored)", exc_info=True)
                 try:
+                    # The body streams after the request's usage flush, so this call is flushed on its own.
+                    _sct()
                     _rcdn(
                         "GET",
                         key,
@@ -276,8 +278,9 @@ def download_file(
                         bytes_count=bytes_read,
                         caller="api:/download",
                     )
+                    _flush(source.get("name", ""))
                 except Exception:
-                    logger.debug("_iter_cdn: _rcdn failed (ignored)", exc_info=True)
+                    logger.debug("_iter_cdn: usage record failed (ignored)", exc_info=True)
 
         headers = {
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -288,20 +291,9 @@ def download_file(
         return StreamingResponse(_iter_cdn(), media_type=content_type, headers=headers)
 
     fos_client = _get_fos_client(source)
-    import time as _time
 
     try:
-        t0 = _time.time()
         obj = fos_client.get_object(Bucket=source["bucket"], Key=key)
-        _record_call(
-            "GET_OBJECT",
-            f"{source['bucket']}/{key}",
-            round((_time.time() - t0) * 1000, 2),
-            status="SUCCESS",
-            service="FOS",
-            details="download stream · Class B",
-            caller="api:/download",
-        )
     except Exception as exc:
         raise_internal(logger, exc, code="fos_fetch_failed", status=502)
 

@@ -722,6 +722,25 @@ def test_return_to_pool_once_is_atomic_under_contention():
     assert pool.putconn.call_count == 1
 
 
+def test_log_usage_calls_bills_only_object_storage_and_cdn_calls():
+    sid = "svc_usage_billable_only"
+    usage_log.clear_usage_log(sid)
+    usage_log.log_usage_calls(
+        sid,
+        [
+            {"service": "ClickHouse", "method": "POST", "path": "clickhouse/execute", "bytes": 10},
+            {"service": "Fastly API", "method": "GET", "path": "/service/x/version"},
+            {"service": "NPM Registry", "method": "GET", "path": "https://registry.npmjs.org/x"},
+            {"service": "FOS", "method": "GET", "path": "/bucket/key"},
+        ],
+    )
+
+    con = usage_log_db.get_con(sid)
+    for table in ("usage_log", "usage_log_hourly_summary"):
+        rows = con.execute(f"SELECT operation_class, operation_type FROM {table} WHERE service_id = ?", (sid,))
+        assert [(r["operation_class"], r["operation_type"]) for r in rows.fetchall()] == [("B", "GET")], table
+
+
 def test_log_usage_calls_and_synthetic_updates_hourly_summary():
     sid = "svc_test_summary_1"
     usage_log.clear_usage_log(sid)
