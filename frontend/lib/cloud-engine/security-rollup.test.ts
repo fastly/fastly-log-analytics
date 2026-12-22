@@ -288,6 +288,13 @@ function expectParity(got: SecurityAggregatesResponse | null, want: SecurityAggr
   gotCiphers?.forEach((row, i) => expect(Math.abs(row.ip_count - wantCiphers![i].ip_count)).toBeLessThanOrEqual(1));
 }
 
+/** The fixture day's IPv6 share, counted from its hour bundles. */
+function ipv6ByDay({ files }: SecurityRollup) {
+  const count = (flag: string) => files.reduce((sum, { summary }) => sum + (summary.fields.get("is_ipv6")?.get(flag) ?? 0), 0);
+  const [v6, v4] = [count("true"), count("false")];
+  return [{ time: "2027-01-15T00:00:00.000Z", pct: Math.round((v6 * 10_000) / (v6 + v4)) / 100 }];
+}
+
 describe("security rollup vs raw DuckDB over the same rows", () => {
   let want: SecurityAggregatesResponse;
   beforeAll(async () => {
@@ -393,12 +400,11 @@ describe("security rollup vs raw DuckDB over the same rows", () => {
     }
   });
 
-  it("matches all but the hourly IPv6 share from the day bundle, and refuses that", async () => {
-    const day = await rollupOf(RUST_DAY);
-    const { ipv6_adoption: _, ...rest } = want;
-    const sections = SECTIONS.filter((s) => s !== "ipv6_adoption");
-    expectParity(await securityAggregatesFromRollup(day, body({ sections, bucket_seconds: 3600 })), rest);
-    expect(await securityAggregatesFromRollup(day, body())).toBeNull();
+  it("matches every section from the day bundle, with the IPv6 share by day", async () => {
+    expectParity(
+      await securityAggregatesFromRollup(await rollupOf(RUST_DAY), body({ bucket_seconds: 3600 })),
+      { ...want, ipv6_adoption: ipv6ByDay(await rollupOf(RUST_HOURS)) },
+    );
   });
 
   it("matches the 5-minute verified-bot series from windows and refuses buckets the summaries can't tile", async () => {
@@ -486,7 +492,7 @@ describe("securityAggregatesFromRollup", () => {
 });
 
 describe("IPv6 share from Rust-written summaries", () => {
-  it("matches raw from windows and hour bundles, and leaves a day-bundle-only range to raw", async () => {
+  it("matches raw from windows and hour bundles, and answers a day-bundle-only range by day", async () => {
     const want = await rawAnswer(RUST.buffers, RUST_RAW, ["ipv6_adoption"]);
     expect(want.ipv6_adoption).toHaveLength(2);
     for (const list of [RUST_WINDOWS, RUST_HOURS]) {
@@ -494,8 +500,8 @@ describe("IPv6 share from Rust-written summaries", () => {
       expect(got?.ipv6_adoption).toEqual(want.ipv6_adoption);
     }
     const dayOnly = fixtureSource([fixturePage(RUST_RAW)], RUST.buffers, { json: [], files: [] }, [fixturePage(RUST_DAY)]);
-    expect(await securityFromRollup(PATH, body({ sections: ["ipv6_adoption"] }), dayOnly)).toBeNull();
-    expect(await securityFromRollup(PATH, body({ sections: ["proxy_dist"] }), dayOnly)).not.toBeNull();
+    const got = await securityFromRollup(PATH, body({ sections: ["ipv6_adoption"] }), dayOnly) as { ipv6_adoption: unknown };
+    expect(got.ipv6_adoption).toEqual(ipv6ByDay(await rollupOf(RUST_HOURS, RUST.buffers)));
     expect(dayOnly.log.files).toEqual(RUST_DAY.map((f) => f.key));
   }, 60_000);
 });
@@ -504,11 +510,12 @@ describe("securityFromRollup", () => {
   const listed = [...RUST_WINDOWS, ...RUST_DAY];
   const source = () => fixtureSource([fixturePage(RUST_RAW)], SYNTH, { json: [], files: [] }, [fixturePage(listed)]);
 
-  it("answers unfiltered reads from summaries alone, without day bundles when IPv6 is asked", async () => {
+  it("answers unfiltered reads from the day bundle alone, IPv6 share included", async () => {
     const s = source();
-    const served = await securityFromRollup(PATH, body(), s);
-    expect(served).toEqual(await securityAggregatesFromRollup(await rollupOf(RUST_WINDOWS), body()));
-    expect(s.log.files.sort()).toEqual(RUST_WINDOWS.map((f) => f.key).sort());
+    const params = body({ bucket_seconds: 3600 });
+    const served = await securityFromRollup(PATH, params, s);
+    expect(served).toEqual(await securityAggregatesFromRollup(await rollupOf(RUST_DAY), params));
+    expect(s.log.files).toEqual(RUST_DAY.map((f) => f.key));
     const noIpv6 = source();
     const sections = SECTIONS.filter((x) => x !== "ipv6_adoption");
     expect(await securityFromRollup("/api/security/bundle", body({ sections, bucket_seconds: 3600, filters: { pop: { values: [] } } }), noIpv6))
@@ -852,8 +859,8 @@ describe("securityFromRollup on projected summaries", () => {
     return { listed, buffers: out };
   };
   const ANSWERS = [
-    { path: PATH, body: body() },
-    { path: PATH, body: body({ sections: NO_TLS }) },
+    { path: PATH, body: body({ bucket_seconds: 3600 }) },
+    { path: PATH, body: body({ sections: NO_TLS, bucket_seconds: 3600 }) },
     { path: "/api/security/bundle", body: body({ sections: SECTIONS.filter((x) => x !== "ipv6_adoption"), bucket_seconds: 3600 }) },
     { path: PATH, body: body({ sections: ["tls_fingerprints"] }) },
     { path: PATH, body: body({ sections: ["tls_ciphers"] }) },
@@ -962,7 +969,6 @@ describe("securityFromRollup on projected summaries", () => {
     const initial = await secMod.querySecurityRollup(tracked, {
       fromMs: T0,
       toMs: T1,
-      hourly: false,
       spec: SECURITY_SUMMARY_SPEC,
     });
     expect(initial).not.toBeNull();
@@ -973,7 +979,6 @@ describe("securityFromRollup on projected summaries", () => {
     const replay = await secMod.querySecurityRollup(tracked, {
       fromMs: T0,
       toMs: T1,
-      hourly: false,
       spec: SECURITY_SUMMARY_SPEC,
     });
     expect(replay).not.toBeNull();
@@ -989,7 +994,6 @@ describe("securityFromRollup on projected summaries", () => {
     const pendingCallerAbort = secMod.querySecurityRollup(tracked, {
       fromMs: T0,
       toMs: T1,
-      hourly: false,
       spec: SECURITY_SUMMARY_SPEC,
       signal: caller.signal,
     }).then(() => "RESOLVED", () => "REJECTED");
@@ -1006,7 +1010,6 @@ describe("securityFromRollup on projected summaries", () => {
     const pendingClearAbort = secMod.querySecurityRollup(tracked, {
       fromMs: T0,
       toMs: T1,
-      hourly: false,
       spec: SECURITY_SUMMARY_SPEC,
     }).then(() => "RESOLVED", () => "REJECTED");
     await paused2;
@@ -1110,7 +1113,6 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     const rollup = await querySecurityRollup(src, {
       fromMs: day0,
       toMs: dayEnd,
-      hourly: true,
     });
     expect(rollup).not.toBeNull();
     const out = await securityAggregatesFromRollup(rollup!, {
@@ -1290,13 +1292,11 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     const r1 = querySecurityRollup(base, {
       fromMs,
       toMs,
-      hourly: false,
       signal: ac1.signal,
     });
     const r2 = querySecurityRollup(base, {
       fromMs,
       toMs,
-      hourly: true,
       signal: ac2.signal,
     });
 
@@ -1326,7 +1326,6 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     const r3 = await querySecurityRollup(nextSrc, {
       fromMs,
       toMs,
-      hourly: false,
     });
     expect(r3).not.toBeNull();
     expect(etagFetches).toBe(1);

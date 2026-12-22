@@ -63,7 +63,7 @@ export const PERFORMANCE_ROLLUP_SECTIONS = ["ttl_dist", "waterfall", "top_urls",
 /**
  * The /security sections summaries can answer: the constant NGWAF rows, TLS
  * fingerprints and their coverage, the header-size, connection-reuse and proxy
- * distributions, hourly IPv6 share, the verified-bot series, the top IPs by
+ * distributions, the IPv6 share, the verified-bot series, the top IPs by
  * header size, well-known and top bots, bot efficiency (referrals estimated)
  * and Proxy Watchdog (from a sample of RTT rows once a range holds more than
  * the summaries keep). Summaries older than the bot, header and proxy rows

@@ -1013,6 +1013,19 @@ describe('SecurityClient, BotsSection, HeaderAnomaliesSection, NetworkSection & 
       })
     })
 
+    it('connects daily IPv6 points and breaks the line only at a missing day', () => {
+      render(<NetworkSection {...networkBaseProps({
+        data: securityData({
+          ipv6_adoption: [
+            { time: '2026-01-01T00:00:00Z', pct: 40 },
+            { time: '2026-01-02T00:00:00Z', pct: 42 },
+            { time: '2026-01-04T00:00:00Z', pct: 44 },
+          ],
+        }),
+      })} />)
+      expect(plotlyMock.mock.calls[0][0].data[0].y).toEqual([40, 42, null, 44])
+    })
+
     it('forwards populated data into Plotly traces (IPv6 line, proxy pie, conn-reuse bar)', () => {
       render(
         <NetworkSection
