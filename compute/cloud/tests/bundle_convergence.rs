@@ -2044,7 +2044,7 @@ fn catalog_block_walk_records_inventory_blocks_for_worker_pass_continuation() {
     fake.new_execution();
     // Leave enough calls to read state/watermark/day/partials/day and walk several catalog
     // blocks before hitting the call reserve mid-inventory walk.
-    fake.calls.set(19);
+    fake.calls.set(20);
     let report = bundle::summary_bundle(&store(&fake, &svc), "ck", RESERVE).unwrap();
     assert!(report.more_pending, "{report:?}");
     assert_eq!(

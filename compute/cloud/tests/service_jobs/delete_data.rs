@@ -817,7 +817,10 @@ fn reset_state_purges_edge_and_status_cache_then_resumes_ingest() {
     )));
     assert_eq!(
         CACHE_PURGES.with(|purges| purges.borrow().clone()),
-        vec![admin::status_surrogate("fixtureService")]
+        vec![
+            admin::status_surrogate("fixtureService"),
+            "fla-traffic-rows-fixtureService".to_owned(),
+        ]
     );
     let service: admin::Service = serde_json::from_value(
         platform.adapter.records()["svc:fixtureService"]

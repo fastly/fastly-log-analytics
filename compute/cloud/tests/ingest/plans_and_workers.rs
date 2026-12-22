@@ -1923,7 +1923,7 @@ mod summary_bundles {
         assert_eq!(prime.partials, 1);
         // The committed inventory and first fold are durable. The remaining seven folds
         // cross the 380ms final-write cutoff without crossing the 400ms/420ms/450ms fold cutoffs first.
-        fake.vcpu_step.set(45);
+        fake.vcpu_step.set(50);
         let first = run(&fake);
         assert!(first.more_pending);
         assert_eq!(first.partials, 1);
