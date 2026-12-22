@@ -886,6 +886,36 @@ fn scheduled_storage_reconcile_falls_back_to_checkpoint_when_folded_chunk_exceed
     );
 }
 
+#[test]
+fn storage_reconcile_stops_listing_once_its_vcpu_share_is_spent() {
+    let fake = LaggingKv::default();
+    for i in 0..6000 {
+        fake.bucket
+            .borrow_mut()
+            .insert(format!("raw/request/obj-{i:04}"), 100);
+    }
+    fake.vcpu_per_fos.set(200);
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    let report = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap();
+    assert!(report.snapshot.is_none());
+    assert_eq!(report.inventory_rows.len(), 3000);
+    assert_eq!(
+        fake.kv.borrow()["storage:reconcile"].1["token"],
+        "raw/request/obj-2999"
+    );
+}
+
 fn seed_delete_queue(fake: &LaggingKv, run_id: &str, raw_key: &str) {
     fake.bucket.borrow_mut().insert(raw_key.into(), 12);
     fake.kv.borrow_mut().insert(
