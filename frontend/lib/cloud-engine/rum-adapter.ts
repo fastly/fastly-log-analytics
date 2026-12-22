@@ -80,10 +80,9 @@ async function loadRumRequestEdges(
     "rid != ''",
     `ts_ms >= ${Math.floor(fromMs)}`,
     `ts_ms < ${Math.ceil(toMs)}`,
+    // Always: without it every request in the range comes back, which the browser's result budget refuses.
+    `rid IN (${uniqueRids.map(duckSqlString).join(", ")})`,
   ];
-  if (uniqueRids.length <= 5000) {
-    clauses.push(`rid IN (${uniqueRids.map(duckSqlString).join(", ")})`);
-  }
 
   const acc = new Map<string, { edgeSum: number; edgeCnt: number; asn: number | null }>();
   await streamCloudRange(
