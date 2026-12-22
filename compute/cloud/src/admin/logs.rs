@@ -1008,7 +1008,12 @@ pub(super) fn maintenance_stage(
         }
         let row = match index {
             0 => sweep_stage(&store, &buffer, tick.run_id, settings),
-            1 => compact_stage(&store, settings),
+            1 => compact_stage(
+                &store,
+                settings,
+                &buffer,
+                &mut outcome.worker_executions_metrics,
+            ),
             2 => history_stage(&store, settings),
             3 => reconcile_stage(&store),
             4 => bundle_stage(&store, &buffer, &mut outcome.worker_executions_metrics),
@@ -1310,6 +1315,8 @@ fn sweep_stage<R: Runtime>(
 fn compact_stage<R: Runtime>(
     store: &Store<'_, R>,
     settings: &OperationalLogSettings,
+    buffer: &LogBuffer,
+    worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
 ) -> Option<StageRow> {
     let runtime = store.runtime;
     if !settings.compaction_enabled || !enough(runtime, MIN_COMPACT_CALLS) {
@@ -1356,6 +1363,7 @@ fn compact_stage<R: Runtime>(
     // A kind that cannot compact stays pending for weeks, so only a clean backlog defers it.
     if (!row.more_pending || row.error.is_some())
         && store.service.delete_after
+        && !chain_billing_rollup(store, settings, buffer, worker_metrics, &mut row)
         && runtime.vcpu_ms() < billing_rollup::START_VCPU_MS
     {
         roll_up_billing(store, &cdn_key, settings, &mut row);
@@ -1373,36 +1381,145 @@ fn roll_up_billing<R: Runtime>(
     settings: &OperationalLogSettings,
     row: &mut StageRow,
 ) {
-    let report = match billing_rollup::billing_rollup(store, cdn_key, settings, TAIL + 2) {
-        Ok(report) => report,
+    match billing_rollup::billing_rollup(store, cdn_key, settings, TAIL + 2) {
+        Ok(report) => record_billing(row, report, None),
         Err(error) => {
             row.outcome = "error";
             row.error = Some(error);
-            return;
         }
-    };
-    let worked = report.parts > 0 || report.deleted > 0;
-    if worked {
+    }
+}
+
+/// Hands a billing backlog to chained worker passes. Returns false when there is no backlog or a
+/// worker cannot be dispatched, so the caller rolls up in this execution instead.
+fn chain_billing_rollup<R: Runtime>(
+    store: &Store<'_, R>,
+    settings: &OperationalLogSettings,
+    buffer: &LogBuffer,
+    worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    row: &mut StageRow,
+) -> bool {
+    let runtime = store.runtime;
+    match billing_rollup::backlogged(runtime, settings) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(error) => {
+            row.outcome = "error";
+            row.error = Some(error);
+            return true;
+        }
+    }
+    let mut total = billing_rollup::BillingReport::default();
+    let mut passes = 0u32;
+    let mut worker_vcpu = 0u64;
+    while passes < MAX_COMPACT_PASSES && enough(runtime, 1) {
+        let left =
+            crate::ingest::storage::WALL_STOP.saturating_sub(runtime.admin_elapsed(store.started));
+        if left < MIN_COMPACT_PASS_WALL {
+            break;
+        }
+        let body = json!({
+            "maintenance": "billing_rollup",
+            "service": store.service,
+            "settings": settings,
+            "wall_ms": left.as_millis() as u64,
+        });
+        let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
+        let reply = runtime
+            .worker_dispatch(&requests, left + COMPACT_REPLY_MARGIN)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err("billing_worker_reply_missing".into()));
+        if matches!(&reply, Err(err) if crate::shell::is_worker_dispatch_forbidden(err)) {
+            break;
+        }
+        passes += 1;
+        worker_metrics.push(telemetry::execution::WorkerExecutionMetrics::from_reply(
+            "billing_rollup",
+            None,
+            reply.as_ref().ok(),
+        ));
+        let report = reply.and_then(|reply| {
+            worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
+            if let Some(rows) = reply["usage"].as_array() {
+                for value in rows {
+                    write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
+                }
+            }
+            if reply["status"] != "ok" {
+                return Err(reply["error"]
+                    .as_str()
+                    .unwrap_or("billing_worker_failed")
+                    .to_owned());
+            }
+            billing_rollup::BillingReport::deserialize(&reply["report"]).map_err(|e| e.to_string())
+        });
+        let next = match report {
+            Ok(next) => next,
+            Err(error) => {
+                total.errors.push(error);
+                total.more_pending = true;
+                break;
+            }
+        };
+        let progressed = next.parts > 0 || next.deleted > 0;
+        total.parts += next.parts;
+        total.sources += next.sources;
+        total.bytes += next.bytes;
+        total.deleted += next.deleted;
+        total.more_pending = next.more_pending;
+        total.errors.extend(next.errors);
+        if !progressed || next.conflict || !total.more_pending || !total.errors.is_empty() {
+            break;
+        }
+    }
+    if passes == 0 {
+        return false;
+    }
+    record_billing(row, total, Some((passes, worker_vcpu)));
+    true
+}
+
+/// Adds a rollup to the compaction row. `workers` holds the dispatched passes and their vCPU,
+/// which the usage page bills beside the row's own.
+fn record_billing(
+    row: &mut StageRow,
+    report: billing_rollup::BillingReport,
+    workers: Option<(u32, u64)>,
+) {
+    let progressed = report.parts > 0 || report.deleted > 0;
+    if progressed || workers.is_some() {
         row.more_pending |= report.more_pending;
         if row.outcome != "error" {
-            row.outcome = if row.more_pending { "partial" } else { "done" };
+            row.outcome = if !progressed && !report.errors.is_empty() {
+                "error"
+            } else if row.more_pending {
+                "partial"
+            } else {
+                "done"
+            };
         }
-        row.details = Some(json!({"billing_rollup": {
+        let mut details = json!({"billing_rollup": {
             "parts": report.parts, "sources": report.sources,
             "bytes": report.bytes, "deleted": report.deleted,
-        }}));
+        }});
+        if let Some((passes, vcpu_ms)) = workers {
+            details["passes"] = passes.into();
+            details["worker_vcpu_ms"] = vcpu_ms.into();
+        }
+        row.details = Some(details);
     }
     if let Some(error) = report.errors.into_iter().next() {
-        if !worked && row.outcome == "idle" {
+        if !progressed && row.outcome == "idle" {
             row.outcome = "error";
         }
         row.error.get_or_insert(error);
     }
 }
 
-/// Compaction passes one maintenance turn may chain. Each is a fresh worker execution with its
-/// own 32-call budget (`ingest::worker::WORKER_CALLS`). A 32-source compact uploads in about two
-/// and commits in the next, which writes the state once.
+/// Worker passes one maintenance turn may chain, for compaction or a billing backlog. Each is a
+/// fresh worker execution with its own 32-call budget (`ingest::worker::WORKER_CALLS`). A
+/// 32-source compact uploads in about two and commits in the next, which writes the state once.
 const MAX_COMPACT_PASSES: u32 = 8;
 /// The wall time request compaction leaves for RUM compaction when a RUM table is due.
 const RUM_COMPACT_RESERVE: Duration = Duration::from_secs(5);

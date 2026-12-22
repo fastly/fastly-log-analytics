@@ -15,10 +15,16 @@
 
 use super::compact::{self, CLOSE_GRACE_S, DAY_S, REVISIT_DAYS, REVISIT_INTERVAL_S};
 use super::{LogKind, OperationalLogSettings};
+use crate::admin::{fos_credentials, valid_bucket, Record, Service};
+use crate::catalog::is_valid_fos_region;
+use crate::http;
 use crate::ingest::{
     convert::{rows_to_parquet, Column, Kind},
     parse_processed,
-    storage::{Object, Store, CDN_READ_LIMIT},
+    retention::safe_scope,
+    scope,
+    storage::{Object, Store, CDN_READ_LIMIT, WALL_STOP},
+    worker::worker_reply,
 };
 use crate::shell::Runtime;
 use arrow_array::{Array, BooleanArray, Int64Array, StringArray, TimestampMillisecondArray};
@@ -27,6 +33,7 @@ use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ProjectionMa
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 pub const DATASET: &str = "ingest_billing";
 /// Compaction leaves this much of the execution's vCPU before a rollup starts.
@@ -39,6 +46,8 @@ const PART_SOURCES: usize = 32;
 const MAX_OPEN: usize = 5000;
 /// A day LIST, one source GET and the part PUT.
 const MIN_CALLS: u32 = 3;
+/// Calls a worker pass holds back for a KV read that falls back to the API.
+const WORKER_RESERVE: u32 = 2;
 const MINUTE_MS: i64 = 60_000;
 const COLUMNS: [&str; 10] = [
     "timestamp",
@@ -53,13 +62,16 @@ const COLUMNS: [&str; 10] = [
     "raw_deleted_at",
 ];
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BillingReport {
     pub parts: u32,
     pub sources: u64,
     pub bytes: u64,
     pub deleted: u64,
     pub more_pending: bool,
+    /// Another writer moved the state, so this pass's progress was not recorded.
+    pub conflict: bool,
     pub errors: Vec<String>,
 }
 
@@ -99,27 +111,12 @@ pub fn billing_rollup<R: Runtime>(
         report.more_pending = true;
         return Ok(report);
     }
-    let Some(compacted) = compact::compacted_through(runtime, LogKind::IngestFiles)? else {
+    let Some((first, last)) = day_window(runtime, settings)? else {
         return Ok(report);
     };
     let now = runtime.now() as i64;
     let today = now.div_euclid(DAY_S);
-    let retention = settings
-        .retention_days_by_kind
-        .get(LogKind::IngestFiles.as_str())
-        .copied()
-        .unwrap_or_else(|| LogKind::IngestFiles.default_retention_days());
-    let lookback = match retention {
-        0 => LOOKBACK_DAYS,
-        days => i64::from(days).min(LOOKBACK_DAYS),
-    };
-    let first = today - lookback;
-    let last = compacted.min((now - CLOSE_GRACE_S).div_euclid(DAY_S) - 1);
-    let record = runtime.admin_get(STATE_KEY)?;
-    let mut state: State = record
-        .as_ref()
-        .and_then(|r| Deserialize::deserialize(&r.value).ok())
-        .unwrap_or_default();
+    let (record, mut state) = load_state(runtime)?;
     let original = state.clone();
     state.days.retain(|day, _| *day >= first);
     for day in (first..=last).rev() {
@@ -151,9 +148,110 @@ pub fn billing_rollup<R: Runtime>(
             &value,
         )? {
             report.more_pending = true;
+            report.conflict = true;
         }
     }
     Ok(report)
+}
+
+/// The closed days of the billing window, or `None` until the ledger has been compacted.
+fn day_window<R: Runtime>(
+    runtime: &R,
+    settings: &OperationalLogSettings,
+) -> Result<Option<(i64, i64)>, String> {
+    let Some(compacted) = compact::compacted_through(runtime, LogKind::IngestFiles)? else {
+        return Ok(None);
+    };
+    let now = runtime.now() as i64;
+    let retention = settings
+        .retention_days_by_kind
+        .get(LogKind::IngestFiles.as_str())
+        .copied()
+        .unwrap_or_else(|| LogKind::IngestFiles.default_retention_days());
+    let lookback = match retention {
+        0 => LOOKBACK_DAYS,
+        days => i64::from(days).min(LOOKBACK_DAYS),
+    };
+    let first = now.div_euclid(DAY_S) - lookback;
+    let last = compacted.min((now - CLOSE_GRACE_S).div_euclid(DAY_S) - 1);
+    Ok(Some((first, last)))
+}
+
+fn load_state<R: Runtime>(runtime: &R) -> Result<(Option<Record>, State), String> {
+    let record = runtime.admin_get(STATE_KEY)?;
+    let state = record
+        .as_ref()
+        .and_then(|r| Deserialize::deserialize(&r.value).ok())
+        .unwrap_or_default();
+    Ok((record, state))
+}
+
+/// Whether more than one turn's work is waiting: two or more unfinished days, or one partly
+/// summarized.
+pub fn backlogged<R: Runtime>(
+    runtime: &R,
+    settings: &OperationalLogSettings,
+) -> Result<bool, String> {
+    let Some((first, last)) = day_window(runtime, settings)? else {
+        return Ok(false);
+    };
+    let (_, state) = load_state(runtime)?;
+    let unfinished: Vec<Option<&Day>> = (first..=last)
+        .map(|day| state.days.get(&day))
+        .filter(|entry| !entry.is_some_and(|d| d.complete))
+        .collect();
+    Ok(unfinished.len() > 1 || unfinished.iter().any(|d| d.is_some_and(|d| d.next > 0)))
+}
+
+/// One rollup pass in its own worker execution, with the whole call and vCPU budget.
+pub(crate) fn handle_authorized_worker<R: Runtime>(
+    runtime: &R,
+    request: &http::Request,
+    started: Instant,
+) -> http::Response {
+    let calls_at_start = runtime.admin_remaining_calls();
+    let reply = |value| worker_reply(runtime, calls_at_start, started, value);
+    let Ok(body) = request.json::<Value>() else {
+        return http::Response::new(400, "Invalid request").private();
+    };
+    let Ok(service) = Service::deserialize(&body["service"]) else {
+        return http::Response::new(400, "Invalid service").private();
+    };
+    let Ok(settings) = OperationalLogSettings::deserialize(&body["settings"]) else {
+        return http::Response::new(400, "Invalid settings").private();
+    };
+    if !safe_scope(&scope(&service))
+        || !valid_bucket(&service.fos_bucket)
+        || !is_valid_fos_region(service.fos_region.as_str())
+    {
+        return http::Response::new(400, "Invalid service").private();
+    }
+    let Some((access_key, secret_key)) = fos_credentials(runtime, &service) else {
+        return reply(json!({"status":"error","error":"credentials_unavailable"}));
+    };
+    let cdn_key = match runtime.secret("cdn_key") {
+        Ok(Some(key)) if !key.is_empty() => key,
+        _ => return reply(json!({"status":"error","error":"cdn_key_unavailable"})),
+    };
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("cron:log_compact");
+    }
+    let pass_started = body["wall_ms"].as_u64().map_or(started, |ms| {
+        let wall = Duration::from_millis(ms).min(WALL_STOP);
+        started.checked_sub(WALL_STOP - wall).unwrap_or(started)
+    });
+    let store = Store {
+        runtime,
+        service: &service,
+        access_key,
+        secret_key,
+        started: pass_started,
+        vcpu_start: 0,
+    };
+    match billing_rollup(&store, &cdn_key, &settings, WORKER_RESERVE) {
+        Ok(report) => reply(json!({"status":"ok","report":report})),
+        Err(error) => reply(json!({"status":"error","error":error})),
+    }
 }
 
 fn roll_day<R: Runtime>(

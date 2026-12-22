@@ -54,7 +54,7 @@ Small files make browser reads slow and LIST-heavy. Request and RUM window files
 
 `/usage` needs 30 days of the `ingest_files` ledger to price storage minimum terms. The rollup summarizes compacted days into `processed/ops/ingest_billing/` so the browser does not download all of them (`telemetry/billing_rollup.rs`).
 
-**Trigger.** It runs in the `log_compact` turn, after compaction, when `delete_after` is on and under 400 ms of vCPU is used. A backlog that compaction can still work through defers it. A compaction error does not, because a log kind that cannot compact stays pending for weeks. Its work is reported on the `log_compact` run as `details_json.billing_rollup` (`parts`, `sources`, `bytes`, `deleted`).
+**Trigger.** It runs in the `log_compact` turn, after compaction, when `delete_after` is on. A backlog that compaction can still work through defers it. A compaction error does not, because a log kind that cannot compact stays pending for weeks. When at most one day is waiting it runs in the turn itself, only while under 400 ms of vCPU is used. When two or more days are waiting, or a day is partly summarized, the turn hands the work to up to 8 chained worker passes (`maintenance: "billing_rollup"`), each with its own 32-call budget, until a pass makes no progress or the stage nears its 40 s wall limit. If a worker cannot be dispatched, the turn does the rollup itself. Its work is reported on the `log_compact` run as `details_json.billing_rollup` (`parts`, `sources`, `bytes`, `deleted`), with `passes` and `worker_vcpu_ms` when workers ran.
 
 **Days.** Newest first, over the ledger's retention (at most 31 days), and only days compaction has finished. The last 2 days are checked again at most every 6 h. State is in KV `logs:billing_state`.
 
@@ -126,4 +126,5 @@ There is no endpoint. The stage runs only from the tick. `compaction_enabled` is
 - `compute/cloud/src/telemetry/compact.rs`: `is_compactable`, `drain`.
 - `compute/cloud/src/telemetry/compact.rs`: `log_compact`.
 - `compute/cloud/src/admin/logs.rs`: `MIN_COMPACT_CALLS` and wiring (`compact_stage`).
-- `compute/cloud/src/telemetry/billing_rollup.rs`: `billing_rollup` and its unit tests.
+- `compute/cloud/src/telemetry/billing_rollup.rs`: `billing_rollup`, `backlogged`, the worker handler and unit tests.
+- `compute/cloud/src/admin/logs.rs`: `chain_billing_rollup` and `record_billing`.

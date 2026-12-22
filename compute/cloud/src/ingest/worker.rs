@@ -299,6 +299,30 @@ pub fn handle_worker_relay<R: Runtime>(runtime: &R, request: &http::Request) -> 
     http::Response::json(200, &body)
 }
 
+/// A maintenance worker's reply: its outcome and the calls, KV ops, usage rows and compute it spent.
+pub(crate) fn worker_reply<R: Runtime>(
+    runtime: &R,
+    calls_at_start: u32,
+    started: std::time::Instant,
+    mut value: Value,
+) -> http::Response {
+    value["calls"] = calls_at_start
+        .saturating_sub(runtime.admin_remaining_calls())
+        .into();
+    value["kv_ops"] = runtime.kv_ops().into();
+    value["kv_class_a"] = runtime.kv_class_a_ops().into();
+    value["kv_class_b"] = runtime.kv_class_b_ops().into();
+    value["duration_ms"] = (started.elapsed().as_millis() as u64).into();
+    value["heap_mib"] = runtime.heap_mib().into();
+    if let Some(usage) = runtime.usage_agg() {
+        value["usage"] = usage.drain_rows(&UsageLogging::default()).into();
+    }
+    let metrics = crate::telemetry::execution::ExecutionMetrics::snapshot(runtime, started);
+    value["vcpu_ms"] = metrics.vcpu_ms.into();
+    value["execution_metrics"] = json!(metrics);
+    http::Response::json(200, &value)
+}
+
 /// Converts one shard, or reports the subdivision needed before any output is written.
 pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) -> http::Response {
     let started = std::time::Instant::now();
@@ -326,6 +350,11 @@ pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) ->
             }
             Some("summary_bundle") => {
                 return super::bundle::handle_authorized_worker(runtime, request, started);
+            }
+            Some("billing_rollup") => {
+                return crate::telemetry::billing_rollup::handle_authorized_worker(
+                    runtime, request, started,
+                );
             }
             _ => serde_json::from_value::<Work>(value).ok(),
         }

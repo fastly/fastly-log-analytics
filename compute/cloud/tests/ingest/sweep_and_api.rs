@@ -2762,6 +2762,65 @@ mod compaction {
         assert!(!fake.keys(&ops_prefix("ingest_billing")).is_empty());
     }
 
+    /// Four closed days of the ingest ledger, far more than one maintenance turn summarizes.
+    fn billing_backlog() -> Fake {
+        let fake = Fake::new(BASE);
+        tick_runtime(&fake);
+        seed_state(&fake);
+        let today = day_start().div_euclid(DAY);
+        for day in today - 3..=today {
+            for index in 0..12 {
+                let start = day * DAY / 60 + index * 5;
+                let key = format!(
+                    "{}{}window={start}-{start}-t{index:03}-n1.parquet",
+                    ops_prefix("ingest_files"),
+                    ingest::hour_dir(day * DAY)
+                );
+                let ledger = [json!({"timestamp": start * 60_000, "dataset": "request",
+                    "raw_key": format!("raw/{day}/{index}"), "raw_size": 1, "raw_bytes": 10,
+                    "rows": 1, "status": "converted", "state_version": 1, "raw_deleted": false})];
+                fake.bucket.borrow_mut().insert(
+                    key,
+                    telemetry::schema::to_parquet(LogKind::IngestFiles, &ledger).unwrap(),
+                );
+            }
+        }
+        fake
+    }
+
+    #[test]
+    fn a_billing_backlog_is_summarized_in_one_turn_by_worker_passes() {
+        let fake = billing_backlog();
+        let today = day_start().div_euclid(DAY);
+        for _ in 0..16 {
+            fake.now.set(fake.now.get() + 120);
+            run_tick(&fake);
+            if !fake.keys(&ops_prefix("ingest_billing")).is_empty() {
+                break;
+            }
+        }
+
+        let state = fake.kv.borrow()["logs:billing_state"].1.clone();
+        for day in today - 3..=today {
+            assert_eq!(state["days"][day.to_string()]["complete"], true, "{state}");
+        }
+    }
+
+    #[test]
+    fn a_billing_worker_pass_that_loses_the_state_write_ends_the_chain() {
+        let fake = billing_backlog();
+        fake.conflict_billing_state.set(true);
+        for _ in 0..16 {
+            fake.now.set(fake.now.get() + 120);
+            run_tick(&fake);
+            if fake.billing_state_conflicts.get() > 0 {
+                break;
+            }
+        }
+
+        assert_eq!(fake.billing_state_conflicts.get(), 1);
+    }
+
     #[test]
     fn the_retention_sweep_still_runs_on_ticks_with_a_compaction_backlog() {
         let fake = Fake::new(BASE);

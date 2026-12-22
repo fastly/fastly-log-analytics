@@ -21,7 +21,9 @@ pub mod checkpoint;
 use super::{
     bump_manifest_gen, day_dir, day_start, hour_dir, parse_processed, processed_prefix,
     storage::{Object, Store},
-    watermark_key, WATERMARK_KEY,
+    watermark_key,
+    worker::worker_reply,
+    WATERMARK_KEY,
 };
 use crate::{shell::Runtime, telemetry::compact};
 use bytes::Bytes;
@@ -215,25 +217,7 @@ pub(super) fn handle_authorized_worker<R: Runtime>(
     started: std::time::Instant,
 ) -> crate::http::Response {
     let calls_at_start = runtime.admin_remaining_calls();
-    let response = |mut value: Value| {
-        value["calls"] = calls_at_start
-            .saturating_sub(runtime.admin_remaining_calls())
-            .into();
-        value["kv_ops"] = runtime.kv_ops().into();
-        value["kv_class_a"] = runtime.kv_class_a_ops().into();
-        value["kv_class_b"] = runtime.kv_class_b_ops().into();
-        value["duration_ms"] = (started.elapsed().as_millis() as u64).into();
-        value["heap_mib"] = runtime.heap_mib().into();
-        if let Some(usage) = runtime.usage_agg() {
-            value["usage"] = usage
-                .drain_rows(&crate::auth::settings::UsageLogging::default())
-                .into();
-        }
-        let metrics = crate::telemetry::execution::ExecutionMetrics::snapshot(runtime, started);
-        value["vcpu_ms"] = metrics.vcpu_ms.into();
-        value["execution_metrics"] = serde_json::json!(metrics);
-        crate::http::Response::json(200, &value)
-    };
+    let response = |value: Value| worker_reply(runtime, calls_at_start, started, value);
     let body: Value = match request.json() {
         Ok(body) => body,
         Err(_) => return crate::http::Response::new(400, "Invalid request").private(),

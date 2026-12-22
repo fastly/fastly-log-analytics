@@ -4043,6 +4043,7 @@ fn dispatch(
                             Some("summary_bundle") => "summary_bundle",
                             Some("rum_compact") => "rum_compact",
                             Some("request_compact") => "request_compact",
+                            Some("billing_rollup") => "billing_rollup",
                             _ => "unobserved_worker",
                         };
                         worker_metrics.borrow_mut().push(

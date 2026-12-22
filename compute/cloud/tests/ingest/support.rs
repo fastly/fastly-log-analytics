@@ -47,6 +47,9 @@ pub(super) struct Fake {
     pub(super) on_list: Cell<Option<fn(&Fake)>>,
     pub(super) fail_watermark: Cell<bool>,
     pub(super) conflict_watermark: Cell<bool>,
+    /// Refuses every billing rollup state CAS, as another writer would, and counts the attempts.
+    pub(super) conflict_billing_state: Cell<bool>,
+    pub(super) billing_state_conflicts: Cell<u32>,
     /// Plan writes left whose next read answers with the record they replaced, as an
     /// eventually consistent KV read right after this execution's own write does.
     pub(super) stale_plan_reads: Cell<u32>,
@@ -225,6 +228,8 @@ impl Fake {
             on_list: Cell::new(None),
             fail_watermark: Cell::new(false),
             conflict_watermark: Cell::new(false),
+            conflict_billing_state: Cell::new(false),
+            billing_state_conflicts: Cell::new(0),
             stale_plan_reads: Cell::new(0),
             stale_plan_skip: Cell::new(0),
             previous_plan: Default::default(),
@@ -567,6 +572,11 @@ impl Runtime for Fake {
         if key == ingest::compaction::STATE_KEY {
             self.compact_state_writes
                 .set(self.compact_state_writes.get() + 1);
+        }
+        if key == "logs:billing_state" && self.conflict_billing_state.get() {
+            self.billing_state_conflicts
+                .set(self.billing_state_conflicts.get() + 1);
+            return Ok(false);
         }
         if key == ingest::compaction::STATE_KEY
             && self.fail_compact_after_publish.get()
