@@ -28,6 +28,7 @@ pub mod bloom_sidecar;
 pub mod bundle;
 pub mod cache_state;
 pub mod catalog;
+pub mod catalog_gc;
 pub mod cmcd_summary;
 pub mod compaction;
 pub mod convert;

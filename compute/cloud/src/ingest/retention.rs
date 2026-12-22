@@ -52,7 +52,7 @@ pub fn delete_keys<R: Runtime>(
     })
 }
 
-fn delete_keys_with_budget<R: Runtime>(
+pub(crate) fn delete_keys_with_budget<R: Runtime>(
     store: &Store<'_, R>,
     keys: &[String],
     settings: &OperationalLogSettings,

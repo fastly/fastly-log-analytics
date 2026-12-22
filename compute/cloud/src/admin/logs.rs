@@ -1130,7 +1130,8 @@ pub(super) fn maintenance_stage(
             continue;
         }
         let row = match index {
-            0 => sweep_stage(&store, &buffer, tick.run_id, settings),
+            0 => sweep_stage(&store, &buffer, tick.run_id, settings)
+                .or_else(|| catalog_gc_stage(&store, settings)),
             1 => compact_stage(
                 &store,
                 settings,
@@ -1436,6 +1437,47 @@ fn sweep_stage<R: Runtime>(
             row.details = Some(json!({"datasets": report.datasets, "failed": report.failed}));
             // Logged even when nothing expired, so the six-hourly cadence shows in cron_runs.
             row.outcome = if report.more_pending {
+                "partial"
+            } else {
+                "done"
+            };
+        }
+        Err(error) => {
+            row.outcome = "error";
+            row.error = Some(error);
+        }
+    }
+    finish_row(runtime, &mut row, before, began, &span);
+    Some(row)
+}
+
+/// Daily mark-and-sweep GC for superseded immutable `processed/_catalog/` and `processed/_sources/`.
+/// Runs only when `sweep_stage` is idle so it never competes with primary retention.
+fn catalog_gc_stage<R: Runtime>(
+    store: &Store<'_, R>,
+    settings: &OperationalLogSettings,
+) -> Option<StageRow> {
+    let runtime = store.runtime;
+    caller(runtime, "cron:retention");
+    let reserve = retention::STAGE_CALL_RESERVE.max(TAIL + 1);
+    if !admit_stage(runtime.admin_remaining_calls(), reserve + 3) {
+        return None;
+    }
+    let mut row = StageRow::new("catalog_gc", runtime.now());
+    let span = VcpuSpan::start(runtime);
+    let began = Instant::now();
+    let before = runtime.admin_remaining_calls();
+    match crate::ingest::catalog_gc::step(store, settings, reserve) {
+        Ok(None) => return None,
+        Ok(Some(report)) => {
+            row.deleted = report.deleted;
+            row.bytes = report.bytes;
+            row.more_pending = report.more_pending;
+            row.details = Some(json!({"phase": report.phase, "failed": report.failed}));
+            row.outcome = if let Some(err) = report.error {
+                row.error = Some(err);
+                "error"
+            } else if report.more_pending {
                 "partial"
             } else {
                 "done"

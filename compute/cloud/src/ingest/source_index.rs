@@ -40,7 +40,7 @@ impl std::fmt::Display for SourceIndexError {
 
 impl std::error::Error for SourceIndexError {}
 
-const LIMIT: usize = 512 * 1024;
+pub(crate) const LIMIT: usize = 512 * 1024;
 const INLINE_LEAF_MAX_BYTES: usize = 4_096;
 const INLINE_HOUR_MAX_BYTES: usize = 16_384;
 const INLINE_DAY_MAX_BYTES: usize = 20_480;
