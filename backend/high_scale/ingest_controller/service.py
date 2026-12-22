@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 from backend.core.cache_state import ch_outcome_in
 from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
+from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
 from backend.high_scale._common import (  # noqa: F401
     _BOOLEAN,
     _COLUMNS,
@@ -28,7 +29,6 @@ from backend.high_scale._common import (  # noqa: F401
     GAMMA,
     MAX_PAGE_SIZE,
     RELATIVE_ERROR,
-    ROLLUP_HOUR_DIMENSIONS,
     VISIBLE_PUBLICATION_FENCE_SQL,
     ArchiveManifestCatalog,
     KeysetCursor,

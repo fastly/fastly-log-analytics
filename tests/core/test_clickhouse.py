@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import json
 import threading
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -448,11 +449,27 @@ def test_internal_ddl_and_insert_and_delete(clients, settings):
         "slo_burn_5m",
         "slo_burn_hourly",
     ]
-    assert deleted("request_aggregates") == ["request_aggregates", "request_aggregates_1h"]
+    assert deleted("request_aggregates") == ["request_aggregates", "request_aggregates_1h", "request_aggregates_1h"]
+    # Parts are rewritten one at a time, so the rows that show readers which hours to filter go last.
+    assert [" AND dimension NOT IN ('cache', 'status')" in form["query"][0] for form in seen] == [False, True, False]
     assert deleted("rum_vitals_facts") == ["rum_vitals_facts"]
     assert all(
         form["query"][0].endswith("DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2") for form in seen
     )
+
+
+def test_a_batch_delete_that_times_out_on_one_table_still_reaches_the_others(clients) -> None:
+    reached: list[str] = []
+
+    def handler(req):
+        reached.append(query_form(req)["query"][0].split("`")[1])
+        if len(reached) == 1:
+            raise httpx.ReadTimeout("mutation outlived the query timeout", request=req)
+        return httpx.Response(200, content=b"")
+
+    with pytest.raises(ch.ClickHouseError):
+        clients(handler).delete_batch_rows("request_aggregates", "123e4567-e89b-12d3-a456-426614174000")
+    assert reached == ["request_aggregates", "request_aggregates_1h", "request_aggregates_1h"]
 
 
 def test_high_scale_tables_are_exactly_the_fresh_install_tables(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1726,10 +1743,10 @@ def test_archive_transitions_deletion_and_manifests_covering() -> None:
     connection.execute.return_value = MagicMock(
         fetchall=MagicMock(return_value=[_source_row(status="acknowledged"), _source_row(status="archived")])
     )
-    res_del = store.deletable_sources("svc", limit=50)
+    res_del = store.deletable_sources("svc", limit=2)
     assert len(res_del) == 2 and all(r.object_id == "object-1" for r in res_del)
     sql, params = connection.execute.call_args.args
-    assert "high_scale_source_objects" in sql and "high_scale_archive_manifests" in sql and params == ("svc", 50)
+    assert "high_scale_source_objects" in sql and "high_scale_archive_manifests" in sql and params == ("svc", 2)
     with pytest.raises(ValueError, match="limit"):
         store.deletable_sources("svc", limit=0)
 
@@ -2242,6 +2259,24 @@ def test_pending_snapshot_query_runs_outside_the_fence_lock_and_is_single_flight
         assert results[0].taken_at.tzinfo is not None
     finally:
         release.set()
+        c.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(("age_s", "first_answer"), [(60, "cached"), (3600, "fresh")])
+def test_pending_snapshot_from_before_a_quiet_spell_is_replaced_before_it_is_used(
+    settings, monkeypatch, age_s, first_answer
+) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    snapshots = {
+        name: ch.PendingBatchSnapshot(datetime.now(UTC), {"request": (batch,)})
+        for name, batch in (("cached", "aa-1"), ("fresh", "bb-2"))
+    }
+    try:
+        monkeypatch.setattr(c, "_compute_pending_batches", lambda _sid: snapshots["fresh"])
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - age_s, snapshots["cached"])
+        assert c._get_pending_batches("svc_alpha") is snapshots[first_answer]
+    finally:
         c.close()
 
 

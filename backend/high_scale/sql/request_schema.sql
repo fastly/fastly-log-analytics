@@ -181,8 +181,8 @@ ORDER BY (service_id, dimension, bucket_start, value, batch_id)
 TTL bucket_start + INTERVAL 90 DAY
 SETTINGS deduplicate_merge_projection_mode = 'rebuild';
 
-DROP VIEW IF EXISTS request_aggregates_1h_mv;
-
+-- Never dropped and recreated: every start runs this file, and a batch another worker inserts in between would be
+-- missing from the hourly table for good.
 CREATE MATERIALIZED VIEW IF NOT EXISTS request_aggregates_1h_mv
 TO request_aggregates_1h
 AS SELECT

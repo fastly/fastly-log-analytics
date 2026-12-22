@@ -6,6 +6,8 @@ from typing import Any
 
 import pytest
 
+from backend.core.catalog import LOG_FIELD_CATALOG
+from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
 from backend.high_scale import aggregate_query as aq
 from backend.high_scale.archive import ServingWatermark
 
@@ -229,6 +231,11 @@ def test_near_unique_ja3_is_never_ranked_in_the_same_sort_as_the_small_fields() 
         assert any(table in sql and "ja3" in values for sql, values in ranked)
 
 
+def test_rows_that_mark_a_batchs_hours_come_from_fields_nobody_can_turn_off() -> None:
+    optional = {field["id"] for field in LOG_FIELD_CATALOG if field.get("group")}
+    assert optional and not optional & set(ROLLUP_HOUR_DIMENSIONS)
+
+
 _HIDDEN = "batch_id IN (SELECT 'open')"
 
 
@@ -249,7 +256,7 @@ def test_hourly_rollup_filters_by_batch_only_in_hours_an_unpublished_batch_touch
     )
     settled, unsettled = sql.split(" UNION ALL ")
     open_hours = settled[settled.index("(SELECT groupUniqArray") : settled.index(", bucket_start) GROUP BY")]
-    assert _HIDDEN in open_hours and "dimension IN ('status', 'method')" in open_hours
+    assert _HIDDEN in open_hours and "dimension IN ('cache', 'status')" in open_hours
     assert "batch_id" not in settled.replace(open_hours, "")
     assert unsettled.endswith(f"AND has({open_hours}, bucket_start) AND NOT ({_HIDDEN}) GROUP BY value")
     assert settled.count("dimension='pop'") == unsettled.count("dimension='pop'") == 1

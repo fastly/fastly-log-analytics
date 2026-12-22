@@ -992,11 +992,65 @@ def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shar
                 for row, hour in zip(rows, hours, strict=True)
             ],
         )
+    client, scans = server.client(), []
+    real_execute = client.execute
+
+    def _execute(sql: str, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        scans.extend(["edge"] if " AS edge FROM request_facts" in sql else [])
+        return real_execute(sql, *args, **kwargs)
+
+    client.execute = _execute  # type: ignore[method-assign]
     for service_id, first, last, count in ((busy, -30, 30, 7), (idle, -2, 3, 3)):
-        total, earliest, latest = _query_all_source_extents(server.client(), service_id)["request"]
+        total, earliest, latest = _query_all_source_extents(client, service_id)["request"]
         assert total == count
         assert earliest is not None and datetime.fromisoformat(earliest) == base + timedelta(hours=first)
         assert latest is not None and datetime.fromisoformat(latest) == base + timedelta(hours=last)
+    # Each far end is looked for once, not on every refresh of the header.
+    assert len(scans) >= 2
+    looked_for = len(scans)
+    assert _query_all_source_extents(client, idle)["request"] == (total, earliest, latest)
+    assert len(scans) == looked_for
+
+
+@_CH_GATE
+@pytest.mark.no_postgres
+def test_real_clickhouse_retry_after_a_cut_off_cleanup_counts_each_request_once(
+    server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.core.clickhouse import ClickHouseError
+    from backend.high_scale.archive import HighScaleBatch
+    from backend.high_scale.ingest_controller import AggregateBatchAdapter
+
+    service_id, hour = f"retry-{uuid.uuid4()}", datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    rows = tuple(
+        {"bucket_start": hour.isoformat(), "dimension": dimension, "value": "v", "count": 40}
+        for dimension in ("url", "cache", "status")
+    )
+    client = server.client()
+    adapter, batch = AggregateBatchAdapter(client), HighScaleBatch("retry", service_id, "request_aggregate", "1", rows)
+    real_delete = client._delete_batch_from
+
+    def _cut_off(target: str, batch_id: str) -> None:
+        if target != "request_aggregates":
+            raise ClickHouseError("timed out", query_id="")
+        real_delete(target, batch_id)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(client, "_delete_batch_from", _cut_off)
+        patched.setattr(adapter, "_count_rows", lambda *_a, **_k: 1)
+        with pytest.raises(ClickHouseError):
+            adapter.insert(batch)
+
+    def _hourly() -> dict[str, int]:
+        out = server.sql(
+            f"SELECT dimension, sum(request_count) AS n FROM request_aggregates_1h WHERE service_id = '{service_id}' "
+            "GROUP BY dimension FORMAT JSON"
+        )
+        return {row["dimension"]: int(row["n"]) for row in json.loads(out)["data"]}
+
+    assert _hourly() == {"url": 40, "cache": 40, "status": 40}
+    assert adapter.insert(batch).rows_inserted == 3
+    assert _hourly() == {"url": 40, "cache": 40, "status": 40}
 
 
 @_CH_GATE

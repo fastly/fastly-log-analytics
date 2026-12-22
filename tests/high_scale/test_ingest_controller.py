@@ -2164,6 +2164,30 @@ class FakeHttpClickHouse:
     def delete_batch_rows(self, table: str, batch_id: str) -> None:
         self.rows.pop(str(batch_id), None)
 
+    def delete_derived_batch_rows(self, table: str, batch_id: str, *, service_id: str) -> None:
+        self.inserts.append((f"clear derived of {table}", [], []))
+
+
+def test_retry_clears_derived_rows_of_the_earlier_attempt_before_inserting_again() -> None:
+    client = FakeHttpClickHouse()
+    adapter, batch = AggregateBatchAdapter(client), _batch()
+    real_insert = client.insert_rows
+
+    def _fail_facts(table: str, columns: list[str], rows: list[tuple]) -> None:
+        if table == "request_aggregates":
+            raise RuntimeError("connection lost")
+        real_insert(table, columns, rows)
+
+    client.insert_rows = _fail_facts  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="connection lost"):
+        adapter.insert(batch)
+    assert "clear derived of request_aggregates" not in [table for table, _, _ in client.inserts]
+
+    client.insert_rows = real_insert  # type: ignore[method-assign]
+    assert adapter.insert(batch).rows_inserted == 2
+    order = [table for table, _, _ in client.inserts if table != "high_scale_batch_publications"]
+    assert order == ["clear derived of request_aggregates", "request_aggregates"]
+
 
 def test_inserts_exact_allowlisted_shape() -> None:
     client = FakeHttpClickHouse()
@@ -2204,12 +2228,12 @@ def test_rows_that_mark_a_batchs_hours_are_written_before_the_rest(monkeypatch: 
     rows = tuple(
         {"bucket_start": f"2026-09-11T0{hour}:00:00+00:00", "dimension": dimension, "value": "x", "count": 1}
         for hour in (1, 2)
-        for dimension in ("url", "status", "country", "method")
+        for dimension in ("url", "status", "country", "cache")
     )
     client = FakeHttpClickHouse()
     AggregateBatchAdapter(client).insert(dataclasses.replace(_batch(), rows=rows))
     chunks = [[row[2] for row in rows] for table, _, rows in client.inserts if table == "request_aggregates"]
-    assert chunks == [["status", "method"], ["status", "method"], ["url", "country"], ["url", "country"]]
+    assert chunks == [["status", "cache"], ["status", "cache"], ["url", "country"], ["url", "country"]]
 
 
 def test_duplicate_retry_does_not_insert_twice() -> None:

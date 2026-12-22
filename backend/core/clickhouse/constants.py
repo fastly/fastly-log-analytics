@@ -24,6 +24,10 @@ CLICKHOUSE_FACT_COLUMNS = (
     "url",
     "conn_requests",
 )
+# Readers of the hourly aggregates find the hours an unpublished batch touches by these rows. Both fields are always
+# logged and every request has a cache state, so an hour with any row of a batch has one of these: written first,
+# deleted last.
+ROLLUP_HOUR_DIMENSIONS = ("cache", "status")
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
     {
         "high_scale_batch_publications",

@@ -63,7 +63,8 @@ def test_schema_install_is_create_only_with_no_alter_or_system_inspection() -> N
     clickhouse_batch.install_clickhouse_schema(installed)  # type: ignore[arg-type]
 
     assert restored.statements == installed.statements
-    assert not [s for s in installed.statements if s.lstrip().upper().startswith("ALTER")]
+    # Every start runs this beside working ingest: a dropped view would miss what arrives before it is back.
+    assert not [s for s in installed.statements if s.lstrip().upper().startswith(("ALTER", "DROP"))]
     assert not [s for s in installed.statements if "system." in s]
 
 

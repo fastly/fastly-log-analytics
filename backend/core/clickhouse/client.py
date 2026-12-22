@@ -39,6 +39,7 @@ from backend.core.clickhouse.constants import (
     MAX_BATCH_ROWS,
     PAYLOAD_COLUMNS,
     PUBLICATION_HEARTBEAT_S,
+    ROLLUP_HOUR_DIMENSIONS,
     Artifact,
     ClickHouseError,
     Dataset,
@@ -161,6 +162,8 @@ _PUB_FENCE_MIN_STALE_S = 300
 if _PUB_FENCE_MIN_STALE_S < 2 * _PUB_FENCE_DELTA_MARGIN_S:
     raise RuntimeError("publication stale threshold must stay well above the heartbeat plus clock-skew margin")
 _PUB_FENCE_MAX_IDS = 250
+# Batches publish within seconds, so a list from before a quiet spell would hide ones that have long been published.
+_PUB_FENCE_MAX_AGE_S = 120.0
 _PUB_FENCE_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _PUB_FENCE_SERVICE_RE = re.compile(r"(?<![A-Za-z0-9_])service_id\s*=\s*(\{service_id:String\}|'(?:\\.|[^'\\])*'(?!'))")
 _PUB_FENCE_DELTA_RE = re.compile(
@@ -392,8 +395,9 @@ class ClickHouseClient:
             return None
         with self._pub_fence_lock:
             cached = self._pub_fence_cache.get(service_id)
-            if cached is not None:
-                if (time.monotonic() - cached[0]) >= 30.0 and service_id not in self._pub_fence_refreshing:
+            age = time.monotonic() - cached[0] if cached is not None else 0.0
+            if cached is not None and age < _PUB_FENCE_MAX_AGE_S:
+                if age >= 30.0 and service_id not in self._pub_fence_refreshing:
                     self._pub_fence_refreshing.add(service_id)
                     threading.Thread(target=self._refresh_pending_batches_bg, args=(service_id,), daemon=True).start()
                 return cached[1]
@@ -892,13 +896,41 @@ class ClickHouseClient:
         """Synchronously remove a failed high-scale batch before a retry."""
         if table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
-        targets = [table, *_BATCH_DERIVED_TABLES.get(table, ())]
-        for target in targets:
-            self.execute(
-                f"ALTER TABLE `{target}` DELETE WHERE batch_id={{batch_id:UUID}} SETTINGS mutations_sync=2",
-                {"batch_id": batch_id},
-            )
+        failure: ClickHouseError | None = None
+        for target in (table, *_BATCH_DERIVED_TABLES.get(table, ())):
+            try:
+                self._delete_batch_from(target, batch_id)
+            except ClickHouseError as exc:
+                # ClickHouse still finishes a delete that timed out here; the other tables need theirs too.
+                failure = failure or exc
         bump_batch_delete_generation()
+        if failure is not None:
+            raise failure
+
+    def delete_derived_batch_rows(self, table: str, batch_id: str, *, service_id: str) -> None:
+        """Clear what an earlier attempt at a batch left in the tables its views fill, before it is inserted again.
+
+        A cleanup can be cut off between tables, and a second copy there would count twice.
+        """
+        for target in _BATCH_DERIVED_TABLES.get(table, ()):
+            where = "service_id={service_id:String} AND batch_id={batch_id:UUID}"
+            if target == "request_aggregates_1h":
+                where += f" AND dimension IN {ROLLUP_HOUR_DIMENSIONS}"
+            if self.execute(
+                f"SELECT 1 AS found FROM `{target}` WHERE {where} LIMIT 1",
+                {"service_id": service_id, "batch_id": batch_id},
+            ):
+                self._delete_batch_from(target, batch_id)
+                bump_batch_delete_generation()
+
+    def _delete_batch_from(self, target: str, batch_id: str) -> None:
+        conditions = ["batch_id={batch_id:UUID}"]
+        if target == "request_aggregates_1h":
+            conditions.insert(0, f"batch_id={{batch_id:UUID}} AND dimension NOT IN {ROLLUP_HOUR_DIMENSIONS}")
+        for condition in conditions:
+            self.execute(
+                f"ALTER TABLE `{target}` DELETE WHERE {condition} SETTINGS mutations_sync=2", {"batch_id": batch_id}
+            )
 
     def health(self) -> dict:
         """Exercise authenticated database access; unavailable is an explicit exception."""

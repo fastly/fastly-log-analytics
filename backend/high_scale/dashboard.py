@@ -87,7 +87,7 @@ from backend.models.analytics import (
 )
 from backend.models.common import ResponseCacheObservation
 from backend.repositories.utils.response_cache import cache_result, coalesce
-from backend.utils.bounded_cache import CacheRegistry, SWRTTLCache
+from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry, SWRTTLCache
 from backend.utils.date_utils import ensure_utc, parse_iso_utc, safe_iso
 
 logger = logging.getLogger(__name__)
@@ -227,10 +227,14 @@ def _source_extents(
         if total <= 0:
             out[src.label] = (0, None, None)
             continue
-        if earliest is None or any(_iso_at_or_past(part[1], earliest, earlier=True) for part in hidden):
+        if any(_iso_at_or_past(part[1], earliest, earlier=True) for part in hidden):
             earliest = _published_edge(client, src, params, f"domain_{idx}", "ASC")
-        if latest is None or any(_iso_at_or_past(part[2], latest, earlier=False) for part in hidden):
+        elif earliest is None:
+            earliest = _far_edge(client, src, params, f"domain_{idx}", "ASC")
+        if any(_iso_at_or_past(part[2], latest, earlier=False) for part in hidden):
             latest = _published_edge(client, src, params, f"domain_{idx}", "DESC")
+        elif latest is None:
+            latest = _far_edge(client, src, params, f"domain_{idx}", "DESC")
         out[src.label] = (total, earliest, latest)
     return out
 
@@ -251,6 +255,22 @@ def _published_edge(client: Any, src: _ExtentSource, params: dict[str, Any], par
         params,
     )
     return _normalize_extent_iso(rows[0].get("edge")) if rows else None
+
+
+# The header refreshes every few seconds, and finding an end this far from the table's reads all the service's times.
+_far_edges: BoundedTTLCache[tuple[int, str, str, str], str] = BoundedTTLCache(maxsize=512, ttl_seconds=600.0)
+CacheRegistry.register("high_scale.dashboard._far_edges", _far_edges)
+
+
+def _far_edge(client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: str) -> str | None:
+    """An end of a service that started later than the table's first hour or has been quiet for its last one."""
+    key = (client_cache_token(client), str(params["service_id"]), src.label, order)
+    if (known := _far_edges.get(key)) is not None:
+        return known
+    edge = _published_edge(client, src, params, param, order)
+    if edge is not None:
+        _far_edges[key] = edge
+    return edge
 
 
 def _query_source_extents(

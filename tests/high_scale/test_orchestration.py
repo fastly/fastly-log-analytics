@@ -1522,6 +1522,9 @@ class FakeHttpClickHouse:
             return [{"row_count": len(self.facts.get(str(params["batch_id"]), []))}]
         raise AssertionError(f"unexpected query: {sql}")
 
+    def delete_derived_batch_rows(self, table: str, batch_id: str, *, service_id: str) -> None:
+        pass
+
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> None:
         self.inserts.append((table, columns, rows))
         if table == "high_scale_batch_publications":

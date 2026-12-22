@@ -394,10 +394,6 @@ def visible_publication_fence_sql(
     )
 
 
-# Every request has a method, so any hour a batch touches holds a row of one of these.
-ROLLUP_HOUR_DIMENSIONS = ("status", "method")
-
-
 def visible_rollup_publication_fence_sql(domain: str) -> str:
     """Fence rollup rows by publication receipt."""
     if not _DOMAIN_IDENT_RE.fullmatch(domain):

@@ -1232,7 +1232,7 @@ def test_hourly_rollup_answers_from_its_projection_exactly_as_the_batch_filter_d
         "if(b = 25, 'pending', 'visible'), 1, now() FROM (SELECT number AS b FROM numbers(960))",
         "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
         f"SELECT '{SERVICE}', toDateTime('{day:%F %T}', 'UTC') + INTERVAL intDiv(b, 40) HOUR, "
-        f"arrayJoin(['status', 'method', 'pop']), toString(b % 3), b + 1, {batch} "
+        f"arrayJoin(['cache', 'status', 'pop']), toString(b % 3), b + 1, {batch} "
         "FROM (SELECT number AS b FROM numbers(960))",
         "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
         f"SELECT '{SERVICE}', toDateTime('{day:%F} 03:00:00', 'UTC'), arrayJoin(['status', 'pop']), '0', 5000, "

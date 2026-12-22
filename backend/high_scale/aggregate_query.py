@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse import ClickHouseError
+from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
 from backend.high_scale._common import (
-    ROLLUP_HOUR_DIMENSIONS,
     is_real_clickhouse_client,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
