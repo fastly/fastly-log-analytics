@@ -1653,10 +1653,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         }
     }
 
-    fn sync_front_auth_epoch(&self, auth: &AuthService<'_, S>) {
-        let Ok(epoch) = auth.auth_epoch() else {
-            return;
-        };
+    fn sync_front_auth_epoch(&self, epoch: u64) {
         let (Ok(Some(front_sid)), Ok(Some(dict_id)), Ok(Some(token))) = (
             self.runtime.config("front_service_id"),
             self.runtime.config("front_auth_dictionary_id"),
@@ -2196,8 +2193,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             ("POST", "/api/auth/logout") => {
                 let _: Empty = parse(request)?;
                 if let Some(cookie) = request.cookie("fla_session") {
-                    if auth.logout(&cookie, ip, now)? {
-                        self.sync_front_auth_epoch(auth);
+                    if let Some(epoch) = auth.logout(&cookie, ip, now)? {
+                        self.sync_front_auth_epoch(epoch);
                     }
                 }
                 Ok(clear_session_and_cdn_cookies(json_response(
@@ -2386,19 +2383,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 match (request.method.as_str(), parts.as_slice()) {
                     ("PATCH", ["api", "admin", "users", target]) => {
                         let body: RoleChange = parse(request)?;
-                        auth.set_role(&actor.id, target, body.role, ip, now)?;
-                        self.sync_front_auth_epoch(auth);
-                        let user = auth
-                            .users(&actor.id)?
-                            .into_iter()
-                            .find(|user| user.id == *target)
-                            .ok_or(AuthError::NotFound)?;
+                        let (user, epoch) = auth.set_role(&actor.id, target, body.role, ip, now)?;
+                        self.sync_front_auth_epoch(epoch);
                         Ok(json_response(user_json(&user)))
                     }
                     ("POST", ["api", "admin", "users", target, "revoke"]) => {
                         let _: Empty = parse(request)?;
-                        auth.revoke_user(&actor.id, target, ip, now)?;
-                        self.sync_front_auth_epoch(auth);
+                        let epoch = auth.revoke_user(&actor.id, target, ip, now)?;
+                        self.sync_front_auth_epoch(epoch);
                         Ok(json_response(json!({"ok":true})))
                     }
                     (
@@ -2406,8 +2398,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         ["api", "admin", "users", target, "passkeys", credential, "revoke"],
                     ) => {
                         let _: Empty = parse(request)?;
-                        auth.revoke_credential(&actor.id, target, credential, ip, now)?;
-                        self.sync_front_auth_epoch(auth);
+                        let epoch =
+                            auth.revoke_credential(&actor.id, target, credential, ip, now)?;
+                        self.sync_front_auth_epoch(epoch);
                         Ok(json_response(json!({"ok":true})))
                     }
                     ("POST", ["api", "admin", "invites", target, "revoke"]) => {

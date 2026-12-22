@@ -3840,7 +3840,10 @@ fn dispatch(
     {
         cron_state.jobs.merge(&sched.mirror.jobs);
         if let Some(last) = deferred_idle.last() {
-            cron_state.last_tick = cron_state.last_tick.max(sched.mirror.jobs.ingest.last_run);
+            cron_state.last_tick = cron_state
+                .last_tick
+                .max(sched.mirror.jobs.ingest.last_run)
+                .max(sched.mirror.jobs.rum.last_run);
             cron_state.last_bucket = cron_state.last_bucket.max(Some(last.run.bucket));
         }
     }
@@ -4578,6 +4581,11 @@ fn dispatch(
         outcome = "idle".to_owned();
     }
 
+    let has_rum = stages.iter().any(|s| s.kind == TICK_STAGES[1]);
+    let rum_idle_ok = !has_rum
+        || (cron_state.jobs.rum.service_id.as_deref() == Some(svc.service_id.as_str())
+            && cron_state.jobs.rum.last_success_period_s
+                == Some(schedule::period_s(mirror.rum_log_period_s)));
     let steady_state_idle = cached_sched.is_some()
         && !manual
         && cron_record.is_some()
@@ -4585,15 +4593,19 @@ fn dispatch(
         && cron_state.jobs.ingest.idle_streak >= 1
         && cron_state.jobs.ingest.last_success_period_s
             == Some(schedule::period_s(u64::from(svc.log_period)))
+        && rum_idle_ok
+        && next_rum_first.is_none_or(|next| next == cron_state.rum_first)
         && outcome == "idle"
         && maint_reply.is_none()
         && compact_reply.is_none()
         && stage_rows.is_empty()
         && compact_rows.is_empty()
-        && stages.len() == 1
-        && stages[0].kind == TICK_STAGES[0]
-        && stages[0].outcome == "idle"
-        && !stages[0].more_pending
+        && !stages.is_empty()
+        && stages.iter().all(|s| {
+            matches!(s.kind, "request_ingest" | "rum_ingest")
+                && s.outcome == "idle"
+                && !s.more_pending
+        })
         && !raw_delete_ran;
     let defer_kv_writes =
         steady_state_idle && (deferred_idle.len() + 1) < schedule::IDLE_WRITE_BATCH as usize;
@@ -4683,6 +4695,9 @@ fn dispatch(
                 WritableLogKind::CronRuns,
                 deferred.row.clone(),
             );
+            for extra in &deferred.extra_rows {
+                write_log(runtime, &buffer, WritableLogKind::CronRuns, extra.clone());
+            }
         }
         for (kind, row) in &rows {
             write_log(runtime, &buffer, *kind, row.clone());
@@ -4722,13 +4737,14 @@ fn dispatch(
     };
 
     if defer_kv_writes {
-        if let Some((_, row)) = rows
+        let mut cron_rows = rows
             .into_iter()
-            .find(|(kind, _)| *kind == WritableLogKind::CronRuns)
-        {
+            .filter_map(|(kind, row)| (kind == WritableLogKind::CronRuns).then_some(row));
+        if let Some(row) = cron_rows.next() {
             deferred_idle.push(schedule::DeferredIdleRun {
                 run: run.clone(),
                 row,
+                extra_rows: cron_rows.collect(),
             });
         }
         cron_state
@@ -5637,5 +5653,218 @@ mod audit_outbox_tests {
         let rt = setup(idle_cron(Some(false), 1_700_000_010));
         run_dispatch(&rt, Some(&sched));
         assert_eq!(rt.bf_reads.get(), 1);
+    }
+
+    #[test]
+    fn dispatch_defers_rum_aligned_idle_tick_and_buffers_all_cron_rows() {
+        struct RumTickRt {
+            kv: RefCell<BTreeMap<String, (String, Value)>>,
+            cron_writes: Cell<u32>,
+            next_gen: Cell<u64>,
+            log_puts: RefCell<Vec<String>>,
+        }
+        impl crate::setup::SetupStores for RumTickRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for RumTickRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0x33; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
+                    generation: generation.clone(),
+                    value: value.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
+                    return Ok(false);
+                }
+                if key == "cron:state" {
+                    self.cron_writes.set(self.cron_writes.get() + 1);
+                }
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(key.into(), (self.next_gen.get().to_string(), value.clone()));
+                Ok(true)
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+                if req.method == "PUT" {
+                    self.log_puts.borrow_mut().push(req.key.to_owned());
+                }
+                Ok(FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let setup = |rum_period_s: Option<u64>, rum_first: bool, rum_service: Option<&str>| {
+            let mut svc = service();
+            svc.rum.enabled = true;
+            svc.rum.log_period = 120;
+            let mut cron = CronState {
+                backfill_active: Some(false),
+                rum_first,
+                ..Default::default()
+            };
+            cron.jobs.ingest.idle_streak = 1;
+            cron.jobs.ingest.last_success_period_s = Some(120);
+            cron.jobs.rum.service_id = rum_service.map(str::to_owned);
+            cron.jobs.rum.last_success_period_s = rum_period_s;
+            cron.jobs.raw_delete.last_run = Some(1_700_000_000);
+            cron.jobs.maint.last_run = Some(1_700_000_000);
+            let rt = RumTickRt {
+                kv: RefCell::new(BTreeMap::new()),
+                cron_writes: Cell::new(0),
+                next_gen: Cell::new(1),
+                log_puts: RefCell::new(Vec::new()),
+            };
+            rt.kv.borrow_mut().insert(
+                "admin:install".into(),
+                ("1".into(), json!({"service_id": "svc", "fence": 0})),
+            );
+            rt.kv.borrow_mut().insert(
+                "svc:svc".into(),
+                ("1".into(), serde_json::to_value(svc).unwrap()),
+            );
+            rt.kv.borrow_mut().insert(
+                "cron:state".into(),
+                ("1".into(), serde_json::to_value(cron).unwrap()),
+            );
+            rt
+        };
+        let run_dispatch = |rt: &RumTickRt, cached: &schedule::Sched| {
+            let carried = std::cell::Cell::new(false);
+            dispatch(
+                rt,
+                "clock",
+                "clock",
+                "cron-rum",
+                true,
+                (0, 0),
+                &carried,
+                Some(cached),
+                std::time::Instant::now(),
+            )
+            .unwrap()
+        };
+
+        // Matching RUM cadence + service_id + stable rum_first defers KV writes and buffers both rows.
+        let rt = setup(Some(120), false, Some("svc"));
+        let sched = schedule::Sched {
+            cron_generation: Some("1".into()),
+            ..Default::default()
+        };
+        let done = run_dispatch(&rt, &sched);
+        assert_eq!(rt.cron_writes.get(), 0);
+        assert_eq!(done.deferred_idle.len(), 1);
+        assert_eq!(done.deferred_idle[0].row["cron_kind"], TICK_STAGES[0]);
+        assert_eq!(done.deferred_idle[0].extra_rows.len(), 1);
+        assert_eq!(
+            done.deferred_idle[0].extra_rows[0]["cron_kind"],
+            TICK_STAGES[1]
+        );
+
+        // Flushing the buffered RUM-aligned idle run writes both CronRuns rows to the outbox
+        // while keeping only one CronRun entry in cron:state history.
+        let mut flush_sched = sched.clone();
+        flush_sched.deferred_idle = done.deferred_idle.clone();
+        flush_sched
+            .deferred_idle
+            .extend(std::iter::repeat_n(done.deferred_idle[0].clone(), 4));
+        let flushed = run_dispatch(&rt, &flush_sched);
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert!(flushed.deferred_idle.is_empty());
+        let outbox_ndjson: String = rt
+            .kv
+            .borrow()
+            .iter()
+            .filter(|(k, _)| k.starts_with("logq_svc_"))
+            .filter_map(|(_, (_, v))| v["ndjson"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cron_lines: Vec<Value> = outbox_ndjson
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["kind"] == "cron_runs")
+            .collect();
+        assert_eq!(
+            cron_lines
+                .iter()
+                .filter(|r| r["cron_kind"] == TICK_STAGES[0])
+                .count(),
+            6
+        );
+        assert_eq!(
+            cron_lines
+                .iter()
+                .filter(|r| r["cron_kind"] == TICK_STAGES[1])
+                .count(),
+            6
+        );
+        assert_eq!(
+            rt.kv.borrow()["cron:state"].1["runs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
+
+        // Mismatched rum.last_success_period_s flushes immediately instead of deferring.
+        let rt = setup(Some(60), false, Some("svc"));
+        let done = run_dispatch(&rt, &sched);
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert!(done.deferred_idle.is_empty());
+
+        // Clearing rum_first: true -> false persists immediately so rum_first does not stick.
+        let rt = setup(Some(120), true, Some("svc"));
+        let done = run_dispatch(&rt, &sched);
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert!(done.deferred_idle.is_empty());
+        assert_eq!(rt.kv.borrow()["cron:state"].1["rum_first"], false);
     }
 }

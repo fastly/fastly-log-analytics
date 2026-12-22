@@ -697,9 +697,9 @@ impl<'a, S: StateStore> AuthService<'a, S> {
         Ok((materialized, state.usage_logging, state.auth_epoch))
     }
 
-    pub fn logout(&self, cookie: &str, ip: &str, now: u64) -> Result<bool, Error> {
+    pub fn logout(&self, cookie: &str, ip: &str, now: u64) -> Result<Option<u64>, Error> {
         let Ok(claims) = session::verify(cookie, &self.config.session_key, now) else {
-            return Ok(false);
+            return Ok(None);
         };
         let digest = hash(cookie);
         self.update(|state| {
@@ -708,25 +708,25 @@ impl<'a, S: StateStore> AuthService<'a, S> {
                 .get(&claims.sub)
                 .is_some_and(|u| !u.revoked && u.credentials.iter().any(|c| !c.revoked));
             if !active_user || claims.policy_version != state.policy_version {
-                return Ok(false);
+                return Ok(None);
             }
             prune(state, now);
             if state.revoked_sessions.iter().any(|s| s.digest == digest) {
-                return Ok(false);
+                return Ok(None);
             }
             if state
                 .user_min_session_exp
                 .get(&claims.sub)
                 .is_some_and(|&floor| floor > now && claims.exp <= floor)
             {
-                return Ok(false);
+                return Ok(None);
             }
             let ring = state
                 .user_revoked_sessions
                 .entry(claims.sub.clone())
                 .or_default();
             if ring.iter().any(|s| s.digest == digest) {
-                return Ok(false);
+                return Ok(None);
             }
             ring.push(RevokedSession {
                 digest: digest.clone(),
@@ -746,8 +746,9 @@ impl<'a, S: StateStore> AuthService<'a, S> {
                 }
             }
             state.auth_epoch = state.auth_epoch.saturating_add(1);
+            let epoch = state.auth_epoch;
             audit(state, &claims.sub, "logout", &claims.sub, ip, now);
-            Ok(true)
+            Ok(Some(epoch))
         })
     }
 
@@ -844,7 +845,7 @@ impl<'a, S: StateStore> AuthService<'a, S> {
         role: Role,
         ip: &str,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<(User, u64), Error> {
         if role != Role::Admin {
             self.ensure_admin_survives(actor, target, None)?;
         }
@@ -854,13 +855,30 @@ impl<'a, S: StateStore> AuthService<'a, S> {
                 return Err(Error::Forbidden);
             }
             protect_last_admin(state, target, role != Role::Admin)?;
-            state.users.get_mut(target).ok_or(Error::NotFound)?.role = role;
+            let mut updated = {
+                let user = state.users.get_mut(target).ok_or(Error::NotFound)?;
+                user.role = role;
+                user.clone()
+            };
+            if updated.last_login_at.is_none() {
+                updated.last_login_at = state
+                    .recent_audit
+                    .iter()
+                    .chain(&state.audit)
+                    .filter(|entry| {
+                        entry.target == target
+                            && (entry.action == "login" || entry.action == "user_registered")
+                    })
+                    .map(|entry| entry.time)
+                    .max();
+            }
             state.auth_epoch = state.auth_epoch.saturating_add(1);
+            let epoch = state.auth_epoch;
             audit(state, actor, "role_changed", target, ip, now);
-            Ok(())
+            Ok((updated, epoch))
         })
     }
-    pub fn revoke_user(&self, actor: &str, target: &str, ip: &str, now: u64) -> Result<(), Error> {
+    pub fn revoke_user(&self, actor: &str, target: &str, ip: &str, now: u64) -> Result<u64, Error> {
         self.ensure_admin_survives(actor, target, None)?;
         self.update(|state| {
             admin(state, actor)?;
@@ -869,8 +887,9 @@ impl<'a, S: StateStore> AuthService<'a, S> {
             state.user_revoked_sessions.remove(target);
             state.user_min_session_exp.remove(target);
             state.auth_epoch = state.auth_epoch.saturating_add(1);
+            let epoch = state.auth_epoch;
             audit(state, actor, "user_revoked", target, ip, now);
-            Ok(())
+            Ok(epoch)
         })
     }
     pub fn revoke_credential(
@@ -880,7 +899,7 @@ impl<'a, S: StateStore> AuthService<'a, S> {
         credential_id: &str,
         ip: &str,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         self.ensure_admin_survives(actor, target, Some(credential_id))?;
         self.update(|state| {
             admin(state, actor)?;
@@ -898,8 +917,9 @@ impl<'a, S: StateStore> AuthService<'a, S> {
                 .ok_or(Error::NotFound)?
                 .revoked = true;
             state.auth_epoch = state.auth_epoch.saturating_add(1);
+            let epoch = state.auth_epoch;
             audit(state, actor, "credential_revoked", target, ip, now);
-            Ok(())
+            Ok(epoch)
         })
     }
     fn ensure_admin_survives(
@@ -1148,14 +1168,14 @@ mod tests {
         let auth = AuthService::new(&store, &cfg);
         let token = session::issue(&state.users["u1"], 0, 100, &key).unwrap();
 
-        assert!(!auth.logout("forged.token", "192.0.2.1", 100).unwrap());
+        assert_eq!(auth.logout("forged.token", "192.0.2.1", 100).unwrap(), None);
         assert_eq!(auth.auth_epoch().unwrap(), 0);
 
-        assert!(auth.logout(&token, "192.0.2.1", 100).unwrap());
+        assert_eq!(auth.logout(&token, "192.0.2.1", 100).unwrap(), Some(1));
         assert_eq!(auth.auth_epoch().unwrap(), 1);
 
-        // Duplicate logout returns Ok(false) and leaves auth_epoch at 1
-        assert!(!auth.logout(&token, "192.0.2.1", 101).unwrap());
+        // Duplicate logout returns Ok(None) and leaves auth_epoch at 1
+        assert_eq!(auth.logout(&token, "192.0.2.1", 101).unwrap(), None);
         assert_eq!(auth.auth_epoch().unwrap(), 1);
     }
 

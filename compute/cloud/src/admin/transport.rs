@@ -379,7 +379,7 @@ pub fn allow_stale_pop_overwrite(
             return last["run_id"].as_str().is_some()
                 && new_value["run_id"].as_str() != last["run_id"].as_str();
         }
-        return true;
+        return false;
     }
     key.ends_with(":watermark")
         && new_value["run_id"]
@@ -1606,30 +1606,51 @@ mod tests {
                 120_000,
             ));
         }
-        // Other coordinated keys require local write + >=2s dead gen.
+        // Unlisted coordinated keys (locks, plans, cron/job/billing/compact state) never
+        // blind-overwrite after a stale POP 412, even with a prior local write.
+        for key in [
+            "other",
+            crate::ingest::retention::RECONCILE_KEY,
+            "reconcile_lock:svc1",
+            crate::ingest::PLAN_KEY,
+            "ingest:rum:plan",
+            "cron:state",
+            crate::admin::reset::JOB_KEY,
+            "logs:delete_history",
+            crate::ingest::BACKFILL_KEY,
+            "logs:compact_state",
+            "logs:billing_state",
+        ] {
+            assert!(
+                !super::allow_stale_pop_overwrite(
+                    key,
+                    None,
+                    &state_val,
+                    Some("100"),
+                    1_000,
+                    "100",
+                    5_000,
+                ),
+                "{key} must block without local write"
+            );
+            assert!(
+                !super::allow_stale_pop_overwrite(
+                    key,
+                    Some(&state_val),
+                    &state_val,
+                    Some("100"),
+                    1_000,
+                    "100",
+                    5_000,
+                ),
+                "{key} must block even with local write"
+            );
+        }
+        // Watermarks with a local write still wait until >=2s dead gen.
         assert!(!super::allow_stale_pop_overwrite(
-            "other",
-            None,
-            &state_val,
-            Some("100"),
-            1_000,
-            "100",
-            5_000,
-        ));
-        assert!(super::allow_stale_pop_overwrite(
-            "other",
-            Some(&state_val),
-            &state_val,
-            Some("100"),
-            1_000,
-            "100",
-            3_000,
-        ));
-        // Too soon (< 2s) still waits.
-        assert!(!super::allow_stale_pop_overwrite(
-            "other",
-            Some(&state_val),
-            &state_val,
+            crate::ingest::WATERMARK_KEY,
+            Some(&prev_wm),
+            &next_wm,
             Some("100"),
             1_000,
             "100",

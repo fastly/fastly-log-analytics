@@ -275,84 +275,126 @@ fn sync_snapshot(
 ) {
     if service.status != "active"
         || service.data_reset.is_some()
-        || runtime.admin_remaining_calls() < if committed.is_some() { 2 } else { 4 }
+        || runtime.admin_remaining_calls() < if committed.is_some() { 1 } else { 4 }
     {
         return;
     }
 
-    let Ok(views_rec) = runtime.admin_get(&crate::views::key(&service.service_id)) else {
-        return;
-    };
-    let views: Vec<crate::views::SavedView> = views_rec
-        .and_then(|rec| Deserialize::deserialize(&rec.value["views"]).ok())
-        .unwrap_or_default();
-
-    // Stream commits never read or write the peer's eventually consistent KV state.
-    let read = |stream: &str| -> Result<Option<Value>, String> {
-        if let Some((current, value)) = committed {
-            return Ok((stream == current).then(|| value.clone()));
-        }
-        Ok(runtime
-            .admin_get(&crate::ingest::watermark_key(stream))?
-            .map(|rec| rec.value))
-    };
-    let Ok(wm_rec) = read("request") else {
-        return;
-    };
-    let (catalog_head, floor_key) = match &wm_rec {
-        Some(wm) => {
-            let head = crate::ingest::catalog::head(wm)
+    let scope = crate::ingest::scope(service);
+    let state_value = if let Some((stream, watermark)) = committed {
+        let Ok(fields) = committed_raw_fields(watermark, &scope, stream) else {
+            return;
+        };
+        let mut value = json!({
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": runtime.now(),
+            "service_id": service.service_id,
+        });
+        let Some(obj) = value.as_object_mut() else {
+            return;
+        };
+        let floor_key = watermark[crate::ingest::FLOOR_FIELD].as_str();
+        if stream == "request" {
+            let catalog_head = crate::ingest::catalog::head(watermark)
                 .ok()
                 .filter(|h| h.generation > 0 || h.manifest.is_some() || !h.days.is_empty());
-            let floor = wm[crate::ingest::FLOOR_FIELD].as_str().map(str::to_owned);
-            (head, floor)
-        }
-        None => (None, None),
-    };
-
-    let Ok(rum_rec) = read(crate::ingest::rum::STREAM) else {
-        return;
-    };
-    let (rum_stats, rum_floor_key) = match &rum_rec {
-        Some(rec) => {
-            let stats = rec
+            if let Some(head) = catalog_head {
+                if let Ok(head_val) = serialize(&head) {
+                    obj.insert("catalog_head".into(), head_val);
+                }
+            }
+            if let Some(fk) = floor_key {
+                obj.insert("floor_key".into(), json!(fk));
+            }
+        } else {
+            if let Some(mut stats) = watermark
                 .get(crate::ingest::RUM_STATS_FIELD)
                 .filter(|v| !v.is_null())
-                .cloned();
-            let rfk = rec[crate::ingest::FLOOR_FIELD].as_str().map(str::to_owned);
-            (stats, rfk)
-        }
-        None => (None, None),
-    };
-
-    if runtime.admin_remaining_calls() == 0 {
-        return;
-    }
-
-    let Ok(mut state_value) = build_dr_state(
-        service,
-        views,
-        catalog_head,
-        floor_key,
-        rum_stats,
-        runtime.now(),
-    ) else {
-        return;
-    };
-    if let (Some(rfk), Some(obj)) = (rum_floor_key, state_value.as_object_mut()) {
-        obj.insert("rum_floor_key".into(), json!(rfk));
-    }
-    let scope = crate::ingest::scope(service);
-    for (stream, record) in [("request", wm_rec), (crate::ingest::rum::STREAM, rum_rec)] {
-        if let Some(wm) = record {
-            let Ok(fields) = committed_raw_fields(&wm, &scope, stream) else {
-                return;
-            };
-            if !fields.is_empty() {
-                state_value[format!("{stream}_watermark")] = Value::Object(fields);
+                .cloned()
+            {
+                scrub_secrets(&mut stats);
+                obj.insert("rum_stats".into(), stats);
+            }
+            if let Some(rfk) = floor_key {
+                obj.insert("rum_floor_key".into(), json!(rfk));
             }
         }
-    }
+        if !fields.is_empty() {
+            obj.insert(format!("{stream}_watermark"), Value::Object(fields));
+        }
+        value
+    } else {
+        let Ok(views_rec) = runtime.admin_get(&crate::views::key(&service.service_id)) else {
+            return;
+        };
+        let views: Vec<crate::views::SavedView> = views_rec
+            .and_then(|rec| Deserialize::deserialize(&rec.value["views"]).ok())
+            .unwrap_or_default();
+
+        let Ok(wm_rec) = runtime
+            .admin_get(&crate::ingest::watermark_key("request"))
+            .map(|rec| rec.map(|r| r.value))
+        else {
+            return;
+        };
+        let (catalog_head, floor_key) = match &wm_rec {
+            Some(wm) => {
+                let head = crate::ingest::catalog::head(wm)
+                    .ok()
+                    .filter(|h| h.generation > 0 || h.manifest.is_some() || !h.days.is_empty());
+                let floor = wm[crate::ingest::FLOOR_FIELD].as_str().map(str::to_owned);
+                (head, floor)
+            }
+            None => (None, None),
+        };
+
+        let Ok(rum_rec) = runtime
+            .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))
+            .map(|rec| rec.map(|r| r.value))
+        else {
+            return;
+        };
+        let (rum_stats, rum_floor_key) = match &rum_rec {
+            Some(rec) => {
+                let stats = rec
+                    .get(crate::ingest::RUM_STATS_FIELD)
+                    .filter(|v| !v.is_null())
+                    .cloned();
+                let rfk = rec[crate::ingest::FLOOR_FIELD].as_str().map(str::to_owned);
+                (stats, rfk)
+            }
+            None => (None, None),
+        };
+
+        if runtime.admin_remaining_calls() == 0 {
+            return;
+        }
+
+        let Ok(mut value) = build_dr_state(
+            service,
+            views,
+            catalog_head,
+            floor_key,
+            rum_stats,
+            runtime.now(),
+        ) else {
+            return;
+        };
+        if let (Some(rfk), Some(obj)) = (rum_floor_key, value.as_object_mut()) {
+            obj.insert("rum_floor_key".into(), json!(rfk));
+        }
+        for (stream, record) in [("request", wm_rec), (crate::ingest::rum::STREAM, rum_rec)] {
+            if let Some(wm) = record {
+                let Ok(fields) = committed_raw_fields(&wm, &scope, stream) else {
+                    return;
+                };
+                if !fields.is_empty() {
+                    value[format!("{stream}_watermark")] = Value::Object(fields);
+                }
+            }
+        }
+        value
+    };
     struct BoundedWriter {
         buf: Vec<u8>,
         limit: usize,
@@ -3436,5 +3478,136 @@ mod tests {
         assert_eq!(dr_value["views"][0]["name"], "Errors");
         assert_eq!(dr_value["rum_stats"]["rows"], 42);
         assert_eq!(state_key(&svc), "tenant-a/meta/cloud_dr_state.json");
+    }
+
+    #[test]
+    fn sync_committed_writes_minimal_stream_record_without_kv_reads() {
+        use std::cell::{Cell, RefCell};
+        struct MinimalDrRt {
+            remaining: Cell<u32>,
+            kv_reads: Cell<u32>,
+            puts: RefCell<Vec<(String, Value)>>,
+        }
+        impl crate::setup::SetupStores for MinimalDrRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for MinimalDrRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+                self.kv_reads.set(self.kv_reads.get() + 1);
+                panic!("sync_committed must not read KV");
+            }
+            fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                self.puts.borrow_mut().push((req.key.to_owned(), body));
+                Ok(FosResponse {
+                    status: 200,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let mut svc = bootstrap_service(
+            "owner".into(),
+            &RecoverInput {
+                token: "t".into(),
+                service_id: "svc1".into(),
+                fos_bucket: "logs".into(),
+                fos_region: "us-east-1".into(),
+                fos_prefix: "tenant".into(),
+            },
+            100,
+        );
+        svc.delete_after = false;
+        let rt = MinimalDrRt {
+            remaining: Cell::new(1),
+            kv_reads: Cell::new(0),
+            puts: RefCell::new(Vec::new()),
+        };
+        let store = crate::ingest::storage::Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let req_wm = json!({
+            "key": "tenant/raw/request/a.zst",
+            "floor_key": "tenant/raw/request/floor.zst",
+            "catalog": {
+                "version": crate::ingest::catalog::VERSION,
+                "generation": 7,
+                "recent": [{"cursor": "svc1:7", "generation": 7}]
+            }
+        });
+        sync_committed(&store, "request", &req_wm);
+        let rum_wm = json!({
+            "key": "tenant/raw/rum/b.zst",
+            "floor_key": "tenant/raw/rum/floor.zst",
+            "rum_stats": {"rows": 9, "at": 42, "api_token": "secret"}
+        });
+        sync_committed(&store, crate::ingest::rum::STREAM, &rum_wm);
+
+        assert_eq!(rt.kv_reads.get(), 0);
+        let puts = rt.puts.borrow();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(puts[0].0, "tenant/meta/cloud_dr_state.request.json");
+        let req_obj = puts[0].1.as_object().unwrap();
+        assert!(!req_obj.contains_key("service"));
+        assert!(!req_obj.contains_key("views"));
+        assert_eq!(req_obj["service_id"], "svc1");
+        assert_eq!(req_obj["schema_version"], SCHEMA_VERSION);
+        assert_eq!(req_obj["updated_at"], 1_700_000_000);
+        assert_eq!(req_obj["floor_key"], "tenant/raw/request/floor.zst");
+        assert_eq!(req_obj["catalog_head"]["generation"], 7);
+        assert_eq!(
+            req_obj["request_watermark"]["key"],
+            "tenant/raw/request/a.zst"
+        );
+
+        assert_eq!(puts[1].0, "tenant/meta/cloud_dr_state.rum.json");
+        let rum_obj = puts[1].1.as_object().unwrap();
+        assert!(!rum_obj.contains_key("service"));
+        assert!(!rum_obj.contains_key("views"));
+        assert_eq!(rum_obj["rum_floor_key"], "tenant/raw/rum/floor.zst");
+        assert_eq!(rum_obj["rum_stats"], json!({"rows": 9, "at": 42}));
+        assert_eq!(rum_obj["rum_watermark"]["key"], "tenant/raw/rum/b.zst");
     }
 }

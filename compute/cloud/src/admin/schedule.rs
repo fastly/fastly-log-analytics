@@ -265,6 +265,8 @@ impl Mirror {
 pub struct DeferredIdleRun {
     pub run: super::model::CronRun,
     pub row: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_rows: Vec<serde_json::Value>,
 }
 
 /// The Core Cache record. Not durable: everything but `last_seen` and the idle counters is

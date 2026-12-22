@@ -136,6 +136,12 @@ impl<K: Kv> ProjectedStore<K> {
     fn project(&self, change: &Change, revision: u64) -> Result<(), StateError> {
         let expected = serde_json::to_vec(&change.value)
             .map_err(|_| StateError("invalid projection".into()))?;
+        if change.previous.is_none()
+            && !change.key.starts_with("user:")
+            && self.put(&change.key, None, &expected, Some(revision))?
+        {
+            return Ok(());
+        }
         for _ in 0..2 {
             let current = self.get(&change.key)?;
             if let Some(record) = &current {
@@ -410,4 +416,122 @@ fn records(state: &AuthState, now: u64) -> Result<BTreeMap<String, Value>, State
 }
 fn serialization(_: serde_json::Error) -> StateError {
     StateError("record serialization failed".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct CountingKv {
+        items: RefCell<BTreeMap<String, KvRecord>>,
+        ops: RefCell<Vec<(&'static str, String)>>,
+        next_gen: Cell<u64>,
+    }
+
+    impl Kv for &CountingKv {
+        fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
+            self.ops.borrow_mut().push(("get", key.to_owned()));
+            Ok(self.items.borrow().get(key).cloned())
+        }
+        fn put(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: &[u8],
+            revision: Option<u64>,
+        ) -> Result<bool, StateError> {
+            self.ops.borrow_mut().push(("put", key.to_owned()));
+            let mut items = self.items.borrow_mut();
+            let matches = match (expected, items.get(key)) {
+                (None, None) => true,
+                (Some(gen), Some(existing)) => existing.generation == gen,
+                _ => false,
+            };
+            if !matches {
+                return Ok(false);
+            }
+            let gen = self.next_gen.get() + 1;
+            self.next_gen.set(gen);
+            items.insert(
+                key.to_owned(),
+                KvRecord {
+                    generation: gen.to_string(),
+                    value: value.to_vec(),
+                    revision,
+                },
+            );
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn project_new_non_user_key_uses_add_before_get_and_falls_back_on_conflict() {
+        let kv = CountingKv::default();
+        let store = ProjectedStore::new(&kv, 100);
+        for key in [
+            "audit:00000000000000000001",
+            "invite:inv1",
+            "webauthn_challenge:ch1",
+        ] {
+            kv.ops.borrow_mut().clear();
+            let change = Change {
+                key: key.into(),
+                value: serde_json::json!({"ok": true}),
+                previous: None,
+                previous_revision: None,
+            };
+            store.project(&change, 1).unwrap();
+            assert_eq!(*kv.ops.borrow(), vec![("put", key.to_owned())]);
+        }
+
+        // Replay of an already-materialized key returns Ok(false) on Add, then falls back to get.
+        kv.ops.borrow_mut().clear();
+        let replay = Change {
+            key: "audit:00000000000000000001".into(),
+            value: serde_json::json!({"ok": true}),
+            previous: None,
+            previous_revision: None,
+        };
+        store.project(&replay, 1).unwrap();
+        assert_eq!(
+            *kv.ops.borrow(),
+            vec![
+                ("put", "audit:00000000000000000001".to_owned()),
+                ("get", "audit:00000000000000000001".to_owned()),
+            ]
+        );
+
+        // Superseded revision is still rejected without overwriting.
+        kv.items.borrow_mut().insert(
+            "invite:superseded".into(),
+            KvRecord {
+                generation: "9".into(),
+                value: serde_json::to_vec(&serde_json::json!({"newer": true})).unwrap(),
+                revision: Some(5),
+            },
+        );
+        let stale = Change {
+            key: "invite:superseded".into(),
+            value: serde_json::json!({"older": true}),
+            previous: None,
+            previous_revision: None,
+        };
+        assert!(store.project(&stale, 2).is_err());
+
+        // New user:* keys still read before writing.
+        kv.ops.borrow_mut().clear();
+        let new_user = Change {
+            key: "user:u1".into(),
+            value: serde_json::json!({"id": "u1"}),
+            previous: None,
+            previous_revision: None,
+        };
+        store.project(&new_user, 1).unwrap();
+        assert_eq!(
+            *kv.ops.borrow(),
+            vec![("get", "user:u1".to_owned()), ("put", "user:u1".to_owned()),]
+        );
+    }
 }

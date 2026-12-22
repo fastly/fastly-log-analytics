@@ -682,6 +682,17 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                 started: Instant::now(),
                 vcpu_start: 0,
             });
+            let catalog_stats = (store.is_some() && service.data_reset.is_none())
+                .then(|| {
+                    runtime
+                        .admin_get(crate::ingest::WATERMARK_KEY)
+                        .ok()
+                        .flatten()
+                        .and_then(|rec| crate::ingest::catalog::head(&rec.value).ok())
+                        .filter(|head| head.version == crate::ingest::catalog::VERSION)
+                        .map(|head| head.statistics)
+                })
+                .flatten();
             let sample = sample_rate as f64 / 100.0;
             let field = if edge_only {
                 "edge_requests"
@@ -695,6 +706,14 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                     };
                     if let Some(base) = day[field].as_f64().filter(|_| day_ts >= since) {
                         day["expected_rows"] = json!((base * sample).round() as u64);
+                    }
+                    if let Some(stats) = catalog_stats.as_ref() {
+                        let rows = i64::try_from(day_ts)
+                            .ok()
+                            .and_then(|d| stats.get(&d))
+                            .map_or(0, |s| s.rows);
+                        day["ingested_rows"] = json!(rows);
+                        continue;
                     }
                     if let Some(store) = store.as_ref() {
                         let min_dir = crate::ingest::minute_dir(day_ts as i64);
@@ -5338,5 +5357,180 @@ mod tests {
         assert!(row.backlog);
         assert_eq!(row.outcome, "partial");
         assert!(!outcome.idle.rum_compact);
+    }
+
+    #[test]
+    fn logged_traffic_reads_v2_catalog_statistics_and_falls_back_otherwise() {
+        use std::cell::Cell;
+        struct CatalogTrafficRt {
+            base: TestRt,
+            today: u64,
+            wm_gets: Cell<u32>,
+            fos_lists: Cell<u32>,
+            cache_lookups: Cell<u32>,
+        }
+        impl crate::setup::SetupStores for CatalogTrafficRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for CatalogTrafficRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok(Some(format!("test-{name}")))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.today + 3_600
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                if k == crate::ingest::WATERMARK_KEY {
+                    self.wm_gets.set(self.wm_gets.get() + 1);
+                }
+                self.base.admin_get(k)
+            }
+            fn logged_traffic(&self, _: &str, _: u64, to: u64) -> Result<Value, String> {
+                Ok(json!({
+                    "days": [
+                        {"day": to - 2 * 86_400, "requests": 100, "edge_requests": 100},
+                        {"day": to - 86_400, "requests": 200, "edge_requests": 200},
+                        {"day": to, "requests": 300, "edge_requests": 300}
+                    ]
+                }))
+            }
+            fn admin_fos(
+                &self,
+                _: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.fos_lists.set(self.fos_lists.get() + 1);
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn core_cache_lookup(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError>
+            {
+                self.cache_lookups.set(self.cache_lookups.get() + 1);
+                Ok(None)
+            }
+        }
+        let today = 1_700_006_400u64 / 86_400 * 86_400;
+        let rt = CatalogTrafficRt {
+            base: TestRt::default(),
+            today,
+            wm_gets: Cell::new(0),
+            fos_lists: Cell::new(0),
+            cache_lookups: Cell::new(0),
+        };
+        rt.base.kv.borrow_mut().insert(
+            "admin:install".into(),
+            json!({"service_id": "svc1", "job_id": null, "fence": 0}),
+        );
+        let base_svc = json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 100, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket-a", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null, "rum": {"enabled": false}
+        });
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert("svc:svc1".into(), base_svc.clone());
+        let closed_day = today - 2 * 86_400;
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({
+                "catalog": {
+                    "version": crate::ingest::catalog::VERSION,
+                    "generation": 5,
+                    "recent": [{"cursor": "svc1:5", "generation": 5}],
+                    "statistics": {
+                        closed_day.to_string(): {"rows": 1234},
+                        today.to_string(): {"rows": 56}
+                    }
+                }
+            }),
+        );
+
+        let res = logged_traffic(&rt);
+        assert_eq!(res.response.status, 200);
+        let body: Value = serde_json::from_slice(&res.response.body).unwrap();
+        assert_eq!(body["days"][0]["ingested_rows"], 1234);
+        assert_eq!(body["days"][1]["ingested_rows"], 0);
+        assert_eq!(body["days"][2]["ingested_rows"], 56);
+        assert_eq!(rt.wm_gets.get(), 1);
+        assert_eq!(rt.fos_lists.get(), 0);
+        assert_eq!(rt.cache_lookups.get(), 0);
+
+        // Legacy v1 catalog falls back to FOS LIST.
+        rt.wm_gets.set(0);
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({
+                "catalog": {
+                    "version": 1,
+                    "generation": 1,
+                    "recent": [{"cursor": "svc1:1", "generation": 1}]
+                }
+            }),
+        );
+        let legacy = logged_traffic(&rt);
+        assert_eq!(legacy.response.status, 200);
+        assert_eq!(rt.wm_gets.get(), 1);
+        assert_eq!(rt.fos_lists.get(), 3);
+
+        // Active data_reset bypasses catalog statistics and falls back to FOS LIST.
+        rt.wm_gets.set(0);
+        rt.fos_lists.set(0);
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({
+                "catalog": {
+                    "version": crate::ingest::catalog::VERSION,
+                    "generation": 5,
+                    "recent": [{"cursor": "svc1:5", "generation": 5}],
+                    "statistics": { today.to_string(): {"rows": 56} }
+                }
+            }),
+        );
+        let mut reset_svc = base_svc;
+        reset_svc["data_reset"] = json!({"reset_at": today, "started_at": today, "job_id": "j1", "phase": "fencing", "actor": "a"});
+        rt.base.kv.borrow_mut().insert("svc:svc1".into(), reset_svc);
+        let post_reset = logged_traffic(&rt);
+        assert_eq!(post_reset.response.status, 200);
+        assert_eq!(rt.wm_gets.get(), 0);
+        assert_eq!(rt.fos_lists.get(), 3);
     }
 }
