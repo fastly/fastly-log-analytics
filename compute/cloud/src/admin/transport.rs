@@ -259,13 +259,17 @@ pub fn is_compaction_state(key: &str) -> bool {
         || crate::ingest::compaction::RUM_STATE_KEYS.contains(&key)
 }
 
+pub fn is_direct_rest_cas_key(key: &str) -> bool {
+    is_compaction_state(key) || key == crate::ingest::retention::RECONCILE_KEY
+}
+
 pub fn use_direct_rest_cas(
     key: &str,
     has_gen: bool,
     budget_remaining: u32,
     has_token: bool,
 ) -> bool {
-    is_compaction_state(key) && has_gen && budget_remaining > 0 && has_token
+    is_direct_rest_cas_key(key) && has_gen && budget_remaining > 0 && has_token
 }
 
 pub fn confirm_compaction_record(
@@ -2057,9 +2061,12 @@ mod tests {
 
     #[test]
     fn use_direct_rest_cas_requires_compaction_key_gen_budget_and_token() {
-        for key in [crate::ingest::compaction::STATE_KEY]
-            .into_iter()
-            .chain(crate::ingest::compaction::RUM_STATE_KEYS)
+        for key in [
+            crate::ingest::compaction::STATE_KEY,
+            crate::ingest::retention::RECONCILE_KEY,
+        ]
+        .into_iter()
+        .chain(crate::ingest::compaction::RUM_STATE_KEYS)
         {
             assert!(super::use_direct_rest_cas(key, true, 1, true));
             assert!(!super::use_direct_rest_cas(key, false, 1, true));

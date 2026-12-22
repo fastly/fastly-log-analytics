@@ -829,7 +829,7 @@ fn step<R: Runtime>(ctx: &mut Ctx<'_, '_, R>) -> Result<(), String> {
     let report = &ctx.report;
     let idle =
         report.listed == 0 && report.shards_dispatched == 0 && !report.busy && !report.more_pending;
-    if ctx.options.sweep && idle {
+    if ctx.options.sweep && idle && sweep_eligible(ctx, watermark.as_ref()) {
         if ctx.watermark_updated
             || watermark
                 .as_ref()
@@ -1765,6 +1765,21 @@ fn next_sweep_state(
     obj
 }
 
+fn sweep_eligible<R: Runtime>(ctx: &Ctx<'_, '_, R>, watermark: Option<&Record>) -> bool {
+    let Some(watermark) = watermark else {
+        return false;
+    };
+    let value = &watermark.value;
+    let now = ctx.store.runtime.now();
+    let mark = value["key"].as_str().unwrap_or_default();
+    let last_sweep = value["sweep"]["at"].as_u64().unwrap_or(0);
+    // The LISTs and the plan write must still leave room for one shard.
+    !mark.is_empty()
+        && now >= last_sweep.saturating_add(SWEEP_INTERVAL_S)
+        && ctx.elapsed() < DISPATCH_BY
+        && ctx.width_room(SWEEP_LISTS as u32 + 1) > 0
+}
+
 /// The straggler sweep: at most `SWEEP_LISTS` LISTs over the last `SWEEP_S` of minute
 /// directories below the watermark, resuming from the watermark's `sweep` cursor. Objects FOS
 /// dated after the LIST that passed their key are planned on their own (`straggler`) and get an
@@ -1776,21 +1791,12 @@ fn sweep<R: Runtime>(
     watermark: Option<&Record>,
 ) -> Result<(), String> {
     let runtime = ctx.store.runtime;
-    let Some(watermark) = watermark else {
+    let Some(watermark) = watermark.filter(|w| sweep_eligible(ctx, Some(w))) else {
         return Ok(());
     };
     let value = &watermark.value;
     let now = runtime.now();
     let mark = value["key"].as_str().unwrap_or_default();
-    let last_sweep = value["sweep"]["at"].as_u64().unwrap_or(0);
-    // The LISTs and the plan write must still leave room for one shard.
-    if mark.is_empty()
-        || now < last_sweep + SWEEP_INTERVAL_S
-        || ctx.elapsed() >= DISPATCH_BY
-        || ctx.width_room(SWEEP_LISTS as u32 + 1) == 0
-    {
-        return Ok(());
-    }
     let passes: Vec<(String, u64)> = Deserialize::deserialize(&value["passes"]).unwrap_or_default();
     let swept: Vec<(String, u64)> = Deserialize::deserialize(&value["swept"]).unwrap_or_default();
     let rum_recent = if ctx.rum() {
@@ -3075,7 +3081,7 @@ fn commit<R: Runtime>(
             .keys()
             .flat_map(|id| plan.results[id].summaries.iter().cloned())
             .collect::<Vec<_>>();
-        let prepared = super::catalog::prepare_reserving(
+        let prepared = super::catalog::prepare_reserving_with_attempt(
             ctx.store,
             &value,
             &plan.plan_id,
@@ -3085,6 +3091,7 @@ fn commit<R: Runtime>(
             &converted.iter().map(|o| o.key.clone()).collect::<Vec<_>>(),
             &[],
             ctx.options.reserve + TICK_RESERVE + 2 + u32::from(ctx.options.defer_deleteq),
+            plan.attempt == 1,
         );
         value = match prepared {
             Ok(value) => value,
@@ -3810,5 +3817,173 @@ mod tests {
         assert_eq!(report.shards_dispatched, 1);
         assert!(report.backlog);
         assert!(report.more_pending);
+    }
+
+    #[test]
+    fn step_skips_watermark_reread_when_sweep_is_not_due() {
+        use std::cell::RefCell;
+
+        const NOW: u64 = 1_800_000_000;
+        const WM_KEY: &str = "raw/request/year=2027/month=01/day=15/hour=08/minute=00/f0.zst";
+
+        struct SweepRt {
+            kv: RefCell<BTreeMap<String, Record>>,
+            wm_reads: RefCell<u32>,
+        }
+        impl crate::setup::SetupStores for SweepRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for SweepRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([3; 32])
+            }
+            fn now(&self) -> u64 {
+                NOW
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == super::super::WATERMARK_KEY {
+                    *self.wm_reads.borrow_mut() += 1;
+                }
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != generation {
+                    return Ok(false);
+                }
+                let next = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next.to_string(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(
+                &self,
+                _request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+            "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+            "last_activated_version": null, "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc", "t1");
+        let schema = convert::RequestSchema::for_service(&service);
+        let run = |last_sweep: u64| {
+            let rt = SweepRt {
+                kv: RefCell::new(BTreeMap::from([(
+                    super::super::WATERMARK_KEY.to_owned(),
+                    Record {
+                        generation: "1".into(),
+                        value: json!({
+                            "key": WM_KEY,
+                            "raw_sources": {},
+                            "raw_scan_due": true,
+                            "sweep": { "at": last_sweep },
+                        }),
+                    },
+                )])),
+                wm_reads: RefCell::new(0),
+            };
+            let store = Store {
+                runtime: &rt,
+                service: &service,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let options = Options {
+                max_width: 1,
+                relay: 1,
+                segment_bytes: 0,
+                sweep: true,
+                ..Options::request(&rt)
+            };
+            let mut report = Report::default();
+            let mut ctx = Ctx {
+                store: &store,
+                buffer: &buffer,
+                options: &options,
+                report: &mut report,
+                extras_sent: false,
+                schema_hash: schema.hash().to_owned(),
+                custom: schema.custom().to_vec(),
+                plan_key: super::super::plan_key(&options.stream),
+                watermark_key: super::super::watermark_key(&options.stream),
+                watermark_updated: false,
+                vcpu_start: 0,
+            };
+            step(&mut ctx).unwrap();
+            let reads = *rt.wm_reads.borrow();
+            let updated_sweep_at = rt.kv.borrow()[super::super::WATERMARK_KEY].value["sweep"]["at"]
+                .as_u64()
+                .unwrap();
+            (reads, updated_sweep_at)
+        };
+
+        let (not_due_reads, not_due_sweep_at) = run(NOW - 10);
+        assert_eq!(not_due_reads, 1);
+        assert_eq!(not_due_sweep_at, NOW - 10);
+
+        let (due_reads, due_sweep_at) = run(NOW - SWEEP_INTERVAL_S);
+        assert_eq!(due_reads, 2);
+        assert_eq!(due_sweep_at, NOW);
     }
 }

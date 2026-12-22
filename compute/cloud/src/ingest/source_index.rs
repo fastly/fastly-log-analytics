@@ -46,6 +46,8 @@ const GROUPS_PER_STEP: usize = 24;
 const FIELD: &str = "raw_sources";
 const WORK_VCPU_MS: u64 = 120;
 const REQUEST_LIMIT: usize = 2 * LIMIT;
+const CACHE_TTL: Duration = Duration::from_secs(3600);
+const CACHE_OPS_RESERVE: u32 = 4;
 
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -272,6 +274,7 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
             &input.keys,
             2,
             Duration::from_millis(input.stop_ms),
+            input.attempt == 1,
         )
     })();
     let mut reply = json!({
@@ -330,15 +333,66 @@ fn roots(root: &Value) -> Result<Directory, String> {
     Deserialize::deserialize(&root[FIELD]).map_err(|_| "source_index_invalid".into())
 }
 
-fn read<T: DeserializeOwned, R: Runtime>(store: &Store<'_, R>, key: &str) -> Result<T, String> {
+fn source_cache_key(service: &crate::admin::Service, key: &str) -> String {
+    let digest =
+        sha256_hex(format!("{}\0{}\0{key}", service.service_id, service.fos_bucket).as_bytes());
+    format!("fla:src-idx:v1:{digest}")
+}
+
+fn source_cache_surrogate(service_id: &str) -> String {
+    format!("fla-src-idx-{service_id}")
+}
+
+fn read_object<T: DeserializeOwned, R: Runtime>(
+    store: &Store<'_, R>,
+    key: &str,
+    use_cache: bool,
+) -> Result<T, String> {
     let prefix = format!("{}processed/_sources/", scope(store.service));
     if !key.starts_with(&prefix) {
         return Err("source_index_scope".into());
     }
+    let cache_key = (use_cache && store.service.data_reset.is_none())
+        .then(|| source_cache_key(store.service, key));
+    if let Some(cache_key) = cache_key.as_deref() {
+        if crate::shell::cache_ops_remaining(store.runtime) > CACHE_OPS_RESERVE {
+            if let Ok(Some((body, _))) = store.runtime.core_cache_lookup(cache_key) {
+                if body.len() <= LIMIT {
+                    if let Ok(value) = serde_json::from_slice::<T>(&body) {
+                        return Ok(value);
+                    }
+                }
+            }
+        }
+    }
     let bytes = store
         .get_direct(key, LIMIT)?
         .ok_or("source_index_not_visible")?;
-    serde_json::from_slice(&bytes).map_err(|_| "source_index_invalid".into())
+    let value: T = serde_json::from_slice(&bytes).map_err(|_| "source_index_invalid".to_owned())?;
+    if let Some(cache_key) = cache_key.as_deref() {
+        if crate::shell::cache_ops_remaining(store.runtime) > CACHE_OPS_RESERVE {
+            let surrogate = source_cache_surrogate(&store.service.service_id);
+            let _ = store.runtime.core_cache_put(
+                cache_key,
+                &[surrogate.as_str()],
+                CACHE_TTL,
+                bytes,
+                Vec::new(),
+            );
+        }
+    }
+    Ok(value)
+}
+
+fn read<T: DeserializeOwned, R: Runtime>(store: &Store<'_, R>, key: &str) -> Result<T, String> {
+    read_object(store, key, false)
+}
+
+fn read_cached<T: DeserializeOwned, R: Runtime>(
+    store: &Store<'_, R>,
+    key: &str,
+) -> Result<T, String> {
+    read_object(store, key, true)
 }
 
 fn optional<T: DeserializeOwned + Default, R: Runtime>(
@@ -346,6 +400,13 @@ fn optional<T: DeserializeOwned + Default, R: Runtime>(
     key: Option<&String>,
 ) -> Result<T, String> {
     key.map_or_else(|| Ok(T::default()), |key| read(store, key))
+}
+
+fn optional_cached<T: DeserializeOwned + Default, R: Runtime>(
+    store: &Store<'_, R>,
+    key: Option<&String>,
+) -> Result<T, String> {
+    key.map_or_else(|| Ok(T::default()), |key| read_cached(store, key))
 }
 
 fn put<T: Serialize, R: Runtime>(store: &Store<'_, R>, value: &T) -> Result<String, String> {
@@ -397,10 +458,10 @@ pub fn covered<R: Runtime>(
             break;
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = day_cache.entry(day) {
-            entry.insert(optional(store, days.get(&day))?);
+            entry.insert(optional_cached(store, days.get(&day))?);
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = hour_cache.entry(hour) {
-            entry.insert(optional(store, day_cache[&day].get(&hour))?);
+            entry.insert(optional_cached(store, day_cache[&day].get(&hour))?);
         }
         if let Some(pages) = hour_cache[&hour].get(&minute) {
             if let Some(page) = pages.iter().find(|page| key <= &page.through) {
@@ -409,7 +470,7 @@ pub fn covered<R: Runtime>(
                     if leaves.len() == 4 {
                         break;
                     }
-                    leaves.insert(page.key.clone(), read(store, &page.key)?);
+                    leaves.insert(page.key.clone(), read_cached(store, &page.key)?);
                 }
                 if leaves[&page.key].contains(key) {
                     known.insert(key.clone());
@@ -430,6 +491,7 @@ fn prepare<R: Runtime>(
     keys: &[String],
     reserve: u32,
     stop: Duration,
+    first_attempt: bool,
 ) -> Result<Value, SourceIndexError> {
     if store.runtime.admin_remaining_calls() <= reserve + 2 {
         return Err(SourceIndexError::Pending);
@@ -443,12 +505,17 @@ fn prepare<R: Runtime>(
         &initial,
         keys,
     ))?;
-    let record = store.runtime.admin_get(PREPARING)?;
-    let saved: Option<Preparing> = record
-        .as_ref()
-        .map(|r| Deserialize::deserialize(&r.value))
-        .transpose()
-        .map_err(|_| "source_index_preparation_invalid")?;
+    let (mut record, saved) = if first_attempt {
+        (None, None)
+    } else {
+        let record = store.runtime.admin_get(PREPARING)?;
+        let saved: Option<Preparing> = record
+            .as_ref()
+            .map(|r| Deserialize::deserialize(&r.value))
+            .transpose()
+            .map_err(|_| "source_index_preparation_invalid")?;
+        (Some(record), saved)
+    };
     let mut work = saved
         .filter(|saved| saved.identity == identity)
         .unwrap_or(Preparing {
@@ -489,7 +556,8 @@ fn prepare<R: Runtime>(
         if groups == GROUPS_PER_STEP
             || (new_day && day_cache.len() == 2)
             || (new_hour && hour_cache.len() == 2)
-            || store.runtime.admin_remaining_calls() < reserve + flush as u32 + reads + 3
+            || store.runtime.admin_remaining_calls()
+                < reserve + flush as u32 + reads + 3 + u32::from(first_attempt)
             || !store.within_wall()
             || store.runtime.admin_elapsed(store.started) >= stop
             || store.runtime.vcpu_ms().saturating_sub(vcpu_start) >= WORK_VCPU_MS
@@ -568,9 +636,13 @@ fn prepare<R: Runtime>(
         if super::coordinator::json_len_bytes(&encoded) > LIMIT {
             return Err("source_index_capacity".into());
         }
+        let existing = match record.take() {
+            Some(existing) => existing,
+            None => store.runtime.admin_get(PREPARING)?,
+        };
         if !store.runtime.admin_cas(
             PREPARING,
-            record.as_ref().map(|record| record.generation.as_str()),
+            existing.as_ref().map(|record| record.generation.as_str()),
             &encoded,
         )? {
             return Err(SourceIndexError::Pending);
@@ -748,5 +820,314 @@ mod tests {
                 )]
             );
         }
+    }
+
+    #[test]
+    fn prepare_and_covered_optimize_preparing_and_source_cache() {
+        use crate::{
+            admin::{
+                model::{DataReset, ResetPhase},
+                FosRequest, FosResponse, Record,
+            },
+            ingest::storage::Store,
+            setup::SetupStores,
+            shell::{CoreCacheEntry, CoreCacheError, Runtime, CACHE_OP_BUDGET},
+        };
+        use md5::{Digest as _, Md5};
+        use serde_json::{json, Value};
+        use std::{
+            cell::{Cell, RefCell},
+            collections::BTreeMap,
+            time::{Duration, Instant},
+        };
+
+        #[derive(Default)]
+        struct TestRt {
+            kv: RefCell<BTreeMap<String, Record>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+            cache: RefCell<BTreeMap<String, (Vec<u8>, Vec<String>)>>,
+            get_keys: RefCell<Vec<String>>,
+            cas_calls: RefCell<Vec<(String, Option<String>)>>,
+            fos_gets: Cell<u32>,
+            cache_lookups: Cell<u32>,
+            cache_puts: Cell<u32>,
+            cache_ops: Cell<u32>,
+        }
+        impl SetupStores for TestRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for TestRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.get_keys.borrow_mut().push(key.to_owned());
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                gen: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.cas_calls
+                    .borrow_mut()
+                    .push((key.to_owned(), gen.map(str::to_owned)));
+                self.kv.borrow_mut().insert(
+                    key.to_owned(),
+                    Record {
+                        generation: "10".into(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let key = request.key.trim_start_matches('/');
+                if request.method == "PUT" {
+                    self.objects
+                        .borrow_mut()
+                        .insert(key.to_owned(), request.body);
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                self.fos_gets.set(self.fos_gets.get() + 1);
+                match self.objects.borrow().get(key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                }
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let etag = if request.method == "PUT" {
+                    Some(hex::encode(Md5::digest(&request.body)))
+                } else {
+                    None
+                };
+                self.admin_fos(request).map(|resp| (resp, etag))
+            }
+            fn cache_ops(&self) -> u32 {
+                self.cache_ops.get()
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                self.cache_ops.set(self.cache_ops.get() + 1);
+                self.cache_lookups.set(self.cache_lookups.get() + 1);
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|(body, _)| (body.clone(), Vec::new())))
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                surrogate_keys: &[&str],
+                _ttl: Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_ops.set(self.cache_ops.get() + 1);
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                self.cache.borrow_mut().insert(
+                    key.to_owned(),
+                    (
+                        body,
+                        surrogate_keys.iter().map(|s| (*s).to_owned()).collect(),
+                    ),
+                );
+                Ok(())
+            }
+        }
+
+        let service = crate::ingest::worker::worker_service(
+            "svc1",
+            "us-east-1",
+            "fos-abcdefghijklmnopqrst12-logs",
+            "",
+        )
+        .unwrap();
+        let make_store = |rt: &TestRt, svc: &crate::admin::Service| Store {
+            runtime: rt,
+            service: svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let key_one =
+            vec!["raw/request/year=2027/month=01/day=15/hour=08/minute=00/a.zst".to_owned()];
+
+        // 1. first_attempt=true 1-step commit skips PREPARING read and write.
+        let rt = TestRt::default();
+        let root = super::prepare(
+            &make_store(&rt, &service),
+            &json!({}),
+            "0123456789ab",
+            &key_one,
+            2,
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert!(rt.get_keys.borrow().is_empty());
+        assert!(rt.cas_calls.borrow().is_empty());
+
+        // 2. first_attempt=true paused commit (> GROUPS_PER_STEP) lazily reads PREPARING generation.
+        let many_keys: Vec<String> = (0..=super::GROUPS_PER_STEP)
+            .map(|m| format!("raw/request/year=2027/month=01/day=15/hour=08/minute={m:02}/a.zst"))
+            .collect();
+        let rt_pause = TestRt::default();
+        rt_pause.kv.borrow_mut().insert(
+            super::PREPARING.to_owned(),
+            Record {
+                generation: "9".into(),
+                value: json!({"identity": "other", "days": {}, "done": 0}),
+            },
+        );
+        assert_eq!(
+            super::prepare(
+                &make_store(&rt_pause, &service),
+                &json!({}),
+                "0123456789ab",
+                &many_keys,
+                2,
+                Duration::from_secs(10),
+                true,
+            )
+            .err(),
+            Some(SourceIndexError::Pending)
+        );
+        assert_eq!(
+            *rt_pause.get_keys.borrow(),
+            vec![super::PREPARING.to_owned()]
+        );
+        assert_eq!(
+            *rt_pause.cas_calls.borrow(),
+            vec![(super::PREPARING.to_owned(), Some("9".to_owned()))]
+        );
+
+        // 3. first_attempt=false always reads PREPARING up front.
+        let rt_retry = TestRt::default();
+        super::prepare(
+            &make_store(&rt_retry, &service),
+            &json!({}),
+            "0123456789ab",
+            &key_one,
+            2,
+            Duration::from_secs(10),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            *rt_retry.get_keys.borrow(),
+            vec![super::PREPARING.to_owned()]
+        );
+
+        // 4. covered caches immutable objects, recovers from corrupt entries, and respects guards.
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 3);
+        assert_eq!(rt.cache_puts.get(), 3);
+        assert!(rt.cache.borrow().iter().all(|(k, (_, surrogates))| {
+            k.starts_with("fla:src-idx:v1:") && surrogates == &["fla-src-idx-svc1"]
+        }));
+
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 3);
+
+        let first_cache_key = rt.cache.borrow().keys().next().unwrap().clone();
+        rt.cache.borrow_mut().get_mut(&first_cache_key).unwrap().0 = b"{corrupt".to_vec();
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 4);
+        assert!(serde_json::from_slice::<Value>(&rt.cache.borrow()[&first_cache_key].0).is_ok());
+
+        let mut reset_service = service.clone();
+        reset_service.data_reset = Some(DataReset {
+            job_id: "job1".into(),
+            reset_at: 1,
+            phase: ResetPhase::Cleanup,
+            started_at: 1,
+            actor: "admin".into(),
+            rum_held: false,
+        });
+        let lookups_before = rt.cache_lookups.get();
+        let puts_before = rt.cache_puts.get();
+        let (known, checked) =
+            super::covered(&make_store(&rt, &reset_service), &root, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 7);
+        assert_eq!(rt.cache_lookups.get(), lookups_before);
+        assert_eq!(rt.cache_puts.get(), puts_before);
+
+        rt.cache_ops.set(CACHE_OP_BUDGET - super::CACHE_OPS_RESERVE);
+        let lookups_before = rt.cache_lookups.get();
+        let puts_before = rt.cache_puts.get();
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 10);
+        assert_eq!(rt.cache_lookups.get(), lookups_before);
+        assert_eq!(rt.cache_puts.get(), puts_before);
     }
 }
