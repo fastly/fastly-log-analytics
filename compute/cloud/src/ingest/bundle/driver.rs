@@ -2098,9 +2098,9 @@ pub fn bundle_datasets<R: Runtime>(
             break;
         }
     }
-    // An idle dataset that led before an active or unvisited one rotates behind it so it does not
-    // lead every subsequent execution and starve the remaining datasets of calls.
-    if led_taken || stopped_with_unvisited {
+    // Rotate idle leaders only when the pass stopped with unvisited pending work; an idle
+    // leader preceding an active dataset that ran to completion causes no starvation next pass.
+    if stopped_with_unvisited {
         let now = runtime.now() as i64;
         for (state_key, gen_id, state) in idle_before_active {
             if runtime.admin_remaining_calls() <= reserve {

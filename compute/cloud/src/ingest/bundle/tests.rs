@@ -5598,3 +5598,223 @@ fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
         .keys()
         .any(|k| k.contains("partial=sub-L0-")));
 }
+
+#[test]
+fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::WATERMARK_KEY,
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    const NOW: i64 = 1_800_003_600;
+
+    struct MockRt {
+        kv: RefCell<BTreeMap<String, (String, Value)>>,
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        cas_keys: RefCell<Vec<String>>,
+        remaining: Cell<u32>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            NOW as u64
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
+                generation: generation.clone(),
+                value: value.clone(),
+            }))
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let mut kv = self.kv.borrow_mut();
+            let current = kv.get(key).map(|(g, _)| g.as_str());
+            if current != expected {
+                return Ok(false);
+            }
+            let next_gen = current.and_then(|g| g.parse::<u64>().ok()).unwrap_or(0) + 1;
+            kv.insert(key.to_owned(), (next_gen.to_string(), value.clone()));
+            self.cas_keys.borrow_mut().push(key.to_owned());
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            if request.method == "POST" && request.query.contains("delete") {
+                let body = String::from_utf8_lossy(&request.body);
+                let mut out = String::from("<DeleteResult>");
+                let mut objs = self.objects.borrow_mut();
+                for part in body.split("<Key>").skip(1) {
+                    if let Some((k, _)) = part.split_once("</Key>") {
+                        objs.remove(k);
+                        out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                    }
+                }
+                out.push_str("</DeleteResult>");
+                return Ok(FosResponse {
+                    status: 200,
+                    body: out.into_bytes(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            Err(format!("unexpected {} {}", request.method, request.key))
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            Some(48)
+        }
+    }
+
+    let mut svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    svc.cmcd.enabled = true;
+    svc.rum.enabled = false;
+
+    let retired_key = format!("{}hour={NOW}/old.parquet", bundle_prefix("", TABLE));
+    let seed = |remaining: u32| {
+        let mut kv = BTreeMap::new();
+        kv.insert(WATERMARK_KEY.to_owned(), ("1".into(), json!({ "key": "" })));
+        kv.insert(
+            CMCD_STATE_KEY.to_owned(),
+            (
+                "1".into(),
+                serde_json::to_value(State {
+                    led: 0,
+                    next_hour: Some(NOW),
+                    revisited_at: NOW,
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        kv.insert(
+            STATE_KEY.to_owned(),
+            (
+                "1".into(),
+                serde_json::to_value(State {
+                    led: 100,
+                    next_hour: Some(NOW),
+                    revisited_at: NOW,
+                    retire: BTreeMap::from([(retired_key.clone(), NOW - 1)]),
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let mut objects = BTreeMap::new();
+        objects.insert(retired_key.clone(), vec![1]);
+        MockRt {
+            kv: RefCell::new(kv),
+            objects: RefCell::new(objects),
+            cas_keys: RefCell::new(Vec::new()),
+            remaining: Cell::new(remaining),
+        }
+    };
+    fn make_store<'a, R: Runtime>(runtime: &'a R, service: &'a Service) -> Store<'a, R> {
+        Store {
+            runtime,
+            service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        }
+    }
+
+    // (a) Idle leader (cmcd) followed by active request dataset finishing in the same execution
+    // must not spend a bump_led CAS on cmcd.
+    let rt = seed(32);
+    let reports = bundle_datasets(&make_store(&rt, &svc), "ck", WORKER_CALL_RESERVE, 4).unwrap();
+    assert!(reports.cmcd_first);
+    assert_eq!(reports.request.unwrap().unwrap().deleted, 1);
+    assert_eq!(*rt.cas_keys.borrow(), vec![STATE_KEY.to_owned()]);
+    assert_eq!(rt.kv.borrow()[CMCD_STATE_KEY].1["led"], json!(0));
+    assert_eq!(rt.kv.borrow()[STATE_KEY].1["led"], json!(NOW));
+
+    // (b) When calls run out after the idle leader with unvisited pending work on request, cmcd
+    // still rotates behind request so request runs first on the next tick.
+    let rt = seed(WORKER_CALL_RESERVE + 6);
+    let tick1 = bundle_datasets(&make_store(&rt, &svc), "ck", WORKER_CALL_RESERVE, 4).unwrap();
+    assert!(tick1.cmcd_first);
+    assert!(tick1.request.is_none());
+    let cmcd = tick1.cmcd.unwrap().unwrap();
+    assert!(cmcd.more_pending);
+    assert_eq!(cmcd.stopped, Some("call_budget"));
+    assert_eq!(*rt.cas_keys.borrow(), vec![CMCD_STATE_KEY.to_owned()]);
+    assert_eq!(rt.kv.borrow()[CMCD_STATE_KEY].1["led"], json!(NOW));
+
+    rt.cas_keys.borrow_mut().clear();
+    rt.remaining.set(32);
+    let tick2 = bundle_datasets(&make_store(&rt, &svc), "ck", WORKER_CALL_RESERVE, 4).unwrap();
+    assert!(!tick2.cmcd_first);
+    assert_eq!(tick2.request.unwrap().unwrap().deleted, 1);
+    assert_eq!(*rt.cas_keys.borrow(), vec![STATE_KEY.to_owned()]);
+    assert!(!rt.objects.borrow().contains_key(&retired_key));
+}
