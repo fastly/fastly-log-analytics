@@ -3324,10 +3324,10 @@ mod tests {
             truncate_page2: std::cell::Cell::new(true),
             cache_puts: std::cell::Cell::new(0),
         };
-        rt.base
-            .kv
-            .borrow_mut()
-            .insert("admin:install".into(), json!({"service_id": "svc1"}));
+        rt.base.kv.borrow_mut().insert(
+            "admin:install".into(),
+            json!({"service_id": "svc1", "job_id": null, "fence": 0}),
+        );
         rt.base.kv.borrow_mut().insert(
             "svc:svc1".into(),
             json!({
@@ -3658,13 +3658,17 @@ mod tests {
         assert!(second.compact_pending);
         assert_eq!(rum_reads(&rt), 0);
 
-        rt.base.elapsed.set(super::schedule::COMPACT_INTERVAL_S);
+        rt.base
+            .elapsed
+            .set(crate::admin::schedule::COMPACT_INTERVAL_S);
         rt.kv_reads.borrow_mut().clear();
         let third = compact_execution(&rt, &tick);
         assert!(third.compact_pending);
         assert_eq!(rum_reads(&rt), 3);
 
-        rt.base.elapsed.set(super::schedule::COMPACT_INTERVAL_S + 2);
+        rt.base
+            .elapsed
+            .set(crate::admin::schedule::COMPACT_INTERVAL_S + 2);
         rt.more_pending.set(false);
         rt.kv_reads.borrow_mut().clear();
         let fourth = compact_execution(&rt, &tick);

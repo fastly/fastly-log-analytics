@@ -554,6 +554,8 @@ struct Run<'s, 'a, R: Runtime> {
     restore_vcpu: u64,
     /// RUM: per-table wake marker derived from `ingest:rum:watermark` at the start of this pass.
     rum_watermark_gen: Option<String>,
+    /// RUM: initial `ingest:rum:watermark` record reused by `RumPublication::read_with_watermark`.
+    rum_watermark: Option<Option<crate::admin::Record>>,
     /// Request: `ingest:watermark` catalog generation read at the start of this pass.
     watermark_gen: Option<u64>,
     /// Request: day epochs present in `ingest:watermark` at the start of this pass.
@@ -709,11 +711,12 @@ fn compact_pass_inner<R: Runtime>(
         }
     }
     let (record, state) = initial?;
-    let (mut watermark, rum_watermark_gen) = if let Dataset::Rum(table) = dataset {
+    let (mut watermark, rum_watermark, rum_watermark_gen) = if let Dataset::Rum(table) = dataset {
         let wm = runtime.admin_get(&watermark_key(super::rum::STREAM))?;
-        (None, rum_table_marker(table, wm.as_ref()))
+        let marker = rum_table_marker(table, wm.as_ref());
+        (None, Some(wm), marker)
     } else {
-        (runtime.admin_get(WATERMARK_KEY)?, None)
+        (runtime.admin_get(WATERMARK_KEY)?, None, None)
     };
     // [`VCPU_STOP_MS`] bounds the pass's own work. Live workers have spent 45-60 ms on startup
     // and these state reads by now, so counting from the execution start admits nothing.
@@ -753,6 +756,7 @@ fn compact_pass_inner<R: Runtime>(
         bump: false,
         restore_vcpu: 0,
         rum_watermark_gen,
+        rum_watermark,
         watermark_gen,
         watermark_days,
         request_recheck_at: None,
@@ -1406,17 +1410,24 @@ impl<R: Runtime> Run<'_, '_, R> {
         let runtime = self.store.runtime;
         let key = self.dataset.state_key();
         let mut confirmed = false;
-        if !runtime.admin_cas(key, self.generation.as_deref(), value)? {
+        let (written, mut known_gen) =
+            runtime.admin_cas_gen(key, self.generation.as_deref(), value)?;
+        if !written {
             self.report.cas_conflicts += 1;
             let recovered = match self.saved.clone() {
                 Some(own) => {
                     if !self.read_back(&own)? {
                         false
-                    } else if runtime.admin_cas(key, self.generation.as_deref(), value)? {
-                        true
                     } else {
-                        self.report.cas_conflicts += 1;
-                        false
+                        let (retried, retry_gen) =
+                            runtime.admin_cas_gen(key, self.generation.as_deref(), value)?;
+                        if retried {
+                            known_gen = retry_gen;
+                            true
+                        } else {
+                            self.report.cas_conflicts += 1;
+                            false
+                        }
                     }
                 }
                 None => false,
@@ -1435,6 +1446,10 @@ impl<R: Runtime> Run<'_, '_, R> {
                     return Err("compact_state_conflict".into());
                 }
             }
+        }
+        if let Some(new_gen) = known_gen {
+            self.generation = Some(new_gen);
+            confirmed = true;
         }
         self.replaced = self.saved.replace(value.clone()).or(self.replaced.take());
         if read_back && !confirmed {
@@ -1982,7 +1997,9 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.changed = true;
             }
         }
-        let uncommitted = super::RumPublication::read(self.store)?.uncommitted();
+        let uncommitted =
+            super::RumPublication::read_with_watermark(self.store, self.rum_watermark.take())?
+                .uncommitted();
         loop {
             if let Some(stop) = self.limit_stop(4) {
                 self.report.more_pending = true;
@@ -3872,6 +3889,12 @@ mod tests {
             "catalog": {
                 "version": super::super::catalog::VERSION,
                 "generation": 1,
+                "recent": [{
+                    "cursor": "svc:1",
+                    "generation": 1,
+                    "committed_at": null,
+                    "manifest": "processed/_catalog/m.json",
+                }],
                 "compaction_due": true,
                 "next_compaction_check": 0u64,
             }

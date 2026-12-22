@@ -4066,11 +4066,20 @@ mod request_compaction {
 
         fake.now
             .set(fake.now.get() + admin::schedule::COMPACT_INTERVAL_S);
-        put_raw(&fake, NOW, "fresh", &[line(NOW, "a")]);
-        run_tick(&fake);
+        put_raw(&fake, NOW - 300, "fresh", &[line(NOW - 300, "a")]);
+        let mut ticks = Vec::new();
+        for _ in 0..4 {
+            let tick = run_tick(&fake);
+            let converted = tick["run"]["converted_raw_files"].as_u64().unwrap_or(0);
+            ticks.push(tick);
+            if converted > 0 {
+                break;
+            }
+            fake.now.set(fake.now.get() + 1);
+        }
         assert!(
             fake.kv.borrow()["cron:state"].1["jobs"]["compact"]["next_check_at"].is_null(),
-            "new ingest must clear jobs.compact.next_check_at"
+            "new ingest must clear jobs.compact.next_check_at: {ticks:?}"
         );
     }
 

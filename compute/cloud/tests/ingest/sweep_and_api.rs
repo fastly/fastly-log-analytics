@@ -2126,17 +2126,31 @@ mod compaction {
     }
 
     #[test]
-    fn sources_are_queued_after_the_commit_and_deleted_on_a_later_tick() {
+    fn sources_are_deleted_directly_on_success_and_queued_only_on_failure() {
         let fake = Fake::new(BASE);
         seed_state(&fake);
         let sources = seed_windows(&fake, 24);
-        compact(&fake, 3);
+        let first = compact(&fake, 3);
+        assert_eq!(compacts(&fake, KIND).len(), 1);
+        assert_eq!(first.deleted, 24);
+        assert_eq!(*fake.delete_posts.borrow(), vec![24]);
+        assert!(sources
+            .iter()
+            .all(|k| !fake.bucket.borrow().contains_key(k)));
+        assert!(!fake.kv.borrow().contains_key(&queue_key()));
+
+        let fake = Fake::new(BASE);
+        seed_state(&fake);
+        let sources = seed_windows(&fake, 24);
+        fake.delete_status.set(500);
+        compact(&fake, 2);
         assert_eq!(compacts(&fake, KIND).len(), 1);
         assert!(sources.iter().all(|k| fake.bucket.borrow().contains_key(k)));
         let queued = fake.kv.borrow()[&queue_key()].1["keys"].clone();
         assert_eq!(queued.as_array().unwrap().len(), 24);
-        assert!(fake.delete_posts.borrow().is_empty());
-        let later = compact(&fake, 3);
+        fake.delete_status.set(200);
+        fake.delete_posts.borrow_mut().clear();
+        let later = compact(&fake, 2);
         assert_eq!(later.deleted, 24);
         assert_eq!(*fake.delete_posts.borrow(), vec![24]);
         assert!(sources
@@ -2274,6 +2288,7 @@ mod compaction {
         let fake = Fake::new(BASE);
         seed_state(&fake);
         let sources = seed_windows(&fake, 30);
+        fake.delete_status.set(500);
         assert_eq!(compact(&fake, 3).chunks, 1);
         let first = compacts(&fake, KIND);
         assert!(sources[..24]
@@ -2301,6 +2316,7 @@ mod compaction {
             (json!(49), json!(24))
         );
 
+        fake.delete_status.set(200);
         settle(&fake);
         let late = window_key(&ops_prefix(KIND), 25).replace("-t025-", "-late-");
         fake.bucket.borrow_mut().insert(late.clone(), vec![1]);
