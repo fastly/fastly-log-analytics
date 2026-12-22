@@ -49,7 +49,7 @@ High-Scale routes are in [`backend/routers/usage.py`](../../backend/routers/usag
 | `GET /api/usage/current-storage` | Live FOS object count and bytes; adds the batch archive and recently expired artifacts, which still bill. |
 | `GET /api/usage/operations` | Class A / Class B operations over time. |
 | `GET /api/usage/bandwidth` | CDN bandwidth over time from Fastly stats. |
-| `GET /api/usage/log-activity` | Processed log activity over time. |
+| `GET /api/usage/log-activity` | Processed log activity over time. High-Scale hour and day buckets add up finished hours stored in `high_scale_source_activity_hours` and count only the newest hours from the ingest ledger. |
 | `GET /api/usage/rum-breakdown` | RUM operations breakdown. |
 | `GET /api/usage/compute` | `start_time`, `end_time`: Fastly Platform Metrics Compute requests, vCPU, & KV usage on Cloud (`adapter.ts`; app + worker + scorer) and High-Scale (`scope="scorer"`, with `_logged_scorer_compute` fallback). |
 

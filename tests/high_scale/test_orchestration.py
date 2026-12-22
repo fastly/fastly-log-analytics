@@ -4071,6 +4071,101 @@ def test_source_activity_buckets_processed_rows_and_bytes_by_discovery_time_in_t
             )
 
 
+def _stored_activity_hours(control: PostgresControlPlane, sid: str) -> dict[datetime, tuple[int, int, int]]:
+    with control.transaction(read_only=True) as connection:
+        rows = connection.execute(
+            "SELECT hour, objects, accepted_rows, size_bytes FROM high_scale_source_activity_hours WHERE service_id=%s",
+            (sid,),
+        ).fetchall()
+    return {row[0].astimezone(UTC): (row[1], row[2], row[3]) for row in rows}
+
+
+@pytest.fixture
+def activity_ledger():
+    """A service whose ledger has objects 5, 3 and 0 hours old; the 3 hour old one is still being ingested."""
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-activity-hours"
+    now = datetime.now(UTC)
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    old, stuck = hour - timedelta(hours=5), hour - timedelta(hours=3)
+    _insert_source_objects(
+        control,
+        sid,
+        [
+            ("raw/request/old", "request", "source_deleted", 100, 10, old + timedelta(minutes=59, seconds=59)),
+            ("raw/request/stuck", "request", "claimed", 7, 0, stuck),
+            ("raw/request/new", "request", "appended", 300, 30, now),
+        ],
+    )
+
+    def activity(by: str) -> list[tuple[str, int, int]]:
+        return control.source_activity(sid, hour - timedelta(hours=6), now + timedelta(minutes=1), by)
+
+    yield SimpleNamespace(control=control, sid=sid, hour=hour, old=old, stuck=stuck, activity=activity)
+    with control.transaction() as connection:
+        for table in ("high_scale_source_objects", "high_scale_source_activity_hours"):
+            connection.execute(f"DELETE FROM {table} WHERE service_id=%s", (sid,))
+
+
+def test_source_activity_counts_a_finished_hour_once_and_an_unfinished_one_every_time(activity_ledger) -> None:
+    led = activity_ledger
+    label = "%Y-%m-%dT%H:00"
+    want = [(led.old.strftime(label), 10, 100), (led.hour.strftime(label), 30, 300)]
+    assert led.activity("hour") == want
+    stored = _stored_activity_hours(led.control, led.sid)
+    assert stored[led.old] == (1, 10, 100)
+    assert stored[led.old + timedelta(hours=1)] == (0, 0, 0)
+    assert led.stuck not in stored and led.hour not in stored
+
+    with led.control.transaction() as connection:
+        connection.execute("DELETE FROM high_scale_source_objects WHERE object_key='raw/request/old'")
+        connection.execute(
+            "UPDATE high_scale_source_objects SET status='appended', accepted_rows=5 WHERE object_key='raw/request/stuck'"
+        )
+    assert led.activity("hour") == [want[0], (led.stuck.strftime(label), 5, 7), want[1]]
+    assert _stored_activity_hours(led.control, led.sid)[led.stuck] == (1, 5, 7)
+    assert sum(rows for _, rows, _ in led.activity("day")) == 45
+
+
+def test_a_first_month_of_activity_keeps_the_hours_counted_before_a_timeout(activity_ledger, monkeypatch) -> None:
+    led = activity_ledger
+    finish, calls = led.control._finish_activity_hours, []
+
+    def times_out_second(sid: str, hours: list[datetime]) -> dict[datetime, tuple[int, int, int]]:
+        calls.append(len(hours))
+        if len(calls) == 2:
+            raise TimeoutError
+        return finish(sid, hours)
+
+    monkeypatch.setattr(led.control, "_finish_activity_hours", times_out_second)
+    window = (led.sid, led.hour - timedelta(days=6), led.hour, "day")
+    with pytest.raises(TimeoutError):
+        led.control.source_activity(*window)
+    assert calls == [72, 71] and len(_stored_activity_hours(led.control, led.sid)) == 72
+    assert led.control.source_activity(*window)[-1][1] >= 10
+
+
+def test_stored_activity_hours_go_with_the_ledger_rows_they_count(activity_ledger) -> None:
+    from backend.core.reset import _purge_high_scale_pg
+
+    led = activity_ledger
+    ancient = led.hour - timedelta(days=90)
+    led.activity("hour")
+    with led.control.transaction() as connection:
+        connection.execute(
+            "INSERT INTO high_scale_source_activity_hours VALUES (%s, %s, 1, 1, 1)",
+            (led.sid, ancient),
+        )
+    led.control.prune_expired_ledger_rows(led.sid, {"request": 30})
+    kept = _stored_activity_hours(led.control, led.sid)
+    assert ancient not in kept and led.old in kept
+
+    _purge_high_scale_pg(led.sid, rum_only=False)
+    assert _stored_activity_hours(led.control, led.sid) == {}
+    assert led.activity("hour") == []
+
+
 def test_source_storage_window_counts_every_discovered_object_and_splits_rum_bytes() -> None:
     control = PostgresControlPlane()
     control.create_schema()

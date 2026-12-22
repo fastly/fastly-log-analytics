@@ -751,7 +751,7 @@ def _rolling_storage_cache_key(
 
 
 def prewarm_usage_storage(service_id: str) -> None:
-    """Best-effort startup pre-warm of the rolling 24h, 6h, 1h, 7d, and 30d current-storage billing summaries."""
+    """Best-effort startup pre-warm of the rolling current-storage billing summaries and the month's log activity."""
     try:
         from backend.core import fos_client as _fos
         from backend.high_scale import postgres_control as _pg_ctrl
@@ -782,6 +782,9 @@ def prewarm_usage_storage(service_id: str) -> None:
                         _PG_BILLING_SUMMARY_CACHE[(resolved_sid, start_min_pre, end_min_pre, 30)] = res
         for hours in windows:
             usage_current_storage(start=iso_z(now - timedelta(hours=hours)), end=end_iso, source=src)
+        if hs_service is not None:
+            # Stores the month's finished hours, so /log-activity never counts them from the ledger on a view.
+            _pg_ctrl.PostgresControlPlane().source_activity(resolved_sid, now - timedelta(days=30), now, "day")
     except Exception:
         logger.debug("[usage] current-storage pre-warm skipped for %s", service_id, exc_info=True)
     finally:

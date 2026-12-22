@@ -180,6 +180,8 @@ def _purge_high_scale_pg(service_id: str, *, rum_only: bool) -> int:
                 (service_id,),
             ),
         ]
+        # Each stored hour counts request and RUM objects together; the next view recounts what is left.
+        statements.append(("DELETE FROM high_scale_source_activity_hours WHERE service_id = %s", (service_id,)))
         if not rum_only:
             statements.append(("DELETE FROM high_scale_migration_state WHERE service_id = %s", (service_id,)))
         statements.append(

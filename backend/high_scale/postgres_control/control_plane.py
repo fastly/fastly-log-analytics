@@ -55,6 +55,9 @@ _ACTIVITY_BUCKET_FORMATS = {
     "hour": 'YYYY-MM-DD"T"HH24:"00"',
     "day": "YYYY-MM-DD",
 }
+_ACTIVITY_HOUR_LABELS = {"hour": "%Y-%m-%dT%H:00", "day": "%Y-%m-%d"}
+# Hours counted and stored per transaction, so a first view cut short by a timeout keeps what it finished.
+_ACTIVITY_BACKFILL_HOURS = 72
 
 # Advisory lock keys; 2080406 is the ClickHouse control schema lock in backend/core/clickhouse/health.py.
 SCHEMA_LOCK_KEY = 2080407
@@ -123,6 +126,11 @@ CREATE TABLE IF NOT EXISTS high_scale_source_objects (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     decoded_bytes BIGINT CHECK (decoded_bytes >= 0),
     UNIQUE (service_id, object_key)
+);
+CREATE TABLE IF NOT EXISTS high_scale_source_activity_hours (
+    service_id TEXT NOT NULL, hour TIMESTAMPTZ NOT NULL, objects BIGINT NOT NULL,
+    accepted_rows BIGINT NOT NULL, size_bytes BIGINT NOT NULL,
+    PRIMARY KEY (service_id, hour)
 );
 -- Catalog-guarded like high_scale_archive_manifests below: unguarded ALTER/CREATE INDEX locks the table even as a no-op and deadlocks against _CONCURRENT_BILLING_INDEXES builds.
 DO $$
@@ -2450,6 +2458,8 @@ class PostgresControlPlane:
         _require_text(service_id, "service_id")
         if by not in _ACTIVITY_BUCKET_FORMATS:
             raise ValueError(f"unsupported activity bucket: {by}")
+        if by in _ACTIVITY_HOUR_LABELS:
+            return self._source_activity_by_hours(service_id, start, end, _ACTIVITY_HOUR_LABELS[by])
         with self.transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT to_char(date_trunc(%s, discovered_at AT TIME ZONE 'UTC'), %s) AS bucket, "
@@ -2459,6 +2469,97 @@ class PostgresControlPlane:
                 (by, _ACTIVITY_BUCKET_FORMATS[by], service_id, start, end),
             ).fetchall()
         return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
+
+    def _source_activity_by_hours(
+        self, service_id: str, start: datetime, end: datetime, label: str
+    ) -> list[tuple[str, int, int]]:
+        """Adds up finished hours from ``high_scale_source_activity_hours`` and counts only the rest from the ledger.
+
+        Objects are only ever discovered now and leave ``discovered``/``claimed`` once, so an hour without any left
+        never changes until its rows are deleted. Counting a month of them on every view read the whole ledger.
+        """
+        hour = timedelta(hours=1)
+        now = datetime.now(UTC)
+        first = max(start.astimezone(UTC), now - timedelta(days=BILLING_LEDGER_RETENTION_DAYS))
+        if first != (floor := first.replace(minute=0, second=0, microsecond=0)):
+            first = floor + hour
+        # An insert that is still uncommitted can carry a slightly older discovery time.
+        last = min(end.astimezone(UTC), now - hour).replace(minute=0, second=0, microsecond=0)
+        totals: dict[str, list[int]] = {}
+
+        def add(hours: Mapping[datetime, tuple[int, int, int]]) -> None:
+            for at, (objects, rows, size) in hours.items():
+                if objects:
+                    total = totals.setdefault(at.strftime(label), [0, 0])
+                    total[0] += rows
+                    total[1] += size
+
+        if first >= last:
+            with self.transaction(read_only=True) as connection:
+                add(self._ledger_activity_hours(connection, service_id, start, end, "<="))
+            return [(bucket, rows, size) for bucket, (rows, size) in sorted(totals.items())]
+
+        with self.transaction(read_only=True) as connection:
+            add(self._ledger_activity_hours(connection, service_id, start, first, "<"))
+            add(self._ledger_activity_hours(connection, service_id, last, end, "<="))
+            stored = {
+                row[0].astimezone(UTC): (int(row[1]), int(row[2]), int(row[3]))
+                for row in connection.execute(
+                    "SELECT hour, objects, accepted_rows, size_bytes FROM high_scale_source_activity_hours "
+                    "WHERE service_id=%s AND hour >= %s AND hour < %s",
+                    (service_id, first, last),
+                ).fetchall()
+            }
+        add(stored)
+        runs: list[list[datetime]] = []
+        for at in (first + hour * n for n in range((last - first) // hour)):
+            if at in stored:
+                continue
+            if runs and runs[-1][-1] + hour == at and len(runs[-1]) < _ACTIVITY_BACKFILL_HOURS:
+                runs[-1].append(at)
+            else:
+                runs.append([at])
+        for run in runs:
+            add(self._finish_activity_hours(service_id, run))
+        return [(bucket, rows, size) for bucket, (rows, size) in sorted(totals.items())]
+
+    @staticmethod
+    def _ledger_activity_hours(
+        connection: Any, service_id: str, start: datetime, end: datetime, until: str
+    ) -> dict[datetime, tuple[int, int, int]]:
+        rows = connection.execute(
+            "SELECT date_trunc('hour', discovered_at, 'UTC'), count(*), sum(accepted_rows), sum(size_bytes) "
+            f"FROM high_scale_source_objects WHERE service_id=%s AND {_INGESTED} "
+            f"AND discovered_at >= %s AND discovered_at {until} %s GROUP BY 1",
+            (service_id, start, end),
+        ).fetchall()
+        return {row[0].astimezone(UTC): (int(row[1]), int(row[2]), int(row[3])) for row in rows}
+
+    def _finish_activity_hours(self, service_id: str, hours: list[datetime]) -> dict[datetime, tuple[int, int, int]]:
+        """Counts consecutive ``hours`` from the ledger and stores those with nothing left to ingest."""
+        until = hours[-1] + timedelta(hours=1)
+        with self.transaction() as connection:
+            # Read first: an object ingested in between leaves its hour unstored, never stored without it.
+            unfinished = {
+                row[0].astimezone(UTC)
+                for row in connection.execute(
+                    "SELECT DISTINCT date_trunc('hour', discovered_at, 'UTC') FROM high_scale_source_objects "
+                    "WHERE service_id=%s AND status IN ('discovered', 'claimed') "
+                    "AND discovered_at >= %s AND discovered_at < %s",
+                    (service_id, hours[0], until),
+                ).fetchall()
+            }
+            counted = self._ledger_activity_hours(connection, service_id, hours[0], until, "<")
+            finished = [at for at in hours if at not in unfinished]
+            if finished:
+                columns = list(zip(*(counted.get(at, (0, 0, 0)) for at in finished), strict=True))
+                connection.execute(
+                    "INSERT INTO high_scale_source_activity_hours (service_id, hour, objects, accepted_rows, size_bytes) "
+                    "SELECT %s, * FROM UNNEST(%s::timestamptz[], %s::bigint[], %s::bigint[], %s::bigint[]) "
+                    "ON CONFLICT DO NOTHING",
+                    (service_id, finished, *(list(column) for column in columns)),
+                )
+        return counted
 
     def source_storage_window(self, service_id: str, start: datetime, end: datetime) -> dict[str, int]:
         """Source objects discovered in the inclusive window: count, bytes, and the RUM share of those bytes.
@@ -2695,6 +2796,11 @@ class PostgresControlPlane:
                         (service_id, doms, updated_cutoff_days, discovered_cutoff_days, remaining),
                     )
                     counts["source_objects"] += int(cur.rowcount or 0)
+                connection.execute(
+                    "DELETE FROM high_scale_source_activity_hours WHERE service_id = %s "
+                    "AND hour < statement_timestamp() - make_interval(days => %s)",
+                    (service_id, BILLING_LEDGER_RETENTION_DAYS),
+                )
 
             pub_cutoffs: dict[int, list[str]] = {}
             for dom, days in sorted(prunable_pub.items()):
