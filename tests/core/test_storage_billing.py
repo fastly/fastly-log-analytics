@@ -303,7 +303,12 @@ def test_postgres_control_plane_storage_billing_summary_runs_table_scans_concurr
         assert len(where_clauses) == expected_branches
         for where_clause in where_clauses:
             assert "GREATEST(" not in where_clause
-    assert "high_scale_source_objects_discovered_idx" in cp_mod.SCHEMA_DDL
+    # The billing index leads with the same columns, so a second one on them alone only slows every update.
+    assert "(service_id, discovered_at);" not in cp_mod.SCHEMA_DDL
+    assert (
+        "(service_id, discovered_at) INCLUDE"
+        in dict(cp_mod._CONCURRENT_BILLING_INDEXES)[cp_mod.SOURCE_OBJECTS_BILLING_INDEX]
+    )
     assert "high_scale_source_objects_updated_idx" in cp_mod.SCHEMA_DDL
     assert "high_scale_archive_manifests_expired_idx" in cp_mod.SCHEMA_DDL
 

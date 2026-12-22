@@ -276,11 +276,13 @@ def get_ingest_status() -> dict[str, Any]:
 
 
 # A source object needs attention when its last attempt failed and it is still waiting to ingest, a worker's
-# lease on it expired without releasing it, or it vanished from Object Storage before it was ingested.
+# lease on it expired without releasing it, it vanished from Object Storage before it was ingested, or its raw
+# object can't be deleted (``record_kept_sources``).
 _LEDGER_PROBLEM_SQL = (
     "((status IN ('discovered', 'claimed') AND last_error IS NOT NULL) "
     "OR (status = 'claimed' AND lease_until < clock_timestamp()) "
-    "OR status = 'source_missing')"
+    "OR status = 'source_missing' "
+    "OR (status = 'acknowledged' AND last_error IS NOT NULL))"
 )
 _LEDGER_VALID_STATUSES = (
     "discovered",

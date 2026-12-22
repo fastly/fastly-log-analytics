@@ -254,8 +254,9 @@ export function IngestLedgerSection({
             </ul>
             <p>
               <strong>Needs attention</strong> lists files whose last attempt failed, whose
-              worker lease expired, or that went missing. Workers retry failed files on
-              their own; there is nothing to requeue by hand.
+              worker lease expired, that went missing, or whose raw log is kept because its
+              archive copy is gone. Workers retry failed files on their own; there is nothing to
+              requeue by hand.
             </p>
           </div>
         }

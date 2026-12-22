@@ -81,7 +81,7 @@
 ## 7. Failure Modes & Recovery Runbooks
 - **FOS Rate Limiting / 429:** botocore retries with backoff (`_fos_boto_config`: `adaptive` mode, 3 attempts). If an object still fails, the worker returns its claimed rows to `discovered` with `last_error` set (`fail_sources_batch`) so a later claim retries it, and continues other batches. The worker never writes `cron_runs`; the completed discovery row is unchanged.
 - **Corrupted `.gz` File / Bad Rows:** Captures exact local evidence when possible and continues the remaining batch. Corrupt or oversized sources, and in a mixed batch any source whose dead-letter ratio exceeds the limit, are isolated and returned to `discovered` with `last_error`. Inspect `high_scale_source_objects`, worker logs and quarantine metadata for these outcomes.
-- **FOS Deletion Failure:** The asynchronous deletion sweep leaves the source in place and counts it as skipped; it stays eligible and is retried on the next sweep.
+- **FOS Deletion Failure:** The asynchronous deletion sweep leaves the source in place and retries on the next sweep. When a safety check refuses it (the archive copy is missing or incomplete), the sweep notes why in `last_error`, logs one warning, moves on to other objects, and tries again after an hour; `/admin/queue` lists these files.
 
 ### Quarantine retention and admin surface
 - The cap is 1,000 items per service, shared by malformed lines and corrupt gzip items.

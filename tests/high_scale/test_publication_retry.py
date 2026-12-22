@@ -25,7 +25,13 @@ from backend.high_scale.ingest_controller import (
     SourceObjectMissingError,
     SourceObjectPage,
 )
-from backend.high_scale.postgres_control import PostgresControlPlane
+from backend.high_scale.postgres_control import (
+    DeletionController,
+    HighScaleDeletionSweeper,
+    PostgresControlPlane,
+    PostgresDeletionLedger,
+)
+from backend.ingest_status import _read_ingest_ledger_summary
 
 _PG_TARGET = "backend.core.metadata.base.get_pg_readonly_connection"
 _BOT_ROW = {"waf_req_id": "req-bot", "bot_name": "bingbot", "category": "search", "wellknown_bot_name": "bing"}
@@ -150,6 +156,11 @@ def harness(request):
             "SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() "
             "AND column_name = 'service_id' AND table_name LIKE 'high_scale_%'"
         ).fetchall()
+        connection.execute(
+            "DELETE FROM high_scale_deletion_authorizations WHERE manifest_id IN "
+            "(SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s)",
+            (sid,),
+        )
         for (table,) in tables:
             connection.execute(f"DELETE FROM {table} WHERE service_id = %s", (sid,))
 
@@ -263,6 +274,46 @@ def test_retry_publishes_committed_rows_with_the_original_batch_ids_after_raw_is
     rerun = h.run_page()
     assert (rerun.duplicates, rerun.missing, rerun.failed) == (2, 0, 0)
     assert h.retry(limit=5).acknowledged == 0
+
+
+def test_sources_without_an_archive_are_kept_and_reported_without_holding_up_the_rest(harness, monkeypatch) -> None:
+    h = harness()
+    lost, healthy = [], []
+    for name, keys in (("lost", lost), ("healthy", healthy)):
+        for i in range(2):
+            keys.append(h.add_source(f"raw/request/{name}-{i}.log.gz", _request_body(f"{name}{i}", 5)).object_key)
+        assert h.run_page().failed == 0
+        h.lister.objects.clear()
+    raw = InMemoryObjectStore()
+    for key in (*lost, *healthy):
+        raw.put(key, h.reader.payloads[key])
+    lost_manifest = h.source(lost[0]).archive_manifest_id
+    h.objects.delete(f"archive/manifests/{lost_manifest}.commit")
+    _pass_deletion_grace(h)
+    ledger = PostgresDeletionLedger(h.control)
+    sweeper = HighScaleDeletionSweeper(
+        control=h.control, controller=DeletionController(raw, h.archive, ledger, ownership=ledger)
+    )
+
+    # Pages of two: the first holds only the two that can never be deleted.
+    result = sweeper.sweep(service_id=h.sid, limit=2)
+
+    assert (result.deleted, result.skipped) == (2, 2)
+    assert sorted(raw.list_keys()) == sorted(lost)
+    assert {h.source(k).status for k in healthy} == {"source_deleted"}
+    for key in lost:
+        assert h.source(key).status == "acknowledged"
+        assert h.source(key).last_error == "Raw log kept: source deletion requires a replayable archive"
+    monkeypatch.setattr("backend.ingest_status._resolve_ledger_service_ids", lambda: [h.sid])
+    assert _read_ingest_ledger_summary()["problem"] == 2
+
+    assert h.control.deletable_sources(h.sid) == ()
+    with h.control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_source_objects SET updated_at = updated_at - interval '2 hours' WHERE service_id = %s",
+            (h.sid,),
+        )
+    assert {s.object_key for s in h.control.deletable_sources(h.sid)} == set(lost)
 
 
 def test_retry_after_a_derived_failure_reuses_the_visible_fact_batch(harness) -> None:

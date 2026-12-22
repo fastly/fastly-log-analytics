@@ -107,7 +107,7 @@ In addition to claiming and ingesting `discovered` request/RUM objects from `hig
 |---|---|---|
 | `_run_archive_flushes` | Checks every 10 s | Calls `coordinator.flush_archive_snapshot` per service and domain, consolidating appended source objects into one archive snapshot on each service's `snapshot_interval_minutes` |
 | `_run_publication_retries` | Every 30 s | Retries pending ClickHouse publication promotions |
-| `_run_deletion_sweeps` | Every `60 s` | Sweeps acknowledged source objects from FOS (when `delete_after` is enabled, verifying replayability via `1 HEAD`/batch) and runs `HighScaleArchiveExpirer` to expire Archive Parquet manifests past retention |
+| `_run_deletion_sweeps` | Every `60 s` | Deletes acknowledged source objects from FOS for up to 20 s, page by page (when `delete_after` is enabled, verifying replayability via `1 HEAD`/batch) and runs `HighScaleArchiveExpirer` to expire Archive Parquet manifests past retention |
 | `_run_publication_reaper` | Every 60 s (300 s grace) | Cleans stale/failed intermediate ClickHouse publication batches |
 | `_run_system_cleanups` | Every 300 s (TTL DDL daily / startup only) | Periodic worker memory/disk, ClickHouse TTL enforcement (daily), and temporary artifact cleanup |
 

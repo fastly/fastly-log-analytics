@@ -175,10 +175,6 @@ BEGIN
             ON high_scale_archive_manifests (service_id, domain, coverage_end)
             WHERE state = 'source_deleted' AND archive_expired_at IS NULL;
     END IF;
-    IF to_regclass('high_scale_source_objects_discovered_idx') IS NULL THEN
-        CREATE INDEX IF NOT EXISTS high_scale_source_objects_discovered_idx
-            ON high_scale_source_objects (service_id, discovered_at);
-    END IF;
     IF to_regclass('high_scale_source_objects_updated_idx') IS NULL THEN
         CREATE INDEX IF NOT EXISTS high_scale_source_objects_updated_idx
             ON high_scale_source_objects (service_id, updated_at);
@@ -458,6 +454,12 @@ _SOURCE_OBJECTS_DELETED_BILLING_INDEX_DDL = (
     "INCLUDE (size_bytes, status, updated_at) "
     "WHERE status IN ('source_deleted', 'source_missing')"
 )
+# Few rows ever carry an error, so this stays tiny and /admin/queue counts them without reading the rest.
+SOURCE_OBJECTS_NOTED_INDEX = "high_scale_source_objects_noted_idx"
+_SOURCE_OBJECTS_NOTED_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_OBJECTS_NOTED_INDEX} "
+    "ON high_scale_source_objects (service_id, status) WHERE last_error IS NOT NULL"
+)
 ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX = "high_scale_archive_manifests_live_billing_idx"
 _ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX_DDL = (
     f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX} "
@@ -493,6 +495,7 @@ _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
     (SOURCE_OBJECTS_REQUEST_FLUSH_INDEX, _SOURCE_OBJECTS_REQUEST_FLUSH_INDEX_DDL),
     (SOURCE_OBJECTS_ACTIVE_BILLING_INDEX, _SOURCE_OBJECTS_ACTIVE_BILLING_INDEX_DDL),
     (SOURCE_OBJECTS_DELETED_BILLING_INDEX, _SOURCE_OBJECTS_DELETED_BILLING_INDEX_DDL),
+    (SOURCE_OBJECTS_NOTED_INDEX, _SOURCE_OBJECTS_NOTED_INDEX_DDL),
     (ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX, _ARCHIVE_MANIFESTS_LIVE_BILLING_INDEX_DDL),
     (ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX, _ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX_DDL),
     (DELETION_AUTHORIZATIONS_MANIFEST_INDEX, _DELETION_AUTHORIZATIONS_MANIFEST_INDEX_DDL),
@@ -1875,7 +1878,10 @@ class PostgresControlPlane:
             return tuple(_archive_from_row(row).manifest for row in rows)
 
     def deletable_sources(self, service_id: str, *, limit: int = 100) -> tuple[SourceObjectRecord, ...]:
-        """List sources whose archive manifest has passed its deletion grace period."""
+        """List sources whose archive manifest has passed its deletion grace period, oldest first.
+
+        One that could not be deleted (``record_kept_sources``) waits an hour, or the oldest would fill every page.
+        """
         _require_text(service_id, "service_id")
         if limit <= 0:
             raise ValueError("limit must be positive")
@@ -1886,10 +1892,21 @@ class PostgresControlPlane:
                 "WHERE o.service_id = %s AND o.status = 'acknowledged' "
                 "AND m.state IN ('manifest_committed', 'deletion_eligible') "
                 "AND m.deletion_authorization_deadline <= statement_timestamp() "
+                "AND (o.last_error IS NULL OR o.updated_at < statement_timestamp() - interval '1 hour') "
                 "ORDER BY o.discovered_at LIMIT %s",
                 (service_id, limit),
             ).fetchall()
             return tuple(_source_from_row(row) for row in rows)
+
+    def record_kept_sources(self, service_id: str, object_keys: Sequence[str], *, reason: str) -> None:
+        """Note on processed sources why their raw objects stay in storage; ``/admin/queue`` lists them."""
+        _require_texts(service_id=service_id, reason=reason)
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE high_scale_source_objects SET last_error=%s, updated_at=clock_timestamp() "
+                "WHERE service_id=%s AND object_key = ANY(%s) AND status='acknowledged'",
+                (f"Raw log kept: {reason}", service_id, sorted(set(object_keys))),
+            )
 
     def expirable_archive_manifests(
         self,

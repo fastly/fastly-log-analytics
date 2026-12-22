@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -391,6 +392,9 @@ def _configured_domain_retention(service_id: str) -> dict[str, int]:
 class HighScaleDeletionSweeper:
     """Periodically deletes raw source objects whose archive is durably verified and whose grace period has elapsed."""
 
+    # A sweep runs once a minute across all workers, and a busy service lands more than one page of objects in that time.
+    SWEEP_BUDGET_SECONDS = 20.0
+
     def __init__(
         self,
         *,
@@ -442,12 +446,37 @@ class HighScaleDeletionSweeper:
             svc_cfg = None
         if not config.resolve_raw_delete_after(svc_cfg):
             return DeletionSweepResult(0, 0)
+        deleted = skipped = 0
+        deadline = time.monotonic() + self.SWEEP_BUDGET_SECONDS
+        while True:
+            sources = self._control.deletable_sources(service_id, limit=limit)
+            page, kept = self._delete_page(sources, now=now)
+            deleted += page.deleted
+            skipped += page.skipped
+            for reason, keys in kept.items():
+                # Recorded, so the next page is other objects instead of these again.
+                self._control.record_kept_sources(service_id, keys, reason=reason)
+                logger.warning(
+                    "high-scale raw deletion kept %d object(s) of %s for another hour: %s",
+                    len(keys),
+                    service_id,
+                    reason,
+                )
+            progressed = page.deleted > 0 or bool(kept)
+            if len(sources) < limit or not progressed or time.monotonic() >= deadline:
+                return DeletionSweepResult(deleted, skipped)
+
+    def _delete_page(
+        self, sources: Iterable[Any], *, now: datetime | None
+    ) -> tuple[DeletionSweepResult, dict[str, list[str]]]:
+        """Deletes one page of sources, and returns the keys that must stay by reason."""
         manifest_to_keys: dict[str, list[str]] = {}
-        for source in self._control.deletable_sources(service_id, limit=limit):
+        for source in sources:
             manifest_id = getattr(source, "archive_manifest_id", None)
             if manifest_id:
                 manifest_to_keys.setdefault(manifest_id, []).append(source.object_key)
         deleted = skipped = 0
+        kept: dict[str, list[str]] = {}
         for manifest_id, keys in manifest_to_keys.items():
             record = self._control.archive_manifest(manifest_id)
             try:
@@ -456,6 +485,7 @@ class HighScaleDeletionSweeper:
                 )
                 deleted += len(deleted_keys)
                 skipped += len(keys) - len(deleted_keys)
-            except ValueError:
+            except ValueError as exc:
                 skipped += len(keys)
-        return DeletionSweepResult(deleted, skipped)
+                kept.setdefault(str(exc), []).extend(keys)
+        return DeletionSweepResult(deleted, skipped), kept

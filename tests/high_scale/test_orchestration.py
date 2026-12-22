@@ -2930,12 +2930,16 @@ class _ManifestRecord:
 class _SweepControl:
     def __init__(self, sources, manifests) -> None:
         self._sources, self._manifests = sources, manifests
+        self.kept = []
 
     def deletable_sources(self, service_id, *, limit):
         return self._sources
 
     def archive_manifest(self, manifest_id):
         return self._manifests[manifest_id]
+
+    def record_kept_sources(self, service_id, object_keys, *, reason):
+        self.kept.append((service_id, list(object_keys), reason))
 
 
 @pytest.mark.security_regression
@@ -2961,6 +2965,7 @@ def test_sweeper_deletes_eligible_sources_and_skips_ineligible_ones() -> None:
         call(first, current_owner_epoch=3, source_keys=["raw/1.gz"], now=now),
         call(second, current_owner_epoch=3, source_keys=["raw/2.gz"], now=now),
     ]
+    assert control.kept == [("svc", ["raw/2.gz"], "source deletion grace period has not elapsed")]
 
 
 @pytest.mark.security_regression

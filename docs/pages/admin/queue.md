@@ -23,7 +23,7 @@ Routes in [`backend/routers/admin/health.py`](../../../backend/routers/admin/hea
 - `GET /api/admin/ingest/status` (`IngestStatusResponse`): `ledger` (status to count, plus `problem`), `inprocess_schedules`, `inprocess_active_runs` (not displayed by UI). Ingestion runs in stateless High-Scale workers (`python -m backend.high_scale.worker`).
 - `GET /api/admin/ingest/ledger` (`status`: `problem` default, `all`, or one of `discovered`, `claimed`, `appended`, `archived`, `acknowledged`, `source_deleted`, `source_missing`; optional `service_id`; `limit` 1 to 500; `offset`).
 
-Both routes read the High-Scale `high_scale_source_objects` table (`backend/ingest_status.py`), scoped to the configured services. `problem` means the last attempt failed while the file is still `discovered` or `claimed`, a `claimed` lease has expired, or the file is `source_missing`. See [docs/cron](../../cron/README.md) for the sweep jobs.
+Both routes read the High-Scale `high_scale_source_objects` table (`backend/ingest_status.py`), scoped to the configured services. `problem` means the last attempt failed while the file is still `discovered` or `claimed`, a `claimed` lease has expired, the file is `source_missing`, or its raw log can't be deleted after processing (usually because its archive copy is gone; the reason is in `last_error`). See [docs/cron](../../cron/README.md) for the sweep jobs.
 
 ## Widgets and data
 
