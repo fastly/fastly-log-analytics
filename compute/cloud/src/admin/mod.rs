@@ -2909,13 +2909,31 @@ pub fn active_service(runtime: &impl Runtime) -> Result<Option<Service>, String>
     load_installed_service(runtime).map(|(_, service, _)| service)
 }
 
+const BACKFILL_HOLD_S: u64 = 300;
+
+fn apply_observed_backfill(
+    state: &mut CronState,
+    observed: Option<bool>,
+    now: u64,
+    conflict: bool,
+) {
+    match observed {
+        Some(true) => state.backfill_active = Some(true),
+        Some(false) if !conflict && now >= state.backfill_hold_until => {
+            state.backfill_active = Some(false);
+            state.backfill_hold_until = 0;
+        }
+        _ => {}
+    }
+}
+
 fn save_cron_state(
     runtime: &impl Runtime,
     cron_record: Option<&Record>,
     mut state: CronState,
-    apply: impl Fn(&mut CronState),
+    apply: impl Fn(&mut CronState, bool),
 ) -> Result<CronState, String> {
-    apply(&mut state);
+    apply(&mut state, false);
     let state_value = serde_json::to_value(&state).map_err(|_| String::from("cron_encode"))?;
     let saved = runtime.admin_cas(
         "cron:state",
@@ -2925,7 +2943,7 @@ fn save_cron_state(
     if !saved {
         if let Some(latest) = runtime.admin_get("cron:state")? {
             let mut merged: CronState = serde_json::from_value(latest.value).unwrap_or_default();
-            apply(&mut merged);
+            apply(&mut merged, true);
             let merged_val =
                 serde_json::to_value(&merged).map_err(|_| String::from("cron_encode"))?;
             let saved = runtime.admin_cas("cron:state", Some(&latest.generation), &merged_val);
@@ -4022,6 +4040,7 @@ fn dispatch(
     let rum_enabled = rum_due.is_some();
     let rum_first = rum_enabled && cron_state.rum_first;
     let mut next_rum_first = None;
+    let mut observed_backfill_active = None;
     let mut extras = extras;
     let relayed_workers = std::cell::Cell::new(0u32);
     let worker_metrics = std::cell::RefCell::new(Vec::new());
@@ -4176,7 +4195,8 @@ fn dispatch(
             let options = crate::ingest::coordinator::Options {
                 reserve: INGEST_RESERVE,
                 extra: extras.clone(),
-                allow_backfill: true,
+                allow_backfill: cron_state.backfill_active != Some(false)
+                    || now < cron_state.backfill_hold_until,
                 sweep: true,
                 defer_deleteq: true,
                 ..crate::ingest::coordinator::Options::request(runtime)
@@ -4191,6 +4211,7 @@ fn dispatch(
             let (mut report, result) = crate::ingest::coordinator::coordinate_reporting(
                 runtime, &svc, ak, sk, started, &buffer, &options,
             );
+            observed_backfill_active = report.backfill_active;
             relayed_workers.set(relayed_workers.get() + report.relayed_worker_requests);
             worker_metrics
                 .borrow_mut()
@@ -4751,46 +4772,53 @@ fn dispatch(
     }
 
     let flushed_idle = std::mem::take(&mut deferred_idle);
-    let cron_state = save_cron_state(runtime, cron_record.as_ref(), cron_state, |state| {
-        state
-            .runs
-            .retain(|r| r.service_id.as_deref() == Some(svc.service_id.as_str()));
-        state.last_tick = Some(now);
-        state.last_bucket = Some(bucket);
-        if let Some(rum_first) = next_rum_first {
-            state.rum_first = rum_first;
-        }
-        if converted_raw_files > 0 {
-            state.last_ingest_at = Some(now);
-            state.last_ingest_service_id = Some(svc.service_id.clone());
-        }
-        for deferred in &flushed_idle {
-            state.runs.insert(0, deferred.run.clone());
-        }
-        state.runs.insert(0, run.clone());
-        state.runs.truncate(MAX_HISTORY_ENTRIES);
-        state.jobs.merge(&jobs);
-        if converted_raw_files > 0 || svc.data_reset.is_some() {
-            state.jobs.maint.next_check_at = None;
-            state.jobs.compact.next_check_at = None;
-        }
-        // Relative to the start this tick dispatched: a concurrent writer that already moved
-        // `maint_next` wins, so a stale reply never moves it backwards.
-        match maint_reply.filter(|_| state.maint_next % logs::MAINT_STAGES.len() == maint_start) {
-            Some(Some(next)) => {
-                state.maint_next = next;
-                state.maint_misses = 0;
+    let cron_state = save_cron_state(
+        runtime,
+        cron_record.as_ref(),
+        cron_state,
+        |state, conflict| {
+            state
+                .runs
+                .retain(|r| r.service_id.as_deref() == Some(svc.service_id.as_str()));
+            state.last_tick = Some(now);
+            state.last_bucket = Some(bucket);
+            if let Some(rum_first) = next_rum_first {
+                state.rum_first = rum_first;
             }
-            Some(None) => {
-                state.maint_misses += 1;
-                if state.maint_misses >= MAINT_MISS_LIMIT {
-                    state.maint_next = (maint_start + 1) % logs::MAINT_STAGES.len();
+            apply_observed_backfill(state, observed_backfill_active, now, conflict);
+            if converted_raw_files > 0 {
+                state.last_ingest_at = Some(now);
+                state.last_ingest_service_id = Some(svc.service_id.clone());
+            }
+            for deferred in &flushed_idle {
+                state.runs.insert(0, deferred.run.clone());
+            }
+            state.runs.insert(0, run.clone());
+            state.runs.truncate(MAX_HISTORY_ENTRIES);
+            state.jobs.merge(&jobs);
+            if converted_raw_files > 0 || svc.data_reset.is_some() {
+                state.jobs.maint.next_check_at = None;
+                state.jobs.compact.next_check_at = None;
+            }
+            // Relative to the start this tick dispatched: a concurrent writer that already moved
+            // `maint_next` wins, so a stale reply never moves it backwards.
+            match maint_reply.filter(|_| state.maint_next % logs::MAINT_STAGES.len() == maint_start)
+            {
+                Some(Some(next)) => {
+                    state.maint_next = next;
                     state.maint_misses = 0;
                 }
+                Some(None) => {
+                    state.maint_misses += 1;
+                    if state.maint_misses >= MAINT_MISS_LIMIT {
+                        state.maint_next = (maint_start + 1) % logs::MAINT_STAGES.len();
+                        state.maint_misses = 0;
+                    }
+                }
+                None => {}
             }
-            None => {}
-        }
-    })?;
+        },
+    )?;
 
     runtime.admin_event(json!({
         "event": "cron.tick",
@@ -5386,5 +5414,228 @@ mod audit_outbox_tests {
             .map(|e| (e.status, e.code));
         assert_eq!(err, Some((409, "audit_archive_required")));
         assert_eq!(outbox(&stored(&rt)).len(), 2);
+    }
+
+    #[test]
+    fn backfill_gate_respects_hold_and_cas_conflict() {
+        let now = 1_700_000_000;
+        let mut state = CronState {
+            backfill_active: Some(true),
+            backfill_hold_until: now + BACKFILL_HOLD_S,
+            ..Default::default()
+        };
+        apply_observed_backfill(&mut state, None, now, false);
+        assert_eq!(state.backfill_active, Some(true));
+        apply_observed_backfill(&mut state, Some(false), now, false);
+        assert_eq!(state.backfill_active, Some(true));
+        assert_eq!(state.backfill_hold_until, now + BACKFILL_HOLD_S);
+        apply_observed_backfill(&mut state, Some(false), now + BACKFILL_HOLD_S, true);
+        assert_eq!(state.backfill_active, Some(true));
+        apply_observed_backfill(&mut state, Some(false), now + BACKFILL_HOLD_S, false);
+        assert_eq!(state.backfill_active, Some(false));
+        assert_eq!(state.backfill_hold_until, 0);
+        apply_observed_backfill(&mut state, Some(true), now, true);
+        assert_eq!(state.backfill_active, Some(true));
+
+        let rt = KvRt::default();
+        rt.kv.borrow_mut().insert(
+            "cron:state".into(),
+            (
+                "2".into(),
+                serde_json::to_value(CronState {
+                    backfill_active: Some(true),
+                    backfill_hold_until: now + BACKFILL_HOLD_S,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let stale_record = Record {
+            generation: "1".into(),
+            value: json!({}),
+        };
+        let saved = save_cron_state(
+            &rt,
+            Some(&stale_record),
+            CronState::default(),
+            |s, conflict| {
+                apply_observed_backfill(s, Some(false), now + BACKFILL_HOLD_S, conflict);
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.backfill_active, Some(true));
+        assert_eq!(saved.backfill_hold_until, now + BACKFILL_HOLD_S);
+    }
+
+    #[test]
+    fn dispatch_caches_backfill_active_without_extra_kv_write_and_skips_when_false() {
+        use std::cell::{Cell, RefCell};
+
+        struct TickRt {
+            kv: RefCell<BTreeMap<String, (String, Value)>>,
+            bf_reads: Cell<u32>,
+            cron_writes: Cell<u32>,
+            next_gen: Cell<u64>,
+        }
+        impl crate::setup::SetupStores for TickRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for TickRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0x22; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == crate::ingest::BACKFILL_KEY {
+                    self.bf_reads.set(self.bf_reads.get() + 1);
+                }
+                Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
+                    generation: generation.clone(),
+                    value: value.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
+                    return Ok(false);
+                }
+                if key == "cron:state" {
+                    self.cron_writes.set(self.cron_writes.get() + 1);
+                }
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(key.into(), (self.next_gen.get().to_string(), value.clone()));
+                Ok(true)
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                Ok(FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let setup = |cron: CronState| {
+            let rt = TickRt {
+                kv: RefCell::new(BTreeMap::new()),
+                bf_reads: Cell::new(0),
+                cron_writes: Cell::new(0),
+                next_gen: Cell::new(1),
+            };
+            rt.kv.borrow_mut().insert(
+                "admin:install".into(),
+                ("1".into(), json!({"service_id": "svc", "fence": 0})),
+            );
+            rt.kv.borrow_mut().insert(
+                "svc:svc".into(),
+                ("1".into(), serde_json::to_value(service()).unwrap()),
+            );
+            rt.kv.borrow_mut().insert(
+                "cron:state".into(),
+                ("1".into(), serde_json::to_value(cron).unwrap()),
+            );
+            rt
+        };
+        let idle_cron = |backfill_active: Option<bool>, backfill_hold_until: u64| {
+            let mut cron = CronState {
+                backfill_active,
+                backfill_hold_until,
+                ..Default::default()
+            };
+            cron.jobs.ingest.idle_streak = 1;
+            cron.jobs.ingest.last_success_period_s = Some(120);
+            cron.jobs.raw_delete.last_run = Some(1_700_000_000);
+            cron.jobs.maint.last_run = Some(1_700_000_000);
+            cron
+        };
+        let run_dispatch = |rt: &TickRt, cached: Option<&schedule::Sched>| {
+            let carried = std::cell::Cell::new(false);
+            dispatch(
+                rt,
+                "clock",
+                "clock",
+                "cron-1",
+                true,
+                (0, 0),
+                &carried,
+                cached,
+                std::time::Instant::now(),
+            )
+            .unwrap()
+        };
+
+        // Deferred idle tick with unknown `backfill_active: None` reads once and does not force a KV A write.
+        let rt = setup(idle_cron(None, 0));
+        let sched = schedule::Sched {
+            cron_generation: Some("1".into()),
+            ..Default::default()
+        };
+        run_dispatch(&rt, Some(&sched));
+        assert_eq!(rt.bf_reads.get(), 1);
+        assert_eq!(rt.cron_writes.get(), 0);
+
+        // Non-deferred tick with unknown `backfill_active: None` persists `Some(false)`.
+        let rt = setup(idle_cron(None, 0));
+        run_dispatch(&rt, None);
+        assert_eq!(rt.bf_reads.get(), 1);
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert_eq!(rt.kv.borrow()["cron:state"].1["backfill_active"], false);
+
+        // Subsequent idle tick with `Some(false)` skips `ingest:backfill`.
+        let rt = setup(idle_cron(Some(false), 0));
+        run_dispatch(&rt, Some(&sched));
+        assert_eq!(rt.bf_reads.get(), 0);
+
+        // Activated `Some(true)` reads `ingest:backfill` and clears to `Some(false)` when hold expired.
+        let rt = setup(idle_cron(Some(true), 0));
+        run_dispatch(&rt, None);
+        assert_eq!(rt.bf_reads.get(), 1);
+        assert_eq!(rt.kv.borrow()["cron:state"].1["backfill_active"], false);
+
+        // Defensive guard: open hold window still reads `ingest:backfill` even if hint is `Some(false)`.
+        let rt = setup(idle_cron(Some(false), 1_700_000_010));
+        run_dispatch(&rt, Some(&sched));
+        assert_eq!(rt.bf_reads.get(), 1);
     }
 }

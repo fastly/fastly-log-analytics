@@ -304,6 +304,9 @@ pub struct Report {
     /// Deferred delete-queue record `(key, value)` when `coordinator::Options::defer_deleteq` is set.
     #[serde(skip)]
     pub pending_deleteq: Option<(String, Value)>,
+    /// Observed state of `ingest:backfill` when `plan_backfill` actually read it (`None`: unread).
+    #[serde(skip)]
+    pub backfill_active: Option<bool>,
 }
 
 impl Report {

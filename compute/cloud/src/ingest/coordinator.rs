@@ -1558,14 +1558,18 @@ fn plan_backfill<R: Runtime>(
         return Ok(());
     }
     let Some(bf_rec) = runtime.admin_get(super::BACKFILL_KEY)? else {
+        ctx.report.backfill_active = Some(false);
         return Ok(());
     };
     let Ok(mut job) = super::BackfillJob::deserialize(&bf_rec.value) else {
+        ctx.report.backfill_active = Some(false);
         return Ok(());
     };
     if job.status != "running" {
+        ctx.report.backfill_active = Some(false);
         return Ok(());
     }
+    ctx.report.backfill_active = Some(true);
     let raw_prefix = ctx.raw_prefix();
     let window_s = ctx.window_s();
     let start_after = if job.after_key.is_empty() {
@@ -1640,11 +1644,14 @@ fn plan_backfill<R: Runtime>(
         } else {
             ctx.report.more_pending = true;
         }
-        let _ = runtime.admin_cas(
+        let saved = runtime.admin_cas(
             super::BACKFILL_KEY,
             Some(bf_rec.generation.as_str()),
             &serde_json::to_value(&job).map_err(|_| "ingest_encode")?,
         )?;
+        if saved && page_exhausted {
+            ctx.report.backfill_active = Some(false);
+        }
         return Ok(());
     }
     if !commit_fields(ctx, 3 + AFTER_DISPATCH)? {
@@ -1714,11 +1721,14 @@ fn plan_backfill<R: Runtime>(
         ctx.report.mark_busy(BusyReason::CasConflict);
         return Ok(());
     }
-    let _ = runtime.admin_cas(
+    let saved = runtime.admin_cas(
         super::BACKFILL_KEY,
         Some(bf_rec.generation.as_str()),
         &serde_json::to_value(&job).map_err(|_| "ingest_encode")?,
     )?;
+    if saved && job.status == "complete" {
+        ctx.report.backfill_active = Some(false);
+    }
     dispatch(ctx, plan, watermark)
 }
 
@@ -3985,5 +3995,198 @@ mod tests {
         let (due_reads, due_sweep_at) = run(NOW - SWEEP_INTERVAL_S);
         assert_eq!(due_reads, 2);
         assert_eq!(due_sweep_at, NOW);
+    }
+
+    #[test]
+    fn plan_backfill_reports_observed_state_and_guards_cas_failure() {
+        use std::cell::{Cell, RefCell};
+
+        struct BackfillRt {
+            kv: RefCell<BTreeMap<String, Record>>,
+            bf_reads: Cell<u32>,
+            fail_bf_cas: Cell<bool>,
+            truncate_backfill_list: Cell<bool>,
+            list_calls: Cell<u32>,
+            remaining: Cell<u32>,
+        }
+        impl crate::setup::SetupStores for BackfillRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for BackfillRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([4; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == super::super::BACKFILL_KEY {
+                    self.bf_reads.set(self.bf_reads.get() + 1);
+                }
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                if key == super::super::BACKFILL_KEY && self.fail_bf_cas.get() {
+                    return Ok(false);
+                }
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != generation {
+                    return Ok(false);
+                }
+                let next = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next.to_string(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(
+                &self,
+                _request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                let call = self.list_calls.get() + 1;
+                self.list_calls.set(call);
+                let body = if call >= 2 && self.truncate_backfill_list.get() {
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t</NextContinuationToken></ListBucketResult>"
+                } else {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                };
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: body.as_bytes().to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+            "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+            "last_activated_version": null, "last_reconcile": null, "pending_job_id": null,
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc", "t1");
+        let running = |status: &str| {
+            serde_json::to_value(super::super::BackfillJob {
+                status: status.into(),
+                actor: "admin".into(),
+                started_at: 1_800_000_000,
+                updated_at: 1_800_000_000,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let run = |bf: Option<Value>,
+                   allow_backfill: bool,
+                   fail_bf_cas: bool,
+                   truncated: bool,
+                   remaining: u32| {
+            let mut kv = BTreeMap::new();
+            if let Some(value) = bf {
+                kv.insert(
+                    super::super::BACKFILL_KEY.to_owned(),
+                    Record {
+                        generation: "1".into(),
+                        value,
+                    },
+                );
+            }
+            let rt = BackfillRt {
+                kv: RefCell::new(kv),
+                bf_reads: Cell::new(0),
+                fail_bf_cas: Cell::new(fail_bf_cas),
+                truncate_backfill_list: Cell::new(truncated),
+                list_calls: Cell::new(0),
+                remaining: Cell::new(remaining),
+            };
+            let options = Options {
+                allow_backfill,
+                ..Options::request(&rt)
+            };
+            let report =
+                coordinate(&rt, &service, "ak", "sk", Instant::now(), &buffer, &options).unwrap();
+            (rt.bf_reads.get(), report.backfill_active)
+        };
+
+        assert_eq!(run(None, false, false, false, 32), (0, None));
+        assert_eq!(run(None, true, false, false, 32), (1, Some(false)));
+        assert_eq!(
+            run(Some(json!("corrupt")), true, false, false, 32),
+            (1, Some(false))
+        );
+        assert_eq!(
+            run(Some(running("complete")), true, false, false, 32),
+            (1, Some(false))
+        );
+        assert_eq!(
+            run(Some(running("running")), true, false, false, 32),
+            (1, Some(false))
+        );
+        assert_eq!(
+            run(Some(running("running")), true, true, false, 32),
+            (1, Some(true))
+        );
+        assert_eq!(
+            run(Some(running("running")), true, false, true, 32),
+            (1, Some(true))
+        );
+        assert_eq!(
+            run(
+                Some(running("running")),
+                true,
+                false,
+                false,
+                TICK_RESERVE + 4
+            ),
+            (0, None)
+        );
     }
 }

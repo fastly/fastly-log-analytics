@@ -416,6 +416,15 @@ pub struct CronState {
     /// pending last time).
     #[serde(default)]
     pub rum_first: bool,
+    /// Cached hint of whether `ingest:backfill` has a running job: `None` means unknown
+    /// (upgrade/cold state), so the next idle tick reads `ingest:backfill` once and saves the
+    /// result on the next `cron:state` write.
+    #[serde(default)]
+    pub backfill_active: Option<bool>,
+    /// Unix seconds until which idle ticks may not clear `backfill_active` back to `Some(false)`,
+    /// covering the gap between activating `cron:state` and committing `ingest:backfill`.
+    #[serde(default)]
+    pub backfill_hold_until: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

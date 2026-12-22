@@ -861,18 +861,14 @@ fn backfill(runtime: &impl Runtime, actor: &str, request: &Request) -> Outcome {
         scanned: 0,
         planned: 0,
     };
+    if let Err(error) = mark_backfill_active(runtime, now) {
+        return fail(503, &error);
+    }
     let value = serde_json::to_value(&job).unwrap_or(Value::Null);
     match runtime.admin_cas(crate::ingest::BACKFILL_KEY, generation.as_deref(), &value) {
         Ok(true) => {}
         Ok(false) => return fail(409, "backfill_in_progress"),
         Err(error) => return fail(503, &error),
-    }
-    if let Ok(Some(record)) = runtime.admin_get("cron:state") {
-        let mut state = record.value;
-        state["jobs"]["ingest"]["more_pending"] = Value::Bool(true);
-        state["jobs"]["ingest"]["retry_after"] = Value::from(0);
-        state["jobs"]["ingest"]["idle_streak"] = Value::from(0);
-        let _ = runtime.admin_cas("cron:state", Some(&record.generation), &state);
     }
     let target = match (from_ts, to_ts) {
         (None, None) => "full".to_owned(),
@@ -882,6 +878,44 @@ fn backfill(runtime: &impl Runtime, actor: &str, request: &Request) -> Outcome {
         json!({"backfill": job}),
         Some(("log_backfill_requested", target)),
     )
+}
+
+fn mark_backfill_active(runtime: &impl Runtime, now: u64) -> Result<(), String> {
+    let hold_until = now.saturating_add(super::BACKFILL_HOLD_S);
+    for _ in 0..3 {
+        let record = runtime.admin_get("cron:state")?;
+        let (generation, mut state) = match record {
+            Some(record) => (
+                Some(record.generation),
+                if record.value.is_object() {
+                    record.value
+                } else {
+                    serde_json::to_value(super::model::CronState::default())
+                        .unwrap_or_else(|_| json!({}))
+                },
+            ),
+            None => (
+                None,
+                serde_json::to_value(super::model::CronState::default())
+                    .unwrap_or_else(|_| json!({})),
+            ),
+        };
+        state["backfill_active"] = Value::Bool(true);
+        state["backfill_hold_until"] = Value::from(hold_until);
+        if !state["jobs"].is_object() {
+            state["jobs"] = json!({});
+        }
+        if !state["jobs"]["ingest"].is_object() {
+            state["jobs"]["ingest"] = json!({});
+        }
+        state["jobs"]["ingest"]["more_pending"] = Value::Bool(true);
+        state["jobs"]["ingest"]["retry_after"] = Value::from(0);
+        state["jobs"]["ingest"]["idle_streak"] = Value::from(0);
+        if runtime.admin_cas("cron:state", generation.as_deref(), &state)? {
+            return Ok(());
+        }
+    }
+    Err("cron_state_conflict".into())
 }
 
 fn reconcile(runtime: &impl Runtime, actor: &str) -> Outcome {
@@ -4560,5 +4594,183 @@ mod tests {
             rt.base.kv.borrow()["logs:billing_state"]["days"][closed_last.to_string()]["complete"],
             true
         );
+    }
+
+    #[test]
+    fn backfill_activates_cron_state_before_writing_job_and_handles_cas_failures() {
+        use std::cell::{Cell, RefCell};
+
+        #[derive(Default)]
+        struct BackfillApiRt {
+            kv: RefCell<BTreeMap<String, (String, Value)>>,
+            writes: RefCell<Vec<String>>,
+            cron_conflicts: Cell<u32>,
+            next_gen: Cell<u64>,
+        }
+        impl crate::setup::SetupStores for BackfillApiRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for BackfillApiRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([5; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
+                    generation: generation.clone(),
+                    value: value.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                if key == "cron:state" && self.cron_conflicts.get() > 0 {
+                    self.cron_conflicts.set(self.cron_conflicts.get() - 1);
+                    return Ok(false);
+                }
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
+                    return Ok(false);
+                }
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(key.into(), (self.next_gen.get().to_string(), value.clone()));
+                self.writes.borrow_mut().push(key.into());
+                Ok(true)
+            }
+            fn admin_fos(
+                &self,
+                _: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api(
+                &self,
+                _: crate::admin::ApiRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(
+                &self,
+                _: crate::admin::ApiRawRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                Err("unused".into())
+            }
+        }
+
+        let seed_service = |rt: &BackfillApiRt| {
+            let service = json!({
+                "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+                "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+                "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+                "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+                "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+                "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+                "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+                "last_reconcile": null, "pending_job_id": null
+            });
+            rt.kv.borrow_mut().insert(
+                "admin:install".into(),
+                ("1".into(), json!({"service_id": "svc1", "fence": 0})),
+            );
+            rt.kv
+                .borrow_mut()
+                .insert("svc:svc1".into(), ("1".into(), service));
+        };
+        let req = || Request {
+            method: "POST".into(),
+            path: "/api/admin/logs/backfill".into(),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+        };
+
+        let rt = BackfillApiRt::default();
+        seed_service(&rt);
+        rt.kv.borrow_mut().insert(
+            "cron:state".into(),
+            (
+                "1".into(),
+                json!({
+                    "last_tick": 1_699_999_900,
+                    "last_bucket": 10,
+                    "backfill_active": false,
+                    "jobs": {"ingest": {"idle_streak": 5, "retry_after": 99, "more_pending": false, "last_run": 1_699_999_900}}
+                }),
+            ),
+        );
+        rt.cron_conflicts.set(1);
+        let outcome = backfill(&rt, "alice", &req());
+        assert_eq!(outcome.response.status, 200);
+        assert_eq!(
+            *rt.writes.borrow(),
+            vec!["cron:state", crate::ingest::BACKFILL_KEY]
+        );
+        let cron = rt.kv.borrow()["cron:state"].1.clone();
+        assert_eq!(cron["backfill_active"], true);
+        assert_eq!(
+            cron["backfill_hold_until"],
+            1_700_000_000 + super::super::BACKFILL_HOLD_S
+        );
+        assert_eq!(cron["jobs"]["ingest"]["more_pending"], true);
+        assert_eq!(cron["jobs"]["ingest"]["retry_after"], 0);
+        assert_eq!(cron["jobs"]["ingest"]["idle_streak"], 0);
+        assert_eq!(cron["jobs"]["ingest"]["last_run"], 1_699_999_900);
+
+        let cold = BackfillApiRt::default();
+        seed_service(&cold);
+        assert_eq!(backfill(&cold, "alice", &req()).response.status, 200);
+        assert_eq!(
+            *cold.writes.borrow(),
+            vec!["cron:state", crate::ingest::BACKFILL_KEY]
+        );
+        let cron: super::super::model::CronState =
+            serde_json::from_value(cold.kv.borrow()["cron:state"].1.clone()).unwrap();
+        assert_eq!(cron.backfill_active, Some(true));
+        assert_eq!(
+            cron.backfill_hold_until,
+            1_700_000_000 + super::super::BACKFILL_HOLD_S
+        );
+
+        let failed = BackfillApiRt::default();
+        seed_service(&failed);
+        failed.kv.borrow_mut().insert(
+            "cron:state".into(),
+            ("1".into(), json!({"backfill_active": false})),
+        );
+        failed.cron_conflicts.set(3);
+        let outcome = backfill(&failed, "alice", &req());
+        assert_eq!(outcome.response.status, 503);
+        assert!(failed.writes.borrow().is_empty());
+        assert!(!failed.kv.borrow().contains_key(crate::ingest::BACKFILL_KEY));
     }
 }
