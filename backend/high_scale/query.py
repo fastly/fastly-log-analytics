@@ -93,6 +93,8 @@ class DecodeResult:
     accepted_rows: int
     quarantined_rows: int
     decoded_bytes: int = 0
+    # Raw lines Fastly delivered: one RUM beacon line counts once, however many rows it expands to.
+    log_lines: int = 0
 
 
 MAX_DECOMPRESSED_OBJECT_BYTES = 128 * 1024 * 1024
@@ -115,9 +117,11 @@ def decode_source_object(
     dead_letters: list[DeadLetterRecord] = []
     source_version = source.version or source.checksum
     lines = raw_payload.splitlines()
+    log_lines = 0
     for line_ordinal, raw_line in enumerate(lines):
         if not raw_line.strip():
             continue
+        log_lines += 1
         try:
             value = json_compat.loads(raw_line)
             if not isinstance(value, dict):
@@ -169,6 +173,7 @@ def decode_source_object(
         accepted_rows=len(events),
         quarantined_rows=len(dead_letters),
         decoded_bytes=len(raw_payload),
+        log_lines=log_lines,
     )
 
 

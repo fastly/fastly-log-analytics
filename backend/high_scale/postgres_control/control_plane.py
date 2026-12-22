@@ -17,6 +17,7 @@ import psycopg
 from psycopg_pool import ConnectionPool
 
 from backend.core.metadata.base import get_pg_pool
+from backend.core.metadata.fos_usage import record_log_delivery_puts
 from backend.high_scale.archive import (
     ArchiveArtifact,
     ArchiveManifest,
@@ -125,6 +126,7 @@ CREATE TABLE IF NOT EXISTS high_scale_source_objects (
     discovered_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     decoded_bytes BIGINT CHECK (decoded_bytes >= 0),
+    log_lines BIGINT CHECK (log_lines >= 0),
     UNIQUE (service_id, object_key)
 );
 CREATE TABLE IF NOT EXISTS high_scale_source_activity_hours (
@@ -135,6 +137,12 @@ CREATE TABLE IF NOT EXISTS high_scale_source_activity_hours (
 -- Catalog-guarded like high_scale_archive_manifests below: unguarded ALTER/CREATE INDEX locks the table even as a no-op and deadlocks against _CONCURRENT_BILLING_INDEXES builds.
 DO $$
 BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'high_scale_source_objects'::regclass AND attname = 'log_lines' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS log_lines BIGINT CHECK (log_lines >= 0);
+    END IF;
     IF to_regclass('high_scale_source_objects_claim_idx') IS NULL THEN
         CREATE INDEX IF NOT EXISTS high_scale_source_objects_claim_idx ON high_scale_source_objects (service_id, status, lease_until);
     END IF;
@@ -426,11 +434,11 @@ _ARCHIVE_MANIFESTS_EXPIRED_BILLING_INDEX_DDL = (
     "INCLUDE (artifact_size, created_at, state, domain) "
     "WHERE state <> 'artifact_uploading'"
 )
-SOURCE_OBJECTS_ACTIVITY_INDEX = "high_scale_source_objects_activity_idx"
+SOURCE_OBJECTS_ACTIVITY_INDEX = "high_scale_source_objects_activity_lines_idx"
 _SOURCE_OBJECTS_ACTIVITY_INDEX_DDL = (
     f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_OBJECTS_ACTIVITY_INDEX} "
     "ON high_scale_source_objects (service_id, discovered_at) "
-    "INCLUDE (accepted_rows, size_bytes) "
+    "INCLUDE (log_lines, accepted_rows, malformed_rows, size_bytes) "
     "WHERE status NOT IN ('discovered', 'claimed')"
 )
 SOURCE_OBJECTS_REQUEST_FLUSH_INDEX = "high_scale_source_objects_request_flush_idx"
@@ -501,6 +509,8 @@ _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
     (DELETION_AUTHORIZATIONS_MANIFEST_INDEX, _DELETION_AUTHORIZATIONS_MANIFEST_INDEX_DDL),
     (PUBLICATION_MANIFESTS_PRUNE_INDEX, _PUBLICATION_MANIFESTS_PRUNE_INDEX_DDL),
 )
+# Dropped once their replacement is built.
+_SUPERSEDED_INDEXES: dict[str, str] = {SOURCE_OBJECTS_ACTIVITY_INDEX: "high_scale_source_objects_activity_idx"}
 # A concurrent build waits for every older transaction in the database; an idle-in-transaction session would
 # otherwise stall the booting worker forever. Timing out leaves an INVALID index the next boot rebuilds.
 _INDEX_BUILD_LOCK_TIMEOUT = "60s"
@@ -636,6 +646,8 @@ class PostgresControlPlane:
                     for idx_name, idx_ddl in _CONCURRENT_BILLING_INDEXES:
                         try:
                             _build_concurrent_index(connection, idx_name, idx_ddl)
+                            if superseded := _SUPERSEDED_INDEXES.get(idx_name):
+                                _drop_concurrent_index(connection, superseded)
                         except psycopg.Error:
                             logger.warning(
                                 "high-scale billing index %s build failed; usage queries scan without it",
@@ -1158,12 +1170,14 @@ class PostgresControlPlane:
             )
             row = connection.execute(select_sql, (service_id, object_key)).fetchone()
             if row is None:
-                connection.execute(
+                inserted = connection.execute(
                     "INSERT INTO high_scale_source_objects "
                     "(object_id, service_id, domain, object_key, checksum, size_bytes, version, status) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 'discovered') ON CONFLICT (service_id, object_key) DO NOTHING",
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, 'discovered') ON CONFLICT (service_id, object_key) DO NOTHING "
+                    "RETURNING object_key, size_bytes",
                     (object_id, service_id, domain, object_key, checksum, size_bytes, version),
-                )
+                ).fetchall()
+                self._record_log_delivery(connection, service_id, inserted)
                 row = connection.execute(select_sql, (service_id, object_key)).fetchone()
             if row is None:
                 raise RuntimeError("source discovery insert did not produce a row")
@@ -1223,12 +1237,14 @@ class PostgresControlPlane:
                             obj.version,
                         )
                     )
-                connection.execute(
+                inserted = connection.execute(
                     "INSERT INTO high_scale_source_objects "
                     "(object_id, service_id, domain, object_key, checksum, size_bytes, version, status) "
-                    f"VALUES {placeholders} ON CONFLICT (service_id, object_key) DO NOTHING",
+                    f"VALUES {placeholders} ON CONFLICT (service_id, object_key) DO NOTHING "
+                    "RETURNING object_key, size_bytes",
                     tuple(params),
-                )
+                ).fetchall()
+                self._record_log_delivery(connection, service_id, inserted)
                 new_rows = connection.execute(
                     "SELECT * FROM high_scale_source_objects WHERE service_id=%s AND object_key = ANY(%s)",
                     (service_id, [obj.object_key for obj in missing]),
@@ -1243,6 +1259,17 @@ class PostgresControlPlane:
                 if source.checksum != obj.checksum or source.version != obj.version:
                     raise ValueError(f"source identity changed for {obj.object_key}")
             return by_key
+
+    @staticmethod
+    def _record_log_delivery(connection: Any, service_id: str, inserted: Sequence[Any]) -> None:
+        if not inserted:
+            return
+        try:
+            # A savepoint: a failed usage write must not abort discovery.
+            with connection.transaction():
+                record_log_delivery_puts(connection, service_id, [(str(r[0]), int(r[1])) for r in inserted])
+        except psycopg.Error:
+            logger.warning("high-scale log delivery usage accounting failed for %s", service_id, exc_info=True)
 
     def claim_source(
         self,
@@ -1394,6 +1421,7 @@ class PostgresControlPlane:
         malformed_rows: int,
         expected_owner_epoch: int,
         decoded_bytes: int | None = None,
+        log_lines: int | None = None,
     ) -> None:
         if min(accepted_rows, malformed_rows) < 0 or (decoded_bytes is not None and decoded_bytes < 0):
             raise ValueError("ledger counts must be non-negative")
@@ -1404,24 +1432,35 @@ class PostgresControlPlane:
                 raise RuntimeError(f"stale or missing claim for {object_key}")
             connection.execute(
                 "UPDATE high_scale_source_objects SET accepted_rows=%s, malformed_rows=%s, decoded_bytes=%s, "
-                "updated_at=clock_timestamp() WHERE object_id=%s AND status='claimed' AND owner_epoch=%s",
-                (accepted_rows, malformed_rows, decoded_bytes, source.object_id, expected_owner_epoch),
+                "log_lines=%s, updated_at=clock_timestamp() "
+                "WHERE object_id=%s AND status='claimed' AND owner_epoch=%s",
+                (accepted_rows, malformed_rows, decoded_bytes, log_lines, source.object_id, expected_owner_epoch),
             )
 
     def record_source_counts_batch(
         self,
         service_id: str,
-        counts: Sequence[tuple[str, int, int] | tuple[str, int, int, int]],
+        counts: Sequence[tuple[str, int, int] | tuple[str, int, int, int] | tuple[str, int, int, int, int]],
         *,
         expected_owner_epoch: int,
     ) -> None:
+        """Record ``(object_key, accepted_rows, malformed_rows[, decoded_bytes[, log_lines]])`` for claimed objects."""
         if not counts:
             return
-        normalized = [(entry[0], entry[1], entry[2], entry[3] if len(entry) == 4 else None) for entry in counts]
-        for _, accepted_rows, malformed_rows, decoded_bytes in normalized:
+        normalized = [
+            (
+                entry[0],
+                entry[1],
+                entry[2],
+                entry[3] if len(entry) > 3 else None,
+                entry[4] if len(entry) > 4 else None,
+            )
+            for entry in counts
+        ]
+        for _, accepted_rows, malformed_rows, decoded_bytes, _ in normalized:
             if min(accepted_rows, malformed_rows) < 0 or (decoded_bytes is not None and decoded_bytes < 0):
                 raise ValueError("ledger counts must be non-negative")
-        object_keys = [key for key, _, _, _ in normalized]
+        object_keys = [entry[0] for entry in normalized]
         with self.transaction() as connection:
             self._fenced_owner(connection, service_id, expected_owner_epoch=expected_owner_epoch)
             rows = connection.execute(
@@ -1429,20 +1468,21 @@ class PostgresControlPlane:
                 (service_id, object_keys),
             ).fetchall()
             by_key = {rec.object_key: rec for rec in (_source_from_row(r) for r in rows)}
-            for object_key, _, _, _ in normalized:
+            for object_key in object_keys:
                 source = by_key.get(object_key)
                 if source is None or source.status != "claimed" or source.owner_epoch != expected_owner_epoch:
                     raise RuntimeError(f"stale or missing claim for {object_key}")
-            placeholders = ", ".join(["(%s, %s::bigint, %s::bigint, %s::bigint)"] * len(normalized))
+            placeholders = ", ".join(["(%s, %s::bigint, %s::bigint, %s::bigint, %s::bigint)"] * len(normalized))
             params: list[Any] = []
-            for object_key, accepted_rows, malformed_rows, decoded_bytes in normalized:
-                params.extend((by_key[object_key].object_id, accepted_rows, malformed_rows, decoded_bytes))
+            for object_key, accepted_rows, malformed_rows, decoded_bytes, log_lines in normalized:
+                params.extend((by_key[object_key].object_id, accepted_rows, malformed_rows, decoded_bytes, log_lines))
             params.append(expected_owner_epoch)
             connection.execute(
                 "UPDATE high_scale_source_objects AS o "
                 "SET accepted_rows = v.accepted_rows, malformed_rows = v.malformed_rows, "
-                "decoded_bytes = v.decoded_bytes, updated_at = clock_timestamp() "
-                f"FROM (VALUES {placeholders}) AS v(object_id, accepted_rows, malformed_rows, decoded_bytes) "
+                "decoded_bytes = v.decoded_bytes, log_lines = v.log_lines, updated_at = clock_timestamp() "
+                f"FROM (VALUES {placeholders}) "
+                "AS v(object_id, accepted_rows, malformed_rows, decoded_bytes, log_lines) "
                 "WHERE o.object_id = v.object_id AND o.status = 'claimed' AND o.owner_epoch = %s",
                 tuple(params),
             )
@@ -2491,9 +2531,11 @@ class PostgresControlPlane:
         return out
 
     def source_activity(self, service_id: str, start: datetime, end: datetime, by: str) -> list[tuple[str, int, int]]:
-        """``(bucket, accepted_rows, size_bytes)`` of processed source objects by UTC discovery time.
+        """``(bucket, log_lines, size_bytes)`` of processed source objects by UTC discovery time.
 
-        The window is inclusive at both ends. Objects still ``discovered`` or ``claimed`` are not processed yet.
+        A log line is one raw line Fastly delivered, so a RUM beacon counts once. Rows recorded before
+        line counts existed fall back to their decoded rows. The window is inclusive at both ends.
+        Objects still ``discovered`` or ``claimed`` are not processed yet.
         """
         _require_text(service_id, "service_id")
         if by not in _ACTIVITY_BUCKET_FORMATS:
@@ -2503,7 +2545,8 @@ class PostgresControlPlane:
         with self.transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT to_char(date_trunc(%s, discovered_at AT TIME ZONE 'UTC'), %s) AS bucket, "
-                "coalesce(sum(accepted_rows), 0), coalesce(sum(size_bytes), 0) FROM high_scale_source_objects "
+                "coalesce(sum(coalesce(log_lines, accepted_rows + malformed_rows)), 0), coalesce(sum(size_bytes), 0) "
+                "FROM high_scale_source_objects "
                 "WHERE service_id=%s AND status NOT IN ('discovered', 'claimed') "
                 "AND discovered_at >= %s AND discovered_at <= %s GROUP BY bucket ORDER BY bucket",
                 (by, _ACTIVITY_BUCKET_FORMATS[by], service_id, start, end),
@@ -3720,6 +3763,14 @@ def _build_concurrent_index(connection: Any, index_name: str, ddl: str) -> str:
     finally:
         connection.execute("RESET lock_timeout")
     return "built" if row is None else "rebuilt"
+
+
+def _drop_concurrent_index(connection: Any, index_name: str) -> None:
+    connection.execute(f"SET lock_timeout = '{_INDEX_BUILD_LOCK_TIMEOUT}'")
+    try:
+        connection.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+    finally:
+        connection.execute("RESET lock_timeout")
 
 
 def _build_committed_manifest_index(connection: Any) -> str:

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **High-Scale `/usage` accounting** — Fastly's log-object uploads now count as Class A operations, and "Log Lines Ingested" counts raw log lines (a RUM beacon line once) instead of expanded rows.
+
 ## [3.0.0-rc2] - 2026-12-15
 
 > **Pre-releases:** [3.0.0-beta4](https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-beta4) and [3.0.0-rc1](https://github.com/fastly/fastly-log-analytics/releases/tag/v3.0.0-rc1) were earlier pre-releases of 3.0.0. Every 3.0.0 pre-release requires a fresh install: there is no upgrade path from an earlier 3.0.0 pre-release.

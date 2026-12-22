@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
@@ -524,6 +525,87 @@ def test_initialize_service_runs_all_four_prewarms_concurrently():
         lifespan._initialize_service({"service_id": "svc-par"})
 
     assert sorted(passed) == ["log_accounting", "scoring", "sync", "usage_storage"]
+
+
+def _discovery_owner():
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    service_id = f"svc-puts-{uuid4().hex}"
+    epoch = control.initialize_owner(service_id, owner="high_scale", source_cursor="initial").owner_epoch
+    return control, service_id, {"expected_owner": "high_scale", "expected_owner_epoch": epoch}
+
+
+def _log_object(domain_path: str, stamp: str):
+    day, hour = stamp[:10], stamp[11:13]
+    year, month, dom = day.split("-")
+    key = f"{domain_path}/year={year}/month={month}/day={dom}/hour={hour}/minute=00/{stamp}-a1.log.gz"
+    return SimpleNamespace(object_key=key, checksum="etag", size_bytes=100, version=None)
+
+
+def test_discovery_records_one_class_a_put_per_new_log_object():
+    from backend.core.metadata import fos_usage
+
+    control, sid, fence = _discovery_owner()
+    first = _log_object("raw/request", "2026-03-10T05:00:00.000")
+    second = _log_object("raw/request", "2026-03-10T05:30:00.000")
+    third = _log_object("raw/request", "2026-03-10T06:00:00.000")
+    rum = _log_object("raw/rum", "2026-03-10T05:00:00.000")
+
+    control.discover_sources_batch(sid, "request", [first, second], **fence)
+    control.discover_sources_batch(sid, "request", [first, second, third], **fence)
+    for domain in ("rum_vitals", "rum_errors"):
+        control.discover_source(sid, domain, rum.object_key, rum.checksum, size_bytes=rum.size_bytes, **fence)
+
+    points = fos_usage.get_usage_operation_buckets(sid, "2026-03-10T00:00:00Z", "2026-03-10T23:00:00Z", by="hour")
+    assert {p["date"]: p["class_a"] for p in points["data"] if p["class_a"]} == {
+        "2026-03-10T05:00": 3,
+        "2026-03-10T06:00": 1,
+    }
+
+
+def test_discovery_survives_a_failed_usage_write(monkeypatch):
+    from backend.high_scale.postgres_control import control_plane
+
+    control, sid, fence = _discovery_owner()
+    monkeypatch.setattr(
+        control_plane,
+        "record_log_delivery_puts",
+        lambda connection, *_: connection.execute("SELECT * FROM no_such_usage_table"),
+    )
+    source = _log_object("raw/request", "2026-03-10T05:00:00.000")
+
+    control.discover_sources_batch(sid, "request", [source], **fence)
+
+    with control.transaction(read_only=True) as connection:
+        stored = connection.execute(
+            "SELECT count(*) FROM high_scale_source_objects WHERE service_id=%s", (sid,)
+        ).fetchone()
+    assert stored[0] == 1
+
+
+def test_log_activity_counts_raw_log_lines_not_expanded_rows():
+    control, sid, fence = _discovery_owner()
+    beacon = _log_object("raw/rum", "2026-03-10T05:00:00.000")
+    request = _log_object("raw/request", "2026-03-10T05:00:00.000")
+    control.discover_sources_batch(sid, "rum_vitals", [beacon], **fence)
+    control.discover_sources_batch(sid, "request", [request], **fence)
+    keys = [beacon.object_key, request.object_key]
+    control.claim_sources_batch(sid, keys, "w1", lease_seconds=60, **fence)
+    control.record_source_counts_batch(
+        sid,
+        [(beacon.object_key, 25, 0, 500, 1), (request.object_key, 9, 1, 900)],
+        expected_owner_epoch=fence["expected_owner_epoch"],
+    )
+    with control.transaction() as connection:
+        connection.execute("UPDATE high_scale_source_objects SET status='appended' WHERE service_id=%s", (sid,))
+
+    now = datetime.now(UTC)
+    activity = control.source_activity(sid, now - timedelta(hours=1), now + timedelta(hours=1), "day")
+
+    # One beacon line, plus ten request lines from a row recorded before line counts existed.
+    assert sum(rows for _, rows, _ in activity) == 11
 
 
 @pytest.mark.no_postgres

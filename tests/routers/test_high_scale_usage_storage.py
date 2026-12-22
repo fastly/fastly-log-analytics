@@ -188,7 +188,7 @@ def test_source_objects_activity_covering_index_registered_and_built():
     idx_map = dict(_CONCURRENT_BILLING_INDEXES)
     assert SOURCE_OBJECTS_ACTIVITY_INDEX in idx_map
     ddl = idx_map[SOURCE_OBJECTS_ACTIVITY_INDEX]
-    assert "INCLUDE (accepted_rows, size_bytes)" in ddl
+    assert "INCLUDE (log_lines, accepted_rows, malformed_rows, size_bytes)" in ddl
     assert "WHERE status NOT IN ('discovered', 'claimed')" in ddl
 
     executed: list[str] = []
