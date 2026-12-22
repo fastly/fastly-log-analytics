@@ -198,13 +198,29 @@ pub fn publish<R: Runtime>(
     coverage: &Coverage,
     reserve: u32,
 ) -> Result<PublishOutcome, String> {
+    publish_with_watermark(store, coverage, reserve, None).map(|(outcome, _)| outcome)
+}
+
+/// Like [`publish`], reusing `watermark` when the caller already fetched [`WATERMARK_KEY`].
+/// Returns `(outcome, Some(record))` when [`WATERMARK_KEY`] was not mutated by a CAS, or
+/// `(outcome, None)` when a CAS committed or conflicted (SDK `admin_cas` omits the new generation).
+pub fn publish_with_watermark<R: Runtime>(
+    store: &Store<'_, R>,
+    coverage: &Coverage,
+    reserve: u32,
+    watermark: Option<&crate::admin::Record>,
+) -> Result<(PublishOutcome, Option<crate::admin::Record>), String> {
     let runtime = store.runtime;
-    if runtime.admin_remaining_calls() < reserve + 6 || !admitted(store) {
-        return Ok(PublishOutcome::Deferred);
+    let min_calls = if watermark.is_some() { 5 } else { 6 };
+    if runtime.admin_remaining_calls() < reserve + min_calls || !admitted(store) {
+        return Ok((PublishOutcome::Deferred, watermark.cloned()));
     }
-    let record = runtime
-        .admin_get(WATERMARK_KEY)?
-        .ok_or("catalog_bundle_not_active")?;
+    let record = match watermark {
+        Some(rec) => rec.clone(),
+        None => runtime
+            .admin_get(WATERMARK_KEY)?
+            .ok_or("catalog_bundle_not_active")?,
+    };
     let mut root = head(&record.value)?;
     if root.version != VERSION || !root.days.contains_key(&day_start(coverage.start)) {
         return Err("catalog_bundle_not_active".into());
@@ -216,10 +232,13 @@ pub fn publish<R: Runtime>(
         if (coverage.hours.is_empty() && coverage.start < cutoff)
             || coverage.hours.keys().any(|hour| *hour < cutoff)
         {
-            return Ok(PublishOutcome::Superseded {
-                head: root,
-                reason: "retention_cutoff",
-            });
+            return Ok((
+                PublishOutcome::Superseded {
+                    head: root,
+                    reason: "retention_cutoff",
+                },
+                Some(record),
+            ));
         }
     }
     let body = serde_json::to_vec(coverage).map_err(|e| e.to_string())?;
@@ -250,10 +269,13 @@ pub fn publish<R: Runtime>(
             {
                 return Err("catalog_bundle_not_active".into());
             }
-            return Ok(PublishOutcome::Superseded {
-                head: root,
-                reason: "hour_bundle_closed",
-            });
+            return Ok((
+                PublishOutcome::Superseded {
+                    head: root,
+                    reason: "hour_bundle_closed",
+                },
+                Some(record),
+            ));
         }
     }
     let previous = if is_day {
@@ -264,22 +286,28 @@ pub fn publish<R: Runtime>(
         &root.hour_bundles
     };
     if previous.get(&coverage.start).is_some_and(|r| r.key == key) {
-        return Ok(PublishOutcome::Published(root));
+        return Ok((PublishOutcome::Published(root), Some(record)));
     }
     if root.bundle_retired.contains_key(&coverage.file.key) {
-        return Ok(PublishOutcome::Superseded {
-            head: root,
-            reason: "bundle_retired",
-        });
+        return Ok((
+            PublishOutcome::Superseded {
+                head: root,
+                reason: "bundle_retired",
+            },
+            Some(record),
+        ));
     }
     if previous
         .get(&coverage.start)
         .is_some_and(|r| r.generation > coverage.built_generation)
     {
-        return Ok(PublishOutcome::Superseded {
-            head: root,
-            reason: "newer_generation",
-        });
+        return Ok((
+            PublishOutcome::Superseded {
+                head: root,
+                reason: "newer_generation",
+            },
+            Some(record),
+        ));
     }
     let replaced = previous
         .get(&coverage.start)
@@ -289,7 +317,7 @@ pub fn publish<R: Runtime>(
         .as_ref()
         .is_some_and(|old| old.file.key == coverage.file.key)
     {
-        return Ok(PublishOutcome::Published(root));
+        return Ok((PublishOutcome::Published(root), Some(record)));
     }
     let generation = root
         .generation
@@ -370,9 +398,9 @@ pub fn publish<R: Runtime>(
     let mut value = record.value;
     value["catalog"] = serde_json::to_value(&root).map_err(|e| e.to_string())?;
     if runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
-        Ok(PublishOutcome::Published(root))
+        Ok((PublishOutcome::Published(root), None))
     } else {
-        Ok(PublishOutcome::Deferred)
+        Ok((PublishOutcome::Deferred, None))
     }
 }
 
@@ -483,6 +511,9 @@ pub fn cleanup<R: Runtime>(
         .collect::<Vec<_>>();
     if keys.is_empty() {
         let before_len = root.bundle_retired.len();
+        if before_len < 128 {
+            return Ok(0);
+        }
         super::prune_retired_tombstones(&mut root, now);
         if root.bundle_retired.len() < before_len
             && store.runtime.admin_remaining_calls() > reserve
@@ -1030,7 +1061,7 @@ mod tests {
             ..Default::default()
         };
 
-        // Case 1: Only stale 0-tombstones (no due at > 0 deletes) -> still prunes from WATERMARK_KEY.
+        // Case 1a: Fewer than 128 retired entries skips standalone prune CAS when no delete is due.
         let rt = CleanupRt {
             kv: RefCell::new(BTreeMap::from([(
                 WATERMARK_KEY.to_owned(),
@@ -1055,11 +1086,47 @@ mod tests {
         };
         let rec = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
         assert_eq!(cleanup(&store, Some(&rec), 2).unwrap(), 0);
+        assert_eq!(rt.kv.borrow()[WATERMARK_KEY].0, 1);
         let after_head = head(&rt.kv.borrow()[WATERMARK_KEY].1).unwrap();
         assert_eq!(
             after_head.bundle_retired,
-            BTreeMap::from([(recent_zero.clone(), 0)])
+            BTreeMap::from([(stale_zero.clone(), 0), (recent_zero.clone(), 0)])
         );
+
+        // Case 1b: At >= 128 retired entries, stale 0-tombstones still prune via standalone CAS.
+        let mut many_entries = BTreeMap::from([(stale_zero.clone(), 0), (recent_zero.clone(), 0)]);
+        for i in 0..126u64 {
+            many_entries.insert(
+                format!(
+                    "processed/summary_bundle/request/year=2027/month=01/day=15/open_bundle=10-{}-c{i}-n1-h{i:02x}.parquet",
+                    (now as i64 - 60) * 1000
+                ),
+                0,
+            );
+        }
+        let rt1b = CleanupRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.to_owned(),
+                (1, json!({ "catalog": make_head(many_entries) })),
+            )])),
+            objects: RefCell::new(BTreeSet::new()),
+            remaining: Cell::new(16),
+        };
+        let store1b = Store {
+            runtime: &rt1b,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let rec1b = rt1b.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        assert_eq!(cleanup(&store1b, Some(&rec1b), 2).unwrap(), 0);
+        assert_eq!(rt1b.kv.borrow()[WATERMARK_KEY].0, 2);
+        let after_head1b = head(&rt1b.kv.borrow()[WATERMARK_KEY].1).unwrap();
+        assert!(!after_head1b.bundle_retired.contains_key(&stale_zero));
+        assert!(after_head1b.bundle_retired.contains_key(&recent_zero));
+        assert_eq!(after_head1b.bundle_retired.len(), 127);
 
         // Case 2: Due at > 0 delete in a closed hour is deleted AND pruned cleanly alongside stale 0-tombstones.
         let rt2 = CleanupRt {
@@ -1093,5 +1160,208 @@ mod tests {
             after_head2.bundle_retired,
             BTreeMap::from([(recent_zero, 0)])
         );
+    }
+
+    #[test]
+    fn publish_with_watermark_reuses_record_and_returns_none_after_cas() {
+        struct PubRt {
+            kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+            gets: Cell<u32>,
+            cas_calls: Cell<u32>,
+            conflict: Cell<bool>,
+            remaining: Cell<u32>,
+        }
+        impl SetupStores for PubRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PubRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_003_600
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.gets.set(self.gets.get() + 1);
+                Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.cas_calls.set(self.cas_calls.get() + 1);
+                if self.conflict.get() {
+                    return Ok(false);
+                }
+                let mut kv = self.kv.borrow_mut();
+                let current_gen = kv.get(key).map(|(g, _)| g.to_string());
+                if current_gen.as_deref() != expected {
+                    return Ok(false);
+                }
+                let next_gen = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.to_owned(), (next_gen, value.clone()));
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                let key = request.key.trim_start_matches('/').to_owned();
+                if request.method == "PUT" {
+                    self.objects.borrow_mut().insert(key, request.body);
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                match self.objects.borrow().get(&key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                }
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                use md5::{Digest, Md5};
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                let response = self.admin_fos(request)?;
+                Ok((response, Some(etag)))
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+        }
+
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let day = day_start(hour);
+        let initial_head = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day, "processed/_catalog/day-1.json".into())]),
+            ..Default::default()
+        };
+        let rt = PubRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.to_owned(),
+                (1, json!({ "catalog": initial_head })),
+            )])),
+            objects: RefCell::new(BTreeMap::new()),
+            gets: Cell::new(0),
+            cas_calls: Cell::new(0),
+            conflict: Cell::new(false),
+            remaining: Cell::new(20),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let cov = Coverage {
+            file: Output {
+                key: format!(
+                    "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h11.parquet",
+                    "a".repeat(64)
+                ),
+                rows: 1,
+                bytes: 10,
+                md5: "md5".into(),
+                metadata: None,
+            },
+            start: hour,
+            end: hour + 3600,
+            windows: BTreeSet::new(),
+            hours: BTreeMap::new(),
+            built_generation: 1,
+        };
+
+        let supplied = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        rt.gets.set(0);
+        // Budget gate with supplied watermark defers at reserve + 4 and preserves record.
+        rt.remaining.set(4);
+        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&supplied)).unwrap();
+        assert!(matches!(outcome, PublishOutcome::Deferred));
+        assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("1"));
+        assert_eq!(rt.gets.get(), 0);
+
+        // CAS conflict returns None so caller drops stale generation.
+        rt.remaining.set(20);
+        rt.conflict.set(true);
+        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&supplied)).unwrap();
+        assert!(matches!(outcome, PublishOutcome::Deferred));
+        assert!(returned.is_none());
+        assert_eq!(rt.gets.get(), 0);
+
+        // Successful CAS skips admin_get(WATERMARK_KEY) and returns None.
+        rt.conflict.set(false);
+        rt.remaining.set(20);
+        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&supplied)).unwrap();
+        let committed = match outcome {
+            PublishOutcome::Published(h) => h,
+            _ => panic!("expected Published"),
+        };
+        assert_eq!(committed.generation, 2);
+        assert!(returned.is_none());
+        assert_eq!(rt.gets.get(), 0);
+
+        // Idempotent retry against updated watermark skips CAS and returns Some(record).
+        let updated = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        rt.gets.set(0);
+        let cas_before = rt.cas_calls.get();
+        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&updated)).unwrap();
+        assert!(matches!(outcome, PublishOutcome::Published(_)));
+        assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("2"));
+        assert_eq!(rt.gets.get(), 0);
+        assert_eq!(rt.cas_calls.get(), cas_before);
     }
 }

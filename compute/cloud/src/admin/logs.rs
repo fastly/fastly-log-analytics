@@ -2020,17 +2020,17 @@ fn bundle_stage<R: Runtime>(
     let before = runtime.admin_remaining_calls();
     // The datasets share the execution's calls and vCPU; `bundle_datasets` alternates which
     // goes first, so a backlog in one cannot hold the others back until it clears.
-    let mut open_checks = std::collections::BTreeMap::<
-        String,
-        std::collections::BTreeMap<i64, bundle::OpenCheck>,
-    >::new();
-    let reports = bundle::bundle_datasets_with_checks(
+    let mut pass_cache = bundle::PassCache::default();
+    let reports = bundle::bundle_datasets_with_pass_cache(
         store,
         &cdn_key,
         reserve,
         MIN_BUNDLE_CALLS,
-        &mut open_checks,
+        &mut pass_cache,
     );
+    if let Ok(ref r) = reports {
+        pass_cache.record_idle(r);
+    }
     let (request, cmcd, rum, cmcd_first) = match reports {
         Ok(r) => (
             r.request
@@ -2118,8 +2118,17 @@ fn bundle_stage<R: Runtime>(
                     "service": store.service,
                     "wall_ms": wall.as_millis() as u64,
                 });
-                if !open_checks.is_empty() {
-                    body["open_checks"] = json!(&open_checks);
+                if !pass_cache.open_checks.is_empty() {
+                    body["open_checks"] = json!(&pass_cache.open_checks);
+                }
+                if !pass_cache.open_partials.is_empty() {
+                    body["open_partials"] = json!(&pass_cache.open_partials);
+                }
+                if !pass_cache.closed_present.is_empty() {
+                    body["closed_present"] = json!(&pass_cache.closed_present);
+                }
+                if !pass_cache.idle_datasets.is_empty() {
+                    body["idle_datasets"] = json!(&pass_cache.idle_datasets);
                 }
                 let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
                 let reply = runtime
@@ -2159,7 +2168,10 @@ fn bundle_stage<R: Runtime>(
                     }
                 };
                 passes += 1;
-                open_checks = next.open_checks;
+                pass_cache.record_worker_idle(&next);
+                pass_cache.open_checks = next.open_checks;
+                pass_cache.open_partials = next.open_partials;
+                pass_cache.closed_present = next.closed_present;
                 let mut progressed = false;
                 if let Some(res) = next.request {
                     match res {
@@ -2436,6 +2448,7 @@ mod tests {
         for value in [
             json!({"request": {"Err": "x"}, "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": null, "cmcd": null, "rum": null, "cmcd_first": false, "open_checks": {"cmcd_summary": {"1800000000": {"marker": "r1", "next_settle_at": 1800000360}}}}),
+            json!({"request": null, "cmcd": null, "rum": null, "cmcd_first": false, "open_partials": {"request": {"1800000000": ["p1"]}}, "closed_present": {"cmcd_summary": {"1799971200": [1799971200]}}}),
             json!({"request": {"Ok": 1, "Err": 2}, "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": "Ok", "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": 7, "cmcd": null, "rum": null, "cmcd_first": true}),
@@ -3449,6 +3462,304 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["open_checks"], expected_pass1);
         assert_eq!(bodies[1]["open_checks"], expected_pass2);
+    }
+
+    #[test]
+    fn bundle_stage_threads_pass_cache_and_skips_idle_datasets() {
+        struct CacheRt {
+            base: TestRt,
+            remaining: std::cell::Cell<u32>,
+            objects: BTreeMap<String, Vec<u8>>,
+            worker_bodies: RefCell<Vec<Value>>,
+            replies: RefCell<std::collections::VecDeque<Value>>,
+        }
+        impl CacheRt {
+            fn spend(&self) -> Result<(), String> {
+                let left = self
+                    .remaining
+                    .get()
+                    .checked_sub(1)
+                    .ok_or("backend_budget_exhausted")?;
+                self.remaining.set(left);
+                Ok(())
+            }
+        }
+        impl crate::setup::SetupStores for CacheRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for CacheRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(32)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.spend()?;
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.spend()?;
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.spend()?;
+                let key = request.key.trim_start_matches('/');
+                if request.method == "GET" && !request.query.contains("list-type=2") {
+                    return Ok(match self.objects.get(key) {
+                        Some(body) => crate::admin::FosResponse {
+                            status: 200,
+                            body: body.clone(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        None => crate::admin::FosResponse {
+                            status: 404,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                    });
+                }
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn worker_dispatch(
+                &self,
+                requests: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                self.worker_bodies.borrow_mut().push(requests[0].1.clone());
+                vec![Ok(self.replies.borrow_mut().pop_front().unwrap())]
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let hour = now - now.rem_euclid(3600);
+        let day = hour - hour.rem_euclid(86_400);
+        let prev_day = day - 86_400;
+        let dt = time::OffsetDateTime::from_unix_timestamp(hour + 600).unwrap();
+        let raw_key = format!(
+            "raw/request/year={:04}/month={:02}/day={:02}/hour={:02}/minute={:02}/a.gz",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+        );
+        let mk_blk = |prev: Option<crate::ingest::catalog::Reference>| {
+            serde_json::to_vec(&crate::ingest::catalog::Block {
+                version: crate::ingest::catalog::VERSION,
+                service_id: "svc1".into(),
+                generation: 1,
+                hour,
+                previous: prev,
+                files: Vec::new(),
+                summaries: Vec::new(),
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            })
+            .unwrap()
+        };
+        let mut objects = BTreeMap::new();
+        for i in (1..=4).rev() {
+            let prev = (i < 4).then(|| crate::ingest::catalog::Reference {
+                key: format!("processed/_catalog/blk-{}.json", i + 1),
+                generation: 1,
+            });
+            objects.insert(format!("processed/_catalog/blk-{i}.json"), mk_blk(prev));
+        }
+        objects.insert(
+            "processed/_catalog/d1.json".into(),
+            serde_json::to_vec(&crate::ingest::catalog::Day {
+                version: crate::ingest::catalog::VERSION,
+                service_id: Some("svc1".into()),
+                hours: BTreeMap::from([(
+                    hour,
+                    crate::ingest::catalog::Reference {
+                        key: "processed/_catalog/blk-1.json".into(),
+                        generation: 1,
+                    },
+                )]),
+                summary_counts: BTreeMap::from([(hour, 3)]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let expected_partials = json!({
+            "request": { hour.to_string(): ["partial=c1.parquet"] },
+        });
+        let expected_closed = json!({
+            "request": { prev_day.to_string(): [prev_day] },
+        });
+        let rt = CacheRt {
+            base: TestRt::default(),
+            remaining: std::cell::Cell::new(22),
+            objects,
+            worker_bodies: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 1, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
+                            "more_pending": true, "backend_calls": 2,
+                        }},
+                        "cmcd": null,
+                        "rum": null,
+                        "cmcd_first": true,
+                        "open_partials": expected_partials.clone(),
+                        "closed_present": expected_closed.clone(),
+                    },
+                }),
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 1,
+                        }},
+                        "cmcd": null,
+                        "rum": null,
+                        "cmcd_first": true,
+                    },
+                }),
+            ])),
+        };
+        let head = crate::ingest::catalog::Head {
+            version: crate::ingest::catalog::VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day, "processed/_catalog/d1.json".into())]),
+            ..Default::default()
+        };
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({ "key": raw_key, "catalog": head }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::CMCD_STATE_KEY.into(),
+            json!({
+                "led": 0,
+                "next_hour": hour + 3600,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "healed": hour,
+                "retire": {},
+            }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            json!({
+                "led": 50,
+                "next_hour": hour + 3600,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "healed": hour,
+                "retire": {},
+                "inventory": {
+                    "hour": hour,
+                    "generation": 1,
+                    "current": { "key": "processed/_catalog/blk-1.json", "generation": 1 },
+                    "windows": [],
+                    "closed": true,
+                },
+            }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::RUM_STATE_KEY.into(),
+            json!({
+                "led": 100,
+                "next_hour": hour + 3600,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "healed": hour,
+                "retire": {},
+            }),
+        );
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "cmcd": {"enabled": true},
+            "rum": {"enabled": true}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc1", "t1");
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut metrics = Vec::new();
+        let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
+        assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
+        let bodies = rt.worker_bodies.borrow();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["idle_datasets"], json!(["cmcd_summary"]));
+        assert_eq!(bodies[1]["idle_datasets"], json!(["cmcd_summary"]));
+        assert_eq!(bodies[1]["open_partials"], expected_partials);
+        assert_eq!(bodies[1]["closed_present"], expected_closed);
     }
 
     #[test]
