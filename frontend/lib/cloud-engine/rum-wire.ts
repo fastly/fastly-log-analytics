@@ -153,27 +153,31 @@ const MAX_BEACON_LOOKUPS = 10_000;
 // The page reports a request some time after the edge logged it.
 const BEACON_LOOKUP_MARGIN_MS = 600_000;
 
-/** Edge timings of the newest beacons' own requests, reading request logs only over the span those beacons cover. */
+/**
+ * Edge timings of the newest beacons' own requests, reading request logs only over the span those beacons cover.
+ * Null when the range holds no resource timings at all.
+ */
 async function newestBeaconEdges(
   engine: Pick<DuckDBReadContext, "executeSql">,
   ttlbWhere: string,
   loadRequestEdges: NonNullable<RumQueryParams["loadRequestEdges"]>,
   signal: AbortSignal | undefined,
-): Promise<{ edges: BeaconEdges; capped: boolean }> {
+): Promise<{ edges: BeaconEdges; capped: boolean } | null> {
   const requestId = "coalesce(nullif(req_id, ''), nullif(request_event_id, ''))";
-  const rows = await engine.executeSql<{ rid: string; ts: number }>(
-    `SELECT ${requestId} AS rid, ts_ms AS ts FROM client_vitals
-     WHERE ${ttlbWhere} AND ${requestId} IS NOT NULL
-     ORDER BY ts_ms DESC LIMIT ${MAX_BEACON_LOOKUPS}`,
+  const rows = await engine.executeSql<{ rid: string | null; ts: number }>(
+    `SELECT ${requestId} AS rid, ts_ms AS ts FROM client_vitals WHERE ${ttlbWhere}
+     ORDER BY ${requestId} IS NULL, ts_ms DESC LIMIT ${MAX_BEACON_LOOKUPS}`,
     [], signal,
   );
-  if (!rows.length) return { edges: new Map(), capped: false };
+  if (!rows.length) return null;
+  const identified = rows.filter((row) => row.rid != null);
+  if (!identified.length) return { edges: new Map(), capped: false };
   const edges = await loadRequestEdges(
-    Math.floor(Number(rows[rows.length - 1].ts)) - BEACON_LOOKUP_MARGIN_MS,
-    Math.ceil(Number(rows[0].ts)) + BEACON_LOOKUP_MARGIN_MS,
-    [...new Set(rows.map((row) => String(row.rid)))],
+    Math.floor(Number(identified[identified.length - 1].ts)) - BEACON_LOOKUP_MARGIN_MS,
+    Math.ceil(Number(identified[0].ts)) + BEACON_LOOKUP_MARGIN_MS,
+    [...new Set(identified.map((row) => String(row.rid)))],
   );
-  return { edges, capped: rows.length >= MAX_BEACON_LOOKUPS };
+  return { edges, capped: identified.length >= MAX_BEACON_LOOKUPS };
 }
 
 export async function queryRumResourceTimings(params: RumQueryParams): Promise<{
@@ -277,14 +281,15 @@ export async function queryRumResourceTimings(params: RumQueryParams): Promise<{
   let netRows: Record<string, unknown>[] = [];
   let capped = false;
   if (params.loadRequestEdges) {
-    const { edges, capped: more } = await newestBeaconEdges(engine, ttlbWhere, params.loadRequestEdges, params.signal);
-    capped = more;
-    [urlRows, netRows] = await runTtlbQueries(true, edges);
+    const newest = await newestBeaconEdges(engine, ttlbWhere, params.loadRequestEdges, params.signal);
+    if (!newest) return { slowest_urls: [], slowest_networks: [] };
+    capped = newest.capped;
+    [urlRows, netRows] = await runTtlbQueries(true, newest.edges);
   } else {
     [urlRows, netRows] = await runTtlbQueries(true);
   }
 
-  await loadAsnNames().catch(() => {});
+  if (netRows.length) await loadAsnNames().catch(() => {});
   const slowest_urls: RumSlowestUrlRow[] = urlRows
     .filter((r) => typeof r.url === "string" && r.url.length > 0)
     .map((row) => ({
@@ -334,9 +339,10 @@ async function accumulateRumResourceChunk(
   const ttlbWhere = `${buildRumWhere(params, "client_vitals", { includeTtlb: true })} AND metric_name = 'ttlb'`;
   let matchedEdges: BeaconEdges = new Map();
   if (params.loadRequestEdges) {
-    const { edges, capped } = await newestBeaconEdges(engine, ttlbWhere, params.loadRequestEdges, params.signal);
-    matchedEdges = edges;
-    if (capped) acc.capped = true;
+    const newest = await newestBeaconEdges(engine, ttlbWhere, params.loadRequestEdges, params.signal);
+    if (!newest) return;
+    matchedEdges = newest.edges;
+    if (newest.capped) acc.capped = true;
   }
   const reqCte = matchedEdges.size > 0
     ? `req_edge AS (SELECT * FROM (VALUES ${[...matchedEdges.entries()].map(([rid, edge]) =>
@@ -432,7 +438,7 @@ async function finalizeRumResourceAcc(acc: RumResourceAccState): Promise<{
   slowest_networks: RumSlowestNetworkRow[];
   capped?: boolean;
 }> {
-  await loadAsnNames().catch(() => {});
+  if (acc.byAsn.size) await loadAsnNames().catch(() => {});
   const shapeAcc = (e: RumResourceAccState["byUrl"] extends Map<string, infer V> ? V : never): RumResourceLatencyItem => ({
     requests: e.reqs,
     avg: e.reqs > 0 ? roundTo(e.sumMs / e.reqs, 2) : 0,

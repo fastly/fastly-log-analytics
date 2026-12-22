@@ -6112,7 +6112,7 @@ describe("adapter.ts domain route dispatching", () => {
     const t1 = Date.parse("2026-11-05T11:20:00.000Z");
 
     const runMockSql = (sql: string) => {
-      if (sql.includes("ORDER BY ts_ms DESC LIMIT 10000") && sql.includes("FROM client_vitals")) {
+      if (sql.includes("LIMIT 10000") && sql.includes("FROM client_vitals")) {
         return [{ rid: "rid-url-1", ts: t1 }, { rid: "rid-url-1", ts: t0 }];
       }
       if (sql.includes("SELECT rid, AVG(TRY_CAST(elapsed AS DOUBLE)") && sql.includes("FROM requests")) {

@@ -938,13 +938,20 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     };
     try {
       await engine.executeSql(`INSERT INTO client_vitals (scoped_key, ts_ms, metric_name, metric_value, resource_url, req_id)
-        SELECT 'v', ${T0} + i * ${MINUTE}, 'ttlb', 100, '/app.js', 'rid-' || i FROM range(${beacons}) t(i)`);
+        SELECT 'v', ${T0} + i * ${MINUTE}, 'ttlb', 100, '/app.js', 'rid-' || i FROM range(${beacons}) t(i)
+        UNION ALL SELECT 'v', ${T0 + (beacons + 500) * MINUTE}, 'ttlb', 100, '/app.js', NULL`);
       const { queryRumResourceTimingsChunked } = await import("./rum-wire");
+      const nothing = { slowest_urls: [], slowest_networks: [] };
+      expect(await queryRumResourceTimings({ engine, loadRequestEdges, end_time: T0 - 1 })).toEqual(nothing);
+      expect(await queryRumResourceTimingsChunked({ loadRequestEdges, end_time: T0 - 1 }, (onChunk) => onChunk(engine.readContext())))
+        .toEqual(nothing);
+      expect(lookups).toHaveLength(0);
+
       const whole = await queryRumResourceTimings({ engine, loadRequestEdges });
       const chunked = await queryRumResourceTimingsChunked({ loadRequestEdges }, (onChunk) => onChunk(engine.readContext()));
       for (const timings of [whole, chunked]) {
         expect(timings.capped).toBe(true);
-        expect(timings.slowest_urls).toMatchObject([{ url: "/app.js", requests: beacons, matched_requests: 1, edge_avg: 40 }]);
+        expect(timings.slowest_urls).toMatchObject([{ url: "/app.js", requests: beacons + 1, matched_requests: 1, edge_avg: 40 }]);
       }
       expect(lookups).toHaveLength(2);
       for (const { fromMs, toMs, rids } of lookups) {
