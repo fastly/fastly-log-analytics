@@ -849,6 +849,13 @@ struct RumPublication {
 
 impl RumPublication {
     fn read(store: &Store<'_, impl Runtime>) -> Result<Self, String> {
+        Self::read_with_watermark(store, None)
+    }
+
+    fn read_with_watermark(
+        store: &Store<'_, impl Runtime>,
+        prefetched_wm: Option<Option<crate::admin::Record>>,
+    ) -> Result<Self, String> {
         let runtime = store.runtime;
         let token = runtime
             .secret(&store.service.fastly_token_ref)?
@@ -861,7 +868,11 @@ impl RumPublication {
             .map(|r| plan_id_of(&r.value).ok_or("ingest_plan_invalid"))
             .transpose()?
             .map(str::to_owned);
-        let watermark = runtime.admin_get_fresh(&watermark_key(rum::STREAM), &token)?;
+        let watermark = runtime.admin_get_fresh_with_local(
+            &watermark_key(rum::STREAM),
+            &token,
+            prefetched_wm,
+        )?;
         Ok(Self {
             plan_generation: plan.map(|r| r.generation),
             watermark_generation: watermark.as_ref().map(|r| r.generation.clone()),
@@ -1049,4 +1060,160 @@ fn sample_json(sample: &str) -> Value {
 
 pub fn rfc3339(seconds: i64) -> String {
     compute_common::runtime::rfc3339(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_key, rum, storage::Store, watermark_key, RumPublication};
+    use crate::{admin::Record, setup::SetupStores, shell::Runtime};
+    use serde_json::{json, Value};
+    use std::{cell::RefCell, time::Instant};
+
+    type FreshWithLocalCall = (String, String, Option<Option<(String, Value)>>);
+
+    struct FakeRuntime {
+        plan: Option<Record>,
+        watermark: Option<Record>,
+        fresh_calls: RefCell<Vec<(String, String)>>,
+        fresh_with_local_calls: RefCell<Vec<FreshWithLocalCall>>,
+    }
+    impl SetupStores for FakeRuntime {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for FakeRuntime {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            Ok((name == "t").then(|| "tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            0
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn versions(&self) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+            self.fresh_calls
+                .borrow_mut()
+                .push((key.to_owned(), token.to_owned()));
+            Ok(if key == plan_key(rum::STREAM) {
+                self.plan.clone()
+            } else {
+                self.watermark.clone()
+            })
+        }
+        fn admin_get_fresh_with_local(
+            &self,
+            key: &str,
+            token: &str,
+            local: Option<Option<Record>>,
+        ) -> Result<Option<Record>, String> {
+            self.fresh_with_local_calls.borrow_mut().push((
+                key.to_owned(),
+                token.to_owned(),
+                local.map(|opt| opt.map(|r| (r.generation, r.value))),
+            ));
+            Ok(if key == watermark_key(rum::STREAM) {
+                self.watermark.clone()
+            } else {
+                self.plan.clone()
+            })
+        }
+    }
+
+    fn test_service() -> crate::admin::Service {
+        serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": true}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn rum_publication_read_with_watermark_forwards_prefetched_local() {
+        let rt = FakeRuntime {
+            plan: Some(Record {
+                generation: "p1".into(),
+                value: json!({"plan_id": "plan-a"}),
+            }),
+            watermark: Some(Record {
+                generation: "w2".into(),
+                value: json!({"run_id": "plan-b"}),
+            }),
+            fresh_calls: Default::default(),
+            fresh_with_local_calls: Default::default(),
+        };
+        let service = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let prefetched = Record {
+            generation: "w1".into(),
+            value: json!({"run_id": "plan-a"}),
+        };
+        let publication =
+            RumPublication::read_with_watermark(&store, Some(Some(prefetched.clone()))).unwrap();
+        assert_eq!(publication.plan_generation.as_deref(), Some("p1"));
+        assert_eq!(publication.watermark_generation.as_deref(), Some("w2"));
+        assert_eq!(publication.plan_id.as_deref(), Some("plan-a"));
+        assert_eq!(publication.committed.as_deref(), Some("plan-b"));
+        assert_eq!(
+            *rt.fresh_calls.borrow(),
+            vec![(plan_key(rum::STREAM), "tok".to_owned())]
+        );
+        assert_eq!(
+            *rt.fresh_with_local_calls.borrow(),
+            vec![(
+                watermark_key(rum::STREAM),
+                "tok".to_owned(),
+                Some(Some((prefetched.generation, prefetched.value))),
+            )]
+        );
+
+        rt.fresh_calls.borrow_mut().clear();
+        rt.fresh_with_local_calls.borrow_mut().clear();
+        let _ = RumPublication::read(&store).unwrap();
+        assert_eq!(
+            *rt.fresh_calls.borrow(),
+            vec![(plan_key(rum::STREAM), "tok".to_owned())]
+        );
+        assert_eq!(
+            *rt.fresh_with_local_calls.borrow(),
+            vec![(watermark_key(rum::STREAM), "tok".to_owned(), None)]
+        );
+    }
 }

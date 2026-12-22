@@ -86,6 +86,42 @@ pub fn is_cacheable_kv_key(key: &str) -> bool {
         || (key.starts_with("views:") && key.len() > 6)
 }
 
+pub fn kv_core_cache_purge_tag(key: &str) -> Option<String> {
+    is_cacheable_kv_key(key).then(|| format!("fla-kv-{key}"))
+}
+
+/// Whether `admin_get_fresh` may skip its redundant local `KVStore::lookup` after a REST GET 200
+/// on a coordinated key. True only when this request already wrote `key`, the REST generation is
+/// not known dead, REST `_kv_written_ms` meets `min_expected_ts`, and `coord.last_written_value`
+/// matches (or REST is strictly newer).
+pub fn can_skip_local_kv_lookup(
+    expected_ts: Option<u64>,
+    min_expected_ts: Option<u64>,
+    api_record: &crate::admin::Record,
+    coord: Option<&crate::admin::transport::KvCoordState>,
+) -> bool {
+    if expected_ts.is_none() {
+        return false;
+    }
+    let Some(min_ts) = min_expected_ts.filter(|&ts| ts > 0) else {
+        return false;
+    };
+    let Some(coord) = coord else {
+        return false;
+    };
+    if coord.is_dead(&api_record.generation) {
+        return false;
+    }
+    let api_ts = api_record.value["_kv_written_ms"].as_u64().unwrap_or(0);
+    if api_ts < min_ts {
+        return false;
+    }
+    let Some(written) = coord.last_written_value.as_ref() else {
+        return false;
+    };
+    api_ts > min_ts || *written == api_record.value
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CoreCacheError {
     ReplaceFailed,
@@ -218,6 +254,16 @@ pub trait Runtime: SetupStores {
     ) -> Result<Option<crate::admin::Record>, String> {
         self.admin_get(key)
     }
+    /// Like [`Runtime::admin_get_fresh`], reusing an already-fetched local KV lookup result
+    /// (`Some(record_opt)`) so callers avoid issuing a duplicate `kv.lookup`.
+    fn admin_get_fresh_with_local(
+        &self,
+        key: &str,
+        token: &str,
+        _local: Option<Option<crate::admin::Record>>,
+    ) -> Result<Option<crate::admin::Record>, String> {
+        self.admin_get_fresh(key, token)
+    }
     fn mark_kv_stale(&self, _key: &str, _generation: &str) {}
     fn admin_cas(
         &self,
@@ -226,6 +272,17 @@ pub trait Runtime: SetupStores {
         _value: &Value,
     ) -> Result<bool, String> {
         Err("control_plane_unavailable".into())
+    }
+    /// Like [`Runtime::admin_cas`], also returning the authoritative new generation when the
+    /// backend reports one (such as a KV REST PUT `generation` header).
+    fn admin_cas_gen(
+        &self,
+        key: &str,
+        generation: Option<&str>,
+        value: &Value,
+    ) -> Result<(bool, Option<String>), String> {
+        self.admin_cas(key, generation, value)
+            .map(|committed| (committed, None))
     }
     fn admin_delete_fresh(&self, _key: &str, _token: &str) -> Result<(), String> {
         Err("control_plane_unavailable".into())
@@ -4565,6 +4622,213 @@ mod tests {
                 "expected {key} to remain uncached"
             );
         }
+    }
+
+    #[test]
+    fn kv_core_cache_purge_tag_covers_all_cacheable_keys() {
+        for key in [
+            "settings:operational_logs",
+            "admin:install",
+            "bot_sources:config",
+            "svc:fixtureService",
+            "views:fixtureService",
+        ] {
+            assert_eq!(
+                kv_core_cache_purge_tag(key).as_deref(),
+                Some(format!("fla-kv-{key}").as_str())
+            );
+        }
+        for key in [
+            "svc:",
+            "views:",
+            "cron:state",
+            "ingest:watermark",
+            "ingest:rum:watermark",
+        ] {
+            assert_eq!(kv_core_cache_purge_tag(key), None);
+        }
+    }
+
+    #[test]
+    fn can_skip_local_kv_lookup_guards_all_freshness_invariants() {
+        use crate::admin::{transport::KvCoordState, Record};
+
+        let written = json!({"phase": "done", "_kv_written_ms": 100});
+        let mut coord = KvCoordState::default();
+        coord.record_local_commit(100, written.clone());
+        let matching = Record {
+            generation: "2".into(),
+            value: written.clone(),
+        };
+        let newer = Record {
+            generation: "3".into(),
+            value: json!({"phase": "next", "_kv_written_ms": 105}),
+        };
+        let older = Record {
+            generation: "1".into(),
+            value: json!({"phase": "old", "_kv_written_ms": 99}),
+        };
+        let same_ts_other = Record {
+            generation: "2".into(),
+            value: json!({"phase": "other", "_kv_written_ms": 100}),
+        };
+
+        assert!(can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &matching,
+            Some(&coord),
+        ));
+        assert!(can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &newer,
+            Some(&coord),
+        ));
+        assert!(!can_skip_local_kv_lookup(
+            None,
+            Some(100),
+            &matching,
+            Some(&coord),
+        ));
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            None,
+            &matching,
+            Some(&coord),
+        ));
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            Some(0),
+            &matching,
+            Some(&coord),
+        ));
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &matching,
+            None,
+        ));
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &older,
+            Some(&coord),
+        ));
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &same_ts_other,
+            Some(&coord),
+        ));
+
+        let mut dead_coord = coord.clone();
+        dead_coord.record_dead("2", 101);
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &matching,
+            Some(&dead_coord),
+        ));
+
+        let mut cleared_coord = coord;
+        cleared_coord.last_written_value = None;
+        assert!(!can_skip_local_kv_lookup(
+            Some(100),
+            Some(100),
+            &matching,
+            Some(&cleared_coord),
+        ));
+    }
+
+    #[test]
+    fn runtime_default_fresh_with_local_and_cas_gen_delegate() {
+        struct ForwardingRuntime {
+            fresh_calls: std::cell::RefCell<Vec<(String, String)>>,
+            cas_calls: std::cell::RefCell<Vec<(String, Option<String>)>>,
+        }
+        impl SetupStores for ForwardingRuntime {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ForwardingRuntime {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                0
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                unreachable!()
+            }
+            fn versions(&self) -> Result<Value, String> {
+                unreachable!()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get_fresh(
+                &self,
+                key: &str,
+                token: &str,
+            ) -> Result<Option<crate::admin::Record>, String> {
+                self.fresh_calls
+                    .borrow_mut()
+                    .push((key.to_owned(), token.to_owned()));
+                Ok(Some(crate::admin::Record {
+                    generation: "7".into(),
+                    value: json!({"ok": true}),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                _value: &Value,
+            ) -> Result<bool, String> {
+                self.cas_calls
+                    .borrow_mut()
+                    .push((key.to_owned(), generation.map(str::to_owned)));
+                Ok(true)
+            }
+        }
+
+        let rt = ForwardingRuntime {
+            fresh_calls: Default::default(),
+            cas_calls: Default::default(),
+        };
+        let got = rt
+            .admin_get_fresh_with_local("k", "tok", Some(None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.generation, "7");
+        assert_eq!(got.value, json!({"ok": true}));
+        assert_eq!(
+            *rt.fresh_calls.borrow(),
+            vec![("k".to_owned(), "tok".to_owned())]
+        );
+        let cas = rt.admin_cas_gen("k", Some("7"), &json!({"n": 1})).unwrap();
+        assert_eq!(cas, (true, None));
+        assert_eq!(
+            *rt.cas_calls.borrow(),
+            vec![("k".to_owned(), Some("7".to_owned()))]
+        );
     }
 
     #[test]
