@@ -5,6 +5,7 @@ import { assertStrongFileRevision, MissingCloudFileError } from "./file-errors";
 import { wholeFileIdentity } from "./projected-read";
 import { CARD_FIELDS } from "./summaries";
 import { isCdnHit } from "./cdn-cache";
+import { noteDirectRead } from "../direct-reads";
 import { parseServerTiming, type ServerTimingEntry } from "../../call-timeline";
 import type { FileRollup, FileSource } from "./engine";
 import {
@@ -1304,6 +1305,7 @@ export function browserSource(
             ...(file.etag ? { "If-Match": file.etag } : {}),
           }),
         });
+        noteDirectRead(baseUrl, file.key, response);
         try {
           if (callEpoch !== cacheEpoch) {
             throw abortError();
@@ -1438,6 +1440,7 @@ export function browserSource(
                 signal: controller.signal,
                 headers: fileHeaders(options, file.etag),
               });
+              noteDirectRead(baseUrl, file.key, response);
               if (callEpoch !== cacheEpoch) {
                 await response.body?.cancel();
                 throw abortError();
@@ -1680,6 +1683,7 @@ export function browserSource(
             },
             limits.catalog503RetryDelays ?? CATALOG_503_RETRY_DELAYS_MS,
           );
+          noteDirectRead(baseUrl, file.key, response);
           try {
             if (response.status === 404) {
               rememberMissing(missingKey, missingEpoch);
@@ -1879,6 +1883,7 @@ export function browserSource(
               },
               limits.catalog503RetryDelays ?? CATALOG_503_RETRY_DELAYS_MS,
             );
+            noteDirectRead(baseUrl, key, response);
             if (!response.ok) {
               const end =
                 typeof performance !== "undefined"

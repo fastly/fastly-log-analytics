@@ -630,6 +630,39 @@ pub fn sanitize_beacon_with_page_load_id(
     Ok(Value::Object(row))
 }
 
+/// Whether a sanitized beacon row describes a query rather than only a report of storage reads.
+pub fn has_query_fields(row: &Value) -> bool {
+    BEACON_FIELDS.iter().any(|field| row.get(field).is_some())
+}
+
+/// `(dataset, cache, count, bytes)` for files the front served straight from storage to the
+/// browser. Compute never sees those requests, so the beacon is their only record. The body
+/// carries `direct_reads: {dataset: [hits, hit_bytes, misses, miss_bytes]}`.
+pub fn direct_reads(body: &[u8]) -> Vec<(&'static str, &'static str, u64, u64)> {
+    let Ok(Value::Object(input)) = serde_json::from_slice::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(Value::Object(datasets)) = input.get("direct_reads") else {
+        return Vec::new();
+    };
+    let mut reads = Vec::new();
+    for dataset in ["pq_request", "pq_rum", "pq_ops"] {
+        let Some(values) = datasets.get(dataset).and_then(Value::as_array) else {
+            continue;
+        };
+        let number = |index: usize| values.get(index).and_then(clamp).unwrap_or(0);
+        for (cache, count, bytes) in [
+            ("HIT", number(0), number(1)),
+            ("MISS", number(2), number(3)),
+        ] {
+            if count > 0 {
+                reads.push((dataset, cache, count, bytes));
+            }
+        }
+    }
+    reads
+}
+
 /// Counts a beacon against the session's current minute. A cache failure allows the beacon,
 /// because the limit only protects best-effort telemetry.
 pub fn beacon_allowed(runtime: &impl Runtime, session_key: &str, now: u64) -> bool {

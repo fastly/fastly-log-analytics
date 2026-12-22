@@ -81,6 +81,53 @@ fn beacon_folds_dashboard_file_reads_into_one_compute_row() {
 }
 
 #[test]
+fn beacon_records_direct_storage_reads_as_usage_and_not_as_a_query() {
+    let harness = Harness::new();
+    let response = harness.beacon(
+        "analyst",
+        json!({"direct_reads": {
+            "pq_ops": [3, 300, 5, 5000],
+            "pq_request": [0, 0, 2, 20],
+            "evil": [9, 9, 9, 9],
+        }}),
+    );
+    assert_eq!(response.status, 204);
+    assert!(harness.rows("api_telemetry").is_empty());
+    let mut reads: Vec<_> = harness
+        .rows("fos_usage")
+        .into_iter()
+        .filter(|row| row["caller"] == "browser")
+        .map(|row| {
+            (
+                row["dataset"].as_str().unwrap().to_owned(),
+                row["op"].as_str().unwrap().to_owned(),
+                row["op_class"].as_str().unwrap().to_owned(),
+                row["cdn_cache"].as_str().unwrap().to_owned(),
+                row["op_count"].as_u64().unwrap(),
+                row["bytes_out"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    reads.sort();
+    let expected = [
+        ("pq_ops", "GET", "B", "MISS", 5, 5000),
+        ("pq_ops", "GET", "CDN_HIT", "HIT", 3, 300),
+        ("pq_request", "GET", "B", "MISS", 2, 20),
+    ]
+    .map(|(d, op, class, cache, n, bytes)| {
+        (
+            d.to_owned(),
+            op.to_owned(),
+            class.to_owned(),
+            cache.to_owned(),
+            n,
+            bytes,
+        )
+    });
+    assert_eq!(reads, expected);
+}
+
+#[test]
 fn folded_file_row_carries_the_beacon_harness_label() {
     let harness = Harness::new();
     let response = harness.send_with_headers(

@@ -1001,6 +1001,20 @@ describe("measureEstimate", () => {
     expect(units.fosClassBPerDay).toBe(100);
   });
 
+  it("counts only front-served reads as front requests and delivery", () => {
+    const read = { timestamp: 0, op: "GET", dataset: "x", caller: "api:query", op_class: "B" as const, bytes_in: 0, bytes_deleted: 0, est_cost_usd: 0 };
+    const measure = (fos: Array<typeof read & { cdn_cache: "MISS" | "DIRECT"; op_count: number; bytes_out: number }>) =>
+      measureEstimate({ ...base, fos }).units;
+    const front = measure([{ ...read, cdn_cache: "MISS", op_count: 40, bytes_out: 4e9 }]);
+    const withDirect = measure([
+      { ...read, cdn_cache: "MISS", op_count: 40, bytes_out: 4e9 },
+      { ...read, caller: "cron:log_compact", cdn_cache: "DIRECT", op_count: 60, bytes_out: 6e9 },
+    ]);
+    expect(withDirect.frontRequestsPerDay).toBe(front.frontRequestsPerDay);
+    expect(withDirect.deliveryGbPerDay).toBe(front.deliveryGbPerDay);
+    expect(withDirect.fosClassBPerDay).toBeGreaterThan(front.fosClassBPerDay!);
+  });
+
   it("folds event-driven meta/cloud_dr_state.json fos_usage PUTs into fixed fosClassAPerDay rather than per-file ops", () => {
     const { units } = measureEstimate({
       ...base,
@@ -1198,6 +1212,7 @@ describe("contract CPU terms parity across /calculator and /usage", () => {
       billedGbHours: 0,
       classA: 0,
       classB: 0,
+      loggedCdnRequests: 0,
       loggedCdnBytes: 0,
       loggedComputeRequests: usageSummary.computeRequests,
       loggedComputeVcpuMs: usageSummary.computeVcpuMs,

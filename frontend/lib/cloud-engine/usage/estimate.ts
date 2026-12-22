@@ -3,6 +3,7 @@ import type {
   FosUsageRow,
   UsageLoggingSettings,
 } from "./summary";
+import { servedByCdn } from "./summary";
 import {
   INGEST_ASSUMPTIONS,
   INGEST_LIMITS,
@@ -1294,22 +1295,18 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
       if (row.op_class === "A") {
         if (perFile) fileA += row.op_count;
         else fixedA += row.op_count;
-      } else if (row.op_class === "B") {
-        if (perFile) {
-          fileB += row.op_count;
-          fileFrontReqs += row.op_count;
-        } else {
-          fixedB += row.op_count;
-          fixedFrontReqs += row.op_count;
-          fixedBytesOut += row.bytes_out;
-        }
-      } else if (row.op_class === "CDN_HIT") {
-        if (perFile) {
-          fileFrontReqs += row.op_count;
-        } else {
-          fixedFrontReqs += row.op_count;
-          fixedBytesOut += row.bytes_out;
-        }
+        continue;
+      }
+      if (row.op_class === "B") {
+        if (perFile) fileB += row.op_count;
+        else fixedB += row.op_count;
+      }
+      if (!servedByCdn(row)) continue;
+      if (perFile) {
+        fileFrontReqs += row.op_count;
+      } else {
+        fixedFrontReqs += row.op_count;
+        fixedBytesOut += row.bytes_out;
       }
     }
     setUnit("fosClassAPerDay", fixedA / m.days);

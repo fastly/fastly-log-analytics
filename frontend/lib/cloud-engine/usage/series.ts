@@ -2,6 +2,7 @@ import {
   DEFAULT_SETTINGS,
   LIST_RATES,
   selectFosUsage,
+  servedByCdn,
   type UsageInput,
 } from "./summary";
 
@@ -83,7 +84,7 @@ export function bucketUsage(
     if (row.op_class === "A") point.classA += row.op_count;
     else if (row.op_class === "B") point.classB += row.op_count;
     point.usd += row.est_cost_usd;
-    if (!useCdnBw) point.bytesOut += row.bytes_out;
+    if (!useCdnBw && servedByCdn(row)) point.bytesOut += row.bytes_out;
   }
   if (useCdnBw && cdnBandwidthByHour) {
     for (const bucket of cdnBandwidthByHour) {

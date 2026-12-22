@@ -759,6 +759,9 @@ export interface UsageSummary {
   cdnHitRatio: number | null;
   bytesWritten: number;
   bytesRead: number;
+  /** Bytes and requests that went through the front CDN, the only ones billed as delivery. */
+  cdnBytes: number;
+  cdnRequests: number;
   computeByRoute: RouteTotals[];
   computeByCron: RouteTotals[];
   computeRequests: number;
@@ -1402,6 +1405,10 @@ export function deriveFosUsageFromCronRuns(
   return derived;
 }
 
+/** Front-CDN requests (hit or miss); `DIRECT` rows are Compute calling Object Storage itself. */
+export const servedByCdn = (row: Pick<FosUsageRow, "cdn_cache">): boolean =>
+  row.cdn_cache !== "DIRECT";
+
 export function selectFosUsage(
   { fos_usage, cron_runs }: { fos_usage: FosUsageRow[]; cron_runs?: CronRunRow[] },
   settings: UsageLoggingSettings,
@@ -1424,6 +1431,8 @@ export function summarizeUsage(input: UsageInput): UsageSummary {
   let misses = 0;
   let bytesWritten = 0;
   let bytesRead = 0;
+  let cdnBytes = 0;
+  let cdnRequests = 0;
   let telemetryBytesRead = 0;
   const overhead = {
     classA: 0,
@@ -1442,12 +1451,16 @@ export function summarizeUsage(input: UsageInput): UsageSummary {
     const callerTotals = callers.get(row.caller) ?? emptyTotals();
     addOps(callerTotals, row);
     callers.set(row.caller, callerTotals);
-    if (row.op === "GET" && row.caller.startsWith("api:")) {
+    if (row.op === "GET" && (row.caller.startsWith("api:") || row.caller === "browser")) {
       if (row.cdn_cache === "HIT") hits += row.op_count;
       else if (row.cdn_cache === "MISS") misses += row.op_count;
     }
     bytesWritten += row.bytes_in;
     bytesRead += row.bytes_out;
+    if (servedByCdn(row)) {
+      cdnRequests += row.op_count;
+      cdnBytes += row.bytes_out;
+    }
     if (
       !NON_TELEMETRY_DATASETS.has(row.dataset) ||
       isTelemetryCaller(row.caller)
@@ -1635,6 +1648,8 @@ export function summarizeUsage(input: UsageInput): UsageSummary {
     cdnHitRatio: hits + misses > 0 ? hits / (hits + misses) : null,
     bytesWritten,
     bytesRead,
+    cdnBytes,
+    cdnRequests,
     computeByRoute: ranked(routes),
     computeByCron: ranked(crons),
     computeRequests,
@@ -2356,8 +2371,8 @@ export interface IncurredInput {
   billedGbHours: number;
   classA: number;
   classB: number;
-  cdnHits?: number;
-  /** Front-service bytes this app logged reading through the CDN; used without Fastly figures. */
+  /** Front-service requests and bytes this app logged reading through the CDN; used without Fastly figures. */
+  loggedCdnRequests: number;
   loggedCdnBytes: number;
   loggedComputeRequests: number;
   loggedComputeVcpuMs: number;
@@ -2461,7 +2476,7 @@ export function incurredCost(input: IncurredInput): {
     // every Compute service. Logged `/fos/...` deliveries stand in only when the front wasn't read.
     const frontRead = billing.cdnRequests !== null;
     const frontBytes = frontRead ? billing.cdnBandwidthBytes : input.loggedCdnBytes;
-    const requests = billing.cdnRequests ?? input.classB + (input.cdnHits ?? 0);
+    const requests = billing.cdnRequests ?? input.loggedCdnRequests;
     const roleEntries = Object.entries(billing.byRole ?? {}).filter(
       ([role, v]) => role !== "front" && (v.requests > 0 || v.vcpuMs > 0),
     );
@@ -2649,8 +2664,8 @@ export async function fetchUsageSummary(options: {
         billedGbHours: summary.storage.billedGbMonths * 720,
         classA: summary.totals.classA,
         classB: summary.totals.classB,
-        cdnHits: summary.totals.cdnHit,
-        loggedCdnBytes: summary.bytesRead,
+        loggedCdnRequests: summary.cdnRequests,
+        loggedCdnBytes: summary.cdnBytes,
         loggedComputeRequests: summary.computeRequests,
         loggedComputeVcpuMs: summary.computeVcpuMs,
         loggedComputeSegments: summary.computeSegments,

@@ -1,5 +1,6 @@
 import { abortError } from "../abort";
 import { isCdnHit } from "../dashboard/cdn-cache";
+import { noteDirectRead } from "../direct-reads";
 import { fetchHttpRetrying, HTTP_RETRY_DELAYS_MS } from "../fetch-retry";
 
 const TRANSIENT_OPS_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
@@ -562,6 +563,7 @@ export function browserOpsSource(
             } finally {
               controller.signal.removeEventListener("abort", onAbortRace);
             }
+            noteDirectRead(baseUrl, key, response);
             assertOpsActive(callEpoch, controller);
             if (!response.ok) {
               const end =
@@ -723,6 +725,7 @@ export function browserOpsSource(
             } finally {
               controller.signal.removeEventListener("abort", onAbortRace);
             }
+            noteDirectRead(baseUrl, file.key, response);
             assertOpsActive(callEpoch, controller);
             if (!response.ok) {
               const reqEnd =

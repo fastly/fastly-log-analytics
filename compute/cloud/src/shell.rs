@@ -882,14 +882,18 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             api::folded_file_row(&request.body, page_load_id, harness.as_deref())
                 .into_iter()
                 .collect();
+        let reads = api::direct_reads(&request.body);
         if api::operational_settings(self.runtime).browser_query_telemetry {
             match api::sanitize_beacon_with_page_load_id(&request.body, page_load_id) {
-                Ok(row) => rows.push(row),
+                Ok(row) if reads.is_empty() || api::has_query_fields(&row) => rows.push(row),
+                Ok(_) => {}
                 Err(BeaconError::TooLarge) => return error(413, "Beacon too large"),
                 Err(BeaconError::Invalid) => return error(400, "Invalid beacon"),
             }
         }
-        if rows.is_empty() || !crate::telemetry::effective_dev_telemetry(self.runtime) {
+        if (rows.is_empty() && reads.is_empty())
+            || !crate::telemetry::effective_dev_telemetry(self.runtime)
+        {
             return Response::new(204, Vec::new()).private();
         }
         let session = request.cookie("fla_session").unwrap_or_default();
@@ -897,8 +901,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let mut trace = self.trace.borrow_mut();
         if api::beacon_allowed(self.runtime, session_key, self.runtime.now()) {
             trace.rows.extend(rows);
+            if let Some(usage) = self.runtime.usage_agg() {
+                for (dataset, cache, count, bytes) in reads {
+                    usage.record_browser_reads(dataset, cache, count, bytes);
+                }
+            }
         } else {
-            trace.dropped += rows.len() as u64;
+            trace.dropped += (rows.len() + reads.len()) as u64;
         }
         Response::new(204, Vec::new()).private()
     }

@@ -424,6 +424,30 @@ impl UsageAgg {
         );
     }
 
+    /// Reads the front served straight from storage to a browser: a MISS costs one Class B.
+    pub fn record_browser_reads(
+        &self,
+        dataset: &'static str,
+        cdn_cache: &'static str,
+        count: u64,
+        bytes_out: u64,
+    ) {
+        let key = Key {
+            op: "GET",
+            dataset,
+            caller: "browser",
+            status: 200,
+            cdn_cache,
+        };
+        let mut rows = self.rows.borrow_mut();
+        let row = rows.entry(key).or_insert_with(|| Row {
+            bytes_deleted_complete: true,
+            ..Default::default()
+        });
+        row.count += count;
+        row.bytes_out += bytes_out;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.borrow().is_empty()
     }

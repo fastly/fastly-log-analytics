@@ -710,6 +710,28 @@ describe("summarizeUsage", () => {
     expect(summary.cdnHitRatio).toBeCloseTo(90 / 120);
   });
 
+  it("counts the browser's direct reads as reads and only front-served reads as CDN traffic", () => {
+    const row = fixtureUsageInput.rows.fos_usage[0];
+    const read = { ...row, op: "GET", op_class: "B" as const, dataset: "pq_ops", caller: "browser", bytes_in: 0, bytes_deleted: 0 };
+    const result = summarizeUsage({
+      ...fixtureUsageInput,
+      days: 1,
+      rows: {
+        ...fixtureUsageInput.rows,
+        cron_runs: [],
+        fos_usage: [
+          { ...read, cdn_cache: "MISS", op_count: 3, bytes_out: 300 },
+          { ...read, cdn_cache: "HIT", op_class: "CDN_HIT", op_count: 1, bytes_out: 100 },
+          { ...read, caller: "cron:log_compact", cdn_cache: "DIRECT", op_count: 50, bytes_out: 5000 },
+        ],
+      },
+    });
+    expect(result.cdnHitRatio).toBeCloseTo(1 / 4);
+    expect(result.cdnBytes).toBe(400);
+    expect(result.cdnRequests).toBe(4);
+    expect(result.bytesRead).toBe(5400);
+  });
+
   it("aggregates compute by route and cron kind, excluding browser rows", () => {
     expect(summary.computeByRoute).toEqual([
       { key: "/api/files", requests: 2, vcpuMs: 40 },
@@ -1638,6 +1660,7 @@ describe("incurredCost", () => {
     billedGbHours: 720,
     classA: 1_000,
     classB: 10_000,
+    loggedCdnRequests: 10_000,
     loggedCdnBytes: 2e9,
     loggedComputeRequests: 1e6,
     loggedComputeVcpuMs: 1e6,
@@ -1661,7 +1684,6 @@ describe("incurredCost", () => {
   it("prices every Fastly product the install uses from Fastly's billed figures, front-service requests and bytes included", () => {
     const { total, lines } = incurredCost({
       ...base,
-      cdnHits: 5_000,
       billing: {
         requests: 2e6,
         executionTimeMs: 10e6,
@@ -1695,7 +1717,6 @@ describe("incurredCost", () => {
   it("prices logged file deliveries when Fastly read no front service", () => {
     const { lines } = incurredCost({
       ...base,
-      cdnHits: 5_000,
       billing: {
         requests: 0, executionTimeMs: 0, billedTimeMs: 0, coveredFrom: null, coveredTo: null,
         computeBandwidthBytes: 5e9, cdnRequests: null, kvClassA: 0, kvClassB: 0, secrets: null,
@@ -1807,6 +1828,7 @@ describe("incurredCost", () => {
       billedGbHours: 0,
       classA: 0,
       classB: 0,
+      loggedCdnRequests: 0,
       loggedCdnBytes: 0,
       loggedComputeRequests: summary.computeRequests,
       loggedComputeVcpuMs: summary.computeVcpuMs,
@@ -2286,6 +2308,7 @@ describe("session scorer billing", () => {
     billedGbHours: 0,
     classA: 0,
     classB: 0,
+    loggedCdnRequests: 0,
     loggedCdnBytes: 0,
     loggedComputeRequests: 0,
     loggedComputeVcpuMs: 0,
