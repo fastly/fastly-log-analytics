@@ -66,6 +66,8 @@ pub const FILE_TRIGGER: usize = 32;
 pub const REQUEST_MIN_AGE_S: u64 = 60;
 pub const REQUEST_CLOSE_AGE_S: u64 = 180;
 pub const REQUEST_FILE_TRIGGER: usize = 8;
+/// How long an idle request compaction pass waits before checking again when nothing is due.
+pub const REQUEST_IDLE_CHECK_S: u64 = 1_800;
 /// An open hour's compacts merge together once this many have piled up, so an hour that is
 /// still receiving windows keeps a bounded file count instead of one compact per trigger.
 pub const COMPACT_TRIGGER: usize = 8;
@@ -337,6 +339,8 @@ pub struct Report {
     pub bloom_written: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub sources_skipped: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,6 +558,8 @@ struct Run<'s, 'a, R: Runtime> {
     watermark_gen: Option<u64>,
     /// Request: day epochs present in `ingest:watermark` at the start of this pass.
     watermark_days: BTreeSet<i64>,
+    /// Request: earliest timestamp at which open-hour files seen during scanning may become eligible.
+    request_recheck_at: Option<u64>,
 }
 
 /// One bounded compaction pass: abort a stale upload, delete sources past the grace, then merge
@@ -749,6 +755,7 @@ fn compact_pass_inner<R: Runtime>(
         rum_watermark_gen,
         watermark_gen,
         watermark_days,
+        request_recheck_at: None,
     };
     // Only the final state write sets a handoff, so a stale read can't show one meant for this
     // pass: an earlier pass's handoff names an earlier pass.
@@ -1054,7 +1061,7 @@ fn compact_pass_inner<R: Runtime>(
                     }
                 }
             }
-        } else if run.remaining() >= run.tail + 3 {
+        } else if run.state.catalog_generation.is_some() && run.remaining() >= run.tail + 3 {
             let current = runtime.admin_get(WATERMARK_KEY)?;
             if let Some(record) = current {
                 let mut value = record.value;
@@ -1090,6 +1097,44 @@ fn compact_pass_inner<R: Runtime>(
         } else {
             grace_end.min(run.state.rum_recheck_at.unwrap_or(u64::MAX))
         };
+    } else {
+        let busy = run.bump
+            || run.report.more_pending
+            || !run.report.errors.is_empty()
+            || run.state.job.is_some()
+            || run.state.upload.is_some()
+            || !run.state.work_cleanup.is_empty()
+            || run.state.catalog_to.is_some()
+            || !run.state.catalog_objects.is_empty()
+            || run.state.catalog_cursor.is_some();
+        if busy {
+            run.state.next_check = now;
+            run.report.next_check_at = None;
+        } else {
+            let grace_end = run
+                .state
+                .queue
+                .iter()
+                .map(|queued| queued.at.saturating_add(DELETE_GRACE_S))
+                .min()
+                .unwrap_or(u64::MAX);
+            let open_day_end = run
+                .watermark_days
+                .iter()
+                .filter(|&day| !run.state.clean_days.contains_key(day))
+                .map(|&day| {
+                    (day.saturating_add(86_400).max(0) as u64).saturating_add(REQUEST_CLOSE_AGE_S)
+                })
+                .filter(|&at| at > now)
+                .min()
+                .unwrap_or(u64::MAX);
+            let next_check = grace_end
+                .min(open_day_end)
+                .min(run.request_recheck_at.unwrap_or(u64::MAX))
+                .min(now.saturating_add(REQUEST_IDLE_CHECK_S));
+            run.state.next_check = next_check;
+            run.report.next_check_at = Some(next_check);
+        }
     }
     // The turn's next pass gets at most this pass's remaining wall time, so a handed-on lease
     // lapses soon after it, or soon after this pass if no next pass comes. Counted from this
@@ -1914,6 +1959,12 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
     }
 
+    fn note_request_recheck(&mut self, at: u64) {
+        if self.request_recheck_at.is_none_or(|prev| at < prev) {
+            self.request_recheck_at = Some(at);
+        }
+    }
+
     /// Lists the RUM table folder from the scan's cursor and merges it hour by hour.
     fn rum_scan(&mut self) -> Result<Vec<Queued>, String> {
         let mut pending = Vec::new();
@@ -2142,9 +2193,14 @@ impl<R: Runtime> Run<'_, '_, R> {
         let closed = (hour + 3600).saturating_add(close_age_s as i64) <= self.now as i64;
         let closing = windows < 2 && (closed || compacts >= COMPACT_TRIGGER);
         if !closing {
-            if matches!(self.dataset, Dataset::Rum(_)) && compacts >= 2 {
+            if compacts >= 2 {
                 let closes_at = (hour + 3600).max(0) as u64;
-                self.note_rum_recheck(closes_at.saturating_add(min_age_s));
+                match self.dataset {
+                    Dataset::Rum(_) => self.note_rum_recheck(closes_at.saturating_add(min_age_s)),
+                    Dataset::Request => {
+                        self.note_request_recheck(closes_at.saturating_add(close_age_s))
+                    }
+                }
             }
             candidates.retain(|(c, _)| compact::parse_compact_name(&c.key).is_none());
         }
@@ -2161,12 +2217,11 @@ impl<R: Runtime> Run<'_, '_, R> {
                 && candidates.len() < file_trigger
                 && oldest.saturating_add(min_age_s) > self.now)
         {
-            if matches!(self.dataset, Dataset::Rum(_))
-                && candidates.len() >= 2
-                && !closing
-                && oldest.saturating_add(min_age_s) > self.now
-            {
-                self.note_rum_recheck(oldest.saturating_add(min_age_s));
+            if candidates.len() >= 2 && !closing && oldest.saturating_add(min_age_s) > self.now {
+                match self.dataset {
+                    Dataset::Rum(_) => self.note_rum_recheck(oldest.saturating_add(min_age_s)),
+                    Dataset::Request => self.note_request_recheck(oldest.saturating_add(min_age_s)),
+                }
             }
             return Ok(true);
         }
@@ -3324,6 +3379,8 @@ mod tests {
         linear_memory_high_water_bytes: Cell<Option<u64>>,
         fos: RefCell<BTreeMap<String, Vec<u8>>>,
         trip_linear_memory_on_get: Cell<Option<u64>>,
+        watermark_gets: Cell<u32>,
+        trip_wm_gen_zero_on_second_get: Cell<bool>,
     }
 
     impl TestRt {
@@ -3339,6 +3396,8 @@ mod tests {
                 linear_memory_high_water_bytes: Cell::new(None),
                 fos: RefCell::new(BTreeMap::new()),
                 trip_linear_memory_on_get: Cell::new(None),
+                watermark_gets: Cell::new(0),
+                trip_wm_gen_zero_on_second_get: Cell::new(false),
             }
         }
     }
@@ -3381,6 +3440,25 @@ mod tests {
             None
         }
         fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+            if key == WATERMARK_KEY {
+                let count = self.watermark_gets.get() + 1;
+                self.watermark_gets.set(count);
+                if count == 2 && self.trip_wm_gen_zero_on_second_get.get() {
+                    self.linear_memory_high_water_bytes
+                        .set(Some(LINEAR_MEMORY_STOP_BYTES));
+                    return Ok(Some(crate::admin::Record {
+                        generation: "1".into(),
+                        value: serde_json::json!({
+                            "catalog": {
+                                "version": super::super::catalog::VERSION,
+                                "generation": 0,
+                                "compaction_due": true,
+                                "next_compaction_check": 0u64,
+                            }
+                        }),
+                    }));
+                }
+            }
             Ok(self
                 .kv
                 .borrow()
@@ -3783,6 +3861,120 @@ mod tests {
             rt.now.get() + REQUEST_MIN_AGE_S
         );
         assert_eq!(rt.cas_calls.get(), 3);
+    }
+
+    #[test]
+    fn request_compact_skips_watermark_reread_when_catalog_generation_is_none() {
+        let rt = TestRt::new(1_700_000_000);
+        rt.trip_wm_gen_zero_on_second_get.set(true);
+        let svc = test_service();
+        let wm_value = serde_json::json!({
+            "catalog": {
+                "version": super::super::catalog::VERSION,
+                "generation": 1,
+                "compaction_due": true,
+                "next_compaction_check": 0u64,
+            }
+        });
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value.clone()));
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            Dataset::Request.state_key().into(),
+            (1, serde_json::to_value(&state).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert!(report.more_pending);
+        assert_eq!(report.next_check_at, None);
+        assert_eq!(
+            rt.watermark_gets.get(),
+            2,
+            "must not re-read WATERMARK_KEY at end of pass when catalog_generation is None"
+        );
+        assert_eq!(rt.kv.borrow()[WATERMARK_KEY], (1, wm_value));
+    }
+
+    #[test]
+    fn idle_request_compact_sets_bounded_next_check_at_and_respects_queue_grace() {
+        let now = 1_700_000_000u64;
+        let rt = TestRt::new(now);
+        let svc = test_service();
+        let wm_value = serde_json::json!({
+            "catalog": {
+                "version": super::super::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": now - 60,
+            }
+        });
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value));
+        let empty_state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            Dataset::Request.state_key().into(),
+            (1, serde_json::to_value(&empty_state).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert_eq!(report.next_check_at, Some(now + REQUEST_IDLE_CHECK_S));
+        assert_eq!(
+            rt.kv.borrow()[Dataset::Request.state_key()].1["next_check"],
+            now + REQUEST_IDLE_CHECK_S
+        );
+
+        let queued_at = now - 400;
+        let queued_state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            queue: vec![Queued {
+                compact: "processed/request/compact=a.parquet".into(),
+                keys: vec!["processed/request/window=a.parquet".into()],
+                at: queued_at,
+                ..Queued::default()
+            }],
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            Dataset::Request.state_key().into(),
+            (1, serde_json::to_value(&queued_state).unwrap()),
+        );
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert_eq!(report.next_check_at, Some(queued_at + DELETE_GRACE_S));
+        assert_eq!(
+            rt.kv.borrow()[Dataset::Request.state_key()].1["next_check"],
+            queued_at + DELETE_GRACE_S
+        );
     }
 
     #[test]

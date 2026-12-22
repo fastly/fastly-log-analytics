@@ -729,6 +729,9 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                                                 keys.extend(
                                                     page2.objects.into_iter().map(|o| o.key),
                                                 );
+                                                if page2.next_token.is_some() {
+                                                    cacheable = false;
+                                                }
                                             }
                                             Err(_) => cacheable = false,
                                         }
@@ -1084,7 +1087,18 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
     if reset::fencing(tick.service) || !store.within_wall() {
         return outcome;
     }
-    let (rum_due, rum_verified, rum_next_check) = rum_compact_due(&store);
+    let rum_enabled = tick.service.rum.enabled
+        && tick.service.compaction.target_bytes().is_some()
+        && tick.service.data_reset.is_none();
+    let rum_cache_key = rum_enabled.then(|| rum_compact_check_cache_key(tick.service));
+    let rum_deferred = rum_cache_key
+        .as_deref()
+        .is_some_and(|key| rum_compact_check_deferred(runtime, key, runtime.now()));
+    let (mut rum_due, mut rum_verified, mut rum_next_check) = if rum_deferred {
+        (Vec::new(), false, None)
+    } else {
+        rum_compact_due(&store)
+    };
     let reserve = if rum_due.is_empty() {
         Duration::ZERO
     } else {
@@ -1099,11 +1113,30 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         &mut req_next_check,
         reserve,
     );
+    let req_backlog = row
+        .as_ref()
+        .is_some_and(|r| r.backlog && r.outcome != "error");
+    if rum_deferred && !req_backlog {
+        (rum_due, rum_verified, rum_next_check) = rum_compact_due(&store);
+    }
     outcome.idle.rum_compact = rum_due.is_empty();
     let rum_row = (!rum_due.is_empty() && store.within_wall())
         .then(|| rum_compact_stage(&store, &buffer, tick.run_id, &mut outcome, &rum_due))
         .flatten();
     outcome.idle.rum_compact &= rum_verified;
+    if let Some(key) = rum_cache_key.as_deref() {
+        if !rum_deferred && req_backlog && rum_due.is_empty() && rum_verified {
+            let now = runtime.now();
+            let until = rum_next_check
+                .unwrap_or_else(|| now.saturating_add(super::schedule::COMPACT_INTERVAL_S))
+                .min(now.saturating_add(super::schedule::COMPACT_INTERVAL_S));
+            if until > now {
+                store_rum_compact_check_defer(runtime, key, until, now);
+            }
+        } else if rum_deferred && !req_backlog {
+            store_rum_compact_check_defer(runtime, key, 0, runtime.now());
+        }
+    }
     for row in row.iter().chain(&rum_row) {
         outcome.compact_pending |= row.backlog && row.outcome != "error";
         if row.outcome != "idle" {
@@ -1137,7 +1170,7 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         .flatten()
         .filter(|at| *at > now)
         .min()
-        .map(|at| at.min(now.saturating_add(1_800)));
+        .map(|at| at.min(now.saturating_add(compaction::REQUEST_IDLE_CHECK_S)));
     }
     if let Some(error) = telemetry::flush_request_buffer(runtime, &buffer).outbox_error {
         runtime.admin_event(json!({"event": "log.outbox_error", "error": error}));
@@ -1434,7 +1467,58 @@ fn request_compact_stage<R: Runtime>(
         None,
         turn,
     );
+    if outcome.idle.request_compact {
+        let now = runtime.now();
+        *req_next_check = if !catalog.compaction_due {
+            chain
+                .next_check_at
+                .map(|at| at.min(now.saturating_add(compaction::REQUEST_IDLE_CHECK_S)))
+                .or_else(|| Some(now.saturating_add(compaction::REQUEST_IDLE_CHECK_S)))
+                .filter(|at| *at > now)
+        } else {
+            Some(now.saturating_add(compaction::REQUEST_MIN_AGE_S))
+        };
+    }
     chain.finish(runtime)
+}
+
+const RUM_COMPACT_CHECK_CACHE_RESERVE: u32 = 4;
+
+fn rum_compact_check_cache_key(service: &Service) -> String {
+    format!(
+        "fla-rum-compact-check:v1:{}:{}:{}:{}",
+        transport::encode(&service.service_id),
+        transport::encode(&service.fos_region),
+        transport::encode(&service.fos_bucket),
+        transport::encode(&service.fos_prefix),
+    )
+}
+
+fn rum_compact_check_deferred(runtime: &impl Runtime, key: &str, now: u64) -> bool {
+    if crate::shell::cache_ops_remaining(runtime) <= RUM_COMPACT_CHECK_CACHE_RESERVE {
+        return false;
+    }
+    let Ok(Some((body, _))) = runtime.core_cache_lookup(key) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|value| value["next_check_at"].as_u64())
+        .is_some_and(|until| until > now)
+}
+
+fn store_rum_compact_check_defer(runtime: &impl Runtime, key: &str, until: u64, now: u64) {
+    if crate::shell::cache_ops_remaining(runtime) <= RUM_COMPACT_CHECK_CACHE_RESERVE {
+        return;
+    }
+    let ttl = Duration::from_secs(until.saturating_sub(now).max(1));
+    let _ = runtime.core_cache_put(
+        key,
+        &[],
+        ttl,
+        json!({"next_check_at": until}).to_string().into_bytes(),
+        Vec::new(),
+    );
 }
 
 /// The RUM tables whose compaction state asks for a pass, when the service compacts and RUM is
@@ -1549,6 +1633,7 @@ struct PassChain {
     lease_generation: Option<String>,
     errors: Vec<String>,
     failed: u64,
+    next_check_at: Option<u64>,
 }
 
 impl PassChain {
@@ -1573,6 +1658,7 @@ impl PassChain {
             lease_generation: None,
             errors: Vec::new(),
             failed: 0,
+            next_check_at: None,
         }
     }
 
@@ -1669,6 +1755,7 @@ impl PassChain {
                 && report.failed == 0
                 && report.compacts == 0
                 && report.deleted == 0;
+            self.next_check_at = idle.then_some(report.next_check_at).flatten();
             for file in &report.created_files {
                 write_log(
                     runtime,
@@ -3141,5 +3228,457 @@ mod tests {
             TRAFFIC_ROWS_CLOSED_TTL
         );
         assert_eq!(traffic_rows_surrogate("svc1"), "fla-traffic-rows-svc1");
+    }
+
+    #[test]
+    fn logged_traffic_does_not_cache_truncated_second_page() {
+        struct TrafficRt {
+            base: TestRt,
+            truncate_page2: std::cell::Cell<bool>,
+            cache_puts: std::cell::Cell<u32>,
+        }
+        impl crate::setup::SetupStores for TrafficRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for TrafficRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok(Some(format!("test-{name}")))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.base.admin_get(k)
+            }
+            fn logged_traffic(&self, _: &str, _: u64, to: u64) -> Result<Value, String> {
+                Ok(json!({
+                    "days": [{"day": to - 86_400, "requests": 100, "edge_requests": 100}]
+                }))
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                let xml = if request.query.contains("continuation-token=tok1") {
+                    if self.truncate_page2.get() {
+                        "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok2</NextContinuationToken></ListBucketResult>"
+                    } else {
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                    }
+                } else {
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken></ListBucketResult>"
+                };
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: xml.as_bytes().to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn core_cache_lookup(
+                &self,
+                _: &str,
+            ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError>
+            {
+                Ok(None)
+            }
+            fn core_cache_replace(
+                &self,
+                _: &str,
+                _: &[&str],
+                _: Duration,
+                _: &dyn Fn(Option<crate::shell::CoreCacheEntry>) -> crate::shell::CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                Ok(())
+            }
+        }
+        let rt = TrafficRt {
+            base: TestRt::default(),
+            truncate_page2: std::cell::Cell::new(true),
+            cache_puts: std::cell::Cell::new(0),
+        };
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert("admin:install".into(), json!({"service_id": "svc1"}));
+        rt.base.kv.borrow_mut().insert(
+            "svc:svc1".into(),
+            json!({
+                "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+                "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+                "log_period": 60, "sample_rate": 100, "edge_only": false, "custom_condition": "",
+                "fos_bucket": "bucket-a", "fos_prefix": "", "fos_region": "us-east-1",
+                "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+                "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+                "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+                "last_reconcile": null, "pending_job_id": null, "rum": {"enabled": false}
+            }),
+        );
+        let truncated = logged_traffic(&rt);
+        assert_eq!(truncated.response.status, 200);
+        assert_eq!(
+            rt.cache_puts.get(),
+            0,
+            "truncated >2000-key day must not be cached"
+        );
+
+        rt.truncate_page2.set(false);
+        let complete = logged_traffic(&rt);
+        assert_eq!(complete.response.status, 200);
+        assert_eq!(
+            rt.cache_puts.get(),
+            1,
+            "complete 2-page day must still be cached"
+        );
+    }
+
+    #[test]
+    fn request_compact_stage_mirrors_idle_backoff_when_compaction_due_is_false() {
+        struct CompactRt {
+            base: TestRt,
+            worker_reply: RefCell<Value>,
+        }
+        impl crate::setup::SetupStores for CompactRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for CompactRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.base.admin_get(k)
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(self.worker_reply.borrow().clone())]
+            }
+        }
+        let now = 1_700_000_000u64;
+        let idle_reply = |next_check_at: Option<u64>| {
+            let mut report = json!({
+                "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                "deleted": 0, "failed": 0, "more_pending": false, "errors": [],
+            });
+            if let Some(at) = next_check_at {
+                report["next_check_at"] = json!(at);
+            }
+            json!({"status": "ok", "vcpu_ms": 10, "report": report})
+        };
+        let rt = CompactRt {
+            base: TestRt::default(),
+            worker_reply: RefCell::new(idle_reply(Some(now + compaction::REQUEST_IDLE_CHECK_S))),
+        };
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let tick = TickContext {
+            service: &service,
+            access_key: "ak",
+            secret_key: "sk",
+            run_id: "r1",
+            tick_id: "t1",
+            trigger: "clock",
+            actor: "system",
+            bucket: 0,
+            started: Instant::now(),
+        };
+        let wm_idle = json!({
+            "catalog": {
+                "version": crate::ingest::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": now - 10,
+            }
+        });
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert(crate::ingest::WATERMARK_KEY.into(), wm_idle.clone());
+        let outcome = compact_execution(&rt, &tick);
+        assert!(outcome.idle.request_compact);
+        assert_eq!(
+            outcome.next_check_at,
+            Some(now + compaction::REQUEST_IDLE_CHECK_S)
+        );
+        assert_eq!(rt.base.kv.borrow()[crate::ingest::WATERMARK_KEY], wm_idle);
+
+        *rt.worker_reply.borrow_mut() = idle_reply(Some(now + 45));
+        assert_eq!(compact_execution(&rt, &tick).next_check_at, Some(now + 45));
+
+        *rt.worker_reply.borrow_mut() = idle_reply(Some(now));
+        assert_eq!(compact_execution(&rt, &tick).next_check_at, None);
+
+        *rt.worker_reply.borrow_mut() = idle_reply(None);
+        assert_eq!(
+            compact_execution(&rt, &tick).next_check_at,
+            Some(now + compaction::REQUEST_IDLE_CHECK_S)
+        );
+
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({
+                "catalog": {
+                    "version": crate::ingest::catalog::VERSION,
+                    "generation": 0,
+                    "compaction_due": true,
+                    "next_compaction_check": 0,
+                }
+            }),
+        );
+        *rt.worker_reply.borrow_mut() = idle_reply(Some(now + compaction::REQUEST_IDLE_CHECK_S));
+        assert_eq!(
+            compact_execution(&rt, &tick).next_check_at,
+            Some(now + compaction::REQUEST_MIN_AGE_S)
+        );
+    }
+
+    #[test]
+    fn compact_execution_skips_rum_due_during_active_request_backlog_and_rechecks_after_60s() {
+        struct DeferRt {
+            base: TestRt,
+            kv_reads: RefCell<Vec<String>>,
+            cache: RefCell<BTreeMap<String, crate::shell::CoreCacheEntry>>,
+            more_pending: std::cell::Cell<bool>,
+        }
+        impl crate::setup::SetupStores for DeferRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for DeferRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.kv_reads.borrow_mut().push(k.to_owned());
+                self.base.admin_get(k)
+            }
+            fn core_cache_lookup(
+                &self,
+                k: &str,
+            ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError>
+            {
+                Ok(self.cache.borrow().get(k).cloned())
+            }
+            fn core_cache_replace(
+                &self,
+                k: &str,
+                _: &[&str],
+                _: Duration,
+                update: &dyn Fn(
+                    Option<crate::shell::CoreCacheEntry>,
+                ) -> crate::shell::CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                let prev = self.cache.borrow().get(k).cloned();
+                self.cache.borrow_mut().insert(k.to_owned(), update(prev));
+                Ok(())
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "report": {
+                        "compacts": 1, "sources": 2, "rows": 10, "bytes_written": 100,
+                        "deleted": 0, "failed": 0, "more_pending": self.more_pending.get(),
+                        "errors": [],
+                    }
+                }))]
+            }
+        }
+        let now = 1_700_000_000u64;
+        let rt = DeferRt {
+            base: TestRt::default(),
+            kv_reads: RefCell::new(Vec::new()),
+            cache: RefCell::new(BTreeMap::new()),
+            more_pending: std::cell::Cell::new(true),
+        };
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({
+                "catalog": {
+                    "version": crate::ingest::catalog::VERSION,
+                    "generation": 0,
+                    "compaction_due": true,
+                    "next_compaction_check": 0,
+                }
+            }),
+        );
+        for key in compaction::RUM_STATE_KEYS {
+            rt.base.kv.borrow_mut().insert(
+                key.into(),
+                json!({
+                    "rum_scanned": true,
+                    "next_check": now + 300,
+                    "lease_until": 0,
+                }),
+            );
+        }
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": true, "endpoint_name": "rum", "log_period": 60}
+        }))
+        .unwrap();
+        let tick = TickContext {
+            service: &service,
+            access_key: "ak",
+            secret_key: "sk",
+            run_id: "r1",
+            tick_id: "t1",
+            trigger: "clock",
+            actor: "system",
+            bucket: 0,
+            started: Instant::now(),
+        };
+        let rum_reads = |rt: &DeferRt| {
+            let rum_wm = crate::ingest::watermark_key(crate::ingest::rum::STREAM);
+            rt.kv_reads
+                .borrow()
+                .iter()
+                .filter(|k| {
+                    k.as_str() == rum_wm || compaction::RUM_STATE_KEYS.contains(&k.as_str())
+                })
+                .count()
+        };
+
+        let first = compact_execution(&rt, &tick);
+        assert!(first.compact_pending);
+        assert_eq!(rum_reads(&rt), 3);
+
+        rt.base.elapsed.set(2);
+        rt.kv_reads.borrow_mut().clear();
+        let second = compact_execution(&rt, &tick);
+        assert!(second.compact_pending);
+        assert_eq!(rum_reads(&rt), 0);
+
+        rt.base.elapsed.set(super::schedule::COMPACT_INTERVAL_S);
+        rt.kv_reads.borrow_mut().clear();
+        let third = compact_execution(&rt, &tick);
+        assert!(third.compact_pending);
+        assert_eq!(rum_reads(&rt), 3);
+
+        rt.base.elapsed.set(super::schedule::COMPACT_INTERVAL_S + 2);
+        rt.more_pending.set(false);
+        rt.kv_reads.borrow_mut().clear();
+        let fourth = compact_execution(&rt, &tick);
+        assert!(!fourth.compact_pending);
+        assert!(fourth.idle.rum_compact);
+        assert_eq!(rum_reads(&rt), 3);
+
+        rt.kv_reads.borrow_mut().clear();
+        let fifth = compact_execution(&rt, &tick);
+        assert!(!fifth.compact_pending);
+        assert_eq!(
+            rum_reads(&rt),
+            3,
+            "cleared defer must re-enable immediate rum_compact_due checks"
+        );
     }
 }
