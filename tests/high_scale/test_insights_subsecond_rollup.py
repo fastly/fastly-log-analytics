@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -649,6 +650,187 @@ def test_meta_wait_and_hour_history_cache_reuse_and_delete_invalidation(
     assert len(seen_history_sqls) == 5
     third_sql = seen_history_sqls[-1]
     assert "event_timestamp >= {baseline_start:DateTime64(3)}" in third_sql
+
+
+_BOUND = r"(\{\w+:DateTime64\(3\)\}|toDateTime\(\d+, 'UTC'\))"
+
+
+class _HourlyService:
+    """A service with ``rows[hour]`` requests, which notes the spans of request rows each evaluation reads."""
+
+    def __init__(self, now: datetime, hours: int) -> None:
+        self.now = now
+        last = int(now.timestamp()) // 3600 * 3600
+        self.rows = {last - 3600 * n: 20 for n in range(hours + 1)}
+        self.totals_fail = False
+        self.read: list[tuple[int, int]] = []
+        self.service = HighScaleService(
+            service_id="svc-finished-hours",
+            client=_FakeClickHouseClient(self._answer),
+            cursor_secret=b"test-hour-cache-secret-32-bytes!",
+            request_watermark=lambda: now,
+        )
+
+    def _answer(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:hour_requests */" in sql:
+            if self.totals_fail:
+                raise RuntimeError("hourly totals unavailable")
+            return [{"hour": h, "requests": str(n)} for h, n in self.rows.items()]
+        if "/* insight:fields */" in sql:
+            return [{"fields": ALL_FIELDS}]
+        if "/* insight:history */" not in sql:
+            return []
+
+        def seconds(bound: str) -> int:
+            if number := re.search(r"toDateTime\((\d+)", bound):
+                return int(number[1])
+            value = params[bound[1 : bound.index(":")]]
+            return int((value if isinstance(value, datetime) else datetime.fromisoformat(str(value))).timestamp())
+
+        spans = re.findall(rf"event_timestamp >= {_BOUND} AND event_timestamp < {_BOUND}", sql)
+        self.read = [(seconds(lo), seconds(hi)) for lo, hi in spans]
+        read = [h for h in self.rows if any(lo < h + 3600 and h < hi for lo, hi in self.read)]
+        window = params["window_start"].timestamp()
+        return [
+            {
+                "earliest": datetime.fromtimestamp(min(read), UTC),
+                "has_prior": 1,
+                "window_total": float(sum(self.rows[h] for h in read if h >= window)),
+                "min_sample_prob": 1.0,
+                "captured": ALL_CAPTURED,
+                "window_captured": ALL_CAPTURED,
+                "hour_captured": [ALL_CAPTURED] * len(read),
+                "hours": read,
+                "hour_rows": [self.rows[h] for h in read],
+                "hour_checksums": [str(h * self.rows[h]) for h in read],
+                "hour_earliest": [datetime.fromtimestamp(h, UTC).isoformat() for h in read],
+                "hour_totals": [float(self.rows[h]) for h in read],
+                "hour_min_probs": [1.0] * len(read),
+                "hour_invalid_status": [0] * len(read),
+            }
+        ]
+
+    def evaluate(self, **kwargs: Any) -> dict[str, Any]:
+        """What the evaluation knows of every hour, read now or before."""
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        evaluator._evaluate(
+            self.service, 24.0, 48.0, None, self.now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), **kwargs
+        )
+        ((history,),) = evaluator._INSIGHTS_HISTORY_CACHE.values()
+        keys = ("hours", "hour_rows", "hour_checksums")
+        by_hour = sorted(zip(*(history[key] for key in keys), strict=True))
+        return {"by_hour": by_hour, "window_total": history["window_total"]}
+
+
+@pytest.fixture
+def hourly_service(monkeypatch: pytest.MonkeyPatch) -> _HourlyService:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    return _HourlyService(datetime(2026, 11, 28, 12, 0, tzinfo=UTC), hours=72)
+
+
+def test_finished_hours_are_read_again_only_when_late_logs_changed_them(hourly_service: _HourlyService) -> None:
+    now = int(hourly_service.now.timestamp())
+    day, hour = 86400, 3600
+    first = hourly_service.evaluate(bypass_history_cache=True)
+    assert hourly_service.read == [(now - 3 * day, now)]
+
+    invalidate_service_cache("svc-finished-hours", scope="ingest")
+    hourly_service.now += timedelta(minutes=30)
+    hourly_service.rows[now] = 7
+    late = now - 30 * hour
+    hourly_service.rows[late] += 5
+    reused = hourly_service.evaluate()
+    # The two hours the baseline and the window now start in the middle of, the late one, and the hour under way.
+    assert hourly_service.read == [
+        (now - 3 * day + 1800, now - 3 * day + hour),
+        (late, late + hour),
+        (now - day, now - day + hour),
+        (now, now + 1800),
+    ]
+    assert reused == hourly_service.evaluate(bypass_history_cache=True) != first
+    assert hourly_service.read == [(now - 3 * day + 1800, now + 1800)]
+
+    invalidate_service_cache("svc-finished-hours")
+    hourly_service.evaluate()
+    assert hourly_service.read == [(now - 3 * day + 1800, now + 1800)]
+
+
+def test_finished_hours_are_not_trusted_without_their_totals(hourly_service: _HourlyService) -> None:
+    now = int(hourly_service.now.timestamp())
+    hourly_service.evaluate()
+    hourly_service.totals_fail = True
+    hourly_service.evaluate()
+    assert hourly_service.read == [(now - 3 * 86400, now)]
+    hourly_service.totals_fail = False
+    hourly_service.evaluate()
+    assert hourly_service.read == [(now - 3 * 86400, now)]
+
+
+def test_a_late_batch_reaches_its_finished_hour_in_clickhouse(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    end = datetime(2025, 1, 9, 12, 30, tzinfo=UTC)
+
+    def batch(number: int, *ages: int) -> str:
+        fx = _Fixture()
+        fx.seed = "" if number > 1 else fx.seed
+        sent = {"batch_id": str(uuid.UUID(int=number)), "publication_state": "visible"}
+        times = [end - timedelta(hours=age) for age in ages]
+        fx.insert("request_facts", "request", [{**fx.request(at, status=200), **sent} for at in times])
+        total = {"service_id": SERVICE, "dimension": "cache", "value": "HIT", "request_count": 1, **sent}
+        fx.insert(
+            "request_aggregates", "request_aggregate", [{**total, "bucket_start": at.isoformat()} for at in times]
+        )
+        return fx.seed
+
+    def rows_by_hour(**kwargs: Any) -> dict[int, tuple[int, str]]:
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        fields = frozenset({"timestamp", "url", "status"})
+        evaluator._evaluate(service, 6, 6, None, end.isoformat(), False, "", {}, fields, max_workers=1, **kwargs)
+        ((history,),) = evaluator._INSIGHTS_HISTORY_CACHE.values()
+        rows = zip(history["hour_rows"], map(str, history["hour_checksums"]), strict=True)
+        return dict(zip(map(int, history["hours"]), rows, strict=True))
+
+    late = int((end - timedelta(hours=5)).timestamp()) // 3600 * 3600
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(batch(1, 1, 4, 5, 9))
+        service = make_ch_test_service(EmbeddedInsightClient(db), SERVICE, b"")
+        first = rows_by_hour()
+        kept = {key[-1]: entry["requests"] for key, entry in evaluator._INSIGHTS_HOUR_HISTORY_CACHE.items()}
+        assert first[late][0] == kept[late] == 1 and kept[late + 2 * 3600] == 0
+
+        db.query(batch(2, 5))
+        reused = rows_by_hour()
+        assert reused[late][0] == 2
+        assert reused == rows_by_hour(bypass_history_cache=True)
+
+
+@pytest.mark.parametrize("keep_hours", [False, True])
+def test_a_scheduled_refresh_keeps_finished_hours_and_a_persons_does_not(
+    monkeypatch: pytest.MonkeyPatch, hourly_service: _HourlyService, keep_hours: bool
+) -> None:
+    bypassed = []
+
+    def evaluate(*_args: Any, bypass_history_cache: bool, **_kwargs: Any) -> tuple[dict[str, Any], bool]:
+        bypassed.append(bypass_history_cache)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(evaluator, "_evaluate", evaluate)
+    request = SimpleNamespace(window_size_hrs=24.0, baseline_hours=168.0)
+    with pytest.raises(RuntimeError, match="stop here"):
+        evaluator.insights_endpoint(
+            hourly_service.service, request, None, None, force_refresh=True, keep_finished_hours=keep_hours
+        )
+    assert bypassed == [not keep_hours]
 
 
 @pytest.mark.parametrize("layer", ["history", "admin", "analyst"])

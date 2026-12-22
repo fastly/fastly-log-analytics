@@ -124,6 +124,7 @@ def test_success_admin_only_logs_and_records(monkeypatch, stub_source, stub_cron
     assert args[1].window_size_hrs == 24.0
     assert args[1].baseline_hours == 168.0
     assert kwargs["force_refresh"] is True
+    assert kwargs["keep_finished_hours"] is True
     assert kwargs.get("clamp_cache_key") is None
 
     stub_cron_run["log"].assert_called_once()
@@ -174,6 +175,7 @@ def test_warms_analyst_shapes_when_sharing_active(monkeypatch, stub_source, stub
     assert len(analyst_calls) == 2
     for c in analyst_calls:
         assert c.kwargs["force_refresh"] is True
+        assert c.kwargs["keep_finished_hours"] is True
         assert c.args[2] is not None and c.args[3] is not None
     keys = {c.kwargs["clamp_cache_key"] for c in analyst_calls}
     assert keys == {"||24", "||168"}
@@ -993,7 +995,7 @@ def test_contract_cache_warming_and_reuse_across_subsequent_dashboard_queries(mo
         "window_total_requests": 0,
     }
 
-    def fake_hs_insights(svc, req, clamp_start, clamp_end, mask_ips=False, clamp_cache_key=None, force_refresh=False):
+    def fake_hs_insights(svc, req, clamp_start, clamp_end, mask_ips, *, force_refresh, **_kwargs):
         if force_refresh:
             _INSIGHTS_CACHE[cache_key] = prewarmed_payload
         return prewarmed_payload

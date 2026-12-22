@@ -181,6 +181,7 @@ def _run_insights_prewarmer(service_id: str) -> None:
             False,
             clamp_cache_key=None,
             force_refresh=True,
+            keep_finished_hours=True,
         )
         analyst_warmed = 0
         stopped_for: str | None = None
@@ -215,6 +216,7 @@ def _run_insights_prewarmer(service_id: str) -> None:
                     mask,
                     clamp_cache_key=ck,
                     force_refresh=True,
+                    keep_finished_hours=True,
                 )
                 analyst_warmed += 1
         duration = run.elapsed()

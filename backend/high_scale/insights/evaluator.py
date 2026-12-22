@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -33,6 +33,7 @@ from backend.high_scale._common import (
     visible_fact_clauses,
 )
 from backend.high_scale._common import format_iso_utc_or_empty as _iso_or_empty
+from backend.high_scale.aggregate_query import hourly_rollup_params, hourly_rollup_sql
 from backend.high_scale.capture import captured_fields
 from backend.models.analytics import CacheCollapseDetailResponse, InsightsResponse
 from backend.repositories.insights import InsightDefinition, registry  # noqa: F401  (registers the detections)
@@ -96,7 +97,8 @@ _INSIGHTS_TELEMETRY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_se
 # Results with error cards are kept briefly so retries and prewarms reuse the cards that did succeed.
 _INSIGHTS_PARTIAL_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=60)
 _INSIGHTS_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60)
-_INSIGHTS_HOUR_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=3600)
+# Finished hours of request rows, each with its request total: a different total means logs arrived late for it.
+_INSIGHTS_HOUR_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=24 * 3600)
 _INSIGHTS_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=900)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_CACHE", _INSIGHTS_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_TELEMETRY_CACHE", _INSIGHTS_TELEMETRY_CACHE)
@@ -106,16 +108,23 @@ _CacheRegistry.register("high_scale.insights._INSIGHTS_HOUR_HISTORY_CACHE", _INS
 _CacheRegistry.register("high_scale.insights._INSIGHTS_COVERAGE_CACHE", _INSIGHTS_COVERAGE_CACHE)
 
 
+def _clear_service(service_id: str, *caches: BoundedTTLCache) -> int:
+    return sum(
+        int(cache.delete(key)) for cache in caches for key in cache.keys() if not service_id or key[0] == service_id
+    )
+
+
 def _invalidate_history(service_id: str) -> int:
-    cleared = 0
-    for cache in (_INSIGHTS_HISTORY_CACHE, _INSIGHTS_HOUR_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE):
-        for key in cache.keys():
-            if not service_id or key[0] == service_id:
-                cleared += int(cache.delete(key))
-    return cleared
+    return _clear_service(service_id, _INSIGHTS_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE)
+
+
+def _invalidate_finished_hours(service_id: str) -> int:
+    return _clear_service(service_id, _INSIGHTS_HOUR_HISTORY_CACHE)
 
 
 register_service_cache_invalidator(_invalidate_history)
+# New logs arrive every few seconds; the hour they belong to is told by its request total.
+register_service_cache_invalidator(_invalidate_finished_hours, on_ingest=False)
 # One evaluation scans the whole baseline once per detection (minutes on a busy service), so page requests
 # never run it themselves: they get the last result at once while a single background evaluation per
 # request shape refreshes it, and a cold shape answers with pending cards after a short wait.
@@ -195,6 +204,33 @@ def _rollup_spans(
         if span := covered_span(baseline_start, window_start, raw, hour_totals(rows)):
             spans[shape] = span
     return spans
+
+
+def _requests_by_hour(
+    service: HighScaleService,
+    start: datetime,
+    end: datetime,
+    execute: Callable[[str, dict[str, Any]], list[dict[str, Any]]],
+) -> dict[int, int] | None:
+    """Published requests in each hour of [start, end), or None if they can't be read.
+
+    Read this before the request rows. A batch's rows are published before its totals, so one published in between
+    only makes its hour look changed next time, never unchanged.
+    """
+    try:
+        totals_sql = hourly_rollup_sql(
+            service.client,
+            service.service_id,
+            select="toUInt32(toUnixTimestamp(bucket_start)) AS hour, sum(request_count) AS requests",
+            where="dimension='cache'",
+            group_by="bucket_start",
+        )
+        params = {"service_id": service.service_id, **hourly_rollup_params(start, end)}
+        rows = execute(f"/* insight:hour_requests */ {totals_sql}", params)
+    except Exception as exc:
+        logger.warning("insights hourly request totals unavailable for %s: %s", service.service_id, exc)
+        return None
+    return {int(row["hour"]): int(row["requests"]) for row in rows}
 
 
 def _evaluate(
@@ -279,22 +315,25 @@ def _evaluate(
     b_ts = int(baseline_start.timestamp())
     w_ts = int(window_start.timestamp())
     e_ts = int(now.timestamp())
-    cutoff_ts = min(e_ts, int((now - timedelta(hours=2)).timestamp()))
     first_full_h = ((b_ts + 3599 + bool(baseline_start.microsecond)) // 3600) * 3600
-    last_full_h_end = (cutoff_ts // 3600) * 3600
+    last_full_h_end = (e_ts // 3600) * 3600
     w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 or window_start.microsecond else None
     cached_hour_entries: dict[int, dict[str, Any]] = {}
     missing_completed_hours: set[int] = set()
+    hour_requests: dict[int, int] | None = None
     if use_rollup and first_full_h < last_full_h_end:
+        hour_requests = _requests_by_hour(
+            service, datetime.fromtimestamp(first_full_h, UTC), datetime.fromtimestamp(last_full_h_end, UTC), _exec
+        )
         for h in range(first_full_h, last_full_h_end, 3600):
             if h == w_split_h:
                 continue
             cached_h = (
                 None
-                if bypass_history_cache
+                if bypass_history_cache or hour_requests is None
                 else _INSIGHTS_HOUR_HISTORY_CACHE.get((service.service_id, client_tok, del_gen, h))
             )
-            if cached_h is not None:
+            if cached_h is not None and cached_h["requests"] == (hour_requests or {}).get(h, 0):
                 cached_hour_entries[h] = cached_h
             else:
                 missing_completed_hours.add(h)
@@ -440,9 +479,10 @@ def _evaluate(
                 "captured": int(raw_captured[idx] or 0) if idx < len(raw_captured) else 0,
                 "insight_mask": int(raw_masks[idx] or 0) if idx < len(raw_masks) else 0,
             }
-        for h in missing_completed_hours:
-            entry = returned_by_h.get(h, {"empty": True})
-            _INSIGHTS_HOUR_HISTORY_CACHE[(service.service_id, client_tok, del_gen, h)] = entry
+        if hour_requests is not None:
+            for h in missing_completed_hours:
+                entry = {**returned_by_h.get(h, {"empty": True}), "requests": hour_requests.get(h, 0)}
+                _INSIGHTS_HOUR_HISTORY_CACHE[(service.service_id, client_tok, del_gen, h)] = entry
         if not cached_hour_entries:
             return rows
         combined_hours: dict[int, tuple[int, Any]] = {
@@ -1380,7 +1420,13 @@ def insights_endpoint(
     mask_ips: bool = False,
     clamp_cache_key: str | None = None,
     force_refresh: bool = False,
+    keep_finished_hours: bool = False,
 ) -> InsightsResponse:
+    """The Insights cards for a window, from the last evaluation or a new one.
+
+    ``force_refresh`` always evaluates again and reads every request row again, unless ``keep_finished_hours``
+    lets it reuse the hours whose request total has not changed.
+    """
     from backend.utils.telemetry import get_queries
 
     window_hours = float(req.window_size_hrs)
@@ -1431,7 +1477,7 @@ def insights_endpoint(
             on_meta,
             max_workers=max_workers,
             query_settings=query_settings,
-            bypass_history_cache=force_refresh,
+            bypass_history_cache=force_refresh and not keep_finished_hours,
         )
 
     def evaluate_bg(on_meta: Callable[[dict[str, Any]], None] | None = None) -> tuple[dict[str, Any], bool]:

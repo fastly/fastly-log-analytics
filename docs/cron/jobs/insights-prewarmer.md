@@ -48,7 +48,7 @@
 2. **Adaptive Parameter Resolution & `cron_run` Lifecycle:**
    - Reads cached extent status via `svcconfig.get_status(src["name"])`, derives `(window_hours, baseline_hours)` with `pick_insights_default`, and enters `cron_run(service_id, "insights_prewarmer", source=src)` to acquire the lease and start progress tracking.
 3. **Admin & Analyst Cache Prewarming:**
-   - Evaluates `insights_endpoint(...)` with `force_refresh=True` to populate the admin cache shape.
+   - Evaluates `insights_endpoint(...)` with `force_refresh=True` to populate the admin cache shape, and `keep_finished_hours=True` so it does not read finished hours again ([how](../../pages/insights.md)).
    - If sharing is live, attempts up to `_MAX_ANALYST_SHAPES = 8` distinct active invite clamps. It may stop early if ingest starts or the active-request politeness gate trips.
 4. **Telemetry & Duration Finalization:**
    - Emits `done` to `cron_progress`, writes `success` to `cron_runs` with warmed shapes/hours, and finalizes duration via `cron_run`.

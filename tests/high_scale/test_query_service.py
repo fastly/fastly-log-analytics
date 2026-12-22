@@ -3834,7 +3834,7 @@ class _GatedInsightsClient(_InsightsClient):
         self._gate_meta = gate_meta
 
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
-        meta = "insight:history" in sql
+        meta = "insight:history" in sql or "insight:hour_requests" in sql
         if self._gate_meta or not meta:
             assert self.gate.wait(10)
         return super().execute(sql, params)
@@ -4143,6 +4143,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
                 and card["items"] == []
             )
     assert {re.search(r"insight:(\w+)", sql).group(1) for sql, _ in client_short.calls} == {
+        "hour_requests",
         "history",
         "batch_beaconing",
         "batch_window_url",
