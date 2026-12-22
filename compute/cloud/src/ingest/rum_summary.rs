@@ -25,6 +25,7 @@ use std::{
 
 pub const VERSION: &str = "1";
 pub const BUCKET_MS: i64 = 300_000;
+const HOUR_MS: i64 = 3_600_000;
 pub const PAGE_K: usize = 500;
 pub const ENV_K: usize = 200;
 pub const ERROR_K: usize = 500;
@@ -262,6 +263,8 @@ fn top_k<K: Ord + Clone, V>(
 #[derive(Default)]
 pub struct BundleAcc {
     metrics: BTreeMap<(i64, String), MetricAgg>,
+    /// Metrics are kept per hour, because a bucket per 5 minutes was too many for the cap.
+    hourly_metrics: bool,
     vitals_totals: BTreeMap<i64, VitalsTotalAgg>,
     beacons: BTreeMap<(i64, String), Hll>,
     pages: BTreeMap<String, PageAgg>,
@@ -341,6 +344,7 @@ impl BundleAcc {
                         let Some(metric) = cell(keys, row) else {
                             continue;
                         };
+                        self.hourly_metrics |= cell(truncated, row) == Some(true);
                         let entry = self
                             .metrics
                             .entry((bucket5, metric.to_owned()))
@@ -445,9 +449,24 @@ impl BundleAcc {
         Ok(())
     }
 
-    /// Trims top-k maps to the schema caps so folding and resuming from a partial give identical
+    /// Trims every map to its schema cap so folding and resuming from a partial give identical
     /// state and bytes.
     pub fn prune(&mut self) {
+        self.hourly_metrics |= self.metrics.len() > MAX_METRIC_ENTRIES;
+        if self.hourly_metrics {
+            // A day of 5-minute buckets is over the cap with two metrics. Hours lose no request.
+            let mut hours = BTreeMap::<(i64, String), MetricAgg>::new();
+            for ((bucket, metric), agg) in std::mem::take(&mut self.metrics) {
+                let hour = hours
+                    .entry((bucket - bucket.rem_euclid(HOUR_MS), metric))
+                    .or_default();
+                hour.count += agg.count;
+                hour.good += agg.good;
+                hour.poor += agg.poor;
+                hour.hist.merge(&agg.hist);
+            }
+            self.metrics = hours;
+        }
         if self.metrics.len() > MAX_METRIC_ENTRIES {
             let mut items: Vec<((i64, String), MetricAgg)> =
                 std::mem::take(&mut self.metrics).into_iter().collect();
@@ -489,22 +508,13 @@ impl BundleAcc {
         }
     }
 
-    /// Encodes the accumulated state as a `rum_summary` Parquet file.
+    /// Encodes the pruned state as a `rum_summary` Parquet file.
     pub fn write(&self) -> Result<Vec<u8>, String> {
         let mut out = Out::new();
 
-        let mut metric_items: Vec<(&(i64, String), &MetricAgg)> = self.metrics.iter().collect();
-        if metric_items.len() > MAX_METRIC_ENTRIES {
-            metric_items.sort_by(|((ba, ma), aa), ((bb, mb), ab)| {
-                metric_rank(*ba, ma, aa).cmp(&metric_rank(*bb, mb, ab))
-            });
-            metric_items.truncate(MAX_METRIC_ENTRIES);
-            metric_items.sort_by_key(|(ka, _)| *ka);
-        }
-
-        for ((bucket5, metric), agg) in metric_items {
+        for ((bucket, metric), agg) in &self.metrics {
             out.kind.append_value("metric");
-            out.bucket.append_value(*bucket5);
+            out.bucket.append_value(*bucket);
             out.key.append_value(metric);
             out.count.append_value(agg.count);
             out.good.append_value(agg.good);
@@ -519,7 +529,9 @@ impl BundleAcc {
             out.min_line.append_null();
             out.min_col.append_null();
             out.last_ts.append_null();
-            out.truncated.append_null();
+            // Tells readers and later merges that `bucket` is an hour.
+            out.truncated
+                .append_option(self.hourly_metrics.then_some(true));
         }
 
         for (bucket5, agg) in &self.vitals_totals {
@@ -898,6 +910,7 @@ pub fn write_summary(
         }
     }
 
+    acc.prune();
     acc.write()
 }
 
@@ -1170,6 +1183,69 @@ mod tests {
         resumed2.fold(w2).unwrap();
         resumed2.prune();
         assert_eq!(resumed2.write().unwrap(), bytes);
+    }
+
+    /// `(bucket, metric) -> (count, whether the bucket is an hour)` of a summary's metric rows.
+    fn metric_rows(bytes: &[u8]) -> BTreeMap<(i64, String), (i64, bool)> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.to_vec()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut rows = BTreeMap::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let kinds = col::<StringArray>(&batch, "kind").unwrap();
+            for row in (0..batch.num_rows()).filter(|&row| kinds.value(row) == "metric") {
+                let bucket = cell(col::<TimestampMillisecondArray>(&batch, "bucket"), row).unwrap();
+                let metric = cell(col::<StringArray>(&batch, "key"), row).unwrap();
+                let count = cell(col::<Int64Array>(&batch, "count"), row).unwrap();
+                let hourly = cell(col::<BooleanArray>(&batch, "truncated"), row) == Some(true);
+                rows.insert((bucket, metric.to_owned()), (count, hourly));
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_day_of_metrics_is_kept_by_hour_instead_of_losing_its_quieter_periods() {
+        let start = 1_800_057_600;
+        let names = [("LCP", 1), ("CLS", 2), ("INP", 3)];
+        let hours: Vec<Vec<u8>> = (0..24)
+            .map(|hour| {
+                let windows: Vec<RecordBatch> = (0..12)
+                    .map(|m| make_many_metrics_batch(start + hour * 3600 + m * 300, &names))
+                    .collect();
+                let bytes = write_summary(&windows.iter().collect::<Vec<_>>(), &[], start).unwrap();
+                let rows = metric_rows(&bytes);
+                assert_eq!(rows.len(), 12 * names.len());
+                assert!(rows.values().all(|(_, hourly)| !hourly));
+                bytes
+            })
+            .collect();
+        let sources: Vec<&[u8]> = hours.iter().map(Vec::as_slice).collect();
+        let day = merge_windows(&sources).unwrap();
+        let expected = (0..24)
+            .flat_map(|hour| {
+                names.map(|(name, count)| {
+                    let bucket = (start + hour * 3600) * 1000;
+                    ((bucket, name.to_owned()), (12 * count as i64, true))
+                })
+            })
+            .collect();
+        assert_eq!(metric_rows(&day), expected);
+
+        // A merge cut short after any hour, before or past the cap, ends in the same bytes.
+        for cut in [3, 20] {
+            let partial = merge_windows(&sources[..cut]).unwrap();
+            let rest: Vec<&[u8]> = std::iter::once(partial.as_slice())
+                .chain(sources[cut..].iter().copied())
+                .collect();
+            assert_eq!(
+                merge_windows(&rest).unwrap(),
+                day,
+                "resumed after {cut} hours"
+            );
+        }
     }
 
     #[test]

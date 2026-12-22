@@ -2896,11 +2896,12 @@ impl Fold for rum_summary::BundleAcc {
         acc.fold(body.to_vec())?;
         Ok(acc)
     }
-    fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+    fn finish(mut self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+        self.prune();
         self.write()
     }
     /// The partial is bundle Parquet that folds by column name.
     fn layout() -> String {
-        "rum:v1".into()
+        "rum:v2".into()
     }
 }

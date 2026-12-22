@@ -4,14 +4,16 @@ import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { fetchManifest, type Manifest, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
+import { projectedReader } from "./dashboard/projected-read";
 import type { queryRollup } from "./dashboard/rollup-query";
 import { mapLimit } from "./dashboard/sources";
-import { fetchLanes } from "./fetch-lanes";
+import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 
 export type RumRollupSource = Parameters<typeof queryRollup>[0];
 import { decodePct, parseEpochMs, roundTo } from "./engine-utils";
 import { parseParquetPartitionWindow } from "./parquet-key";
 import { mergeNullableHistogram, mergeNullableHll, mergeNumberMap } from "./rollup-merge";
+import { RUM_ERROR_COLUMNS, RUM_VITALS_COLUMNS, RumRows } from "./rum-residual";
 import {
   emptyRumAnalytics,
   shapeRumEnvironments,
@@ -21,6 +23,12 @@ import {
 
 const RUM_SUMMARY_VERSION = "1";
 const RUM_FETCH_CONCURRENCY = 16;
+const RESIDUAL_READ_CONCURRENCY = 6;
+/** Largest summed size of raw files to summarize here; past it, the raw scan answers the whole range. */
+const RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
+/** `BUCKET_MS` and `MAX_METRIC_ENTRIES` of `compute/cloud/src/ingest/rum_summary.rs`. */
+const BUCKET_MS = 300_000;
+const MAX_METRIC_ENTRIES = 512;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MAX_PADDED_TREND_BUCKETS = 2000;
@@ -89,10 +97,11 @@ export type RumSummary = {
   errorsCount: number;
   errorsCidHll: Hll | null;
   errorsMsgHll: Hll | null;
-  beaconHlls: Map<string, Hll>;
   sampled: boolean;
   buckets: Map<number, RumBucketAgg>;
   metrics: Map<string, RumMetricAgg>;
+  /** Some 5-minute metrics were dropped to fit the cap; summaries past it now keep metrics per hour instead. */
+  metricsTruncated: boolean;
   pages: Map<string, RumPageAgg>;
   pagesTruncated: boolean;
   envs: {
@@ -184,10 +193,10 @@ export function emptyRumSummary(): RumSummary {
     errorsCount: 0,
     errorsCidHll: null,
     errorsMsgHll: null,
-    beaconHlls: new Map(),
     sampled: false,
     buckets: new Map(),
     metrics: new Map(),
+    metricsTruncated: false,
     pages: new Map(),
     pagesTruncated: false,
     envs: {
@@ -232,12 +241,16 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
   const cidHlls = bin.columns.get("cid_hll");
   const msgHlls = bin.columns.get("msg_hll");
 
+  let metricRows = 0;
+  let hourlyMetrics = false;
   for (let i = 0; i < text.rows; i++) {
     const kind = String(kinds?.[i] ?? "");
     const bucketMs = tsMs(bucketsCol?.[i]);
     switch (kind) {
       case "metric": {
         const name = String(keys?.[i] ?? "");
+        metricRows++;
+        hourlyMetrics ||= truncatedCol?.[i] === true;
         const count = num(counts?.[i]);
         const good = num(goods?.[i]);
         const poor = num(poors?.[i]);
@@ -263,12 +276,9 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
       case "beacon": {
         const cat = String(keys?.[i] ?? "");
         const hll = readHll(cidHlls, i);
-        if (cat && hll) {
-          out.beaconHlls.set(cat, mergeHll(out.beaconHlls.get(cat) ?? null, hll)!);
-          if (bucketMs !== null) {
-            const b = getOrCreateBucket(out.buckets, bucketMs);
-            b.beaconHlls.set(cat, mergeHll(b.beaconHlls.get(cat) ?? null, hll)!);
-          }
+        if (cat && hll && bucketMs !== null) {
+          const b = getOrCreateBucket(out.buckets, bucketMs);
+          b.beaconHlls.set(cat, mergeHll(b.beaconHlls.get(cat) ?? null, hll)!);
         }
         break;
       }
@@ -359,6 +369,7 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
       }
     }
   }
+  out.metricsTruncated = metricRows >= MAX_METRIC_ENTRIES && !hourlyMetrics;
   return out;
 }
 
@@ -370,10 +381,8 @@ export function mergeRumSummaries(parts: readonly RumSummary[]): RumSummary {
     out.errorsCount += part.errorsCount;
     out.errorsCidHll = mergeHll(out.errorsCidHll, part.errorsCidHll);
     out.errorsMsgHll = mergeHll(out.errorsMsgHll, part.errorsMsgHll);
-    for (const [cat, hll] of part.beaconHlls) {
-      out.beaconHlls.set(cat, mergeHll(out.beaconHlls.get(cat) ?? null, hll)!);
-    }
     out.sampled ||= part.sampled;
+    out.metricsTruncated ||= part.metricsTruncated;
     out.pagesTruncated ||= part.pagesTruncated;
     out.envsTruncated ||= part.envsTruncated;
     out.errorsTruncated ||= part.errorsTruncated;
@@ -636,6 +645,7 @@ function intervalsCover(merged: readonly [number, number][], start: number, end:
  * `day_bundle` over `hour_bundle`/`open_bundle`/`summary=`, `hour_bundle` over
  * `open_bundle`/`summary=`, and widest `open_bundle` over its covered prefix of
  * `summary=` files, while keeping trailing `summary=` files after `open_bundle`.
+ * Several `summary=` files can share a window, each holding its own rows.
  */
 export function selectRumSummaryFiles(
   files: readonly ManifestFile[],
@@ -645,7 +655,7 @@ export function selectRumSummaryFiles(
   const days = new Map<string, WindowedFile>();
   const hours = new Map<string, WindowedFile>();
   const opens = new Map<number, WindowedFile>();
-  const windows = new Map<string, WindowedFile>();
+  const windows: WindowedFile[] = [];
 
   for (const file of files) {
     const win = fileWindow(file);
@@ -662,7 +672,7 @@ export function selectRumSummaryFiles(
       const prev = opens.get(start);
       if (!prev || end > prev.end) opens.set(start, entry);
     } else {
-      windows.set(`${start}:${end}`, entry);
+      windows.push(entry);
     }
   }
 
@@ -671,13 +681,57 @@ export function selectRumSummaryFiles(
   const coarse = [...keptDays, ...keptHours];
   const keptOpens = [...opens.values()].filter((o) => !containedInAny(o, coarse));
   const bundles = [...coarse, ...keptOpens];
-  const keptWindows = [...windows.values()].filter((w) => !containedInAny(w, bundles));
+  const keptWindows = windows.filter((w) => !containedInAny(w, bundles));
   return [...bundles, ...keptWindows];
 }
 
 function secondsFromMs(value: number | null): number | null {
   if (value == null || !Number.isFinite(value)) return null;
   return roundTo(value > 20 ? value / 1000 : value, 2);
+}
+
+const PAGEVIEW_METRICS = ["LCP", "CLS", "FCP", "TTFB", "TIME_TO_FIRST_BYTE", "PAGE_LOAD"];
+
+type RumCounts = Record<"beacons" | "pageviews" | "interactions" | "errors" | "views", number>;
+
+/**
+ * The distinct beacons first seen in a 5-minute bucket. A beacon's events are
+ * seconds apart, so it can reach from the bucket before but no further. Adding
+ * these up stays nearly exact, where one sketch of the whole range is off by a
+ * few percent.
+ */
+function countBeacons(bucket: RumBucketAgg, before: RumBucketAgg | undefined): RumCounts {
+  const { beaconHlls, errorsCount, metrics, vitalsCount } = bucket;
+  if (beaconHlls.size > 0) {
+    const count = (category: string) => {
+      const hll = beaconHlls.get(category);
+      const earlier = before?.beaconHlls.get(category);
+      if (!hll || !earlier) return hll?.count();
+      const both = earlier.clone();
+      both.merge(hll);
+      return Math.max(0, both.count() - earlier.count());
+    };
+    const pageviews = count("pageview") ?? 0;
+    const interactions = count("interaction") ?? 0;
+    return {
+      beacons: count("all") ?? 0,
+      pageviews,
+      interactions,
+      errors: count("error") ?? errorsCount,
+      views: count("vitals") ?? pageviews + interactions,
+    };
+  }
+  // A summary written before beacons were counted.
+  let interactions = 0;
+  for (const [name, agg] of metrics) {
+    if (name.startsWith("EVENT_")) interactions += agg.count;
+  }
+  const pageviews = Math.max(
+    bucket.vitalsCidHll?.count() ?? 0,
+    ...PAGEVIEW_METRICS.map((name) => metrics.get(name)?.count ?? 0),
+  ) || Math.max(0, vitalsCount - interactions);
+  const views = pageviews + interactions;
+  return { beacons: views + errorsCount, pageviews, interactions, errors: errorsCount, views };
 }
 
 export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) {
@@ -720,44 +774,17 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
   const fcpVital = shapeCwv("FCP");
   const ttfbVital = shapeCwv("TTFB");
 
-  const hasBeaconHlls = summary.beaconHlls.size > 0;
-  let interactionCount = 0;
-  for (const [name, agg] of summary.metrics) {
-    if (name.startsWith("EVENT_")) interactionCount += agg.count;
-  }
-  const pageviewCount = hasBeaconHlls
-    ? (summary.beaconHlls.get("pageview")?.count() ?? 0)
-    : summary.vitalsCount === 0
-      ? 0
-      : Math.max(
-          summary.vitalsCidHll?.count() ?? 0,
-          summary.metrics.get("LCP")?.count ?? 0,
-          summary.metrics.get("CLS")?.count ?? 0,
-          summary.metrics.get("FCP")?.count ?? 0,
-          summary.metrics.get("TTFB")?.count ?? 0,
-          summary.metrics.get("TIME_TO_FIRST_BYTE")?.count ?? 0,
-          summary.metrics.get("PAGE_LOAD")?.count ?? 0,
-        ) || Math.max(0, summary.vitalsCount - interactionCount);
-  if (hasBeaconHlls) {
-    interactionCount = summary.beaconHlls.get("interaction")?.count() ?? 0;
-  }
-  const errorCount = hasBeaconHlls
-    ? (summary.beaconHlls.get("error")?.count() ?? summary.errorsCount)
-    : summary.errorsCount;
-  const beaconCount = hasBeaconHlls
-    ? (summary.beaconHlls.get("all")?.count() ?? 0)
-    : pageviewCount + interactionCount + errorCount;
-
-  const rolledBuckets = new Map<number, RumBucketAgg>();
+  const noCounts = (): RumCounts => ({ beacons: 0, pageviews: 0, interactions: 0, errors: 0, views: 0 });
+  const totals = noCounts();
+  const rolledBuckets = new Map<number, { counts: RumCounts; metrics: Map<string, RumMetricAgg> }>();
   for (const [bucket5Ms, b] of summary.buckets) {
     const aligned = Math.floor(bucket5Ms / stepMs) * stepMs;
-    const dst = getOrCreateBucket(rolledBuckets, aligned);
-    dst.vitalsCount += b.vitalsCount;
-    dst.vitalsCidHll = mergeHll(dst.vitalsCidHll, b.vitalsCidHll);
-    dst.errorsCount += b.errorsCount;
-    dst.errorsCidHll = mergeHll(dst.errorsCidHll, b.errorsCidHll);
-    for (const [cat, hll] of b.beaconHlls) {
-      dst.beaconHlls.set(cat, mergeHll(dst.beaconHlls.get(cat) ?? null, hll)!);
+    let dst = rolledBuckets.get(aligned);
+    if (!dst) rolledBuckets.set(aligned, (dst = { counts: noCounts(), metrics: new Map() }));
+    const counts = countBeacons(b, summary.buckets.get(bucket5Ms - BUCKET_MS));
+    for (const key of Object.keys(counts) as (keyof RumCounts)[]) {
+      totals[key] += counts[key];
+      dst.counts[key] += counts[key];
     }
     for (const [name, agg] of b.metrics) {
       addMetricAgg(dst.metrics, name, agg.count, agg.good, agg.poor, agg.hist);
@@ -810,38 +837,12 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     fcpSeries.push(secondsFromMs(bFcp));
     ttfbSeries.push(secondsFromMs(bTtfb));
 
-    const bHasBeaconHlls = row.beaconHlls.size > 0;
-    let bInteractions = 0;
-    for (const [name, agg] of row.metrics) {
-      if (name.startsWith("EVENT_")) bInteractions += agg.count;
-    }
-    const bPageviews = bHasBeaconHlls
-      ? (row.beaconHlls.get("pageview")?.count() ?? 0)
-      : row.vitalsCount === 0
-        ? 0
-        : Math.max(
-            row.vitalsCidHll?.count() ?? 0,
-            row.metrics.get("LCP")?.count ?? 0,
-            row.metrics.get("CLS")?.count ?? 0,
-            row.metrics.get("FCP")?.count ?? 0,
-            row.metrics.get("TTFB")?.count ?? 0,
-            row.metrics.get("TIME_TO_FIRST_BYTE")?.count ?? 0,
-            row.metrics.get("PAGE_LOAD")?.count ?? 0,
-          ) || Math.max(0, row.vitalsCount - bInteractions);
-    if (bHasBeaconHlls) {
-      bInteractions = row.beaconHlls.get("interaction")?.count() ?? 0;
-    }
-    const bViews = bHasBeaconHlls
-      ? (row.beaconHlls.get("vitals")?.count() ?? (bPageviews + bInteractions))
-      : bPageviews + bInteractions;
-    const bErrs = bHasBeaconHlls
-      ? (row.beaconHlls.get("error")?.count() ?? row.errorsCount)
-      : row.errorsCount;
-    const denom = bViews + bErrs;
-    errorRateSeries.push(denom > 0 ? roundTo((bErrs * 100) / denom, 2) : null);
-    pageviewSeries.push(bPageviews);
-    interactionSeries.push(bInteractions);
-    errorSeries.push(bErrs);
+    const { pageviews, interactions, errors: errorBeacons, views } = row.counts;
+    const denom = views + errorBeacons;
+    errorRateSeries.push(denom > 0 ? roundTo((errorBeacons * 100) / denom, 2) : null);
+    pageviewSeries.push(pageviews);
+    interactionSeries.push(interactions);
+    errorSeries.push(errorBeacons);
   }
 
   const worst_pages = [...summary.pages.entries()]
@@ -896,8 +897,8 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
   const envRecord = (map: Map<string, number>) => {
     let total = 0;
     for (const count of map.values()) total += count;
-    if (pageviewCount > 0 && total > pageviewCount) {
-      const scale = pageviewCount / total;
+    if (totals.pageviews > 0 && total > totals.pageviews) {
+      const scale = totals.pageviews / total;
       return Object.fromEntries(
         [...map.entries()].map(([k, v]) => [k, v > 0 ? Math.max(1, Math.round(v * scale)) : 0]),
       );
@@ -910,10 +911,10 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     ...(data.no_data ? { message: "Waiting for real-time RUM user events..." } : {}),
     is_mock: false,
     estimated: false,
-    beacon_count: beaconCount,
-    pageview_count: pageviewCount,
-    interaction_count: interactionCount,
-    error_count: errorCount,
+    beacon_count: totals.beacons,
+    pageview_count: totals.pageviews,
+    interaction_count: totals.interactions,
+    error_count: totals.errors,
     vitals: {
       lcp: shapeCwv("LCP"),
       cls: shapeCwv("CLS"),
@@ -949,6 +950,66 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
   };
 }
 
+/**
+ * Splits a range between summaries and the raw files they don't cover, such as
+ * the period a range starts in the middle of. A summary overlapping one of those
+ * files is given up for the raw files it covers, so no row is read twice.
+ */
+function splitRumRange(
+  rawFiles: readonly ManifestFile[],
+  selected: readonly WindowedFile[],
+  fromMs: number,
+  toMs: number,
+): { summaries: readonly WindowedFile[]; residual: ManifestFile[] } | null {
+  const raw: WindowedFile[] = [];
+  for (const file of rawFiles) {
+    const win = fileWindow(file);
+    if (!win) return null;
+    if (Math.max(win[0], fromMs) < Math.min(win[1], toMs)) raw.push({ file, start: win[0], end: win[1] });
+  }
+  let summaries = selected;
+  for (;;) {
+    const covered = mergeIntervals(summaries.map(({ start, end }) => [start, end]));
+    const residual = raw.filter(
+      ({ start, end }) => !intervalsCover(covered, Math.max(start, fromMs), Math.min(end, toMs)),
+    );
+    const kept = summaries.filter((s) => !residual.some((file) => file.start < s.end && file.end > s.start));
+    if (kept.length === summaries.length) return { summaries, residual: residual.map(({ file }) => file) };
+    summaries = kept;
+  }
+}
+
+async function summarizeRawRum(
+  source: RumRollupSource,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  signal?: AbortSignal,
+): Promise<RumSummary> {
+  const out = emptyRumSummary();
+  const rows = new RumRows(out, fromMs, toMs);
+  const project = source.fetchRange
+    ? {
+        errors: projectedReader(source, RUM_ERROR_COLUMNS, signal, { fromMs, toMs }),
+        vitals: projectedReader(source, RUM_VITALS_COLUMNS, signal, { fromMs, toMs }),
+      }
+    : null;
+  await mapLimit([...files], RESIDUAL_READ_CONCURRENCY, async (file) => {
+    const table = file.key.includes("/client_errors/") ? "errors" : "vitals";
+    let bytes: ArrayBuffer;
+    if (project && file.size > 0) {
+      const projected = await project[table](file);
+      if (projected.empty) return;
+      bytes = (await projected.read()).bytes;
+    } else {
+      bytes = (await fetchLanes.run(rawLaneForBytes(file.size), () => source.fetchFile(file.key, signal), signal)).bytes;
+    }
+    signal?.throwIfAborted();
+    await (table === "errors" ? rows.addErrors(bytes) : rows.addVitals(bytes));
+  });
+  return out;
+}
+
 async function loadMergedRumSummary(
   source: RumRollupSource,
   params: RumQueryParams,
@@ -970,40 +1031,49 @@ async function loadMergedRumSummary(
   ]);
   if (!raw.complete || !summaries.complete) return null;
 
-  const selected = selectRumSummaryFiles(summaries.files, fromMs, toMs);
-  if (!selected) return null;
-  const covered = mergeIntervals(selected.map((entry) => [entry.start, entry.end]));
-
-  for (const file of raw.files) {
-    const win = fileWindow(file);
-    if (!win) return null;
-    const clampedStart = Math.max(win[0], fromMs);
-    const clampedEnd = Math.min(win[1], toMs);
-    if (clampedEnd <= clampedStart) continue;
-    if (!intervalsCover(covered, clampedStart, clampedEnd)) return null;
-  }
-
-  if (selected.length === 0) return emptyRumSummary();
-
-  let decoded: (RumSummary | null)[];
-  try {
-    decoded = await mapLimit(selected, RUM_FETCH_CONCURRENCY, async ({ file }) => {
-      params.signal?.throwIfAborted();
-      const { bytes } = await fetchLanes.run("summary", () => {
+  const decoded = new Map<string, Promise<RumSummary | null>>();
+  const decode = ({ file }: WindowedFile) => {
+    let summary = decoded.get(file.key);
+    if (!summary) {
+      summary = fetchLanes.run("summary", () => {
         params.signal?.throwIfAborted();
         return source.fetchFile(file.key, params.signal);
-      });
-      return decodeRumSummary(bytes);
-    });
+      }).then(({ bytes }) => decodeRumSummary(bytes));
+      decoded.set(file.key, summary);
+    }
+    return summary;
+  };
+  const rowsRead = new Set<string>();
+  const rows: Promise<RumSummary>[] = [];
+  const cutShort = new Set<string>();
+  try {
+    for (;;) {
+      const selected = selectRumSummaryFiles(summaries.files.filter((file) => !cutShort.has(file.key)), fromMs, toMs);
+      const plan = selected && splitRumRange(raw.files, selected, fromMs, toMs);
+      if (!plan) return null;
+      if (plan.summaries.length === 0) return plan.residual.length ? null : emptyRumSummary();
+      if (plan.residual.reduce((sum, file) => sum + file.size, 0) > RESIDUAL_MAX_BYTES) return null;
+
+      const unread = plan.residual.filter((file) => !rowsRead.has(file.key));
+      if (unread.length) {
+        for (const file of unread) rowsRead.add(file.key);
+        const read = summarizeRawRum(source, unread, fromMs, toMs, params.signal);
+        read.catch(() => {});
+        rows.push(read);
+      }
+      const parts = await mapLimit([...plan.summaries], RUM_FETCH_CONCURRENCY, decode);
+      if (parts.some((part) => part === null)) return null;
+      // A day has far more 5-minute metrics than fit, so its quieter periods are missing: read that day's rows.
+      const cut = plan.summaries.filter(({ file }, i) => isDayBundleKey(file) && parts[i]!.metricsTruncated);
+      if (!cut.length) return mergeRumSummaries([...(parts as RumSummary[]), ...(await Promise.all(rows))]);
+      for (const { file } of cut) cutShort.add(file.key);
+    }
   } catch (error) {
     params.signal?.throwIfAborted();
     if (!(error instanceof MissingCloudFileError)) throw error;
     console.warn(`fla: RUM summary ${error.key} is listed but missing; reading raw Parquet`);
     return null;
   }
-  if (decoded.some((part) => part === null)) return null;
-
-  return mergeRumSummaries(decoded as RumSummary[]);
 }
 
 export async function queryRumFromRollup(

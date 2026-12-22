@@ -1,6 +1,7 @@
 use arrow_array::{
     builder::{Float64Builder, Int32Builder, StringBuilder, TimestampMillisecondBuilder},
-    Array, BinaryArray, Int64Array, RecordBatch, StringArray,
+    Array, BinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampMillisecondArray,
 };
 use bytes::Bytes;
 use fastly_log_analytics::ingest::{
@@ -621,4 +622,139 @@ fn worst_performing_pages_ranks_pages_and_computes_avg_load_time_and_error_rate(
         *fast_row,
         ("/fast".into(), 4, Some(1), Some(14_600_000), Some(4))
     );
+}
+
+/// Writes `frontend/lib/cloud-engine/__fixtures__/rum-rows/`: raw vitals and errors, and their
+/// summary. `rum-residual.ts` summarizes such rows in the browser and has to match it.
+#[test]
+#[ignore = "regenerates the RUM row fixtures"]
+fn write_rum_row_fixtures() {
+    type Row<'a> = (i64, &'a [(&'a str, &'a str)], &'a [(&'a str, f64)]);
+    fn batch(schema: arrow_schema::SchemaRef, rows: &[Row]) -> RecordBatch {
+        let columns = schema.fields().iter().map(|field| -> Arc<dyn Array> {
+            let name = field.name().as_str();
+            let text = |row: &Row| {
+                let found = row.1.iter().find(|(k, _)| *k == name);
+                found.map(|(_, v)| (*v).to_owned())
+            };
+            let number = |row: &Row| row.2.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+            match field.data_type() {
+                arrow_schema::DataType::Float64 => {
+                    Arc::new(rows.iter().map(number).collect::<Float64Array>())
+                }
+                arrow_schema::DataType::Int32 => Arc::new(
+                    rows.iter()
+                        .map(|row| number(row).map(|v| v as i32))
+                        .collect::<Int32Array>(),
+                ),
+                arrow_schema::DataType::Timestamp(..) => Arc::new(
+                    rows.iter()
+                        .map(|row| Some(row.0))
+                        .collect::<TimestampMillisecondArray>()
+                        .with_timezone("UTC"),
+                ),
+                _ => Arc::new(rows.iter().map(text).collect::<StringArray>()),
+            }
+        });
+        RecordBatch::try_new(schema.clone(), columns.collect()).unwrap()
+    }
+    fn page<'a>(path: &'a str, req_id: &'a str) -> [(&'a str, &'a str); 6] {
+        [
+            ("pathname", path),
+            ("req_id", req_id),
+            ("browser", "Chrome"),
+            ("os", "macOS"),
+            ("device", "Desktop"),
+            ("cid", "visitor-1"),
+        ]
+    }
+    fn named<'a>(fields: [(&'a str, &'a str); 6], metric: &'a str) -> Vec<(&'a str, &'a str)> {
+        let mut all = fields.to_vec();
+        all.push(("metric_name", metric));
+        all
+    }
+    type OwnedRow<'a> = (i64, Vec<(&'a str, &'a str)>, Vec<(&'a str, f64)>);
+    let mut text: Vec<OwnedRow> = Vec::new();
+    // Two page views, the second one's events on both sides of a 5-minute line.
+    for (at, path, req_id) in [(1_000, "/", "view-1"), (298_500, "/shop", "view-2")] {
+        for (i, (metric, value)) in [
+            ("LCP", 2500.0),
+            ("cls", 0.1),
+            ("INP", 200.4),
+            ("fcp", 1800.5),
+            ("TTFB", 799.5),
+            ("page_load", 3210.25),
+            ("event_click", 1.0),
+            ("ttlb", 90.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = BASE_MS + at + i as i64 * 400;
+            text.push((
+                at,
+                named(page(path, req_id), metric),
+                vec![("metric_value", value)],
+            ));
+        }
+    }
+    // Poor values, no value, no request id, and nothing but a time.
+    text.push((
+        BASE_MS + 400_000,
+        named(page("/shop", "view-3"), "LCP"),
+        vec![("metric_value", 4000.1)],
+    ));
+    text.push((
+        BASE_MS + 400_500,
+        named(page("/shop", "view-3"), "INP"),
+        vec![],
+    ));
+    text.push((
+        BASE_MS + 401_500,
+        named(page("", ""), "CLS"),
+        vec![("metric_value", 0.2500005)],
+    ));
+    text.push((BASE_MS + 402_000, vec![], vec![]));
+    let vitals: Vec<Row> = text
+        .iter()
+        .map(|(at, text, numbers)| (*at, text.as_slice(), numbers.as_slice()))
+        .collect();
+    let boom = [
+        ("pathname", "/shop"),
+        ("req_id", "view-2"),
+        ("cid", "visitor-1"),
+        ("error_message", "Boom \"quoted\" \u{2028}\n"),
+        ("error_file", "app.js"),
+    ];
+    let errors: [Row; 4] = [
+        (
+            BASE_MS + 299_000,
+            &boom,
+            &[("error_line", 20.0), ("error_col", 5.0)],
+        ),
+        (
+            BASE_MS + 299_900,
+            &boom,
+            &[("error_line", 10.0), ("error_col", 9.0)],
+        ),
+        (
+            BASE_MS + 301_000,
+            &[("pathname", ""), ("cid", "visitor-2")],
+            &[],
+        ),
+        (BASE_MS + 302_000, &[], &[]),
+    ];
+    let vitals = batch(vitals_schema(), &vitals);
+    let errors = batch(errors_schema(), &errors);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../frontend/lib/cloud-engine/__fixtures__/rum-rows");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, batch) in [("vitals", &vitals), ("errors", &errors)] {
+        let file = std::fs::File::create(dir.join(format!("{name}.parquet"))).unwrap();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(batch).unwrap();
+        writer.close().unwrap();
+    }
+    let summary = rum_summary::write_summary(&[&vitals], &[&errors], BASE_S).unwrap();
+    std::fs::write(dir.join("summary.parquet"), summary).unwrap();
 }
