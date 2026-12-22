@@ -221,7 +221,7 @@ fn old_writer_cannot_overwrite_a_newer_materialized_revision() {
 fn call_limit_is_hard_and_oversized_mutations_never_commit_partially() {
     let kv = KvMemory::default();
     let store = initial(kv.clone());
-    while store.load().is_ok() {}
+    while store.load_user("one").is_ok() {}
     assert_eq!(store.calls(), 24);
     let empty = KvMemory::default();
     let store = ProjectedStore::new(empty.clone(), 100);

@@ -824,19 +824,12 @@ fn backfill_eligible_candidates_read_fresh_known_records_and_keep_legacy_shapes(
             (0, 0),
             "{shape}"
         );
-        assert_eq!(report.backend_calls, 9, "{shape}");
+        assert_eq!(report.backend_calls, 8, "{shape}");
         let reads = fake.kv_reads.borrow();
         assert_eq!(
             reads
                 .iter()
-                .filter(|key| key.as_str() == "list:ingest:deleteq:")
-                .count(),
-            1
-        );
-        assert_eq!(
-            reads
-                .iter()
-                .filter(|key| key.as_str() == "list:ingest:quarantine:")
+                .filter(|key| key.as_str() == "list:ingest:")
                 .count(),
             1
         );
