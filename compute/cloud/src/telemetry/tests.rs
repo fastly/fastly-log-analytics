@@ -548,6 +548,46 @@ fn read_live_source_pages_cover_old_batches_without_timestamp_pruning() {
 }
 
 #[test]
+fn read_live_source_cursor_fits_a_url_with_a_full_page_of_the_longest_keys_pending() {
+    let rt = Rt::on_shield();
+    let sid = "abcdefghijklmnopqrstuv";
+    let since = (NOW_S * 1000) as i64;
+    let sources = LIVE_LIST_PAGE as usize + 10;
+    for n in 0..sources {
+        let suffix = format!(
+            "xinventory_{}",
+            compute_common::crypto::sha256_hex(&[n as u8])
+        );
+        rt.put_kv(
+            &outbox_key(sid, n as u64, Some(&suffix)),
+            json!({"ndjson": format!("{}\n", json!({"kind":"cron_runs","timestamp":since,"event_id":format!("{n}")}))}),
+        );
+    }
+    let mut cursor = LIVE_SOURCE_CURSOR.to_owned();
+    let mut ids = BTreeSet::new();
+    loop {
+        let page = read_live(
+            &rt,
+            sid,
+            LogKind::CronRuns,
+            Some(since),
+            Some(1),
+            Some(&cursor),
+        )
+        .unwrap();
+        ids.extend(page.rows.iter().map(|row| row["event_id"].to_string()));
+        let Some(next) = page.next_cursor else { break };
+        // Fastly answers 414 past 8 KiB of URL, which also holds the path and `since`.
+        assert!(next.len() < 7 * 1024, "{} characters", next.len());
+        assert!(next
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":-_".contains(&b)));
+        cursor = next;
+    }
+    assert_eq!(ids.len(), sources);
+}
+
+#[test]
 fn read_live_source_page_limit_counts_rows_of_the_asked_kind_not_every_outbox_line() {
     let rt = Rt::on_shield();
     let since = (NOW_S * 1000) as i64;

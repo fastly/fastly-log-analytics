@@ -824,6 +824,7 @@ struct LiveSourceCursor {
     list: Option<String>,
     done: bool,
     /// Listed outbox keys not yet read, in store order; one list call feeds many reads.
+    /// Each is what follows `outbox_stem`: the cursor travels in a URL, which Fastly caps at 8 KiB.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<String>,
     key: Option<String>,
@@ -890,9 +891,10 @@ fn read_live_sources(
         }
     } else {
         let payload = cursor.strip_prefix("source-v1:").ok_or_else(invalid)?;
-        serde_json::from_slice::<LiveSourceCursor>(&hex::decode(payload).map_err(|_| invalid())?)
-            .map_err(|_| invalid())?
+        let payload = crate::auth::decode(payload).map_err(|_| invalid())?;
+        serde_json::from_slice::<LiveSourceCursor>(&payload).map_err(|_| invalid())?
     };
+    let stem = outbox_stem(sid);
     if state.sid != sid
         || state.kind != kind.as_str()
         || state.since != since
@@ -904,7 +906,7 @@ fn read_live_sources(
         || state
             .pending
             .iter()
-            .any(|key| outbox_bucket(key, sid).is_none())
+            .any(|rest| outbox_bucket(&format!("{stem}{rest}"), sid).is_none())
         || (state.key.is_none() && (state.offset != 0 || state.hash.is_some()))
         || (state.offset == 0) != state.hash.is_none()
     {
@@ -916,7 +918,7 @@ fn read_live_sources(
     let mut calls = 0;
     loop {
         if state.key.is_none() && !state.pending.is_empty() {
-            state.key = Some(state.pending.remove(0));
+            state.key = Some(format!("{stem}{}", state.pending.remove(0)));
         }
         if state.key.is_none() && state.done {
             return Ok(LivePage {
@@ -938,14 +940,17 @@ fn read_live_sources(
             let payload = serde_json::to_vec(&state).map_err(|_| invalid())?;
             return Ok(LivePage {
                 rows,
-                next_cursor: Some(format!("{LIVE_SOURCE_CURSOR}:{}", hex::encode(payload))),
+                next_cursor: Some(format!(
+                    "{LIVE_SOURCE_CURSOR}:{}",
+                    crate::auth::encode(&payload)
+                )),
                 truncated: false,
                 truncation_reason: None,
             });
         }
         if state.key.is_none() {
             // Keep the backend's opaque cursor, not an assumed lexical start-after key.
-            let page = runtime.kv_list(&outbox_stem(sid), state.list.as_deref(), LIVE_LIST_PAGE)?;
+            let page = runtime.kv_list(&stem, state.list.as_deref(), LIVE_LIST_PAGE)?;
             calls += 1;
             if page.keys.len() > LIVE_LIST_PAGE as usize
                 || (page.next_cursor.is_some() && page.next_cursor == state.list)
@@ -956,8 +961,9 @@ fn read_live_sources(
             state.done = state.list.is_none();
             state.pending = page
                 .keys
-                .into_iter()
+                .iter()
                 .filter(|key| outbox_bucket(key, sid).is_some())
+                .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
                 .collect();
             continue;
         }
