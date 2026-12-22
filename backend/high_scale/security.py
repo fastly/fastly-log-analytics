@@ -568,7 +568,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, 
             ua_union = hourly_rollup_sql(
                 service.client,
                 service.service_id,
-                select="value AS ua",
+                select="value AS ua, sum(request_count) AS cnt",
                 where="dimension='ua' AND value != ''",
                 group_by="ua",
             )
@@ -577,14 +577,15 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, 
                     "request_aggregate", client=service.client, service_id=service.service_id
                 )
                 ua_union += (
-                    " UNION ALL SELECT DISTINCT value AS ua FROM request_aggregates "
-                    f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} AND {agg_fence}"
+                    " UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates "
+                    f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} AND {agg_fence} "
+                    "GROUP BY ua"
                 )
             ua_rollup_rows = _run(
                 service,
                 scope,
                 "wellknown_bots_uas",
-                f"SELECT DISTINCT ua FROM ({ua_union}) LIMIT 5000",
+                f"SELECT ua FROM ({ua_union}) GROUP BY ua ORDER BY sum(cnt) DESC, ua LIMIT 5000",
                 **hourly_rollup_params(h_start, h_end),
             )
         else:
@@ -595,10 +596,10 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, 
                 service,
                 scope,
                 "wellknown_bots_uas",
-                "SELECT DISTINCT value AS ua FROM request_aggregates "
+                "SELECT value AS ua FROM request_aggregates "
                 "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
                 "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) AND bucket_start < {end:DateTime64(3)} "
-                f"AND {agg_fence} LIMIT 5000",
+                f"AND {agg_fence} GROUP BY ua ORDER BY sum(request_count) DESC, ua LIMIT 5000",
             )
         if ua_rollup_rows:
             matcher = build_well_known_bots_matcher()

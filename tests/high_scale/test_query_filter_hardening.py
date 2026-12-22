@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 from types import SimpleNamespace
 from typing import Any
@@ -45,6 +45,48 @@ def test_top_bots_uses_canonical_classifier_cutoff_and_stable_filtered_order() -
     assert "custom_fields['ua'] AS ua" in ua_sql
     assert "ORDER BY cnt DESC, ua ASC" in ua_sql
     assert ua_params["ua_limit"] == 2000
+
+
+def test_wellknown_bots_classifies_the_busiest_user_agents_when_there_are_too_many() -> None:
+    """Any 5,000 of 50,000 would usually leave out a crawler with a tenth of the traffic."""
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient, make_ch_test_service
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    batch, classified = "11111111-1111-4111-8111-111111111111", []
+    db = Session()
+    db.query("SET session_timezone = 'UTC'")
+    for statement in clickhouse_single_node_ddl():
+        db.query(statement)
+    db.query(
+        "INSERT INTO high_scale_batch_publications SELECT "
+        f"'{batch}', 'svc-ua', 'request_aggregate', '1', 'd', 1, 1, 1, 'visible', 2, now()"
+    )
+    db.query(
+        "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
+        f"SELECT 'svc-ua', toDateTime('{end - timedelta(hours=3):%Y-%m-%d %H:%M:%S}', 'UTC'), 'ua', "
+        f"if(number = 0, '{crawler}', concat('Mozilla/5.0 visitor ', toString(number))), if(number = 0, 5000, 1), "
+        f"toUUID('{batch}') FROM numbers(50000)"
+    )
+
+    class _Client(EmbeddedInsightClient):
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql, params=None, *, settings=None):
+            if "hs_security:wellknown_bots */" in sql:
+                classified.extend(v for k, v in params.items() if k.startswith("wkb_ua_"))
+                return []
+            return super().execute(sql, params or {}, settings=settings)
+
+    service = make_ch_test_service(_Client(db), "svc-ua", b"x" * 32)
+    scope = hs_security._scope(
+        service, SimpleNamespace(filters={}), (end - timedelta(hours=6)).isoformat(), end.isoformat()
+    )
+    hs_security._wellknown_bots(service, scope)
+    assert classified == [crawler]
 
 
 def test_wellknown_bots_binds_scalar_parameters_without_sql_interpolation(monkeypatch):
