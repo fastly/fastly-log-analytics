@@ -1603,6 +1603,7 @@ fn bundle_ctx_catalog_windows_and_present_validate_day_version_and_service_id() 
             present: HashMap::new(),
             report: BundleReport::default(),
             catalog: catalog.clone(),
+            catalog_day_cache: HashMap::new(),
             publication: None,
             referenced: None,
             vcpu_seen: 0,
@@ -1631,6 +1632,186 @@ fn bundle_ctx_catalog_windows_and_present_validate_day_version_and_service_id() 
             }
         }
     }
+}
+
+#[test]
+fn bundle_ctx_caches_catalog_day_reads_by_key() {
+    use crate::{
+        admin::{FosRequest, FosResponse, Record, Service},
+        ingest::catalog::{Day, Head, VERSION},
+        setup::SetupStores,
+        shell::Runtime,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::{Cell, RefCell},
+        time::Instant,
+    };
+
+    struct MockRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        gets: RefCell<Vec<String>>,
+        remaining: Cell<u32>,
+    }
+    impl SetupStores for MockRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for MockRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            let rem = self.remaining.get();
+            if rem == 0 {
+                return Err("backend_budget_exhausted".into());
+            }
+            self.remaining.set(rem - 1);
+            let key = request.key.trim_start_matches('/').to_owned();
+            self.gets.borrow_mut().push(key.clone());
+            match self.objects.borrow().get(&key) {
+                Some(body) => Ok(FosResponse {
+                    status: 200,
+                    body: body.clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+                None => Ok(FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                }),
+            }
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+    }
+
+    let svc: Service = serde_json::from_value(json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+        "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let hour = 1_800_000_000i64;
+    let day = hour - hour.rem_euclid(DAY_S);
+    let key1 = "processed/_catalog/day-cache-1.json".to_owned();
+    let key2 = "processed/_catalog/day-cache-2.json".to_owned();
+    let key_bad = "processed/_catalog/day-cache-bad.json".to_owned();
+    let day_body = serde_json::to_vec(&Day {
+        version: VERSION,
+        service_id: Some("svc".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let rt = MockRt {
+        objects: RefCell::new(BTreeMap::from([
+            (key1.clone(), day_body.clone()),
+            (key2.clone(), day_body),
+            (key_bad.clone(), b"{not-json".to_vec()),
+        ])),
+        gets: RefCell::new(Vec::new()),
+        remaining: Cell::new(32),
+    };
+    let store = Store {
+        runtime: &rt,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx = Ctx {
+        store: &store,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head {
+            version: VERSION,
+            generation: 5,
+            days: BTreeMap::from([(day, key1.clone())]),
+            ..Default::default()
+        },
+        catalog_day_cache: HashMap::new(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let mut state = State::default();
+    assert_eq!(
+        ctx.catalog_windows(&mut state, hour, true).unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(
+        ctx.catalog_windows(&mut state, hour + HOUR_S, true)
+            .unwrap(),
+        Some(Vec::new())
+    );
+    assert!(ctx.present(day).unwrap().is_some());
+    assert_eq!(*rt.gets.borrow(), vec![key1.clone()]);
+
+    ctx.catalog.days.insert(day, key2.clone());
+    state.inventory = None;
+    assert_eq!(
+        ctx.catalog_windows(&mut state, hour, true).unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(*rt.gets.borrow(), vec![key1.clone(), key2.clone()]);
+
+    ctx.catalog.days.insert(day, key_bad.clone());
+    state.inventory = None;
+    assert!(ctx.catalog_windows(&mut state, hour, true).is_err());
+    assert!(ctx.catalog_windows(&mut state, hour, true).is_err());
+    assert_eq!(
+        *rt.gets.borrow(),
+        vec![key1, key2, key_bad.clone(), key_bad]
+    );
 }
 
 #[test]
@@ -3359,6 +3540,7 @@ fn resumed_partial_defers_before_folding_on_memory_stop() {
         present: HashMap::new(),
         report: BundleReport::default(),
         catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
         publication: None,
         referenced: None,
         vcpu_seen: 0,
@@ -3587,6 +3769,7 @@ fn read_partial_memory_stop_makes_progress_without_livelock() {
             present: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
             publication: None,
             referenced: None,
             vcpu_seen: 0,
@@ -3816,6 +3999,7 @@ fn summary_bundle_memory_guards_prevent_oom_without_livelock() {
             present: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
             publication: None,
             referenced: None,
             vcpu_seen: 0,
@@ -4238,6 +4422,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         present: HashMap::new(),
         report: BundleReport::default(),
         catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
         publication: None,
         referenced: None,
         vcpu_seen: 0,
@@ -4309,6 +4494,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         present: HashMap::new(),
         report: BundleReport::default(),
         catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
         publication: None,
         referenced: None,
         vcpu_seen: 0,
@@ -4365,6 +4551,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
             ..BundleReport::default()
         },
         catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
         publication: None,
         referenced: None,
         vcpu_seen: 0,
@@ -4831,6 +5018,7 @@ fn tree_fold_matches_direct_merge_resumes_and_cleans_sub_bundles() {
             present: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
             publication: None,
             referenced: None,
             vcpu_seen: 0,
@@ -4876,6 +5064,7 @@ fn tree_fold_matches_direct_merge_resumes_and_cleans_sub_bundles() {
             present: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
             publication: None,
             referenced: None,
             vcpu_seen: 0,
@@ -5149,6 +5338,7 @@ fn closed_hour_switches_from_legacy_linear_partial_to_tree_fold_and_deletes_it()
             present: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
             publication: None,
             referenced: None,
             vcpu_seen: 0,
@@ -5380,6 +5570,7 @@ fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
         present: HashMap::new(),
         report: BundleReport::default(),
         catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
         publication: None,
         referenced: None,
         vcpu_seen: 0,

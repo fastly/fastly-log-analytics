@@ -110,6 +110,8 @@ pub(super) struct Ctx<'s, 'a, R: Runtime> {
     pub(super) present: HashMap<i64, BTreeSet<i64>>,
     pub(super) report: BundleReport,
     pub(super) catalog: crate::ingest::catalog::Head,
+    /// Decoded catalog day indexes fetched this execution, keyed by immutable day key.
+    pub(super) catalog_day_cache: HashMap<String, crate::ingest::catalog::Day>,
     pub(super) publication: Option<crate::ingest::catalog::bundles::Coverage>,
     /// Every bundle file the catalog lists, once [`Ctx::heal`] has mapped them this execution.
     pub(super) referenced: Option<BTreeSet<String>>,
@@ -177,17 +179,35 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             || self.report.inventory_blocks > 0
     }
 
+    fn read_day_cached(
+        &mut self,
+        key: &str,
+    ) -> Result<Option<&crate::ingest::catalog::Day>, String> {
+        if !self.catalog_day_cache.contains_key(key) {
+            if !self.room(3) {
+                return Ok(None);
+            }
+            let day = crate::ingest::catalog::read_day(self.store, key)?;
+            self.catalog_day_cache.insert(key.to_owned(), day);
+        }
+        Ok(self.catalog_day_cache.get(key))
+    }
+
     fn day_hour_head(
-        &self,
+        &mut self,
         hour: i64,
     ) -> Result<Option<Option<crate::ingest::catalog::Reference>>, String> {
-        let Some(key) = self.catalog.days.get(&(hour - hour.rem_euclid(DAY_S))) else {
+        let Some(key) = self
+            .catalog
+            .days
+            .get(&(hour - hour.rem_euclid(DAY_S)))
+            .cloned()
+        else {
             return Ok(Some(None));
         };
-        if !self.room(3) {
+        let Some(day) = self.read_day_cached(&key)? else {
             return Ok(None);
-        }
-        let day = crate::ingest::catalog::read_day(self.store, key)?;
+        };
         Ok(Some(day.hours.get(&hour).cloned()))
     }
 
@@ -348,13 +368,15 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     pub(super) fn present(&mut self, day: i64) -> Result<Option<&BTreeSet<i64>>, String> {
         if !self.present.contains_key(&day) {
             if self.catalog.version == crate::ingest::catalog::VERSION {
-                if !self.room(3) {
-                    return Ok(None);
-                }
-                let hours = if let Some(key) = self.catalog.days.get(&day) {
-                    let index = crate::ingest::catalog::read_day(self.store, key)?;
+                let hours = if let Some(key) = self.catalog.days.get(&day).cloned() {
+                    let Some(index) = self.read_day_cached(&key)? else {
+                        return Ok(None);
+                    };
                     index.hours.keys().copied().collect()
                 } else {
+                    if !self.room(3) {
+                        return Ok(None);
+                    }
                     BTreeSet::new()
                 };
                 self.present.insert(day, hours);
@@ -2128,6 +2150,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         present: HashMap::new(),
         report: BundleReport::default(),
         catalog: crate::ingest::catalog::Head::default(),
+        catalog_day_cache: HashMap::new(),
         publication: None,
         referenced: None,
         vcpu_seen: 0,
@@ -2396,24 +2419,25 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 .map(|(&day, day_key)| (day, day_key.clone()))
                 .collect();
             for (day, day_key) in changed_days {
-                if stop_or_memory(ctx) || !ctx.room(3) {
+                if stop_or_memory(ctx) {
                     ctx.report.more_pending = true;
                     return Ok(());
                 }
-                let index = crate::ingest::catalog::read_day(ctx.store, &day_key)?;
-                ctx.present
-                    .entry(day)
-                    .or_insert_with(|| index.hours.keys().copied().collect());
-                let mut day_complete = true;
-                for hour in index
+                let Some(index) = ctx.read_day_cached(&day_key)? else {
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                };
+                let all_hours: BTreeSet<i64> = index.hours.keys().copied().collect();
+                let hours: Vec<(i64, u64)> = index
                     .hours
                     .keys()
                     .copied()
                     .filter(|&hour| hour >= revisit_from && hour < next)
-                {
-                    let Some(&committed) = index.summary_counts.get(&hour) else {
-                        continue;
-                    };
+                    .filter_map(|hour| index.summary_counts.get(&hour).map(|&c| (hour, c)))
+                    .collect();
+                ctx.present.entry(day).or_insert(all_hours);
+                let mut day_complete = true;
+                for (hour, committed) in hours {
                     let bundled = state
                         .hours
                         .get(&hour)
