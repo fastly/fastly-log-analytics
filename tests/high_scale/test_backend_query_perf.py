@@ -107,7 +107,8 @@ def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
     _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 10}, limit=50)
     assert any("SET LOCAL lock_timeout" in s for s in executed)
     assert any("SET LOCAL statement_timeout" in s for s in executed)
-    deletes = [s for s in executed if "DELETE FROM " in s]
+    # One row an hour, so expiring it never needs a batch.
+    deletes = [s for s in executed if "DELETE FROM " in s and "high_scale_source_activity_hours" not in s]
     assert len(deletes) == 5
     for alias in ("ms", "da", "am", "so", "pm"):
         assert any(
