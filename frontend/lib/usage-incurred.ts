@@ -125,21 +125,30 @@ export function incurredKvLine(
   id: 'kv' | 'scorer_kv',
   usage: KvUsage,
   rates: ScorerRates & { kv_storage_rate_per_gb_month?: number },
-  storage?: { gb: number; months: number },
+  storage?: { gb: number | null; months: number },
 ): IncurredCostLine {
   const label = storage ? 'KV Store (app + worker + front)' : 'KV Store (session scorer)'
   const { kvClassA, kvClassB } = usage
   if (usage.kvIncomplete || kvClassA == null || kvClassB == null) {
     return { id, label, usd: null, detail: 'KV operations measurement unavailable', source: 'none' }
   }
-  const storageUsd = storage ? priceKvStorageGb(storage.gb, rates.kv_storage_rate_per_gb_month) * storage.months : 0
+  const storageUsd =
+    storage && storage.gb != null
+      ? priceKvStorageGb(storage.gb, rates.kv_storage_rate_per_gb_month) * storage.months
+      : 0
+  const storageDetail =
+    storage == null
+      ? ''
+      : storage.gb != null
+        ? `${storage.gb.toFixed(2)} GB · `
+        : 'Storage n/a · '
   return {
     id,
     label,
     usd: storageUsd +
       (kvClassA / 1e6) * rate(rates.kv_class_a_rate_per_million, LIST_RATES.kv_class_a_rate_per_million) +
       (kvClassB / 1e6) * rate(rates.kv_class_b_rate_per_million, LIST_RATES.kv_class_b_rate_per_million),
-    detail: `${storage ? `${storage.gb.toFixed(2)} GB (est.) · ` : ''}A ${fmt(kvClassA)} · B ${fmt(kvClassB)}`,
+    detail: `${storageDetail}A ${fmt(kvClassA)} · B ${fmt(kvClassB)}`,
     source: 'fastly',
   }
 }

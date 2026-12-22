@@ -1752,6 +1752,7 @@ describe("incurredCost", () => {
     expect(usd.compute).toBeCloseTo(2 * 0.5);
     expect(usd.kv).toBeCloseTo(6.5 + 2 * 0.55);
     expect(lines.find((line) => line.id === "kv")?.label).toBe("KV Store (app + worker + front)");
+    expect(lines.find((line) => line.id === "kv")?.detail).toContain("Storage n/a");
     expect(usd.secrets).toBeCloseTo(50);
     expect(usd.config).toBe(0);
     expect(total).toBeCloseTo(0.0265 + 1.0 + 7.6 + 50);

@@ -2510,7 +2510,7 @@ export function incurredCost(input: IncurredInput): {
         detail: `${fmt(billing.requests)} reqs · ${fmt(billing.executionTimeMs)} vCPU ms`,
         source: "fastly",
       },
-      incurredKvLine("kv", billing, r, { gb: billing.kvStorageGb ?? 0.005, months }),
+      incurredKvLine("kv", billing, r, { gb: billing.kvStorageGb ?? null, months }),
     );
   } else {
     const egress = pricePeriodEgress(gb(input.loggedCdnBytes), input.hours / 24, r.cdn_egress_rate_per_gb);
