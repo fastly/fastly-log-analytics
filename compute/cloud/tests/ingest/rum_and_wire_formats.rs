@@ -740,6 +740,45 @@ fn rum_commits_fold_running_extents_into_the_watermark_for_the_sync_badge() {
 }
 
 #[test]
+fn rum_commits_advance_per_table_seqs_independently() {
+    let fake = Fake::new(BASE + 3600);
+    let svc = rum_service();
+    let err_line = |ts: i64| {
+        let mut line: Value = serde_json::from_str(&rum_beacon(ts, "", "")).unwrap();
+        line["rum_error_message"] = "boom".into();
+        line.to_string()
+    };
+
+    put_rum(&fake, BASE, "v1", &[rum_beacon(BASE + 5, "LCP", "100")]);
+    rum_tick(&fake, &svc).unwrap();
+    assert_eq!(
+        fake.kv.borrow()[&ingest::watermark_key("rum")].1[ingest::compaction::RUM_TABLE_SEQS_FIELD],
+        json!({"client_errors": 0, "client_vitals": 1})
+    );
+
+    fake.now.set(BASE as u64 + 3660);
+    put_rum(&fake, BASE + 120, "e1", &[err_line(BASE + 125)]);
+    rum_tick(&fake, &svc).unwrap();
+    assert_eq!(
+        fake.kv.borrow()[&ingest::watermark_key("rum")].1[ingest::compaction::RUM_TABLE_SEQS_FIELD],
+        json!({"client_errors": 1, "client_vitals": 1})
+    );
+
+    fake.now.set(BASE as u64 + 3720);
+    put_rum(
+        &fake,
+        BASE + 240,
+        "both",
+        &[rum_beacon(BASE + 245, "INP", "40"), err_line(BASE + 250)],
+    );
+    rum_tick(&fake, &svc).unwrap();
+    assert_eq!(
+        fake.kv.borrow()[&ingest::watermark_key("rum")].1[ingest::compaction::RUM_TABLE_SEQS_FIELD],
+        json!({"client_errors": 2, "client_vitals": 2})
+    );
+}
+
+#[test]
 fn rum_ingests_fresh_unsettled_minute_immediately_and_captures_out_of_order_pop_within_skew() {
     let fake = Fake::new(BASE + 72);
     let mut svc = rum_service();
@@ -2808,12 +2847,150 @@ mod request_compaction {
         assert_eq!(manifest_gen(&fake), 0);
     }
 
+    fn seed_open_multipart_job(fake: &Fake, sources: &[String]) -> String {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let mut writer: Option<compaction::checkpoint::Writer> = None;
+        let mut candidates = Vec::new();
+        let mut min_start = u64::MAX;
+        let mut max_end = 0u64;
+        let mut total_rows = 0u64;
+        for key in sources {
+            let raw = fake.bucket.borrow()[key].clone();
+            let size = raw.len() as u64;
+            let bytes = Bytes::from(raw);
+            let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+            let meta = reader.metadata();
+            let rows = meta.file_metadata().num_rows() as u64;
+            let (start, end) = ingest::catalog::file_bounds(key).unwrap();
+            min_start = min_start.min(start as u64);
+            max_end = max_end.max(end as u64);
+            total_rows += rows;
+            let w = writer.get_or_insert_with(|| compaction::checkpoint::Writer::new(meta));
+            w.append(&bytes, meta, Vec::new()).unwrap();
+            candidates.push(json!({
+                "key": key,
+                "start": start,
+                "end": end,
+                "rows": rows,
+                "size": size,
+            }));
+        }
+        let cp_key = "processed/_compact_work/seeded-multipart.bin".to_owned();
+        let cp_bytes = writer.unwrap().checkpoint().unwrap();
+        fake.bucket.borrow_mut().insert(cp_key.clone(), cp_bytes);
+        let dir = sources[0].rsplit_once('/').unwrap().0;
+        let output_key = telemetry::compact::compact_key(
+            &format!("{dir}/"),
+            min_start,
+            max_end,
+            sources,
+            total_rows,
+        );
+        let upload_id = "up/seed+1".to_owned();
+        fake.uploads
+            .borrow_mut()
+            .insert(upload_id.clone(), (output_key.clone(), BTreeMap::new()));
+        let state = json!({
+            "state_epoch": compaction::STATE_EPOCH,
+            "job": {
+                "version": 1,
+                "sources": candidates,
+                "upload": {"key": output_key, "id": upload_id},
+                "next": sources.len(),
+                "etags": [],
+                "checkpoint": cp_key,
+                "complete": false,
+                "bytes": 0,
+                "metadata": null,
+                "aborting": false,
+                "copying": null,
+            }
+        });
+        fake.kv
+            .borrow_mut()
+            .insert(compaction::STATE_KEY.into(), (1, state));
+        cp_key
+    }
+
+    #[test]
+    fn single_pass_compact_uses_single_put_without_multipart_or_checkpoint() {
+        let fake = Fake::new(NOW);
+        let sources = seed(&fake, 3);
+        let puts_before = fake.puts.get();
+        let report = run(&fake, TARGET);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.compacts, report.sources, report.rows), (1, 3, 6));
+        assert_eq!(fake.upload_seq.get(), 0, "must not open a multipart upload");
+        assert!(fake.uploads.borrow().is_empty());
+        assert!(
+            fake.keys("processed/_compact_work/").is_empty(),
+            "must not write a checkpoint object"
+        );
+        assert_eq!(
+            fake.puts.get() - puts_before,
+            1 + report.bloom_written,
+            "one verified compact PUT plus optional bloom sidecar"
+        );
+        // Only lease acquire + final state write on compact_state (no mid-merge or pre-finish save).
+        assert_eq!(fake.compact_state_writes.get(), 2);
+        let made = compacts(&fake);
+        assert_eq!(made.len(), 1);
+        assert_eq!(
+            column(&fake.bucket.borrow()[&made[0]], "ip"),
+            ["a0", "b0", "a1", "b1", "a2", "b2"]
+        );
+        assert!(!sources.is_empty());
+    }
+
+    #[test]
+    fn idle_request_compact_skips_watermark_reread_and_cas_when_compaction_due_is_false() {
+        let fake = Fake::new(NOW);
+        let wm_value = json!({
+            "catalog": {
+                "version": ingest::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": (NOW as u64).saturating_sub(60),
+            }
+        });
+        fake.kv
+            .borrow_mut()
+            .insert(ingest::WATERMARK_KEY.into(), (1, wm_value.clone()));
+        fake.kv.borrow_mut().insert(
+            compaction::STATE_KEY.into(),
+            (
+                1,
+                json!({
+                    "state_epoch": compaction::STATE_EPOCH,
+                    "catalog_generation": 0,
+                    "clean_target": compaction::MAX_COMPACT_BYTES,
+                }),
+            ),
+        );
+        fake.kv_reads.borrow_mut().clear();
+        let report = run(&fake, compaction::MAX_COMPACT_BYTES);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.compacts, 0);
+        assert_eq!(fake.kv.borrow()[ingest::WATERMARK_KEY], (1, wm_value));
+        assert_eq!(
+            fake.kv_reads
+                .borrow()
+                .iter()
+                .filter(|k| k.as_str() == ingest::WATERMARK_KEY)
+                .count(),
+            2,
+            "WATERMARK_KEY read once at pass entry and once by discovery, not re-read at end of pass"
+        );
+    }
+
     #[test]
     fn a_missing_upload_restarts_from_committed_sources_without_losing_rows() {
         for final_part in [false, true] {
             let fake = Fake::new(NOW);
             let sources = if final_part {
-                seed(&fake, 3)
+                let sources = seed(&fake, 3);
+                seed_open_multipart_job(&fake, &sources);
+                sources
             } else {
                 (0..3)
                     .map(|i| odd_window(&fake, HOUR + i * 60, &[vec![i as u8; 6 << 20]]))
@@ -2889,7 +3066,8 @@ mod request_compaction {
     #[test]
     fn an_unclassified_part_404_keeps_the_checkpoint_and_fails_explicitly() {
         let fake = Fake::new(NOW);
-        seed(&fake, 3);
+        let sources = seed(&fake, 3);
+        seed_open_multipart_job(&fake, &sources);
         fake.transient.borrow_mut().push_back(("PART", 404, None));
         let mut failure = None;
         for _ in 0..8 {

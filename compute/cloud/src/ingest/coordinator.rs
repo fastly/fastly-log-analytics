@@ -3052,6 +3052,8 @@ fn commit<R: Runtime>(
         value[super::RUM_STATS_FIELD] =
             super::rum_stats_value(watermark.map(|r| &r.value), &outputs, now);
         super::record_rum_recent(&mut value, &plan.raw_keys, ctx.log_period(), now);
+        value[super::compaction::RUM_TABLE_SEQS_FIELD] =
+            super::compaction::next_rum_table_seqs(watermark.map(|r| &r.value), &outputs);
     } else {
         let files = plan
             .shards
