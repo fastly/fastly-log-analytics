@@ -192,7 +192,7 @@ describe("bucketUsage", () => {
     expect(quiet?.kvUsd).toBe(0);
   });
 
-  it("synthesizes FOS ops, bytesOut, usd, and compute requests from cron_runs when fos_usage and api_telemetry are empty", () => {
+  it("synthesizes FOS ops, usd, and compute requests from cron_runs without inventing unread bytes", () => {
     const day = Date.UTC(2026, 9, 29);
     const derived = bucketUsage(
       {
@@ -221,7 +221,7 @@ describe("bucketUsage", () => {
     const point = derived.find((p) => p.t === day);
     expect(point?.classA).toBe(2);
     expect(point?.classB).toBe(4);
-    expect(point?.bytesOut).toBeGreaterThan(160_000);
+    expect(point?.bytesOut).toBe(0);
     expect(point?.usd).toBeGreaterThan(0);
     expect(point?.requests).toBe(0);
     expect(point?.computeRequests).toBe(1 + 1 + 5);

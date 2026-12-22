@@ -1162,10 +1162,6 @@ export function deriveFosUsageFromCronRuns(
           );
         }
         if (converted > 0) {
-          const rawBytes =
-            bytesWritten > 0
-              ? Math.round(bytesWritten * 1.5)
-              : converted * 1024;
           push(
             ts,
             "GET",
@@ -1175,7 +1171,7 @@ export function deriveFosUsageFromCronRuns(
             "worker:ingest",
             "MISS",
             0,
-            rawBytes,
+            0,
             0,
           );
         }
@@ -1220,8 +1216,6 @@ export function deriveFosUsageFromCronRuns(
           );
         }
         if (converted > 0) {
-          const rawBytes =
-            bytesWritten > 0 ? Math.round(bytesWritten * 1.5) : converted * 512;
           push(
             ts,
             "GET",
@@ -1231,7 +1225,7 @@ export function deriveFosUsageFromCronRuns(
             "worker:rum_ingest",
             "MISS",
             0,
-            rawBytes,
+            0,
             0,
           );
         }
@@ -1271,7 +1265,6 @@ export function deriveFosUsageFromCronRuns(
       case "log_flush": {
         if (filesWritten > 0 || bytesWritten > 0) {
           const opCount = Math.max(1, filesWritten);
-          const estBytes = bytesWritten > 0 ? bytesWritten : opCount * 4096;
           push(
             ts,
             "PUT",
@@ -1280,7 +1273,7 @@ export function deriveFosUsageFromCronRuns(
             "pq_ops",
             "cron:log_flush",
             "DIRECT",
-            estBytes,
+            bytesWritten,
             0,
             0,
           );
@@ -1311,11 +1304,11 @@ export function deriveFosUsageFromCronRuns(
               "cron:log_compact",
               "MISS",
               0,
-              bytesWritten,
+              0,
               0,
             );
           }
-          if (deleted > 0 && bytesWritten > 0) {
+          if (deleted > 0) {
             push(
               ts,
               "DELETE_OBJECTS",
@@ -1326,7 +1319,7 @@ export function deriveFosUsageFromCronRuns(
               "DIRECT",
               0,
               0,
-              bytesWritten,
+              0,
             );
           }
         }
@@ -1361,11 +1354,11 @@ export function deriveFosUsageFromCronRuns(
               caller,
               "MISS",
               0,
-              bytesWritten,
+              0,
               0,
             );
           }
-          if (deleted > 0 && bytesWritten > 0) {
+          if (deleted > 0) {
             push(
               ts,
               "DELETE_OBJECTS",
@@ -1376,7 +1369,7 @@ export function deriveFosUsageFromCronRuns(
               "DIRECT",
               0,
               0,
-              bytesWritten,
+              0,
             );
           }
         }

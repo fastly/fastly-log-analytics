@@ -1965,9 +1965,10 @@ describe("incurredCost", () => {
     expect(
       summary.storage.datasets.find((d) => d.dataset === "pq_request")?.bytes,
     ).toBe(1_200_000 + 250_000);
+    // log_compact's cron_runs row does not record deleted bytes, so only its written bytes add here.
     expect(
       summary.storage.datasets.find((d) => d.dataset === "pq_ops")?.bytes,
-    ).toBe(200_000 + 18_000);
+    ).toBe(200_000 + 18_000 + 36_000);
     expect(summary.overhead.classA).toBe(5);
     expect(summary.overhead.classB).toBe(4);
   });
