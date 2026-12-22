@@ -1351,17 +1351,17 @@ fn storage_reconcile_stops_listing_once_its_vcpu_share_is_spent() {
 
 /// The inventory rows every outbox chunk holds, terminal markers included.
 fn outbox_inventory(fake: &LaggingKv) -> Vec<Value> {
-    fake.kv
+    assert!(fake.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
+    fake.objects
         .borrow()
         .iter()
-        .filter(|(key, _)| key.starts_with("logq_"))
-        .flat_map(|(_, (_, value))| {
-            value["ndjson"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect::<Vec<Value>>()
+        .filter(|(key, _)| key.starts_with("processed/ops/storage_inventory/"))
+        .flat_map(|(_, bytes)| {
+            fastly_log_analytics::telemetry::schema::from_parquet(
+                LogKind::StorageInventory,
+                bytes.clone(),
+            )
+            .unwrap()
         })
         .collect()
 }

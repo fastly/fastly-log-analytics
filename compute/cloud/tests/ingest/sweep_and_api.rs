@@ -1066,7 +1066,7 @@ fn storage_reconcile_publishes_inventory_manifest_once_after_all_prefixes() {
     fake.new_request();
     assert!(ingest::retention::request_storage_reconcile(&fake, "admin").unwrap());
     let mut terminal = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         fake.new_request();
         fake.calls.set(BUDGET - 4);
         let report = ingest::retention::storage_reconcile_step(&store(&fake, &service()), 0)
