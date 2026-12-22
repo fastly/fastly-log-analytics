@@ -30,7 +30,7 @@ import {
   pricePeriodEgress,
   type IncurredCostLine as IncurredLine,
 } from "../../usage-incurred";
-import { billedVcpuForExecutions, billedVcpuMsPerRequest } from "./pricing";
+import { billedVcpuForExecutions, billedVcpuMsPerRequest, servedByCdn } from "./pricing";
 export { billedVcpuMsPerRequest, billedVcpuForExecutions };
 export type { IncurredLine };
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
@@ -640,6 +640,7 @@ export const DEFAULT_SETTINGS: UsageLoggingSettings = {
 };
 
 export { LIST_RATES } from "./rates";
+export { servedByCdn };
 
 export interface FosUsageRow {
   timestamp: number;
@@ -1408,10 +1409,6 @@ export function deriveFosUsageFromCronRuns(
   }
   return derived;
 }
-
-/** Front-CDN requests (hit or miss); `DIRECT` rows are Compute calling Object Storage itself. */
-export const servedByCdn = (row: Pick<FosUsageRow, "cdn_cache">): boolean =>
-  row.cdn_cache !== "DIRECT";
 
 export function selectFosUsage(
   { fos_usage, cron_runs }: { fos_usage: FosUsageRow[]; cron_runs?: CronRunRow[] },
