@@ -39,6 +39,9 @@ pub const DATASET: &str = "ingest_billing";
 /// Compaction leaves this much of the execution's vCPU before a rollup starts.
 pub const START_VCPU_MS: u64 = 400;
 const STATE_KEY: &str = "logs:billing_state";
+const CHECKED_CACHE_KEY: &str = "fla:billing:checked:v1";
+const CHECKED_SURROGATE: &str = "fla-billing-checked";
+const CHECKED_CACHE_TTL: Duration = Duration::from_secs((REVISIT_DAYS + 2) as u64 * DAY_S as u64);
 const LOOKBACK_DAYS: i64 = 31;
 const PART_SOURCES: usize = 32;
 /// A day with more unpaired raw keys than this is left to the ledger: a summary would not be
@@ -91,7 +94,6 @@ struct Day {
     /// Nothing left to summarize: every file is covered, or the day is left to the ledger.
     complete: bool,
     parts: Vec<String>,
-    checked: i64,
 }
 
 enum DayOutcome {
@@ -103,7 +105,40 @@ pub struct Prepared {
     window: (i64, i64),
     record: Option<Record>,
     state: State,
+    legacy_checked: BTreeMap<i64, i64>,
     pub backlogged: bool,
+}
+
+fn load_checked(runtime: &impl Runtime, legacy: &BTreeMap<i64, i64>) -> (BTreeMap<i64, i64>, bool) {
+    let cached = runtime
+        .core_cache_lookup(CHECKED_CACHE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|(body, _)| serde_json::from_slice::<BTreeMap<i64, i64>>(&body).ok());
+    let cache_hit = cached.is_some();
+    let mut checked = cached.unwrap_or_default();
+    for (&day, &at) in legacy {
+        checked
+            .entry(day)
+            .and_modify(|cur| *cur = (*cur).max(at))
+            .or_insert(at);
+    }
+    (checked, cache_hit)
+}
+
+fn save_checked(runtime: &impl Runtime, checked: &BTreeMap<i64, i64>) {
+    if crate::shell::cache_ops_remaining(runtime) == 0 {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(checked) {
+        let _ = runtime.core_cache_put(
+            CHECKED_CACHE_KEY,
+            &[CHECKED_SURROGATE],
+            CHECKED_CACHE_TTL,
+            body,
+            Vec::new(),
+        );
+    }
 }
 
 pub fn billing_rollup<R: Runtime>(
@@ -142,14 +177,26 @@ pub fn billing_rollup_with_state<R: Runtime>(
     let record = prepared.record;
     let mut state = prepared.state;
     let original = state.clone();
+    let (mut checked, cache_hit) = load_checked(runtime, &prepared.legacy_checked);
+    let original_checked = checked.clone();
     state.days.retain(|day, _| *day >= first);
+    checked.retain(|day, at| *day >= first && now - *at < (REVISIT_DAYS + 2) * DAY_S);
     for day in (first..=last).rev() {
         let mut entry = state.days.get(&day).cloned().unwrap_or_default();
-        let revisit = day >= today - REVISIT_DAYS && now - entry.checked >= REVISIT_INTERVAL_S;
+        let last_checked = checked.get(&day).copied().unwrap_or(0);
+        let revisit = day >= today - REVISIT_DAYS && now - last_checked >= REVISIT_INTERVAL_S;
         if entry.complete && !revisit {
             continue;
         }
-        let outcome = roll_day(store, cdn_key, reserve, day, &mut entry, &mut report);
+        let outcome = roll_day(
+            store,
+            cdn_key,
+            reserve,
+            day,
+            &mut entry,
+            &mut checked,
+            &mut report,
+        );
         state.days.insert(day, entry);
         match outcome {
             Ok(DayOutcome::Continue) => {}
@@ -163,6 +210,9 @@ pub fn billing_rollup_with_state<R: Runtime>(
                 break;
             }
         }
+    }
+    if checked != original_checked || (!cache_hit && !checked.is_empty()) {
+        save_checked(runtime, &checked);
     }
     if state != original {
         let value = serde_json::to_value(&state).map_err(|_| "billing_state_encode")?;
@@ -206,13 +256,40 @@ fn day_window<R: Runtime>(
     Ok(Some((first, last)))
 }
 
-fn load_state<R: Runtime>(runtime: &R) -> Result<(Option<Record>, State), String> {
+struct LoadedState {
+    record: Option<Record>,
+    state: State,
+    legacy_checked: BTreeMap<i64, i64>,
+}
+
+fn load_state<R: Runtime>(runtime: &R) -> Result<LoadedState, String> {
     let record = runtime.admin_get(STATE_KEY)?;
     let state = record
         .as_ref()
         .and_then(|r| Deserialize::deserialize(&r.value).ok())
         .unwrap_or_default();
-    Ok((record, state))
+    let mut legacy_checked = BTreeMap::new();
+    if let Some(days) = record
+        .as_ref()
+        .and_then(|r| r.value.get("days"))
+        .and_then(Value::as_object)
+    {
+        for (day_str, entry) in days {
+            if let (Ok(day), Some(at)) = (
+                day_str.parse::<i64>(),
+                entry.get("checked").and_then(Value::as_i64),
+            ) {
+                if at > 0 {
+                    legacy_checked.insert(day, at);
+                }
+            }
+        }
+    }
+    Ok(LoadedState {
+        record,
+        state,
+        legacy_checked,
+    })
 }
 
 /// Loads billing rollup state once and reports whether more than one turn's work is waiting:
@@ -225,7 +302,11 @@ pub fn check_backlog<R: Runtime>(
     let Some((first, last)) = day_window(runtime, settings, compacted_through)? else {
         return Ok(None);
     };
-    let (record, state) = load_state(runtime)?;
+    let LoadedState {
+        record,
+        state,
+        legacy_checked,
+    } = load_state(runtime)?;
     let unfinished: Vec<Option<&Day>> = (first..=last)
         .map(|day| state.days.get(&day))
         .filter(|entry| !entry.is_some_and(|d| d.complete))
@@ -236,6 +317,7 @@ pub fn check_backlog<R: Runtime>(
         window: (first, last),
         record,
         state,
+        legacy_checked,
         backlogged,
     }))
 }
@@ -306,6 +388,7 @@ fn roll_day<R: Runtime>(
     reserve: u32,
     day: i64,
     entry: &mut Day,
+    checked: &mut BTreeMap<i64, i64>,
     report: &mut BillingReport,
 ) -> Result<DayOutcome, String> {
     let runtime = store.runtime;
@@ -336,14 +419,13 @@ fn roll_day<R: Runtime>(
         ledger_files(&page.objects)
     };
     let set = tag(sources.iter().map(String::as_str));
-    entry.checked = runtime.now() as i64;
+    checked.insert(day, runtime.now() as i64);
     if entry.set != set {
         if !entry.parts.is_empty() && (!room(1) || !drop_parts(store, entry, report)?) {
             return Ok(DayOutcome::Stop);
         }
         *entry = Day {
             set,
-            checked: entry.checked,
             ..Day::default()
         };
     } else if entry.complete {
@@ -1045,5 +1127,27 @@ mod tests {
         let mut expected = files.clone();
         expected.sort();
         assert_eq!(covered, expected);
+    }
+
+    #[test]
+    fn unchanged_revisit_updates_core_cache_without_kv_cas() {
+        let rt = rt_at(5);
+        put_ledger(&rt, DAY, 1, &[converted("raw/a", day_ms(DAY), 1)]);
+        run(&rt);
+        let gen_after_first = rt.kv.borrow()[STATE_KEY].0;
+        assert!(rt.kv.borrow()[STATE_KEY].1["days"][DAY.to_string()]
+            .get("checked")
+            .is_none());
+        let cached_before: BTreeMap<i64, i64> =
+            serde_json::from_slice(&rt.cache.borrow()[CHECKED_CACHE_KEY].0).unwrap();
+        assert_eq!(cached_before[&DAY], rt.now() as i64);
+
+        rt.now.set(rt.now.get() + REVISIT_INTERVAL_S as u64);
+        let revisit = run(&rt);
+        assert_eq!((revisit.parts, revisit.deleted), (0, 0));
+        assert_eq!(rt.kv.borrow()[STATE_KEY].0, gen_after_first);
+        let cached_after: BTreeMap<i64, i64> =
+            serde_json::from_slice(&rt.cache.borrow()[CHECKED_CACHE_KEY].0).unwrap();
+        assert_eq!(cached_after[&DAY], rt.now() as i64);
     }
 }

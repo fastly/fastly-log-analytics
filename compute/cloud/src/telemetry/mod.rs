@@ -27,6 +27,7 @@ pub mod schema;
 mod tests;
 pub mod usage;
 
+use crate::admin::Record;
 use crate::shell::{CoreCacheEntry, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -363,36 +364,62 @@ pub(crate) fn encode_inventory(
     buffer.inner.into_inner().outbox.join("\n")
 }
 
-pub(crate) fn publish_inventory_ndjson(
-    runtime: &impl Runtime,
-    sid: &str,
-    bucket_at_s: u64,
+pub(crate) fn inventory_parquet_key(
+    scope: &str,
+    requested_at: u64,
+    digest: &str,
+    rows: usize,
+) -> String {
+    let start_min = requested_at / 60;
+    format!(
+        "{scope}processed/ops/{}/{}window={start_min}-{start_min}-{digest}-n{rows}.parquet",
+        LogKind::StorageInventory.as_str(),
+        crate::ingest::hour_dir(requested_at as i64),
+    )
+}
+
+pub(crate) fn publish_inventory_ndjson<R: Runtime>(
+    store: &crate::ingest::storage::Store<'_, R>,
+    requested_at: u64,
     ndjson: &str,
 ) -> Result<(), String> {
-    let bucket = bucket_at_s / OUTBOX_BUCKET_S;
-    // A lost cursor CAS replays these immutable chunks. Address them by content so an
-    // existing chunk is success without a GET, even with only one call left per chunk.
+    let scope = crate::ingest::scope(store.service);
+    // A lost cursor CAS replays these immutable chunks. Address them by content so retries
+    // overwrite the same Parquet key idempotently without a GET or KV outbox round-trip.
     for chunk in split_ndjson_chunks(ndjson, OUTBOX_VALUE_CAP) {
+        let mut rows = Vec::new();
+        for line in chunk.lines() {
+            let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            row.remove("kind");
+            rows.push(Value::Object(row));
+        }
+        if rows.is_empty() {
+            continue;
+        }
         let digest = compute_common::crypto::sha256_hex(chunk.as_bytes());
-        let key = outbox_key(sid, bucket, Some(&format!("xinventory_{digest}")));
-        runtime.admin_cas(&key, None, &json!({ "ndjson": chunk }))?;
+        let key = inventory_parquet_key(&scope, requested_at, &digest, rows.len());
+        let body = schema::to_parquet(LogKind::StorageInventory, &rows)?;
+        store.put(&key, body)?;
     }
     Ok(())
 }
 
-pub(crate) fn publish_inventory(
-    runtime: &impl Runtime,
-    sid: &str,
+pub(crate) fn publish_inventory<R: Runtime>(
+    store: &crate::ingest::storage::Store<'_, R>,
     snapshot_id: &str,
     requested_at: u64,
     rows: &[Value],
 ) -> Result<(), String> {
-    let ndjson = encode_inventory(runtime, sid, snapshot_id, requested_at, rows);
-    let bucket_at_s = rows
-        .last()
-        .and_then(|row| row["completed_at"].as_u64())
-        .map_or_else(|| runtime.now(), |ms| ms / 1000);
-    publish_inventory_ndjson(runtime, sid, bucket_at_s, &ndjson)
+    let ndjson = encode_inventory(
+        store.runtime,
+        &store.service.service_id,
+        snapshot_id,
+        requested_at,
+        rows,
+    );
+    publish_inventory_ndjson(store, requested_at, &ndjson)
 }
 
 /// Whether developer telemetry controls are unlocked in this deployment via `fla_config`
@@ -1103,16 +1130,65 @@ fn audit_rows(
     rows: &mut Vec<Value>,
 ) -> Result<Option<&'static str>, String> {
     let archived_seq = cursor["audit_seq"].as_u64();
-    let mut prefetched = None;
-    if let Some(next_seq) = archived_seq.and_then(|archived| archived.checked_add(1)) {
-        // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys and GC only
-        // removes `seq <= archived`, so probing `archived + 1` avoids listing when caught up.
-        let next_key = format!("audit:{next_seq:020}");
-        match runtime.admin_get(&next_key) {
-            Ok(None) => return Ok(None),
-            Ok(Some(record)) => prefetched = Some((next_key, record)),
-            Err(_) => {}
+    let Some(start_seq) = archived_seq.map_or(Some(0), |archived| archived.checked_add(1)) else {
+        return Ok(None);
+    };
+    let mut prefetched: BTreeMap<String, Record> = BTreeMap::new();
+    let mut found_burst = false;
+    let mut probe_err = false;
+    // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys starting at 0 and GC
+    // only removes `seq <= archived`, so probing up to 3 contiguous keys avoids a Class A list.
+    for offset in 0..3u64 {
+        let Some(seq) = start_seq.checked_add(offset) else {
+            break;
+        };
+        if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
+            for (key, record) in prefetched.into_iter().rev() {
+                if let Some(s) = key
+                    .strip_prefix("audit:")
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    rows.push(auth_audit_row(sid, s, &record.value));
+                }
+            }
+            return Ok(Some("kv_budget"));
         }
+        let key = format!("audit:{seq:020}");
+        match runtime.admin_get(&key) {
+            Ok(Some(record)) => {
+                prefetched.insert(key, record);
+                if offset == 2 {
+                    found_burst = true;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                probe_err = true;
+                break;
+            }
+        }
+    }
+    if !found_burst && !probe_err {
+        for (key, record) in prefetched.into_iter().rev() {
+            if let Some(seq) = key
+                .strip_prefix("audit:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                rows.push(auth_audit_row(sid, seq, &record.value));
+            }
+        }
+        return Ok(None);
+    }
+    if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
+        for (key, record) in prefetched.into_iter().rev() {
+            if let Some(seq) = key
+                .strip_prefix("audit:")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                rows.push(auth_audit_row(sid, seq, &record.value));
+            }
+        }
+        return Ok(Some("kv_budget"));
     }
     let mut truncation_reason = None;
     let mut keys = match list_all(runtime, "audit:") {
@@ -1131,13 +1207,7 @@ fn audit_rows(
         if archived_seq.is_some_and(|archived| seq <= archived) {
             continue;
         }
-        let prefetched_record = match &prefetched {
-            Some((prefetched_key, _)) if prefetched_key.as_str() == key => {
-                prefetched.take().map(|(_, record)| record)
-            }
-            _ => None,
-        };
-        let record = match prefetched_record {
+        let record = match prefetched.remove(&key) {
             Some(record) => record,
             None => {
                 if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
@@ -1298,6 +1368,9 @@ pub fn read_live(
     limit: Option<usize>,
     cursor: Option<&str>,
 ) -> Result<LivePage, LiveReadError> {
+    if kind == LogKind::StorageInventory {
+        return Ok(LivePage::default());
+    }
     if matches!(kind, LogKind::FosUsage | LogKind::ApiTelemetry)
         && !effective_dev_telemetry(runtime)
     {
@@ -1567,7 +1640,6 @@ impl OperationalLogSettings {
 #[cfg(test)]
 mod audit_rows_tests {
     use super::*;
-    use crate::admin::Record;
     use crate::setup::SetupStores;
     use crate::shell::KvPage;
 
@@ -1671,7 +1743,7 @@ mod audit_rows_tests {
     }
 
     #[test]
-    fn audit_rows_falls_back_to_list_and_reuses_prefetched_next_seq() {
+    fn audit_rows_skips_list_and_reuses_up_to_two_prefetched_keys() {
         let rt = AuditRt::default();
         seed_audit(&rt, 5);
         seed_audit(&rt, 6);
@@ -1684,24 +1756,75 @@ mod audit_rows_tests {
             .map(|r| r["source_seq"].as_u64().unwrap())
             .collect();
         assert_eq!(seqs, vec![7, 6]);
-        assert_eq!(rt.lists.get(), 1);
+        assert_eq!(rt.lists.get(), 0);
         assert_eq!(
             *rt.gets.borrow(),
-            vec!["audit:00000000000000000006", "audit:00000000000000000007"]
+            vec![
+                "audit:00000000000000000006",
+                "audit:00000000000000000007",
+                "audit:00000000000000000008",
+            ]
         );
     }
 
     #[test]
-    fn audit_rows_lists_without_probe_when_cursor_seq_missing() {
+    fn audit_rows_falls_back_to_list_on_three_key_burst_and_reuses_prefetched() {
         let rt = AuditRt::default();
-        seed_audit(&rt, 1);
+        for seq in 5..=9 {
+            seed_audit(&rt, seq);
+        }
+        let mut rows = Vec::new();
+        let reason = audit_rows(&rt, "svc1", &json!({"audit_seq": 5}), &mut rows).unwrap();
+        assert_eq!(reason, None);
+        let seqs: Vec<u64> = rows
+            .iter()
+            .map(|r| r["source_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![9, 8, 7, 6]);
+        assert_eq!(rt.lists.get(), 1);
+        assert_eq!(
+            *rt.gets.borrow(),
+            vec![
+                "audit:00000000000000000006",
+                "audit:00000000000000000007",
+                "audit:00000000000000000008",
+                "audit:00000000000000000009",
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_rows_probes_zero_when_cursor_seq_missing() {
+        let rt = AuditRt::default();
         let mut rows = Vec::new();
         let reason = audit_rows(&rt, "svc1", &json!({}), &mut rows).unwrap();
         assert_eq!(reason, None);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["source_seq"], 1);
+        assert!(rows.is_empty());
+        assert_eq!(rt.lists.get(), 0);
+        assert_eq!(*rt.gets.borrow(), vec!["audit:00000000000000000000"]);
+
+        let rt = AuditRt::default();
+        for seq in 0..=3 {
+            seed_audit(&rt, seq);
+        }
+        let mut rows = Vec::new();
+        let reason = audit_rows(&rt, "svc1", &json!({}), &mut rows).unwrap();
+        assert_eq!(reason, None);
+        let seqs: Vec<u64> = rows
+            .iter()
+            .map(|r| r["source_seq"].as_u64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![3, 2, 1, 0]);
         assert_eq!(rt.lists.get(), 1);
-        assert_eq!(*rt.gets.borrow(), vec!["audit:00000000000000000001"]);
+        assert_eq!(
+            *rt.gets.borrow(),
+            vec![
+                "audit:00000000000000000000",
+                "audit:00000000000000000001",
+                "audit:00000000000000000002",
+                "audit:00000000000000000003",
+            ]
+        );
     }
 
     #[test]

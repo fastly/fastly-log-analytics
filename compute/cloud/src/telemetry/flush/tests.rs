@@ -258,6 +258,19 @@ impl Runtime for Rt {
         }
         Ok(self.cache.borrow().get(key).cloned())
     }
+    fn core_cache_replace(
+        &self,
+        key: &str,
+        _: &[&str],
+        _: Duration,
+        update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+    ) -> Result<(), CoreCacheError> {
+        self.cache_op()?;
+        let prev = self.cache.borrow().get(key).cloned();
+        let next = update(prev);
+        self.cache.borrow_mut().insert(key.into(), next);
+        Ok(())
+    }
     fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
         self.cache_op()?;
         if self.fail_purge.get() {
@@ -936,7 +949,7 @@ fn audit_drains_and_outbox_trims_with_stable_indexes() {
         json!({"service_id": SID, "_audit_outbox": outbox}),
     );
     rt.put_kv(
-        "audit:00000000000000000007",
+        "audit:00000000000000000000",
         json!({"time": 1_700_000_000u64, "actor": "u", "action": "login"}),
     );
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
@@ -949,7 +962,7 @@ fn audit_drains_and_outbox_trims_with_stable_indexes() {
     assert_eq!(svc["_audit_outbox_base"], 10);
     let cursor = rt.cursor();
     assert_eq!(cursor.svc_outbox_archived, 60);
-    assert_eq!(cursor.audit_seq, Some(7));
+    assert_eq!(cursor.audit_seq, Some(0));
 
     let before = rt.objects.borrow().len();
     run(&rt, true);
@@ -1395,6 +1408,7 @@ fn a_bucket_backlog_cannot_starve_the_outbox_or_audit_sources() {
     rt.put_kv(
         "logs:cursor:svc1",
         json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 400, "global_end": NOW_MIN - 2,
+               "audit_seq": 6,
                "pending": {"rows": pending.len(), "oldest_min": NOW_MIN - 360, "nonempty": pending}}),
     );
     rt.put_kv(&q("aa"), cron_line("r1"));
@@ -4425,6 +4439,18 @@ fn commit_reuses_collected_audit_keys_without_listing_audit_prefix_twice() {
     inner.set_cursor(NOW_MIN - 4);
     seed_api(&inner, NOW_MIN - 3, &["a"]);
     inner.put_kv(
+        "audit:00000000000000000000",
+        json!({"time": NOW_S - 60, "event": "login", "actor": "admin"}),
+    );
+    inner.put_kv(
+        "audit:00000000000000000001",
+        json!({"time": NOW_S - 59, "event": "login", "actor": "admin"}),
+    );
+    inner.put_kv(
+        "audit:00000000000000000002",
+        json!({"time": NOW_S - 58, "event": "login", "actor": "admin"}),
+    );
+    inner.put_kv(
         "audit:000000000001",
         json!({"time": NOW_S - 60, "event": "login", "actor": "admin"}),
     );
@@ -4443,6 +4469,173 @@ fn commit_reuses_collected_audit_keys_without_listing_audit_prefix_twice() {
     .unwrap();
     assert_eq!(report.status, FlushStatus::Committed);
     assert_eq!(rt.audit_lists.get(), 1);
+}
+
+#[test]
+fn outbox_hint_skips_list_until_adaptive_poll_interval_and_handles_empty_oldest() {
+    struct ListCountRt {
+        inner: Rt,
+        outbox_lists: Cell<u32>,
+    }
+    impl SetupStores for ListCountRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for ListCountRt {
+        fn checks(&self, front_rl: bool) -> Result<Value, String> {
+            self.inner.checks(front_rl)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.config(key)
+        }
+        fn secret(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.secret(key)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            if prefix == outbox_stem(SID) {
+                self.outbox_lists.set(self.outbox_lists.get() + 1);
+            }
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner
+                .core_cache_replace(key, surrogate_keys, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    let settings = OperationalLogSettings::default();
+    let run_it = |rt: &ListCountRt, manual: bool| {
+        rt.inner.cache_ops.set(0);
+        log_flush(rt, SID, Some(&target()), &settings, manual, Instant::now()).unwrap()
+    };
+
+    // depth == 0 -> oldest_s is None, poll interval is 960s.
+    let inner = Rt::new();
+    inner.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 20, "cache_min": NOW_MIN - 20, "last_flush_s": NOW_S - 400}),
+    );
+    let rt = ListCountRt {
+        inner,
+        outbox_lists: Cell::new(0),
+    };
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 1);
+    let stored: OutboxHint =
+        serde_json::from_slice(&rt.inner.cache.borrow()[&outbox_hint_key(SID)].0).unwrap();
+    assert_eq!((stored.depth, stored.oldest_s), (0, None));
+    rt.inner.now.set(NOW_S + 959);
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 1);
+    rt.inner.now.set(NOW_S + 960);
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 2);
+
+    // depth == 1..=3 -> poll interval is 600s; depth == 4..=7 -> poll interval is 180s.
+    for (count, interval_s) in [(2u64, 600u64), (4, 180)] {
+        let inner = Rt::new();
+        let base_bucket = NOW_S / OUTBOX_BUCKET_S - 2;
+        for i in 0..count {
+            inner.put_kv(&outbox_key(SID, base_bucket - i, None), cron_line("r"));
+        }
+        inner.put_kv(
+            &cursor_key(SID),
+            json!({"scan_min": NOW_MIN - 20, "cache_min": NOW_MIN - 20, "last_flush_s": NOW_S - 400}),
+        );
+        let rt = ListCountRt {
+            inner,
+            outbox_lists: Cell::new(0),
+        };
+        assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+        assert_eq!(rt.outbox_lists.get(), 1);
+        rt.inner.now.set(NOW_S + interval_s - 1);
+        assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+        assert_eq!(rt.outbox_lists.get(), 1, "count={count}");
+        rt.inner.now.set(NOW_S + interval_s);
+        assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+        assert_eq!(rt.outbox_lists.get(), 2, "count={count}");
+    }
+
+    // manual bypasses the cached hint.
+    let inner = Rt::new();
+    inner.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 20, "cache_min": NOW_MIN - 20, "last_flush_s": NOW_S - 400}),
+    );
+    let rt = ListCountRt {
+        inner,
+        outbox_lists: Cell::new(0),
+    };
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 1);
+    rt.inner.now.set(NOW_S + 30);
+    let _ = run_it(&rt, true);
+    assert!(rt.outbox_lists.get() >= 2);
 }
 
 #[test]
@@ -4935,6 +5128,67 @@ fn audit_probe_handles_0_1_2_3_plus_and_error_fallback() {
     assert_eq!(rt.audit_lists.get(), 1);
     assert_eq!(rt.inner.cursor().audit_seq, Some(8));
     assert_eq!(string_rows(&rt.inner, "admin_audit").len(), 1);
+
+    // Missing `audit_seq` probes starting at sequence 0.
+    for (count, expected_lists, expected_gets) in [
+        (0u64, 0u32, vec!["audit:00000000000000000000"]),
+        (
+            2,
+            0,
+            vec![
+                "audit:00000000000000000000",
+                "audit:00000000000000000001",
+                "audit:00000000000000000002",
+            ],
+        ),
+        (
+            4,
+            1,
+            vec![
+                "audit:00000000000000000000",
+                "audit:00000000000000000001",
+                "audit:00000000000000000002",
+                "audit:00000000000000000003",
+            ],
+        ),
+    ] {
+        let inner = Rt::new();
+        inner.put_kv(
+            &cursor_key(SID),
+            json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2}),
+        );
+        inner.put_kv(&q("a"), cron_line("r1"));
+        for i in 0..count {
+            inner.put_kv(
+                &format!("audit:{i:020}"),
+                json!({"time": NOW_S - 60 + i, "actor": "u", "action": format!("ev{i}")}),
+            );
+        }
+        let rt = AuditProbeRt {
+            inner,
+            audit_lists: Cell::new(0),
+            audit_gets: RefCell::default(),
+            fail_probe_key: None,
+            fail_probe_once: Cell::new(false),
+        };
+        let rep = log_flush(
+            &rt,
+            SID,
+            Some(&target()),
+            &OperationalLogSettings::default(),
+            true,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(rep.status, FlushStatus::Committed, "count={count}");
+        assert_eq!(rt.audit_lists.get(), expected_lists, "count={count}");
+        assert_eq!(*rt.audit_gets.borrow(), expected_gets, "count={count}");
+        assert_eq!(
+            rt.inner.cursor().audit_seq,
+            (count > 0).then_some(count - 1),
+            "count={count}"
+        );
+    }
 }
 
 #[test]

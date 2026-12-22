@@ -73,6 +73,8 @@ const KV_PAGE: u32 = 1000;
 const MAX_SVC_ENTRIES: u64 = 200;
 const FOS_PUT_TIMEOUT: Duration = Duration::from_secs(30);
 const CURSOR_PREFIX: &str = "logs:cursor:";
+const OUTBOX_HINT_PREFIX: &str = "fla:flush:outbox_hint:v1:";
+const OUTBOX_HINT_SURROGATE: &str = "fla-flush-hint";
 const CACHE_KINDS: [LogKind; 3] = [
     LogKind::FosUsage,
     LogKind::ApiTelemetry,
@@ -266,6 +268,48 @@ pub enum ClearError {
 
 fn cursor_key(sid: &str) -> String {
     format!("{CURSOR_PREFIX}{sid}")
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct OutboxHint {
+    listed_at: u64,
+    depth: u64,
+    oldest_s: Option<u64>,
+}
+
+fn outbox_hint_key(sid: &str) -> String {
+    format!("{OUTBOX_HINT_PREFIX}{sid}")
+}
+
+fn outbox_poll_s(depth: u64) -> u64 {
+    if depth == 0 {
+        960
+    } else if depth >= 4 {
+        180
+    } else {
+        600
+    }
+}
+
+fn read_outbox_hint(runtime: &impl Runtime, sid: &str) -> Option<OutboxHint> {
+    let (body, _) = runtime.core_cache_lookup(&outbox_hint_key(sid)).ok()??;
+    serde_json::from_slice(&body).ok()
+}
+
+fn store_outbox_hint(runtime: &impl Runtime, sid: &str, hint: &OutboxHint, ttl_s: u32) {
+    if ttl_s == 0 {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(hint) {
+        let _ = runtime.core_cache_put(
+            &outbox_hint_key(sid),
+            &[OUTBOX_HINT_SURROGATE],
+            Duration::from_secs(u64::from(ttl_s)),
+            body,
+            Vec::new(),
+        );
+    }
 }
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(record: &Option<Record>) -> T {
@@ -1253,26 +1297,20 @@ fn collect(
     let mut auth_list_deferred = false;
     let (mut auth, all_audit_keys): (Vec<(u64, String)>, Option<Vec<String>>) =
         match cursor.audit_seq {
-            None => {
-                let (keys, _) = list_keys(runtime, "audit:", 11)?;
-                let auth = keys
-                    .iter()
-                    .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
-                    .collect();
-                (auth, Some(keys))
-            }
-            Some(archived) => {
+            Some(archived) if archived == u64::MAX => (Vec::new(), Some(Vec::new())),
+            archived_opt => {
+                let start_seq = archived_opt.map_or(0, |archived| archived + 1);
                 let mut auth = Vec::new();
                 let mut all_keys = Some(Vec::new());
                 let mut found_burst = false;
                 let mut probe_err = false;
-                // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys and GC only
-                // removes `seq <= archived`, so probing up to 3 contiguous keys replaces a Class A list.
-                for offset in 1..=3u64 {
-                    let Some(seq) = archived.checked_add(offset) else {
+                // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys starting at 0
+                // and GC only removes `seq <= archived`, so probing up to 3 keys avoids a Class A list.
+                for offset in 0..3u64 {
+                    let Some(seq) = start_seq.checked_add(offset) else {
                         break;
                     };
-                    if offset > 1 && runtime.admin_remaining_calls() <= after(0, 0, false) + 1 {
+                    if offset > 0 && runtime.admin_remaining_calls() <= after(0, 0, false) + 1 {
                         all_keys = None;
                         auth_list_deferred = true;
                         break;
@@ -1282,7 +1320,7 @@ fn collect(
                         Ok(Some(record)) => {
                             prefetched_auth.insert(key.clone(), record);
                             auth.push((seq, key));
-                            if offset == 3 {
+                            if offset == 2 {
                                 found_burst = true;
                             }
                         }
@@ -1299,7 +1337,7 @@ fn collect(
                         auth = keys
                             .iter()
                             .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
-                            .filter(|(seq, _)| *seq > archived)
+                            .filter(|(seq, _)| archived_opt.is_none_or(|archived| *seq > archived))
                             .collect();
                         all_keys = Some(keys);
                     } else {
@@ -2217,13 +2255,64 @@ pub fn log_flush_reserving(
     );
     report.lookups = scanned.lookups;
     report.scanned_minutes = scanned.minutes;
-    let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
-    let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
-    // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
-    let listed = (!more).then_some(listed);
-    let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
+    let hint_eligible = !manual
+        && !cursor.behind
+        && !fresh
+        && cursor.pending.rows < u64::from(settings.flush_max_rows)
+        && settings.flush_max_age_s > 0
+        && !check_due(&cursor, &[], sid, now, settings, manual).due;
+    let cached_hint = if hint_eligible && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE {
+        read_outbox_hint(runtime, sid).filter(|hint| {
+            let age_ok = match hint.oldest_s {
+                Some(oldest) => now.saturating_sub(oldest) < u64::from(settings.flush_max_age_s),
+                None => hint.depth == 0,
+            };
+            let poll_s = outbox_poll_s(hint.depth).min(u64::from(settings.flush_max_age_s));
+            hint.depth < MAX_OUTBOX_BATCH as u64
+                && cursor.pending.rows.saturating_add(hint.depth)
+                    < u64::from(settings.flush_max_rows)
+                && age_ok
+                && now >= hint.listed_at
+                && now.saturating_sub(hint.listed_at) < poll_s
+        })
+    } else {
+        None
+    };
+    let (listed, due, outbox_depth) = if let Some(hint) = cached_hint {
+        let mut due = check_due(&cursor, &[], sid, now, settings, manual);
+        due.oldest_s = due.oldest_s.into_iter().chain(hint.oldest_s).min();
+        (None, due, hint.depth)
+    } else {
+        let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
+        let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
+        let depth = outbox_page.len() as u64;
+        if !more
+            && depth < MAX_OUTBOX_BATCH as u64
+            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
+        {
+            let outbox_oldest_s = outbox_page
+                .iter()
+                .filter_map(|key| {
+                    outbox_bucket(key, sid).and_then(|b| b.checked_mul(OUTBOX_BUCKET_S))
+                })
+                .min();
+            store_outbox_hint(
+                runtime,
+                sid,
+                &OutboxHint {
+                    listed_at: now,
+                    depth,
+                    oldest_s: outbox_oldest_s,
+                },
+                settings.flush_max_age_s,
+            );
+        }
+        let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
+        // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
+        ((!more).then_some(listed), due, depth)
+    };
     report.oldest_pending_s = due.oldest_s;
-    report.outbox_depth = outbox_page.len() as u64;
+    report.outbox_depth = outbox_depth;
     if !due.due {
         let max_cache_min = cursor.cache_min;
         let purged = purge_ready_up_to(runtime, &mut cursor, max_cache_min);

@@ -1903,22 +1903,132 @@ fn the_outbox_append_counts_its_own_calls_when_remaining_does_not_move() {
 }
 
 #[test]
-fn inventory_replay_needs_only_one_call_per_chunk() {
-    let rt = Rt::default();
-    rt.frozen_remaining.set(Some(2));
+fn inventory_replay_writes_content_addressed_parquet_directly_without_kv() {
+    #[derive(Default)]
+    struct InvRt {
+        puts: RefCell<BTreeMap<String, Vec<u8>>>,
+        kv_ops: Cell<u32>,
+    }
+    impl SetupStores for InvRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for InvRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            NOW_S
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            Ok(None)
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            Ok(true)
+        }
+        fn admin_fos(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<crate::admin::FosResponse, String> {
+            assert_eq!(request.method, "PUT");
+            self.puts
+                .borrow_mut()
+                .insert(request.key.to_owned(), request.body);
+            Ok(crate::admin::FosResponse {
+                status: 200,
+                body: Vec::new(),
+                cdn_cache: None,
+                retry_after: None,
+            })
+        }
+    }
+
+    let rt = InvRt::default();
+    let svc = crate::ingest::worker::worker_service("global", "us-east-1", "logs", "").unwrap();
+    let store = crate::ingest::storage::Store {
+        runtime: &rt,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: std::time::Instant::now(),
+        vcpu_start: 0,
+    };
     for _ in 0..2 {
         publish_inventory(
-            &rt,
-            "global",
+            &store,
             "snap",
             NOW_S,
             &[json!({"snapshot_id":"snap","key":"raw/request/a.zst"})],
         )
         .unwrap();
     }
-    assert_eq!(outbox_keys(&rt).len(), 1);
+    assert_eq!(rt.kv_ops.get(), 0);
+    let puts = rt.puts.borrow();
+    assert_eq!(puts.len(), 1);
+    let (key, body) = puts.iter().next().unwrap();
+    assert!(
+        key.starts_with("processed/ops/storage_inventory/"),
+        "unexpected key: {key}"
+    );
+    assert!(
+        key.contains("/window=") && key.ends_with("-n1.parquet"),
+        "{key}"
+    );
+    let decoded = schema::from_parquet(LogKind::StorageInventory, body.clone()).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0]["snapshot_id"], "snap");
+    assert_eq!(decoded[0]["key"], "raw/request/a.zst");
+    assert_eq!(decoded[0]["timestamp"], NOW_S * 1000);
+}
+
+#[test]
+fn read_live_storage_inventory_returns_empty_without_kv_ops() {
+    let rt = Rt::on_shield();
+    let page = read_live(&rt, "svc1", LogKind::StorageInventory, None, None, None).unwrap();
+    assert!(page.rows.is_empty());
+    assert!(page.next_cursor.is_none());
+    assert!(!page.truncated);
     assert_eq!(rt.gets.get(), 0);
-    assert_eq!(rt.cas_calls.get(), 2);
+
+    let paged = read_live(
+        &rt,
+        "svc1",
+        LogKind::StorageInventory,
+        None,
+        None,
+        Some(LIVE_SOURCE_CURSOR),
+    )
+    .unwrap();
+    assert!(paged.rows.is_empty());
+    assert!(paged.next_cursor.is_none());
+    assert_eq!(rt.gets.get(), 0);
 }
 
 #[test]
