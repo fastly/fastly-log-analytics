@@ -1103,6 +1103,97 @@ fn the_sweep_lists_at_most_two_pages_a_tick_and_resumes_from_its_cursor() {
 }
 
 #[test]
+fn indexed_sweep_gates_full_retention_rescans_by_full_at_and_preserves_window_sweeps() {
+    let start = BASE + 12 * DAY;
+    let fake = Fake::new(start);
+    let mut svc = service();
+    svc.log_retention_days = 10;
+    svc.delete_after = false;
+    fake.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            1,
+            json!({
+                "key": raw_key(start, "wm"),
+                "run_id": "prior",
+                "raw_sources": {},
+                "raw_scan_due": false,
+                "raw_scan": "",
+                "sweep": {"after": "", "at": 0},
+            }),
+        ),
+    );
+    let run_sweep = |fake: &Fake, svc: &fastly_log_analytics::admin::Service| {
+        fake.new_request();
+        let buffer = LogBuffer::new(SID, "req");
+        let mut opts = ingest::coordinator::Options::request(fake);
+        opts.sweep = true;
+        let report =
+            ingest::coordinator::coordinate(fake, svc, "ak", "sk", Instant::now(), &buffer, &opts)
+                .unwrap();
+        telemetry::flush_request_buffer(fake, &buffer);
+        report
+    };
+
+    // First sweep (no full_at) scans full retention and records full_at on completion.
+    put_raw(
+        &fake,
+        BASE + 3 * DAY,
+        "old-1",
+        &[line(BASE + 3 * DAY, "old-1")],
+    );
+    let first = run_sweep(&fake, &svc);
+    assert_eq!((first.stragglers, first.converted), (1, 1));
+    assert_eq!(processed_ips(&fake), ["old-1"]);
+    assert_eq!(
+        fake.kv.borrow()[ingest::WATERMARK_KEY].1["sweep"]["after"],
+        ""
+    );
+    assert_eq!(
+        fake.kv.borrow()[ingest::WATERMARK_KEY].1["sweep"]["full_at"],
+        start
+    );
+
+    // Within SWEEP_S, sweep scans only the last SWEEP_S window and preserves full_at.
+    let mid = start as u64 + ingest::SWEEP_INTERVAL_S;
+    fake.now.set(mid);
+    put_raw(
+        &fake,
+        BASE + 7 * DAY,
+        "old-2",
+        &[line(BASE + 7 * DAY, "old-2")],
+    );
+    put_raw(
+        &fake,
+        mid as i64 - 3600,
+        "recent-1",
+        &[line(mid as i64 - 3600, "recent-1")],
+    );
+    let second = run_sweep(&fake, &svc);
+    assert_eq!((second.stragglers, second.converted), (1, 1));
+    assert_eq!(processed_ips(&fake), ["old-1", "recent-1"]);
+    assert_eq!(
+        fake.kv.borrow()[ingest::WATERMARK_KEY].1["sweep"]["full_at"],
+        start
+    );
+    assert_eq!(
+        fake.kv.borrow()[ingest::WATERMARK_KEY].1["sweep"]["after"],
+        ""
+    );
+
+    // Once SWEEP_S elapses after full_at, the next sweep runs a full-retention scan again.
+    let due = start as u64 + ingest::SWEEP_S;
+    fake.now.set(due);
+    let third = run_sweep(&fake, &svc);
+    assert_eq!((third.stragglers, third.converted), (1, 1));
+    assert_eq!(processed_ips(&fake), ["old-1", "old-2", "recent-1"]);
+    assert_eq!(
+        fake.kv.borrow()[ingest::WATERMARK_KEY].1["sweep"]["full_at"],
+        due
+    );
+}
+
+#[test]
 fn below_floor_compares_keys_only_against_a_string_floor() {
     let floor = raw_floor("request", BASE + 60);
     let below = raw_key(BASE, "a");

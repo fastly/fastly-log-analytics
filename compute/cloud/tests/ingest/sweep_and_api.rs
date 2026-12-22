@@ -1230,6 +1230,121 @@ fn logged_traffic_degrades_gracefully_when_fastly_stats_fail() {
 }
 
 #[test]
+fn logged_traffic_caches_ingested_rows_and_bypasses_reset_or_incomplete_pages() {
+    let fake = Fake::new(BASE);
+    tick_runtime(&fake);
+    let today = BASE / 86_400 * 86_400;
+    let d1 = today - 3 * 86_400;
+    let d2 = today - 2 * 86_400;
+    let d3 = today - 86_400;
+    let k1a = ingest::processed_key("processed/request/", d1 + 3600, d1 + 3660, "r1", 10);
+    let k1b = ingest::processed_key("processed/request/", d1 + 7200, d1 + 7260, "r2", 15);
+    let k2 = ingest::processed_key("processed/request/", d2 + 3600, d2 + 3660, "r1", 20);
+    let k3 = ingest::processed_key("processed/request/", d3 + 3600, d3 + 3660, "r1", 30);
+    fake.bucket.borrow_mut().insert(k1a, vec![1]);
+    fake.bucket.borrow_mut().insert(k2, vec![1]);
+    fake.bucket.borrow_mut().insert(k3, vec![1]);
+
+    let rows_of = |body: &Value| -> Vec<Option<u64>> {
+        body["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["ingested_rows"].as_u64())
+            .collect()
+    };
+
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(10), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 3);
+
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(10), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 0);
+
+    fake.bucket.borrow_mut().insert(k1b, vec![1]);
+    let mut resetting = serde_json::to_value(service()).unwrap();
+    resetting["data_reset"] = json!({
+        "job_id": "reset-1",
+        "reset_at": today,
+        "phase": "cleanup",
+        "started_at": today,
+        "actor": "admin",
+    });
+    fake.kv
+        .borrow_mut()
+        .insert(format!("svc:{SID}"), (2, resetting));
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(25), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 3);
+
+    fake.kv.borrow_mut().insert(
+        format!("svc:{SID}"),
+        (3, serde_json::to_value(service()).unwrap()),
+    );
+    fastly_log_analytics::shell::Runtime::core_cache_purge(
+        &fake,
+        &format!("fla-traffic-rows-{SID}"),
+    )
+    .unwrap();
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(25), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 3);
+
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(25), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 0);
+
+    fake.cache.borrow_mut().clear();
+    fake.cache_tags.borrow_mut().clear();
+    fake.max_list_keys.set(Some(1));
+    fake.on_list.set(Some(|f| f.calls.set(BUDGET - 2)));
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(10), None, None]);
+    assert_eq!(lists() - before, 1);
+
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(25), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 4);
+
+    fake.calls.set(0);
+    fake.cache_ops.set(0);
+    let before = lists();
+    let (status, body, _) = logs_call(&fake, "GET", "/api/admin/usage/logged-traffic", Value::Null);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(rows_of(&body), vec![Some(25), Some(20), Some(30)]);
+    assert_eq!(lists() - before, 0);
+}
+
+#[test]
 fn service_stats_degrades_gracefully_when_fastly_stats_fail() {
     let fake = Fake::new(BASE);
     tick_runtime(&fake);

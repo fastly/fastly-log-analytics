@@ -242,6 +242,8 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep_next: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_full: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_stop: Option<String>,
@@ -940,7 +942,7 @@ fn plan_new<R: Runtime>(
     let scan_due = !ctx.rum()
         && ctx.options.sweep
         && watermark.is_some_and(|r| r.value["raw_scan_due"] == true);
-    let recent_floor = coalesce_recent_floor(ctx, watermark);
+    let recent_floor = coalesce_recent_floor(ctx, record, watermark);
     let mut prefetched_recent = None;
     let page = if let Some(floor) = recent_floor.as_deref() {
         let combined = ctx
@@ -1208,6 +1210,7 @@ struct RecentScan {
 
 fn coalesce_recent_floor<R: Runtime>(
     ctx: &Ctx<'_, '_, R>,
+    record: Option<&Record>,
     watermark: Option<&Record>,
 ) -> Option<String> {
     let watermark = watermark?;
@@ -1220,12 +1223,33 @@ fn coalesce_recent_floor<R: Runtime>(
     {
         return None;
     }
+    let no_room = if ctx.rum() {
+        ctx.width_room(2) == 0
+    } else {
+        ctx.width_room(5) == 0
+            || ctx.runtime().admin_remaining_calls() < ctx.reserve() + AFTER_DISPATCH + 9
+    };
+    if ctx.elapsed() >= DISPATCH_BY || !ctx.within_vcpu() || no_room {
+        return None;
+    }
+    let now = ctx.runtime().now();
+    // Skip coalescing during an active high-volume backlog so burst ticks avoid a wasted
+    // floor LIST and receive a full forward page past the watermark.
+    let recent_backlog = record.is_some_and(|r| {
+        r.value["backlog"] == true
+            && r.value["raw_keys"]
+                .as_array()
+                .is_some_and(|keys| keys.len() >= LIST_PAGE / 2)
+            && r.value["created_at"]
+                .as_u64()
+                .is_some_and(|at| now.saturating_sub(at) <= 2 * u64::from(ctx.log_period()))
+    });
+    if recent_backlog {
+        return None;
+    }
     let wm_key = root["key"].as_str()?;
     let prefix = ctx.raw_prefix();
-    let first_minute = ctx
-        .runtime()
-        .now()
-        .saturating_sub(settle_s(ctx.log_period())) as i64;
+    let first_minute = now.saturating_sub(settle_s(ctx.log_period())) as i64;
     let minute = raw_key_minute(wm_key, &prefix)?;
     if minute < first_minute - first_minute.rem_euclid(60) {
         return None;
@@ -1698,6 +1722,34 @@ fn straggler(object: &Object, passes: &[(String, u64)]) -> bool {
         .is_some_and(|at| at.unix_timestamp() > (pass.1 + UPLOAD_SKEW_S) as i64)
 }
 
+fn next_sweep_state(
+    indexed: bool,
+    sweep_full: Option<bool>,
+    next_after: &str,
+    prev_sweep: Option<&Value>,
+    now: u64,
+) -> Value {
+    let mut obj = json!({"after": next_after, "at": now});
+    if !indexed {
+        return obj;
+    }
+    let full_at = if sweep_full == Some(true) && next_after.is_empty() {
+        now
+    } else {
+        prev_sweep.and_then(|s| s["full_at"].as_u64()).unwrap_or(0)
+    };
+    if full_at > 0 {
+        obj["full_at"] = full_at.into();
+    }
+    if !next_after.is_empty()
+        && (sweep_full == Some(false)
+            || (sweep_full.is_none() && prev_sweep.is_some_and(|s| s["narrow"] == true)))
+    {
+        obj["narrow"] = true.into();
+    }
+    obj
+}
+
 /// The straggler sweep: at most `SWEEP_LISTS` LISTs over the last `SWEEP_S` of minute
 /// directories below the watermark, resuming from the watermark's `sweep` cursor. Objects FOS
 /// dated after the LIST that passed their key are planned on their own (`straggler`) and get an
@@ -1738,15 +1790,21 @@ fn sweep<R: Runtime>(
         .map(|entry| entry.0.as_str())
         .collect();
     let raw_prefix = ctx.raw_prefix();
-    let lookback = if ctx.rum() || value["raw_sources"].is_null() {
+    let saved_after = value["sweep"]["after"].as_str().unwrap_or_default();
+    let saved_full_at = value["sweep"]["full_at"].as_u64().unwrap_or(0);
+    let saved_narrow = value["sweep"]["narrow"] == true;
+    let run_full = indexed
+        && if !saved_after.is_empty() {
+            !saved_narrow
+        } else {
+            saved_full_at == 0 || now >= saved_full_at.saturating_add(SWEEP_S)
+        };
+    let lookback = if !run_full {
         SWEEP_S
     } else {
         u64::from(ctx.store.service.log_retention_days).max(1) * 86_400
     };
-    let floor = if !ctx.rum()
-        && !value["raw_sources"].is_null()
-        && ctx.store.service.log_retention_days == 0
-    {
+    let floor = if run_full && ctx.store.service.log_retention_days == 0 {
         raw_prefix.clone()
     } else {
         format!(
@@ -1814,7 +1872,14 @@ fn sweep<R: Runtime>(
     found.truncate(room);
     if found.is_empty() {
         let mut updated = value.clone();
-        updated["sweep"] = json!({"after": if complete { &cursor } else { &after }, "at": now});
+        let next_after = if complete { &cursor } else { &after };
+        updated["sweep"] = next_sweep_state(
+            indexed,
+            indexed.then_some(run_full),
+            next_after,
+            value.get("sweep"),
+            now,
+        );
         if !runtime.admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)? {
             ctx.report.mark_busy(BusyReason::CasConflict);
         }
@@ -1859,6 +1924,7 @@ fn sweep<R: Runtime>(
     let chosen = &found[..plan.raw_keys.len()];
     complete = complete && chosen.len() == found.len();
     plan.sweep_next = Some(if complete { cursor } else { after });
+    plan.sweep_full = indexed.then_some(run_full);
     plan.plan_id = plan_id(
         &plan.stream,
         &plan.table,
@@ -2930,7 +2996,14 @@ fn commit<R: Runtime>(
         value["raw_sources"] = indexed_sources;
     }
     if let Some(after) = &plan.sweep_next {
-        value["sweep"] = json!({"after": after, "at": now});
+        let indexed = !ctx.rum() && !value["raw_sources"].is_null();
+        value["sweep"] = next_sweep_state(
+            indexed,
+            plan.sweep_full,
+            after,
+            watermark.map(|r| &r.value["sweep"]),
+            now,
+        );
     }
     if let Some(after) = &plan.recent_after {
         value["raw_scan"] = after.clone().into();
@@ -3432,6 +3505,7 @@ fn cleanup_and_replan<R: Runtime>(
             .and_then(|r| r.value["sweep"]["after"].as_str())
             .unwrap_or_default();
         replanned.sweep_next = Some(prior.to_owned());
+        replanned.sweep_full = None;
     }
     replanned.plan_id = plan_id(
         &replanned.stream,

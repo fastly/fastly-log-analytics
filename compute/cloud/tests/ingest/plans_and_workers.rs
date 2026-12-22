@@ -4333,3 +4333,135 @@ fn steady_state_idle_and_small_tail_use_single_fos_list() {
     assert!(lists() - before_overflow >= 2);
     assert!(overflow.converted >= 1);
 }
+
+#[test]
+fn coalesce_recent_floor_skips_floor_list_on_active_backlog_and_low_budget() {
+    let wm_key = raw_key(BASE + 120, "m0");
+    let mut svc = service();
+    svc.delete_after = false;
+    let buffer = LogBuffer::new(SID, "req");
+    let opts = ingest::coordinator::Options::request(&Fake::new(BASE + 180));
+
+    // Active high-volume backlog skips the floor LIST and reads directly from start_after.
+    let fake_backlog = Fake::new(BASE + 180);
+    let prior_plan = ingest::coordinator::Plan {
+        version: ingest::coordinator::PLAN_VERSION,
+        plan_id: "prior".into(),
+        backlog: true,
+        created_at: (BASE + 180) as u64,
+        raw_keys: vec!["k".into(); ingest::LIST_PAGE / 2],
+        ..Default::default()
+    };
+    fake_backlog.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            1,
+            json!({"key": wm_key, "run_id": "prior", "raw_sources": {}, "raw_scan_due": false, "raw_scan": ""}),
+        ),
+    );
+    fake_backlog.kv.borrow_mut().insert(
+        ingest::PLAN_KEY.into(),
+        (1, serde_json::to_value(prior_plan).unwrap()),
+    );
+    for i in 0..ingest::LIST_PAGE {
+        put_raw(
+            &fake_backlog,
+            BASE + 60,
+            &format!("old-{i:03}"),
+            &[line(BASE + 60, "old")],
+        );
+    }
+    for i in 0..(ingest::LIST_PAGE / 2) {
+        put_raw(
+            &fake_backlog,
+            BASE + 180,
+            &format!("f{i:03}"),
+            &[line(BASE + 180, "fwd")],
+        );
+    }
+    let before = lists();
+    let backlog_report = ingest::coordinator::coordinate(
+        &fake_backlog,
+        &svc,
+        "ak",
+        "sk",
+        Instant::now(),
+        &buffer,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(lists() - before, 1, "active backlog must skip floor LIST");
+    assert!(backlog_report.converted > 0);
+
+    // A stale backlog plan (> 2 * log_period old) still coalesces to a single LIST when idle.
+    let fake_stale = Fake::new(BASE + 180);
+    let stale_plan = ingest::coordinator::Plan {
+        version: ingest::coordinator::PLAN_VERSION,
+        plan_id: "prior".into(),
+        backlog: true,
+        created_at: (BASE + 180 - 3 * 60) as u64,
+        raw_keys: vec!["k".into(); ingest::LIST_PAGE / 2],
+        ..Default::default()
+    };
+    fake_stale.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            1,
+            json!({"key": wm_key, "run_id": "prior", "raw_sources": {}, "raw_scan_due": false, "raw_scan": ""}),
+        ),
+    );
+    fake_stale.kv.borrow_mut().insert(
+        ingest::PLAN_KEY.into(),
+        (1, serde_json::to_value(stale_plan).unwrap()),
+    );
+    put_raw(&fake_stale, BASE + 60, "late", &[line(BASE + 60, "late")]);
+    let before_stale = lists();
+    let stale_report = ingest::coordinator::coordinate(
+        &fake_stale,
+        &svc,
+        "ak",
+        "sk",
+        Instant::now(),
+        &buffer,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(lists() - before_stale, 1);
+    assert_eq!(stale_report.converted, 1);
+
+    // Without room for recent_candidates, coalesce_recent_floor skips the floor LIST.
+    let fake_low = Fake::new(BASE + 180);
+    fake_low.kv.borrow_mut().insert(
+        ingest::WATERMARK_KEY.into(),
+        (
+            1,
+            json!({"key": wm_key, "run_id": "prior", "raw_sources": {}, "raw_scan_due": false, "raw_scan": ""}),
+        ),
+    );
+    for i in 0..ingest::LIST_PAGE {
+        put_raw(
+            &fake_low,
+            BASE + 60,
+            &format!("old-{i:03}"),
+            &[line(BASE + 60, "old")],
+        );
+    }
+    put_raw(&fake_low, BASE + 180, "fwd", &[line(BASE + 180, "fwd")]);
+    fake_low.new_request();
+    fake_low.calls.set(BUDGET - 10 - ingest::TICK_RESERVE);
+    let low_opts = ingest::coordinator::Options::request(&fake_low);
+    let before_low = lists();
+    let low_report = ingest::coordinator::coordinate(
+        &fake_low,
+        &svc,
+        "ak",
+        "sk",
+        Instant::now(),
+        &buffer,
+        &low_opts,
+    )
+    .unwrap();
+    assert_eq!(lists() - before_low, 1, "low budget must skip floor LIST");
+    assert_eq!(low_report.listed, 1);
+    assert_eq!(low_report.shards_dispatched, 1);
+}
