@@ -950,6 +950,28 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             assert clickhouse_service_counts(sid)["request_facts"] > 0
             assert clickhouse_service_counts(other_sid)["request_facts"] > 0
 
+            def assert_only_billing_tombstones(service_id: str) -> None:
+                counts = postgres_service_counts(service_id)
+                assert all(
+                    value == 0
+                    for table, value in counts.items()
+                    if table not in ("high_scale_source_objects", "high_scale_archive_manifests")
+                )
+                with pg_meta.get_pg_pool().connection() as conn, conn.cursor() as cur:
+                    live_sources = cur.execute(
+                        "SELECT count(*) FROM high_scale_source_objects "
+                        "WHERE service_id = %s AND (status <> 'source_deleted' OR archive_manifest_id IS NOT NULL)",
+                        (service_id,),
+                    ).fetchone()[0]
+                    live_manifests = cur.execute(
+                        "SELECT count(*) FROM high_scale_archive_manifests "
+                        "WHERE service_id = %s AND (state <> 'source_deleted' OR archive_expired_at IS NULL "
+                        "OR position(':reset-' in manifest_id) = 0)",
+                        (service_id,),
+                    ).fetchone()[0]
+                assert live_sources == 0
+                assert live_manifests == 0
+
             reset = admin.post(
                 "/api/admin/reset-logs",
                 headers={"x-service-id": sid},
@@ -959,7 +981,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             assert '"type": "done"' in reset.text, reset.text
             assert objects.list_keys() == []
             assert other_objects.list_keys() == other_objects_before
-            assert all(value == 0 for value in postgres_service_counts(sid).values())
+            assert_only_billing_tombstones(sid)
             assert all(value == 0 for value in clickhouse_service_counts(sid).values())
             assert postgres_service_counts(other_sid)["high_scale_source_objects"] > 0
             assert clickhouse_service_counts(other_sid)["request_facts"] > 0
@@ -985,7 +1007,7 @@ def _run_high_scale_disposable_journey(tmp_path: Path, monkeypatch: pytest.Monke
             assert bucket not in buckets
             assert other_bucket in buckets
             assert other_objects.list_keys() == other_objects_before
-            assert all(value == 0 for value in postgres_service_counts(sid).values())
+            assert_only_billing_tombstones(sid)
             assert all(value == 0 for value in clickhouse_service_counts(sid).values())
             assert postgres_service_counts(other_sid)["high_scale_source_objects"] > 0
             assert clickhouse_service_counts(other_sid)["request_facts"] > 0
