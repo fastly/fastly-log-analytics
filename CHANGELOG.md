@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **High-Scale usage logging is on by default**, as on Cloud, so a new install records the app's own CDN-URL reads and the Fastly reconciliation rows without being switched on. Turn it off with `enabled` in the usage-logging settings.
+
 ### Fixed
 
 - **High-Scale `/usage` accounting** — ClickHouse queries, Fastly API calls and other non-storage requests are no longer counted as Object Storage Class B operations, and admin raw-file downloads are counted exactly once. Fastly's log-object uploads now count as Class A operations, "Log Lines Ingested" counts raw log lines (a RUM beacon line once) instead of expanded rows, and RUM operations count beacon requests with one Class A operation per log object instead of one per page view. The cost estimator batches RUM beacons into log objects the same way. A cold-start restore keeps raw and archive objects' original write times, so it no longer bills them again as new. "Deleted (Still Billed)" counts retention-expired archive objects only while their 30-day minimum is running. Object Storage requests ClickHouse makes for console queries on `archive_logs` are now counted. Storage Impact lists raw files that are still stored under Live Storage (all of them when raw deletion is off) instead of under "Deleted (Still Billed)" or not at all. The object count beside "Request data" no longer includes RUM archive objects. A custom range that reaches back past pruned billing-ledger rows is now marked partial instead of complete, a service without archive objects is no longer marked partial in the preset ranges, and the MCP `fla_storage_billing` tool reports live, deleted and minimum-charge GB-hours under their own names with their sum as the total. High-Scale's RUM daily average covers only the days whose records are still kept (30), and the estimator's measured RUM beacons per day leaves out today's partial day. The High-Scale cost estimator sizes log objects from the measured log objects per flush instead of guessing a node count from traffic.
