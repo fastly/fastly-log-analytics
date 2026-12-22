@@ -88,6 +88,21 @@ pub struct Day {
     pub empty_raw_hours: BTreeSet<i64>,
 }
 
+impl Day {
+    /// Whether `day_compacts` hold every live row, so no hour has a raw file left. A commit cannot
+    /// mark a busy hour in `empty_raw_hours`, because the hour's record is a chain of blocks.
+    /// A daily file that began before the first hour still counts rows that retention took out of
+    /// `statistics`, so the two totals prove nothing for that day.
+    fn is_fully_compacted(&self) -> bool {
+        self.hours.keys().next().is_some_and(|first| {
+            self.day_compacts
+                .iter()
+                .all(|file| file_bounds(&file.key).is_some_and(|(start, _)| start >= *first))
+        }) && !self.day_compacts.is_empty()
+            && self.day_compacts.iter().map(|file| file.rows).sum::<u64>() == self.statistics.rows
+    }
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Statistics {
     pub earliest: Option<i64>,

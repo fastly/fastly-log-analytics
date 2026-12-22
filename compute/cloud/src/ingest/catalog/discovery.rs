@@ -81,6 +81,12 @@ struct State {
     empty_raw_hours: BTreeSet<i64>,
 }
 
+impl State {
+    fn day_bundle_due(&self) -> bool {
+        self.day_bundle.is_some() && !self.day_bundle_ready
+    }
+}
+
 pub struct Page {
     pub files: Vec<Value>,
     pub summaries: Vec<Value>,
@@ -317,7 +323,9 @@ fn upcoming(
         if let Some(reference) = &state.day_bundle {
             keys.push((reference.key.clone(), COVERAGE_LIMIT));
         }
-        return keys;
+        if !state.hours.is_empty() {
+            return keys;
+        }
     }
     let mut estimate = 0;
     for (index, (hour, head)) in state.hours.iter().enumerate().skip(state.hour) {
@@ -530,6 +538,11 @@ fn enter_day(
     state.day_bundle_listed = false;
     let from_ms = from.saturating_mul(1000);
     let to_ms = to.saturating_mul(1000);
+    let fully_compacted = index.is_fully_compacted();
+    let mut empty_raw_hours = index.empty_raw_hours;
+    if fully_compacted {
+        empty_raw_hours.extend(index.hours.keys());
+    }
     state.day_compacts = if !state.summary {
         index
             .day_compacts
@@ -559,13 +572,13 @@ fn enter_day(
                 && hour.saturating_add(3600) > from.saturating_sub(3600)
                 && state.skip_hours.get(hour) != Some(&reference.generation)
                 && (state.summary
-                    || !index.empty_raw_hours.contains(hour)
+                    || !empty_raw_hours.contains(hour)
                     || (include_summaries
                         && state.day_bundle.is_none()
                         && state.summary_counts.get(hour).copied().unwrap_or(0) > 0))
         })
         .collect();
-    state.empty_raw_hours = index.empty_raw_hours;
+    state.empty_raw_hours = empty_raw_hours;
     state.hour = 0;
     state.current = state.hours.first().map(|(_, r)| r.clone());
     state.offset = 0;
@@ -600,7 +613,10 @@ fn walk<R: Runtime>(
         if !admitted(store) {
             break;
         }
-        if state.day_compact_offset >= state.day_compacts.len() && state.hour >= state.hours.len() {
+        if state.day_compact_offset >= state.day_compacts.len()
+            && !state.day_bundle_due()
+            && state.hour >= state.hours.len()
+        {
             let Some((day, key)) = state.days.get(state.day).cloned() else {
                 break;
             };
@@ -620,6 +636,7 @@ fn walk<R: Runtime>(
             day_keys.insert(day, key.clone());
             state.day += 1;
             if state.hours.is_empty() && state.day_compacts.is_empty() {
+                state.day_bundle = None;
                 clean_days.insert(day, key);
                 continue;
             }
@@ -639,9 +656,6 @@ fn walk<R: Runtime>(
         }
         if files.len() >= FILES_PAGE {
             break;
-        }
-        if state.hour >= state.hours.len() {
-            continue;
         }
         if !state.day_bundle_ready {
             if let Some(reference) = &state.day_bundle {
@@ -667,6 +681,9 @@ fn walk<R: Runtime>(
                 }
             }
             state.day_bundle_ready = true;
+        }
+        if state.hour >= state.hours.len() {
+            continue;
         }
         if files.len() >= FILES_PAGE || summaries.len() >= FILES_PAGE {
             break;
@@ -837,6 +854,7 @@ fn walk<R: Runtime>(
     }
     let complete = state.day >= state.days.len()
         && state.day_compact_offset >= state.day_compacts.len()
+        && !state.day_bundle_due()
         && (state.hour >= state.hours.len()
             || (state.current.is_none() && state.hour + 1 >= state.hours.len()));
     let next = if complete {
@@ -860,6 +878,7 @@ fn walk<R: Runtime>(
         .and_then(|_| state.hours.get(state.hour).map(|(hour, _)| *hour));
     let open_day = if next.is_some()
         && (state.day_compact_offset < state.day_compacts.len()
+            || state.day_bundle_due()
             || state.hour < state.hours.len()
             || state.current.is_some())
     {
@@ -2670,6 +2689,249 @@ mod tests {
             panic!("10 day-compacted days have 0 active hours, so forked_page returns inline Page");
         };
         assert_eq!(fork_p.files.len(), 10);
+    }
+
+    fn store<'a>(runtime: &'a MockRt, service: &'a Service) -> Store<'a, MockRt> {
+        Store {
+            runtime,
+            service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        }
+    }
+
+    fn listed(values: &[Value]) -> BTreeSet<String> {
+        values
+            .iter()
+            .map(|file| file["key"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn day_compact(day: i64, rows: u64, n: usize) -> Output {
+        Output {
+            key: format!(
+                "processed/request/{}compact={day}-{}-c1-n{rows}-{n:016x}.parquet",
+                crate::ingest::day_dir(day),
+                day + 86_400
+            ),
+            rows,
+            bytes: 1024,
+            ..Default::default()
+        }
+    }
+
+    /// A busy service's day after daily compaction: `compacts` hold its rows, and each hour's
+    /// record is a chain of blocks, so no commit marked the hour empty. The chains name no
+    /// object, so a walk that reads one fails.
+    fn compacted_day(day: i64, compacts: Vec<Output>) -> Day {
+        let hours = (0..24).map(|h| day + h * 3600);
+        Day {
+            version: VERSION,
+            service_id: Some(test_service().service_id),
+            hours: hours
+                .clone()
+                .map(|hour| {
+                    let key = format!("processed/_catalog/unread-{hour}.json");
+                    (hour, Reference { key, generation: 1 })
+                })
+                .collect(),
+            statistics: super::super::Statistics {
+                rows: compacts.iter().map(|file| file.rows).sum(),
+                ..Default::default()
+            },
+            summary_counts: hours.map(|hour| (hour, 60)).collect(),
+            day_compacts: compacts,
+            ..Default::default()
+        }
+    }
+
+    /// Serves `days`, each with a day bundle, and returns the bundles' keys.
+    fn bundled_catalog(
+        days: Vec<(i64, Day)>,
+        mut objects: BTreeMap<String, Vec<u8>>,
+    ) -> (MockRt, BTreeSet<String>) {
+        let mut head = Head {
+            version: VERSION,
+            generation: 1,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let mut keys = BTreeSet::new();
+        let mut end = 0;
+        for (day, index) in days {
+            let file = Output {
+                key: format!(
+                    "processed/summary_bundle/request/{}day_bundle=c1440-n240-h0000000000000000.parquet",
+                    crate::ingest::day_dir(day)
+                ),
+                ..Default::default()
+            };
+            keys.insert(file.key.clone());
+            let coverage = bundles::Coverage {
+                file,
+                start: day,
+                end: day + 86_400,
+                windows: BTreeSet::new(),
+                hours: index.hours.clone(),
+                built_generation: 1,
+            };
+            let (day_key, coverage_key) = (
+                format!("processed/_catalog/day-{day}.json"),
+                format!("processed/_catalog/coverage-{day}.json"),
+            );
+            objects.insert(day_key.clone(), serde_json::to_vec(&index).unwrap());
+            objects.insert(coverage_key.clone(), serde_json::to_vec(&coverage).unwrap());
+            head.days.insert(day, day_key);
+            head.day_bundles.insert(
+                day,
+                Reference {
+                    key: coverage_key,
+                    generation: 1,
+                },
+            );
+            end = day + 86_400;
+        }
+        let rt = MockRt {
+            now: end as u64 + 86_400,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": head }),
+            )])),
+            objects: RefCell::new(objects),
+        };
+        (rt, keys)
+    }
+
+    #[test]
+    fn compacted_days_list_from_their_index_and_day_bundle_alone() {
+        let svc = test_service();
+        let day0 = day_start(BASE);
+        let days: Vec<_> = (0..30)
+            .map(|d| day0 + d * 86_400)
+            .map(|day| (day, compacted_day(day, vec![day_compact(day, 240, 1)])))
+            .collect();
+        let compacts: BTreeSet<String> = days
+            .iter()
+            .flat_map(|(_, index)| index.day_compacts.iter().map(|file| file.key.clone()))
+            .collect();
+        let (rt, bundle_keys) = bundled_catalog(days, BTreeMap::new());
+        let store = store(&rt, &svc);
+        let end = day0 + 30 * 86_400;
+
+        let month = page(&store, day0, end, false, true, None).unwrap();
+        assert!(month.next.is_none());
+        assert_eq!(listed(&month.files), compacts);
+        assert_eq!(listed(&month.summaries), bundle_keys);
+
+        let raw = page(&store, day0, end, false, false, None).unwrap();
+        assert_eq!(listed(&raw.files), compacts);
+
+        let week = day0 + 7 * 86_400;
+        let Start::Page(week) = forked_page(&store, day0, week, false, true, (day0, week)).unwrap()
+        else {
+            panic!("a week with no live hours lists in one page");
+        };
+        assert_eq!((week.files.len(), week.summaries.len()), (7, 7));
+        assert!(week.next.is_none());
+    }
+
+    #[test]
+    fn a_page_that_fills_before_a_day_bundle_leaves_it_to_the_next_page() {
+        let svc = test_service();
+        let day = day_start(BASE);
+        let compacts = (0..FILES_PAGE).map(|n| day_compact(day, 1, n)).collect();
+        let (rt, bundle_keys) =
+            bundled_catalog(vec![(day, compacted_day(day, compacts))], BTreeMap::new());
+        let store = store(&rt, &svc);
+
+        let first = page(&store, day, day + 86_400, false, true, None).unwrap();
+        assert_eq!((first.files.len(), first.summaries.len()), (FILES_PAGE, 0));
+        let next = first.next.expect("the day bundle is still to be listed");
+        let second = page(&store, day, day + 86_400, false, true, Some(&next)).unwrap();
+        assert_eq!(listed(&second.summaries), bundle_keys);
+        assert!(second.files.is_empty() && second.next.is_none());
+    }
+
+    #[test]
+    fn live_hourly_files_are_listed_unless_daily_files_hold_every_row() {
+        let svc = test_service();
+        let day = day_start(BASE);
+        let file = |hour: i64, rows: u64| Output {
+            key: format!(
+                "processed/request/{}window={hour}-{}-r1s0-n{rows}.parquet",
+                crate::ingest::hour_dir(hour),
+                hour + 60
+            ),
+            rows,
+            bytes: 512,
+            ..Default::default()
+        };
+        // A late file adds to the day's rows. Retention instead rebuilds them from the hours it
+        // keeps, while a daily file that began earlier still counts its expired rows, so the two
+        // totals can agree by chance.
+        for (case, first_hour, live_rows, day_rows) in
+            [("late file", 0, 5, 245), ("retention", 6, 100, 240)]
+        {
+            let (moved, live) = (day + first_hour * 3600, day + (first_hour + 1) * 3600);
+            let block = |hour, files, replaces, previous: Option<&str>| Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 1,
+                hour,
+                previous: previous.map(|key| Reference {
+                    key: key.into(),
+                    generation: 1,
+                }),
+                files,
+                summaries: Vec::new(),
+                replaces,
+                committed_at: BTreeMap::new(),
+            };
+            let objects = BTreeMap::from(
+                [
+                    (
+                        "old",
+                        block(moved, vec![file(moved, 240)], Vec::new(), None),
+                    ),
+                    (
+                        "moved",
+                        block(moved, Vec::new(), vec![file(moved, 240).key], Some("old")),
+                    ),
+                    (
+                        "live",
+                        block(live, vec![file(live, live_rows)], Vec::new(), None),
+                    ),
+                ]
+                .map(|(key, block)| (key.to_owned(), serde_json::to_vec(&block).unwrap())),
+            );
+            let mut index = compacted_day(day, vec![day_compact(day, 240, 1)]);
+            index.statistics.rows = day_rows;
+            index.hours = [(moved, "moved"), (live, "live")]
+                .map(|(hour, key)| {
+                    (
+                        hour,
+                        Reference {
+                            key: key.into(),
+                            generation: 1,
+                        },
+                    )
+                })
+                .into();
+            let (rt, _) = bundled_catalog(vec![(day, index)], objects);
+            let p = page(&store(&rt, &svc), day, day + 86_400, false, false, None).unwrap();
+            assert_eq!(
+                listed(&p.files),
+                BTreeSet::from([day_compact(day, 240, 1).key, file(live, live_rows).key]),
+                "{case}"
+            );
+        }
     }
 
     #[test]
