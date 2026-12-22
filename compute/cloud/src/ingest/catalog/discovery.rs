@@ -21,6 +21,110 @@ use std::collections::{BTreeMap, BTreeSet};
 const STATE_LIMIT: usize = 4 * 1024 * 1024;
 const IDENTITY_LIMIT: usize = 16_384;
 pub const SNAPSHOT_SECONDS: u64 = 600;
+const INLINE_CURSOR_MAX_BYTES: usize = 3_072;
+const CURSOR_INLINE_PREFIX: &str = "z1:";
+const CURSOR_CACHE_PREFIX: &str = "cc:";
+const CURSOR_CACHE_RESERVE: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorMode {
+    Fos,
+    Ephemeral,
+}
+
+fn decode_zstd_limited(compressed: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|_| "catalog_cursor_invalid".to_owned())?;
+    let mut out = Vec::new();
+    decoder
+        .take(limit as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| "catalog_cursor_invalid".to_owned())?;
+    if out.len() > limit {
+        return Err("catalog_cursor_invalid".into());
+    }
+    Ok(out)
+}
+
+fn cursor_cache_key(service_id: &str, digest: &str) -> String {
+    format!("fla-cat-cur:{service_id}:{digest}")
+}
+
+pub(super) fn save_ephemeral_cursor<R: Runtime>(
+    store: &Store<'_, R>,
+    key_prefix: &str,
+    body: Vec<u8>,
+) -> Result<String, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let compressed = zstd::stream::encode_all(body.as_slice(), 1).map_err(|e| e.to_string())?;
+    if compressed.len() <= INLINE_CURSOR_MAX_BYTES {
+        return Ok(format!(
+            "{CURSOR_INLINE_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(&compressed)
+        ));
+    }
+    if crate::shell::cache_ops_remaining(store.runtime) > CURSOR_CACHE_RESERVE {
+        let digest = compute_common::crypto::sha256_hex(&compressed);
+        let cache_key = cursor_cache_key(&store.service.service_id, &digest);
+        let surrogate = format!("fla-cat-cur-{}", store.service.service_id);
+        if store
+            .runtime
+            .core_cache_put(
+                &cache_key,
+                &[surrogate.as_str()],
+                std::time::Duration::from_secs(SNAPSHOT_SECONDS),
+                compressed,
+                Vec::new(),
+            )
+            .is_ok()
+        {
+            return Ok(format!("{CURSOR_CACHE_PREFIX}{digest}"));
+        }
+    }
+    let digest = compute_common::crypto::sha256_hex(&body);
+    let key = format!(
+        "{}processed/_catalog/{key_prefix}{digest}.json",
+        crate::ingest::scope(store.service)
+    );
+    put_cursor_verified(store, &key, body)?;
+    Ok(key)
+}
+
+pub(super) fn load_cursor_bytes<R: Runtime>(
+    store: &Store<'_, R>,
+    key: &str,
+    fos_prefix: &str,
+    limit: usize,
+    expired_err: &'static str,
+) -> Result<Vec<u8>, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    if let Some(encoded) = key.strip_prefix(CURSOR_INLINE_PREFIX) {
+        let compressed = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|_| "catalog_cursor_invalid".to_owned())?;
+        if compressed.len() > INLINE_CURSOR_MAX_BYTES {
+            return Err("catalog_cursor_invalid".into());
+        }
+        return decode_zstd_limited(&compressed, limit);
+    }
+    if let Some(digest) = key.strip_prefix(CURSOR_CACHE_PREFIX) {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("catalog_cursor_invalid".into());
+        }
+        let cache_key = cursor_cache_key(&store.service.service_id, digest);
+        return match store.runtime.core_cache_lookup(&cache_key) {
+            Ok(Some((compressed, _))) => decode_zstd_limited(&compressed, limit),
+            Ok(None) | Err(_) => Err(expired_err.into()),
+        };
+    }
+    if !key.starts_with(fos_prefix) {
+        return Err("catalog_cursor_invalid".into());
+    }
+    store
+        .get_direct(key, limit)?
+        .ok_or_else(|| expired_err.into())
+}
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct State {
@@ -262,6 +366,7 @@ pub fn page_reserving_with_watermark<R: Runtime>(
         (from, to),
         &mut Prefetched::new(),
         reserve,
+        CursorMode::Fos,
     )
 }
 
@@ -275,7 +380,7 @@ pub fn pinned_page<R: Runtime>(
     checkpoint: Option<&str>,
     root: Option<Head>,
 ) -> Result<Page, String> {
-    pinned_page_precise(
+    pinned_page_precise_with_mode(
         store,
         from,
         to,
@@ -284,6 +389,31 @@ pub fn pinned_page<R: Runtime>(
         checkpoint,
         root,
         (from, to),
+        CursorMode::Fos,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pinned_page_with_mode<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    include_summaries: bool,
+    checkpoint: Option<&str>,
+    root: Option<Head>,
+    mode: CursorMode,
+) -> Result<Page, String> {
+    pinned_page_precise_with_mode(
+        store,
+        from,
+        to,
+        summary,
+        include_summaries,
+        checkpoint,
+        root,
+        (from, to),
+        mode,
     )
 }
 
@@ -383,7 +513,56 @@ pub fn pinned_page_precise<R: Runtime>(
     root: Option<Head>,
     summary_bounds: (i64, i64),
 ) -> Result<Page, String> {
-    pinned_page_precise_prefetched(
+    pinned_page_precise_with_mode(
+        store,
+        from,
+        to,
+        summary,
+        include_summaries,
+        checkpoint,
+        root,
+        summary_bounds,
+        CursorMode::Fos,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pinned_page_precise_ephemeral<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    include_summaries: bool,
+    checkpoint: Option<&str>,
+    root: Option<Head>,
+    summary_bounds: (i64, i64),
+) -> Result<Page, String> {
+    pinned_page_precise_with_mode(
+        store,
+        from,
+        to,
+        summary,
+        include_summaries,
+        checkpoint,
+        root,
+        summary_bounds,
+        CursorMode::Ephemeral,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pinned_page_precise_with_mode<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    include_summaries: bool,
+    checkpoint: Option<&str>,
+    root: Option<Head>,
+    summary_bounds: (i64, i64),
+    mode: CursorMode,
+) -> Result<Page, String> {
+    pinned_page_precise_prefetched_with_mode(
         store,
         from,
         to,
@@ -393,11 +572,12 @@ pub fn pinned_page_precise<R: Runtime>(
         root,
         summary_bounds,
         &mut Prefetched::new(),
+        mode,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn pinned_page_precise_prefetched<R: Runtime>(
+pub(super) fn pinned_page_precise_prefetched_with_mode<R: Runtime>(
     store: &Store<'_, R>,
     from: i64,
     to: i64,
@@ -407,6 +587,7 @@ pub(super) fn pinned_page_precise_prefetched<R: Runtime>(
     root: Option<Head>,
     summary_bounds: (i64, i64),
     prefetched: &mut Prefetched,
+    mode: CursorMode,
 ) -> Result<Page, String> {
     let state = if let Some(token) = checkpoint {
         load(store, token, from, to, summary, summary_bounds)?
@@ -420,11 +601,12 @@ pub(super) fn pinned_page_precise_prefetched<R: Runtime>(
         summary_bounds,
         prefetched,
         3,
+        mode,
     )
 }
 
-/// The walk state a cursor token names: a checkpoint key, or `{key}#{i}` for fork `i` of a
-/// forked listing's setup.
+/// The walk state a cursor token names: a checkpoint key, an inline/cached ephemeral token, or
+/// `{key}#{i}` for fork `i` of a forked listing's setup.
 fn load<R: Runtime>(
     store: &Store<'_, R>,
     token: &str,
@@ -444,15 +626,14 @@ fn load<R: Runtime>(
         ),
         None => (token, None),
     };
-    if !key.starts_with(&format!(
-        "{}processed/_catalog/",
-        crate::ingest::scope(store.service)
-    )) {
-        return Err("catalog_cursor_invalid".into());
-    }
-    let body = store
-        .get_direct(key, STATE_LIMIT)?
-        .ok_or("catalog_cursor_expired")?;
+    let fos_prefix = format!("{}processed/_catalog/", crate::ingest::scope(store.service));
+    let body = load_cursor_bytes(
+        store,
+        key,
+        &fos_prefix,
+        STATE_LIMIT,
+        "catalog_cursor_expired",
+    )?;
     let state = match fork {
         None => serde_json::from_slice::<State>(&body).ok(),
         Some(index) => serde_json::from_slice::<Vec<State>>(&body)
@@ -598,6 +779,7 @@ fn walk<R: Runtime>(
     summary_bounds: (i64, i64),
     prefetched: &mut Prefetched,
     reserve: u32,
+    mode: CursorMode,
 ) -> Result<Page, String> {
     let (from, to, summary) = (state.from, state.to, state.summary);
     let mut files = Vec::new();
@@ -864,13 +1046,19 @@ fn walk<R: Runtime>(
         if body.len() > STATE_LIMIT {
             return Err("catalog_cursor_admission".into());
         }
-        let digest = compute_common::crypto::sha256_hex(&body);
-        let key = format!(
-            "{}processed/_catalog/cursor-{digest}.json",
-            crate::ingest::scope(store.service)
-        );
-        put_cursor_verified(store, &key, body)?;
-        Some(key)
+        let token = match mode {
+            CursorMode::Ephemeral => save_ephemeral_cursor(store, "cursor-", body)?,
+            CursorMode::Fos => {
+                let digest = compute_common::crypto::sha256_hex(&body);
+                let key = format!(
+                    "{}processed/_catalog/cursor-{digest}.json",
+                    crate::ingest::scope(store.service)
+                );
+                put_cursor_verified(store, &key, body)?;
+                key
+            }
+        };
+        Some(token)
     };
     let open_hour = state
         .current
@@ -954,6 +1142,45 @@ pub fn forked_page<R: Runtime>(
     include_summaries: bool,
     summary_bounds: (i64, i64),
 ) -> Result<Start, String> {
+    forked_page_with_mode(
+        store,
+        from,
+        to,
+        summary,
+        include_summaries,
+        summary_bounds,
+        CursorMode::Fos,
+    )
+}
+
+pub fn forked_page_ephemeral<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    include_summaries: bool,
+    summary_bounds: (i64, i64),
+) -> Result<Start, String> {
+    forked_page_with_mode(
+        store,
+        from,
+        to,
+        summary,
+        include_summaries,
+        summary_bounds,
+        CursorMode::Ephemeral,
+    )
+}
+
+fn forked_page_with_mode<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    include_summaries: bool,
+    summary_bounds: (i64, i64),
+    mode: CursorMode,
+) -> Result<Start, String> {
     let mut base = fresh(store, None, from, to, summary, summary_bounds)?;
     if to.saturating_sub(from) <= FORK_MIN_SECONDS {
         return walk(
@@ -963,6 +1190,7 @@ pub fn forked_page<R: Runtime>(
             summary_bounds,
             &mut Prefetched::new(),
             3,
+            mode,
         )
         .map(Start::Page);
     }
@@ -1039,6 +1267,7 @@ pub fn forked_page<R: Runtime>(
                     summary_bounds,
                     &mut prefetched,
                     3,
+                    mode,
                 )
                 .map(Start::Page);
             }
@@ -1054,6 +1283,7 @@ pub fn forked_page<R: Runtime>(
                 summary_bounds,
                 &mut prefetched,
                 3,
+                mode,
             )
             .map(Start::Page);
         }
@@ -1118,24 +1348,38 @@ pub fn forked_page<R: Runtime>(
             summary_bounds,
             &mut prefetched,
             3,
+            mode,
         )
         .map(Start::Page);
     }
     let generation = base.generation;
-    let body = serde_json::to_vec(&shards).map_err(|e| e.to_string())?;
-    if body.len() > STATE_LIMIT {
-        return Err("catalog_cursor_admission".into());
-    }
-    let digest = compute_common::crypto::sha256_hex(&body);
-    let key = format!(
-        "{}processed/_catalog/forks-{digest}.json",
-        crate::ingest::scope(store.service)
-    );
-    put_cursor_verified(store, &key, body)?;
-    Ok(Start::Forks {
-        tokens: (0..shards.len()).map(|i| format!("{key}#{i}")).collect(),
-        generation,
-    })
+    let tokens = match mode {
+        CursorMode::Ephemeral => {
+            let mut out = Vec::with_capacity(shards.len());
+            for shard in &shards {
+                let body = serde_json::to_vec(shard).map_err(|e| e.to_string())?;
+                if body.len() > STATE_LIMIT {
+                    return Err("catalog_cursor_admission".into());
+                }
+                out.push(save_ephemeral_cursor(store, "cursor-", body)?);
+            }
+            out
+        }
+        CursorMode::Fos => {
+            let body = serde_json::to_vec(&shards).map_err(|e| e.to_string())?;
+            if body.len() > STATE_LIMIT {
+                return Err("catalog_cursor_admission".into());
+            }
+            let digest = compute_common::crypto::sha256_hex(&body);
+            let key = format!(
+                "{}processed/_catalog/forks-{digest}.json",
+                crate::ingest::scope(store.service)
+            );
+            put_cursor_verified(store, &key, body)?;
+            (0..shards.len()).map(|i| format!("{key}#{i}")).collect()
+        }
+    };
+    Ok(Start::Forks { tokens, generation })
 }
 
 fn initial(root: Head, service: String, from: i64, to: i64, summary: bool, now: u64) -> State {
@@ -3419,5 +3663,262 @@ mod tests {
             fresh_with_watermark(&store, None, 0, i64::MAX, false, (0, i64::MAX), None).unwrap();
         assert_eq!(fetched.generation, 7);
         assert_eq!(rt.watermark_gets.get(), 1);
+    }
+
+    #[test]
+    fn ephemeral_cursor_inlines_small_and_caches_large_without_fos_puts() {
+        use crate::{
+            admin::{FosRequest, FosResponse, Record},
+            setup::SetupStores,
+            shell::{CoreCacheEntry, CoreCacheError, Runtime},
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            collections::BTreeMap,
+            time::Instant,
+        };
+
+        struct CacheRt {
+            cache: RefCell<BTreeMap<String, Vec<u8>>>,
+            fos_puts: Cell<u32>,
+            kv: RefCell<BTreeMap<String, Value>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        }
+        impl SetupStores for CacheRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for CacheRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([1; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|v| Record {
+                    generation: "1".into(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                if request.method == "PUT" {
+                    self.fos_puts.set(self.fos_puts.get() + 1);
+                    return Err("unexpected_fos_put".into());
+                }
+                if request.method == "GET" {
+                    if let Some(body) = self.objects.borrow().get(request.key) {
+                        return Ok(FosResponse {
+                            status: 200,
+                            body: body.clone(),
+                            retry_after: None,
+                            cdn_cache: None,
+                        });
+                    }
+                    return Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        retry_after: None,
+                        cdn_cache: None,
+                    });
+                }
+                Err("unexpected_method".into())
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache.borrow_mut().insert(key.to_owned(), body);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|b| (b.clone(), Vec::new())))
+            }
+        }
+
+        let svc = crate::ingest::worker::worker_service("svc-e", "us-east-1", "logs", "").unwrap();
+        let rt = CacheRt {
+            cache: RefCell::new(BTreeMap::new()),
+            fos_puts: Cell::new(0),
+            kv: RefCell::new(BTreeMap::new()),
+            objects: RefCell::new(BTreeMap::new()),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // Small cursor inlines with z1: prefix (0 FOS PUTs, 0 cache entries).
+        let small = br#"{"hello":"world"}"#.to_vec();
+        let tok = save_ephemeral_cursor(&store, "cursor-", small.clone()).unwrap();
+        assert!(tok.starts_with(CURSOR_INLINE_PREFIX), "{tok}");
+        assert_eq!(rt.fos_puts.get(), 0);
+        assert!(rt.cache.borrow().is_empty());
+        assert_eq!(
+            load_cursor_bytes(
+                &store,
+                &tok,
+                "processed/_catalog/",
+                STATE_LIMIT,
+                "catalog_cursor_expired"
+            )
+            .unwrap(),
+            small
+        );
+        assert_eq!(
+            load_cursor_bytes(
+                &store,
+                "z1:!!!not-base64!!!",
+                "processed/_catalog/",
+                STATE_LIMIT,
+                "catalog_cursor_expired"
+            )
+            .unwrap_err(),
+            "catalog_cursor_invalid"
+        );
+
+        // Incompressible payload > INLINE_CURSOR_MAX_BYTES goes to Core Cache (0 FOS PUTs).
+        let large: Vec<u8> = (0..16_384u32)
+            .map(|i| {
+                let mut x = i.wrapping_mul(0x9e37_79b1);
+                x ^= x >> 16;
+                x = x.wrapping_mul(0x85eb_ca6b);
+                x ^= x >> 13;
+                (x & 0xff) as u8
+            })
+            .collect();
+        let cc_tok = save_ephemeral_cursor(&store, "cursor-", large.clone()).unwrap();
+        assert!(cc_tok.starts_with(CURSOR_CACHE_PREFIX), "{cc_tok}");
+        assert_eq!(rt.fos_puts.get(), 0);
+        assert_eq!(
+            load_cursor_bytes(
+                &store,
+                &cc_tok,
+                "processed/_catalog/",
+                STATE_LIMIT,
+                "catalog_cursor_expired"
+            )
+            .unwrap(),
+            large
+        );
+        assert_eq!(
+            load_cursor_bytes(
+                &store,
+                "cc:not-a-digest",
+                "processed/_catalog/",
+                STATE_LIMIT,
+                "catalog_cursor_expired"
+            )
+            .unwrap_err(),
+            "catalog_cursor_invalid"
+        );
+        rt.cache.borrow_mut().clear();
+        assert_eq!(
+            load_cursor_bytes(
+                &store,
+                &cc_tok,
+                "processed/_catalog/",
+                STATE_LIMIT,
+                "catalog_cursor_expired"
+            )
+            .unwrap_err(),
+            "catalog_cursor_expired"
+        );
+
+        // forked_page_ephemeral returns per-shard inline tokens with 0 FOS PUTs.
+        let day = 1_799_971_200i64;
+        let hours = (0..24)
+            .map(|h| {
+                (
+                    day + h * 3600,
+                    Reference {
+                        key: format!("processed/_catalog/h{h}.json"),
+                        generation: 1,
+                    },
+                )
+            })
+            .collect();
+        let day_key = "processed/_catalog/day-eph.json".to_owned();
+        let day_index = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            hours,
+            ..Default::default()
+        };
+        rt.objects
+            .borrow_mut()
+            .insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, day_key)]),
+            ..Default::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), json!({ "catalog": head }));
+        let Start::Forks { tokens, .. } = forked_page_ephemeral(
+            &store,
+            day,
+            day + 24 * 3600,
+            true,
+            false,
+            (day, day + 24 * 3600),
+        )
+        .unwrap() else {
+            panic!("expected forks");
+        };
+        assert!(tokens.len() > 1);
+        assert!(tokens.iter().all(|t| t.starts_with(CURSOR_INLINE_PREFIX)));
+        assert_eq!(rt.fos_puts.get(), 0);
     }
 }

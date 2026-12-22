@@ -62,17 +62,73 @@ pub fn page<R: Runtime>(
     previous_summary_bounds: (i64, i64),
     checkpoint: Option<&str>,
 ) -> Result<Value, String> {
+    page_with_mode(
+        store,
+        from,
+        to,
+        previous_from,
+        previous_to,
+        base,
+        summaries,
+        summary_bounds,
+        previous_summary_bounds,
+        checkpoint,
+        discovery::CursorMode::Fos,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn page_ephemeral<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    previous_from: i64,
+    previous_to: i64,
+    base: u64,
+    summaries: bool,
+    summary_bounds: (i64, i64),
+    previous_summary_bounds: (i64, i64),
+    checkpoint: Option<&str>,
+) -> Result<Value, String> {
+    page_with_mode(
+        store,
+        from,
+        to,
+        previous_from,
+        previous_to,
+        base,
+        summaries,
+        summary_bounds,
+        previous_summary_bounds,
+        checkpoint,
+        discovery::CursorMode::Ephemeral,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn page_with_mode<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    previous_from: i64,
+    previous_to: i64,
+    base: u64,
+    summaries: bool,
+    summary_bounds: (i64, i64),
+    previous_summary_bounds: (i64, i64),
+    checkpoint: Option<&str>,
+    mode: discovery::CursorMode,
+) -> Result<Value, String> {
     let runtime = store.runtime;
     let mut state = if let Some(key) = checkpoint {
-        if !key.starts_with(&format!(
-            "{}processed/_catalog/delta-",
-            scope(store.service)
-        )) {
-            return Err("catalog_cursor_invalid".into());
-        }
-        let body = store
-            .get_direct(key, LIMIT)?
-            .ok_or("catalog_resync_required")?;
+        let fos_prefix = format!("{}processed/_catalog/delta-", scope(store.service));
+        let body = discovery::load_cursor_bytes(
+            store,
+            key,
+            &fos_prefix,
+            LIMIT,
+            "catalog_resync_required",
+        )?;
         let state: State = serde_json::from_slice(&body).map_err(|_| "catalog_cursor_invalid")?;
         if state.service != store.service.service_id
             || state.from != from
@@ -289,7 +345,7 @@ pub fn page<R: Runtime>(
             && admitted(store)
         {
             let (a, b) = state.strips[state.strip];
-            let page = discovery::pinned_page(
+            let page = discovery::pinned_page_with_mode(
                 store,
                 a,
                 b,
@@ -297,6 +353,7 @@ pub fn page<R: Runtime>(
                 false,
                 state.strip_cursor.as_deref(),
                 Some(state.root.clone()),
+                mode,
             )?;
             files.extend(page.files);
             state.strip_cursor = page.next;
@@ -317,7 +374,7 @@ pub fn page<R: Runtime>(
             let day = days[state.summary_day];
             let mut root = state.root.clone();
             root.days.retain(|at, _| *at == day);
-            let page = discovery::pinned_page_precise_prefetched(
+            let page = discovery::pinned_page_precise_prefetched_with_mode(
                 store,
                 from,
                 to,
@@ -327,6 +384,7 @@ pub fn page<R: Runtime>(
                 Some(root),
                 summary_bounds,
                 &mut prefetched,
+                mode,
             )?;
             summary_files.extend(page.files);
             state.summary_cursor = page.next;
@@ -384,13 +442,21 @@ pub fn page<R: Runtime>(
         if body.len() > LIMIT {
             return Err("catalog_resync_required".into());
         }
-        let key = format!(
-            "{}processed/_catalog/delta-{}.json",
-            scope(store.service),
-            compute_common::crypto::sha256_hex(&body)
-        );
-        store.put_verified(&key, body)?;
-        response["next_cursor"] = key.into();
+        let next = match mode {
+            discovery::CursorMode::Ephemeral => {
+                discovery::save_ephemeral_cursor(store, "delta-", body)?
+            }
+            discovery::CursorMode::Fos => {
+                let key = format!(
+                    "{}processed/_catalog/delta-{}.json",
+                    scope(store.service),
+                    compute_common::crypto::sha256_hex(&body)
+                );
+                store.put_verified(&key, body)?;
+                key
+            }
+        };
+        response["next_cursor"] = next.into();
     }
     Ok(response)
 }

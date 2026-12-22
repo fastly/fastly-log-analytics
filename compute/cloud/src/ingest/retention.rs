@@ -1337,7 +1337,21 @@ const SUMMED_ROWS: usize = SUMMED_DAYS as usize + 2;
 
 /// Folders that can hold tens of thousands of small files get one row per day, not per file.
 fn summed_by_day(dataset: &str, folder: &str) -> bool {
-    dataset == "internal" || folder == "meta/"
+    dataset == "internal"
+        || matches!(
+            folder,
+            "meta/" | "processed/summary/" | "processed/summary_bundle/" | "processed/bloom/"
+        )
+}
+
+/// High-volume derived subfolder inside a non-summed `RECONCILE_LIST` folder, summed per day
+/// separately so `RECONCILE_LIST` indices stay stable for in-flight snapshots.
+fn summed_subfolder(folder: &str) -> Option<&'static str> {
+    match folder {
+        "processed/request/" => Some("cmcd_summary/"),
+        "processed/rum/" => Some("summary/"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -1360,6 +1374,9 @@ struct ReconcileState {
     /// Bytes, files and Σ bytes × `LastModified` per day of the summed folder being listed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     days: BTreeMap<u64, (u64, u64, f64)>,
+    /// Same per-day sums for a `summed_subfolder` inside a non-summed folder.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sub_days: BTreeMap<u64, (u64, u64, f64)>,
     /// Files counted in `totals` that share a summed row with another.
     #[serde(default)]
     merged: u64,
@@ -1576,8 +1593,14 @@ fn build_snapshot(state: &ReconcileState, completed: u64) -> Value {
 
 /// Empties the per-day sums into rows, each dated at its bytes' mean `LastModified` so the page
 /// bills them as it would the files themselves.
-fn summed_rows(state: &mut ReconcileState, dataset: &str, prefix: &str) -> Vec<Value> {
-    std::mem::take(&mut state.days)
+fn summed_rows_from(
+    days: &mut BTreeMap<u64, (u64, u64, f64)>,
+    merged: &mut u64,
+    snapshot_id: &str,
+    dataset: &str,
+    prefix: &str,
+) -> Vec<Value> {
+    std::mem::take(days)
         .into_iter()
         .map(|(day, (bytes, files, weighted))| {
             let start = day * DAY_S as u64;
@@ -1586,9 +1609,9 @@ fn summed_rows(state: &mut ReconcileState, dataset: &str, prefix: &str) -> Vec<V
             } else {
                 start
             };
-            state.merged += files - 1;
+            *merged += files - 1;
             json!({
-                "snapshot_id": state.snapshot_id,
+                "snapshot_id": snapshot_id,
                 "dataset": dataset,
                 "key": format!("{prefix}*/{}", &super::rfc3339(start as i64)[..10]),
                 "size": bytes,
@@ -1629,9 +1652,16 @@ fn storage_reconcile_step_state<R: Runtime>(
             break;
         }
         let chunks = (runtime.admin_remaining_calls() - reserve - 2) as usize;
-        let space = (chunks * CHUNK_BYTES).saturating_sub(rows_ndjson.len());
         let (dataset, folder) = RECONCILE_LIST[state.index];
         let summed = summed_by_day(dataset, folder);
+        let sub = summed_subfolder(folder);
+        let sub_reserve = if sub.is_some() {
+            SUMMED_ROWS * (telemetry::MAX_ROW_BYTES + 1)
+        } else {
+            0
+        };
+        let space =
+            (chunks * CHUNK_BYTES).saturating_sub(rows_ndjson.len().saturating_add(sub_reserve));
         // A summed folder writes rows only once it completes, at most `SUMMED_ROWS` of them.
         let limit = match summed {
             true if space >= SUMMED_ROWS * (telemetry::MAX_ROW_BYTES + 1) => 1000,
@@ -1640,11 +1670,16 @@ fn storage_reconcile_step_state<R: Runtime>(
         };
         // With only a LIST and the cursor CAS left, we can still advance past an
         // empty folder. Never consume an object without room for its outbox row.
-        let empty_only = limit == 0 && listed && inventory_rows.is_empty() && state.token.is_none();
+        let empty_only = limit == 0
+            && listed
+            && inventory_rows.is_empty()
+            && state.token.is_none()
+            && state.sub_days.is_empty();
         if limit == 0 && !empty_only {
             break;
         }
         let prefix = format!("{scope}{folder}");
+        let sub_prefix = sub.map(|s| format!("{prefix}{s}"));
         let page = store.list(
             &prefix,
             None,
@@ -1661,13 +1696,18 @@ fn storage_reconcile_step_state<R: Runtime>(
             let total = &mut state.totals[state.index];
             total.0 += object.size;
             total.1 += 1;
-            if summed {
+            let in_sub = sub_prefix
+                .as_deref()
+                .is_some_and(|p| object.key.starts_with(p));
+            if summed || in_sub {
                 let at = mtime(object).unwrap_or(state.requested_at);
                 let oldest = (state.requested_at / DAY_S as u64).saturating_sub(SUMMED_DAYS);
-                let day = state
-                    .days
-                    .entry((at / DAY_S as u64).max(oldest))
-                    .or_default();
+                let target = if summed {
+                    &mut state.days
+                } else {
+                    &mut state.sub_days
+                };
+                let day = target.entry((at / DAY_S as u64).max(oldest)).or_default();
                 day.0 += object.size;
                 day.1 += 1;
                 day.2 += object.size as f64 * at as f64;
@@ -1703,7 +1743,22 @@ fn storage_reconcile_step_state<R: Runtime>(
         match page.next_token {
             Some(token) => state.token = Some(token),
             None => {
-                inventory_rows.extend(summed_rows(&mut state, dataset, &prefix));
+                inventory_rows.extend(summed_rows_from(
+                    &mut state.days,
+                    &mut state.merged,
+                    &state.snapshot_id,
+                    dataset,
+                    &prefix,
+                ));
+                if let Some(p) = sub_prefix.as_deref() {
+                    inventory_rows.extend(summed_rows_from(
+                        &mut state.sub_days,
+                        &mut state.merged,
+                        &state.snapshot_id,
+                        dataset,
+                        p,
+                    ));
+                }
                 state.index += 1;
                 state.token = None;
             }
@@ -2094,5 +2149,244 @@ mod tests {
                 super::RECONCILE_KEY.to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn storage_reconcile_sums_derived_summary_and_bloom_prefixes() {
+        use crate::{
+            admin::{FosRequest, FosResponse, Record},
+            ingest::storage::Store,
+            setup::SetupStores,
+            shell::Runtime,
+        };
+        use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+
+        struct ListRt {
+            objects: Vec<(String, u64, String)>,
+            kv: RefCell<BTreeMap<String, Record>>,
+        }
+
+        impl SetupStores for ListRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+
+        impl Runtime for ListRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([1; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                28
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != expected {
+                    return Ok(false);
+                }
+                let next_gen = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next_gen.to_string(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let mut prefix = String::new();
+                for (k, v) in url::form_urlencoded::parse(request.query.as_bytes()) {
+                    if k == "prefix" {
+                        prefix = v.into_owned();
+                    }
+                }
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                for (key, size, lm) in &self.objects {
+                    if key.starts_with(&prefix) {
+                        xml.push_str(&format!(
+                            "<Contents><Key>{key}</Key><Size>{size}</Size><LastModified>{lm}</LastModified></Contents>"
+                        ));
+                    }
+                }
+                xml.push_str("</ListBucketResult>");
+                Ok(FosResponse {
+                    status: 200,
+                    body: xml.into_bytes(),
+                    retry_after: None,
+                    cdn_cache: None,
+                })
+            }
+        }
+
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let lm = "2027-01-15T08:00:00Z".to_owned();
+        let objects = vec![
+            (
+                "processed/request/year=2027/month=01/day=15/hour=08/window=1.parquet".into(),
+                100,
+                lm.clone(),
+            ),
+            (
+                "processed/request/cmcd_summary/year=2027/month=01/day=15/hour=08/w1.parquet"
+                    .into(),
+                10,
+                lm.clone(),
+            ),
+            (
+                "processed/request/cmcd_summary/year=2027/month=01/day=15/hour=08/w2.parquet"
+                    .into(),
+                20,
+                lm.clone(),
+            ),
+            (
+                "processed/rum/client_vitals/year=2027/month=01/day=15/hour=08/v1.parquet".into(),
+                50,
+                lm.clone(),
+            ),
+            (
+                "processed/rum/summary/year=2027/month=01/day=15/hour=08/s1.parquet".into(),
+                15,
+                lm.clone(),
+            ),
+            (
+                "processed/rum/summary/year=2027/month=01/day=15/hour=08/s2.parquet".into(),
+                25,
+                lm.clone(),
+            ),
+            (
+                "processed/summary/request/year=2027/month=01/day=15/hour=08/a.parquet".into(),
+                30,
+                lm.clone(),
+            ),
+            (
+                "processed/summary/request/year=2027/month=01/day=15/hour=08/b.parquet".into(),
+                40,
+                lm.clone(),
+            ),
+            (
+                "processed/summary_bundle/request/year=2027/month=01/day=15/day_bundle=1.parquet"
+                    .into(),
+                60,
+                lm.clone(),
+            ),
+            (
+                "processed/summary_bundle/rum/year=2027/month=01/day=15/day_bundle=1.parquet"
+                    .into(),
+                70,
+                lm.clone(),
+            ),
+            (
+                "processed/bloom/request/year=2027/month=01/day=15/hour=08/a.bf".into(),
+                5,
+                lm.clone(),
+            ),
+            (
+                "processed/bloom/request/year=2027/month=01/day=15/hour=08/b.bf".into(),
+                7,
+                lm,
+            ),
+        ];
+        let rt = ListRt {
+            objects,
+            kv: RefCell::new(BTreeMap::new()),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = super::scheduled_storage_reconcile_step(&store, 0)
+            .unwrap()
+            .unwrap();
+        assert!(report.snapshot.is_some());
+        let data_rows: Vec<&serde_json::Value> = report
+            .inventory_rows
+            .iter()
+            .filter(|r| r["complete"] == false)
+            .collect();
+        let marker = report
+            .inventory_rows
+            .iter()
+            .find(|r| r["complete"] == true)
+            .unwrap();
+        // 2 per-file rows + 5 summed daily rows (cmcd_summary, rum/summary, summary, summary_bundle, bloom).
+        assert_eq!(data_rows.len(), 7, "{data_rows:#?}");
+        assert_eq!(marker["expected_objects"].as_u64(), Some(7));
+        assert_eq!(
+            marker["expected_bytes"].as_u64(),
+            Some(100 + 10 + 20 + 50 + 15 + 25 + 30 + 40 + 60 + 70 + 5 + 7)
+        );
+        let by_key: BTreeMap<&str, (&str, u64)> = data_rows
+            .iter()
+            .map(|r| {
+                (
+                    r["key"].as_str().unwrap(),
+                    (r["dataset"].as_str().unwrap(), r["size"].as_u64().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            by_key["processed/request/year=2027/month=01/day=15/hour=08/window=1.parquet"],
+            ("pq_request", 100)
+        );
+        assert_eq!(
+            by_key["processed/rum/client_vitals/year=2027/month=01/day=15/hour=08/v1.parquet"],
+            ("pq_rum", 50)
+        );
+        assert_eq!(
+            by_key["processed/request/cmcd_summary/*/2027-01-15"],
+            ("pq_request", 30)
+        );
+        assert_eq!(by_key["processed/rum/summary/*/2027-01-15"], ("pq_rum", 40));
+        assert_eq!(by_key["processed/summary/*/2027-01-15"], ("pq_request", 70));
+        assert_eq!(
+            by_key["processed/summary_bundle/*/2027-01-15"],
+            ("pq_request", 130)
+        );
+        assert_eq!(by_key["processed/bloom/*/2027-01-15"], ("pq_request", 12));
     }
 }

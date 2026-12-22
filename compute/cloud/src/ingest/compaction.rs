@@ -36,6 +36,12 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const STATE_EPOCH: u8 = 2;
 pub const STATE_KEY: &str = "ingest:compact_state";
 pub const RUM_TABLES: [&str; 2] = [super::rum::ERRORS, super::rum::VITALS];
+/// Surrogate key tagging closed-hour Core Cache listings for one RUM table so compaction
+/// publishes a new compact immediately without touching `ingest:rum:watermark`.
+pub fn rum_raw_list_surrogate(service_id: &str, table: &str) -> String {
+    format!("fla-rum-raw-{service_id}-{table}")
+}
+
 /// The state record of each of [`RUM_TABLES`], in the same order.
 pub const RUM_STATE_KEYS: [&str; 2] = [
     "ingest:compact_state:rum:client_errors",
@@ -1194,6 +1200,11 @@ fn execute_compact_run<R: Runtime>(
     }
     if run.bump && rum {
         // RUM readers list the folder itself, so the compact is published once it exists.
+        if let Dataset::Rum(table) = run.dataset {
+            let _ = store
+                .runtime
+                .core_cache_purge(&rum_raw_list_surrogate(&store.service.service_id, table));
+        }
         run.report
             .created_files
             .extend(pending.iter().map(|q| CompactedFile {

@@ -51,6 +51,7 @@ struct Cache {
     namespace: String,
     surrogate: String,
     plan_key: String,
+    ttl: Duration,
 }
 
 pub struct Lister<'a, 's, R: Runtime> {
@@ -188,6 +189,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
                     namespace: hex::encode(&digest[..8]),
                     surrogate: format!("fla-manifest-{}", service.service_id),
                     plan_key: plan_key.to_owned(),
+                    ttl: TTL,
                 })
             })
             .flatten();
@@ -197,6 +199,22 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
             cache,
             pending: Vec::new(),
         }
+    }
+
+    /// Overrides the Core Cache TTL used when storing closed-hour listings.
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.ttl = ttl;
+        }
+        self
+    }
+
+    /// Overrides the Core Cache surrogate tag used when storing closed-hour listings.
+    pub fn with_surrogate(mut self, surrogate: String) -> Self {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.surrogate = surrogate;
+        }
+        self
     }
 
     /// Where a listing of the day starting at `day` begins, or of the hour `hour` within it.
@@ -373,8 +391,13 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
             if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
                 break;
             }
-            let _ =
-                runtime.core_cache_put(&key, &[cache.surrogate.as_str()], TTL, body, Vec::new());
+            let _ = runtime.core_cache_put(
+                &key,
+                &[cache.surrogate.as_str()],
+                cache.ttl,
+                body,
+                Vec::new(),
+            );
         }
         if advertise {
             json!({

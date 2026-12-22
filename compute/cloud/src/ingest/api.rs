@@ -332,7 +332,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                 previous_to,
             );
             let previous_to = previous_to + fractional(param("previous_to").unwrap_or_default());
-            let mut page = super::catalog::delta::page(
+            let mut page = super::catalog::delta::page_ephemeral(
                 &store,
                 from,
                 to,
@@ -403,7 +403,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
             Value::Null
         };
         let page = if cursor_token.is_none() && param("fork") == Some("1") {
-            match super::catalog::discovery::forked_page(
+            match super::catalog::discovery::forked_page_ephemeral(
                 &store,
                 from,
                 to,
@@ -427,7 +427,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                 }
             }
         } else {
-            super::catalog::discovery::pinned_page_precise(
+            super::catalog::discovery::pinned_page_precise_ephemeral(
                 &store,
                 from,
                 to,
@@ -531,6 +531,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                 secret.as_bytes(),
                 include_summaries,
                 (room, remaining_calls),
+                publication.as_ref(),
             )?;
             remaining_calls = remaining_calls.saturating_sub(used);
             if let Some(files) = page["files"].as_array_mut() {
@@ -716,9 +717,13 @@ fn ops_list_cache_key(service: &Service, dataset: &str, from: i64, to: i64) -> S
 
 /// Strictly below `bundle::RETIRE_GRACE_S` (600 s) so a cached day list never outlives a retired
 /// bundle object.
-const BUNDLE_LIST_CACHE_TTL: Duration = Duration::from_secs(180);
+const BUNDLE_LIST_CACHE_TTL: Duration = Duration::from_secs(480);
+/// Strictly below `compaction::DELETE_GRACE_S` (660 s) so a cached closed RUM hour list never
+/// outlives a source file replaced by RUM compaction (which does not bump `ingest:rum:watermark`).
+const RUM_RAW_LIST_CACHE_TTL: Duration = Duration::from_secs(300);
 const CACHE_OPS_RESERVE: u32 = 4;
 const _: () = assert!(BUNDLE_LIST_CACHE_TTL.as_secs() < super::bundle::RETIRE_GRACE_S as u64);
+const _: () = assert!(RUM_RAW_LIST_CACHE_TTL.as_secs() < super::compaction::DELETE_GRACE_S);
 
 fn open_lister<'a, 's, R: Runtime>(
     store: &'s Store<'a, R>,
@@ -761,6 +766,7 @@ fn open_lister<'a, 's, R: Runtime>(
 /// hour resolving hour-level `compact=` files so closed hours of the request dataset come from Core
 /// Cache. Pages end at an hour boundary unless one hour alone overflows a page; `cache` tells
 /// browsers which hours they may keep, and under which generation.
+#[allow(clippy::too_many_arguments)]
 fn hour_files<R: Runtime>(
     store: &Store<'_, R>,
     (root, dataset, table, uncommitted): (&str, &str, Option<&str>, Option<&str>),
@@ -769,6 +775,7 @@ fn hour_files<R: Runtime>(
     secret: &[u8],
     include_summaries: bool,
     (limit, max_calls): (usize, u32),
+    publication: Option<&super::RumPublication>,
 ) -> Result<(Value, u32), Failure> {
     let runtime = store.runtime;
     // A window can start in the hour before `from` and still overlap it.
@@ -784,13 +791,19 @@ fn hour_files<R: Runtime>(
         store,
         dataset,
         root,
-        // RUM compaction rewrites closed-hour client_vitals/client_errors without touching
-        // ingest:rum:watermark, so only request hour listings can be Core-Cache-keyed here.
-        dataset == "request",
+        matches!(dataset, "request" | "rum"),
         (first_hour, last_hour),
         &mut calls,
-        None,
+        publication,
     );
+    if dataset == "rum" {
+        lister = lister.with_ttl(RUM_RAW_LIST_CACHE_TTL).with_surrogate(
+            super::compaction::rum_raw_list_surrogate(
+                &store.service.service_id,
+                table.unwrap_or_default(),
+            ),
+        );
+    }
     let (mut used, mut full) = (0, false);
     let mut files = Vec::new();
     let mut raw_objects = Vec::new();
@@ -2702,7 +2715,7 @@ mod tests {
         );
         assert_eq!(
             rt.cache_ttls.borrow().get(&bundle_key).copied(),
-            Some(Duration::from_secs(180))
+            Some(Duration::from_secs(480))
         );
 
         rt.list_prefixes.borrow_mut().clear();
@@ -2816,6 +2829,71 @@ mod tests {
             .borrow()
             .keys()
             .all(|k| !k.starts_with("fla-manifest:")));
+    }
+
+    #[test]
+    fn rum_raw_closed_hours_hit_core_cache_with_short_ttl_and_no_browser_hint() {
+        let now = 1_800_000_000u64;
+        let hour = hour_floor(now as i64 - 3 * 3600);
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let err_key = format!(
+            "{prefix}processed/rum/client_errors/{}window={hour}-{}-r1-n2.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        let vit_key = format!(
+            "{prefix}processed/rum/client_vitals/{}window={hour}-{}-r1-n3.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        let query = format!(
+            "dataset=rum&view=raw&from={}&to={}",
+            url::form_urlencoded::byte_serialize(rfc3339(hour).as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(rfc3339(hour + 3600).as_bytes())
+                .collect::<String>(),
+        );
+
+        let rt = MockRt::new(now);
+        rt.keys.borrow_mut().insert(err_key.clone());
+        rt.keys.borrow_mut().insert(vit_key.clone());
+        rt.kv
+            .borrow_mut()
+            .insert(wm_rum, (1, json!({"manifest_gen": 3, "run_id": "rum-1"})));
+        let first = files(&rt, &svc, &query, Instant::now()).expect("first rum raw");
+        assert_eq!(first["files"].as_array().unwrap().len(), 2);
+        assert!(first.get("cache").is_none());
+        let manifest_keys: Vec<String> = rt
+            .cache
+            .borrow()
+            .keys()
+            .filter(|k| k.starts_with("fla-manifest:"))
+            .cloned()
+            .collect();
+        assert_eq!(manifest_keys.len(), 4, "{manifest_keys:?}");
+        for key in &manifest_keys {
+            assert_eq!(
+                rt.cache_ttls.borrow().get(key).copied(),
+                Some(Duration::from_secs(300))
+            );
+            let tags = rt.cache_tags.borrow().get(key).cloned().unwrap_or_default();
+            assert!(
+                tags == vec!["fla-rum-raw-svc-1-client_errors".to_owned()]
+                    || tags == vec!["fla-rum-raw-svc-1-client_vitals".to_owned()],
+                "unexpected tags for {key}: {tags:?}"
+            );
+        }
+
+        rt.list_prefixes.borrow_mut().clear();
+        let second = files(&rt, &svc, &query, Instant::now()).expect("cached rum raw");
+        assert_eq!(second["files"].as_array().unwrap().len(), 2);
+        assert!(second.get("cache").is_none());
+        assert!(
+            rt.list_prefixes.borrow().is_empty(),
+            "expected zero FOS LISTs on cached closed RUM hours, got {:?}",
+            rt.list_prefixes.borrow()
+        );
     }
 
     #[test]
