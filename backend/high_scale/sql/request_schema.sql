@@ -97,8 +97,6 @@ CREATE TABLE IF NOT EXISTS request_facts
     `_cf_waf_resp` LowCardinality(String) MATERIALIZED custom_fields['waf_resp'],
     `_cf_waf_sig` LowCardinality(String) MATERIALIZED custom_fields['waf_sig'],
 -- CF_MATERIALIZED_END
-    INDEX idx_cf_rid custom_fields['rid'] TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_cf_edge_sid custom_fields['edge_sid'] TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_capture_v1 capture_v1 TYPE minmax GRANULARITY 1,
     INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
