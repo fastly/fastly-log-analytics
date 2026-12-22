@@ -85,7 +85,7 @@ class DeletionController:
             else bool(self._publication.is_replayable(manifest_id))
         )
         if not replayable:
-            raise ValueError("source deletion requires a replayable archive")
+            raise ValueError("archive copy is missing or incomplete")
         if len(self._verified_manifests) >= 4096:
             self._verified_manifests.clear()
         self._verified_manifests.add(manifest_id)

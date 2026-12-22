@@ -303,7 +303,7 @@ def test_sources_without_an_archive_are_kept_and_reported_without_holding_up_the
     assert {h.source(k).status for k in healthy} == {"source_deleted"}
     for key in lost:
         assert h.source(key).status == "acknowledged"
-        assert h.source(key).last_error == "Raw log kept: source deletion requires a replayable archive"
+        assert h.source(key).last_error == "Raw log kept: archive copy is missing or incomplete"
     monkeypatch.setattr("backend.ingest_status._resolve_ledger_service_ids", lambda: [h.sid])
     assert _read_ingest_ledger_summary()["problem"] == 2
 
