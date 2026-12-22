@@ -91,6 +91,10 @@ _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
     "rum_errors": "rum_errors",
     "rum_errors_aggregate": "rum_errors",
 }
+# The domains a RUM reset owns; every other domain is request data.
+RUM_PUBLICATION_DOMAINS = tuple(
+    sorted(domain for domain, parent in _PUBLICATION_PARENT_DOMAINS.items() if parent != "request")
+)
 
 # Every pod runs this at boot. The transaction lock serializes them: concurrent CREATE TABLE IF NOT EXISTS races on
 # the catalog, and concurrent constraint swaps would each drop the other's constraint.
@@ -1127,7 +1131,9 @@ class PostgresControlPlane:
                 SELECT *
                 FROM high_scale_source_objects
                 WHERE service_id=%s
-                  AND status IN ('appended', 'archived', 'acknowledged', 'source_deleted')
+                  AND (status IN ('appended', 'archived', 'acknowledged')
+                       -- A reset unlinks the raw files it deletes, which keeps them out of this list.
+                       OR (status = 'source_deleted' AND archive_manifest_id IS NOT NULL))
                 ORDER BY updated_at DESC, object_key ASC
                 LIMIT %s
                 """,

@@ -4282,7 +4282,7 @@ def test_a_first_month_of_activity_keeps_the_hours_counted_before_a_timeout(acti
     assert led.control.source_activity(*window)[-1][1] >= 10
 
 
-def test_stored_activity_hours_go_with_the_ledger_rows_they_count(activity_ledger) -> None:
+def test_stored_activity_hours_are_recounted_after_a_reset(activity_ledger) -> None:
     from backend.core.reset import _purge_high_scale_pg
 
     led = activity_ledger
@@ -4299,7 +4299,89 @@ def test_stored_activity_hours_go_with_the_ledger_rows_they_count(activity_ledge
 
     _purge_high_scale_pg(led.sid, rum_only=False)
     assert _stored_activity_hours(led.control, led.sid) == {}
-    assert led.activity("hour") == []
+    # Delivered history stays for files already gone; stored files drop out until they are ingested again.
+    assert led.activity("hour") == [(led.old.strftime("%Y-%m-%dT%H:00"), 10, 100)]
+
+
+def test_reset_keeps_storage_billing_and_leaves_the_other_log_type_alone() -> None:
+    from backend.core.reset import _mark_hs_raw_deleted, _purge_high_scale_pg
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = f"svc-reset-{uuid.uuid4().hex[:10]}"
+    now = datetime.now(UTC)
+    window = (now - timedelta(days=30), now)
+    _insert_source_objects(
+        control,
+        sid,
+        [
+            ("raw/request/live", "request", "acknowledged", 1_000_000, 10, now - timedelta(days=10)),
+            ("raw/request/gone", "request", "source_deleted", 500_000, 5, now - timedelta(days=5)),
+            ("raw/rum/live", "rum_vitals", "acknowledged", 300_000, 3, now - timedelta(days=3)),
+        ],
+    )
+    manifests = {"request": f"{sid}-m-request", "rum_vitals": f"{sid}-m-rum"}
+
+    def _rows() -> dict[str, tuple]:
+        with control.transaction() as connection:
+            return {
+                r[0]: (r[1], r[2], r[3])
+                for r in connection.execute(
+                    "SELECT object_key, status, archive_manifest_id, discovered_at FROM high_scale_source_objects "
+                    "WHERE service_id=%s",
+                    (sid,),
+                ).fetchall()
+            }
+
+    def _billed() -> float:
+        return sum(control.storage_billing_summary(sid, *window)[:3])
+
+    try:
+        with control.transaction() as connection:
+            for domain, manifest_id in manifests.items():
+                connection.execute(
+                    "INSERT INTO high_scale_archive_manifests (manifest_id, service_id, domain, source_key, "
+                    "source_checksum, source_size, artifact_uri, artifact_checksum, artifact_size, row_count, "
+                    "byte_count, canonical_digest, schema_version, transform_version, coverage_start, coverage_end, "
+                    "retention_deadline, deletion_authorization_deadline, archive_epoch, owner_epoch, state, "
+                    "created_at) VALUES (%s, %s, %s, 'k', 'c', 1, %s, 'c', 200000, 1, 1, 'd', 'v', 'v', now(), now(), "
+                    "now(), now(), 0, 1, 'manifest_committed', %s)",
+                    (manifest_id, sid, domain, f"s3://a/{manifest_id}.parquet", now - timedelta(days=2)),
+                )
+                connection.execute(
+                    "UPDATE high_scale_source_objects SET archive_manifest_id=%s "
+                    "WHERE service_id=%s AND domain=%s AND status='acknowledged'",
+                    (manifest_id, sid, domain),
+                )
+        before_rows, before_billed = _rows(), _billed()
+
+        _purge_high_scale_pg(sid, rum_only=False)
+        rows = _rows()
+        assert rows["raw/request/live"] == ("discovered", None, before_rows["raw/request/live"][2])
+        assert rows["raw/request/gone"][0] == "source_deleted"
+        assert rows["raw/rum/live"] == before_rows["raw/rum/live"]
+        with control.transaction() as connection:
+            left = dict(
+                connection.execute(
+                    "SELECT manifest_id, archive_expired_at IS NOT NULL FROM high_scale_archive_manifests "
+                    "WHERE service_id=%s",
+                    (sid,),
+                ).fetchall()
+            )
+        assert manifests["request"] not in left and left[manifests["rum_vitals"]] is False
+        assert [expired for mid, expired in left.items() if mid.startswith(f"{manifests['request']}:reset-")] == [True]
+        assert _billed() == pytest.approx(before_billed)
+
+        _purge_high_scale_pg(sid, rum_only=True)
+        _mark_hs_raw_deleted(sid, rum_only=True)
+        assert _rows()["raw/rum/live"][:2] == ("source_deleted", None)
+        assert _rows()["raw/request/live"][0] == "discovered"
+        assert control.recent_sources(sid) == ()
+        assert _billed() >= before_billed
+    finally:
+        with control.transaction() as connection:
+            for table in ("high_scale_source_objects", "high_scale_archive_manifests"):
+                connection.execute(f"DELETE FROM {table} WHERE service_id=%s", (sid,))
 
 
 def test_source_storage_window_counts_stored_objects_and_recently_deleted_ones() -> None:

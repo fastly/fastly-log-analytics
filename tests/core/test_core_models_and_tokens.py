@@ -897,13 +897,15 @@ def test_reset_pauses_logging_enabled_and_purges_hs_postgres_and_archive(
     assert all(" OR " not in sql for sql in delete_auth_sqls)
     assert any("da.manifest_id" in sql for sql in delete_auth_sqls)
     assert any("da.object_id" in sql for sql in delete_auth_sqls)
-    assert [sql.split()[2] for sql in delete_sqls[2:6]] == [
+    assert [sql.split()[2] for sql in delete_sqls[2:5]] == [
         "high_scale_archive_manifest_sources",
         "high_scale_archive_manifests",
-        "high_scale_source_objects",
         "high_scale_publication_manifests",
     ]
+    assert "high_scale_source_objects" not in [sql.split()[2] for sql in delete_sqls]
     assert "high_scale_ownership" in delete_sqls[-1]
+    # Raw files were deleted, so the last ledger write bills their rows as deleted.
+    assert executed_pg[-1][0].startswith("UPDATE high_scale_source_objects SET status = 'source_deleted'")
 
 
 def _drain(gen):
