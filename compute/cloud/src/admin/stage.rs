@@ -24,6 +24,10 @@ pub const PATH: &str = "/_internal/stage";
 /// is always heard.
 pub const STAGE_STOP: Duration = Duration::from_secs(20);
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StageRequest {
     pub service_id: String,
@@ -36,6 +40,9 @@ pub struct StageRequest {
     /// Run the request compaction job instead of a rotating maintenance stage.
     #[serde(default)]
     pub compact_only: bool,
+    /// Whether `delete_history` should read `logs:delete_history` during this maintenance run.
+    #[serde(default = "default_true")]
+    pub allow_history: bool,
 }
 
 fn valid(request: &StageRequest) -> bool {
@@ -87,6 +94,12 @@ pub fn reply_delete_pending(reply: &Value) -> bool {
 /// maintenance tick forward; `None` when the rotation did not reach it.
 pub fn reply_bundle_pending(reply: &Value) -> Option<bool> {
     reply["bundle_pending"].as_bool()
+}
+
+/// Whether `delete_history` observed an unfinished job (`Some(true)`), none (`Some(false)`),
+/// or did not read `logs:delete_history` (`None`).
+pub fn reply_delete_history_active(reply: &Value) -> Option<bool> {
+    reply["delete_history_active"].as_bool()
 }
 
 /// The FOS usage and API rows a stage reply carries back for the tick to write.
@@ -170,7 +183,8 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         }));
     }
     let settings = telemetry::api::operational_settings(runtime);
-    let outcome = logs::maintenance_stage(runtime, &tick, &settings, body.start);
+    let outcome =
+        logs::maintenance_stage(runtime, &tick, &settings, body.start, body.allow_history);
     let maint_idle = outcome.idle;
     reply(json!({
         "status": "ok",
@@ -178,6 +192,7 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         "next": outcome.next,
         "delete_pending": outcome.delete_pending,
         "bundle_pending": outcome.bundle_pending,
+        "delete_history_active": outcome.delete_history_active,
         "idle": maint_idle,
         "worker_executions_metrics": outcome.worker_executions_metrics,
     }))

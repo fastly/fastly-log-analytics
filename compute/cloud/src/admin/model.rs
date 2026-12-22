@@ -425,6 +425,12 @@ pub struct CronState {
     /// covering the gap between activating `cron:state` and committing `ingest:backfill`.
     #[serde(default)]
     pub backfill_hold_until: u64,
+    /// Cached hint of whether `logs:delete_history` has an unfinished job.
+    #[serde(default)]
+    pub delete_history_active: Option<bool>,
+    /// Unix seconds until which idle maintenance ticks may not clear `delete_history_active`.
+    #[serde(default)]
+    pub delete_history_hold_until: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -29,6 +29,8 @@ const CACHE_TAG_PRESENT: u8 = 1;
 const CACHE_TTL_RECENT: Duration = Duration::from_secs(300);
 const CACHE_TTL_ARCHIVE: Duration = Duration::from_secs(3600);
 const CACHE_OPS_RESERVE: u32 = 4;
+const LAST_RUN_CACHE_PREFIX: &str = "fla:ngwaf-bots:last-run:v1:";
+const LAST_RUN_SURROGATE: &str = "fla-ngwaf-bots-last-run";
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct SyncState {
@@ -251,11 +253,34 @@ pub fn sync_step<R: Runtime>(
         .filter(|t| !t.is_empty())
         .ok_or("fastly_token_missing")?;
     let now = runtime.now();
+    let last_run_cache_key = store
+        .service
+        .data_reset
+        .is_none()
+        .then(|| format!("{LAST_RUN_CACHE_PREFIX}{}", store.service.service_id));
+    if let Some(c_key) = last_run_cache_key.as_deref() {
+        if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+            if let Ok(Some((body, _))) = runtime.core_cache_lookup(c_key) {
+                if let Ok(cached_at) = serde_json::from_slice::<u64>(&body) {
+                    if cached_at.saturating_add(SYNC_INTERVAL_S) > now {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
     let existing = runtime.admin_get(STATE_KEY)?;
     let mut state = existing
         .as_ref()
         .and_then(|r| SyncState::deserialize(&r.value).ok())
         .unwrap_or_default();
+    let initial_durable = (
+        state.workspace_id.clone(),
+        state.last_ts.clone(),
+        state.next_cursor.clone(),
+        state.active_query.clone(),
+        state.pending_last_ts.clone(),
+    );
     if state.workspace_id != workspace_id {
         state = SyncState {
             workspace_id: workspace_id.to_owned(),
@@ -404,6 +429,19 @@ pub fn sync_step<R: Runtime>(
         state.pending_last_ts = None;
         state.active_query = None;
         state.last_run = now;
+        if let Some(c_key) = last_run_cache_key.as_deref() {
+            if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+                if let Ok(body) = serde_json::to_vec(&now) {
+                    let _ = runtime.core_cache_put(
+                        c_key,
+                        &[LAST_RUN_SURROGATE],
+                        Duration::from_secs(SYNC_INTERVAL_S),
+                        body,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
     } else if state.next_cursor.is_some() {
         state.pending_last_ts = newest_ts;
         report.more_pending = true;
@@ -412,12 +450,29 @@ pub fn sync_step<R: Runtime>(
         state.pending_last_ts = None;
         report.more_pending = true;
     }
-    let val = serde_json::to_value(&state).map_err(|e| e.to_string())?;
-    let _ = runtime.admin_cas(
-        STATE_KEY,
-        existing.as_ref().map(|r| r.generation.as_str()),
-        &val,
-    )?;
+    let durable_changed = existing.is_none()
+        || report.added > 0
+        || (
+            &state.workspace_id,
+            &state.last_ts,
+            &state.next_cursor,
+            &state.active_query,
+            &state.pending_last_ts,
+        ) != (
+            &initial_durable.0,
+            &initial_durable.1,
+            &initial_durable.2,
+            &initial_durable.3,
+            &initial_durable.4,
+        );
+    if durable_changed {
+        let val = serde_json::to_value(&state).map_err(|e| e.to_string())?;
+        let _ = runtime.admin_cas(
+            STATE_KEY,
+            existing.as_ref().map(|r| r.generation.as_str()),
+            &val,
+        )?;
+    }
     Ok(Some(report))
 }
 
@@ -1279,8 +1334,12 @@ mod tests {
 
         let report = sync_step(&store, 0).expect("sync").expect("ran");
         assert_eq!(report.added, 1);
-        assert_eq!(rt.cache_lookups.get(), 0);
-        assert_eq!(rt.cache_puts.get(), 0);
+        assert_eq!(rt.cache_lookups.get(), 1);
+        assert_eq!(rt.cache_puts.get(), 1);
+        assert!(rt
+            .cache
+            .borrow()
+            .contains_key("fla:ngwaf-bots:last-run:v1:svc-1"));
         assert_eq!(rt.fos_gets.get(), 1);
         let stored: DaySummary = serde_json::from_slice(
             rt.fos
@@ -1290,5 +1349,48 @@ mod tests {
         )
         .expect("parse stored");
         assert_eq!(stored.buckets.len(), 2);
+    }
+
+    #[test]
+    fn sync_step_skips_kv_cas_when_idle_and_caches_cooldown() {
+        let now = 1_795_800_000u64;
+        let mut responses = vec![api_resp(200, json!({"data": [], "meta": {}}))];
+        for _ in 0..MAX_PAGES_PER_RUN {
+            responses.push(api_resp(
+                200,
+                json!({"data": [], "meta": {"next_cursor": "cur-1"}}),
+            ));
+        }
+        let rt = MockRt::new(now, responses);
+        let svc = test_service();
+        let store = make_store(&rt, &svc);
+        rt.seed_state(&SyncState {
+            workspace_id: "ws-demo".into(),
+            last_ts: Some(rfc3339((now - 600) as i64)),
+            last_run: now - SYNC_INTERVAL_S - 1,
+            ..Default::default()
+        });
+        let report = sync_step(&store, 0).expect("sync").expect("ran");
+        assert_eq!(report.added, 0);
+        assert_eq!(rt.kv.borrow()[STATE_KEY].0, 1, "idle sync skips KV CAS");
+        assert_eq!(rt.api_queries.borrow().len(), 1);
+        assert_eq!(
+            rt.cache_ttls
+                .borrow()
+                .get("fla:ngwaf-bots:last-run:v1:svc-1")
+                .copied(),
+            Some(Duration::from_secs(SYNC_INTERVAL_S))
+        );
+
+        // Repeat call inside SYNC_INTERVAL_S exits from Core Cache before API/KV.
+        assert!(sync_step(&store, 0).expect("cached sync").is_none());
+        assert_eq!(rt.api_queries.borrow().len(), 1);
+
+        // Paginated response does not cache the cooldown.
+        rt.cache.borrow_mut().clear();
+        let paged = sync_step(&store, 0).expect("paged sync").expect("ran");
+        assert!(paged.more_pending);
+        assert_eq!(rt.kv.borrow()[STATE_KEY].0, 2);
+        assert!(rt.cache.borrow().is_empty());
     }
 }

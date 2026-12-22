@@ -571,6 +571,18 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
     let prefix = root;
     // Operational file names carry minutes.
     let unit = 60;
+    let ops_cache_key =
+        (dataset.starts_with("ops:") && token.is_none() && service.data_reset.is_none())
+            .then(|| ops_list_cache_key(service, dataset, from, to));
+    if let Some(c_key) = ops_cache_key.as_deref() {
+        if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+            if let Ok(Some((body, _))) = runtime.core_cache_lookup(c_key) {
+                if let Ok(cached) = serde_json::from_slice::<Value>(&body) {
+                    return Ok(cached);
+                }
+            }
+        }
+    }
     // A window can start in the hour before `from` and still overlap it. One LIST walks the
     // kind's folder across day boundaries from the first day, so a sparse month costs one
     // call rather than one per day.
@@ -667,7 +679,36 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
             }
         )?)
     };
-    Ok(json!({"files": files, "next_cursor": next_cursor, "complete": complete}))
+    let result = json!({"files": files, "next_cursor": next_cursor, "complete": complete});
+    if complete {
+        if let Some(c_key) = ops_cache_key.as_deref() {
+            if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
+                if let Ok(body) = serde_json::to_vec(&result) {
+                    let kind = dataset.strip_prefix("ops:").unwrap_or("ops");
+                    let surrogate = format!("fla-fos-ops-{kind}");
+                    let _ = runtime.core_cache_put(
+                        c_key,
+                        &[surrogate.as_str()],
+                        OPS_LIST_CACHE_TTL,
+                        body,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+const OPS_LIST_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn ops_list_cache_key(service: &Service, dataset: &str, from: i64, to: i64) -> String {
+    let raw = format!(
+        "{}\n{}\n{}\n{}\n{dataset}\n{from}\n{to}",
+        service.service_id, service.fos_region, service.fos_bucket, service.fos_prefix
+    );
+    let digest = compute_common::crypto::sha256_hex(raw.as_bytes());
+    format!("fla:ops-list:v1:{}", &digest[..32])
 }
 
 /// Strictly below `bundle::RETIRE_GRACE_S` (600 s) so a cached day list never outlives a retired
@@ -2961,5 +3002,60 @@ mod tests {
         assert_eq!(q_keys.len(), QUARANTINE_GET_LIMIT);
         assert_eq!(q_keys[0], format!("{}10", super::super::QUARANTINE_PREFIX));
         assert_eq!(second.body["complete"], false);
+    }
+
+    #[test]
+    fn ops_list_caches_first_page_with_purge_tag_and_bypasses_reset() {
+        let now = 1_800_000_000u64;
+        let from = (now as i64) - 3600;
+        let to = now as i64;
+        let day = day_dir(day_start(from));
+        let hour = super::super::hour_dir(from);
+        let start_min = from / 60;
+        let end_min = start_min + 1;
+        let svc = test_service();
+        let key = format!(
+            "{}processed/ops/api_telemetry/{day}{}window={start_min}-{end_min}-abc123-n2.parquet",
+            super::super::scope(&svc),
+            hour.strip_prefix(&day).unwrap_or(&hour)
+        );
+        let rt = MockRt::new(now);
+        rt.keys.borrow_mut().insert(key.clone());
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("dataset", "ops:api_telemetry")
+            .append_pair("from", &rfc3339(from))
+            .append_pair("to", &rfc3339(to))
+            .finish();
+
+        let first = files(&rt, &svc, &query, Instant::now()).expect("first ops list");
+        assert_eq!(first["files"].as_array().unwrap().len(), 1);
+        assert_eq!(rt.list_prefixes.borrow().len(), 1);
+        assert_eq!(rt.cache_puts.get(), 1);
+        let cache_key = ops_list_cache_key(&svc, "ops:api_telemetry", from, to);
+        assert_eq!(
+            rt.cache_tags.borrow().get(&cache_key),
+            Some(&vec!["fla-fos-ops-api_telemetry".to_owned()])
+        );
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&cache_key).copied(),
+            Some(OPS_LIST_CACHE_TTL)
+        );
+
+        let second = files(&rt, &svc, &query, Instant::now()).expect("cached ops list");
+        assert_eq!(second, first);
+        assert_eq!(rt.list_prefixes.borrow().len(), 1);
+
+        let mut reset_svc = svc;
+        reset_svc.data_reset = Some(crate::admin::DataReset {
+            job_id: "j1".into(),
+            reset_at: now,
+            phase: crate::admin::ResetPhase::Fencing,
+            started_at: now,
+            actor: "admin".into(),
+            rum_held: false,
+        });
+        let third = files(&rt, &reset_svc, &query, Instant::now()).expect("reset ops list");
+        assert_eq!(third["files"].as_array().unwrap().len(), 1);
+        assert_eq!(rt.list_prefixes.borrow().len(), 2);
     }
 }

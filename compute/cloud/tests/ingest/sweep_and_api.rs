@@ -2398,6 +2398,7 @@ mod compaction {
         let mut expected = all.clone();
         expected.push(late);
         expected.sort();
+        fake.cache.borrow_mut().clear();
         assert_eq!(keys_of(&listed_files(&fake, from, to)), expected);
     }
 

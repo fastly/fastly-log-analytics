@@ -334,19 +334,22 @@ fn delete_history(runtime: &impl Runtime, actor: &str, request: &Request) -> Out
         deleted: 0,
         error: None,
     };
-    let value = serde_json::to_value(&job).unwrap_or(Value::Null);
-    match runtime.admin_cas(JOB_KEY, generation.as_deref(), &value) {
-        Ok(true) => {}
-        Ok(false) => return fail(409, "history_job_in_progress"),
-        Err(error) => return fail(503, &error),
+    if let Err(error) = mark_history_active(runtime, now) {
+        return fail(503, &error);
     }
+    let value = serde_json::to_value(&job).unwrap_or(Value::Null);
+    let generation = match runtime.admin_cas_gen(JOB_KEY, generation.as_deref(), &value) {
+        Ok((true, Some(new_gen))) => Some(new_gen),
+        Ok((true, None)) => runtime
+            .admin_get(JOB_KEY)
+            .ok()
+            .flatten()
+            .map(|r| r.generation),
+        Ok((false, _)) => return fail(409, "history_job_in_progress"),
+        Err(error) => return fail(503, &error),
+    };
     let settings = telemetry::api::operational_settings(runtime);
     let store = installed.store(runtime, Instant::now());
-    let generation = runtime
-        .admin_get(JOB_KEY)
-        .ok()
-        .flatten()
-        .map(|r| r.generation);
     if let Err(error) = step_history(runtime, &store, &settings, &mut job, generation, 0) {
         job.error = Some(error);
     }
@@ -894,6 +897,35 @@ fn backfill(runtime: &impl Runtime, actor: &str, request: &Request) -> Outcome {
     )
 }
 
+fn mark_history_active(runtime: &impl Runtime, now: u64) -> Result<(), String> {
+    let hold_until = now.saturating_add(super::HISTORY_HOLD_S);
+    for _ in 0..3 {
+        let record = runtime.admin_get("cron:state")?;
+        let (generation, mut state) = match record {
+            Some(record) => (
+                Some(record.generation),
+                if record.value.is_object() {
+                    record.value
+                } else {
+                    serde_json::to_value(super::model::CronState::default())
+                        .unwrap_or_else(|_| json!({}))
+                },
+            ),
+            None => (
+                None,
+                serde_json::to_value(super::model::CronState::default())
+                    .unwrap_or_else(|_| json!({})),
+            ),
+        };
+        state["delete_history_active"] = Value::Bool(true);
+        state["delete_history_hold_until"] = Value::from(hold_until);
+        if runtime.admin_cas("cron:state", generation.as_deref(), &state)? {
+            return Ok(());
+        }
+    }
+    Err("cron_state_conflict".into())
+}
+
 fn mark_backfill_active(runtime: &impl Runtime, now: u64) -> Result<(), String> {
     let hold_until = now.saturating_add(super::BACKFILL_HOLD_S);
     for _ in 0..3 {
@@ -988,6 +1020,9 @@ pub(super) struct MaintOutcome {
     /// `summary_bundle`'s turn came and it left work (`Some(true)`) or none (`Some(false)`);
     /// `None` when the rotation did not reach it.
     pub(super) bundle_pending: Option<bool>,
+    /// Whether `delete_history` saw an unfinished job (`Some(true)`), none (`Some(false)`), or
+    /// was skipped/unobserved (`None`).
+    pub(super) delete_history_active: Option<bool>,
     /// True only when all maintenance stages were actually checked without hitting budget stops.
     pub(super) idle: bool,
 }
@@ -1016,6 +1051,7 @@ pub(super) fn maintenance_stage(
     tick: &TickContext<'_>,
     settings: &OperationalLogSettings,
     start: usize,
+    allow_history: bool,
 ) -> MaintOutcome {
     let buffer = LogBuffer::new(&tick.service.service_id, &format!("{}-maint", tick.run_id));
     let store = Store {
@@ -1034,6 +1070,7 @@ pub(super) fn maintenance_stage(
         worker_executions_metrics: Vec::new(),
         delete_pending: false,
         bundle_pending: None,
+        delete_history_active: None,
         idle: false,
     };
     let fencing = reset::fencing(tick.service);
@@ -1063,7 +1100,15 @@ pub(super) fn maintenance_stage(
                 &buffer,
                 &mut outcome.worker_executions_metrics,
             ),
-            2 => history_stage(&store, settings),
+            2 => {
+                if !allow_history {
+                    None
+                } else {
+                    let (row, active) = history_stage(&store, settings);
+                    outcome.delete_history_active = active;
+                    row
+                }
+            }
             3 => reconcile_stage(&store),
             4 => bundle_stage(&store, &buffer, &mut outcome.worker_executions_metrics),
             6 => reset::reset_stage(&store),
@@ -1488,6 +1533,7 @@ fn chain_billing_rollup<R: Runtime>(
             "service": store.service,
             "settings": settings,
             "wall_ms": left.as_millis() as u64,
+            "compacted_through": compacted_through,
         });
         let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
         let reply = runtime
@@ -2548,16 +2594,23 @@ fn bundle_stage<R: Runtime>(
 fn history_stage<R: Runtime>(
     store: &Store<'_, R>,
     settings: &OperationalLogSettings,
-) -> Option<StageRow> {
+) -> (Option<StageRow>, Option<bool>) {
     let runtime = store.runtime;
     caller(runtime, "cron:retention");
     if !enough(runtime, 4) {
-        return None;
+        return (None, None);
     }
-    let record = runtime.admin_get(JOB_KEY).ok().flatten()?;
-    let mut job = serde_json::from_value::<HistoryJob>(record.value).ok()?;
+    let record = match runtime.admin_get(JOB_KEY) {
+        Ok(Some(record)) => record,
+        Ok(None) => return (None, Some(false)),
+        Err(_) => return (None, None),
+    };
+    let mut job = match serde_json::from_value::<HistoryJob>(record.value) {
+        Ok(job) => job,
+        Err(_) => return (None, Some(false)),
+    };
     if job.status == "complete" {
-        return None;
+        return (None, Some(false));
     }
     let mut row = StageRow::new("delete_history", runtime.now());
     let span = VcpuSpan::start(runtime);
@@ -2584,8 +2637,9 @@ fn history_stage<R: Runtime>(
             row.error = Some(error);
         }
     }
+    let active = job.status != "complete";
     finish_row(runtime, &mut row, before, began, &span);
-    Some(row)
+    (Some(row), Some(active))
 }
 
 fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> Option<StageRow> {

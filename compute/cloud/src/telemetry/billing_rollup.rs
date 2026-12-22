@@ -147,13 +147,23 @@ pub fn billing_rollup<R: Runtime>(
     settings: &OperationalLogSettings,
     reserve: u32,
 ) -> Result<BillingReport, String> {
+    billing_rollup_with_compacted(store, cdn_key, settings, reserve, None)
+}
+
+pub fn billing_rollup_with_compacted<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    settings: &OperationalLogSettings,
+    reserve: u32,
+    compacted_through: Option<i64>,
+) -> Result<BillingReport, String> {
     let runtime = store.runtime;
     let mut report = BillingReport::default();
     if runtime.admin_remaining_calls() < reserve + MIN_CALLS {
         report.more_pending = true;
         return Ok(report);
     }
-    let Some(prepared) = check_backlog(runtime, settings, None)? else {
+    let Some(prepared) = check_backlog(runtime, settings, compacted_through)? else {
         return Ok(report);
     };
     billing_rollup_with_state(store, cdn_key, reserve, prepared)
@@ -376,7 +386,14 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
         started: pass_started,
         vcpu_start: 0,
     };
-    match billing_rollup(&store, &cdn_key, &settings, WORKER_RESERVE) {
+    let compacted_through = body["compacted_through"].as_i64();
+    match billing_rollup_with_compacted(
+        &store,
+        &cdn_key,
+        &settings,
+        WORKER_RESERVE,
+        compacted_through,
+    ) {
         Ok(report) => reply(json!({"status":"ok","report":report})),
         Err(error) => reply(json!({"status":"error","error":error})),
     }

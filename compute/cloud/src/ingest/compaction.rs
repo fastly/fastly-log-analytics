@@ -1367,6 +1367,31 @@ fn execute_compact_run<R: Runtime>(
     run.state.lease_until = 0;
     run.state.lease_id = None;
     run.state.handoff = None;
+    let request_idle_next_check = if rum {
+        u64::MAX
+    } else {
+        let grace_end = run
+            .state
+            .queue
+            .iter()
+            .map(|queued| queued.at.saturating_add(DELETE_GRACE_S))
+            .min()
+            .unwrap_or(u64::MAX);
+        let open_day_end = run
+            .watermark_days
+            .iter()
+            .filter(|&day| !run.state.clean_days.contains_key(day))
+            .map(|&day| {
+                (day.saturating_add(86_400).max(0) as u64).saturating_add(REQUEST_CLOSE_AGE_S)
+            })
+            .filter(|&at| at > now)
+            .min()
+            .unwrap_or(u64::MAX);
+        grace_end
+            .min(open_day_end)
+            .min(run.request_recheck_at.unwrap_or(u64::MAX))
+            .min(now.saturating_add(REQUEST_IDLE_CHECK_S))
+    };
     if !rum
         && !run.bump
         && run.state.job.is_none()
@@ -1383,7 +1408,7 @@ fn execute_compact_run<R: Runtime>(
                         && catalog.compaction_due
                     {
                         catalog.compaction_due = false;
-                        catalog.next_compaction_check = now.saturating_add(REQUEST_MIN_AGE_S);
+                        catalog.next_compaction_check = request_idle_next_check;
                         value["catalog"] =
                             serde_json::to_value(catalog).map_err(|e| e.to_string())?;
                         if !runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
@@ -1406,7 +1431,7 @@ fn execute_compact_run<R: Runtime>(
                     && catalog.compaction_due
                 {
                     catalog.compaction_due = false;
-                    catalog.next_compaction_check = now.saturating_add(REQUEST_MIN_AGE_S);
+                    catalog.next_compaction_check = request_idle_next_check;
                     value["catalog"] = serde_json::to_value(catalog).map_err(|e| e.to_string())?;
                     if !runtime.admin_cas(WATERMARK_KEY, Some(&record.generation), &value)? {
                         run.report.more_pending = true;
@@ -1455,29 +1480,8 @@ fn execute_compact_run<R: Runtime>(
             run.state.next_check = now;
             run.report.next_check_at = None;
         } else {
-            let grace_end = run
-                .state
-                .queue
-                .iter()
-                .map(|queued| queued.at.saturating_add(DELETE_GRACE_S))
-                .min()
-                .unwrap_or(u64::MAX);
-            let open_day_end = run
-                .watermark_days
-                .iter()
-                .filter(|&day| !run.state.clean_days.contains_key(day))
-                .map(|&day| {
-                    (day.saturating_add(86_400).max(0) as u64).saturating_add(REQUEST_CLOSE_AGE_S)
-                })
-                .filter(|&at| at > now)
-                .min()
-                .unwrap_or(u64::MAX);
-            let next_check = grace_end
-                .min(open_day_end)
-                .min(run.request_recheck_at.unwrap_or(u64::MAX))
-                .min(now.saturating_add(REQUEST_IDLE_CHECK_S));
-            run.state.next_check = next_check;
-            run.report.next_check_at = Some(next_check);
+            run.state.next_check = request_idle_next_check;
+            run.report.next_check_at = Some(request_idle_next_check);
         }
     }
     // The turn's next pass gets at most this pass's remaining wall time, so a handed-on lease
@@ -4648,7 +4652,7 @@ mod tests {
         assert_eq!(wm_after["catalog"]["compaction_due"], false);
         assert_eq!(
             wm_after["catalog"]["next_compaction_check"],
-            rt.now.get() + REQUEST_MIN_AGE_S
+            rt.now.get() + REQUEST_IDLE_CHECK_S
         );
         assert_eq!(rt.cas_calls.get(), 1);
         assert_eq!(rt.compact_state_cas_calls.get(), 0);

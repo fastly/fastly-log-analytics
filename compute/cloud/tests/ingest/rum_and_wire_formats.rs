@@ -4310,6 +4310,7 @@ mod request_compaction {
             bucket: 0,
             start: 5,
             compact_only: true,
+            allow_history: true,
         })
         .unwrap();
         fake.new_request();
