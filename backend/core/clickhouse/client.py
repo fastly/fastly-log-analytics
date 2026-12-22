@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 import structlog
 from botocore.exceptions import ClientError
 from cachetools import LRUCache
+from pydantic_core import to_json as _fast_to_json
 
 from backend import config
 from backend.core import json_compat
@@ -862,16 +863,18 @@ class ClickHouseClient:
         try:
             chunks: list[bytes] = []
             for row in rows:
-                for v in row:
-                    if (isinstance(v, float) and not math.isfinite(v)) or (
+                encoded_row = None
+                for i, v in enumerate(row):
+                    if isinstance(v, (datetime, date)):
+                        if encoded_row is None:
+                            encoded_row = list(row)
+                        encoded_row[i] = _json_value(v)
+                    elif (isinstance(v, float) and not math.isfinite(v)) or (
                         isinstance(v, int) and not -(2**63) <= v < 2**64
                     ):
                         raise ValueError("invalid ClickHouse insert value")
                 chunks.append(
-                    json.dumps(
-                        row, default=_json_value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-                    ).encode()
-                    + b"\n"
+                    _fast_to_json(encoded_row if encoded_row is not None else row, fallback=_json_value) + b"\n"
                 )
             content = b"".join(chunks)
         except (ValueError, TypeError, UnicodeError):
