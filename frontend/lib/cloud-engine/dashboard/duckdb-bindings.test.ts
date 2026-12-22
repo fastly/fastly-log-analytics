@@ -999,6 +999,32 @@ describe("bounded complete Parquet bindings", () => {
     await engine.reset();
   });
 
+  it("identifies every RUM row without holding all of them in memory for each query", async () => {
+    // A month of beacons ran the browser out of its 256 MB on a bare min and max of their times.
+    const engine = new DuckDBAnalyticalEngine();
+    const t = 1700000000000, files = 4, rows = 100_000;
+    const vitals = Array.from({ length: files }, (_, n) => ({
+      key: `rum/vitals-${n}.parquet`,
+      bytes: parquetWriteBuffer({ codec: "SNAPPY", columnData: [
+        { name: "ts_ms", type: "INT64", data: Array.from({ length: rows }, (_, i) => BigInt(t + n * rows + i)) },
+        { name: "metric_name", type: "STRING", data: Array.from({ length: rows }, (_, i) => (i % 4 ? "LCP" : "ttlb")) },
+        { name: "metric_value", type: "DOUBLE", data: Array.from({ length: rows }, (_, i) => i) },
+      ] }),
+    }));
+    try {
+      await engine.syncRumFiles(vitals, []);
+      await engine.executeSql("SET memory_limit = '16MB'");
+      expect(await engine.executeSql("SELECT min(ts_ms) AS first, max(ts_ms) AS last FROM client_vitals WHERE metric_name = 'ttlb'"))
+        .toEqual([{ first: t, last: t + files * rows - 4 }]);
+      expect(await engine.executeSql("SELECT count(*) AS n FROM client_vitals WHERE event_id = 'rum/vitals-2.parquet:7' AND metric_value = 6"))
+        .toEqual([{ n: 1 }]);
+      await engine.executeSql("SET memory_limit = '256MB'");
+      expect(await engine.executeSql("SELECT count(DISTINCT event_id) AS n FROM client_vitals")).toEqual([{ n: files * rows }]);
+    } finally {
+      await engine.reset();
+    }
+  }, 60_000);
+
   it("aggregates every dashboard card of a hot raw hour within a fraction of the engine memory limit", async () => {
     // A load-test burst: one hour compact with ~265k rows whose ttl and age are
     // nearly unique per row ran the browser out of its 256 MB. Holding one hash

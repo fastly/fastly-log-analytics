@@ -486,8 +486,10 @@ export class ParquetBindingStore {
     const scopedKey = !shape ? "NULL::VARCHAR"
       : bindings.length === 1 ? literal(shape.meta.scopedKey)
         : `CASE ${SOURCE_FILE_COLUMN} ${bindings.map((binding) => `WHEN ${literal(binding.name)} THEN ${literal(binding.meta.scopedKey)}`).join(" ")} END`;
+    // The file's own row number: a row_number() window here held every row in memory for any query on the view.
     const rowIdentity = !shape ? "NULL::VARCHAR"
-      : `concat(${scopedKey}, ':', CAST(row_number() OVER (${bindings.length > 1 ? `PARTITION BY ${SOURCE_FILE_COLUMN}` : ""}) AS VARCHAR))`;
+      : `concat(${scopedKey}, ':', CAST(file_row_number + 1 AS VARCHAR))`;
+    const rowNumber = table === "requests" ? "" : ", file_row_number = true";
     const retransType = shape?.types.get("retrans") ?? "";
     const retransCounter = /^U?(TINYINT|SMALLINT|INTEGER|BIGINT)$/.test(retransType)
       ? 'TRY_CAST("retrans" AS BIGINT)'
@@ -537,11 +539,11 @@ export class ParquetBindingStore {
       }),
     ];
     if (!shape) return `SELECT ${columns.join(", ")} WHERE false`;
-    if (bindings.length === 1) return `SELECT ${columns.join(", ")} FROM read_parquet(${literal(shape.name)})`;
+    if (bindings.length === 1) return `SELECT ${columns.join(", ")} FROM read_parquet(${literal(shape.name)}${rowNumber})`;
     // Same-shaped files share one scan: a branch per file costs DuckDB planner and
     // per-branch aggregate state, which a day of per-period RUM files turned into OOM.
     const names = bindings.map((binding) => literal(binding.name)).join(", ");
-    return `SELECT ${columns.join(", ")} FROM read_parquet([${names}], filename = ${literal(SOURCE_FILE_COLUMN)}, union_by_name = true)`;
+    return `SELECT ${columns.join(", ")} FROM read_parquet([${names}], filename = ${literal(SOURCE_FILE_COLUMN)}, union_by_name = true${rowNumber})`;
   }
 
   private shapeKey(binding: Binding): string {
