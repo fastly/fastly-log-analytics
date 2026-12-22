@@ -24,6 +24,7 @@ struct LaggingKv {
     /// What a read returns for a key written in this execution: the record before the write.
     before_write: RefCell<BTreeMap<String, Option<(u64, Value)>>>,
     bucket: RefCell<BTreeMap<String, usize>>,
+    objects: RefCell<BTreeMap<String, Vec<u8>>>,
     calls: Cell<u32>,
     /// LastModified per object key; unset objects were written at `BASE`.
     mtimes: RefCell<BTreeMap<String, u64>>,
@@ -227,6 +228,12 @@ impl Runtime for LaggingKv {
         self.vcpu.set(self.vcpu.get() + self.vcpu_per_fos.get());
         let body = match request.method {
             "GET" if request.query.contains("list-type") => self.list(request.query),
+            "PUT" => {
+                self.objects
+                    .borrow_mut()
+                    .insert(request.key.to_owned(), request.body);
+                String::new()
+            }
             "POST" if request.query == "delete" => {
                 let xml = String::from_utf8(request.body).unwrap();
                 let mut out = String::from("<DeleteResult>");
@@ -1090,41 +1097,35 @@ fn scheduled_storage_reconcile_starts_in_memory_and_folds_terminal_marker() {
     assert_eq!(snapshot["completed_at"], BASE);
     assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
     let cases = fake.admin_cases.borrow().clone();
-    assert_eq!(cases.len(), 2, "{cases:?}");
-    assert_eq!(
-        cases.iter().filter(|k| k.starts_with("logq_")).count(),
-        1,
-        "{cases:?}"
-    );
-    assert_eq!(
-        cases
-            .iter()
-            .filter(|k| k.as_str() == "storage:reconcile")
-            .count(),
-        1,
-        "{cases:?}"
-    );
+    assert_eq!(cases, vec!["storage:reconcile"], "{cases:?}");
     let (generation, saved) = fake.kv.borrow()["storage:reconcile"].clone();
     assert_eq!(generation, 1);
     assert_eq!(saved["completed_at"], BASE);
     assert!(saved.get("pending_completion_at").is_none());
-    let outbox_key = cases.iter().find(|k| k.starts_with("logq_")).unwrap();
-    let outbox_rows: Vec<Value> = fake.kv.borrow()[outbox_key].1["ndjson"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(outbox_rows.len(), 2);
-    assert!(outbox_rows
+    assert!(fake.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
+    let objects = fake.objects.borrow();
+    assert_eq!(objects.len(), 1);
+    let (inv_key, inv_bytes) = objects.iter().next().unwrap();
+    assert!(
+        inv_key.starts_with("processed/ops/storage_inventory/"),
+        "{inv_key}"
+    );
+    let inv_rows = fastly_log_analytics::telemetry::schema::from_parquet(
+        LogKind::StorageInventory,
+        inv_bytes.clone(),
+    )
+    .unwrap();
+    assert_eq!(inv_rows.len(), 2);
+    assert!(inv_rows
         .iter()
         .any(|row| row["complete"] == false && row["size"] == 100));
-    assert!(outbox_rows.iter().any(|row| {
+    assert!(inv_rows.iter().any(|row| {
         row["complete"] == true
             && row["expected_objects"] == 1
             && row["expected_bytes"] == 100
             && row["completed_at"] == BASE * 1000
     }));
+    drop(objects);
 
     fake.new_execution();
     assert!(
@@ -1145,7 +1146,7 @@ fn scheduled_storage_reconcile_starts_in_memory_and_folds_terminal_marker() {
         BASE + ingest::retention::RECONCILE_INTERVAL_S
     );
     assert_eq!(*fake.admin_gets.borrow(), vec!["storage:reconcile"]);
-    assert_eq!(fake.admin_cases.borrow().len(), 2);
+    assert_eq!(*fake.admin_cases.borrow(), vec!["storage:reconcile"]);
     assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 2);
 }
 
@@ -1181,13 +1182,16 @@ fn scheduled_storage_reconcile_lost_final_cas_leaves_complete_snapshot_and_retri
     assert_eq!(report.snapshot.unwrap()["completed_at"], BASE + 120);
     assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 1);
 
+    assert!(fake.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
     let mut markers_by_snapshot: BTreeMap<String, usize> = BTreeMap::new();
-    for (key, (_, value)) in fake.kv.borrow().iter() {
-        if !key.starts_with("logq_") {
-            continue;
-        }
-        for line in value["ndjson"].as_str().unwrap().lines() {
-            let row: Value = serde_json::from_str(line).unwrap();
+    for (key, body) in fake.objects.borrow().iter() {
+        assert!(key.starts_with("processed/ops/storage_inventory/"), "{key}");
+        let rows = fastly_log_analytics::telemetry::schema::from_parquet(
+            LogKind::StorageInventory,
+            body.clone(),
+        )
+        .unwrap();
+        for row in rows {
             if row["complete"] == true {
                 let id = row["snapshot_id"].as_str().unwrap().to_owned();
                 *markers_by_snapshot.entry(id).or_default() += 1;
@@ -1290,14 +1294,8 @@ fn scheduled_storage_reconcile_falls_back_to_checkpoint_when_folded_chunk_exceed
         *fake.admin_gets.borrow(),
         vec!["storage:reconcile", "storage:reconcile"]
     );
-    assert_eq!(
-        fake.admin_cases
-            .borrow()
-            .iter()
-            .filter(|k| k.starts_with("logq_"))
-            .count(),
-        2
-    );
+    assert!(fake.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
+    assert_eq!(fake.objects.borrow().len(), 2);
     assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 1);
     assert_eq!(
         fake.kv.borrow()["storage:reconcile"].1["pending_completion_at"],
@@ -1313,14 +1311,7 @@ fn scheduled_storage_reconcile_falls_back_to_checkpoint_when_folded_chunk_exceed
         second.snapshot.unwrap()["datasets"]["raw_request"],
         json!({"bytes": 14_000, "objects": 140})
     );
-    assert_eq!(
-        fake.admin_cases
-            .borrow()
-            .iter()
-            .filter(|k| k.starts_with("logq_"))
-            .count(),
-        1
-    );
+    assert_eq!(fake.objects.borrow().len(), 3);
     assert_eq!(fake.kv.borrow()["storage:reconcile"].0, 2);
     assert_eq!(
         fake.kv.borrow()["storage:reconcile"].1["completed_at"],

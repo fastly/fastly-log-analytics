@@ -80,6 +80,9 @@ pub const DEFAULT_FANOUT: usize = 8;
 pub const DEFAULT_RELAY: usize = 4;
 pub const MAX_FANOUT: usize = 8;
 const MANIFEST_LIMIT: usize = 64 * 1024;
+/// Idle narrow sweeps on indexed streams wait this long before running again (half of the
+/// `10 * SWEEP_INTERVAL_S` starvation threshold, matching `bundle::CLOSE_SLACK_S`).
+const SWEEP_EMPTY_INTERVAL_S: u64 = SWEEP_INTERVAL_S.saturating_mul(5);
 /// Calls after the dispatch: results save (re-read + CAS) or commit (fence read, delete queue and
 /// watermark).
 const AFTER_DISPATCH: u32 = 3;
@@ -638,6 +641,9 @@ struct Ctx<'a, 'b, R: Runtime> {
     plan_key: String,
     watermark_key: String,
     watermark_updated: bool,
+    /// Pending `raw_scan` / `raw_scan_stop` (and optionally `raw_scan_due`) clear deferred so an
+    /// imminent `sweep()` or straggler commit folds it into one watermark CAS.
+    pending_recent_clear: Option<bool>,
     vcpu_start: u64,
 }
 
@@ -754,6 +760,7 @@ pub fn coordinate_reporting<R: Runtime>(
         plan_key: super::plan_key(&options.stream),
         watermark_key: super::watermark_key(&options.stream),
         watermark_updated: false,
+        pending_recent_clear: None,
         vcpu_start: runtime.vcpu_ms(),
     };
     let result = step(&mut ctx);
@@ -830,17 +837,14 @@ fn step<R: Runtime>(ctx: &mut Ctx<'_, '_, R>) -> Result<(), String> {
     let idle =
         report.listed == 0 && report.shards_dispatched == 0 && !report.busy && !report.more_pending;
     if ctx.options.sweep && idle && sweep_eligible(ctx, watermark.as_ref()) {
-        if ctx.watermark_updated
-            || watermark
-                .as_ref()
-                .is_some_and(|r| r.value["raw_scan_due"] == true)
-        {
+        if ctx.watermark_updated {
             let latest = runtime.admin_get(&ctx.watermark_key)?;
             sweep(ctx, record.as_ref(), latest.as_ref())?;
         } else {
             sweep(ctx, record.as_ref(), watermark.as_ref())?;
         }
     }
+    flush_recent_clear(ctx, watermark.as_ref())?;
     Ok(())
 }
 
@@ -1269,6 +1273,65 @@ fn coalesce_recent_floor<R: Runtime>(
     (wm_key >= floor.as_str()).then_some(floor)
 }
 
+fn apply_recent_clear(value: &mut Value, set_scan_due: bool) {
+    value["raw_scan"] = "".into();
+    value["raw_scan_stop"] = "".into();
+    if set_scan_due {
+        value["raw_scan_due"] = false.into();
+    }
+}
+
+fn write_or_defer_recent_clear<R: Runtime>(
+    ctx: &mut Ctx<'_, '_, R>,
+    watermark: &Record,
+    set_scan_due: bool,
+) -> Result<(), String> {
+    let mut updated = watermark.value.clone();
+    apply_recent_clear(&mut updated, set_scan_due);
+    if updated == watermark.value {
+        return Ok(());
+    }
+    if ctx.options.sweep && !ctx.options.allow_backfill && sweep_eligible(ctx, Some(watermark)) {
+        ctx.pending_recent_clear = Some(set_scan_due);
+        return Ok(());
+    }
+    if ctx
+        .runtime()
+        .admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)?
+    {
+        ctx.watermark_updated = true;
+    } else {
+        ctx.report.mark_busy(BusyReason::CasConflict);
+    }
+    Ok(())
+}
+
+fn flush_recent_clear<R: Runtime>(
+    ctx: &mut Ctx<'_, '_, R>,
+    watermark: Option<&Record>,
+) -> Result<(), String> {
+    let Some(set_scan_due) = ctx.pending_recent_clear.take() else {
+        return Ok(());
+    };
+    let Some(watermark) = watermark else {
+        return Ok(());
+    };
+    let mut updated = watermark.value.clone();
+    apply_recent_clear(&mut updated, set_scan_due);
+    if updated == watermark.value {
+        return Ok(());
+    }
+    if ctx
+        .runtime()
+        .admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)?
+    {
+        ctx.watermark_updated = true;
+    } else {
+        ctx.report.mark_busy(BusyReason::CasConflict);
+    }
+    Ok(())
+}
+
 fn recent_candidates<R: Runtime>(
     ctx: &mut Ctx<'_, '_, R>,
     watermark: Option<&Record>,
@@ -1308,17 +1371,7 @@ fn recent_candidates<R: Runtime>(
                     .as_str()
                     .is_some_and(|s| !s.is_empty());
             if root["raw_scan_due"] == true || has_cursor {
-                let mut updated = root.clone();
-                updated["raw_scan_due"] = false.into();
-                updated["raw_scan"] = "".into();
-                updated["raw_scan_stop"] = "".into();
-                if !ctx.runtime().admin_cas(
-                    &ctx.watermark_key,
-                    Some(&watermark.generation),
-                    &updated,
-                )? {
-                    ctx.report.mark_busy(BusyReason::CasConflict);
-                }
+                write_or_defer_recent_clear(ctx, watermark, true)?;
             }
             ctx.report.more_pending = false;
         }
@@ -1348,21 +1401,7 @@ fn recent_candidates<R: Runtime>(
                 next_stop: String::new(),
             }));
         }
-        let mut updated = root.clone();
-        updated["raw_scan"] = "".into();
-        updated["raw_scan_stop"] = "".into();
-        if ctx.options.sweep {
-            updated["raw_scan_due"] = false.into();
-        }
-        if updated != *root
-            && !ctx.runtime().admin_cas(
-                &ctx.watermark_key,
-                Some(&watermark.generation),
-                &updated,
-            )?
-        {
-            ctx.report.mark_busy(BusyReason::CasConflict);
-        }
+        write_or_defer_recent_clear(ctx, watermark, ctx.options.sweep)?;
         ctx.report.more_pending = false;
         return Ok(None);
     }
@@ -1464,14 +1503,19 @@ fn recent_candidates<R: Runtime>(
                 next_stop,
             }));
         }
+        if !more_pending {
+            write_or_defer_recent_clear(ctx, watermark, ctx.options.sweep)?;
+            ctx.report.more_pending = false;
+            return Ok(None);
+        }
         let mut updated = root.clone();
         updated["raw_scan"] = next_after.into();
         updated["raw_scan_stop"] = next_stop.into();
         if ctx.options.sweep {
-            updated["raw_scan_due"] = more_pending.into();
+            updated["raw_scan_due"] = true.into();
         }
         if updated == *root {
-            ctx.report.more_pending = more_pending;
+            ctx.report.more_pending = true;
             return Ok(None);
         }
         if ctx
@@ -1482,7 +1526,7 @@ fn recent_candidates<R: Runtime>(
         } else {
             ctx.report.mark_busy(BusyReason::CasConflict);
         }
-        ctx.report.more_pending = more_pending;
+        ctx.report.more_pending = true;
         return Ok(None);
     }
     Ok(Some(RecentScan {
@@ -1753,6 +1797,7 @@ fn next_sweep_state(
     next_after: &str,
     prev_sweep: Option<&Value>,
     now: u64,
+    empty: bool,
 ) -> Value {
     let mut obj = json!({"after": next_after, "at": now});
     if !indexed {
@@ -1772,6 +1817,9 @@ fn next_sweep_state(
     {
         obj["narrow"] = true.into();
     }
+    if empty && next_after.is_empty() {
+        obj["empty"] = true.into();
+    }
     obj
 }
 
@@ -1782,10 +1830,20 @@ fn sweep_eligible<R: Runtime>(ctx: &Ctx<'_, '_, R>, watermark: Option<&Record>) 
     let value = &watermark.value;
     let now = ctx.store.runtime.now();
     let mark = value["key"].as_str().unwrap_or_default();
-    let last_sweep = value["sweep"]["at"].as_u64().unwrap_or(0);
+    let sweep = &value["sweep"];
+    let last_sweep = sweep["at"].as_u64().unwrap_or(0);
+    let indexed = !ctx.rum() && !value["raw_sources"].is_null();
+    let saved_after = sweep["after"].as_str().unwrap_or_default();
+    let full_at = sweep["full_at"].as_u64().unwrap_or(0);
+    let full_due = full_at == 0 || now >= full_at.saturating_add(SWEEP_S);
+    let interval = if indexed && saved_after.is_empty() && !full_due && sweep["empty"] == true {
+        SWEEP_EMPTY_INTERVAL_S
+    } else {
+        SWEEP_INTERVAL_S
+    };
     // The LISTs and the plan write must still leave room for one shard.
     !mark.is_empty()
-        && now >= last_sweep.saturating_add(SWEEP_INTERVAL_S)
+        && now >= last_sweep.saturating_add(interval)
         && ctx.elapsed() < DISPATCH_BY
         && ctx.width_room(SWEEP_LISTS as u32 + 1) > 0
 }
@@ -1903,15 +1961,22 @@ fn sweep<R: Runtime>(
     found.truncate(room);
     if found.is_empty() {
         let mut updated = value.clone();
+        if let Some(set_scan_due) = ctx.pending_recent_clear {
+            apply_recent_clear(&mut updated, set_scan_due);
+        }
         let next_after = if complete { &cursor } else { &after };
+        let is_empty = indexed && complete && cursor.is_empty();
         updated["sweep"] = next_sweep_state(
             indexed,
             indexed.then_some(run_full),
             next_after,
             value.get("sweep"),
             now,
+            is_empty,
         );
-        if !runtime.admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)? {
+        let saved = runtime.admin_cas(&ctx.watermark_key, Some(&watermark.generation), &updated)?;
+        ctx.pending_recent_clear = None;
+        if !saved {
             ctx.report.mark_busy(BusyReason::CasConflict);
         }
         return Ok(());
@@ -3034,6 +3099,7 @@ fn commit<R: Runtime>(
             after,
             watermark.map(|r| &r.value["sweep"]),
             now,
+            false,
         );
     }
     if let Some(after) = &plan.recent_after {
@@ -3041,6 +3107,9 @@ fn commit<R: Runtime>(
     }
     if let Some(stop) = &plan.recent_stop {
         value["raw_scan_stop"] = stop.clone().into();
+    }
+    if let Some(set_scan_due) = ctx.pending_recent_clear {
+        apply_recent_clear(&mut value, set_scan_due);
     }
     if !ctx.rum() && ctx.options.sweep {
         let first = now.saturating_sub(settle_s(ctx.log_period())) as i64;
@@ -3177,6 +3246,7 @@ fn commit<R: Runtime>(
         committed?;
         return Ok(());
     }
+    ctx.pending_recent_clear = None;
     if defer_deleteq {
         ctx.report.pending_deleteq = Some((deleteq, record));
     }
@@ -3817,6 +3887,7 @@ mod tests {
             plan_key: super::super::plan_key(&options.stream),
             watermark_key: super::super::watermark_key(&options.stream),
             watermark_updated: false,
+            pending_recent_clear: None,
             vcpu_start: 0,
         };
 
@@ -3839,6 +3910,7 @@ mod tests {
         struct SweepRt {
             kv: RefCell<BTreeMap<String, Record>>,
             wm_reads: RefCell<u32>,
+            wm_cas: RefCell<u32>,
         }
         impl crate::setup::SetupStores for SweepRt {
             fn config_present(&self, _: &str) -> Result<bool, String> {
@@ -3888,6 +3960,9 @@ mod tests {
                 generation: Option<&str>,
                 value: &Value,
             ) -> Result<bool, String> {
+                if key == super::super::WATERMARK_KEY {
+                    *self.wm_cas.borrow_mut() += 1;
+                }
                 let mut kv = self.kv.borrow_mut();
                 if kv.get(key).map(|r| r.generation.as_str()) != generation {
                     return Ok(false);
@@ -3950,6 +4025,7 @@ mod tests {
                     },
                 )])),
                 wm_reads: RefCell::new(0),
+                wm_cas: RefCell::new(0),
             };
             let store = Store {
                 runtime: &rt,
@@ -3978,23 +4054,469 @@ mod tests {
                 plan_key: super::super::plan_key(&options.stream),
                 watermark_key: super::super::watermark_key(&options.stream),
                 watermark_updated: false,
+                pending_recent_clear: None,
                 vcpu_start: 0,
             };
             step(&mut ctx).unwrap();
             let reads = *rt.wm_reads.borrow();
-            let updated_sweep_at = rt.kv.borrow()[super::super::WATERMARK_KEY].value["sweep"]["at"]
-                .as_u64()
-                .unwrap();
-            (reads, updated_sweep_at)
+            let cas = *rt.wm_cas.borrow();
+            let wm = rt.kv.borrow()[super::super::WATERMARK_KEY].value.clone();
+            (reads, cas, wm)
         };
 
-        let (not_due_reads, not_due_sweep_at) = run(NOW - 10);
+        let (not_due_reads, not_due_cas, not_due_wm) = run(NOW - 10);
         assert_eq!(not_due_reads, 1);
-        assert_eq!(not_due_sweep_at, NOW - 10);
+        assert_eq!(not_due_cas, 1);
+        assert_eq!(not_due_wm["sweep"]["at"], NOW - 10);
+        assert_eq!(not_due_wm["raw_scan_due"], false);
 
-        let (due_reads, due_sweep_at) = run(NOW - SWEEP_INTERVAL_S);
-        assert_eq!(due_reads, 2);
-        assert_eq!(due_sweep_at, NOW);
+        let (due_reads, due_cas, due_wm) = run(NOW - SWEEP_INTERVAL_S);
+        assert_eq!(due_reads, 1);
+        assert_eq!(due_cas, 1);
+        assert_eq!(due_wm["sweep"]["at"], NOW);
+        assert_eq!(due_wm["sweep"]["empty"], true);
+        assert_eq!(due_wm["raw_scan_due"], false);
+    }
+
+    #[test]
+    fn sweep_eligible_widens_only_empty_indexed_narrow_sweeps() {
+        const NOW: u64 = 1_800_010_000;
+        const WM_KEY: &str = "raw/request/year=2027/month=01/day=15/hour=08/minute=00/f00.zst";
+
+        struct ClockRt {
+            now: u64,
+            remaining: u32,
+        }
+        impl crate::setup::SetupStores for ClockRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ClockRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([5; 32])
+            }
+            fn now(&self) -> u64 {
+                self.now
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining
+            }
+        }
+
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+            "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+            "last_activated_version": null, "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc", "t1");
+        let schema = convert::RequestSchema::for_service(&service);
+        let check = |rum: bool, sweep: Value, indexed: bool, now: u64| {
+            let rt = ClockRt { now, remaining: 32 };
+            let store = Store {
+                runtime: &rt,
+                service: &service,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let options = if rum {
+                Options::rum(&rt)
+            } else {
+                Options {
+                    sweep: true,
+                    ..Options::request(&rt)
+                }
+            };
+            let mut report = Report::default();
+            let ctx = Ctx {
+                store: &store,
+                buffer: &buffer,
+                options: &options,
+                report: &mut report,
+                extras_sent: false,
+                schema_hash: schema.hash().to_owned(),
+                custom: schema.custom().to_vec(),
+                plan_key: super::super::plan_key(&options.stream),
+                watermark_key: super::super::watermark_key(&options.stream),
+                watermark_updated: false,
+                pending_recent_clear: None,
+                vcpu_start: 0,
+            };
+            let mut wm = json!({ "key": WM_KEY, "sweep": sweep });
+            if indexed {
+                wm["raw_sources"] = json!({});
+            }
+            let rec = Record {
+                generation: "1".into(),
+                value: wm,
+            };
+            sweep_eligible(&ctx, Some(&rec))
+        };
+
+        let empty = json!({"after": "", "at": NOW, "full_at": NOW, "empty": true});
+        assert!(!check(false, empty.clone(), true, NOW + SWEEP_INTERVAL_S));
+        assert!(!check(
+            false,
+            empty.clone(),
+            true,
+            NOW + SWEEP_EMPTY_INTERVAL_S - 1
+        ));
+        assert!(check(false, empty, true, NOW + SWEEP_EMPTY_INTERVAL_S));
+
+        // Full sweep due overrides the empty cooldown.
+        let full_due = json!({
+            "after": "",
+            "at": NOW,
+            "full_at": NOW - SWEEP_S,
+            "empty": true,
+        });
+        assert!(check(false, full_due, true, NOW + SWEEP_INTERVAL_S));
+
+        // Partial cursor, prior non-empty sweep, unindexed, and RUM keep SWEEP_INTERVAL_S.
+        let partial = json!({"after": WM_KEY, "at": NOW, "full_at": NOW, "empty": true});
+        assert!(check(false, partial, true, NOW + SWEEP_INTERVAL_S));
+        let non_empty = json!({"after": "", "at": NOW, "full_at": NOW});
+        assert!(check(
+            false,
+            non_empty.clone(),
+            true,
+            NOW + SWEEP_INTERVAL_S
+        ));
+        let empty_unindexed = json!({"after": "", "at": NOW, "full_at": NOW, "empty": true});
+        assert!(check(
+            false,
+            empty_unindexed.clone(),
+            false,
+            NOW + SWEEP_INTERVAL_S
+        ));
+        assert!(check(true, empty_unindexed, false, NOW + SWEEP_INTERVAL_S));
+    }
+
+    #[test]
+    fn recent_clear_folds_stale_cursor_branches_and_skips_reread_when_unwritten() {
+        use std::cell::{Cell, RefCell};
+
+        const NOW: u64 = 1_800_000_000;
+        const WM_KEY: &str = "raw/request/year=2027/month=01/day=15/hour=08/minute=00/f00.zst";
+
+        struct ClearRt {
+            kv: RefCell<BTreeMap<String, Record>>,
+            wm_reads: Cell<u32>,
+            wm_cas: Cell<u32>,
+            remaining: Cell<u32>,
+        }
+        impl crate::setup::SetupStores for ClearRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ClearRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([6; 32])
+            }
+            fn now(&self) -> u64 {
+                NOW
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == super::super::WATERMARK_KEY {
+                    self.wm_reads.set(self.wm_reads.get() + 1);
+                }
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                if key == super::super::WATERMARK_KEY {
+                    self.wm_cas.set(self.wm_cas.get() + 1);
+                }
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != generation {
+                    return Ok(false);
+                }
+                let next = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next.to_string(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(
+                &self,
+                _request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+            "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+            "last_activated_version": null, "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc", "t1");
+        let schema = convert::RequestSchema::for_service(&service);
+        let run = |wm: Value, remaining: u32, allow_backfill: bool| {
+            let rt = ClearRt {
+                kv: RefCell::new(BTreeMap::from([(
+                    super::super::WATERMARK_KEY.to_owned(),
+                    Record {
+                        generation: "1".into(),
+                        value: wm,
+                    },
+                )])),
+                wm_reads: Cell::new(0),
+                wm_cas: Cell::new(0),
+                remaining: Cell::new(remaining),
+            };
+            let store = Store {
+                runtime: &rt,
+                service: &service,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let options = Options {
+                max_width: 1,
+                relay: 1,
+                segment_bytes: 0,
+                sweep: true,
+                allow_backfill,
+                ..Options::request(&rt)
+            };
+            let mut report = Report::default();
+            let mut ctx = Ctx {
+                store: &store,
+                buffer: &buffer,
+                options: &options,
+                report: &mut report,
+                extras_sent: false,
+                schema_hash: schema.hash().to_owned(),
+                custom: schema.custom().to_vec(),
+                plan_key: super::super::plan_key(&options.stream),
+                watermark_key: super::super::watermark_key(&options.stream),
+                watermark_updated: false,
+                pending_recent_clear: None,
+                vcpu_start: 0,
+            };
+            step(&mut ctx).unwrap();
+            let out = rt.kv.borrow()[super::super::WATERMARK_KEY].value.clone();
+            (rt.wm_reads.get(), rt.wm_cas.get(), out)
+        };
+
+        // Stale cursor with raw_scan_due=false folds into empty sweep (1 read, 1 CAS).
+        let (reads, cas, wm) = run(
+            json!({
+                "key": WM_KEY,
+                "raw_sources": {},
+                "raw_scan": "raw/request/year=2027/month=01/day=15/hour=07/minute=59/a.zst",
+                "raw_scan_stop": "raw/request/year=2027/month=01/day=15/hour=07/minute=59/z.zst",
+                "raw_scan_due": false,
+                "sweep": { "at": NOW - SWEEP_INTERVAL_S },
+            }),
+            32,
+            false,
+        );
+        assert_eq!((reads, cas), (1, 1));
+        assert_eq!(wm["raw_scan"], "");
+        assert_eq!(wm["raw_scan_stop"], "");
+        assert_eq!(wm["sweep"]["at"], NOW);
+        assert_eq!(wm["sweep"]["empty"], true);
+
+        // When allow_backfill disables deferral, stale cursor CAS still sets watermark_updated so
+        // step() re-reads the fresh generation before sweep().
+        let (reads, cas, wm) = run(
+            json!({
+                "key": WM_KEY,
+                "raw_sources": {},
+                "raw_scan": "raw/request/year=2027/month=01/day=15/hour=07/minute=59/a.zst",
+                "raw_scan_due": false,
+                "sweep": { "at": NOW - SWEEP_INTERVAL_S },
+            }),
+            32,
+            true,
+        );
+        assert_eq!((reads, cas), (2, 2));
+        assert_eq!(wm["raw_scan"], "");
+        assert_eq!(wm["sweep"]["at"], NOW);
+
+        // When raw_scan_due=true and recent_candidates skips for low budget, step() keeps
+        // more_pending=true and does not re-read WATERMARK_KEY.
+        let (reads, cas, wm) = run(
+            json!({
+                "key": WM_KEY,
+                "raw_sources": {},
+                "raw_scan_due": true,
+                "sweep": { "at": NOW - SWEEP_INTERVAL_S },
+            }),
+            12,
+            false,
+        );
+        assert_eq!((reads, cas), (1, 0));
+        assert_eq!(wm["raw_scan_due"], true);
+        assert_eq!(wm["sweep"]["at"], NOW - SWEEP_INTERVAL_S);
+
+        // When raw_scan_due=true and the recent cursor is already past stop (after >= ceiling),
+        // the clear folds into the empty sweep (1 read, 1 CAS).
+        let (reads, cas, wm) = run(
+            json!({
+                "key": WM_KEY,
+                "raw_sources": {},
+                "raw_scan": "raw/request/year=2027/month=01/day=15/hour=08/minute=00/z.zst",
+                "raw_scan_stop": "raw/request/year=2027/month=01/day=15/hour=08/minute=00/a.zst",
+                "raw_scan_due": true,
+                "sweep": { "at": NOW - SWEEP_INTERVAL_S },
+            }),
+            32,
+            false,
+        );
+        assert_eq!((reads, cas), (1, 1));
+        assert_eq!(wm["raw_scan"], "");
+        assert_eq!(wm["raw_scan_stop"], "");
+        assert_eq!(wm["raw_scan_due"], false);
+        assert_eq!(wm["sweep"]["at"], NOW);
+        assert_eq!(wm["sweep"]["empty"], true);
+
+        // flush_recent_clear persists a deferred clear when sweep() did not run.
+        let rt = ClearRt {
+            kv: RefCell::new(BTreeMap::from([(
+                super::super::WATERMARK_KEY.to_owned(),
+                Record {
+                    generation: "1".into(),
+                    value: json!({
+                        "key": WM_KEY,
+                        "raw_sources": {},
+                        "raw_scan": "cursor",
+                        "raw_scan_stop": "stop",
+                        "raw_scan_due": true,
+                    }),
+                },
+            )])),
+            wm_reads: Cell::new(0),
+            wm_cas: Cell::new(0),
+            remaining: Cell::new(32),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let options = Options {
+            sweep: true,
+            ..Options::request(&rt)
+        };
+        let mut report = Report::default();
+        let mut ctx = Ctx {
+            store: &store,
+            buffer: &buffer,
+            options: &options,
+            report: &mut report,
+            extras_sent: false,
+            schema_hash: schema.hash().to_owned(),
+            custom: schema.custom().to_vec(),
+            plan_key: super::super::plan_key(&options.stream),
+            watermark_key: super::super::watermark_key(&options.stream),
+            watermark_updated: false,
+            pending_recent_clear: Some(true),
+            vcpu_start: 0,
+        };
+        let wm_rec = rt.kv.borrow()[super::super::WATERMARK_KEY].clone();
+        flush_recent_clear(&mut ctx, Some(&wm_rec)).unwrap();
+        let out = &rt.kv.borrow()[super::super::WATERMARK_KEY].value;
+        assert_eq!(rt.wm_cas.get(), 1);
+        assert!(ctx.pending_recent_clear.is_none());
+        assert!(ctx.watermark_updated);
+        assert_eq!(out["raw_scan"], "");
+        assert_eq!(out["raw_scan_stop"], "");
+        assert_eq!(out["raw_scan_due"], false);
     }
 
     #[test]

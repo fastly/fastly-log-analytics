@@ -458,14 +458,17 @@ sub vcl_fetch {
     set var.sid = req.http.x-fla-fos-service;
     if (req.url.path ~ "^/fos/[A-Za-z0-9]{22}/(.+/)?processed/ops/([A-Za-z0-9_]+)/") {
       set beresp.http.Surrogate-Key = "fla-fos fla-fos-" var.sid " fla-fos-ops-" re.group.2;
+      # Immutable ops Parquet; retention purges fla-fos-<sid> and delete-history purges fla-fos-ops-<kind>.
+      set beresp.ttl = 2592000s;
     } else if (req.url.path ~ "^/fos/[A-Za-z0-9]{22}/(.+/)?processed/request/") {
       set beresp.http.Surrogate-Key = "fla-fos fla-fos-" var.sid " fla-fos-request";
+      set beresp.ttl = 86400s;
     } else {
       set beresp.http.Surrogate-Key = "fla-fos fla-fos-" var.sid;
+      # One day never exceeds the shortest configurable retention; the retention sweep also
+      # purges fla-fos-<sid> after deleting, and nothing serves stale past that.
+      set beresp.ttl = 86400s;
     }
-    # One day never exceeds the shortest configurable retention; the retention sweep also
-    # purges fla-fos-<sid> after deleting, and nothing serves stale past that.
-    set beresp.ttl = 86400s;
     set beresp.stale_if_error = 0s;
     set beresp.stale_while_revalidate = 0s;
     return(deliver);

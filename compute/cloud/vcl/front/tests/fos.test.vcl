@@ -205,6 +205,7 @@ sub fos_ops_keys_carry_family_surrogate_keys() {
   set beresp.status = 200;
   testing.call_subroutine("vcl_fetch");
   assert.equal(beresp.http.Surrogate-Key, "fla-fos fla-fos-AAAAAAAAAAAAAAAAAAAAAA fla-fos-ops-cron_runs");
+  assert.equal(beresp.ttl, 2592000s);
 }
 
 // @scope: fetch
@@ -279,6 +280,7 @@ sub fos_prefixed_ops_keys_carry_family_surrogate_keys() {
   set beresp.status = 200;
   testing.call_subroutine("vcl_fetch");
   assert.equal(beresp.http.Surrogate-Key, "fla-fos fla-fos-AAAAAAAAAAAAAAAAAAAAAA fla-fos-ops-cron_runs");
+  assert.equal(beresp.ttl, 2592000s);
 }
 
 // @scope: recv

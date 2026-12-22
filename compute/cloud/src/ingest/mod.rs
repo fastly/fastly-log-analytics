@@ -848,6 +848,7 @@ struct RumPublication {
     watermark_generation: Option<String>,
     plan_id: Option<String>,
     committed: Option<String>,
+    manifest_gen: u64,
 }
 
 impl RumPublication {
@@ -876,11 +877,16 @@ impl RumPublication {
             &token,
             prefetched_wm,
         )?;
+        let manifest_gen = watermark
+            .as_ref()
+            .and_then(|r| r.value["manifest_gen"].as_u64())
+            .unwrap_or(0);
         Ok(Self {
             plan_generation: plan.map(|r| r.generation),
             watermark_generation: watermark.as_ref().map(|r| r.generation.clone()),
             plan_id,
             committed: watermark.and_then(|r| r.value["run_id"].as_str().map(str::to_owned)),
+            manifest_gen,
         })
     }
 

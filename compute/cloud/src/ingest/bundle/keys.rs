@@ -52,7 +52,7 @@ pub const REVISIT_INTERVAL_S: i64 = 6 * 3600;
 /// listed it can still read it.
 pub const RETIRE_GRACE_S: i64 = 600;
 /// Catalog bundles are checked for a missing file at most this often (one listing).
-pub const HEAL_INTERVAL_S: i64 = 1800;
+pub const HEAL_INTERVAL_S: i64 = 21_600;
 pub const STATE_KEY: &str = "summary:bundle_state";
 /// The CMCD bundler's state.
 pub const CMCD_STATE_KEY: &str = "summary:cmcd_bundle_state";

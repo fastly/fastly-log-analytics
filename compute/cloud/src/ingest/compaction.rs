@@ -1107,14 +1107,14 @@ fn execute_compact_run<R: Runtime>(
     {
         return Ok(std::mem::take(&mut run.report));
     }
+    let had_state_record = run.replaced.is_some();
+    let initial_state = had_state_record
+        .then(|| serde_json::to_value(&run.state))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     run.lease_held = handed;
     if handed {
         run.state.handoff = None;
-    } else if rum {
-        match run.ensure_lease() {
-            Err(error) if error == LEASE_ABORT => return Ok(std::mem::take(&mut run.report)),
-            result => result?,
-        }
     }
     if let (false, Some(head)) = (rum, watermark_head) {
         run.recover_last_compaction(head);
@@ -1496,9 +1496,17 @@ fn execute_compact_run<R: Runtime>(
         run.state.lease_until = runtime.now().saturating_add(left + HANDOFF_MARGIN_S);
         run.state.handoff = Some(format!("{}:{}", turn.id, turn.pass + 1));
     }
-    run.changed = true;
-    if run.changed {
-        let value = serde_json::to_value(&run.state).map_err(|e| e.to_string())?;
+    let value = serde_json::to_value(&run.state).map_err(|e| e.to_string())?;
+    let should_write = if !had_state_record || run.lease_held {
+        true
+    } else if let Some(before) = initial_state.as_ref() {
+        let rum_needs_idle_next_check =
+            rum && before["next_check"].as_u64().unwrap_or(0) <= now && run.state.next_check > now;
+        rum_needs_idle_next_check || durable_state_differs(before, &value)
+    } else {
+        true
+    };
+    if should_write {
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_STATE_BYTES {
             return Err("compact_state_limit".into());
         }
@@ -1532,6 +1540,17 @@ fn without_written_ms(mut value: Value) -> Value {
         map.remove("_kv_written_ms");
     }
     value
+}
+
+fn durable_state_differs(before: &Value, after: &Value) -> bool {
+    let (Some(a), Some(b)) = (before.as_object(), after.as_object()) else {
+        return before != after;
+    };
+    a.iter()
+        .filter(|(k, _)| k.as_str() != "next_check")
+        .any(|(k, v)| b.get(k) != Some(v))
+        || b.keys()
+            .any(|k| k.as_str() != "next_check" && !a.contains_key(k))
 }
 
 fn compaction_commit_id<'a>(
@@ -4753,8 +4772,9 @@ mod tests {
             compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert_eq!(report.next_check_at, Some(now + REQUEST_IDLE_CHECK_S));
         assert_eq!(
-            rt.kv.borrow()[Dataset::Request.state_key()].1["next_check"],
-            now + REQUEST_IDLE_CHECK_S
+            rt.compact_state_cas_calls.get(),
+            0,
+            "idle request pass must skip KV write when only next_check changed"
         );
 
         let queued_at = now - 400;
@@ -4778,8 +4798,9 @@ mod tests {
             compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert_eq!(report.next_check_at, Some(queued_at + DELETE_GRACE_S));
         assert_eq!(
-            rt.kv.borrow()[Dataset::Request.state_key()].1["next_check"],
-            queued_at + DELETE_GRACE_S
+            rt.compact_state_cas_calls.get(),
+            0,
+            "idle queued request pass must skip KV write when only next_check changed"
         );
     }
 
@@ -5606,6 +5627,137 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(rt.fresh_plan_gets.get(), 1);
         assert_eq!(rt.fresh_wm_gets.get(), 1);
+    }
+
+    #[test]
+    fn rum_lazy_lease_skips_lease_on_clean_scan_and_idle_queued_item() {
+        let hour = 1_699_999_200i64;
+        let now = (hour + 4 * 3600) as u64;
+        let svc = test_service();
+        let table = super::super::rum::ERRORS;
+        let state_key = Dataset::Rum(table).state_key();
+        let wm_key = watermark_key(super::super::rum::STREAM);
+        let root = Dataset::Rum(table).root(&svc);
+
+        // Clean RUM scan triggered by a new watermark sequence writes once without acquiring a lease.
+        let rt = TestRt::new(now);
+        rt.kv.borrow_mut().insert(
+            wm_key.clone(),
+            (
+                2,
+                serde_json::json!({ RUM_TABLE_SEQS_FIELD: { table: 2u64 } }),
+            ),
+        );
+        let initial = State {
+            rum_scanned: true,
+            rum_watermark_gen: Some("seq:1".into()),
+            next_hour: Some(hour - RUM_REVISIT_S + 4 * 3600),
+            next_check: u64::MAX,
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            state_key.into(),
+            (1, serde_json::to_value(&initial).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(table),
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(rt.cas_calls.get(), 1);
+        assert!(!rt.saw_compact_lease_write.get());
+        let saved = &rt.kv.borrow()[state_key].1;
+        assert_eq!(saved["rum_watermark_gen"], "seq:2");
+        assert_eq!(saved["rum_scanned"], true);
+        assert!(saved["next_check"].as_u64().unwrap() > now);
+
+        // Idle RUM pass with only a non-due queued item writes 0 times and acquires 0 leases.
+        let rt = TestRt::new(now);
+        let queued_at = now - 60;
+        rt.kv.borrow_mut().insert(
+            wm_key.clone(),
+            (
+                2,
+                serde_json::json!({ RUM_TABLE_SEQS_FIELD: { table: 2u64 } }),
+            ),
+        );
+        let queued = State {
+            rum_scanned: true,
+            rum_watermark_gen: Some("seq:2".into()),
+            next_hour: Some(hour),
+            next_check: queued_at + DELETE_GRACE_S,
+            queue: vec![Queued {
+                compact: format!("{root}compact=a.parquet"),
+                keys: vec![format!("{root}window=a.parquet")],
+                at: queued_at,
+                ..Queued::default()
+            }],
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            state_key.into(),
+            (1, serde_json::to_value(&queued).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(table),
+        )
+        .unwrap();
+        assert_eq!(rt.cas_calls.get(), 0);
+        assert!(!rt.saw_compact_lease_write.get());
+
+        // Real RUM merge work still acquires a lease lazily before mutating FOS and releases it.
+        let rt = TestRt::new(now);
+        let body = test_parquet_bytes(2);
+        let w0 = super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2);
+        let w1 = super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2);
+        rt.fos.borrow_mut().insert(w0, body.clone());
+        rt.fos.borrow_mut().insert(w1, body);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(table),
+        )
+        .unwrap();
+        assert_eq!(report.compacts, 1);
+        assert_eq!(rt.cas_calls.get(), 2);
+        assert_eq!(rt.kv.borrow()[state_key].1["lease_until"], 0);
     }
 
     #[test]

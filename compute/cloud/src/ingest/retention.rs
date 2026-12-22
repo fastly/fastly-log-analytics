@@ -1609,12 +1609,7 @@ fn storage_reconcile_step_state<R: Runtime>(
                     combined.push('\n');
                 }
                 combined.push_str(&marker_ndjson);
-                telemetry::publish_inventory_ndjson(
-                    runtime,
-                    &store.service.service_id,
-                    completed,
-                    &combined,
-                )?;
+                telemetry::publish_inventory_ndjson(store, state.requested_at, &combined)?;
                 state.completed_at = Some(completed);
                 let value = serde_json::to_value(&state)
                     .map_err(|_| "state_encoding_failed".to_string())?;
@@ -1628,12 +1623,7 @@ fn storage_reconcile_step_state<R: Runtime>(
             }
         }
         if !rows_ndjson.is_empty() {
-            telemetry::publish_inventory_ndjson(
-                runtime,
-                &store.service.service_id,
-                runtime.now(),
-                &rows_ndjson,
-            )?;
+            telemetry::publish_inventory_ndjson(store, state.requested_at, &rows_ndjson)?;
         }
         if state.index >= RECONCILE_LIST.len() {
             state.pending_completion_at = Some(runtime.now());
@@ -1676,8 +1666,7 @@ fn storage_reconcile_step_state<R: Runtime>(
         state.completed_at = Some(completed);
         let marker = build_completion_marker(&state, completed);
         telemetry::publish_inventory(
-            runtime,
-            &store.service.service_id,
+            store,
             &state.snapshot_id,
             state.requested_at,
             std::slice::from_ref(&marker),

@@ -23,6 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const CHUNK_SOURCES: usize = 24;
 const STATE_KEY: &str = "logs:compact_state";
+const CHECKED_CACHE_KEY: &str = "fla:compact:checked:v1";
+const CHECKED_SURROGATE: &str = "fla-compact-checked";
+const CHECKED_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs((REVISIT_DAYS + 2) as u64 * DAY_S as u64);
 const QUEUE_PREFIX: &str = "logs:compact_delete:";
 pub(super) const DAY_S: i64 = 86_400;
 pub(super) const CLOSE_GRACE_S: i64 = 2 * 3600;
@@ -419,8 +423,65 @@ struct State {
     done: BTreeMap<String, i64>,
     /// `{kind}:{day}` ids with a delete queue record.
     pending: BTreeSet<String>,
-    /// When each recent `{kind}:{day}` was last found fully compacted.
-    checked: BTreeMap<String, i64>,
+}
+
+fn load_checked(runtime: &impl Runtime, legacy: Option<&Value>) -> (BTreeMap<String, i64>, bool) {
+    let cached = runtime
+        .core_cache_lookup(CHECKED_CACHE_KEY)
+        .ok()
+        .flatten()
+        .and_then(|(body, _)| serde_json::from_slice::<BTreeMap<String, i64>>(&body).ok());
+    let cache_hit = cached.is_some();
+    let mut checked = cached.unwrap_or_default();
+    if let Some(legacy_map) = legacy
+        .and_then(|v| v.get("checked"))
+        .and_then(Value::as_object)
+    {
+        for (id, value) in legacy_map {
+            if let Some(at) = value.as_i64() {
+                checked
+                    .entry(id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(at))
+                    .or_insert(at);
+            }
+        }
+    }
+    (checked, cache_hit)
+}
+
+fn save_checked(runtime: &impl Runtime, checked: &BTreeMap<String, i64>) {
+    if crate::shell::cache_ops_remaining(runtime) == 0 {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(checked) {
+        let _ = runtime.core_cache_put(
+            CHECKED_CACHE_KEY,
+            &[CHECKED_SURROGATE],
+            CHECKED_CACHE_TTL,
+            body,
+            Vec::new(),
+        );
+    }
+}
+
+fn below_open_day_threshold(windows: &[Window], now: i64) -> bool {
+    let cutoff = now.max(0) as u64;
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut total_rows = 0u64;
+    for w in windows {
+        let start_s = if w.start < 1_000_000_000 && cutoff >= 1_000_000_000 {
+            w.start.saturating_mul(60)
+        } else {
+            w.start
+        };
+        if start_s.saturating_add(OPEN_DAY_WINDOW_AGE_S) <= cutoff {
+            count += 1;
+            total_bytes += w.size;
+            total_rows += w.rows;
+        }
+    }
+    count < CHUNK_SOURCES && total_bytes < MAX_CHUNK_BYTES && total_rows < MAX_CHUNK_ROWS
 }
 
 fn day_label(day: i64) -> String {
@@ -564,7 +625,7 @@ fn delete_or_enqueue<R: Runtime>(
     prefix: &str,
     id: &str,
     queue_key: &str,
-    queue: Queue,
+    cached_queue: &mut Option<Queue>,
     sources: &[Window],
     cached_objects: &mut Option<Vec<Object>>,
     state: &mut State,
@@ -605,6 +666,9 @@ fn delete_or_enqueue<R: Runtime>(
                 if !room(1) {
                     return Ok(false);
                 }
+                let queue = cached_queue
+                    .take()
+                    .ok_or_else(|| "compact_queue_missing".to_string())?;
                 enqueue(runtime, queue_key, queue, &remaining)?;
                 state.pending.insert(id.to_owned());
                 return Ok(true);
@@ -618,6 +682,9 @@ fn delete_or_enqueue<R: Runtime>(
             }
         }
     }
+    let queue = cached_queue
+        .take()
+        .ok_or_else(|| "compact_queue_missing".to_string())?;
     enqueue(runtime, queue_key, queue, sources)?;
     state.pending.insert(id.to_owned());
     Ok(true)
@@ -648,6 +715,7 @@ fn compact_day<R: Runtime>(
     );
     let mut unverified = BTreeSet::new();
     let mut cached_objects: Option<Vec<crate::ingest::storage::Object>> = None;
+    let mut cached_queue: Option<Queue> = None;
     loop {
         if !room(MIN_CHUNK_CALLS) {
             return DayOutcome::Budget;
@@ -664,22 +732,31 @@ fn compact_day<R: Runtime>(
                 }
             };
             let analysis = analyze(objects);
-            if analysis.covered.is_empty() && analysis.uncovered.len() < 2 {
+            if analysis.covered.is_empty()
+                && (analysis.uncovered.len() < 2
+                    || (is_open_day && below_open_day_threshold(&analysis.uncovered, now)))
+            {
                 return Ok(Some(DayOutcome::Done));
             }
-            let queue = read_queue(runtime, &queue_key)?;
-            if !queue.keys.is_empty() {
-                state.pending.insert(id.clone());
+            if cached_queue.is_none() {
+                let queue = read_queue(runtime, &queue_key)?;
+                if !queue.keys.is_empty() {
+                    state.pending.insert(id.clone());
+                }
+                cached_queue = Some(queue);
             }
-            let verify_target = analysis
-                .valid
-                .iter()
-                .find(|v| {
-                    !v.sources.is_empty()
-                        && !unverified.contains(&v.file.key)
-                        && !v.sources.iter().all(|w| queue.keys.contains(&w.key))
-                })
-                .map(|v| (v.file.key.clone(), v.file.rows, v.sources.clone()));
+            let verify_target = {
+                let queue_keys = &cached_queue.as_ref().unwrap().keys;
+                analysis
+                    .valid
+                    .iter()
+                    .find(|v| {
+                        !v.sources.is_empty()
+                            && !unverified.contains(&v.file.key)
+                            && !v.sources.iter().all(|w| queue_keys.contains(&w.key))
+                    })
+                    .map(|v| (v.file.key.clone(), v.file.rows, v.sources.clone()))
+            };
             if let Some((file_key, file_rows, sources)) = verify_target {
                 drop(analysis);
                 if !room(2) {
@@ -700,7 +777,7 @@ fn compact_day<R: Runtime>(
                     &prefix,
                     &id,
                     &queue_key,
-                    queue,
+                    &mut cached_queue,
                     &sources,
                     &mut cached_objects,
                     state,
@@ -712,11 +789,14 @@ fn compact_day<R: Runtime>(
                 }
                 return Ok(None);
             }
-            let mut uncovered: Vec<Window> = analysis
-                .uncovered
-                .into_iter()
-                .filter(|w| !queue.keys.contains(&w.key))
-                .collect();
+            let mut uncovered: Vec<Window> = {
+                let queue_keys = &cached_queue.as_ref().unwrap().keys;
+                analysis
+                    .uncovered
+                    .into_iter()
+                    .filter(|w| !queue_keys.contains(&w.key))
+                    .collect()
+            };
             if is_open_day {
                 let cutoff = now.max(0) as u64;
                 uncovered.retain(|w| {
@@ -786,7 +866,7 @@ fn compact_day<R: Runtime>(
                 &prefix,
                 &id,
                 &queue_key,
-                queue,
+                &mut cached_queue,
                 &chunk,
                 &mut cached_objects,
                 state,
@@ -961,6 +1041,8 @@ pub fn log_compact<R: Runtime>(
         .and_then(|r| Deserialize::deserialize(&r.value).ok())
         .unwrap_or_default();
     let original = state.clone();
+    let (mut checked, cache_hit) = load_checked(runtime, record.as_ref().map(|r| &r.value));
+    let original_checked = checked.clone();
     let now = runtime.now() as i64;
     let today = now.div_euclid(DAY_S);
     if let Some(usage) = runtime.usage_agg() {
@@ -1011,8 +1093,7 @@ pub fn log_compact<R: Runtime>(
         {
             let id = format!("{}:{}", kind.as_str(), day_label(day));
             if !is_new
-                && state
-                    .checked
+                && checked
                     .get(&id)
                     .is_some_and(|at| now - at < REVISIT_INTERVAL_S)
             {
@@ -1032,7 +1113,7 @@ pub fn log_compact<R: Runtime>(
                 &stop,
             ) {
                 DayOutcome::Done => {
-                    state.checked.insert(id, now);
+                    checked.insert(id, now);
                     let done = state.done.entry(kind.as_str().to_owned()).or_insert(day);
                     *done = (*done).max(day);
                 }
@@ -1062,11 +1143,7 @@ pub fn log_compact<R: Runtime>(
             let open_days = (closed_last + 1).max(today - lookback)..=today;
             for day in open_days {
                 let id = format!("{}:{}", kind.as_str(), day_label(day));
-                if state
-                    .checked
-                    .get(&id)
-                    .is_some_and(|at| now - at < interval_s)
-                {
+                if checked.get(&id).is_some_and(|at| now - at < interval_s) {
                     continue;
                 }
                 match compact_day(
@@ -1083,7 +1160,7 @@ pub fn log_compact<R: Runtime>(
                     &stop,
                 ) {
                     DayOutcome::Done => {
-                        state.checked.insert(id, now);
+                        checked.insert(id, now);
                     }
                     DayOutcome::Budget => {
                         report.more_pending = true;
@@ -1098,9 +1175,10 @@ pub fn log_compact<R: Runtime>(
             }
         }
     }
-    state
-        .checked
-        .retain(|_, at| now - *at < (REVISIT_DAYS + 2) * DAY_S);
+    checked.retain(|_, at| now - *at < (REVISIT_DAYS + 2) * DAY_S);
+    if checked != original_checked || (!cache_hit && !checked.is_empty()) {
+        save_checked(runtime, &checked);
+    }
     if report.stopped != Some("wall_time") {
         drain(store, &mut state, settings, &mut report, &deferred, &room);
     }
@@ -1351,6 +1429,7 @@ pub(in crate::telemetry) mod tests {
             heap_mib: Cell<Option<u32>>,
             linear_memory_high_water_bytes: Cell<Option<u64>>,
             pub(in crate::telemetry) kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            pub(in crate::telemetry) cache: RefCell<BTreeMap<String, CoreCacheEntry>>,
             pub(in crate::telemetry) bucket: RefCell<BTreeMap<String, Vec<u8>>>,
             pub(in crate::telemetry) fail_deletes: Cell<bool>,
             no_dev_telemetry: Cell<bool>,
@@ -1365,6 +1444,7 @@ pub(in crate::telemetry) mod tests {
                     heap_mib: Cell::new(None),
                     linear_memory_high_water_bytes: Cell::new(None),
                     kv: RefCell::new(BTreeMap::new()),
+                    cache: RefCell::new(BTreeMap::new()),
                     bucket: RefCell::new(BTreeMap::new()),
                     fail_deletes: Cell::new(false),
                     no_dev_telemetry: Cell::new(false),
@@ -1452,15 +1532,21 @@ pub(in crate::telemetry) mod tests {
             }
             fn core_cache_replace(
                 &self,
-                _: &str,
+                key: &str,
                 _: &[&str],
                 _: std::time::Duration,
-                _: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+                update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
             ) -> Result<(), CoreCacheError> {
-                unreachable!()
+                let prev = self.cache.borrow().get(key).cloned();
+                let next = update(prev);
+                self.cache.borrow_mut().insert(key.to_owned(), next);
+                Ok(())
             }
-            fn core_cache_lookup(&self, _: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
-                Ok(None)
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self.cache.borrow().get(key).cloned())
             }
             fn kv_list(&self, _: &str, _: Option<&str>, _: u32) -> Result<KvPage, String> {
                 Ok(KvPage::default())
@@ -1987,6 +2073,174 @@ pub(in crate::telemetry) mod tests {
             let cleared_state: State =
                 serde_json::from_value(rt_fail.kv.borrow()[STATE_KEY].1.clone()).unwrap();
             assert!(cleared_state.pending.is_empty());
+        }
+
+        #[test]
+        fn cooldown_refresh_writes_core_cache_without_kv_cas() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let rt = OpenDayRt::new(now);
+            let mut done = serde_json::Map::new();
+            for k in LogKind::ALL {
+                done.insert(k.as_str().into(), json!(day - 1));
+            }
+            rt.kv
+                .borrow_mut()
+                .insert(STATE_KEY.into(), (1, json!({"done": done})));
+            let svc = test_service();
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rt.kv.borrow()[STATE_KEY].0, 1);
+            assert!(rt.kv.borrow()[STATE_KEY].1.get("checked").is_none());
+            let cached: BTreeMap<String, i64> =
+                serde_json::from_slice(&rt.cache.borrow()[CHECKED_CACHE_KEY].0).unwrap();
+            assert!(cached.contains_key(&format!("api_telemetry:{}", day_label(day))));
+
+            rt.list_prefixes.borrow_mut().clear();
+            rt.remaining.set(200);
+            log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rt.list_prefixes.borrow().is_empty());
+            assert_eq!(rt.kv.borrow()[STATE_KEY].0, 1);
+        }
+
+        #[test]
+        fn open_day_below_threshold_skips_queue_read_and_multi_chunk_reuses_queue() {
+            struct QueueCountRt {
+                inner: OpenDayRt,
+                queue_reads: Cell<u32>,
+            }
+            impl SetupStores for QueueCountRt {
+                fn config_present(&self, k: &str) -> Result<bool, String> {
+                    self.inner.config_present(k)
+                }
+                fn secret_present(&self, k: &str) -> Result<bool, String> {
+                    self.inner.secret_present(k)
+                }
+                fn state_linked(&self) -> Result<bool, String> {
+                    self.inner.state_linked()
+                }
+            }
+            impl Runtime for QueueCountRt {
+                fn config(&self, k: &str) -> Result<Option<String>, String> {
+                    self.inner.config(k)
+                }
+                fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                    self.inner.secret(k)
+                }
+                fn random(&self) -> Result<[u8; 32], String> {
+                    self.inner.random()
+                }
+                fn now(&self) -> u64 {
+                    self.inner.now()
+                }
+                fn checks(&self, live: bool) -> Result<Value, String> {
+                    self.inner.checks(live)
+                }
+                fn versions(&self) -> Result<Value, String> {
+                    self.inner.versions()
+                }
+                fn compute_service_id(&self) -> Option<String> {
+                    self.inner.compute_service_id()
+                }
+                fn compute_service_version(&self) -> Option<String> {
+                    self.inner.compute_service_version()
+                }
+                fn admin_remaining_calls(&self) -> u32 {
+                    self.inner.admin_remaining_calls()
+                }
+                fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                    if key.starts_with(QUEUE_PREFIX) {
+                        self.queue_reads.set(self.queue_reads.get() + 1);
+                    }
+                    self.inner.admin_get(key)
+                }
+                fn admin_cas(
+                    &self,
+                    key: &str,
+                    generation: Option<&str>,
+                    value: &Value,
+                ) -> Result<bool, String> {
+                    self.inner.admin_cas(key, generation, value)
+                }
+                fn kv_delete(&self, key: &str) -> Result<(), String> {
+                    self.inner.kv_delete(key)
+                }
+                fn kv_list(&self, p: &str, c: Option<&str>, l: u32) -> Result<KvPage, String> {
+                    self.inner.kv_list(p, c, l)
+                }
+                fn admin_fos(&self, r: FosRequest<'_>) -> Result<FosResponse, String> {
+                    self.inner.admin_fos(r)
+                }
+                fn core_cache_lookup(
+                    &self,
+                    k: &str,
+                ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                    self.inner.core_cache_lookup(k)
+                }
+                fn core_cache_replace(
+                    &self,
+                    k: &str,
+                    s: &[&str],
+                    t: std::time::Duration,
+                    u: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+                ) -> Result<(), CoreCacheError> {
+                    self.inner.core_cache_replace(k, s, t, u)
+                }
+            }
+
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let svc = test_service();
+
+            let inner = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&inner, day, now);
+            for i in 0..3 {
+                put_api_window(&inner, day, base_min + i * 2, i as usize);
+            }
+            let rt = QueueCountRt {
+                inner,
+                queue_reads: Cell::new(0),
+            };
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rep.chunks, 0);
+            assert_eq!(rt.queue_reads.get(), 0);
+
+            let inner2 = OpenDayRt::new(now);
+            seed_state_checked_other_kinds(&inner2, day, now);
+            for i in 0..26 {
+                put_api_window(&inner2, day, base_min + i * 2, i as usize);
+            }
+            let rt2 = QueueCountRt {
+                inner: inner2,
+                queue_reads: Cell::new(0),
+            };
+            let store2 = Store {
+                runtime: &rt2,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep2 = log_compact(&store2, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rep2.chunks, 2);
+            assert_eq!(rt2.queue_reads.get(), 1);
         }
     }
 }
