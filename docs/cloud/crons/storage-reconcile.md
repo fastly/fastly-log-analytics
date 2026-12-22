@@ -31,8 +31,10 @@ A recursive storage-tree walk on every page load would consume too many backend 
 
 **Step** (`storage_reconcile_step`, `ingest/retention.rs`)
 1. Read `storage:reconcile`. If it is absent or already has `completed_at`, return `None` (no row).
-2. While `room(2)` holds (the 40 s wall guard plus one LIST and the single state write), LIST one 1,000-key page of `{scope}{folder}` for the current `index` (`RECONCILE_LIST`). `scope` is the service's `fos_prefix`.
-3. Add the sizes and counts to `totals[index]`, and emit one `storage_inventory` row per object (`snapshot_id`, `dataset`, `key`, `size`, `last_modified`). For `processed/ops/`, also add them to `by_kind[first path segment]`.
+2. While `room(2)` holds (the 40 s wall guard plus one LIST and the single state write), LIST one page of up to 1,000 keys of `{scope}{folder}` for the current `index` (`RECONCILE_LIST`). `scope` is the service's `fos_prefix`. Two limits apply:
+   - After the first page, no further page is listed once the execution has spent `RECONCILE_VCPU_STOP_MS` (500 ms) of vCPU.
+   - Each page is small enough that its rows, at worst-case size, still fit the outbox chunks the step can write, counting the bytes of the rows already encoded.
+3. Add the sizes and counts to `totals[index]`, and emit one `storage_inventory` row per object (`snapshot_id`, `dataset`, `key`, `size`, `last_modified`), encoded page by page. For `processed/ops/`, also add them to `by_kind[first path segment]`.
 4. Advance `token`, or move to the next folder. The state is CASed once per step, after the last page it listed, against the generation read at the start: a KV read right after a write can still return the old generation, so a second CAS in the same execution could fail against its own write. A lost CAS returns `reconcile_state_conflict`.
 5. After the last dataset:
    - emit a final `storage_inventory` row with `complete: true`;
@@ -100,7 +102,8 @@ Admin only (`authorize_admin` in `Shell::route`, then `admin_route`, `shell.rs`)
 
 ## Tests
 
-- `compute/cloud/tests/ingest/sweep_and_api.rs`: `storage_reconcile_does_nothing_until_requested`, `storage_reconcile_sums_bytes_and_objects_per_dataset_across_resumed_steps`, `sweep_and_reconcile_endpoints_run_on_demand_and_are_audited`, `retention_loops_stop_at_the_wall_and_resume`.
+- `compute/cloud/tests/ingest/sweep_and_api.rs`: `storage_reconcile_does_nothing_until_requested`, `storage_reconcile_sums_bytes_and_objects_per_dataset_across_resumed_steps`, `storage_reconcile_sizes_pages_by_the_rows_actual_bytes`, `sweep_and_reconcile_endpoints_run_on_demand_and_are_audited`, `retention_loops_stop_at_the_wall_and_resume`.
+- `compute/cloud/tests/retention_state.rs`: `storage_reconcile_stops_listing_once_its_vcpu_share_is_spent`.
 - Web: `frontend/lib/cloud-engine/usage/summary.test.ts`.
 
 ## Notes
@@ -109,7 +112,7 @@ Admin only (`authorize_admin` in `Shell::route`, then `admin_route`, `shell.rs`)
 
 ## Code
 
-- `compute/cloud/src/ingest/retention.rs`: `RECONCILE_KEY`, `RECONCILE_INTERVAL_S`, `MAX_RECONCILE_KINDS`, `RECONCILE_LIST`, `ReconcileState`, `request_storage_reconcile`, `request_scheduled_reconcile`, `storage_reconcile_step`.
+- `compute/cloud/src/ingest/retention.rs`: `RECONCILE_KEY`, `RECONCILE_INTERVAL_S`, `MAX_RECONCILE_KINDS`, `RECONCILE_VCPU_STOP_MS`, `RECONCILE_LIST`, `ReconcileState`, `request_storage_reconcile`, `request_scheduled_reconcile`, `storage_reconcile_step`.
 - `compute/cloud/src/admin/logs.rs`: `reconcile` (endpoint), `status`, `RECONCILE_CALLS`, `reconcile_stage`.
 - `frontend/lib/cloud-engine/usage/summary.ts`: `fetchCloudStorageInventory`, `INVENTORY_STALE_MS`, `reconcileSnapshot`.
 - `frontend/lib/cloud-engine/usage/storageImpact.ts`: `liveSinceSnapshot`.

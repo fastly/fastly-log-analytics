@@ -1127,6 +1127,43 @@ fn storage_reconcile_paginates_over_1000_objects_into_inventory_snapshot() {
 }
 
 #[test]
+fn storage_reconcile_sizes_pages_by_the_rows_actual_bytes() {
+    let fake = Fake::new(BASE);
+    for i in 0..8000 {
+        fake.bucket.borrow_mut().insert(
+            format!("raw/request/year=2027/month=01/day=15/hour=08/minute=00/obj-{i:04}.zst"),
+            vec![0; 7],
+        );
+    }
+    fake.new_request();
+    assert!(ingest::retention::request_storage_reconcile(&fake, "admin").unwrap());
+    let report = reconcile(&fake).unwrap();
+    assert_eq!(
+        report.snapshot.expect("one step lists every object")["datasets"]["raw_request"],
+        json!({"bytes": 56_000, "objects": 8000})
+    );
+    let mut published = BTreeSet::new();
+    for (key, (_, value)) in fake.kv.borrow().iter() {
+        if !key.starts_with("logq_") {
+            continue;
+        }
+        let ndjson = value["ndjson"].as_str().unwrap();
+        assert!(
+            ndjson.len() <= telemetry::OUTBOX_VALUE_CAP,
+            "{}",
+            ndjson.len()
+        );
+        for line in ndjson.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row["complete"] == false {
+                published.insert(row["key"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert_eq!(published.len(), 8000);
+}
+
+#[test]
 fn scheduled_storage_reconcile_uses_one_read_and_two_writes_when_single_step() {
     let fake = Fake::new(BASE);
     put_processed(&fake, "processed/request/", BASE, "1-2-a-n1");

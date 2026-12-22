@@ -1136,6 +1136,9 @@ const RECONCILE_KEY: &str = "storage:reconcile";
 pub const RECONCILE_INTERVAL_S: u64 = SWEEP_INTERVAL_S;
 /// Distinct `by_kind` keys kept in reconcile state; further folders fold into `other`.
 pub const MAX_RECONCILE_KINDS: usize = 32;
+/// A reconcile turn lists no further page once the execution has spent this much vCPU, which
+/// leaves headroom under the 1,000 ms limit for that page and the outbox writes.
+pub const RECONCILE_VCPU_STOP_MS: u64 = 500;
 const RECONCILE_LIST: &[(&str, &str)] = &[
     ("raw_request", "raw/request/"),
     ("raw_rum", "raw/rum/"),
@@ -1374,14 +1377,18 @@ fn storage_reconcile_step_state<R: Runtime>(
     let room = |need: u32| store.within_wall() && runtime.admin_remaining_calls() >= reserve + need;
     let mut listed = false;
     let mut inventory_rows = Vec::new();
-    // Reserve one LIST, one cursor CAS, and one create per immutable outbox chunk.
-    const ROWS_PER_CHUNK: usize = telemetry::OUTBOX_VALUE_CAP / (telemetry::MAX_ROW_BYTES + 1);
+    let mut rows_ndjson = String::new();
+    // Reserve one LIST, one cursor CAS, and one create per immutable outbox chunk. Every chunk
+    // but the last holds at least this many bytes, so sizing each page by the rows encoded so
+    // far plus a worst-case page never needs more chunks than are reserved.
+    const CHUNK_BYTES: usize = telemetry::OUTBOX_VALUE_CAP - telemetry::MAX_ROW_BYTES - 1;
     while state.index < RECONCILE_LIST.len() {
-        if !room(2) {
+        if !room(2) || (listed && store.vcpu_ms() >= RECONCILE_VCPU_STOP_MS) {
             break;
         }
         let chunks = (runtime.admin_remaining_calls() - reserve - 2) as usize;
-        let limit = (chunks * ROWS_PER_CHUNK).saturating_sub(inventory_rows.len());
+        let limit = (chunks * CHUNK_BYTES).saturating_sub(rows_ndjson.len())
+            / (telemetry::MAX_ROW_BYTES + 1);
         // With only a LIST and the cursor CAS left, we can still advance past an
         // empty folder. Never consume an object without room for its outbox row.
         let empty_only = limit == 0 && listed && inventory_rows.is_empty() && state.token.is_none();
@@ -1401,6 +1408,7 @@ fn storage_reconcile_step_state<R: Runtime>(
             break;
         }
         listed = true;
+        let first = inventory_rows.len();
         for object in &page.objects {
             let total = &mut state.totals[state.index];
             total.0 += object.size;
@@ -1439,23 +1447,25 @@ fn storage_reconcile_step_state<R: Runtime>(
                 state.token = None;
             }
         }
+        // Encoded page by page, so the next page and the vCPU stop count the encoding.
+        if inventory_rows.len() > first {
+            if !rows_ndjson.is_empty() {
+                rows_ndjson.push('\n');
+            }
+            rows_ndjson.push_str(&telemetry::encode_inventory(
+                runtime,
+                &store.service.service_id,
+                &state.snapshot_id,
+                state.requested_at,
+                &inventory_rows[first..],
+            ));
+        }
     }
     let mut report = ReconcileReport {
         inventory_rows,
         ..Default::default()
     };
     if listed {
-        let rows_ndjson = if report.inventory_rows.is_empty() {
-            String::new()
-        } else {
-            telemetry::encode_inventory(
-                runtime,
-                &store.service.service_id,
-                &state.snapshot_id,
-                state.requested_at,
-                &report.inventory_rows,
-            )
-        };
         // Only a fresh in-memory snapshot has no persisted snapshot_id to pin across a lost
         // final CAS; a failed CAS leaves KV on None or the prior completed record, so the
         // next scheduled tick starts a new snapshot_id rather than emitting a duplicate marker.
