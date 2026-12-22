@@ -1,16 +1,16 @@
 use super::{
     keys::Unit,
     merge::{
-        Acc, Cell, FieldAcc, FieldVal, GroupAcc, PivotAcc, SampleRow, SessionKey, ShieldJoin,
-        SliceAcc, SliceField, EDGE_SEGMENTS, EDGE_SEGMENT_CAP, GROUPS, MAX_EDGE_PREFIXES, OV_COLS,
+        group_index, merge_cell, Acc, Cell, FieldAcc, FieldVal, GroupAcc, JoinHead, Op, PivotAcc,
+        SampleRow, SessionKey, ShieldJoin, EDGE_SEGMENTS, EDGE_SEGMENT_CAP, GROUPS,
+        MAX_EDGE_PREFIXES, OV_COLS, PENDING_ROUTES, SESSION_COLS, TS_COLS,
     },
 };
 use crate::ingest::{
-    convert::FastMap,
     hist::Hist,
     summary::{self, Hll},
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{btree_map::Entry, BTreeMap, HashMap};
 
 pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0a";
 /// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE) and the raw length (u64 LE),
@@ -315,14 +315,14 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 7;
+pub(super) const PARTIAL_VERSION: u32 = 8;
 
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {
         let Some(join) = join else {
             return out.put(&[0]);
         };
-        out.put(&[2])?;
+        out.put(&[if join.head.is_some() { 3 } else { 2 }])?;
         Acc::put_i64(out, join.settled_before)?;
         Acc::put_u32(out, join.edges.count as u32)?;
         if join.edges.count > 0 {
@@ -331,8 +331,20 @@ impl ShieldJoin {
                 out.put(entries.as_flattened())?;
             }
         }
-        Acc::put_u32(out, join.windows.len() as u32)?;
-        for (&ts, data) in &join.windows {
+        Self::encode_legs(&join.windows, out)?;
+        if let Some(head) = &join.head {
+            Acc::put_i64(out, head.first)?;
+            Self::encode_legs(&head.legs, out)?;
+        }
+        Ok(())
+    }
+
+    fn encode_legs(
+        windows: &BTreeMap<i64, Vec<u8>>,
+        out: &mut impl PartialSink,
+    ) -> Result<(), String> {
+        Acc::put_u32(out, windows.len() as u32)?;
+        for (&ts, data) in windows {
             Acc::put_i64(out, ts)?;
             Acc::put_u32(out, data.len() as u32)?;
             out.put(data)?;
@@ -651,10 +663,20 @@ impl Acc {
     }
 
     pub(super) fn decode_partial(bytes: &[u8], unit: Unit) -> Result<Self, String> {
-        Self::decode_partial_reader(std::io::Cursor::new(bytes), bytes.len(), unit)
+        let mut acc = Self::new(unit);
+        acc.absorb_reader(std::io::Cursor::new(bytes), bytes.len())?;
+        Ok(acc)
     }
 
     pub(super) fn decode_packed_partial(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
+        let mut acc = Self::new(unit);
+        acc.absorb_packed(objects)?;
+        Ok(acc)
+    }
+
+    /// Merges a packed partial into this state, as folding its sources here would. The partial's
+    /// sources follow this state's. After an error the state is half merged and must be dropped.
+    pub(super) fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
         let head = objects.first().ok_or("partial_unreadable")?;
         if packed_parts(head) != Some(objects.len()) {
             return Err("partial_unreadable".into());
@@ -670,18 +692,13 @@ impl Acc {
         let raw_len = usize::try_from(raw_len).map_err(|_| "partial_unreadable".to_string())?;
         let decoder = zstd::stream::read::Decoder::new(ChunkedVecReader::new(objects))
             .map_err(|_| "partial_unreadable".to_string())?;
-        Self::decode_partial_reader(
+        self.absorb_reader(
             std::io::BufReader::with_capacity(16 * 1024, decoder),
             raw_len,
-            unit,
         )
     }
 
-    fn decode_partial_reader<R: std::io::Read>(
-        reader: R,
-        raw_len: usize,
-        unit: Unit,
-    ) -> Result<Self, String> {
+    fn absorb_reader<R: std::io::Read>(&mut self, reader: R, raw_len: usize) -> Result<(), String> {
         struct StreamCur<R> {
             reader: R,
             remaining: usize,
@@ -742,16 +759,21 @@ impl Acc {
                 Ok(f64::from_le_bytes(b))
             }
             fn str(&mut self) -> Result<String, String> {
+                let mut out = String::new();
+                self.str_into(&mut out)?;
+                Ok(out)
+            }
+            /// Reads a string into a reused buffer, so a value already held allocates nothing.
+            fn str_into(&mut self, out: &mut String) -> Result<(), String> {
                 let len = self.u32()? as usize;
                 let bytes = self.read_temp(len)?;
-                std::str::from_utf8(bytes)
-                    .map(str::to_owned)
-                    .map_err(|_| "partial_unreadable".to_string())
+                out.clear();
+                out.push_str(
+                    std::str::from_utf8(bytes).map_err(|_| "partial_unreadable".to_string())?,
+                );
+                Ok(())
             }
             fn cells(&mut self) -> Result<Vec<Cell>, String> {
-                self.read_cells(true)
-            }
-            fn read_cells(&mut self, keep_packed: bool) -> Result<Vec<Cell>, String> {
                 let len = self.u32()? as usize;
                 if len > self.remaining {
                     return Err("partial_unreadable".to_string());
@@ -766,7 +788,7 @@ impl Acc {
                         4 => {
                             let len = self.u32()? as usize;
                             let bytes = self.read_temp(len)?;
-                            if keep_packed && Hist::can_forward(bytes) {
+                            if Hist::can_forward(bytes) {
                                 Cell::PackedHist(bytes.into())
                             } else {
                                 Cell::H(Box::new(
@@ -787,6 +809,26 @@ impl Acc {
                 let bytes = self.read_temp(len)?;
                 Hll::from_bytes(bytes).ok_or_else(|| "partial_unreadable".to_string())
             }
+            fn legs(&mut self) -> Result<BTreeMap<i64, Vec<u8>>, String> {
+                let mut windows = BTreeMap::new();
+                let mut remaining = summary::SHIELD_JOIN_LIMIT;
+                for _ in 0..self.u32()? {
+                    let ts = self.i64()?;
+                    let n = self.u32()? as usize;
+                    if n == 0
+                        || n > remaining
+                        || !n.is_multiple_of(summary::SHIELD_LEG_BYTES)
+                        || windows.contains_key(&ts)
+                    {
+                        return Err("partial_unreadable".to_string());
+                    }
+                    let mut bytes = vec![0; n];
+                    self.read_exact_slice(&mut bytes)?;
+                    windows.insert(ts, bytes);
+                    remaining -= n;
+                }
+                Ok(windows)
+            }
         }
 
         let mut cur = StreamCur::new(reader, raw_len);
@@ -800,12 +842,12 @@ impl Acc {
         if empty_sources > sources {
             return Err("partial_unreadable".to_string());
         }
+        let mut val = String::new();
 
         let ov_len = cur.u32()? as usize;
         if ov_len > cur.remaining / 16 {
             return Err("partial_unreadable".to_string());
         }
-        let mut overview = BTreeMap::new();
         for _ in 0..ov_len {
             let hour = cur.i64()?;
             let mut cells = cur.cells()?;
@@ -815,37 +857,46 @@ impl Acc {
             cells.resize(OV_COLS.len(), Cell::Null);
             let hll = cur.hll()?;
             let capped = cur.u8()? != 0;
-            overview.insert(hour, (cells, hll, capped));
+            match self.overview.entry(hour) {
+                Entry::Vacant(slot) => {
+                    slot.insert((cells, hll, capped));
+                }
+                Entry::Occupied(mut held) => {
+                    let held = held.get_mut();
+                    merge_cells(&mut held.0, cells, OV_COLS);
+                    held.1.merge(&hll);
+                    held.2 |= capped;
+                }
+            }
         }
 
         let min_len = cur.u32()? as usize;
         if min_len > cur.remaining / 12 {
             return Err("partial_unreadable".to_string());
         }
-        let mut minutes = BTreeMap::new();
         for _ in 0..min_len {
             let minute = cur.i64()?;
-            let cells = cur.cells()?;
-            minutes.insert(minute, cells);
+            merge_row(&mut self.minutes, minute, cur.cells()?, TS_COLS);
         }
 
         let fld_len = cur.u32()? as usize;
         if fld_len > cur.remaining / 17 {
             return Err("partial_unreadable".to_string());
         }
-        let mut fields = BTreeMap::new();
         for _ in 0..fld_len {
-            let field = cur.str()?;
-            let total = cur.i64()?;
-            let truncated = cur.u8()? != 0;
-            let f_sources = cur.u64()?;
+            let acc = self.fields.entry(cur.str()?).or_default();
+            acc.total = acc.total.saturating_add(cur.i64()?);
+            acc.truncated |= cur.u8()? != 0;
+            acc.sources = acc.sources.saturating_add(cur.u64()?);
             let val_len = cur.u32()? as usize;
             if val_len > cur.remaining / 22 {
                 return Err("partial_unreadable".to_string());
             }
-            let mut values = HashMap::with_capacity(val_len);
+            if acc.values.is_empty() {
+                acc.values.reserve(val_len);
+            }
             for _ in 0..val_len {
-                let val = cur.str()?;
+                cur.str_into(&mut val)?;
                 let count = cur.i64()?;
                 let ip_rows = cur.i64()?;
                 let capped = cur.u8()? != 0;
@@ -854,32 +905,39 @@ impl Acc {
                 } else {
                     None
                 };
-                values.insert(
-                    val,
-                    FieldVal {
-                        count,
-                        ip_rows,
-                        sketch,
-                        capped,
-                    },
-                );
+                match acc.values.get_mut(val.as_str()) {
+                    Some(held) => {
+                        held.count = held.count.saturating_add(count);
+                        held.ip_rows = held.ip_rows.saturating_add(ip_rows);
+                        held.capped |= capped;
+                        match (&mut held.sketch, sketch) {
+                            (Some(into), Some(from)) => into.merge(&from),
+                            (into @ None, from) => *into = from,
+                            (Some(_), None) => {}
+                        }
+                    }
+                    None => {
+                        acc.values.insert(
+                            val.as_str().to_owned(),
+                            FieldVal {
+                                count,
+                                ip_rows,
+                                sketch,
+                                capped,
+                            },
+                        );
+                    }
+                }
             }
-            fields.insert(
-                field,
-                FieldAcc {
-                    total,
-                    truncated,
-                    values,
-                    sources: f_sources,
-                },
-            );
         }
 
         let ses_len = cur.u32()? as usize;
         if ses_len > cur.remaining / 9 {
             return Err("partial_unreadable".to_string());
         }
-        let mut sessions = HashMap::with_capacity(ses_len);
+        if self.sessions.is_empty() {
+            self.sessions.reserve(ses_len);
+        }
         for _ in 0..ses_len {
             let ip = cur.str()?;
             let ja4 = if cur.u8()? != 0 {
@@ -888,47 +946,48 @@ impl Acc {
                 None
             };
             let cells = cur.cells()?;
-            sessions.insert((ip, ja4), cells);
+            match self.sessions.entry((ip, ja4)) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(cells);
+                }
+                std::collections::hash_map::Entry::Occupied(mut held) => {
+                    merge_cells(held.get_mut(), cells, SESSION_COLS);
+                }
+            }
         }
 
-        let mut acc = Self::new(unit);
-        for (_group, fields) in GROUPS.iter().zip(&mut acc.groups) {
+        for (group, fields) in GROUPS.iter().zip(&mut self.groups) {
             let f_len = cur.u32()? as usize;
             if f_len > cur.remaining / 5 {
                 return Err("partial_unreadable".to_string());
             }
             for _ in 0..f_len {
-                let field = cur.str()?;
-                let total = cur.i64()?;
-                let truncated = cur.u8()? != 0;
-                let sources = cur.u64()?;
+                let acc = fields.entry(cur.str()?).or_default();
+                acc.total = acc.total.saturating_add(cur.i64()?);
+                acc.truncated |= cur.u8()? != 0;
+                acc.sources = acc.sources.saturating_add(cur.u64()?);
                 let v_len = cur.u32()? as usize;
                 if v_len > cur.remaining / 8 {
                     return Err("partial_unreadable".to_string());
                 }
-                let mut values = HashMap::with_capacity(v_len);
+                if acc.values.is_empty() {
+                    acc.values.reserve(v_len);
+                }
                 for _ in 0..v_len {
-                    let val = cur.str()?;
+                    cur.str_into(&mut val)?;
                     let r_len = cur.u32()? as usize;
                     if r_len > cur.remaining / 12 {
                         return Err("partial_unreadable".to_string());
                     }
-                    let mut rows = BTreeMap::new();
+                    if !acc.values.contains_key(val.as_str()) {
+                        acc.values.insert(val.as_str().to_owned(), BTreeMap::new());
+                    }
+                    let rows = acc.values.get_mut(val.as_str()).expect("inserted");
                     for _ in 0..r_len {
                         let bucket = cur.i64()?;
-                        rows.insert(bucket, cur.read_cells(true)?);
+                        merge_row(rows, bucket, cur.cells()?, group.cols);
                     }
-                    values.insert(val, rows);
                 }
-                fields.insert(
-                    field,
-                    GroupAcc {
-                        total,
-                        truncated,
-                        values,
-                        sources,
-                    },
-                );
             }
         }
 
@@ -939,94 +998,78 @@ impl Acc {
         for _ in 0..s_len {
             let key = cur.i64()?;
             let ts = cur.i64()?;
-            acc.sample.push((key, ts, cur.cells()?));
+            self.sample.push((key, ts, cur.cells()?));
         }
+
         let p_len = cur.u32()? as usize;
         if p_len > cur.remaining / 17 {
             return Err("partial_unreadable".to_string());
         }
         for _ in 0..p_len {
-            let pivot = cur.str()?;
-            let total = cur.i64()?;
-            let truncated = cur.u8()? != 0;
-            let sources = cur.u64()?;
+            let acc = self.pivots.entry(cur.str()?).or_default();
+            acc.total = acc.total.saturating_add(cur.i64()?);
+            acc.truncated |= cur.u8()? != 0;
+            acc.sources = acc.sources.saturating_add(cur.u64()?);
             let v_len = cur.u32()? as usize;
             if v_len > cur.remaining / 24 {
                 return Err("partial_unreadable".to_string());
             }
-            let mut values = FastMap::with_capacity_and_hasher(v_len, Default::default());
+            if acc.values.is_empty() {
+                acc.values.reserve(v_len);
+            }
             for _ in 0..v_len {
-                let value = cur.str()?;
-                let requests = cur.i64()?;
-                let ips = cur.hll()?;
+                let slice = acc.values.entry(cur.str()?).or_default();
+                slice.requests = slice.requests.saturating_add(cur.i64()?);
+                slice.ips.merge(&cur.hll()?);
                 let m_len = cur.u32()? as usize;
                 if m_len > cur.remaining / 12 {
                     return Err("partial_unreadable".to_string());
                 }
-                let mut minutes = BTreeMap::new();
                 for _ in 0..m_len {
                     let minute = cur.i64()?;
-                    minutes.insert(minute, cur.cells()?);
+                    merge_row(&mut slice.minutes, minute, cur.cells()?, TS_COLS);
                 }
                 let f_len = cur.u32()? as usize;
                 if f_len > cur.remaining / 5 {
                     return Err("partial_unreadable".to_string());
                 }
-                let mut fields = BTreeMap::new();
                 for _ in 0..f_len {
-                    let field = cur.str()?;
-                    let total = cur.i64()?;
-                    let truncated = cur.u8()? != 0;
+                    let f = slice.fields.entry(cur.str()?).or_default();
+                    f.total = f.total.saturating_add(cur.i64()?);
+                    f.truncated |= cur.u8()? != 0;
                     let n_len = cur.u32()? as usize;
                     if n_len > cur.remaining / 12 {
                         return Err("partial_unreadable".to_string());
                     }
-                    let mut counts = FastMap::with_capacity_and_hasher(n_len, Default::default());
-                    for _ in 0..n_len {
-                        let v = cur.str()?;
-                        counts.insert(v, cur.i64()?);
+                    if f.values.is_empty() {
+                        f.values.reserve(n_len);
                     }
-                    fields.insert(
-                        field,
-                        SliceField {
-                            total,
-                            truncated,
-                            values: counts,
-                        },
-                    );
+                    for _ in 0..n_len {
+                        cur.str_into(&mut val)?;
+                        let count = cur.i64()?;
+                        match f.values.get_mut(val.as_str()) {
+                            Some(held) => *held = held.saturating_add(count),
+                            None => {
+                                f.values.insert(val.as_str().to_owned(), count);
+                            }
+                        }
+                    }
                 }
-                values.insert(
-                    value,
-                    SliceAcc {
-                        requests,
-                        ips,
-                        minutes,
-                        fields,
-                    },
-                );
             }
-            acc.pivots.insert(
-                pivot,
-                PivotAcc {
-                    total,
-                    truncated,
-                    values,
-                    sources,
-                },
-            );
         }
+
         let fip_len = cur.u32()? as usize;
         if fip_len > cur.remaining / 13 {
             return Err("partial_unreadable".to_string());
         }
         for _ in 0..fip_len {
-            let field = cur.str()?;
-            let src_count = cur.u64()?;
-            acc.field_ip_sources.insert(field, src_count);
+            let held = self.field_ip_sources.entry(cur.str()?).or_default();
+            *held = held.saturating_add(cur.u64()?);
         }
-        acc.shield_join = match cur.u8()? {
+
+        let join = match cur.u8()? {
             0 => None,
-            2 if matches!(unit, Unit::Hour) => {
+            tag @ (2 | 3) if self.step == summary::SERIES_STEP_MS => {
                 let mut join = ShieldJoin {
                     settled_before: cur.i64()?,
                     ..Default::default()
@@ -1054,27 +1097,18 @@ impl Acc {
                         return Err("partial_unreadable".to_string());
                     }
                 }
-                let mut remaining = summary::SHIELD_JOIN_LIMIT;
-                for _ in 0..cur.u32()? {
-                    let ts = cur.i64()?;
-                    let n = cur.u32()? as usize;
-                    if n == 0
-                        || n > remaining
-                        || !n.is_multiple_of(summary::SHIELD_LEG_BYTES)
-                        || join.windows.contains_key(&ts)
-                    {
-                        return Err("partial_unreadable".to_string());
-                    }
-                    let mut bytes = vec![0; n];
-                    cur.read_exact_slice(&mut bytes)?;
-                    join.windows.insert(ts, bytes);
-                    remaining -= n;
+                join.windows = cur.legs()?;
+                if tag == 3 {
+                    join.head = Some(JoinHead {
+                        first: cur.i64()?,
+                        legs: cur.legs()?,
+                    });
                 }
                 Some(join)
             }
             _ => return Err("partial_unreadable".to_string()),
         };
-        acc.foreign = cur.u8()? != 0;
+        let foreign = cur.u8()? != 0;
         if cur.remaining != 0 {
             return Err("partial_unreadable".to_string());
         }
@@ -1084,14 +1118,41 @@ impl Acc {
             _ => return Err("partial_unreadable".to_string()),
         }
 
-        Ok(Self {
-            overview,
-            minutes,
-            fields,
-            sessions,
-            sources,
-            empty_sources,
-            ..acc
-        })
+        self.shield_join = if self.sources == 0 {
+            join
+        } else {
+            let pending = self.groups[group_index("shield_routes").expect("shield group")]
+                .entry(PENDING_ROUTES.to_owned())
+                .or_default();
+            self.shield_join
+                .take()
+                .zip(join)
+                .and_then(|(mut held, next)| held.append(next, pending).map(|()| held))
+        };
+        self.sources = self.sources.saturating_add(sources);
+        self.empty_sources = self.empty_sources.saturating_add(empty_sources);
+        self.foreign |= foreign;
+        Ok(())
+    }
+}
+
+/// Adds `cells` to the row at `key`.
+fn merge_row(
+    rows: &mut BTreeMap<i64, Vec<Cell>>,
+    key: i64,
+    cells: Vec<Cell>,
+    cols: &[(summary::C, Op)],
+) {
+    match rows.entry(key) {
+        Entry::Vacant(slot) => {
+            slot.insert(cells);
+        }
+        Entry::Occupied(mut held) => merge_cells(held.get_mut(), cells, cols),
+    }
+}
+
+fn merge_cells(into: &mut [Cell], from: Vec<Cell>, cols: &[(summary::C, Op)]) {
+    for ((held, cell), (_, op)) in into.iter_mut().zip(from).zip(cols) {
+        merge_cell(held, cell, *op);
     }
 }

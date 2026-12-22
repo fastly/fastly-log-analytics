@@ -27,8 +27,9 @@ pub const WORKER_CALL_RESERVE: u32 = 6;
 pub(super) const OPEN_BATCH_SOURCES: usize = 8;
 /// Minimum new closed windows in an open hour before writing an `open_bundle=` Parquet snapshot.
 pub(super) const OPEN_BUNDLE_MIN: usize = 6;
-/// Closed request hours at or above this many windows fold as a balanced tree of `SUB_CHUNK`
-/// sub-bundles so large backlog hours never re-encode a multi-MiB partial every 1–2 files.
+/// Closed request hours at or above this many windows fold as a balanced tree of nodes, each over
+/// up to `SUB_CHUNK` windows or nodes, so large backlog hours never re-encode a multi-MiB partial
+/// every 1–2 files.
 pub(super) const SUB_BUNDLE_MIN: usize = 128;
 /// Switch a closed hour out of an existing linear `partial=` into tree-fold once the partial
 /// reaches this compressed size (and more than `SUB_CHUNK` windows remain), so passes stop
@@ -63,6 +64,9 @@ pub(super) const DAY_S: i64 = 86_400;
 pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
 /// Stop folding once this much vCPU is spent; leaves wide headroom for parquet/zstd write under 1,000 ms.
 pub const VCPU_STOP_MS: u64 = 400;
+/// Stop folding windows into a tree node once this much vCPU is spent. A node is a packed partial,
+/// which costs about a third of the Parquet write the other stops leave room for.
+pub(super) const NODE_VCPU_STOP_MS: u64 = 600;
 /// Upper bound for predicted fold cost before writing a partial.
 pub const WRITE_VCPU_STOP_MS: u64 = 420;
 /// Reserve 250 ms for the Parquet finish and 15 ms for the state and response tail.

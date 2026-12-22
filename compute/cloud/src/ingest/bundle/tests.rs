@@ -2,6 +2,7 @@ use super::driver::*;
 use super::keys::*;
 use super::merge::{Op::Merge, *};
 use super::partial_io::*;
+use crate::admin::FosResponse;
 use crate::ingest::convert;
 use crate::ingest::request_plan::request_catalog_plan_id;
 use crate::ingest::{
@@ -14,6 +15,7 @@ use crate::ingest::{
 use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, file::metadata::KeyValue};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 fn window(offset: i64, custom: bool) -> Vec<u8> {
@@ -973,9 +975,38 @@ fn live_window(offset: i64, rows: i64) -> Vec<u8> {
     summary::write_summary(&[&batch], base).unwrap()
 }
 
+/// A digest of every value a bundle holds, whatever its Parquet encoding.
+fn content_hash(bundle: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    let bundle = bytes::Bytes::copy_from_slice(bundle);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bundle).unwrap();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        let cols = Cols::new(&batch);
+        for row in 0..batch.num_rows() {
+            digest.update(b"row");
+            for (c, col) in cols.0.iter().enumerate() {
+                let value = match *col {
+                    TypedCol::Utf8(a) if a.is_valid(row) => a.value(row).as_bytes().to_vec(),
+                    TypedCol::I64(a) if a.is_valid(row) => a.value(row).to_le_bytes().to_vec(),
+                    TypedCol::Ts(a) if a.is_valid(row) => a.value(row).to_le_bytes().to_vec(),
+                    TypedCol::F64(a) if a.is_valid(row) => a.value(row).to_le_bytes().to_vec(),
+                    TypedCol::Bool(a) if a.is_valid(row) => vec![u8::from(a.value(row))],
+                    TypedCol::Bin(a) if a.is_valid(row) => a.value(row).to_vec(),
+                    _ => continue,
+                };
+                digest.update([c as u8]);
+                digest.update((value.len() as u32).to_le_bytes());
+                digest.update(value);
+            }
+        }
+    }
+    hex::encode(digest.finalize())
+}
+
 /// Folding and pruning live-shaped windows past every cut (IPs, URLs, sessions, small-K
-/// dims) keeps writing the same bundle bytes, directly and through a partial round trip, so
-/// a cheaper fold or prune changes no result.
+/// dims) keeps writing the same bundle, directly and through a partial round trip. A new hash
+/// here means other numbers on the dashboard, not a cheaper way to the same ones.
 #[test]
 fn a_pruned_hour_writes_the_same_bundle() {
     let mut acc = Acc::new(Unit::Hour);
@@ -1000,8 +1031,8 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[source_group].contains_key("!probe_url:errors_v1"));
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
-        hex::encode(Sha256::digest(&bundle)),
-        "0f9cfad8f90e6843143af321c086a58a0f0a1662f0de8ebe59322710bc30cc40"
+        content_hash(&bundle),
+        "6d55f695e947b7d242d1d6c670698dff84118d606a7504ee55539b155460ab4d"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -4813,789 +4844,504 @@ fn sub_bundle_key_roundtrips_and_parse_name_rejects_it() {
     assert!(parse_name(&key).is_none());
 }
 
-#[test]
-fn tree_fold_matches_direct_merge_resumes_and_cleans_sub_bundles() {
-    use super::driver::{BundleReport, Ctx, Job, Step};
-    use super::keys::{SUB_BUNDLE_MIN, SUB_CHUNK};
-    use crate::{
-        admin::{FosRequest, FosResponse, Record, Service},
-        ingest::catalog::Head,
-        setup::SetupStores,
-        shell::Runtime,
-    };
-    use serde_json::{json, Value};
-    use std::{
-        cell::{Cell, RefCell},
-        time::Instant,
-    };
+/// A fake store with a call budget, where each read can cost vCPU.
+#[derive(Default)]
+struct TreeRt {
+    objects: RefCell<BTreeMap<String, Vec<u8>>>,
+    fetched: RefCell<Vec<String>>,
+    remaining: std::cell::Cell<u32>,
+    vcpu: std::cell::Cell<u64>,
+    read_ms: std::cell::Cell<u64>,
+}
 
-    struct MockRt {
-        objects: RefCell<BTreeMap<String, Vec<u8>>>,
-        fetched: RefCell<Vec<String>>,
-        remaining: Cell<u32>,
+impl TreeRt {
+    fn spend(&self) -> Result<(), String> {
+        let left = self.remaining.get().checked_sub(1);
+        self.remaining.set(left.ok_or("backend_budget_exhausted")?);
+        Ok(())
     }
-    impl SetupStores for MockRt {
-        fn config_present(&self, _: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn secret_present(&self, _: &str) -> Result<bool, String> {
-            Ok(false)
-        }
-        fn state_linked(&self) -> Result<bool, String> {
-            Ok(true)
-        }
-    }
-    impl Runtime for MockRt {
-        fn config(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        fn secret(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        fn random(&self) -> Result<[u8; 32], String> {
-            Ok([1u8; 32])
-        }
-        fn now(&self) -> u64 {
-            1_800_004_000
-        }
-        fn checks(&self, _: bool) -> Result<Value, String> {
-            Ok(json!({}))
-        }
-        fn versions(&self) -> Result<Value, String> {
-            Ok(json!({}))
-        }
-        fn compute_service_id(&self) -> Option<String> {
-            None
-        }
-        fn compute_service_version(&self) -> Option<String> {
-            None
-        }
-        fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
-            Ok(None)
-        }
-        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
-            let rem = self.remaining.get();
-            if rem == 0 {
-                return Err("backend_budget_exhausted".into());
-            }
-            self.remaining.set(rem - 1);
-            let key = request.key.trim_start_matches('/').to_owned();
-            match request.method {
-                "PUT" => {
-                    self.objects.borrow_mut().insert(key, request.body.to_vec());
-                    Ok(FosResponse {
-                        status: 200,
-                        body: Vec::new(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    })
-                }
-                "POST" if request.query.contains("delete") => {
-                    let body = String::from_utf8_lossy(&request.body);
-                    let mut out = String::from("<DeleteResult>");
-                    let mut objs = self.objects.borrow_mut();
-                    for chunk in body.split("<Key>").skip(1) {
-                        if let Some((k, _)) = chunk.split_once("</Key>") {
-                            objs.remove(k);
-                            out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
-                        }
-                    }
-                    out.push_str("</DeleteResult>");
-                    Ok(FosResponse {
-                        status: 200,
-                        body: out.into_bytes(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    })
-                }
-                _ => {
-                    self.fetched.borrow_mut().push(key.clone());
-                    Ok(match self.objects.borrow().get(&key) {
-                        Some(body) => FosResponse {
-                            status: 200,
-                            body: body.clone(),
-                            cdn_cache: None,
-                            retry_after: None,
-                        },
-                        None => FosResponse {
-                            status: 404,
-                            body: Vec::new(),
-                            cdn_cache: None,
-                            retry_after: None,
-                        },
-                    })
-                }
-            }
-        }
-        fn admin_remaining_calls(&self) -> u32 {
-            self.remaining.get()
-        }
-        fn admin_cdn_get(
-            &self,
-            _service_id: &str,
-            key: &str,
-            _cdn_key: &str,
-            _max_bytes: usize,
-            _timeout: std::time::Duration,
-        ) -> Result<FosResponse, String> {
-            let rem = self.remaining.get();
-            if rem == 0 {
-                return Err("backend_budget_exhausted".into());
-            }
-            self.remaining.set(rem - 1);
-            let key = key.trim_start_matches('/').to_owned();
-            self.fetched.borrow_mut().push(key.clone());
-            Ok(match self.objects.borrow().get(&key) {
-                Some(body) => FosResponse {
-                    status: 200,
-                    body: body.clone(),
-                    cdn_cache: None,
-                    retry_after: None,
-                },
-                None => FosResponse {
-                    status: 404,
-                    body: Vec::new(),
-                    cdn_cache: None,
-                    retry_after: None,
-                },
-            })
-        }
-        fn heap_mib(&self) -> Option<u32> {
-            Some(48)
+
+    fn reply(status: u16, body: Vec<u8>) -> FosResponse {
+        FosResponse {
+            status,
+            body,
+            cdn_cache: None,
+            retry_after: None,
         }
     }
 
-    let hour = 1_800_000_000;
-    let folder = "processed/summary/request/hour=1800000000/";
-    let bundles = "processed/summary_bundles/";
-    let win = window(0, false);
-    let total = SUB_BUNDLE_MIN + 12; // 140 windows -> 9 L0 sub-bundles -> final hour_bundle
-    let mut sources = Vec::with_capacity(total);
-    let mut objs = BTreeMap::new();
-    for i in 0..total {
-        let key = format!("{folder}summary={hour}-{}-{i:04}-n1.parquet", hour + 60);
-        objs.insert(key.clone(), win.clone());
-        sources.push(key);
+    fn partials(&self) -> Vec<String> {
+        let objects = self.objects.borrow();
+        let partials = objects.keys().filter(|k| k.contains("partial="));
+        partials.cloned().collect()
     }
-    let final_key = hour_bundle_key(bundles, hour, &sources);
-    let svc: Service = serde_json::from_value(json!({
-        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
-        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
-        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
-        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
-        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
-        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
-        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
-        "last_reconcile": null, "pending_job_id": null
-    }))
-    .unwrap();
-    let rt = MockRt {
-        objects: RefCell::new(objs),
-        fetched: RefCell::new(Vec::new()),
-        // Check the test also handles exact single-chunk call budget (16 GETs + 1 PUT = 17, 3 spare).
-        remaining: Cell::new(SUB_CHUNK as u32 + 4),
-    };
-    let store = Store {
-        runtime: &rt,
-        service: &svc,
-        access_key: "ak".into(),
-        secret_key: "sk".into(),
-        started: Instant::now(),
-        vcpu_start: 0,
-    };
-    let step1 = {
-        let mut ctx = Ctx {
-            store: &store,
-            cdn_key: "cdn",
-            reserve: 0,
-            windows: "processed/summary/request/".into(),
-            bundles: bundles.into(),
-            marker: "summary=",
-            now: 1_800_004_000,
-            present: HashMap::new(),
-            report: BundleReport::default(),
-            catalog: Head::default(),
-            catalog_day_cache: HashMap::new(),
-            publication: None,
-            referenced: None,
-            vcpu_seen: 0,
-        };
-        ctx.build::<Acc>(
-            Job {
-                sources: sources.clone(),
-                partials: Vec::new(),
-                final_key: Some(&final_key),
-                folder: folder.into(),
-                start: hour,
-                unit: Unit::Hour,
-                coverage: None,
-            },
-            None,
-        )
-        .unwrap()
-    };
-    assert!(matches!(step1, Step::Pending));
-    let partials_after_1: Vec<String> = rt
-        .objects
-        .borrow()
-        .keys()
-        .filter(|k| k.contains("partial=sub-L0-"))
-        .cloned()
-        .collect();
-    assert_eq!(partials_after_1.len(), 1);
-    rt.fetched.borrow_mut().clear();
+}
 
-    // Turn 2+: ample budget finishes the remaining L0 sub-bundles, folds final, and cleans up.
-    let mut partials = partials_after_1;
-    let mut done = false;
-    for turn in 0..20 {
-        rt.remaining.set(32);
-        let mut ctx = Ctx {
-            store: &store,
-            cdn_key: "cdn",
-            reserve: 0,
-            windows: "processed/summary/request/".into(),
-            bundles: bundles.into(),
-            marker: "summary=",
-            now: 1_800_004_000,
-            present: HashMap::new(),
-            report: BundleReport::default(),
-            catalog: Head::default(),
-            catalog_day_cache: HashMap::new(),
-            publication: None,
-            referenced: None,
-            vcpu_seen: 0,
-        };
-        let step = ctx
-            .build::<Acc>(
-                Job {
-                    sources: sources.clone(),
-                    partials: partials.clone(),
-                    final_key: Some(&final_key),
-                    folder: folder.into(),
-                    start: hour,
-                    unit: Unit::Hour,
-                    coverage: None,
-                },
-                None,
-            )
-            .unwrap();
-        if turn == 0 {
-            // Must not re-fetch the 16 raw windows already covered by L0 chunk 0.
-            let fetched = rt.fetched.borrow();
-            assert!(
-                sources[..SUB_CHUNK].iter().all(|s| !fetched.contains(s)),
-                "turn 2 re-fetched already-bundled L0 chunk 0"
-            );
-        }
-        partials = rt
-            .objects
-            .borrow()
-            .keys()
-            .filter(|k| k.contains("partial=sub-"))
-            .cloned()
-            .collect();
-        if matches!(step, Step::Done) {
-            done = true;
-            break;
-        }
+impl crate::setup::SetupStores for TreeRt {
+    fn config_present(&self, _: &str) -> Result<bool, String> {
+        Ok(false)
     }
-    assert!(done, "tree-fold should converge to Step::Done");
-    assert!(
-        partials.is_empty(),
-        "expected all partial=sub-* cleaned up, left: {partials:?}"
-    );
-    let tree_bytes = rt.objects.borrow()[&final_key].clone();
-    let refs: Vec<&[u8]> = std::iter::repeat_n(win.as_slice(), total).collect();
-    let direct_bytes = merge(&refs, hour, Unit::Hour).unwrap();
-    let overview_reqs = |bytes: &[u8]| -> i64 {
-        let mut reqs = 0i64;
-        for b in ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
-            .unwrap()
-            .build()
-            .unwrap()
+    fn secret_present(&self, _: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn state_linked(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+}
+
+impl crate::shell::Runtime for TreeRt {
+    fn config(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn secret(&self, _: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn random(&self) -> Result<[u8; 32], String> {
+        Ok([1; 32])
+    }
+    fn now(&self) -> u64 {
+        1_800_004_000
+    }
+    fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+    fn versions(&self) -> Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+    fn compute_service_id(&self) -> Option<String> {
+        None
+    }
+    fn compute_service_version(&self) -> Option<String> {
+        None
+    }
+    fn vcpu_ms(&self) -> u64 {
+        self.vcpu.get()
+    }
+    fn heap_mib(&self) -> Option<u32> {
+        Some(48)
+    }
+    fn admin_remaining_calls(&self) -> u32 {
+        self.remaining.get()
+    }
+    fn admin_fos(&self, request: crate::admin::FosRequest<'_>) -> Result<FosResponse, String> {
+        self.spend()?;
+        let key = request.key.trim_start_matches('/').to_owned();
+        let mut objects = self.objects.borrow_mut();
+        if request.method == "PUT" {
+            objects.insert(key, request.body.to_vec());
+            return Ok(Self::reply(200, Vec::new()));
+        }
+        assert!(request.method == "POST" && request.query.contains("delete"));
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        let mut out = String::from("<DeleteResult>");
+        for (key, _) in body
+            .split("<Key>")
+            .skip(1)
+            .filter_map(|k| k.split_once("</Key>"))
         {
-            let b = b.unwrap();
-            let cols = Cols::new(&b);
-            for i in 0..b.num_rows() {
-                if cols.s(C::Bundle, i) == Some("overview") {
-                    reqs += cols.i(C::Requests, i).unwrap_or(0);
-                }
+            objects.remove(key);
+            out.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+        }
+        out.push_str("</DeleteResult>");
+        Ok(Self::reply(200, out.into_bytes()))
+    }
+    fn admin_cdn_get(
+        &self,
+        _: &str,
+        key: &str,
+        _: &str,
+        _: usize,
+        _: std::time::Duration,
+    ) -> Result<FosResponse, String> {
+        self.spend()?;
+        self.vcpu.set(self.vcpu.get() + self.read_ms.get());
+        let key = key.trim_start_matches('/').to_owned();
+        self.fetched.borrow_mut().push(key.clone());
+        Ok(match self.objects.borrow().get(&key) {
+            Some(body) => Self::reply(200, body.clone()),
+            None => Self::reply(404, Vec::new()),
+        })
+    }
+}
+
+const TREE_FOLDER: &str = "processed/summary/request/hour=1800000000/";
+
+/// One closed hour of `windows`, bundled one execution at a time.
+struct TreeHour {
+    rt: TreeRt,
+    sources: Vec<String>,
+    final_key: String,
+}
+
+impl TreeHour {
+    const START: i64 = 1_800_000_000;
+
+    fn new(windows: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        let rt = TreeRt::default();
+        let mut sources = Vec::new();
+        for (i, window) in windows.into_iter().enumerate() {
+            let (a, b) = (Self::START, Self::START + 60);
+            let key = format!("{TREE_FOLDER}summary={a}-{b}-{i:04}-n1.parquet");
+            rt.objects.borrow_mut().insert(key.clone(), window);
+            sources.push(key);
+        }
+        let final_key = hour_bundle_key("processed/summary_bundles/", Self::START, &sources);
+        Self {
+            rt,
+            sources,
+            final_key,
+        }
+    }
+
+    /// The linear partial over the first `count` windows that a build before the tree fold left.
+    fn linear_partial(&self, count: usize) -> String {
+        let names = names(&self.sources[..count]);
+        let fp = partial_fp(&Acc::layout(), names);
+        format!("{TREE_FOLDER}partial=c{count}-n{count}-h{fp:016x}.parquet")
+    }
+
+    /// One execution with `calls` left, resuming from the partials in the store.
+    fn pass(&self, calls: u32, sizes: &BTreeMap<String, u64>) -> (Step, BundleReport) {
+        let service = serde_json::from_value(serde_json::json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+            "updated_at": 0, "config_version": 1, "logging_enabled": true,
+            "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+            "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+            "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+            "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+        }))
+        .unwrap();
+        self.rt.remaining.set(calls);
+        self.rt.vcpu.set(0);
+        self.rt.fetched.borrow_mut().clear();
+        let store = Store {
+            runtime: &self.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: 0,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let job = Job {
+            sources: self.sources.clone(),
+            partials: self.rt.partials(),
+            final_key: Some(&self.final_key),
+            folder: TREE_FOLDER.into(),
+            start: Self::START,
+            unit: Unit::Hour,
+            coverage: None,
+        };
+        let step = ctx.build_with_sizes::<Acc>(job, None, sizes).unwrap();
+        (step, ctx.report)
+    }
+
+    /// Runs executions until the bundle is written, and returns it and how many that took.
+    fn bundle(&self, calls: u32) -> (Vec<u8>, usize) {
+        for passes in 1..=2 * self.sources.len() + 8 {
+            if let (Step::Done, _) = self.pass(calls, &BTreeMap::new()) {
+                assert_eq!(self.rt.partials(), Vec::<String>::new(), "left partials");
+                return (self.rt.objects.borrow()[&self.final_key].clone(), passes);
             }
         }
-        reqs
-    };
-    assert_eq!(overview_reqs(&tree_bytes), overview_reqs(&direct_bytes));
-    assert!(overview_reqs(&tree_bytes) > 0);
+        panic!("the tree fold never finished: {:?}", self.rt.partials());
+    }
+
+    fn one_fold(&self) -> Vec<u8> {
+        let objects = self.rt.objects.borrow();
+        let windows: Vec<&[u8]> = self.sources.iter().map(|k| &objects[k][..]).collect();
+        merge(&windows, Self::START, Unit::Hour).unwrap()
+    }
 }
 
 #[test]
-fn closed_hour_switches_from_legacy_linear_partial_to_tree_fold_and_deletes_it() {
-    use super::driver::{Ctx, Job, Step};
-    use super::keys::{hour_bundle_key, partial_fp, SUB_BUNDLE_MIN, SUB_CHUNK};
-    use super::merge::{Acc, Fold};
-    use crate::admin::Service;
-    use crate::ingest::catalog::Head;
-    use crate::ingest::storage::Store;
-    use crate::shell::Runtime;
-    use serde_json::{json, Value};
-    use std::cell::{Cell, RefCell};
-    use std::collections::{BTreeMap, HashMap};
-    use std::time::Instant;
-
-    #[derive(Default)]
-    struct MockRt {
-        objects: RefCell<BTreeMap<String, Vec<u8>>>,
-        fetched: RefCell<Vec<String>>,
-        remaining: Cell<u32>,
-    }
-    impl crate::setup::SetupStores for MockRt {
-        fn config_present(&self, _: &str) -> Result<bool, String> {
-            Ok(true)
+fn a_tree_folded_hour_is_the_bundle_one_fold_writes() {
+    // Every field and slice stays under its candidate limit, but `age` has twice the values a
+    // bundle writes, spread so that no window or node holds a value's whole count.
+    let wide_window = |w: i64| {
+        let mut plain = Vec::new();
+        for i in 0..60_i64 {
+            let n = (w * 37 + i * i) % 1_000;
+            let row = serde_json::json!({
+                "timestamp": time::OffsetDateTime::from_unix_timestamp(1_800_000_000 + w * 20 + i % 20)
+                    .unwrap()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+                "status": 200,
+                "age": n,
+                "elapsed": 1_000 * (1 + i),
+                "url": format!("/{}", i % 7),
+                "ip": format!("10.0.0.{}", (w + i) % 200),
+                "city": format!("c{}", i % 50),
+                "rid": format!("r{w}-{i}"),
+            });
+            plain.extend_from_slice(row.to_string().as_bytes());
+            plain.push(b'\n');
         }
-        fn secret_present(&self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn state_linked(&self) -> Result<bool, String> {
-            Ok(true)
-        }
-    }
-    impl Runtime for MockRt {
-        fn config(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        fn secret(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        fn random(&self) -> Result<[u8; 32], String> {
-            Ok([0; 32])
-        }
-        fn now(&self) -> u64 {
-            1_800_004_000
-        }
-        fn checks(&self, _: bool) -> Result<Value, String> {
-            Ok(json!({}))
-        }
-        fn versions(&self) -> Result<Value, String> {
-            Ok(json!({}))
-        }
-        fn compute_service_id(&self) -> Option<String> {
-            None
-        }
-        fn compute_service_version(&self) -> Option<String> {
-            None
-        }
-        fn admin_remaining_calls(&self) -> u32 {
-            self.remaining.get()
-        }
-        fn admin_fos(
-            &self,
-            request: crate::admin::FosRequest<'_>,
-        ) -> Result<crate::admin::FosResponse, String> {
-            let rem = self.remaining.get();
-            if rem == 0 {
-                return Err("backend_budget_exhausted".into());
-            }
-            self.remaining.set(rem - 1);
-            let key = request.key.trim_start_matches('/').to_owned();
-            match request.method {
-                "PUT" => {
-                    self.objects.borrow_mut().insert(key, request.body.to_vec());
-                    Ok(crate::admin::FosResponse {
-                        status: 200,
-                        body: Vec::new(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    })
-                }
-                "POST" if request.query.contains("delete") => {
-                    let body = String::from_utf8_lossy(&request.body);
-                    let mut out = String::from("<DeleteResult>");
-                    let mut objs = self.objects.borrow_mut();
-                    for part in body.split("<Key>").skip(1) {
-                        if let Some((k, _)) = part.split_once("</Key>") {
-                            objs.remove(k);
-                            out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
-                        }
-                    }
-                    out.push_str("</DeleteResult>");
-                    Ok(crate::admin::FosResponse {
-                        status: 200,
-                        body: out.into_bytes(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    })
-                }
-                other => Err(format!("unexpected {other} {key}")),
-            }
-        }
-        fn admin_cdn_get(
-            &self,
-            _service_id: &str,
-            key: &str,
-            _cdn_key: &str,
-            _max_bytes: usize,
-            _timeout: std::time::Duration,
-        ) -> Result<crate::admin::FosResponse, String> {
-            let rem = self.remaining.get();
-            if rem == 0 {
-                return Err("backend_budget_exhausted".into());
-            }
-            self.remaining.set(rem - 1);
-            let key = key.trim_start_matches('/').to_owned();
-            self.fetched.borrow_mut().push(key.clone());
-            Ok(match self.objects.borrow().get(&key) {
-                Some(body) => crate::admin::FosResponse {
-                    status: 200,
-                    body: body.clone(),
-                    cdn_cache: None,
-                    retry_after: None,
-                },
-                None => crate::admin::FosResponse {
-                    status: 404,
-                    body: Vec::new(),
-                    cdn_cache: None,
-                    retry_after: None,
-                },
-            })
-        }
-        fn heap_mib(&self) -> Option<u32> {
-            Some(48)
-        }
-    }
-
-    let hour = 1_800_000_000;
-    let folder = "processed/summary/request/hour=1800000000/";
-    let bundles = "processed/summary_bundles/";
-    let win = window(0, false);
-    let total = SUB_BUNDLE_MIN + 16;
-    let mut sources = Vec::with_capacity(total);
-    let mut objs = BTreeMap::new();
-    for i in 0..total {
-        let key = format!("{folder}summary={hour}-{}-{i:04}-n1.parquet", hour + 60);
-        objs.insert(key.clone(), win.clone());
-        sources.push(key);
-    }
-    let names: Vec<&str> = sources
-        .iter()
-        .map(|k| k.rsplit('/').next().unwrap())
-        .collect();
-    let legacy_count = 16;
-    let legacy_fp = partial_fp(&Acc::layout(), names[..legacy_count].iter().copied());
-    let legacy_key =
-        format!("{folder}partial=c{legacy_count}-n{legacy_count}-h{legacy_fp:016x}.parquet");
-    let mut legacy_acc = Acc::fresh(Unit::Hour);
-    for _ in 0..legacy_count {
-        legacy_acc.fold(win.clone(), 1).unwrap();
-    }
-    let legacy_parts = legacy_acc
-        .encode_packed_owned(super::partial_io::PARTIAL_PART_LIMIT)
-        .unwrap();
-    assert_eq!(legacy_parts.len(), 1);
-    objs.insert(legacy_key.clone(), legacy_parts[0].clone());
-
-    let final_key = hour_bundle_key(bundles, hour, &sources);
-    let svc: Service = serde_json::from_value(json!({
-        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
-        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
-        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
-        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
-        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
-        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
-        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
-        "last_reconcile": null, "pending_job_id": null
-    }))
-    .unwrap();
-    let rt = MockRt {
-        objects: RefCell::new(objs),
-        fetched: RefCell::new(Vec::new()),
-        remaining: Cell::new(SUB_CHUNK as u32 + 12),
+        let zst = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+        let rows = convert::convert_object(&zst, 3600, 1_800_000_000).unwrap();
+        let batch = rows.windows.into_values().next().unwrap();
+        summary::write_summary(&[&batch], 1_800_000_000).unwrap()
     };
-    let store = Store {
-        runtime: &rt,
-        service: &svc,
-        access_key: "ak".into(),
-        secret_key: "sk".into(),
-        started: Instant::now(),
-        vcpu_start: 0,
-    };
-    let mut partials = vec![legacy_key.clone()];
-    let mut saw_sub = false;
-    let mut done = false;
-    for _ in 0..16 {
-        rt.remaining.set(SUB_CHUNK as u32 + 12);
-        let mut ctx = Ctx {
-            store: &store,
-            cdn_key: "cdn",
-            reserve: 0,
-            windows: "processed/summary/request/".into(),
-            bundles: bundles.into(),
-            marker: "summary=",
-            now: 1_800_004_000,
-            present: HashMap::new(),
-            report: BundleReport::default(),
-            catalog: Head::default(),
-            catalog_day_cache: HashMap::new(),
-            publication: None,
-            referenced: None,
-            vcpu_seen: 0,
-        };
-        let step = ctx
-            .build::<Acc>(
-                Job {
-                    sources: sources.clone(),
-                    partials: partials.clone(),
-                    final_key: Some(&final_key),
-                    folder: folder.into(),
-                    start: hour,
-                    unit: Unit::Hour,
-                    coverage: None,
-                },
-                None,
-            )
-            .unwrap();
-        assert!(
-            !rt.fetched.borrow().contains(&legacy_key),
-            "build_tree must not decode legacy linear partial {legacy_key}"
-        );
-        partials = rt
-            .objects
-            .borrow()
-            .keys()
-            .filter(|k| k.contains("partial="))
-            .cloned()
-            .collect();
-        saw_sub |= partials.iter().any(|k| k.contains("partial=sub-L0-"));
-        if matches!(step, Step::Done) {
-            done = true;
-            break;
-        }
-    }
-    assert!(saw_sub, "expected L0 sub-bundles to be written");
-    assert!(done, "tree-fold should converge to Step::Done");
+    let hour = TreeHour::new((0..SUB_BUNDLE_MIN as i64 + 12).map(wide_window));
+    let mut exact = Acc::new(Unit::Hour);
+    exact.fold(hour.one_fold(), 1).unwrap();
+    assert!(exact.fields["age"].truncated && exact.fields["age"].values.len() == HOUR_TOP_K);
+
+    // Enough calls for one full node, then for several.
+    let (step, _) = hour.pass(SUB_CHUNK as u32 + 4, &BTreeMap::new());
+    assert!(matches!(step, Step::Pending));
+    let first = hour.rt.partials();
     assert!(
-        partials.is_empty(),
-        "expected legacy and sub partials cleaned up, left: {partials:?}"
+        first.len() == 1 && first[0].contains("partial=sub-L0-s0-c16-"),
+        "{first:?}"
     );
+    let (step, _) = hour.pass(32, &BTreeMap::new());
+    assert!(matches!(step, Step::Pending));
+    let fetched = hour.rt.fetched.borrow().clone();
+    assert!(hour.sources[..SUB_CHUNK]
+        .iter()
+        .all(|s| !fetched.contains(s)));
+    assert_eq!(hour.bundle(32).0, hour.one_fold());
+}
+
+#[test]
+fn tree_nodes_pair_shield_legs_across_their_seams() {
+    // Each minute's six windows hold three edges, then their shields: a node of 16 windows
+    // starts and ends between the two. One minute's shields come a window late.
+    let ids: Vec<String> = (0..144).map(|i| format!("id{i}")).collect();
+    let windows = (0..144_usize).map(|i| {
+        let minute = (i / 6) as i64;
+        let edge = i % 6 < 3;
+        let id = if edge { &ids[i] } else { &ids[i - 3] };
+        let late = if minute == 7 && !edge { 60 } else { 0 };
+        let us = if edge { 90_000 } else { 50_000 + i as i64 };
+        let pop = if edge { "CHI" } else { "IAD" };
+        shield_window(minute * 60 + late, &[(edge, pop, id, us)], false)
+    });
+    let hour = TreeHour::new(windows);
+    let (bundle, _) = hour.bundle(32);
+    assert_eq!(bundle, hour.one_fold());
+    let mut decoded = Acc::new(Unit::Day);
+    decoded.fold(bundle, 1).unwrap();
+    let routes = &decoded.groups[group_index("shield_routes").unwrap()];
+    assert_eq!(routes["route"].total, 72);
+    assert!(routes.contains_key(SHIELD_ROUTE_PROOF));
+}
+
+/// Runs of pushes joined by [`ShieldJoin::append`] settle exactly what one run would, including
+/// when they must give up: a shield with no edge, and an edge seen twice.
+#[test]
+fn appended_shield_joins_settle_what_one_run_would() {
+    let mut seed = 7_u64;
+    let mut next = move |n: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % n
+    };
+    let leg = |id: u64, edge: bool| {
+        let mut leg = [0; summary::SHIELD_LEG_BYTES];
+        leg[..16].copy_from_slice(&Sha256::digest(id.to_le_bytes())[..16]);
+        leg[16..19].copy_from_slice(if edge { b"CHI" } else { b"IAD" });
+        leg[19] = u8::from(edge);
+        leg[20..].copy_from_slice(&(if edge { 900 + id as u32 } else { 100 }).to_le_bytes());
+        leg
+    };
+    let (mut kept, mut lost) = (0, 0);
+    for case in 0..400_u64 {
+        let mut ts = 0;
+        let buckets: Vec<i64> = (0..24)
+            .map(|_| {
+                ts += [0, 0, 20_000, 60_000, 150_000][next(5) as usize];
+                ts
+            })
+            .collect();
+        let mut legs = vec![Vec::new(); buckets.len()];
+        for id in 0..40 {
+            let at = next(24) as usize;
+            legs[at].extend_from_slice(&leg(id, true));
+            for _ in 0..next(3) {
+                let near: Vec<usize> = (0..24)
+                    .filter(|&w| (buckets[w] - buckets[at]).abs() <= 60_000)
+                    .collect();
+                legs[near[next(near.len() as u64) as usize]].extend_from_slice(&leg(id, false));
+            }
+        }
+        // Some cases lose the proof: an orphan shield, or a paired edge logged again.
+        match case % 4 {
+            0 => legs[next(24) as usize].extend_from_slice(&leg(1_000, false)),
+            1 => legs[next(24) as usize].extend_from_slice(&leg(next(40), true)),
+            _ => {}
+        }
+        let run = |range: std::ops::Range<usize>, first: bool| {
+            let mut acc = if first {
+                Acc::fresh(Unit::Hour)
+            } else {
+                Acc::fresh_after(Unit::Hour)
+            };
+            let mut join = acc.shield_join.take();
+            let mut routes = GroupAcc::default();
+            for w in range.filter(|&w| !legs[w].is_empty()) {
+                join = join.and_then(|mut join| {
+                    join.push(buckets[w], &legs[w], &mut routes).map(|()| join)
+                });
+            }
+            (join, routes)
+        };
+        let settled = |(join, mut routes): (Option<ShieldJoin>, GroupAcc)| {
+            join?.settle(i64::MAX, &mut routes)?;
+            let counts: BTreeMap<String, i64> = routes
+                .values
+                .iter()
+                .map(|(route, rows)| (route.clone(), int(&rows[&0][0])))
+                .collect();
+            Some((routes.total, counts))
+        };
+        let one = settled(run(0..24, true));
+        *(if one.is_some() { &mut kept } else { &mut lost }) += 1;
+        // Uneven runs, appended left to right and as a tree of pairs.
+        let mut cuts: Vec<usize> = (0..next(6)).map(|_| 1 + next(23) as usize).collect();
+        cuts.extend([0, 24]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let runs = || {
+            cuts.windows(2)
+                .map(|c| run(c[0]..c[1], c[0] == 0))
+                .collect::<Vec<_>>()
+        };
+        type Run = (Option<ShieldJoin>, GroupAcc);
+        let append = |(join, mut routes): Run, (next, added): Run| {
+            for (route, rows) in added.values {
+                let count = int(&rows[&0][0]);
+                let held = routes.values.entry(route).or_default().entry(0);
+                let held = held.or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
+                held[0] = Cell::I(int(&held[0]) + count);
+            }
+            routes.total += added.total;
+            let join = join
+                .zip(next)
+                .and_then(|(mut join, next)| join.append(next, &mut routes).map(|()| join));
+            (join, routes)
+        };
+        let left_to_right = runs().into_iter().reduce(append).unwrap();
+        assert_eq!(
+            settled(left_to_right),
+            one,
+            "case {case} cuts {cuts:?} buckets {buckets:?}"
+        );
+        let mut level = runs();
+        while level.len() > 1 {
+            let mut pairs = level.into_iter();
+            level = std::iter::from_fn(|| {
+                let left = pairs.next()?;
+                Some(match pairs.next() {
+                    Some(right) => append(left, right),
+                    None => left,
+                })
+            })
+            .collect();
+        }
+        assert_eq!(
+            settled(level.pop().unwrap()),
+            one,
+            "case {case} cuts {cuts:?} tree"
+        );
+    }
+    assert!(kept > 100 && lost > 100, "kept {kept} lost {lost}");
+}
+
+#[test]
+fn a_tree_fold_advances_when_one_read_spends_the_execution() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    hour.rt.read_ms.set(NODE_VCPU_STOP_MS);
+    // One window per node, then halving: a merge that could stop after one node would copy it up
+    // a level forever.
+    let (bundle, passes) = hour.bundle(32);
+    assert_eq!(bundle, hour.one_fold());
+    assert!(passes < 2 * SUB_BUNDLE_MIN + 8, "{passes}");
+    // The last merge had no vCPU left for the Parquet write, so it saved one node and the final
+    // execution read only that.
+    let last = hour.rt.fetched.borrow().clone();
+    assert!(last.len() == 1 && last[0].contains("-s0-c128-"), "{last:?}");
+}
+
+#[test]
+fn a_tree_fold_rebuilds_a_node_it_cannot_read() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    while hour.rt.partials().len() < SUB_BUNDLE_MIN / SUB_CHUNK {
+        hour.pass(SUB_CHUNK as u32 + 4, &BTreeMap::new());
+    }
+    let broken = hour.rt.partials()[3].clone();
+    hour.rt
+        .objects
+        .borrow_mut()
+        .get_mut(&broken)
+        .unwrap()
+        .truncate(40);
+    let (step, report) = hour.pass(32, &BTreeMap::new());
+    assert!(matches!(step, Step::Pending) && report.more_pending);
+    assert_eq!((report.discarded, report.deleted), (1, 1));
+    assert!(!hour.rt.partials().contains(&broken));
+    assert_eq!(hour.bundle(32).0, hour.one_fold());
+}
+
+#[test]
+fn closed_hour_switches_from_a_lagging_linear_partial_to_tree_fold_and_deletes_it() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN + 16));
+    let linear = hour.linear_partial(16);
+    let mut acc = Acc::fresh(Unit::Hour);
+    for _ in 0..16 {
+        acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    let body = objects.pop().unwrap();
+    hour.rt.objects.borrow_mut().insert(linear.clone(), body);
+    hour.pass(32, &BTreeMap::new());
+    assert!(
+        !hour.rt.fetched.borrow().contains(&linear),
+        "decoded {linear}"
+    );
+    assert!(hour
+        .rt
+        .partials()
+        .iter()
+        .any(|k| k.contains("partial=sub-L0-")));
+    assert_eq!(hour.bundle(32).0, hour.one_fold());
 }
 
 #[test]
 fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
-    use super::driver::{Ctx, Job, Step};
-    use super::keys::{
-        hour_bundle_key, partial_fp, SUB_BUNDLE_MIN, SUB_CHUNK, TREE_FOLD_SWITCH_PARTIAL_BYTES,
-    };
-    use super::merge::{Acc, Fold};
-    use crate::admin::Service;
-    use crate::ingest::catalog::Head;
-    use crate::ingest::storage::Store;
-    use crate::shell::Runtime;
-    use serde_json::{json, Value};
-    use std::cell::{Cell, RefCell};
-    use std::collections::{BTreeMap, HashMap};
-    use std::time::Instant;
-
-    #[derive(Default)]
-    struct MockRt {
-        objects: RefCell<BTreeMap<String, Vec<u8>>>,
-        fetched: RefCell<Vec<String>>,
-        remaining: Cell<u32>,
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN + 16));
+    let head = hour.linear_partial(100);
+    let half = TREE_FOLD_SWITCH_PARTIAL_BYTES / 2;
+    let sizes = BTreeMap::from([(head.clone(), half), (part_key(&head, 1), half)]);
+    for key in sizes.keys() {
+        hour.rt.objects.borrow_mut().insert(key.clone(), vec![0]);
     }
-    impl crate::setup::SetupStores for MockRt {
-        fn config_present(&self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn secret_present(&self, _: &str) -> Result<bool, String> {
-            Ok(true)
-        }
-        fn state_linked(&self) -> Result<bool, String> {
-            Ok(true)
-        }
-    }
-    impl Runtime for MockRt {
-        fn config(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        fn secret(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(None)
-        }
-        fn random(&self) -> Result<[u8; 32], String> {
-            Ok([0; 32])
-        }
-        fn now(&self) -> u64 {
-            1_800_004_000
-        }
-        fn checks(&self, _: bool) -> Result<Value, String> {
-            Ok(json!({}))
-        }
-        fn versions(&self) -> Result<Value, String> {
-            Ok(json!({}))
-        }
-        fn compute_service_id(&self) -> Option<String> {
-            None
-        }
-        fn compute_service_version(&self) -> Option<String> {
-            None
-        }
-        fn admin_remaining_calls(&self) -> u32 {
-            self.remaining.get()
-        }
-        fn admin_fos(
-            &self,
-            request: crate::admin::FosRequest<'_>,
-        ) -> Result<crate::admin::FosResponse, String> {
-            let key = request.key.trim_start_matches('/').to_owned();
-            match request.method {
-                "PUT" => {
-                    self.objects.borrow_mut().insert(key, request.body.to_vec());
-                    Ok(crate::admin::FosResponse {
-                        status: 200,
-                        body: Vec::new(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    })
-                }
-                "POST" if request.query.contains("delete") => {
-                    let body = String::from_utf8_lossy(&request.body);
-                    let mut out = String::from("<DeleteResult>");
-                    let mut objs = self.objects.borrow_mut();
-                    for part in body.split("<Key>").skip(1) {
-                        if let Some((k, _)) = part.split_once("</Key>") {
-                            objs.remove(k);
-                            out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
-                        }
-                    }
-                    out.push_str("</DeleteResult>");
-                    Ok(crate::admin::FosResponse {
-                        status: 200,
-                        body: out.into_bytes(),
-                        cdn_cache: None,
-                        retry_after: None,
-                    })
-                }
-                other => Err(format!("unexpected {other} {key}")),
-            }
-        }
-        fn admin_cdn_get(
-            &self,
-            _: &str,
-            key: &str,
-            _: &str,
-            _: usize,
-            _: std::time::Duration,
-        ) -> Result<crate::admin::FosResponse, String> {
-            let rem = self.remaining.get();
-            if rem == 0 {
-                return Err("backend_budget_exhausted".into());
-            }
-            self.remaining.set(rem - 1);
-            let key = key.trim_start_matches('/').to_owned();
-            self.fetched.borrow_mut().push(key.clone());
-            Ok(crate::admin::FosResponse {
-                status: 200,
-                body: self.objects.borrow()[&key].clone(),
-                cdn_cache: None,
-                retry_after: None,
-            })
-        }
-        fn heap_mib(&self) -> Option<u32> {
-            Some(48)
-        }
-    }
-
-    let hour = 1_800_000_000;
-    let folder = "processed/summary/request/hour=1800000000/";
-    let bundles = "processed/summary_bundles/";
-    let win = window(0, false);
-    let total = SUB_BUNDLE_MIN + 16;
-    let mut sources = Vec::with_capacity(total);
-    let mut objs = BTreeMap::new();
-    for i in 0..total {
-        let key = format!("{folder}summary={hour}-{}-{i:04}-n1.parquet", hour + 60);
-        objs.insert(key.clone(), win.clone());
-        sources.push(key);
-    }
-    let names: Vec<&str> = sources
-        .iter()
-        .map(|k| k.rsplit('/').next().unwrap())
-        .collect();
-    let legacy_count = 100;
-    let legacy_fp = partial_fp(&Acc::layout(), names[..legacy_count].iter().copied());
-    let legacy_key =
-        format!("{folder}partial=c{legacy_count}-n{legacy_count}-h{legacy_fp:016x}.parquet");
-    let legacy_part =
-        format!("{folder}partial=c{legacy_count}-n{legacy_count}-h{legacy_fp:016x}-p1.parquet");
-    objs.insert(legacy_key.clone(), vec![0u8]);
-    objs.insert(legacy_part.clone(), vec![0u8]);
-    let mut partial_sizes = BTreeMap::new();
-    partial_sizes.insert(legacy_key.clone(), TREE_FOLD_SWITCH_PARTIAL_BYTES / 2);
-    partial_sizes.insert(legacy_part.clone(), TREE_FOLD_SWITCH_PARTIAL_BYTES / 2);
-
-    let final_key = hour_bundle_key(bundles, hour, &sources);
-    let svc: Service = serde_json::from_value(json!({
-        "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
-        "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
-        "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
-        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
-        "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
-        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
-        "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
-        "last_reconcile": null, "pending_job_id": null
-    }))
-    .unwrap();
-    let rt = MockRt {
-        objects: RefCell::new(objs),
-        fetched: RefCell::new(Vec::new()),
-        remaining: Cell::new(SUB_CHUNK as u32 + 12),
-    };
-    let store = Store {
-        runtime: &rt,
-        service: &svc,
-        access_key: "ak".into(),
-        secret_key: "sk".into(),
-        started: Instant::now(),
-        vcpu_start: 0,
-    };
-    let mut ctx = Ctx {
-        store: &store,
-        cdn_key: "cdn",
-        reserve: 0,
-        windows: "processed/summary/request/".into(),
-        bundles: bundles.into(),
-        marker: "summary=",
-        now: 1_800_004_000,
-        present: HashMap::new(),
-        report: BundleReport::default(),
-        catalog: Head::default(),
-        catalog_day_cache: HashMap::new(),
-        publication: None,
-        referenced: None,
-        vcpu_seen: 0,
-    };
-    let step = ctx
-        .build_with_sizes::<Acc>(
-            Job {
-                sources,
-                partials: vec![legacy_key.clone(), legacy_part],
-                final_key: Some(&final_key),
-                folder: folder.into(),
-                start: hour,
-                unit: Unit::Hour,
-                coverage: None,
-            },
-            None,
-            &partial_sizes,
-        )
-        .unwrap();
+    let (step, _) = hour.pass(32, &sizes);
     assert!(matches!(step, Step::Pending));
-    assert!(!rt.fetched.borrow().contains(&legacy_key));
-    assert!(rt
-        .objects
-        .borrow()
-        .keys()
+    assert!(!hour.rt.fetched.borrow().contains(&head));
+    assert!(hour
+        .rt
+        .partials()
+        .iter()
         .any(|k| k.contains("partial=sub-L0-")));
 }
 

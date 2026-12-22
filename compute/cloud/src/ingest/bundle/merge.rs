@@ -55,7 +55,7 @@ pub(super) enum Op {
 
 use Op::{Max, Merge, MergeHll, Min, Sum};
 
-const TS_COLS: &[(C, Op)] = &[
+pub(super) const TS_COLS: &[(C, Op)] = &[
     (C::Requests, Sum),
     (C::CacheStateV2Requests, Sum),
     (C::Status4xx, Sum),
@@ -103,7 +103,7 @@ pub(super) const OV_COLS: &[(C, Op)] = &[
     (C::WaterfallLastByteCount, Sum),
 ];
 
-const SESSION_COLS: &[(C, Op)] = &[
+pub(super) const SESSION_COLS: &[(C, Op)] = &[
     (C::FirstTs, Min),
     (C::LastTs, Max),
     (C::ReqCount, Sum),
@@ -695,26 +695,19 @@ pub(super) fn merge_cell(into: &mut Cell, from: Cell, op: Op) {
         (Cell::S(a), Cell::S(b), Min) if b < *a => *a = b,
         (Cell::S(a), Cell::S(b), Max) if b > *a => *a = b,
         (Cell::H(a), Cell::H(b), Merge) => a.merge(&b),
-        (cell @ Cell::PackedHist(_), Cell::PackedHist(other), Merge) => {
-            if let Cell::PackedHist(bytes) = cell {
-                if let Some(mut hist) = Hist::from_bytes(bytes) {
-                    hist.merge_bytes(&other);
-                    match hist.to_bytes() {
-                        Some(encoded) => *bytes = encoded.into_boxed_slice(),
-                        None => *cell = Cell::Null,
+        (cell @ Cell::PackedHist(_), from, Merge) => {
+            let Cell::PackedHist(bytes) = &*cell else {
+                return;
+            };
+            if let Some(mut hist) = Hist::from_bytes(bytes) {
+                match &from {
+                    Cell::PackedHist(other) => {
+                        hist.merge_bytes(other);
                     }
+                    Cell::H(other) => hist.merge(other),
+                    _ => {}
                 }
-            }
-        }
-        (cell @ Cell::PackedHist(_), Cell::H(b), Merge) => {
-            if let Cell::PackedHist(bytes) = cell {
-                if let Some(mut hist) = Hist::from_bytes(bytes) {
-                    hist.merge(&b);
-                    match hist.to_bytes() {
-                        Some(encoded) => *bytes = encoded.into_boxed_slice(),
-                        None => *cell = Cell::Null,
-                    }
-                }
+                *cell = Cell::H(Box::new(hist));
             }
         }
         (Cell::H(a), Cell::PackedHist(other), Merge) => {
@@ -1195,6 +1188,8 @@ const SLICE_GROUPS: &[&str] = &[
 ];
 
 pub(in crate::ingest) const SHIELD_ROUTE_PROOF: &str = "!complete_v2";
+/// The `shield_routes` field that counts a build's settled pairs until its join completes.
+pub(super) const PENDING_ROUTES: &str = "!pending";
 pub(in crate::ingest) const EDGE_SEGMENTS: usize = 1 << 14;
 pub(in crate::ingest) const EDGE_SEGMENT_CAP: usize = 64;
 pub(in crate::ingest) const MAX_EDGE_PREFIXES: usize = (2 << 20) / 5;
@@ -1209,29 +1204,78 @@ pub(super) struct EdgeIndex {
 }
 
 impl EdgeIndex {
+    const MATCHED: u8 = 0x80;
+    const DUPLICATE: u8 = 0x40;
+    const FLAGS: u8 = Self::MATCHED | Self::DUPLICATE;
+
+    fn find<'e>(entries: &'e mut [[u8; 5]], key: &[u8; 5]) -> Option<&'e mut [u8; 5]> {
+        entries
+            .iter_mut()
+            .find(|v| v[..4] == key[..4] && v[4] & !Self::FLAGS == key[4] & !Self::FLAGS)
+    }
+
     fn observe(&mut self, leg: &[u8], matched: bool) -> Option<()> {
-        const MATCHED: u8 = 0x80;
-        const DUPLICATE: u8 = 0x40;
+        let segment = usize::from(u16::from_le_bytes([leg[0], leg[1]])) % EDGE_SEGMENTS;
+        let mut key: [u8; 5] = leg[2..7].try_into().ok()?;
+        key[4] &= !Self::FLAGS;
+        if !matched {
+            return self.add(segment, key);
+        }
+        let entry = Self::find(self.segments.get_mut(segment)?, &key)?;
+        entry[4] |= Self::MATCHED;
+        (entry[4] & Self::FLAGS != Self::FLAGS).then_some(())
+    }
+
+    fn add(&mut self, segment: usize, key: [u8; 5]) -> Option<()> {
         if self.segments.is_empty() {
             self.segments.resize_with(EDGE_SEGMENTS, Vec::new);
         }
-        let segment = usize::from(u16::from_le_bytes([leg[0], leg[1]])) % EDGE_SEGMENTS;
         let entries = &mut self.segments[segment];
-        let mut key: [u8; 5] = leg[2..7].try_into().ok()?;
-        key[4] &= !(MATCHED | DUPLICATE);
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|v| v[..4] == key[..4] && v[4] & !(MATCHED | DUPLICATE) == key[4])
-        {
-            entry[4] |= if matched { MATCHED } else { DUPLICATE };
-            return (entry[4] & (MATCHED | DUPLICATE) != (MATCHED | DUPLICATE)).then_some(());
+        if let Some(entry) = Self::find(entries, &key) {
+            entry[4] |= key[4] & Self::FLAGS | Self::DUPLICATE;
+            return (entry[4] & Self::FLAGS != Self::FLAGS).then_some(());
         }
-        if matched || entries.len() >= EDGE_SEGMENT_CAP || self.count >= MAX_EDGE_PREFIXES {
+        if entries.len() >= EDGE_SEGMENT_CAP || self.count >= MAX_EDGE_PREFIXES {
             return None;
         }
         entries.push(key);
         self.count += 1;
         Some(())
+    }
+
+    fn merge(&mut self, other: Self) -> Option<()> {
+        for (segment, entries) in other.segments.into_iter().enumerate() {
+            for key in entries {
+                self.add(segment, key)?;
+            }
+        }
+        Some(())
+    }
+}
+
+/// Legs within this long of each other may belong to one request.
+const NEIGHBOR_MS: i64 = 60_000;
+
+/// The start of a run of sources that others of its hour precede (see [`ShieldJoin::append`]).
+pub(super) struct JoinHead {
+    /// The run's lowest bucket.
+    pub(super) first: i64,
+    /// Settled legs near `first`: every edge, and the shields with no edge in this run.
+    pub(super) legs: BTreeMap<i64, Vec<u8>>,
+}
+
+impl JoinHead {
+    fn new() -> Self {
+        Self {
+            first: i64::MAX,
+            legs: BTreeMap::new(),
+        }
+    }
+
+    /// A leg this close to the run's start may pair with one before the run, since
+    /// [`ShieldJoin::place`] keeps edges for two neighborhoods.
+    fn near(&self, bucket: i64) -> bool {
+        bucket <= self.first.saturating_add(2 * NEIGHBOR_MS)
     }
 }
 
@@ -1239,18 +1283,49 @@ impl EdgeIndex {
 // across partials, settling each shield once after adjacent files have arrived.
 #[derive(Default)]
 pub(super) struct ShieldJoin {
+    /// Unsettled legs, and the edges of settled ones that later shields may still need.
     pub(super) windows: BTreeMap<i64, Vec<u8>>,
     pub(super) settled_before: i64,
     pub(super) edges: EdgeIndex,
+    /// Set while other sources of the hour come before this run.
+    pub(super) head: Option<JoinHead>,
 }
 
 impl ShieldJoin {
     pub(super) fn push(&mut self, bucket: i64, legs: &[u8], routes: &mut GroupAcc) -> Option<()> {
-        const NEIGHBOR_MS: i64 = 60_000;
-        if bucket < self.settled_before
-            || legs.is_empty()
-            || !legs.len().is_multiple_of(summary::SHIELD_LEG_BYTES)
-        {
+        if legs.is_empty() || !legs.len().is_multiple_of(summary::SHIELD_LEG_BYTES) {
+            return None;
+        }
+        if let Some(head) = &mut self.head {
+            head.first = head.first.min(bucket);
+        }
+        self.place(bucket, legs, routes)?;
+        for leg in legs.chunks_exact(summary::SHIELD_LEG_BYTES) {
+            if leg[19] == 1 {
+                self.edges.observe(leg, false)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Continues this run with `next`, the join of the sources right after it, as pushing those
+    /// sources here would. Each run settled what it could alone; near the seam a shield of one
+    /// may still pair with an edge of the other.
+    pub(super) fn append(&mut self, next: Self, routes: &mut GroupAcc) -> Option<()> {
+        self.edges.merge(next.edges)?;
+        let start = next.head?;
+        if let Some(head) = &mut self.head {
+            head.first = head.first.min(start.first);
+        }
+        for (ts, legs) in start.legs.iter().chain(&next.windows) {
+            self.place(*ts, legs, routes)?;
+        }
+        Some(())
+    }
+
+    /// Adds legs, first settling the shields too old to pair with them.
+    fn place(&mut self, bucket: i64, legs: &[u8], routes: &mut GroupAcc) -> Option<()> {
+        if bucket < self.settled_before {
             return None;
         }
         let cutoff = bucket.saturating_sub(NEIGHBOR_MS);
@@ -1261,22 +1336,32 @@ impl ShieldJoin {
             .is_some()
         {
             self.settle(cutoff, routes)?;
-            self.windows
-                .retain(|&ts, _| ts >= cutoff.saturating_sub(NEIGHBOR_MS));
+            self.evict(cutoff.saturating_sub(NEIGHBOR_MS))?;
         }
         let size: usize = self.windows.values().map(Vec::len).sum();
         if size + legs.len() > summary::SHIELD_JOIN_LIMIT {
             return None;
         }
-        for leg in legs.chunks_exact(summary::SHIELD_LEG_BYTES) {
-            if leg[19] == 1 {
-                self.edges.observe(leg, false)?;
-            }
-        }
         self.windows
             .entry(bucket)
             .or_default()
             .extend_from_slice(legs);
+        Some(())
+    }
+
+    /// Drops the settled legs before `bucket`, except those a preceding run may still need.
+    fn evict(&mut self, bucket: i64) -> Option<()> {
+        let kept = self.windows.split_off(&bucket);
+        let gone = std::mem::replace(&mut self.windows, kept);
+        if let Some(head) = &mut self.head {
+            let near: Vec<(i64, Vec<u8>)> =
+                gone.into_iter().filter(|(ts, _)| head.near(*ts)).collect();
+            head.legs.extend(near);
+            let size: usize = head.legs.values().map(Vec::len).sum();
+            if size > summary::SHIELD_JOIN_LIMIT {
+                return None;
+            }
+        }
         Some(())
     }
 
@@ -1296,16 +1381,26 @@ impl ShieldJoin {
             }
         }
         let latency = |leg: &[u8]| u32::from_le_bytes(leg[20..24].try_into().expect("fixed leg"));
-        for bytes in self
-            .windows
-            .range(self.settled_before..cutoff)
-            .map(|(_, b)| b)
-        {
-            for shield in bytes
-                .chunks_exact(summary::SHIELD_LEG_BYTES)
-                .filter(|leg| leg[19] == 0)
-            {
-                let edge = *edges.get(&shield[..16])?;
+        let mut settled = Vec::new();
+        for (&ts, bytes) in self.windows.range(self.settled_before..cutoff) {
+            let legs = || bytes.chunks_exact(summary::SHIELD_LEG_BYTES);
+            if legs().all(|leg| leg[19] == 1) {
+                continue;
+            }
+            let near_start = self.head.as_ref().is_some_and(|head| head.near(ts));
+            let mut rest: Vec<u8> = legs()
+                .filter(|leg| leg[19] == 1)
+                .flatten()
+                .copied()
+                .collect();
+            for shield in legs().filter(|leg| leg[19] == 0) {
+                let Some(&edge) = edges.get(&shield[..16]) else {
+                    if !near_start {
+                        return None;
+                    }
+                    rest.extend_from_slice(shield);
+                    continue;
+                };
                 self.edges.observe(edge, true)?;
                 let edge_pop = std::str::from_utf8(&edge[16..19]).ok()?;
                 let shield_pop = std::str::from_utf8(&shield[16..19]).ok()?;
@@ -1340,6 +1435,14 @@ impl ShieldJoin {
                 if routes.values.len() > summary::SHIELD_ROUTE_K {
                     return None;
                 }
+            }
+            settled.push((ts, rest));
+        }
+        for (ts, rest) in settled {
+            if rest.is_empty() {
+                self.windows.remove(&ts);
+            } else {
+                self.windows.insert(ts, rest);
             }
         }
         self.settled_before = cutoff;
@@ -1675,7 +1778,7 @@ impl Acc {
                                 join.push(
                                     cols.i(C::Bucket, i)?,
                                     data,
-                                    self.group_acc(g, "!pending"),
+                                    self.group_acc(g, PENDING_ROUTES),
                                 )?;
                                 Some(join)
                             });
@@ -2038,9 +2141,7 @@ impl Acc {
             }
             for slice in pivot.values.values_mut() {
                 for acc in slice.fields.values_mut() {
-                    // Cap partial slice_fields at HOUR_TOP_K (500, matching Hour/Day output) to
-                    // avoid 4x partial bloat across every (pivot_value, field) pair.
-                    if retain_top(&mut acc.values, super::keys::HOUR_TOP_K, |n| *n) {
+                    if retain_top(&mut acc.values, summary::TOP_K, |n| *n) {
                         acc.truncated = true;
                     }
                 }
@@ -2090,7 +2191,7 @@ impl Acc {
         let foreign = self.foreign;
         let routes = &mut self.groups[group_index("shield_routes").expect("shield group")];
         routes.remove("!complete_v1");
-        let mut joined = routes.remove("!pending").unwrap_or_default();
+        let mut joined = routes.remove(PENDING_ROUTES).unwrap_or_default();
         if let Some(mut join) = self.shield_join.take() {
             if sources > 0
                 && !foreign
@@ -2610,8 +2711,13 @@ pub(super) trait Fold: Sized {
         false
     }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String>;
-    fn fold_weighted(&mut self, bytes: Vec<u8>, _weight: u64) -> Result<(), String> {
-        self.fold_source(bytes)
+    /// The empty state of a tree-fold node whose sources follow others of its hour.
+    fn fresh_after(unit: Unit) -> Self {
+        Self::fresh(unit)
+    }
+    /// Merges the packed partial of the sources after this state's, for [`Self::supports_tree_fold`].
+    fn absorb_packed(&mut self, _objects: Vec<Vec<u8>>) -> Result<(), String> {
+        Err("partial_unreadable".into())
     }
     fn prune_state(&mut self);
     /// A raw partial, starting with [`PARTIAL_MAGIC`].
@@ -2627,9 +2733,6 @@ pub(super) trait Fold: Sized {
         Self::decode(&unpack_partial(&objects)?, unit)
     }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String>;
-    fn finish_sub(self, start: i64) -> Result<Vec<u8>, String> {
-        self.finish(start, Unit::Hour)
-    }
     /// What a partial's bytes mean; it names the partial (see [`partial_fp`]).
     fn layout() -> String;
 }
@@ -2644,8 +2747,15 @@ impl Fold for Acc {
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         self.fold(bytes, 1)
     }
-    fn fold_weighted(&mut self, bytes: Vec<u8>, weight: u64) -> Result<(), String> {
-        self.fold(bytes, weight)
+    fn fresh_after(unit: Unit) -> Self {
+        let mut acc = Acc::new(unit);
+        if let Some(join) = &mut acc.shield_join {
+            join.head = Some(JoinHead::new());
+        }
+        acc
+    }
+    fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
+        Acc::absorb_packed(self, objects)
     }
     fn prune_state(&mut self) {
         self.prune()
@@ -2667,9 +2777,6 @@ impl Fold for Acc {
     }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String> {
         self.write(start, Some(unit), unit.label())
-    }
-    fn finish_sub(self, start: i64) -> Result<Vec<u8>, String> {
-        self.write(start, Some(Unit::Hour), "sub")
     }
     fn layout() -> String {
         let mut layout = format!("request:v{PARTIAL_VERSION}");

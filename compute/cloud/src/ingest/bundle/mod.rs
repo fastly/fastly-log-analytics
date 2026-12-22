@@ -15,6 +15,10 @@
 //!   covers the fold's state layout ([`keys::partial_fp`]), so one from another layout is never
 //!   resumed; it goes with the other stale partials at the next write. One whose bytes do not
 //!   decode is deleted at once; one that cannot be read is reported and skipped.
+//! - tree nodes, for a closed request hour of [`keys::SUB_BUNDLE_MIN`] windows or more:
+//!   `partial=sub-L{level}-s{first}-c{n}-n{rows}-h{fp}.parquet` in the hour's window folder. Each
+//!   is such a partial over a run of `n` windows. Level 0 folds windows, a level above merges the
+//!   nodes of the one below, and the last merge writes the hour bundle and deletes the nodes.
 //!
 //! A day's hour and day bundles share one folder, so one LIST resolves a closed day and one
 //! retention dataset covers both.
@@ -28,8 +32,10 @@
 //! one at a time in name order and the state is cut after each fold to `summary::TOP_K` values per
 //! field (sketches for the top `summary::IP_TOP_K`, only for `summary::IP_SKETCH_FIELDS`; older
 //! sources' other sketches are dropped), `SESSION_K` sessions and `DIM_K` values per
-//! dim, so a build resumed from a partial gives the same bytes as one that never stopped. The
-//! bundle keeps the top [`HOUR_TOP_K`]/[`DAY_TOP_K`] values per field by `(count desc, value
+//! dim, so a build resumed from a partial gives the same bytes as one that never stopped. A tree
+//! node keeps the same candidates and cuts them at each merge. Past those limits its counts can
+//! differ from one long fold's, and lose less: a value is cut a few times, not once per window.
+//! The bundle keeps the top [`HOUR_TOP_K`]/[`DAY_TOP_K`] values per field by `(count desc, value
 //! asc)`; `field_totals.truncated` marks any field that lost values.
 //!
 //! v3 groups (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`, `origin`,

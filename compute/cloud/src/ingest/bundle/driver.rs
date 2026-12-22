@@ -5,9 +5,9 @@ use super::{
         Unit, CLOSE_SLACK_S, CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS,
         DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
         FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
-        LOOKBACK_DAYS, MAX_SOURCES, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN, RETIRE_GRACE_S,
-        REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE, STATE_KEY, SUB_BUNDLE_MIN,
-        SUB_CHUNK, TABLE, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
+        LOOKBACK_DAYS, MAX_SOURCES, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN,
+        RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE, STATE_KEY,
+        SUB_BUNDLE_MIN, SUB_CHUNK, TABLE, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
         WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
@@ -119,8 +119,8 @@ pub(super) struct Ctx<'s, 'a, R: Runtime> {
     pub(super) vcpu_seen: u64,
 }
 
-/// A partial's state and object count, `Err` when it cannot be read, `None` when out of calls.
-type Resume<A> = Option<Result<(A, usize), String>>;
+/// What was read of a partial, `Err` when it cannot be read, `None` when out of calls.
+type Resume<T> = Option<Result<T, String>>;
 
 /// An open hour's build: its state, how many windows its current snapshot covers and the end
 /// (seconds) up to which its windows are settled.
@@ -315,6 +315,31 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         reason.is_some()
     }
 
+    /// [`Ctx::stop`] for a tree-fold node about to spend `fold_ms` more: its write is a packed
+    /// partial, small at level 0 and up to a whole hour's state above.
+    fn node_stop(&mut self, level: u8, fold_ms: u64) -> bool {
+        let runtime = self.store.runtime;
+        self.vcpu_seen = runtime.vcpu_ms();
+        let limit = if level == 0 {
+            NODE_VCPU_STOP_MS
+        } else {
+            WRITE_VCPU_STOP_MS
+        };
+        let reason = if runtime.admin_elapsed(self.store.started) >= WALL_STOP {
+            Some("wall_time")
+        } else if self.vcpu_seen + fold_ms >= limit {
+            Some("vcpu")
+        } else if self.memory_stop() {
+            Some("heap")
+        } else {
+            None
+        };
+        if reason.is_some() {
+            self.report.stopped = reason;
+        }
+        reason.is_some()
+    }
+
     fn write_stop(&self) -> bool {
         let runtime = self.store.runtime;
         runtime.admin_elapsed(self.store.started) >= WALL_STOP
@@ -425,10 +450,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         Ok(self.present.get(&day))
     }
 
-    /// Balanced tree-fold for closed request hours with `>= SUB_BUNDLE_MIN` windows: folds up to
-    /// `SUB_CHUNK` contiguous sources per fresh `partial=sub-L{level}-...` Parquet sub-bundle,
-    /// stopping early on vCPU/memory/call budgets so every pass stays under 1,000 ms and large
-    /// backlog hours never re-encode a multi-MiB partial every 1–2 files.
+    /// Balanced tree-fold for closed request hours with `>= SUB_BUNDLE_MIN` windows: each pass
+    /// folds up to `SUB_CHUNK` contiguous windows, or the nodes a level below, into one
+    /// `partial=sub-L{level}-...` node, stopping early on vCPU, memory or calls. A node is a
+    /// packed partial, so it holds every candidate and a merge loses no more than one fold would.
     #[allow(clippy::too_many_arguments)]
     fn build_tree<A: Fold>(
         &mut self,
@@ -505,89 +530,101 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 continue;
             }
             let tail = &nodes[pos..];
+            let start = tail[0].0;
             let can_finish = pos == 0 && tail.len() <= SUB_CHUNK;
-            let mut acc = A::fresh(Unit::Hour);
+            let mut acc = if start == 0 {
+                A::fresh(Unit::Hour)
+            } else {
+                A::fresh_after(Unit::Hour)
+            };
             let mut folded_nodes = 0usize;
             let mut folded_count = 0usize;
             let mut folded_rows = 0u64;
             let mut fold_ms = 0u64;
             let mut fold_from = None;
-            let write_reserve = if can_finish { 3 } else { 2 };
+            // The writes: a bundle and its cleanup, or a node, which above level 0 may be two
+            // objects; and as many reads for one more node.
+            let write_reserve = if can_finish || level > 0 { 3 } else { 2 };
+            let node_calls = if level > 0 { 2 } else { 1 };
             while folded_nodes < tail.len() && folded_nodes < SUB_CHUNK {
                 if folded_nodes > 0 {
                     if let Some(from) = fold_from {
                         fold_ms = self.vcpu_seen.saturating_sub(from);
                     }
-                    // Never stop after 1 node at level > 0 if another node remains — writing a
-                    // 1-node copy to L{level+1} creates an infinite copy loop.
-                    let min_two = level > 0 && tail.len() >= 2 && folded_nodes == 1;
-                    let over_vcpu = if min_two {
-                        self.vcpu_seen >= FINAL_FOLD_VCPU_STOP_MS + 50
-                    } else {
-                        self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS
-                    };
-                    let over_mem = if min_two {
-                        self.store
-                            .runtime
-                            .linear_memory_high_water_bytes()
-                            .is_some_and(|b| b >= 104 * 1024 * 1024)
-                    } else {
-                        self.memory_stop()
-                    };
-                    if self.stop() || over_mem || over_vcpu || !self.room(write_reserve + 1) {
-                        if over_mem && self.report.stopped.is_none() {
-                            self.report.stopped = Some("heap");
-                        }
+                    // Above level 0 one node alone is only copied up a level, forever, so a merge
+                    // that has started always takes a second.
+                    let pairing = level > 0 && folded_nodes == 1;
+                    if (self.node_stop(level, fold_ms) && !pairing)
+                        || !self.room(write_reserve + node_calls)
+                    {
                         break;
                     }
-                } else if wrote_any
+                } else if (wrote_any
                     && (self.stop()
-                        || self.memory_stop()
                         || self.vcpu_seen >= WRITE_VCPU_STOP_MS
-                        || !self.room(write_reserve + 4))
+                        || !self.room(write_reserve + 4)))
+                    // A merge holds up to a whole hour's state: leave it a fresh execution.
+                    || ((wrote_any || level > 0) && self.memory_stop())
+                    || !self.room(write_reserve + node_calls)
                 {
                     self.report.more_pending = true;
                     return Ok(Step::Pending);
-                } else if !self.room(write_reserve + 1) {
-                    return Ok(Step::Pending);
-                }
-                if self.vcpu_seen + fold_ms >= WRITE_VCPU_STOP_MS {
-                    if folded_nodes == 0 {
-                        if self.report.stopped.is_none() {
-                            self.report.stopped = Some("vcpu");
-                        }
-                        self.report.more_pending = true;
-                        return Ok(Step::Pending);
-                    }
-                    break;
                 }
                 fold_from = Some(self.vcpu_seen);
                 let (_, c, rows, ref key) = tail[folded_nodes];
                 let source = file_name(key);
-                let Some(bytes) = self
-                    .store
-                    .get(self.cdn_key, key, CDN_READ_LIMIT)
-                    .map_err(|e| format!("{e}:{source}"))?
-                else {
-                    self.report
-                        .errors
-                        .push(format!("summary_vanished:{source}"));
-                    self.report.more_pending = true;
-                    return Ok(Step::Pending);
-                };
-                acc.fold_weighted(bytes, c as u64)
-                    .map_err(|e| format!("{e}:{source}"))?;
+                if level == 0 {
+                    let Some(bytes) = self
+                        .store
+                        .get(self.cdn_key, key, CDN_READ_LIMIT)
+                        .map_err(|e| format!("{e}:{source}"))?
+                    else {
+                        self.report
+                            .errors
+                            .push(format!("summary_vanished:{source}"));
+                        self.report.more_pending = true;
+                        return Ok(Step::Pending);
+                    };
+                    acc.fold_source(bytes)
+                        .map_err(|e| format!("{e}:{source}"))?;
+                } else {
+                    let Some(objects) = self.partial_objects(key, false)? else {
+                        self.report.more_pending = true;
+                        return Ok(Step::Pending);
+                    };
+                    if let Err(error) = objects.and_then(|objects| acc.absorb_packed(objects)) {
+                        // A node that cannot be read never will be: delete it, so the next pass
+                        // folds its sources again.
+                        self.report.errors.push(format!("{error}:{source}"));
+                        self.report.discarded += 1;
+                        self.report.more_pending = true;
+                        let parts = format!("{}-p", key.trim_end_matches(".parquet"));
+                        let gone: Vec<String> = all_sub_keys
+                            .into_iter()
+                            .filter(|k| k == key || k.starts_with(&parts))
+                            .collect();
+                        if self.room(1) {
+                            self.delete_stale(&gone);
+                        }
+                        return Ok(Step::Pending);
+                    }
+                }
                 acc.prune_state();
                 folded_nodes += 1;
                 folded_count += c;
                 folded_rows = folded_rows.saturating_add(rows);
                 self.report.sources += 1;
             }
-            if folded_nodes == 0 {
+            // Out of calls before a second node: a fresh execution has room for the pair.
+            if level > 0 && folded_nodes == 1 && tail.len() >= 2 {
+                self.report.stopped.get_or_insert("call_budget");
                 self.report.more_pending = true;
                 return Ok(Step::Pending);
             }
-            if can_finish && folded_nodes == tail.len() {
+            // The Parquet write costs several nodes' worth of vCPU and memory. Without room for
+            // it, one node covering the hour is saved and the next execution only writes that.
+            let whole = can_finish && folded_nodes == tail.len();
+            if whole && (folded_nodes == 1 || !(self.write_stop() || self.final_memory_stop())) {
                 let body = acc.finish(start_s, Unit::Hour)?;
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {
@@ -611,27 +648,22 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 }
                 let stale: Vec<String> = all_sub_keys.into_iter().collect();
                 if !stale.is_empty() && self.room(1) {
-                    match self.store.delete_objects(&stale) {
-                        Ok(result) => self.report.deleted += result.deleted.len() as u64,
-                        Err(error) => self.report.errors.push(error),
-                    }
+                    self.delete_stale(&stale);
                 }
                 self.report.rows += folded_rows;
                 return Ok(Step::Done);
             }
-            let start = tail[0].0;
-            if level > 0 && folded_nodes == 1 && tail.len() >= 2 {
-                if self.report.stopped.is_none() {
-                    self.report.stopped = Some("vcpu");
-                }
+            let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT)?;
+            if !self.room(objects.len() as u32) {
                 self.report.more_pending = true;
                 return Ok(Step::Pending);
             }
-            let body = acc.finish_sub(start_s)?;
             let fp = partial_fp(layout, names[start..start + folded_count].iter().copied());
             let key = sub_bundle_key(folder, level, start, folded_count, folded_rows, fp);
-            self.report.bytes_written += body.len() as u64;
-            self.store.put(&key, body)?;
+            self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
+            all_sub_keys.extend(self.put_parts(&key, &mut objects)?);
+            self.store
+                .put(&key, objects.pop().ok_or("bundle_body_missing")?)?;
             all_sub_keys.insert(key.clone());
             self.report.partials += 1;
             wrote_any = true;
@@ -787,10 +819,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     partials = kept;
                     self.report.discarded += 1;
                     if self.room(1) {
-                        match self.store.delete_objects(&gone) {
-                            Ok(result) => self.report.deleted += result.deleted.len() as u64,
-                            Err(error) => self.report.errors.push(error),
-                        }
+                        self.delete_stale(&gone);
                     } else {
                         partials.extend(gone);
                     }
@@ -938,10 +967,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         };
         if let Some(key) = key {
             self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
-            // Continuation objects go first, so a head never names a part that was not written.
-            for (i, part) in objects.drain(1..).enumerate() {
-                self.store.put(&part_key(&key, i + 1), part)?;
-            }
+            self.put_parts(&key, &mut objects)?;
             let body = objects.pop().ok_or("bundle_body_missing")?;
             if is_final {
                 if let Some(mut coverage) = job.coverage {
@@ -972,10 +998,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 .filter(|p| *p != key && !p.starts_with(&parts))
                 .collect();
             if !stale.is_empty() && self.room(1) {
-                match self.store.delete_objects(&stale) {
-                    Ok(result) => self.report.deleted += result.deleted.len() as u64,
-                    Err(error) => self.report.errors.push(error),
-                }
+                self.delete_stale(&stale);
             }
         }
         if is_final {
@@ -1066,7 +1089,26 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         key: &str,
         unit: Unit,
         prior_work: bool,
-    ) -> Result<Resume<A>, String> {
+    ) -> Result<Resume<(A, usize)>, String> {
+        let Some(objects) = self.partial_objects(key, prior_work)? else {
+            return Ok(None);
+        };
+        Ok(Some(objects.and_then(|objects| {
+            let parts = objects.len();
+            if objects[0].starts_with(PARTIAL_MAGIC) {
+                A::decode(&objects[0], unit).map(|acc| (acc, parts))
+            } else {
+                A::decode_packed(objects, unit).map(|acc| (acc, parts))
+            }
+        })))
+    }
+
+    /// The objects of the partial at `key`, head first, with [`Ctx::read_partial`]'s outcomes.
+    fn partial_objects(
+        &mut self,
+        key: &str,
+        prior_work: bool,
+    ) -> Result<Resume<Vec<Vec<u8>>>, String> {
         let get = |key: &str| match self.store.get(self.cdn_key, key, CDN_READ_LIMIT) {
             Ok(Some(bytes)) => Ok(Ok(bytes)),
             Ok(None) => Ok(Err("partial_vanished".to_owned())),
@@ -1077,41 +1119,50 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             Ok(head) => head,
             Err(error) => return Ok(Some(Err(error))),
         };
-        let parts = packed_parts(&head).unwrap_or(1);
-        let objects = if head.starts_with(PARTIAL_MAGIC) {
-            if prior_work && self.memory_stop() {
-                drop(head);
-                if self.report.stopped.is_none() {
-                    self.report.stopped = Some("heap");
-                }
-                return Ok(None);
-            }
-            return Ok(Some(A::decode(&head, unit).map(|acc| (acc, 1))));
-        } else if packed_parts(&head).is_some() {
-            let mut objects = vec![head];
-            for i in 1..parts {
-                if !self.room(3) {
-                    return Ok(None);
-                }
-                match get(&part_key(key, i))? {
-                    Ok(part) => objects.push(part),
-                    Err(error) => return Ok(Some(Err(error))),
-                }
-            }
-            if prior_work && self.memory_stop() {
-                drop(objects);
-                if self.report.stopped.is_none() {
-                    self.report.stopped = Some("heap");
-                }
-                return Ok(None);
-            }
-            objects
+        let parts = if head.starts_with(PARTIAL_MAGIC) {
+            1
+        } else if let Some(parts) = packed_parts(&head) {
+            parts
         } else {
             return Ok(Some(Err("partial_unreadable".into())));
         };
-        Ok(Some(
-            A::decode_packed(objects, unit).map(|acc| (acc, parts)),
-        ))
+        let mut objects = vec![head];
+        for i in 1..parts {
+            if !self.room(3) {
+                return Ok(None);
+            }
+            match get(&part_key(key, i))? {
+                Ok(part) => objects.push(part),
+                Err(error) => return Ok(Some(Err(error))),
+            }
+        }
+        if prior_work && self.memory_stop() {
+            drop(objects);
+            if self.report.stopped.is_none() {
+                self.report.stopped = Some("heap");
+            }
+            return Ok(None);
+        }
+        Ok(Some(Ok(objects)))
+    }
+
+    fn delete_stale(&mut self, keys: &[String]) {
+        match self.store.delete_objects(keys) {
+            Ok(result) => self.report.deleted += result.deleted.len() as u64,
+            Err(error) => self.report.errors.push(error),
+        }
+    }
+
+    /// Writes a packed partial's continuation objects, before its head so that never names a part
+    /// that was not written, and returns their keys.
+    fn put_parts(&mut self, key: &str, objects: &mut Vec<Vec<u8>>) -> Result<Vec<String>, String> {
+        let mut keys = Vec::new();
+        for (i, part) in objects.drain(1..).enumerate() {
+            let key = part_key(key, i + 1);
+            self.store.put(&key, part)?;
+            keys.push(key);
+        }
+        Ok(keys)
     }
 
     fn retire(&self, state: &mut State, old: Option<String>, new: Option<&str>) {
