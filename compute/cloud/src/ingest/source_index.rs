@@ -41,6 +41,9 @@ impl std::fmt::Display for SourceIndexError {
 impl std::error::Error for SourceIndexError {}
 
 const LIMIT: usize = 512 * 1024;
+const INLINE_LEAF_MAX_BYTES: usize = 4_096;
+const INLINE_HOUR_MAX_BYTES: usize = 16_384;
+const INLINE_DAY_MAX_BYTES: usize = 20_480;
 const PREPARING: &str = "ingest:source_index_preparing";
 const GROUPS_PER_STEP: usize = 24;
 const FIELD: &str = "raw_sources";
@@ -310,27 +313,195 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
     http::Response::json(200, &reply)
 }
 
-type Directory = BTreeMap<i64, String>;
+type Directory = BTreeMap<i64, HourNode>;
+type Days = BTreeMap<i64, DayNode>;
 type Hour = BTreeMap<i64, Vec<Page>>;
 
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum DayNode {
+    Key(String),
+    Inline(Directory),
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum HourNode {
+    Key(String),
+    Inline(Hour),
+}
+
+fn deserialize_key_or_i64_map<'de, D, V, T>(
+    deserializer: D,
+    on_key: fn(String) -> T,
+    on_map: fn(BTreeMap<i64, V>) -> T,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct KeyOrMap<V, T>(
+        std::marker::PhantomData<V>,
+        fn(String) -> T,
+        fn(BTreeMap<i64, V>) -> T,
+    );
+
+    impl<'de, V, T> serde::de::Visitor<'de> for KeyOrMap<V, T>
+    where
+        V: Deserialize<'de>,
+    {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a receipt key string or an integer-keyed map")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok((self.1)(value.to_owned()))
+        }
+
+        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok((self.1)(value))
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, V>()? {
+                let parsed = k.parse::<i64>().map_err(serde::de::Error::custom)?;
+                out.insert(parsed, v);
+            }
+            Ok((self.2)(out))
+        }
+    }
+
+    deserializer.deserialize_any(KeyOrMap(std::marker::PhantomData, on_key, on_map))
+}
+
+impl<'de> Deserialize<'de> for DayNode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_key_or_i64_map(deserializer, Self::Key, Self::Inline)
+    }
+}
+
+impl<'de> Deserialize<'de> for HourNode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_key_or_i64_map(deserializer, Self::Key, Self::Inline)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-struct Page {
+#[serde(deny_unknown_fields)]
+struct PageKey {
     through: String,
     key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageInline {
+    through: String,
+    keys: BTreeSet<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Page {
+    Key(PageKey),
+    Inline(PageInline),
+}
+
+impl Page {
+    fn through(&self) -> &str {
+        match self {
+            Self::Key(p) => &p.through,
+            Self::Inline(p) => &p.through,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 struct Preparing {
     identity: String,
-    days: Directory,
+    days: Days,
     done: usize,
 }
 
-fn roots(root: &Value) -> Result<Directory, String> {
+fn roots(root: &Value) -> Result<Days, String> {
     if root[FIELD].is_null() {
-        return Ok(Directory::new());
+        return Ok(Days::new());
     }
     Deserialize::deserialize(&root[FIELD]).map_err(|_| "source_index_invalid".into())
+}
+
+pub(crate) fn validate_raw_sources(
+    value: &Value,
+    scope_prefix: &str,
+    source_prefix: &str,
+    safe_source: impl Fn(&str, &str) -> bool,
+) -> Result<(), String> {
+    let days: Days =
+        Deserialize::deserialize(value).map_err(|_| "source_index_invalid".to_owned())?;
+    let raw = format!("{scope_prefix}raw/request/");
+    let validate_page = |page: &Page| -> Result<(), String> {
+        match page {
+            Page::Key(PageKey { through, key }) => {
+                if !(safe_source(key, source_prefix)
+                    && through.starts_with(&raw)
+                    && super::retention::safe_key(through, scope_prefix))
+                {
+                    return Err("source_index_invalid".into());
+                }
+            }
+            Page::Inline(PageInline { through, keys }) => {
+                if keys.is_empty()
+                    || keys.last().map(String::as_str) != Some(through.as_str())
+                    || !keys.iter().all(|k| {
+                        k.starts_with(&raw)
+                            && super::is_raw_key(k)
+                            && super::retention::safe_key(k, scope_prefix)
+                    })
+                {
+                    return Err("source_index_invalid".into());
+                }
+            }
+        }
+        Ok(())
+    };
+    let validate_hour = |node: &HourNode| -> Result<(), String> {
+        match node {
+            HourNode::Key(key) => {
+                if !safe_source(key, source_prefix) {
+                    return Err("source_index_invalid".into());
+                }
+            }
+            HourNode::Inline(minutes) => {
+                for pages in minutes.values() {
+                    for page in pages {
+                        validate_page(page)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    for node in days.values() {
+        match node {
+            DayNode::Key(key) => {
+                if !safe_source(key, source_prefix) {
+                    return Err("source_index_invalid".into());
+                }
+            }
+            DayNode::Inline(dir) => {
+                for hour in dir.values() {
+                    validate_hour(hour)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn source_cache_key(service: &crate::admin::Service, key: &str) -> String {
@@ -395,22 +566,7 @@ fn read_cached<T: DeserializeOwned, R: Runtime>(
     read_object(store, key, true)
 }
 
-fn optional<T: DeserializeOwned + Default, R: Runtime>(
-    store: &Store<'_, R>,
-    key: Option<&String>,
-) -> Result<T, String> {
-    key.map_or_else(|| Ok(T::default()), |key| read(store, key))
-}
-
-fn optional_cached<T: DeserializeOwned + Default, R: Runtime>(
-    store: &Store<'_, R>,
-    key: Option<&String>,
-) -> Result<T, String> {
-    key.map_or_else(|| Ok(T::default()), |key| read_cached(store, key))
-}
-
-fn put<T: Serialize, R: Runtime>(store: &Store<'_, R>, value: &T) -> Result<String, String> {
-    let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+fn put_json_bytes<R: Runtime>(store: &Store<'_, R>, body: Vec<u8>) -> Result<String, String> {
     if body.len() > LIMIT {
         return Err("source_index_capacity".into());
     }
@@ -418,6 +574,150 @@ fn put<T: Serialize, R: Runtime>(store: &Store<'_, R>, value: &T) -> Result<Stri
     let key = format!("{}processed/_sources/{digest}.json", scope(store.service));
     store.put_verified(&key, body)?;
     Ok(key)
+}
+
+fn put<T: Serialize, R: Runtime>(store: &Store<'_, R>, value: &T) -> Result<String, String> {
+    let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    put_json_bytes(store, body)
+}
+
+fn resolve_day<R: Runtime>(
+    store: &Store<'_, R>,
+    node: Option<&DayNode>,
+    use_cache: bool,
+) -> Result<Directory, String> {
+    match node {
+        None => Ok(Directory::new()),
+        Some(DayNode::Inline(dir)) => Ok(dir.clone()),
+        Some(DayNode::Key(key)) => read_object(store, key, use_cache),
+    }
+}
+
+fn resolve_hour<R: Runtime>(
+    store: &Store<'_, R>,
+    node: Option<&HourNode>,
+    use_cache: bool,
+) -> Result<Hour, String> {
+    match node {
+        None => Ok(Hour::new()),
+        Some(HourNode::Inline(hour)) => Ok(hour.clone()),
+        Some(HourNode::Key(key)) => read_object(store, key, use_cache),
+    }
+}
+
+fn store_page<R: Runtime>(store: &Store<'_, R>, entries: BTreeSet<String>) -> Result<Page, String> {
+    let through = entries.last().cloned().ok_or("source_index_capacity")?;
+    let body = serde_json::to_vec(&entries).map_err(|e| e.to_string())?;
+    if body.len() <= INLINE_LEAF_MAX_BYTES {
+        Ok(Page::Inline(PageInline {
+            through,
+            keys: entries,
+        }))
+    } else {
+        Ok(Page::Key(PageKey {
+            through,
+            key: put_json_bytes(store, body)?,
+        }))
+    }
+}
+
+fn seal_hour<R: Runtime>(store: &Store<'_, R>, mut hour: Hour) -> Result<String, String> {
+    let mut body = serde_json::to_vec(&hour).map_err(|e| e.to_string())?;
+    while body.len() > LIMIT {
+        let largest = hour
+            .iter()
+            .flat_map(|(minute, pages)| {
+                pages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, page)| match page {
+                        Page::Inline(PageInline { keys, .. }) => {
+                            let est: usize = keys.iter().map(|k| k.len() + 3).sum();
+                            Some((est, *minute, idx))
+                        }
+                        Page::Key(_) => None,
+                    })
+            })
+            .max_by_key(|(est, _, _)| *est);
+        let Some((_, minute, idx)) = largest else {
+            return Err("source_index_capacity".into());
+        };
+        let slot = &mut hour.get_mut(&minute).unwrap()[idx];
+        let Page::Inline(PageInline { through, keys }) = slot else {
+            unreachable!()
+        };
+        let key = put(store, keys)?;
+        *slot = Page::Key(PageKey {
+            through: through.clone(),
+            key,
+        });
+        body = serde_json::to_vec(&hour).map_err(|e| e.to_string())?;
+    }
+    put_json_bytes(store, body)
+}
+
+fn store_hour<R: Runtime>(
+    store: &Store<'_, R>,
+    hour: Hour,
+    allow_inline: bool,
+) -> Result<HourNode, String> {
+    if allow_inline {
+        let body = serde_json::to_vec(&hour).map_err(|e| e.to_string())?;
+        if body.len() <= INLINE_HOUR_MAX_BYTES {
+            return Ok(HourNode::Inline(hour));
+        }
+        if body.len() <= LIMIT {
+            return Ok(HourNode::Key(put_json_bytes(store, body)?));
+        }
+    }
+    Ok(HourNode::Key(seal_hour(store, hour)?))
+}
+
+fn seal_inline_hours<R: Runtime>(
+    store: &Store<'_, R>,
+    dir: &mut Directory,
+    keep_hour: Option<i64>,
+) -> Result<(), String> {
+    let to_seal: Vec<i64> = dir
+        .iter()
+        .filter(|(hour, node)| Some(**hour) != keep_hour && matches!(node, HourNode::Inline(_)))
+        .map(|(hour, _)| *hour)
+        .collect();
+    for hour in to_seal {
+        if let Some(HourNode::Inline(index)) = dir.remove(&hour) {
+            dir.insert(hour, HourNode::Key(seal_hour(store, index)?));
+        }
+    }
+    Ok(())
+}
+
+fn store_day<R: Runtime>(
+    store: &Store<'_, R>,
+    mut dir: Directory,
+    keep_hour: Option<i64>,
+    allow_inline: bool,
+) -> Result<DayNode, String> {
+    seal_inline_hours(store, &mut dir, allow_inline.then_some(keep_hour).flatten())?;
+    if allow_inline {
+        let body = serde_json::to_vec(&dir).map_err(|e| e.to_string())?;
+        if body.len() <= INLINE_DAY_MAX_BYTES {
+            return Ok(DayNode::Inline(dir));
+        }
+        if let Some(hour) = keep_hour {
+            if matches!(dir.get(&hour), Some(HourNode::Inline(_))) {
+                if let Some(HourNode::Inline(index)) = dir.remove(&hour) {
+                    dir.insert(hour, HourNode::Key(seal_hour(store, index)?));
+                }
+                let body = serde_json::to_vec(&dir).map_err(|e| e.to_string())?;
+                if body.len() <= INLINE_DAY_MAX_BYTES {
+                    return Ok(DayNode::Inline(dir));
+                }
+                return Ok(DayNode::Key(put_json_bytes(store, body)?));
+            }
+        }
+        return Ok(DayNode::Key(put_json_bytes(store, body)?));
+    }
+    Ok(DayNode::Key(put(store, &dir)?))
 }
 
 fn partition(key: &str, prefix: &str) -> Option<(i64, i64, i64)> {
@@ -458,21 +758,27 @@ pub fn covered<R: Runtime>(
             break;
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = day_cache.entry(day) {
-            entry.insert(optional_cached(store, days.get(&day))?);
+            entry.insert(resolve_day(store, days.get(&day), true)?);
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = hour_cache.entry(hour) {
-            entry.insert(optional_cached(store, day_cache[&day].get(&hour))?);
+            entry.insert(resolve_hour(store, day_cache[&day].get(&hour), true)?);
         }
         if let Some(pages) = hour_cache[&hour].get(&minute) {
-            if let Some(page) = pages.iter().find(|page| key <= &page.through) {
-                if !leaves.contains_key(&page.key) {
-                    // Bound retained decoded pages as well as network calls.
-                    if leaves.len() == 4 {
-                        break;
+            if let Some(page) = pages.iter().find(|page| key.as_str() <= page.through()) {
+                let hit = match page {
+                    Page::Inline(PageInline { keys, .. }) => keys.contains(key),
+                    Page::Key(PageKey { key: page_key, .. }) => {
+                        if !leaves.contains_key(page_key) {
+                            // Bound retained decoded pages as well as network calls.
+                            if leaves.len() == 4 {
+                                break;
+                            }
+                            leaves.insert(page_key.clone(), read_cached(store, page_key)?);
+                        }
+                        leaves[page_key].contains(key)
                     }
-                    leaves.insert(page.key.clone(), read_cached(store, &page.key)?);
-                }
-                if leaves[&page.key].contains(key) {
+                };
+                if hit {
                     known.insert(key.clone());
                 }
             }
@@ -537,22 +843,48 @@ fn prepare<R: Runtime>(
         let new_day = !day_cache.contains_key(&day);
         let new_hour = !hour_cache.contains_key(&hour);
         let reads = if new_day {
-            if work.days.contains_key(&day) {
-                3
-            } else {
-                0
+            match work.days.get(&day) {
+                Some(DayNode::Key(_)) => 3,
+                Some(DayNode::Inline(dir)) => match dir.get(&hour) {
+                    Some(HourNode::Key(_)) => 2,
+                    Some(HourNode::Inline(h)) => u32::from(
+                        h.get(&minute)
+                            .is_some_and(|ps| ps.iter().any(|p| matches!(p, Page::Key(_)))),
+                    ),
+                    None => 0,
+                },
+                None => 0,
             }
         } else if new_hour {
-            if day_cache[&day].contains_key(&hour) {
-                2
-            } else {
-                0
+            match day_cache[&day].get(&hour) {
+                Some(HourNode::Key(_)) => 2,
+                Some(HourNode::Inline(h)) => u32::from(
+                    h.get(&minute)
+                        .is_some_and(|ps| ps.iter().any(|p| matches!(p, Page::Key(_)))),
+                ),
+                None => 0,
             }
         } else {
-            u32::from(hour_cache[&hour].contains_key(&minute))
+            u32::from(
+                hour_cache[&hour]
+                    .get(&minute)
+                    .is_some_and(|ps| ps.iter().any(|p| matches!(p, Page::Key(_)))),
+            )
         };
-        let flush =
-            day_cache.len() + hour_cache.len() + usize::from(new_day) + usize::from(new_hour);
+        let extra_seal = usize::from(
+            work.days
+                .iter()
+                .any(|(d, node)| *d != day && matches!(node, DayNode::Inline(_))),
+        ) * 2
+            + usize::from(day_cache.get(&day).is_some_and(|dir| {
+                dir.iter()
+                    .any(|(h, node)| *h != hour && matches!(node, HourNode::Inline(_)))
+            }));
+        let flush = day_cache.len()
+            + hour_cache.len()
+            + usize::from(new_day)
+            + usize::from(new_hour)
+            + extra_seal;
         if groups == GROUPS_PER_STEP
             || (new_day && day_cache.len() == 2)
             || (new_hour && hour_cache.len() == 2)
@@ -565,10 +897,13 @@ fn prepare<R: Runtime>(
             break;
         }
         if new_day {
-            day_cache.insert(day, optional(store, work.days.get(&day))?);
+            day_cache.insert(day, resolve_day(store, work.days.get(&day), false)?);
         }
         if new_hour {
-            hour_cache.insert(hour, optional(store, day_cache[&day].get(&hour))?);
+            hour_cache.insert(
+                hour,
+                resolve_hour(store, day_cache[&day].get(&hour), false)?,
+            );
         }
         let pages = hour_cache
             .get_mut(&hour)
@@ -577,16 +912,20 @@ fn prepare<R: Runtime>(
             .or_default();
         let at = pages
             .iter()
-            .position(|page| key <= &page.through)
+            .position(|page| key.as_str() <= page.through())
             .unwrap_or_else(|| pages.len().saturating_sub(1));
-        let mut entries: BTreeSet<String> = optional(store, pages.get(at).map(|page| &page.key))?;
+        let mut entries: BTreeSet<String> = match pages.get(at) {
+            Some(Page::Inline(PageInline { keys, .. })) => keys.clone(),
+            Some(Page::Key(PageKey { key: page_key, .. })) => read(store, page_key)?,
+            None => BTreeSet::new(),
+        };
         let end = keys[work.done..]
             .iter()
             .take_while(|candidate| {
                 partition(candidate, &prefix) == Some((day, hour, minute))
                     && (pages.is_empty()
                         || at + 1 == pages.len()
-                        || *candidate <= &pages[at].through)
+                        || candidate.as_str() <= pages[at].through())
             })
             .count()
             + work.done;
@@ -602,16 +941,21 @@ fn prepare<R: Runtime>(
                 .ok_or("source_index_capacity")?;
             let second = first.split_off(&middle);
             for entries in [first, second] {
-                replacement.push(Page {
-                    through: entries.last().cloned().ok_or("source_index_capacity")?,
-                    key: put(store, &entries)?,
-                });
+                replacement.push(store_page(store, entries)?);
             }
         } else {
-            replacement.push(Page {
-                through: entries.last().cloned().ok_or("source_index_capacity")?,
-                key: put(store, &entries)?,
-            });
+            let through = entries.last().cloned().ok_or("source_index_capacity")?;
+            if bytes.len() <= INLINE_LEAF_MAX_BYTES {
+                replacement.push(Page::Inline(PageInline {
+                    through,
+                    keys: entries,
+                }));
+            } else {
+                replacement.push(Page::Key(PageKey {
+                    through,
+                    key: put_json_bytes(store, bytes)?,
+                }));
+            }
         }
         if pages.is_empty() {
             pages.extend(replacement);
@@ -621,15 +965,42 @@ fn prepare<R: Runtime>(
         work.done = end;
         groups += 1;
     }
+    let latest_day = work.days.keys().chain(day_cache.keys()).copied().max();
+    let latest_hour = latest_day.and_then(|day| {
+        day_cache
+            .get(&day)
+            .into_iter()
+            .flat_map(|dir| dir.keys().copied())
+            .chain(
+                hour_cache
+                    .keys()
+                    .copied()
+                    .filter(|hour| hour - hour.rem_euclid(86_400) == day),
+            )
+            .max()
+    });
     for (hour, index) in hour_cache {
         let day = hour - hour.rem_euclid(86_400);
-        day_cache
-            .get_mut(&day)
-            .unwrap()
-            .insert(hour, put(store, &index)?);
+        let allow_inline = Some(day) == latest_day && Some(hour) == latest_hour;
+        let node = store_hour(store, index, allow_inline)?;
+        day_cache.get_mut(&day).unwrap().insert(hour, node);
     }
     for (day, index) in day_cache {
-        work.days.insert(day, put(store, &index)?);
+        let allow_inline = Some(day) == latest_day;
+        let node = store_day(store, index, latest_hour, allow_inline)?;
+        work.days.insert(day, node);
+    }
+    let stale_inline_days: Vec<i64> = work
+        .days
+        .iter()
+        .filter(|(day, node)| Some(**day) != latest_day && matches!(node, DayNode::Inline(_)))
+        .map(|(day, _)| *day)
+        .collect();
+    for day in stale_inline_days {
+        if let Some(DayNode::Inline(dir)) = work.days.remove(&day) {
+            let node = store_day(store, dir, None, false)?;
+            work.days.insert(day, node);
+        }
     }
     if work.done < keys.len() {
         let encoded = serde_json::to_value(&work).map_err(|e| e.to_string())?;
@@ -847,6 +1218,7 @@ mod tests {
             cache: RefCell<BTreeMap<String, CacheEntry>>,
             get_keys: RefCell<Vec<String>>,
             cas_calls: RefCell<Vec<(String, Option<String>)>>,
+            fos_puts: Cell<u32>,
             fos_gets: Cell<u32>,
             cache_lookups: Cell<u32>,
             cache_puts: Cell<u32>,
@@ -916,6 +1288,7 @@ mod tests {
             fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
                 let key = request.key.trim_start_matches('/');
                 if request.method == "PUT" {
+                    self.fos_puts.set(self.fos_puts.get() + 1);
                     self.objects
                         .borrow_mut()
                         .insert(key.to_owned(), request.body);
@@ -1009,7 +1382,7 @@ mod tests {
         let key_one =
             vec!["raw/request/year=2027/month=01/day=15/hour=08/minute=00/a.zst".to_owned()];
 
-        // 1. first_attempt=true 1-step commit skips PREPARING read and write.
+        // 1. first_attempt=true 1-step commit skips PREPARING read/write and keeps active day/hour/leaf inline (0 FOS PUTs).
         let rt = TestRt::default();
         let root = super::prepare(
             &make_store(&rt, &service),
@@ -1023,6 +1396,59 @@ mod tests {
         .unwrap();
         assert!(rt.get_keys.borrow().is_empty());
         assert!(rt.cas_calls.borrow().is_empty());
+        assert_eq!(rt.fos_puts.get(), 0);
+        assert_eq!(rt.fos_gets.get(), 0);
+
+        // Inline covered() does zero FOS GETs and zero Core Cache ops.
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 0);
+        assert_eq!(rt.cache_lookups.get(), 0);
+        assert_eq!(rt.cache_puts.get(), 0);
+
+        // Same-day hour rollover seals only the previous hour (1 PUT); new hour + day stay inline.
+        let key_h09 =
+            vec!["raw/request/year=2027/month=01/day=15/hour=09/minute=00/b.zst".to_owned()];
+        let root_h09 = super::prepare(
+            &make_store(&rt, &service),
+            &root,
+            "0123456789ac",
+            &key_h09,
+            2,
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rt.fos_puts.get(), 1);
+        assert_eq!(rt.fos_gets.get(), 0);
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root_h09, &key_h09, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_h09[0]));
+        assert_eq!(rt.fos_gets.get(), 0);
+
+        // Day rollover seals previous day's open hour + previous day (2 PUTs).
+        let key_d16 =
+            vec!["raw/request/year=2027/month=01/day=16/hour=00/minute=00/c.zst".to_owned()];
+        let root_d16 = super::prepare(
+            &make_store(&rt, &service),
+            &root_h09,
+            "0123456789ad",
+            &key_d16,
+            2,
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rt.fos_puts.get(), 3);
+        assert_eq!(rt.fos_gets.get(), 0);
+        let (known, checked) =
+            super::covered(&make_store(&rt, &service), &root_d16, &key_one, 2).unwrap();
+        assert_eq!(checked, 1);
+        assert!(known.contains(&key_one[0]));
+        assert_eq!(rt.fos_gets.get(), 2); // day + sealed hour (leaf remained inline inside hour)
 
         // 2. first_attempt=true paused commit (> GROUPS_PER_STEP) lazily reads PREPARING generation.
         let many_keys: Vec<String> = (0..=super::GROUPS_PER_STEP)
@@ -1075,31 +1501,68 @@ mod tests {
             vec![super::PREPARING.to_owned()]
         );
 
-        // 4. covered caches immutable objects, recovers from corrupt entries, and respects guards.
+        // 4. Oversized minute leaf + sealed day/hour spill to FOS; covered caches immutable objects,
+        // recovers from corrupt entries, and respects reset/budget guards.
+        let rt_spill = TestRt::default();
+        let big_keys: Vec<String> = (0..80)
+            .map(|i| {
+                format!("raw/request/year=2027/month=01/day=15/hour=08/minute=00/obj-{i:03}.zst")
+            })
+            .collect();
+        let root_big = super::prepare(
+            &make_store(&rt_spill, &service),
+            &json!({}),
+            "0123456789ae",
+            &big_keys,
+            2,
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        let root_sealed = super::prepare(
+            &make_store(&rt_spill, &service),
+            &root_big,
+            "0123456789af",
+            &key_d16,
+            2,
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rt_spill.fos_puts.get(), 3); // leaf + hour + day
+
+        let probe = &big_keys[..1];
         let (known, checked) =
-            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+            super::covered(&make_store(&rt_spill, &service), &root_sealed, probe, 2).unwrap();
         assert_eq!(checked, 1);
-        assert!(known.contains(&key_one[0]));
-        assert_eq!(rt.fos_gets.get(), 3);
-        assert_eq!(rt.cache_puts.get(), 3);
-        assert!(rt.cache.borrow().iter().all(|(k, (_, surrogates))| {
+        assert!(known.contains(&probe[0]));
+        assert_eq!(rt_spill.fos_gets.get(), 3);
+        assert_eq!(rt_spill.cache_puts.get(), 3);
+        assert!(rt_spill.cache.borrow().iter().all(|(k, (_, surrogates))| {
             k.starts_with("fla:src-idx:v1:") && surrogates == &["fla-src-idx-svc1"]
         }));
 
         let (known, checked) =
-            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+            super::covered(&make_store(&rt_spill, &service), &root_sealed, probe, 2).unwrap();
         assert_eq!(checked, 1);
-        assert!(known.contains(&key_one[0]));
-        assert_eq!(rt.fos_gets.get(), 3);
+        assert!(known.contains(&probe[0]));
+        assert_eq!(rt_spill.fos_gets.get(), 3);
 
-        let first_cache_key = rt.cache.borrow().keys().next().unwrap().clone();
-        rt.cache.borrow_mut().get_mut(&first_cache_key).unwrap().0 = b"{corrupt".to_vec();
+        let first_cache_key = rt_spill.cache.borrow().keys().next().unwrap().clone();
+        rt_spill
+            .cache
+            .borrow_mut()
+            .get_mut(&first_cache_key)
+            .unwrap()
+            .0 = b"{corrupt".to_vec();
         let (known, checked) =
-            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+            super::covered(&make_store(&rt_spill, &service), &root_sealed, probe, 2).unwrap();
         assert_eq!(checked, 1);
-        assert!(known.contains(&key_one[0]));
-        assert_eq!(rt.fos_gets.get(), 4);
-        assert!(serde_json::from_slice::<Value>(&rt.cache.borrow()[&first_cache_key].0).is_ok());
+        assert!(known.contains(&probe[0]));
+        assert_eq!(rt_spill.fos_gets.get(), 4);
+        assert!(
+            serde_json::from_slice::<Value>(&rt_spill.cache.borrow()[&first_cache_key].0).is_ok()
+        );
 
         let mut reset_service = service.clone();
         reset_service.data_reset = Some(DataReset {
@@ -1110,25 +1573,84 @@ mod tests {
             actor: "admin".into(),
             rum_held: false,
         });
-        let lookups_before = rt.cache_lookups.get();
-        let puts_before = rt.cache_puts.get();
-        let (known, checked) =
-            super::covered(&make_store(&rt, &reset_service), &root, &key_one, 2).unwrap();
+        let lookups_before = rt_spill.cache_lookups.get();
+        let puts_before = rt_spill.cache_puts.get();
+        let (known, checked) = super::covered(
+            &make_store(&rt_spill, &reset_service),
+            &root_sealed,
+            probe,
+            2,
+        )
+        .unwrap();
         assert_eq!(checked, 1);
-        assert!(known.contains(&key_one[0]));
-        assert_eq!(rt.fos_gets.get(), 7);
-        assert_eq!(rt.cache_lookups.get(), lookups_before);
-        assert_eq!(rt.cache_puts.get(), puts_before);
+        assert!(known.contains(&probe[0]));
+        assert_eq!(rt_spill.fos_gets.get(), 7);
+        assert_eq!(rt_spill.cache_lookups.get(), lookups_before);
+        assert_eq!(rt_spill.cache_puts.get(), puts_before);
 
-        rt.cache_ops.set(CACHE_OP_BUDGET - super::CACHE_OPS_RESERVE);
-        let lookups_before = rt.cache_lookups.get();
-        let puts_before = rt.cache_puts.get();
+        rt_spill
+            .cache_ops
+            .set(CACHE_OP_BUDGET - super::CACHE_OPS_RESERVE);
+        let lookups_before = rt_spill.cache_lookups.get();
+        let puts_before = rt_spill.cache_puts.get();
         let (known, checked) =
-            super::covered(&make_store(&rt, &service), &root, &key_one, 2).unwrap();
+            super::covered(&make_store(&rt_spill, &service), &root_sealed, probe, 2).unwrap();
         assert_eq!(checked, 1);
-        assert!(known.contains(&key_one[0]));
-        assert_eq!(rt.fos_gets.get(), 10);
-        assert_eq!(rt.cache_lookups.get(), lookups_before);
-        assert_eq!(rt.cache_puts.get(), puts_before);
+        assert!(known.contains(&probe[0]));
+        assert_eq!(rt_spill.fos_gets.get(), 10);
+        assert_eq!(rt_spill.cache_lookups.get(), lookups_before);
+        assert_eq!(rt_spill.cache_puts.get(), puts_before);
+
+        // 5. validate_raw_sources accepts key + inline shapes and rejects invalid inline keys.
+        let safe = |k: &str, p: &str| k.starts_with(p) && !k.contains("..");
+        assert!(super::validate_raw_sources(
+            &root_d16["raw_sources"],
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_ok());
+        assert!(super::validate_raw_sources(
+            &root_sealed["raw_sources"],
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_ok());
+        assert!(super::validate_raw_sources(
+            &json!({"0": "processed/_sources/4.json"}),
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_ok());
+        assert!(super::validate_raw_sources(
+            &json!({"1800000000": {"1800000000": {"1800000000": [{"through": "raw/other/a.zst", "keys": ["raw/other/a.zst"]}]}}}),
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_err());
+        assert!(super::validate_raw_sources(
+            &json!({"1800000000": {"1800000000": "other/bad.json"}}),
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_err());
+        assert!(super::validate_raw_sources(
+            &json!({"1800000000": {"1800000000": {"1800000000": [{"through": "raw/request/year=2027/month=01/day=15/hour=08/minute=00/z.zst", "keys": ["raw/request/year=2027/month=01/day=15/hour=08/minute=00/a.zst"]}]}}}),
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_err());
+        assert!(super::validate_raw_sources(
+            &json!({"1800000000": {"1800000000": {"1800000000": [{"through": "raw/request/year=2027/month=01/day=15/hour=08/minute=00/a.zst", "key": "processed/_sources/a.json", "keys": ["raw/other/evil.zst"]}]}}}),
+            "",
+            "processed/_sources/",
+            safe
+        )
+        .is_err());
     }
 }

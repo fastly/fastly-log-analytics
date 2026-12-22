@@ -44,7 +44,7 @@ const PRECHECK_CALLS: u32 = 2;
 pub const FLUSH_MIN_CALLS: u32 = FIXED_CALLS + 1;
 /// Calls a due flush needs from its start, pre-check reads included.
 pub const FLUSH_TICK_CALLS: u32 = PRECHECK_CALLS + FLUSH_MIN_CALLS;
-const MAX_GROUPS: usize = 6;
+const MAX_GROUPS: usize = 10;
 /// Calls a fresh transaction spends after `collect`, besides one PUT per file group,
 /// one delete per outbox key and the conditional [`SVC_TRIM_CALLS`]: the cursor claim CAS
 /// (`admin_cas_gen`), the fallback cursor GET when `admin_cas_gen` returns no generation, and
@@ -62,7 +62,7 @@ pub const FLUSH_CACHE_RESERVE: u32 = 8;
 /// Bucket reads a scan leaves for `collect` when nothing looks due yet.
 const COLLECT_MIN_OPS: u32 = 8;
 /// Bucket reads a scan leaves for `collect` when the pending rows already look due.
-const COLLECT_DUE_OPS: u32 = 32;
+const COLLECT_DUE_OPS: u32 = 44;
 /// Rows held in memory by one flush; later sources stay pending for the next one.
 const MAX_COLLECT_ROWS: usize = 5_000;
 const MAX_OUTBOX_BATCH: usize = 8;
@@ -1468,8 +1468,7 @@ fn collect(
                 SourceId::Bucket(_) => {
                     in_kept
                         || (cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
-                            && unkept_lookups < COLLECT_DUE_OPS
-                            && (cache_ops_remaining(runtime) > 16 || unkept_lookups == 0))
+                            && unkept_lookups < COLLECT_DUE_OPS)
                 }
                 // The read and the key's later delete; a new group is checked once read.
                 SourceId::Outbox(_) => {

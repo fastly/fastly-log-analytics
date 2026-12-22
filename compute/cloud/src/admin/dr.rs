@@ -202,15 +202,14 @@ fn committed_raw_fields(
         }
     }
     if !watermark["raw_sources"].is_null() {
-        let sources: BTreeMap<i64, String> =
-            Deserialize::deserialize(&watermark["raw_sources"]).map_err(|_| invalid())?;
         let source_prefix = format!("{scope}processed/_sources/");
-        if !sources
-            .values()
-            .all(|key| safe_dr_object_key(key, &source_prefix))
-        {
-            return Err(invalid());
-        }
+        crate::ingest::source_index::validate_raw_sources(
+            &watermark["raw_sources"],
+            scope,
+            &source_prefix,
+            safe_dr_object_key,
+        )
+        .map_err(|_| invalid())?;
         fields.insert("raw_sources".into(), watermark["raw_sources"].clone());
     }
     for field in [

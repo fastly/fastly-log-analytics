@@ -720,7 +720,7 @@ fn ops_list_cache_key(service: &Service, dataset: &str, from: i64, to: i64) -> S
 const BUNDLE_LIST_CACHE_TTL: Duration = Duration::from_secs(480);
 /// Strictly below `compaction::DELETE_GRACE_S` (660 s) so a cached closed RUM hour list never
 /// outlives a source file replaced by RUM compaction (which does not bump `ingest:rum:watermark`).
-const RUM_RAW_LIST_CACHE_TTL: Duration = Duration::from_secs(300);
+const RUM_RAW_LIST_CACHE_TTL: Duration = Duration::from_secs(540);
 const CACHE_OPS_RESERVE: u32 = 4;
 const _: () = assert!(BUNDLE_LIST_CACHE_TTL.as_secs() < super::bundle::RETIRE_GRACE_S as u64);
 const _: () = assert!(RUM_RAW_LIST_CACHE_TTL.as_secs() < super::compaction::DELETE_GRACE_S);
@@ -2875,7 +2875,7 @@ mod tests {
         for key in &manifest_keys {
             assert_eq!(
                 rt.cache_ttls.borrow().get(key).copied(),
-                Some(Duration::from_secs(300))
+                Some(Duration::from_secs(540))
             );
             let tags = rt.cache_tags.borrow().get(key).cloned().unwrap_or_default();
             assert!(

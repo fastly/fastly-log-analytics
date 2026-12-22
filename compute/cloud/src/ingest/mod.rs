@@ -42,7 +42,7 @@ mod request_plan;
 pub mod retention;
 pub mod rum;
 pub mod rum_summary;
-mod source_index;
+pub(crate) mod source_index;
 pub mod storage;
 pub mod summary;
 pub mod worker;

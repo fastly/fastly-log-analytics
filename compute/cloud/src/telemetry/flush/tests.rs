@@ -1404,7 +1404,7 @@ fn every_bucket_busy_for_hours_drains_with_bounded_pending_and_scan_lag() {
 fn a_bucket_backlog_cannot_starve_the_outbox_or_audit_sources() {
     let rt = Rt::new();
     let mut pending = Vec::new();
-    for hour in 1..=6u64 {
+    for hour in 1..=10u64 {
         for shard in 0..LOG_SHARDS {
             let minute = NOW_MIN - hour * 60;
             rt.bucket(
@@ -1515,8 +1515,8 @@ fn an_overflow_backlog_drains_while_new_batches_keep_arriving() {
 fn multi_hour_svc_audit_outbox_drains_across_flushes_without_livelocking_behind() {
     let rt = Rt::new();
     rt.set_cursor(NOW_MIN - 2);
-    // Seed 8 audit entries across 8 distinct hours (> MAX_GROUPS = 6) plus an outbox row.
-    let entries: Vec<Value> = (0..8u64)
+    // Seed 12 audit entries across 12 distinct hours (> MAX_GROUPS = 10) plus an outbox row.
+    let entries: Vec<Value> = (0..12u64)
         .map(|h| {
             json!({
                 "actor": "admin",
@@ -1542,7 +1542,7 @@ fn multi_hour_svc_audit_outbox_drains_across_flushes_without_livelocking_behind(
     let first = run(&rt, false);
     assert_eq!(first.status, FlushStatus::Committed);
     assert!(
-        rt.cursor().svc_outbox_archived > 0 && rt.cursor().svc_outbox_archived < 8,
+        rt.cursor().svc_outbox_archived > 0 && rt.cursor().svc_outbox_archived < 12,
         "first flush archives up to MAX_GROUPS hours: {}",
         rt.cursor().svc_outbox_archived
     );
@@ -1551,9 +1551,13 @@ fn multi_hour_svc_audit_outbox_drains_across_flushes_without_livelocking_behind(
     rt.budget.set(rt.calls.get() + 32);
     let second = run(&rt, false);
     assert_eq!(second.status, FlushStatus::Committed);
-    assert_eq!(rt.cursor().svc_outbox_archived, 8, "all 8 entries archived");
+    assert_eq!(
+        rt.cursor().svc_outbox_archived,
+        12,
+        "all 12 entries archived"
+    );
     assert!(!rt.cursor().behind, "behind clears once all hours drain");
-    assert_eq!(string_rows(&rt, "admin_audit").len(), 8);
+    assert_eq!(string_rows(&rt, "admin_audit").len(), 12);
 
     rt.budget.set(rt.calls.get() + 32);
     let third = run(&rt, false);
