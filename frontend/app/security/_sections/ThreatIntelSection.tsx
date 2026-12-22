@@ -452,10 +452,14 @@ export function NetworkSection({
     const x: string[] = []
     const y: Array<number | null> = []
     const hour = 3_600_000
+    const day = 24 * hour
+    const points = [...observations].sort(([a], [b]) => a - b)
+    // Cloud charts a range that includes whole days by UTC day.
+    const step = points.every(([ms]) => ms % day === 0) ? day : hour
     let previous: number | undefined
-    for (const [ms, pct] of [...observations].sort(([a], [b]) => a - b)) {
-      if (previous != null && ms - previous > hour) {
-        x.push(formatDate(new Date(previous + hour), timezone, 'yyyy-MM-dd HH:mm:ss'))
+    for (const [ms, pct] of points) {
+      if (previous != null && ms - previous > step) {
+        x.push(formatDate(new Date(previous + step), timezone, 'yyyy-MM-dd HH:mm:ss'))
         y.push(null)
       }
       x.push(formatDate(new Date(ms), timezone, 'yyyy-MM-dd HH:mm:ss'))

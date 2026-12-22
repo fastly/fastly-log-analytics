@@ -380,14 +380,18 @@ describe("originAggregatesFromRollup", () => {
     expect(originAggregatesFromRollup(mixed, body({ sections: ["timeseries"] }))).toBeNull();
   });
 
-  it("returns null when origin series rows lack miss_requests, and keeps zero-miss buckets that have latency rows", async () => {
+  it("reports a miss count as unknown when origin series rows lack it, and keeps zero-miss buckets that have latency rows", async () => {
     const result = await rollupOf(WINDOWS);
     const missing = new Map(result.rollup.series.get("origin")!);
     const [leg, buckets] = [...missing][0];
     const [t, agg] = [...buckets][0];
     missing.set(leg, new Map([...buckets, [t, { ...agg, missRequestsKnown: false }]]));
     const stale: Rollup = { ...result.rollup, series: new Map([...result.rollup.series, ["origin", missing]]) };
-    expect(originAggregatesFromRollup({ ...result, rollup: stale }, body({ sections: ["timeseries"] }))).toBeNull();
+    const known = originAggregatesFromRollup(result, body({ sections: ["timeseries"] }))!.timeseries.series;
+    const partly = originAggregatesFromRollup({ ...result, rollup: stale }, body({ sections: ["timeseries"] }))!.timeseries.series;
+    const step = new Date(Math.floor(t / 300_000) * 300_000).toISOString();
+    expect(partly).toEqual(known.map((p) => (p.time === step ? { ...p, miss_count: null } : p)));
+    expect(partly.filter((p) => p.miss_count === null)).toHaveLength(1);
 
     const zeroMiss = new Map(result.rollup.series.get("origin")!);
     for (const [k, bs] of zeroMiss) {
@@ -549,7 +553,7 @@ describe("originFromRollup", () => {
     })).toBe(true);
   });
 
-  it("falls back to ORIGIN_RESIDUAL when a summary slice has null miss_requests on series5/origin", async () => {
+  it("keeps a summary slice without series miss_requests, reading no raw rows for a count no page shows", async () => {
     const buffers = { ...BUFFERS };
     const oldWin = WINDOWS[0];
     buffers[oldWin.key] = await editSummaryRows(
@@ -566,16 +570,13 @@ describe("originFromRollup", () => {
     const full = await originFromRollup("/api/origin/aggregates", params, source(WINDOWS)) as OriginAggregatesResponse;
     const s = source(mixedWindows, buffers);
     const served = await originFromRollup("/api/origin/aggregates", params, s) as OriginAggregatesResponse;
-    expect(served).not.toBeNull();
-    expect(served.timeseries).toEqual(full.timeseries);
-    const oldStart = Date.parse(oldWin.start);
-    const oldEnd = Date.parse(oldWin.end);
-    const readRawFiles = s.log.files.filter((key) => RAW.some((f) => f.key === key));
-    expect(readRawFiles.length).toBeGreaterThan(0);
-    expect(readRawFiles.every((key) => {
-      const f = RAW.find((r) => r.key === key)!;
-      return Date.parse(f.start) < oldEnd && Date.parse(f.end) > oldStart;
-    })).toBe(true);
+    const [from, to] = [Date.parse(oldWin.start), Date.parse(oldWin.end)];
+    const old = (time: string) => Date.parse(time) >= from && Date.parse(time) < to;
+    expect(served.timeseries.series).toEqual(
+      full.timeseries.series.map((p) => (old(p.time) ? { ...p, miss_count: null } : p)),
+    );
+    expect(served.timeseries.series.some((p) => old(p.time))).toBe(true);
+    expect(s.log.files.filter((key) => RAW.some((f) => f.key === key))).toEqual([]);
   });
 
   it("falls back to ORIGIN_RESIDUAL when a summary keeps only ! ins_source proofs and dropped field claims", async () => {

@@ -63,6 +63,7 @@ type Source = Pick<FileSource, "fetchJson"> & SummaryProjectionSource;
 
 const FIVE_MINUTES_MS = 300_000;
 const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 const BREAKDOWN_SPECS = Object.values(SECURITY_DIMENSION_BREAKDOWNS);
 const TLS = SECURITY_DIMENSION_BREAKDOWNS.tls_fingerprints.field;
 const REF_STEM = "_ref_stem";
@@ -422,7 +423,6 @@ type PendingSecurityBatch = {
   source: Source;
   fromMs: number;
   toMs: number;
-  hourly: boolean;
   manifest?: PrefetchedRollupManifest;
   waiters: Array<{
     spec: SummarySpec | null;
@@ -700,14 +700,12 @@ const isDayBundle = (key: string) => key.includes("/day_bundle=");
 
 /**
  * The v3 summaries that answer [fromMs, toMs) (see `planRollup`), decoded for
- * /security, or null when raw Parquet must answer. `hourly` plans without day
- * bundles, whose `all_fields` can't split a day by hour.
+ * /security, or null when raw Parquet must answer.
  */
 async function executeSecurityRollupQuery(
   source: Source,
   fromMs: number,
   toMs: number,
-  hourly: boolean,
   spec: SummarySpec | null,
   controller: AbortController,
   callEpoch: number,
@@ -735,7 +733,7 @@ async function executeSecurityRollupQuery(
     };
     const missing = new Set<string>();
     for (;;) {
-      const usable = summaries.files.filter((file) => !(hourly && isDayBundle(file.key)) && !missing.has(file.key));
+      const usable = summaries.files.filter((file) => !missing.has(file.key));
       const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
       if (!plan || plan.files.length === 0) return null;
       const unbundledCount = plan.files.filter(
@@ -800,7 +798,6 @@ function launchSharedQuery(
   source: Source,
   fromMs: number,
   toMs: number,
-  hourly: boolean,
   spec: SummarySpec | null,
   callEpoch: number,
   manifest?: PrefetchedRollupManifest,
@@ -814,7 +811,7 @@ function launchSharedQuery(
     settled: false,
     promise: undefined as unknown as Promise<SecurityRollup | null>,
   };
-  created.promise = executeSecurityRollupQuery(source, fromMs, toMs, hourly, spec, controller, callEpoch, manifest).finally(() => {
+  created.promise = executeSecurityRollupQuery(source, fromMs, toMs, spec, controller, callEpoch, manifest).finally(() => {
     created.settled = true;
     const list = inflightSecurityQueries.get(key);
     if (!list) return;
@@ -844,7 +841,7 @@ function flushPendingSecurityBatch(key: string, batch: PendingSecurityBatch): vo
   const mergedSpec = mergeSummarySpecs(active.map((waiter) => waiter.spec));
   const shared =
     findInflightQuery(key, batch.callEpoch, mergedSpec) ??
-    launchSharedQuery(key, batch.source, batch.fromMs, batch.toMs, batch.hourly, mergedSpec, batch.callEpoch, batch.manifest);
+    launchSharedQuery(key, batch.source, batch.fromMs, batch.toMs, mergedSpec, batch.callEpoch, batch.manifest);
   for (const waiter of active) {
     joinSharedWork(shared, waiter.signal).then(waiter.resolve, waiter.reject);
   }
@@ -852,19 +849,19 @@ function flushPendingSecurityBatch(key: string, batch: PendingSecurityBatch): vo
 
 export async function querySecurityRollup(
   source: Source,
-  range: { fromMs: number; toMs: number; hourly: boolean; signal?: AbortSignal; spec?: SummarySpec | null; manifest?: PrefetchedRollupManifest },
+  range: { fromMs: number; toMs: number; signal?: AbortSignal; spec?: SummarySpec | null; manifest?: PrefetchedRollupManifest },
 ): Promise<SecurityRollup | null> {
-  const { fromMs, toMs, hourly, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS), manifest } = range;
+  const { fromMs, toMs, signal, spec = securitySummarySpec(SECURITY_ROLLUP_SECTIONS), manifest } = range;
   signal?.throwIfAborted();
   const callEpoch = securityRollupEpoch;
-  const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${fromMs}\0${toMs}\0${hourly ? 1 : 0}`;
+  const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${fromMs}\0${toMs}`;
   const existing = findInflightQuery(key, callEpoch, spec);
   if (existing) {
     return joinSharedWork(existing, signal);
   }
   let batch = pendingSecurityBatches.get(key);
   if (!batch) {
-    batch = { callEpoch, source, fromMs, toMs, hourly, ...(manifest ? { manifest } : {}), waiters: [] };
+    batch = { callEpoch, source, fromMs, toMs, ...(manifest ? { manifest } : {}), waiters: [] };
     pendingSecurityBatches.set(key, batch);
     queueMicrotask(() => flushPendingSecurityBatch(key, batch!));
   } else if (manifest && !batch.manifest) {
@@ -945,29 +942,31 @@ function connReuseDist(rollup: SecurityRollup): SecurityBucketItem[] | null {
 }
 
 /**
- * `buildSecurityIpv6AdoptionSql` per UTC hour, or null when a summary's
- * requests span more than one hour (a day bundle, or rows routed to a window of
- * another hour), since its `all_fields` can't be split.
+ * `buildSecurityIpv6AdoptionSql` per UTC hour, or per UTC day once a day bundle
+ * answers part of the range, since it counts IPv6 requests for its whole day.
+ * Null when a summary's requests span more than one such step (rows routed to a
+ * window of another hour), since its `all_fields` can't be split.
  */
 function ipv6Adoption(rollup: SecurityRollup): { time: string; pct: number }[] | null {
-  const hours = new Map<number, { v6: number; total: number }>();
+  const stepMs = rollup.files.some(({ key }) => isDayBundle(key)) ? DAY_MS : HOUR_MS;
+  const steps = new Map<number, { v6: number; total: number }>();
   for (const { summary } of rollup.files) {
     if (summary.requests === 0) continue;
     if (summary.totals.get("is_ipv6")?.truncated) return null;
-    const hour = summary.minutes.length ? Math.floor(summary.minutes[0] / HOUR_MS) * HOUR_MS : null;
-    if (hour === null || summary.minutes.some((m) => Math.floor(m / HOUR_MS) * HOUR_MS !== hour)) return null;
-    const into = hours.get(hour) ?? { v6: 0, total: 0 };
+    const step = summary.minutes.length ? Math.floor(summary.minutes[0] / stepMs) * stepMs : null;
+    if (step === null || summary.minutes.some((m) => Math.floor(m / stepMs) * stepMs !== step)) return null;
+    const into = steps.get(step) ?? { v6: 0, total: 0 };
     for (const [value, count] of summary.fields.get("is_ipv6") ?? []) {
       const flag = value.toLowerCase();
       if (IPV6_TRUE.has(flag)) into.v6 += count;
       else if (!IPV6_FALSE.has(flag)) continue;
       into.total += count;
     }
-    if (into.total > 0) hours.set(hour, into);
+    if (into.total > 0) steps.set(step, into);
   }
-  return [...hours]
+  return [...steps]
     .sort(([a], [b]) => a - b)
-    .map(([hour, { v6, total }]) => ({ time: new Date(hour).toISOString(), pct: roundTo((v6 * 100) / total, 2) }));
+    .map(([step, { v6, total }]) => ({ time: new Date(step).toISOString(), pct: roundTo((v6 * 100) / total, 2) }));
 }
 
 /**
@@ -1329,12 +1328,10 @@ export async function securityFromRollup(
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
   const threatIntel = THREAT_INTEL_PATH.test(path);
   const expanded = threatIntel ? null : expandSecuritySections(body.sections);
-  const hourly = Boolean(expanded?.has("ipv6_adoption"));
   const [rollup] = await Promise.all([
     querySecurityRollup(source, {
       fromMs,
       toMs,
-      hourly,
       signal,
       spec,
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
