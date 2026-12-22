@@ -252,6 +252,8 @@ struct Queue {
     sizes: Vec<u64>,
     /// Intent manifests of the committed plan; deleted with its raw objects.
     inflight: Vec<String>,
+    /// Stored sizes of `inflight`, 0 where unknown.
+    inflight_sizes: Vec<u64>,
     /// Failed and quarantined objects, moved to a quarantine record and never deleted here.
     held: Vec<Value>,
     planned_at: u64,
@@ -266,6 +268,7 @@ fn decode_queue(key: String, generation: String, value: &Value) -> Result<Queue,
         keys: Deserialize::deserialize(&value["keys"]).map_err(|_| "deleteq_invalid")?,
         sizes: Deserialize::deserialize(&value["sizes"]).unwrap_or_default(),
         inflight: Deserialize::deserialize(&value["inflight_keys"]).unwrap_or_default(),
+        inflight_sizes: Deserialize::deserialize(&value["inflight_sizes"]).unwrap_or_default(),
         held: Deserialize::deserialize(&value["held"]).unwrap_or_default(),
         planned_at: value["planned_at"]
             .as_u64()
@@ -415,10 +418,18 @@ pub fn raw_delete_with_inline<R: Runtime>(
     }
     if let Some(usage) = runtime.usage_agg() {
         usage.note_sizes(queues.iter().flat_map(|q| {
-            q.keys
+            let raw = q
+                .keys
                 .iter()
                 .map(String::as_str)
-                .zip(q.sizes.iter().copied())
+                .zip(q.sizes.iter().copied());
+            let inflight = q
+                .inflight
+                .iter()
+                .map(String::as_str)
+                .zip(q.inflight_sizes.iter().copied())
+                .filter(|&(_, size)| size > 0);
+            raw.chain(inflight)
         }));
     }
     let inline_retry_calls = queues
@@ -465,11 +476,13 @@ pub fn raw_delete_with_inline<R: Runtime>(
                 remaining.1.push(size);
             }
         }
-        let inflight: Vec<&String> = queue
+        let (inflight, inflight_sizes): (Vec<&String>, Vec<u64>) = queue
             .inflight
             .iter()
-            .filter(|key| !deleted.contains(key))
-            .collect();
+            .enumerate()
+            .filter(|(_, key)| !deleted.contains(*key))
+            .map(|(index, key)| (key, queue.inflight_sizes.get(index).copied().unwrap_or(0)))
+            .unzip();
         let emptied = remaining.0.is_empty() && inflight.is_empty();
         let is_inline = queue.generation.is_empty();
         let raw_keys = if delete_raw { queue.keys.len() } else { 0 };
@@ -524,8 +537,8 @@ pub fn raw_delete_with_inline<R: Runtime>(
             report.failed += failed;
             let mut value: Value = json!({
                 "run_id": queue.run_id, "keys": remaining.0, "sizes": remaining.1,
-                "inflight_keys": inflight, "held": [], "planned_at": queue.planned_at,
-                "at": runtime.now(),
+                "inflight_keys": inflight, "inflight_sizes": inflight_sizes, "held": [],
+                "planned_at": queue.planned_at, "at": runtime.now(),
             });
             if let Some(stream) = &queue.stream {
                 value["stream"] = stream.clone().into();

@@ -1579,6 +1579,63 @@ fn all_held_commit_keeps_a_durable_manifest_cleanup_queue() {
     assert!(deleteq(&fake).is_empty());
 }
 
+/// Manifests are billed from creation like any object, so their delete must record their size,
+/// including when the delete only succeeds on a queued retry.
+#[test]
+fn deleting_committed_manifests_records_their_stored_bytes() {
+    let fake = Fake::new(BASE + 3600);
+    let raw = put_raw(&fake, BASE, "retained", &[line(BASE, "one")]);
+    let svc = service();
+    let buffer = LogBuffer::new(SID, "commit");
+    let mut options = ingest::coordinator::Options::request(&fake);
+    options.defer_deleteq = true;
+    let report =
+        ingest::coordinator::coordinate(&fake, &svc, "ak", "sk", Instant::now(), &buffer, &options)
+            .unwrap();
+    let queue = report.pending_deleteq.unwrap();
+    let manifest = queue.1["inflight_keys"][0].as_str().unwrap().to_owned();
+    let raw_bytes = fake.bucket.borrow()[&raw].len() as u64;
+    let manifest_bytes = fake.bucket.borrow()[&manifest].len() as u64;
+    let deletes = || {
+        let rows = fake
+            .usage
+            .drain_rows(&fastly_log_analytics::auth::settings::UsageLogging::default());
+        let deletes: Vec<_> = rows
+            .into_iter()
+            .filter(|row| row["op"] == "DELETE_OBJECTS")
+            .collect();
+        assert!(
+            deletes
+                .iter()
+                .all(|row| row["bytes_deleted_complete"] == true),
+            "{deletes:?}"
+        );
+        deletes
+            .iter()
+            .map(|row| row["bytes_deleted"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+    deletes();
+    fake.fail_delete_keys.borrow_mut().insert(manifest.clone());
+    fake.new_request();
+    ingest::retention::raw_delete_with_inline(
+        &store(&fake, &svc),
+        &buffer,
+        4,
+        &Default::default(),
+        &[queue],
+        false,
+    )
+    .unwrap();
+    assert_eq!(deletes(), raw_bytes);
+
+    fake.fail_delete_keys.borrow_mut().clear();
+    fake.new_request();
+    ingest::retention::raw_delete(&store(&fake, &svc), &buffer, 4, &Default::default()).unwrap();
+    assert_eq!(deletes(), manifest_bytes);
+    assert!(!fake.bucket.borrow().contains_key(&manifest));
+}
+
 #[test]
 fn inline_manifest_failure_or_budget_deferral_keeps_a_durable_retry() {
     for (remaining, elapsed) in [(4, 0), (5, 0), (6, 0), (BUDGET, 0), (7, 40)] {

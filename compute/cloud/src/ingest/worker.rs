@@ -129,6 +129,9 @@ pub struct ObjectResult {
 pub struct ShardResult {
     pub attempt: u32,
     pub manifest: String,
+    /// Stored size of `manifest`, so its delete can record the bytes it was billed for.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub manifest_bytes: u64,
     pub outputs: Vec<Output>,
     pub objects: Vec<ObjectResult>,
     /// One `summary::summary_key` per window in `outputs`.
@@ -674,7 +677,9 @@ fn convert_shard<R: Runtime>(
         Ok(())
     };
     may_put()?;
-    store.put_verified_retrying(&manifest, intent.to_string().into_bytes(), Some(&retry))?;
+    let intent = intent.to_string().into_bytes();
+    let manifest_bytes = intent.len() as u64;
+    store.put_verified_retrying(&manifest, intent, Some(&retry))?;
     let mut outputs = BTreeMap::new();
     let mut summary_outputs = Vec::new();
     let mut remaining_puts = total_puts;
@@ -803,6 +808,7 @@ fn convert_shard<R: Runtime>(
     Ok(Done::Written(ShardResult {
         attempt: shard.attempt,
         manifest,
+        manifest_bytes,
         outputs: outputs.into_values().collect(),
         objects,
         summaries: summary_outputs,

@@ -2899,6 +2899,11 @@ fn commit<R: Runtime>(
         .keys()
         .map(|id| plan.results[id].manifest.clone())
         .collect();
+    let manifest_sizes: Vec<u64> = plan
+        .shards
+        .keys()
+        .map(|id| plan.results[id].manifest_bytes)
+        .collect();
     let indexed_sources = if ctx.rum() {
         None
     } else {
@@ -2992,6 +2997,7 @@ fn commit<R: Runtime>(
         "keys": converted.iter().map(|o| &o.key).collect::<Vec<_>>(),
         "sizes": converted.iter().map(|o| o.gz_size).collect::<Vec<_>>(),
         "inflight_keys": manifests,
+        "inflight_sizes": manifest_sizes,
         "held": held,
         "planned_at": plan.created_at,
         "at": runtime.now(),
