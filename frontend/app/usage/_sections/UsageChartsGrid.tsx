@@ -718,8 +718,7 @@ export function UsageChartsGrid({
                   Once users visit your site with the RUM script installed, beacons will appear here
                 </p>
                 <div className="mt-4 p-3 bg-blue-50 dark:bg-blue-950 rounded text-xs text-blue-900 dark:text-blue-100">
-                  Cost: ${rumBreakdown.class_a_rate_per_1k?.toFixed(3)} per 1,000 beacons (Class A
-                  operations)
+                  Cost: ${rumBreakdown.class_a_rate_per_1k?.toFixed(3)} per 1,000 Class A operations
                 </div>
               </div>
             ) : (

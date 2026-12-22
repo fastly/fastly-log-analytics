@@ -319,71 +319,12 @@ def _compute_prefill_rates(
         logger.debug("_compute_prefill_rates: step failed (ignored)", exc_info=True)
 
     if include_metadata_averages:
-        svc_name = str(source.get("name") or "")
-        cached_meta = _PREFILL_META_CACHE.get(svc_name) if svc_name else None
-        if cached_meta is not None:
-            avg_nodes, rum_beacons = cached_meta
-            if avg_nodes is not None:
-                result["avg_nodes_per_flush"] = avg_nodes
-            result["rum_beacons_per_day"] = rum_beacons
-        else:
-            from backend.core import metadata as metadata_db
-
-            avg_nodes = None
-            # Prefill values are estimates: a failed high-scale read leaves that one field unknown (None, never 0)
-            # and is not cached, so the calculator keeps its own default for it and the next visit retries.
-            hs_read_failed = False
-            hs_service = get_high_scale_service_registry().resolve(svc_name) if svc_name else None
-            if hs_service is not None:
-                # High-scale source objects live in the Postgres ledger; it never writes ``ingested_files``.
-                from backend.high_scale.postgres_control import PostgresControlPlane
-
-                try:
-                    avg = PostgresControlPlane().request_files_per_flush(svc_name)
-                except Exception:
-                    logger.warning("prefill: high-scale nodes per flush unavailable for %s", svc_name, exc_info=True)
-                    hs_read_failed = True
-                else:
-                    if avg:
-                        avg_nodes = round(avg)
-                        result["avg_nodes_per_flush"] = avg_nodes
-            else:
-                try:
-                    avg = metadata_db.get_node_count_avg(source["name"])
-                    if avg:
-                        avg_nodes = round(float(avg))
-                        result["avg_nodes_per_flush"] = avg_nodes
-                except Exception:
-                    logger.debug("_compute_prefill_rates: step failed (ignored)", exc_info=True)
-
-            rum_beacons = 0
-            if hs_service is not None:
-                # High-scale beacons live in ClickHouse RUM facts; it never writes ``ingested_files``.
-                from backend.high_scale.rum import rum_beacons_by_date
-
-                rum_end = datetime.now(UTC)
-                rum_start = rum_end - timedelta(days=int(result["rum_retention_days"]))
-                try:
-                    per_day = rum_beacons_by_date(hs_service, rum_start.isoformat(), rum_end.isoformat())
-                except Exception:
-                    logger.warning(
-                        "prefill: high-scale RUM beacons per day unavailable for %s", svc_name, exc_info=True
-                    )
-                    hs_read_failed = True
-                    result["rum_beacons_per_day"] = None
-                else:
-                    rum_beacons = round(sum(per_day.values()) / len(per_day)) if per_day else 0
-                    result["rum_beacons_per_day"] = rum_beacons
-            else:
-                try:
-                    val = metadata_db.get_rum_beacons_avg_per_day(source["name"])
-                    rum_beacons = round(val) if val is not None else 0
-                    result["rum_beacons_per_day"] = rum_beacons
-                except Exception as e:
-                    logger.debug("Failed to calculate rum_beacons_per_day: %s", e)
-
-            if svc_name and not hs_read_failed:
-                _PREFILL_META_CACHE[svc_name] = (avg_nodes, rum_beacons)
+        avg_nodes, rum_beacons = _compute_prefill_metadata_averages(
+            source, rum_retention_days=int(result["rum_retention_days"])
+        )
+        if avg_nodes is not None:
+            result["avg_nodes_per_flush"] = avg_nodes
+        result["rum_beacons_per_day"] = rum_beacons
 
     return result, prov
 
@@ -399,8 +340,12 @@ def _compute_prefill_metadata_averages(
 
     from backend.core import metadata as metadata_db
 
+    # Prefill values are estimates: a failed high-scale read leaves that one field unknown (None, never 0)
+    # and is not cached, so the calculator keeps its own default for it and the next visit retries.
     hs_service = get_high_scale_service_registry().resolve(svc_name) if svc_name else None
     if hs_service is not None:
+        # High-scale source objects live in the Postgres ledger and beacons in ClickHouse RUM facts;
+        # it never writes ``ingested_files``.
         from backend.high_scale.postgres_control import PostgresControlPlane
         from backend.high_scale.rum import rum_beacons_by_date
 
@@ -421,7 +366,9 @@ def _compute_prefill_metadata_averages(
             except Exception:
                 logger.warning("prefill: high-scale RUM beacons per day unavailable for %s", svc_name, exc_info=True)
                 return None, True
-            return (round(sum(per_day.values()) / len(per_day)) if per_day else 0), False
+            today = rum_end.strftime("%Y-%m-%d")
+            counts = [n for day, (n, _) in per_day.items() if day != today] or [n for n, _ in per_day.values()]
+            return (round(sum(counts) / len(counts)) if counts else 0), False
 
         def _run_prefill_nodes() -> tuple[int | None, bool]:
             from backend.core.metadata import pg_pool
@@ -673,6 +620,7 @@ def _get_storage_stats(src: dict[str, Any], start_str: str, end_str: str) -> dic
             "total_files": window["files"],
             "total_bytes": window["bytes"],
             "rum_bytes": window["rum_bytes"],
+            **{k: v for k, v in window.items() if k.startswith("stored_")},
             "_debug_queries": [],
             "_debug_calls": [],
         }
@@ -879,9 +827,6 @@ def usage_current_storage(
 
             retention_end_str = now.strftime("%Y-%m-%d %H:%M:%S")
             MIN_BILLING_DAYS = 30
-            query_days = MIN_BILLING_DAYS if delete_after else retention_days
-            retention_start_str = (now - timedelta(days=query_days)).strftime("%Y-%m-%d %H:%M:%S")
-
             cache_key = (src.get("name"), src.get("bucket"), src.get("prefix"))
             cached_insp = _STORAGE_INSPECTION_CACHE.get(cache_key)
 
@@ -892,6 +837,10 @@ def usage_current_storage(
                 high_scale_service = None
                 archive_storage_complete = False
                 logger.debug("usage_current_storage: archive applicability failed (ignored)", exc_info=True)
+
+            # High-Scale counts stored raw files of any age, so its window only selects deleted ones still billed.
+            query_days = MIN_BILLING_DAYS if delete_after or high_scale_service is not None else retention_days
+            retention_start_str = (now - timedelta(days=query_days)).strftime("%Y-%m-%d %H:%M:%S")
 
             def _read_quarantine() -> int:
                 try:
@@ -915,8 +864,8 @@ def usage_current_storage(
                 finally:
                     pg_pool.release_thread_connection()
 
-            def _read_archive() -> tuple[int, int, int, int, bool]:
-                def _fetch_archive() -> tuple[int, int, int, int, bool]:
+            def _read_archive() -> tuple[int, int, int, int, int, bool]:
+                def _fetch_archive() -> tuple[int, int, int, int, int, bool]:
                     try:
                         from backend.high_scale.postgres_control import PostgresControlPlane
 
@@ -926,18 +875,19 @@ def usage_current_storage(
                             summary["live_objects"],
                             summary["expired_30d_bytes"],
                             int(summary.get("live_rum_bytes", 0)),
+                            int(summary.get("live_rum_objects", 0)),
                             True,
                         )
                     except Exception:
                         logger.debug("usage_current_storage: archive summary failed (ignored)", exc_info=True)
-                        return 0, 0, 0, 0, False
+                        return 0, 0, 0, 0, 0, False
 
                 return _swr_storage_fetch(
                     _ARCHIVE_STORAGE_SUMMARY_CACHE,
                     service_id,
                     _fetch_archive,
                     label="archive-summary",
-                    should_cache=lambda res: bool(res[4]),
+                    should_cache=lambda res: bool(res[-1]),
                 )
 
             start_min = bucket_time_to_minute(start_str)
@@ -1039,10 +989,12 @@ def usage_current_storage(
                         archive_objects,
                         archive_expired_bytes,
                         archive_rum_bytes,
+                        archive_rum_objects,
                         archive_storage_complete,
                     ) = fut_archive.result()
                 else:
-                    archive_bytes = archive_objects = archive_expired_bytes = archive_rum_bytes = 0
+                    archive_bytes = archive_objects = archive_expired_bytes = 0
+                    archive_rum_bytes = archive_rum_objects = 0
                 pg_billing_res = fut_pg_billing.result() if fut_pg_billing is not None else None
                 quarantine_from_db, (cloud_copy_deleted_bytes, cloud_copy_deleted_bytes_complete), cc_intervals_res = (
                     fut_meta.result()
@@ -1103,14 +1055,21 @@ def usage_current_storage(
                 rum_bytes = int(stats["rum_bytes"])
             regular_log_bytes = total_bytes - rum_bytes
 
-            if delete_after:
-                live_bytes = storage_bytes + quarantine_bytes + archive_bytes
-                live_files = storage_files + archive_objects
-                deleted_bytes = total_bytes + archive_expired_bytes + cloud_copy_deleted_bytes
+            raw_stored_request_bytes: int | None = None
+            raw_stored_rum_bytes: int | None = None
+            if "stored_bytes" in stats:
+                # High-Scale's ledger knows which raw files are still stored; the rest were deleted.
+                stored_bytes, stored_files = int(stats["stored_bytes"]), int(stats["stored_files"])
+                raw_stored_rum_bytes = int(stats["stored_rum_bytes"])
+                raw_stored_request_bytes = stored_bytes - raw_stored_rum_bytes
+                regular_log_bytes -= raw_stored_request_bytes
+                rum_bytes -= raw_stored_rum_bytes
             else:
-                live_bytes = total_bytes + storage_bytes + quarantine_bytes + archive_bytes
-                live_files = total_files + storage_files + archive_objects
-                deleted_bytes = archive_expired_bytes + cloud_copy_deleted_bytes
+                stored_bytes, stored_files = (0, 0) if delete_after else (total_bytes, total_files)
+
+            live_bytes = stored_bytes + storage_bytes + quarantine_bytes + archive_bytes
+            live_files = stored_files + storage_files + archive_objects
+            deleted_bytes = total_bytes - stored_bytes + archive_expired_bytes + cloud_copy_deleted_bytes
 
             billed_bytes = (
                 total_bytes
@@ -1196,9 +1155,11 @@ def usage_current_storage(
                 "total_bytes": total_bytes,
                 "rum_bytes": rum_bytes,
                 "regular_log_bytes": regular_log_bytes,
+                "raw_stored_request_bytes": raw_stored_request_bytes,
+                "raw_stored_rum_bytes": raw_stored_rum_bytes,
                 "processed_request_bytes": archive_bytes - archive_rum_bytes,
                 "processed_rum_bytes": archive_rum_bytes,
-                "processed_objects": archive_objects,
+                "processed_objects": archive_objects - archive_rum_objects,
                 "raw_logs_deleted": bool(delete_after),
                 "start": start_str,
                 "end": end_str,
@@ -1631,14 +1592,22 @@ def usage_rum_breakdown(
         if (cached_inner := _USAGE_RESPONSE_MEMO.get_with_telemetry(rum_memo_key)) is not None:
             return dict(cached_inner)
 
-        beacons_by_date: dict[str, int]
+        ops_by_date: dict[str, tuple[int, int]]  # {date: (beacons, Class A operations)}
         cacheable = True
+        covered_from, covered_to = float(from_ts), float(to_ts)
+        older_days_expired = False
         if hs_service is not None:
             # High-scale ingest records RUM in ClickHouse facts only; it never writes ``ingested_files``.
-            from backend.high_scale.rum import rum_beacons_by_date
+            from backend.high_scale.rum import RUM_FACT_RETENTION_DAYS, rum_beacons_by_date
 
-            beacons_by_date = rum_beacons_by_date(hs_service, start_str, end_str)
+            ops_by_date = rum_beacons_by_date(hs_service, start_str, end_str)
+            now_ts = datetime.now(UTC).timestamp()
+            horizon = now_ts - RUM_FACT_RETENTION_DAYS * 86400
+            covered_from, covered_to = max(covered_from, horizon), min(covered_to, now_ts)
+            # A day of slack keeps the 30d preset, whose start drifts past the horizon, unflagged.
+            older_days_expired = from_ts < horizon - 86400
         else:
+            beacons_by_date: dict[str, int]
             try:
                 start_date = start_str.split("T")[0]
                 end_date = end_str.split("T")[0]
@@ -1655,15 +1624,15 @@ def usage_rum_breakdown(
             except Exception:
                 beacons_by_date = {}
                 cacheable = False
+            ops_by_date = {date: (count, count) for date, count in beacons_by_date.items()}
 
         data: list[RumBreakdownPoint] = []
         total_beacons = 0
         total_class_a = 0
         total_cost = 0.0
 
-        for date_str in sorted(beacons_by_date.keys()):
-            beacon_count = beacons_by_date[date_str]
-            class_a_ops = beacon_count
+        for date_str in sorted(ops_by_date):
+            beacon_count, class_a_ops = ops_by_date[date_str]
             cost = (class_a_ops / 1000.0) * class_a_rate
 
             data.append(
@@ -1679,14 +1648,23 @@ def usage_rum_breakdown(
             total_class_a += class_a_ops
             total_cost += cost
 
-        days = (to_ts - from_ts) / 86400.0
+        days = (covered_to - covered_from) / 86400.0
         avg_beacons_per_day = total_beacons / days if days > 0 else 0
 
-        note = (
-            "RUM beacon volume is tracked separately. Each beacon is one FOS Class A operation. "
-            "This estimate assumes current beacon volume; actual costs depend on user traffic. "
-            "These operations are also included in the total FOS Class A operations shown elsewhere."
-        )
+        if hs_service is not None:
+            note = (
+                "Each beacon request is one RUM log line. Fastly batches lines into log objects, and each object "
+                "written to FOS is one Class A operation. These operations are also included in the total FOS "
+                "Class A operations shown elsewhere."
+            )
+            if older_days_expired:
+                note += " RUM records are kept for 30 days, so earlier days in this range aren't counted."
+        else:
+            note = (
+                "RUM beacon volume is tracked separately. Each beacon is one FOS Class A operation. "
+                "This estimate assumes current beacon volume; actual costs depend on user traffic. "
+                "These operations are also included in the total FOS Class A operations shown elsewhere."
+            )
         if clamped_from_sub_hour:
             note += (
                 f" The chart interval you selected ({requested_by}) was adjusted to daily granularity "

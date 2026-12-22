@@ -1174,6 +1174,50 @@ def test_controller_ingest_batch_end_to_end_with_postgres_control(batch_counts: 
     assert total_ch_rows == 50
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("batch_counts", [False, True])
+def test_controller_records_one_log_line_for_a_multi_event_rum_beacon(batch_counts: bool) -> None:
+    control = MagicMock()
+    if batch_counts:
+        control.record_source_counts_batch = MagicMock()
+    control.owner.return_value = MagicMock(current_owner="high_scale", owner_epoch=1)
+    control.register_archive_manifest.return_value = MagicMock(state=ArchiveState.ARTIFACT_UPLOADING)
+    control.archive_manifest.side_effect = KeyError("not found yet")
+    controller = HighScaleIngestController(
+        ownership=OwnershipStore(),
+        ledger=HighScaleLedger(),
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(InMemoryBatchManifestStore(), _ClickHouse_batch_ingest()),
+        control_plane=control,
+        worker_id="worker-rum",
+        deletion_grace_seconds=60,
+    )
+    beacon = {
+        "ts_ms": 1794052800123,
+        "service_id": "svc-test",
+        "fastly_req_id": "beaconid",
+        "url": "/rum-beacon?cid=c1&p=%2F&m=lcp:1200:good,cls:0.1:good&r=rid1:%2Fa.js:5,rid2:%2Fb.js:6",
+    }
+    payload = gzip.compress((json.dumps(beacon) + "\n\n").encode())
+    descriptor = SourceObjectDescriptor(
+        object_key="raw/rum/part.gz", checksum="sha256:rum", size_bytes=len(payload), version="v1"
+    )
+
+    controller.ingest_batch(
+        service_id="svc-test",
+        domain="rum_vitals",
+        sources_payloads=[(descriptor, payload)],
+        next_cursor="cursor-1",
+    )
+
+    if batch_counts:
+        (row,) = control.record_source_counts_batch.call_args.args[1]
+        assert (row[1], row[4]) == (4, 1)
+    else:
+        kwargs = control.record_source_counts.call_args.kwargs
+        assert (kwargs["accepted_rows"], kwargs["log_lines"]) == (4, 1)
+
+
 def test_controller_ingest_batch_ledger_mode() -> None:
     ownership = OwnershipStore()
     ownership.initialize("svc-test", owner="high_scale", source_cursor="cursor-0")

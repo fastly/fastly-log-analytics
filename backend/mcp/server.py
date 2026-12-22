@@ -395,15 +395,21 @@ def _dispatch_tool(
         try:
             archive_summary = ctrl.archive_storage_summary(service_id)
         except Exception:
-            archive_summary = {"live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0, "live_rum_bytes": 0}
+            archive_summary = {
+                "live_bytes": 0,
+                "live_objects": 0,
+                "expired_30d_bytes": 0,
+                "live_rum_bytes": 0,
+                "live_rum_objects": 0,
+            }
             bill_limitations.append("archive_summary_unavailable")
 
         try:
-            src_gbh, arc_gbh, total_gbh, billing_complete, billing_sources = ctrl.storage_billing_summary(
+            live_gbh, deleted_gbh, minimum_gbh, billing_complete, billing_sources = ctrl.storage_billing_summary(
                 service_id, start_dt, now, minimum_days=30
             )
         except Exception:
-            src_gbh, arc_gbh, total_gbh, billing_complete, billing_sources = (
+            live_gbh, deleted_gbh, minimum_gbh, billing_complete, billing_sources = (
                 0.0,
                 0.0,
                 0.0,
@@ -428,9 +434,10 @@ def _dispatch_tool(
             "window_days": days,
             "archive_storage": archive_summary,
             "billing_summary": {
-                "source_gb_hours": src_gbh,
-                "archive_gb_hours": arc_gbh,
-                "total_gb_hours": total_gbh,
+                "live_gb_hours": live_gbh,
+                "deleted_gb_hours": deleted_gbh,
+                "minimum_gb_hours": minimum_gbh,
+                "total_gb_hours": live_gbh + deleted_gbh + minimum_gbh,
                 "complete": billing_complete,
                 "sources": billing_sources,
             },

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, quote_plus
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -20,6 +21,7 @@ from backend.high_scale import cold_start_restore
 from backend.high_scale.archive import (
     ArchiveManifest,
     ArchivePublication,
+    ArchiveSourceObject,
     ClickHousePublication,
     InMemoryBatchManifestStore,
     InMemoryObjectStore,
@@ -157,6 +159,7 @@ class _InMemoryControlPlane:
         *,
         owner_epoch: int,
         state: ArchiveState = ArchiveState.ARTIFACT_UPLOADING,
+        created_at: datetime | None = None,
     ) -> ArchiveManifestRecord:
         existing = self.manifests.get(manifest.manifest_id)
         if existing is not None:
@@ -764,6 +767,71 @@ def test_grace_classification_and_idempotent_rerun_zero_duplicates() -> None:
     assert con.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0] == 1
     assert len(control.manifests) == 2
     assert len(control.restored_sources) == 2
+
+
+@pytest.mark.parametrize("delete_after", [True, False])
+def test_restore_keeps_original_storage_timeline_for_billing(delete_after: bool) -> None:
+    sid = f"svc-restore-{uuid4().hex[:12]}"
+    observed = datetime.now(UTC).replace(microsecond=0)
+    written = observed - timedelta(days=60)
+    base, payload = make_test_archive_manifest(
+        f"m-{sid}",
+        written - timedelta(minutes=5),
+        written,
+        ({"event_id": "old-billing"},),
+        service_id=sid,
+        retention_deadline=written,
+        deletion_deadline=written + timedelta(minutes=15),
+    )
+    raw_key = f"raw/request/{written:%Y-%m-%dT%H:%M:%S}.000-abc.log.gz"
+    manifest = ArchiveManifest(
+        base.manifest_id,
+        ArchiveSourceObject(sid, "request", raw_key, "sha256:raw", 1_000_000_000, "v1"),
+        base.artifact,
+        base.coverage_start,
+        base.coverage_end,
+        base.retention_deadline,
+        base.deletion_authorization_deadline,
+        base.archive_epoch,
+    )
+    archive = ArchivePublication(InMemoryObjectStore())
+    archive.publish(manifest, payload)
+    dr_state = _sample_dr_state(sid)
+    dr_state["service_config"]["provisioning"]["cron_sync"]["delete_after"] = delete_after
+    s3 = _FakeS3Client()
+    s3.put_object(Bucket="bkt", Key="meta/dr_state.json", Body=json.dumps(dr_state).encode())
+    control = PostgresControlPlane()
+
+    restore_from_fos(
+        service_id=sid,
+        bucket="bkt",
+        region="us-east-1",
+        fastly_api_key="tok",
+        restore_serving_state=False,
+        s3_client=s3,
+        archive=archive,
+        control=control,
+        metadata_con=_make_sqlite_metadata_db(),
+        ensure_fos_key_fn=lambda *_a, **_kw: {"access_key": "ak", "secret_key": "sk"},
+        save_config_fn=lambda _sid, _cfg: None,
+        clear_fos_client_fn=lambda _sid: None,
+        ensure_pg_schema_fn=lambda: True,
+        now=observed,
+    )
+
+    live, deleted, minimum, complete, _ = control.storage_billing_summary(
+        sid, observed - timedelta(hours=1), observed + timedelta(days=1)
+    )
+    # Deleted raw files are past their 30-day minimum; retained ones are still stored.
+    stored_bytes = len(payload) + (0 if delete_after else 1_000_000_000)
+    assert complete
+    assert deleted == 0
+    assert minimum == 0
+    assert live == pytest.approx(stored_bytes * 25 / 1e9)
+    day = written.replace(hour=0, minute=0, second=0)
+    assert control.source_activity(sid, day, day + timedelta(days=1), "day") == [
+        (f"{written:%Y-%m-%d}", 1, 1_000_000_000)
+    ]
 
 
 @pytest.mark.no_postgres

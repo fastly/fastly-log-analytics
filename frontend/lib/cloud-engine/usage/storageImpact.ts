@@ -11,9 +11,10 @@ export interface StorageImpactBreakdown {
   processedRequestBytes: number;
   processedRumBytes: number;
   processedObjects: number;
-  /** Parquet compaction deleted inside the window. */
+  processedRequestObjects: number;
+  /** Parquet compaction deleted inside the window and still billed. */
   compactionDeletedBytes: number;
-  /** Parquet the retention job expired inside the window. */
+  /** Parquet the retention job expired inside the window and still billed. */
   retentionDeletedBytes: number;
   /**
    * False when the service keeps raw logs (`delete_after` off): the raw files are then live objects and the
@@ -38,8 +39,10 @@ export function storageImpactBreakdown(input: {
   window: { from: number; to: number };
 }): StorageImpactBreakdown {
   const processed = input.live.filter((interval) => PROCESSED.has(interval.dataset));
+  // The window is one minimum billing term long, so a file created before it is no longer billed.
   const deletions = input.fosRows.filter(
-    (row) => isDeletion(row) && row.timestamp > input.window.from && row.timestamp <= input.window.to,
+    (row) => isDeletion(row) && row.timestamp > input.window.from && row.timestamp <= input.window.to &&
+      (row.created_at === undefined || row.created_at > input.window.from),
   );
   const sum = (rows: FosUsageRow[]) => rows.reduce((total, row) => total + row.bytes_deleted, 0);
   const liveBytes = (dataset: string) =>
@@ -67,6 +70,7 @@ export function storageImpactBreakdown(input: {
       .filter((interval) => interval.dataset === "pq_rum")
       .reduce((total, interval) => total + interval.bytes, 0),
     processedObjects: processed.length,
+    processedRequestObjects: processed.filter((interval) => interval.dataset === "pq_request").length,
     compactionDeletedBytes: sum(
       deletions.filter((row) => PROCESSED.has(row.dataset) && row.caller.includes("compact")),
     ),

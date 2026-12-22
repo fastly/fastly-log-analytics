@@ -589,13 +589,9 @@ def test_download_file_from_local_cache_fos_and_cdn(client, override_source, tmp
         fake_body.iter_chunks.return_value = [b"fos-data"]
         fake_fos = MagicMock()
         fake_fos.get_object.return_value = {"Body": fake_body, "ContentType": "text/plain", "ContentLength": 8}
-        with (
-            patch("backend.core.fos_client._get_fos_client", return_value=fake_fos),
-            patch("backend.utils.telemetry.record_call") as mock_record,
-        ):
+        with patch("backend.core.fos_client._get_fos_client", return_value=fake_fos):
             resp_fos = client.get("/api/download?key=raw_prefix/file.log")
             assert resp_fos.status_code == 200 and b"".join(resp_fos.iter_bytes()) == b"fos-data"
-            mock_record.assert_called_once()
             fake_body.close.assert_called_once()
 
         override_source["cdn_url"], override_source["cdn_secret"] = "https://mycdn.global.ssl.fastly.net", "secret123"
@@ -1317,12 +1313,14 @@ def test_usage_operations_prefers_local_service_log_over_platform(client):
         "service_id": svc,
         "logging_service_id": svc,
     }
+    params = {"start": "2026-11-22T12:00:00Z", "end": "2026-11-22T12:59:59Z", "by": "hour"}
     try:
-        with patch("backend.routers.usage._fastly_api") as platform:
-            response = client.get(
-                "/api/usage/operations",
-                params={"start": "2026-11-22T12:00:00Z", "end": "2026-11-22T12:59:59Z", "by": "hour"},
-            )
+        # Metering records every S3 request whether or not usage logging is on, so the default (off) is complete.
+        with (
+            patch("backend.config.load_usage_logging_config", return_value={"enabled": False}),
+            patch("backend.routers.usage._fastly_api") as platform,
+        ):
+            response = client.get("/api/usage/operations", params=params)
         assert response.status_code == 200
         body = response.json()
         assert body["source"] == "local"
@@ -1564,7 +1562,7 @@ def test_usage_rum_breakdown_counts_high_scale_beacons_in_the_exact_window(clien
     class BeaconClient:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             calls.append((sql, params or {}))
-            return [{"date": "2026-11-07", "beacons": 3900}] if "rum_beacons_by_date" in sql else []
+            return [{"date": "2026-11-07", "beacons": 3900, "log_objects": 12}] if "rum_beacons_by_date" in sql else []
 
     watermark = ServingWatermark(svc, "request", 0, None, None, None, None, None, True)
     registry = HighScaleServiceRegistry({svc: HighScaleService(svc, BeaconClient(), b"test-secret", watermark)})
@@ -1583,15 +1581,46 @@ def test_usage_rum_breakdown_counts_high_scale_beacons_in_the_exact_window(clien
     assert r.status_code == 200
     body = r.json()
     assert body["data"] == [
-        {"date": "2026-11-07", "beacon_count": 3900, "estimated_class_a_ops": 3900, "estimated_cost_usd": 0.039}
+        {"date": "2026-11-07", "beacon_count": 3900, "estimated_class_a_ops": 12, "estimated_cost_usd": 0.00012}
     ]
-    assert body["total_beacons"] == 3900
+    assert (body["total_beacons"], body["total_estimated_class_a"]) == (3900, 12)
+    assert "log line" in body["note"] and "Each beacon is one FOS Class A operation" not in body["note"]
     ((_sql, params),) = calls
     assert params["service_id"] == svc
     assert (params["start"], params["end"]) == (
         datetime(2026, 11, 7, 21, 40, tzinfo=UTC),
         datetime(2026, 11, 7, 22, 40, tzinfo=UTC),
     )
+
+
+def test_usage_rum_breakdown_averages_over_the_days_high_scale_still_keeps(client):
+    svc = "test_usage_rum_breakdown_ttl_svc"
+
+    class BeaconClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            return [{"date": "2026-11-07", "beacons": 3000, "log_objects": 12}] if "rum_beacons_by_date" in sql else []
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_source] = lambda: {"name": svc, "service_id": svc}
+    try:
+        with patch(
+            "backend.routers.usage.get_high_scale_service_registry", return_value=_hs_registry(svc, BeaconClient())
+        ):
+            bodies = [
+                client.get(
+                    "/api/usage/rum-breakdown",
+                    params={"start": (now - timedelta(days=days)).isoformat(), "end": now.isoformat()},
+                ).json()
+                for days in (60, 30)
+            ]
+    finally:
+        app.dependency_overrides.pop(get_source, None)
+
+    long_window, preset = bodies
+    assert long_window["average_beacons_per_day"] == pytest.approx(100, rel=0.01)
+    assert "kept for 30 days" in long_window["note"]
+    assert preset["average_beacons_per_day"] == pytest.approx(100, rel=0.01)
+    assert "kept for 30 days" not in preset["note"]
 
 
 def _hs_registry(svc: str, client: object):
@@ -1652,7 +1681,11 @@ def test_prefill_rum_beacons_per_day_averages_high_scale_beacons_over_the_rum_re
                 raise RuntimeError("clickhouse unavailable")
             calls.append(params or {})
             assert "rum_beacons_by_date" in sql
-            return [{"date": "2026-11-06", "beacons": 100}, {"date": "2026-11-07", "beacons": 50}]
+            return [
+                {"date": "2026-11-06", "beacons": 100, "log_objects": 4},
+                {"date": "2026-11-07", "beacons": 50, "log_objects": 2},
+                {"date": datetime.now(UTC).strftime("%Y-%m-%d"), "beacons": 6, "log_objects": 1},
+            ]
 
     beacon_client = BeaconClient()
     cfg = {"provisioning": {"cron_sync": {"data_retention_days": 14, "rum_retention_days": 7}}}
@@ -1775,7 +1808,13 @@ def test_current_storage_counts_the_high_scale_archive_and_recently_expired_arti
     src = {"name": "svc-archive-usage", "service_id": "svc-archive-usage", "bucket": "b", "prefix": ""}
     _STORAGE_INSPECTION_CACHE[("svc-archive-usage", "b", "")] = (1000, 2, 0, 0)
     app.dependency_overrides[get_source] = lambda: src
-    summary = {"live_bytes": 5_000_000, "live_objects": 30, "expired_30d_bytes": 2_000_000, "live_rum_bytes": 1_000_000}
+    summary = {
+        "live_bytes": 5_000_000,
+        "live_objects": 30,
+        "expired_30d_bytes": 2_000_000,
+        "live_rum_bytes": 1_000_000,
+        "live_rum_objects": 6,
+    }
     try:
         with (
             patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 0, "total_bytes": 0}),
@@ -1804,8 +1843,8 @@ def test_current_storage_counts_the_high_scale_archive_and_recently_expired_arti
         assert (body["processed_request_bytes"], body["processed_rum_bytes"], body["processed_objects"]) == (
             4_000_000,
             1_000_000,
-            30,
-        ), "the archive splits into kept request and RUM data"
+            24,
+        ), "the archive splits into kept request and RUM data, and the object count covers the request data"
         assert body["raw_logs_deleted"] is True
     finally:
         app.dependency_overrides.pop(get_source, None)
@@ -2457,6 +2496,51 @@ def test_download_file_streams_from_fos_when_no_cdn(client, test_service_source)
     assert 'filename="file.log"' in resp.headers.get("content-disposition", "")
     assert "no-store" in resp.headers.get("cache-control", "")
     fake_s3.get_object.assert_called_once_with(Bucket="test-bucket", Key="raw/file.log")
+
+
+@pytest.mark.parametrize("via_cdn", [False, True], ids=["native_fos", "cdn_stream"])
+def test_download_file_is_metered_exactly_once(client, test_service_source, via_cdn):
+    import boto3
+    from moto import mock_aws
+
+    from backend.core.metadata import usage_log as usage_log_db
+    from backend.utils import telemetry
+    from backend.utils.telemetry import fos_metering
+
+    service_id = test_service_source["service_id"]
+    usage_log_db.clear_usage_log(service_id)
+    source = {**test_service_source, "name": service_id, "bucket": "test-bucket"}
+    if via_cdn:
+        source |= {"cdn_url": "https://cdn.global.ssl.fastly.net", "cdn_secret": "secret123"}
+    app.dependency_overrides[get_source] = lambda: source
+
+    telemetry._reset_for_tests()
+    with mock_aws():
+        s3 = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+        s3.create_bucket(Bucket="test-bucket")
+        s3.put_object(Bucket="test-bucket", Key="raw/file.log", Body=b"helloworld")
+        fos_metering.install_fos_metering(s3, service_id=service_id, service="FOS")
+        cdn_response = MagicMock()
+        cdn_response.headers = {"Content-Length": "10", "X-Cache": "HIT"}
+        cdn_response.read = MagicMock(side_effect=[b"helloworld", b""])
+        with (
+            patch("backend.config.is_usage_logging_enabled", return_value=True),
+            patch("backend.utils.telemetry.metrics._load_service_source", return_value=source),
+            patch("backend.core.fos_client._cache_dir", return_value="/nonexistent"),
+            patch("backend.core.fos_client._get_fos_client", return_value=s3),
+            patch("urllib.request.urlopen", return_value=cdn_response),
+        ):
+            resp = client.get("/api/download", headers=SVC_HEADERS, params={"key": "raw/file.log"})
+            telemetry._flush_log_writes_for_tests()
+    telemetry._reset_for_tests()
+
+    assert resp.content == b"helloworld"
+    rows = usage_log_db.get_con(service_id).execute(
+        "SELECT operation_class, operation_type FROM usage_log WHERE service_id = ?", (service_id,)
+    )
+    assert [(r["operation_class"], r["operation_type"]) for r in rows.fetchall()] == [
+        ("CDN", "GET") if via_cdn else ("B", "GET")
+    ]
 
 
 def test_download_file_502s_when_fos_raises(client, test_service_source):

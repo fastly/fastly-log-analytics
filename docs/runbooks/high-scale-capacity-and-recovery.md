@@ -147,14 +147,20 @@ vitals.
 
 ### Latest RC2 measurements
 
-- **High-Scale (Kubernetes, 12 workers, single 8-vCPU / 16 GiB ClickHouse pod, 8 GiB / 6-thread backend):**
-  - **Live (`p=10s`):** **973 RPS** clean pass (0 missing, 0 duplicates). Earlier hybrid run passed at **245 live RPS + 9,749 synthetic rows/s**.
-  - **Seeded (`p=10s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, drain `2.51s`, lag `121.2s`, `100/100` under-load pages `≤ 13.97s`, `/insights` cold run `2.16s`, `/query` cold 1h `1.98s`).
-  - **Seeded (`p=60s`):** **100,000 target rows/s PASS** (`12,000,000 / 12,000,000` matched, 0 missing, 0 duplicates, `100/100` under-load pages `≤ 10.69s`).
-  - The load-generator FOS uploader sustained `~19.7k rows/s` during those 12M-row runs (`~608s` write window), so higher sustained rates require a cloud-side or in-cluster generator.
-- **Cloud (Compute, `ingest_fanout=8`, `ingest_relay=4`, `DEFAULT_SEGMENT_BYTES=6 MiB`):**
-  - **Live:** **2,500 target RPS** (`285,127 / 285,127` matched, lag `259.7s`, `summary_bundle` peak `588 ms / 72 MiB`); clean pass at **252 live RPS**; **498 live RPS** pass with warning.
-  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **5,888 rows/s sustained**, keeping pace with the uploader (`720,000 / 720,000` matched, 0 missing, 0 duplicates, lag `77.2s`; the last rows were in within `10 s` of the last file, `raw_waiting=0`, `max_vcpu 96 ms / 39 MiB`, `summary_bundle max 669 ms / 80 MiB`).
+The [README](../../README.md#measured-capacity) has the results. They ran on:
+
+| Result | Build | Ran on |
+|---|---|---|
+| High-Scale, 943 live RPS | `665d46223` | 12 ingest workers (1 CPU / 2 GiB each), one ClickHouse pod with 6 CPU / 8 GiB, PostgreSQL with 4 CPU / 6 GiB, one backend with 4 CPU / 12 GiB |
+| High-Scale, 238 live RPS + 9,749 rows/s | `8b3fa623e` | The same |
+| High-Scale, direct, `60 s` period | `b3c1c275d`, upgraded to `e44aaed3c` during the test | The same, but ClickHouse with 8 CPU / 16 GiB |
+| High-Scale, direct, `10 s` period | `8e0ab9fd1` | The same, but ClickHouse with 8 CPU / 16 GiB |
+| Cloud, 244 / 484 / 952 live RPS | `e2f893d07` / `8b3fa623e` / `46d10c12c` | Fastly Compute |
+| Cloud, direct | `8e0ab9fd1` | Fastly Compute with `ingest_fanout=8`, `ingest_relay=4` and `DEFAULT_SEGMENT_BYTES` of 6 MiB |
+
+Both direct High-Scale runs asked for 100,000 rows/s. The laptop writing them managed 18,190 and 19,540, so a higher result needs a generator in the cloud. Live RPS counts the requests sent while the rate was held, without warm-up or drain. Figures published before December 22 estimated it and were up to 4% too high.
+
+A page is in time when it finishes loading within 15 seconds on a first visit and 10 on a repeat visit. Insights gets longer: 15 seconds on High-Scale and 20 on Cloud.
 
 ### Earlier RC2 measurements (`8b3fa623e`)
 
@@ -171,14 +177,14 @@ The ClickHouse container reported no CPU quota despite its configured limit. Don
 
 | Target | Live requests/s | Synthetic rows/s | Live ingest lag | Page p50 / p95 | Browser checks |
 |---:|---:|---:|---:|---:|---|
-| 1,000 | 973 | 0 | 0.4 s | 1.89 / 3.07 s | 200/200 |
-| 2,500 | 251 | 2,250 | 21.5 s | 1.82 / 3.28 s | 200/200 |
-| 5,000 | 249 | 4,750 | 21.8 s | 1.98 / 4.00 s | 200/200 |
-| 10,000 | 245 | 9,749 | 22.8 s | 2.22 / 5.37 s | 200/200 |
-| 15,000 | 245 | 14,749 | 123.5 s | Incomplete | 132/200, failed |
-| 25,000 | 244 | 17,593 | 155.3 s | Incomplete | 132/200, failed; generator missed target |
+| 1,000 | 945 | 0 | 0.4 s | 1.89 / 3.07 s | 200/200 |
+| 2,500 | 244 | 2,250 | 21.5 s | 1.82 / 3.28 s | 200/200 |
+| 5,000 | 241 | 4,750 | 21.8 s | 1.98 / 4.00 s | 200/200 |
+| 10,000 | 238 | 9,749 | 22.8 s | 2.22 / 5.37 s | 200/200 |
+| 15,000 | 239 | 14,749 | 123.5 s | Incomplete | 132/200, failed |
+| 25,000 | 237 | 17,593 | 155.3 s | Incomplete | 132/200, failed; generator missed target |
 
-Rates are rounded. Live RPS excludes warm-up and drain. Lag is the observed live-stream catch-up metric, not a per-event percentile. Browser times combine cold and warm visits across routes and ranges. The first live 500 RPS run missed 50 requests and two beacons. A repeat at 495 RPS matched all IDs but didn't explain the first gaps. The 1,000 stage missed one request before raw storage. At 10,000, one duplicate was already in raw storage. At 15,000 all 8.85 million seeded IDs and all live IDs matched, but Sessions timed out. A separate live-only 2,500 RPS attempt failed on the client transport path.
+Rates are rounded. Live RPS excludes warm-up and drain. Lag is the observed live-stream catch-up metric, not a per-event percentile. Browser times combine cold and warm visits across routes and ranges. The first live 500 RPS run missed 50 requests and two beacons. A repeat at 480 RPS matched all IDs but didn't explain the first gaps. The 1,000 stage missed one request before raw storage. At 10,000, one duplicate was already in raw storage. At 15,000 all 8.85 million seeded IDs and all live IDs matched, but Sessions timed out. A separate live-only 2,500 RPS attempt failed on the client transport path.
 
 Three live requests at the 25,000 target were missing before raw storage. The tests retained data between stages. A subsequent 100 RPS check after a Sessions optimization still exceeded latency limits on Network and Dashboard. Before sizing a deployment, repeat the workload with representative history and concurrent readers. Require bounded lag, complete ID reconciliation and acceptable page latency together. A drained queue alone isn't a pass.
 

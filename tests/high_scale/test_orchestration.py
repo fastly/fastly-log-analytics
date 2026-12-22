@@ -3952,6 +3952,65 @@ def test_prune_expired_ledger_rows_respects_retention_bounds_fks_and_pending() -
         _cleanup()
 
 
+def test_storage_billing_reports_windows_reaching_pruned_ledger_rows_as_incomplete() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-pruned-window"
+    now = datetime.now(UTC)
+
+    def _cleanup() -> None:
+        with control.transaction() as conn:
+            conn.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))
+            conn.execute("DELETE FROM high_scale_billing_prune_horizons WHERE service_id = %s", (sid,))
+
+    _cleanup()
+    try:
+        with control.transaction() as conn:
+            conn.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, discovered_at, updated_at) VALUES (%s, %s, 'request', 'k', 'c', 1000000000, "
+                "'source_deleted', %s, %s)",
+                (f"{sid}:k", sid, now - timedelta(days=70), now - timedelta(days=40)),
+            )
+        old = (now - timedelta(days=50), now - timedelta(days=45))
+        recent = (now - timedelta(days=20), now)
+        before = control.storage_billing_summary(sid, *old)
+        assert before[1] == pytest.approx(120.0) and before[3] is True
+
+        assert control.prune_expired_ledger_rows(sid, {"request": 10})["source_objects"] == 1
+
+        after = control.storage_billing_summary(sid, *old)
+        assert after[1] == 0.0 and after[3] is False
+        assert "high-scale:pruned_ledger_rows" in after[4]
+        assert control.storage_billing_summary(sid, *recent)[3] is True
+        multi = control.storage_billing_summaries_multi(sid, [old, recent])
+        assert (multi[old][3], multi[recent][3]) == (False, True)
+    finally:
+        _cleanup()
+
+
+def test_schema_marks_services_that_may_have_pruned_rows_before_the_horizon_table_existed() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    sid = "svc-horizon-seed"
+    now = datetime.now(UTC)
+    with control.transaction() as conn:
+        conn.execute("DROP TABLE high_scale_billing_prune_horizons")
+        conn.execute(
+            "INSERT INTO high_scale_ownership (service_id, owner_epoch, current_owner, source_cursor) "
+            "VALUES (%s, 1, 'owner', '') ON CONFLICT (service_id) DO NOTHING",
+            (sid,),
+        )
+    try:
+        control.create_schema()
+        assert control.storage_billing_summary(sid, now - timedelta(days=40), now)[3] is False
+        assert control.storage_billing_summary(sid, now - timedelta(days=30), now)[3] is True
+    finally:
+        with control.transaction() as conn:
+            conn.execute("DELETE FROM high_scale_billing_prune_horizons")
+            conn.execute("DELETE FROM high_scale_ownership WHERE service_id = %s", (sid,))
+
+
 def test_deletion_sweeper_also_runs_the_archive_expirer() -> None:
     expirer = MagicMock()
     controller = MagicMock()
@@ -4009,37 +4068,35 @@ def test_expirable_archive_manifests_selects_only_old_source_deleted_rows_of_ret
             connection.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
 
 
-def test_archive_storage_summary_separates_live_recently_expired_and_old_expired_bytes() -> None:
+def test_archive_storage_summary_counts_expired_bytes_only_while_their_30_day_minimum_runs() -> None:
     control = PostgresControlPlane()
     control.create_schema()
     sid = "svc-archive-summary"
 
-    def insert(manifest_id, state, size, expired_days_ago=None, domain="request"):
+    def insert(manifest_id, state, size, age_days=0, expired_days_ago=None, domain="request"):
         with control.transaction() as connection:
             connection.execute(
                 "INSERT INTO high_scale_archive_manifests (manifest_id, service_id, domain, source_key, source_checksum, "
                 "source_size, artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
                 "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
-                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, archive_expired_at) VALUES "
+                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, created_at, archive_expired_at) VALUES "
                 "(%s, %s, %s, %s, 'c', 1, %s, 'c', %s, 1, 1, 'd', 'v', 'v', clock_timestamp(), clock_timestamp(), "
-                "clock_timestamp(), clock_timestamp(), 0, 1, %s, "
+                "clock_timestamp(), clock_timestamp(), 0, 1, %s, clock_timestamp() - make_interval(days => %s::int), "
                 "CASE WHEN %s::int IS NULL THEN NULL ELSE clock_timestamp() - make_interval(days => %s::int) END)",
-                (manifest_id, sid, domain, f"raw/{manifest_id}", f"s3://a/{manifest_id}.parquet", size, state, expired_days_ago, expired_days_ago),
+                (manifest_id, sid, domain, f"raw/{manifest_id}", f"s3://a/{manifest_id}.parquet", size, state, age_days, expired_days_ago, expired_days_ago),
             )
 
     try:
         insert("live", "source_deleted", 100)
-        insert("recent", "source_deleted", 200, expired_days_ago=1)
-        insert("old", "source_deleted", 400, expired_days_ago=40)
+        insert("expired-young", "source_deleted", 200, age_days=10, expired_days_ago=1)
+        insert("expired-old", "source_deleted", 400, age_days=45, expired_days_ago=1)
         insert("uploading", "artifact_uploading", 800)
         insert("vitals", "source_deleted", 30, domain="rum_vitals")
         insert("errors", "source_deleted", 20, domain="rum_errors")
         assert control.archive_storage_summary(sid) == {
-            "live_bytes": 150, "live_objects": 9, "expired_30d_bytes": 200, "live_rum_bytes": 50
+            "live_bytes": 150, "live_objects": 9, "expired_30d_bytes": 200, "live_rum_bytes": 50, "live_rum_objects": 6
         }  # fmt: skip
-        assert control.archive_storage_summary("svc-with-no-archive") == {
-            "live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0, "live_rum_bytes": 0
-        }  # fmt: skip
+        assert set(control.archive_storage_summary("svc-with-no-archive").values()) == {0}
     finally:
         with control.transaction() as connection:
             connection.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))
@@ -4132,7 +4189,7 @@ def test_source_activity_buckets_processed_rows_and_bytes_by_discovery_time_in_t
 def _stored_activity_hours(control: PostgresControlPlane, sid: str) -> dict[datetime, tuple[int, int, int]]:
     with control.transaction(read_only=True) as connection:
         rows = connection.execute(
-            "SELECT hour, objects, accepted_rows, size_bytes FROM high_scale_source_activity_hours WHERE service_id=%s",
+            "SELECT hour, objects, log_lines, size_bytes FROM high_scale_source_activity_hours WHERE service_id=%s",
             (sid,),
         ).fetchall()
     return {row[0].astimezone(UTC): (row[1], row[2], row[3]) for row in rows}
@@ -4186,6 +4243,27 @@ def test_source_activity_counts_a_finished_hour_once_and_an_unfinished_one_every
     assert sum(rows for _, rows, _ in led.activity("day")) == 45
 
 
+def test_activity_counts_raw_log_lines_and_recounts_hours_stored_as_decoded_rows(activity_ledger) -> None:
+    led = activity_ledger
+    label = "%Y-%m-%dT%H:00"
+    with led.control.transaction() as connection:
+        connection.execute("ALTER TABLE high_scale_source_activity_hours DROP COLUMN log_lines")
+    led.control.create_schema()
+    with led.control.transaction() as connection:
+        # RUM beacon lines expand into several rows each, which hours stored before this counted.
+        connection.execute("UPDATE high_scale_source_objects SET log_lines=2 WHERE object_key='raw/request/old'")
+        connection.execute("UPDATE high_scale_source_objects SET log_lines=1 WHERE object_key='raw/request/new'")
+        connection.execute(
+            "INSERT INTO high_scale_source_activity_hours (service_id, hour, objects, accepted_rows, size_bytes) "
+            "VALUES (%s, %s, 1, 10, 100)",
+            (led.sid, led.old),
+        )
+
+    assert led.activity("hour") == [(led.old.strftime(label), 2, 100), (led.hour.strftime(label), 1, 300)]
+    assert _stored_activity_hours(led.control, led.sid)[led.old] == (1, 2, 100)
+    assert sum(lines for _, lines, _ in led.activity("day")) == 3
+
+
 def test_a_first_month_of_activity_keeps_the_hours_counted_before_a_timeout(activity_ledger, monkeypatch) -> None:
     led = activity_ledger
     finish, calls = led.control._finish_activity_hours, []
@@ -4224,7 +4302,7 @@ def test_stored_activity_hours_go_with_the_ledger_rows_they_count(activity_ledge
     assert led.activity("hour") == []
 
 
-def test_source_storage_window_counts_every_discovered_object_and_splits_rum_bytes() -> None:
+def test_source_storage_window_counts_stored_objects_and_recently_deleted_ones() -> None:
     control = PostgresControlPlane()
     control.create_schema()
     sid = "svc-source-storage"
@@ -4237,15 +4315,16 @@ def test_source_storage_window_counts_every_discovered_object_and_splits_rum_byt
             ("raw/request/b", "request", "discovered", 200, 0, datetime(2026, 11, 1, tzinfo=UTC)),
             ("raw/rum/c", "rum_vitals", "source_deleted", 30, 3, datetime(2026, 11, 2, tzinfo=UTC)),
             ("raw/rum/d", "rum_errors", "source_missing", 4, 0, end),
+            ("raw/rum/kept", "rum_errors", "acknowledged", 7, 1, start - timedelta(days=40)),
             ("raw/request/before", "request", "source_deleted", 9999, 1, start - timedelta(milliseconds=1)),
             ("raw/rum/after", "rum_vitals", "source_deleted", 9999, 1, end + timedelta(milliseconds=1)),
         ],
     )
     try:
-        assert control.source_storage_window(sid, start, end) == {"files": 4, "bytes": 1234, "rum_bytes": 34}
-        assert control.source_storage_window("svc-with-no-sources", start, end) == {
-            "files": 0, "bytes": 0, "rum_bytes": 0
+        assert control.source_storage_window(sid, start, end) == {
+            "files": 5, "bytes": 1241, "rum_bytes": 41, "stored_files": 2, "stored_bytes": 207, "stored_rum_bytes": 7
         }  # fmt: skip
+        assert set(control.source_storage_window("svc-with-no-sources", start, end).values()) == {0}
     finally:
         with control.transaction() as connection:
             connection.execute("DELETE FROM high_scale_source_objects WHERE service_id = %s", (sid,))

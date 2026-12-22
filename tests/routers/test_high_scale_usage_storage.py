@@ -188,7 +188,7 @@ def test_source_objects_activity_covering_index_registered_and_built():
     idx_map = dict(_CONCURRENT_BILLING_INDEXES)
     assert SOURCE_OBJECTS_ACTIVITY_INDEX in idx_map
     ddl = idx_map[SOURCE_OBJECTS_ACTIVITY_INDEX]
-    assert "INCLUDE (accepted_rows, size_bytes)" in ddl
+    assert "INCLUDE (log_lines, accepted_rows, malformed_rows, size_bytes)" in ddl
     assert "WHERE status NOT IN ('discovered', 'claimed')" in ddl
 
     executed: list[str] = []
@@ -383,9 +383,9 @@ def test_storage_billing_summaries_multi_batches_source_and_archive_queries():
             res = MagicMock()
             if "high_scale_source_objects" in sql:
                 res.fetchall.return_value = [
-                    (0, 10.0, 1.0, 2.0, 0),
-                    (1, 20.0, 2.0, 3.0, 1),
-                    (2, 30.0, 3.0, 4.0, 0),
+                    (0, 10.0, 1.0, 2.0, 0, None),
+                    (1, 20.0, 2.0, 3.0, 1, None),
+                    (2, 30.0, 3.0, 4.0, 0, None),
                 ]
             else:
                 res.fetchall.return_value = [

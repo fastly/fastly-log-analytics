@@ -135,25 +135,26 @@ describe("bucketUsage", () => {
     expect(points.reduce((n, p) => n + p.bytesOut, 0)).toBe(0);
   });
 
-  it("counts request and RUM ingestion but not telemetry flushes or rewrites", () => {
+  it("counts raw request and RUM log lines, not decoded rows, telemetry flushes or rewrites", () => {
+    const run = (index: number, lines: number, rows = lines) => ({
+      ...fixtureUsageInput.rows.cron_runs[index],
+      lines_read: lines,
+      rows_written: rows,
+    });
     const withIngest = bucketUsage(
       {
         ...fixtureUsageInput.rows,
         cron_runs: [
-          { ...fixtureUsageInput.rows.cron_runs[2], rows_written: 1_250 },
-          { ...fixtureUsageInput.rows.cron_runs[2], cron_kind: "rum_ingest", rows_written: 50 },
-          { ...fixtureUsageInput.rows.cron_runs[1], rows_written: 400 },
-          { ...fixtureUsageInput.rows.cron_runs[2], cron_kind: "summary_bundle", rows_written: 900 },
-          { ...fixtureUsageInput.rows.cron_runs[2], started_at: FIXTURE_NOW + 1, rows_written: 800 },
+          run(2, 1_250, 1_249),
+          { ...run(2, 50, 300), cron_kind: "rum_ingest" },
+          run(1, 400),
+          { ...run(2, 900), cron_kind: "summary_bundle" },
+          { ...run(2, 800), started_at: FIXTURE_NOW + 1 },
         ],
       },
       { from, to: FIXTURE_NOW, by: "day" },
     );
-    const totalIngested = withIngest.reduce(
-      (sum, p) => sum + p.ingestedRows,
-      0,
-    );
-    expect(totalIngested).toBe(1_300);
+    expect(withIngest.reduce((sum, p) => sum + p.logLines, 0)).toBe(1_300);
   });
 
   it("uses CDN bandwidth buckets for bytesOut when provided", () => {
@@ -208,6 +209,7 @@ describe("bucketUsage", () => {
             deleted_files: 4,
             parquet_files_written: 1,
             bytes_written: 160_000,
+            lines_read: 2_000,
             rows_written: 2_000,
             worker_executions: 1,
             idle_ticks: 5,
@@ -223,6 +225,6 @@ describe("bucketUsage", () => {
     expect(point?.usd).toBeGreaterThan(0);
     expect(point?.requests).toBe(0);
     expect(point?.computeRequests).toBe(1 + 1 + 5);
-    expect(point?.ingestedRows).toBe(2_000);
+    expect(point?.logLines).toBe(2_000);
   });
 });

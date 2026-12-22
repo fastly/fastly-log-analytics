@@ -7135,6 +7135,10 @@ export interface components {
              * @default true
              */
             raw_logs_deleted: boolean;
+            /** Raw Stored Request Bytes */
+            raw_stored_request_bytes?: number | null;
+            /** Raw Stored Rum Bytes */
+            raw_stored_rum_bytes?: number | null;
             /** Compute Requests */
             compute_requests?: number | null;
             /** Compute Vcpu Ms */
@@ -12815,6 +12819,8 @@ export interface components {
             data_days: number;
             /** Log Period Seconds */
             log_period_seconds?: number | null;
+            /** Rum Log Period */
+            rum_log_period?: number | null;
             /**
              * Sample Rate
              * @default 100
@@ -12914,6 +12920,8 @@ export interface components {
             data_days: number;
             /** Log Period Seconds */
             log_period_seconds?: number | null;
+            /** Rum Log Period */
+            rum_log_period?: number | null;
             /**
              * Sample Rate
              * @default 100

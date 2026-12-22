@@ -61,11 +61,12 @@ function number(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-function fixedStoredBytes(runs: CronRunRow[]): number | null {
+/** Stored bytes the estimator doesn't model from traffic: RUM counts only when RUM isn't modeled. */
+function fixedStoredBytes(runs: CronRunRow[], rumModeled: boolean): number | null {
   const snapshot = reconcileSnapshot(runs);
   if (!snapshot || Object.keys(snapshot.datasets).length === 0) return null;
   return Object.entries(snapshot.datasets)
-    .filter(([name]) => !name.includes("request"))
+    .filter(([name]) => !name.includes("request") && !(rumModeled && name.includes("rum")))
     .reduce((sum, [, bytes]) => sum + number(bytes), 0);
 }
 
@@ -193,7 +194,9 @@ async function computeEstimatePrefill(
           bytes: rum.reduce((sum, run) => sum + (run.bytes_written ?? 0), 0),
         }
       : null,
-    fixedStoredBytes: runs ? fixedStoredBytes(runs) : null,
+    fixedStoredBytes: runs
+      ? fixedStoredBytes(runs, rum.some((run) => (run.lines_read ?? 0) > 0))
+      : null,
     minBilledDays: settings.min_billed_days,
   });
   return {

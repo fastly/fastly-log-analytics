@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import psycopg
 import pytest
 import time_machine
 
@@ -672,6 +673,42 @@ def test_close_all_leaves_a_connection_with_a_query_in_flight_to_its_owner():
     assert results["value"] == 1 and results["returned_after_query"] is False
 
 
+def _end_session_of(con: pg_connection.PgConnectionWrapper) -> None:
+    """What a Postgres restart does to every open connection."""
+    pid = con.execute("SELECT pg_backend_pid()").fetchone()[0]
+    with pg_connection.get_pg_pool().connection() as other:
+        other.execute("SELECT pg_terminate_backend(%s, 5000)", (pid,))
+
+
+def _logged_calls(service_id: str) -> int:
+    with pg_connection.get_pg_pool().connection() as other:
+        return other.execute("SELECT count(*) FROM usage_log WHERE service_id = %s", (service_id,)).fetchone()[0]
+
+
+def test_usage_logging_resumes_after_postgres_restarts():
+    sid = "svc_usage_after_restart"
+    usage_log.clear_usage_log(sid)
+    _end_session_of(usage_log_db.get_con(sid))
+    for number in range(4):
+        usage_log.log_usage_calls(sid, [{"service": "FOS", "method": "PutObject", "path": f"/{number}", "bytes": 1}])
+    # Only the write that found the connection gone is lost.
+    assert _logged_calls(sid) == 3
+
+
+def test_a_transaction_cut_off_by_a_restart_writes_nothing():
+    sid = "svc_cut_off_transaction"
+    usage_log.clear_usage_log(sid)
+    con = usage_log_db.get_con(sid)
+    insert = "INSERT INTO usage_log (timestamp, service_id, url) VALUES (?, ?, ?)"
+    with con.transaction():
+        con.execute(insert, (iso_z_now(), sid, "/before"))
+        _end_session_of(con)
+        for _ in range(2):
+            with pytest.raises(psycopg.OperationalError):
+                con.execute(insert, (iso_z_now(), sid, "/after"))
+    assert _logged_calls(sid) == 0
+
+
 def test_return_to_pool_once_is_atomic_under_contention():
     pool, returned, start = MagicMock(), [False], threading.Barrier(8)
     threads = [
@@ -683,6 +720,25 @@ def test_return_to_pool_once_is_atomic_under_contention():
     for t in threads:
         t.join(10)
     assert pool.putconn.call_count == 1
+
+
+def test_log_usage_calls_bills_only_object_storage_and_cdn_calls():
+    sid = "svc_usage_billable_only"
+    usage_log.clear_usage_log(sid)
+    usage_log.log_usage_calls(
+        sid,
+        [
+            {"service": "ClickHouse", "method": "POST", "path": "clickhouse/execute", "bytes": 10},
+            {"service": "Fastly API", "method": "GET", "path": "/service/x/version"},
+            {"service": "NPM Registry", "method": "GET", "path": "https://registry.npmjs.org/x"},
+            {"service": "FOS", "method": "GET", "path": "/bucket/key"},
+        ],
+    )
+
+    con = usage_log_db.get_con(sid)
+    for table in ("usage_log", "usage_log_hourly_summary"):
+        rows = con.execute(f"SELECT operation_class, operation_type FROM {table} WHERE service_id = ?", (sid,))
+        assert [(r["operation_class"], r["operation_type"]) for r in rows.fetchall()] == [("B", "GET")], table
 
 
 def test_log_usage_calls_and_synthetic_updates_hourly_summary():

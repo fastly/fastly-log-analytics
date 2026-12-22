@@ -54,10 +54,31 @@ describe("storageImpactBreakdown", () => {
       processedRequestBytes: 700,
       processedRumBytes: 100,
       processedObjects: 2,
+      processedRequestObjects: 1,
       compactionDeletedBytes: 220,
       retentionDeletedBytes: 90,
       rawLogsDeleted: true,
     });
+  });
+
+  it("stops counting a deleted file as still billed once it is older than the minimum billing term", () => {
+    const aged = (caller: string, bytes: number, createdAt: number) => ({
+      ...deletion("pq_request", caller, bytes),
+      created_at: createdAt,
+    });
+    const out = storageImpactBreakdown({
+      live: [],
+      ingestDeleted: [],
+      fosRows: [
+        aged("cron:retention", 500, now - 45 * DAY),
+        aged("cron:retention", 60, now - 7 * DAY),
+        aged("worker:request_compact", 800, now - 31 * DAY),
+        aged("worker:request_compact", 9, now - DAY),
+      ],
+      window,
+    });
+    expect(out.retentionDeletedBytes).toBe(60);
+    expect(out.compactionDeletedBytes).toBe(9);
   });
 
   it("does not renew the minimum term for an old object deleted yesterday, even with matching FOS usage", () => {

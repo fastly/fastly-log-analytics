@@ -154,6 +154,7 @@ class _PrefillRatesBase(_BillingRatesMixin, BaseResponse):
     estimated_bytes_per_line: int | None = None
     data_days: int = 0
     log_period_seconds: int | None = None
+    rum_log_period: int | None = None
     sample_rate: int = 100
     edge_only: bool = False
     delete_after: bool = True
@@ -249,9 +250,12 @@ class CurrentStorageResponse(BaseResponse):
     # Data kept after processing (High-Scale archive, Cloud Parquet), split by domain.
     processed_request_bytes: int = 0
     processed_rum_bytes: int = 0
-    processed_objects: int = 0
+    processed_objects: int = 0  # objects holding the request data
     # True when raw logs are deleted after ingest, so rum_bytes / regular_log_bytes are deleted-but-billed.
     raw_logs_deleted: bool = True
+    # High-Scale only: raw files still stored. When set, rum_bytes / regular_log_bytes are only the deleted ones.
+    raw_stored_request_bytes: int | None = None
+    raw_stored_rum_bytes: int | None = None
     compute_requests: int | None = None
     compute_vcpu_ms: float | None = None
     compute_billed_vcpu_ms: float | None = None

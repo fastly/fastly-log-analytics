@@ -21,7 +21,8 @@ export interface UsagePoint {
   requests: number;
   /** Internal Compute API / cron invocation count (never plotted as customer CDN requests). */
   computeRequests: number;
-  ingestedRows: number;
+  /** Raw request and RUM log lines ingested, not the rows they decode into. */
+  logLines: number;
 }
 
 const STEP_MS: Record<UsageBucketBy, number> = {
@@ -69,7 +70,7 @@ export function bucketUsage(
         bytesOut: 0,
         requests: 0,
         computeRequests: 0,
-        ingestedRows: 0,
+        logLines: 0,
       },
     ]),
   );
@@ -124,7 +125,7 @@ export function bucketUsage(
     const point = points.get(floorTo(run.started_at, range.by));
     if (point) {
       if (run.cron_kind === "request_ingest" || run.cron_kind === "rum_ingest") {
-        point.ingestedRows += run.rows_written ?? 0;
+        point.logLines += run.lines_read ?? 0;
       }
       if (deriveRequestsFromCrons) {
         point.computeRequests +=

@@ -59,15 +59,34 @@ describe('High-Scale estimator inputs', () => {
     expect(state.rateEgress).toBe(DEFAULTS.rateEgress)
   })
 
-  it('counts RUM raw-object uploads and reads rather than one upload per beacon', () => {
-    const base = { ...DEFAULTS, reqDay: 0, edgeReqDay: 0, rumBeaconsDay: 0 }
+  it('counts RUM raw objects per node per log period, not one upload per beacon', () => {
+    const base = { ...DEFAULTS, reqDay: 0, edgeReqDay: 0, rumBeaconsDay: 0, logNodes: 2, rumLogPeriod: 300 }
     const withoutRum = calculate(base)
     const withRum = calculate({ ...base, rumBeaconsDay: 1_000_000 })
-    expect(withRum.classAPerMonth - withoutRum.classAPerMonth).toBe(3_300_000 + 288 * 30 * 3)
-    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBe(3_300_000 + 288 * 30 * 3)
+    // 288 periods a day x 2 nodes writes 576 objects; two per 5-minute snapshot gives 288 archive pages.
+    const rawObjects = 576 * 30
+    expect(withRum.classAPerMonth - withoutRum.classAPerMonth).toBeCloseTo(rawObjects + 288 * 30 * 3)
+    expect(withRum.classBPerMonth - withoutRum.classBPerMonth).toBeCloseTo(rawObjects + 288 * 30 * 3)
     const retained = calculate({ ...base, rumBeaconsDay: 1_000_000, deleteLogs: false })
-    expect(retained.classBPerMonth).toBe(3_300_000)
-    expect(withRum.costCdnRequests - withoutRum.costCdnRequests).toBeCloseTo(2.3)
+    expect(retained.classBPerMonth).toBeCloseTo(rawObjects)
+    expect(withRum.cdnRequestsPerMonth - withoutRum.cdnRequestsPerMonth).toBeCloseTo(rawObjects)
+    // Sparse beacons mostly land alone, so each is close to its own object.
+    const sparse = calculate({ ...base, rumBeaconsDay: 10 })
+    expect(sparse.cdnRequestsPerMonth - withoutRum.cdnRequestsPerMonth).toBeCloseTo(300, -1)
+  })
+
+  it('uses the measured log objects per flush as the node count, through traffic edits', () => {
+    const prefill = { requests_per_day: 1_000_000, edge_requests_per_day: 800_000, log_period_seconds: 60 }
+    const measured = reducer(DEFAULTS, { type: 'PREFILL', prefill: { ...prefill, avg_nodes_per_flush: 6 } as never })
+    expect(calculate(measured).logFilesPerMonth).toBeCloseTo(1440 * 6 * 30)
+    expect(reducer(measured, { type: 'SET', key: 'edgeReqDay', value: 8_000_000 }).logNodes).toBe(6)
+    expect(reducer(measured, { type: 'PREFILL', prefill: prefill as never }).logNodes).toBe(6)
+    expect(reducer(DEFAULTS, { type: 'PREFILL', prefill: prefill as never }).logNodes).toBe(100)
+  })
+
+  it('uses the configured RUM log period from the prefill', () => {
+    const state = reducer(DEFAULTS, { type: 'PREFILL', prefill: { rum_log_period: 600 } as never })
+    expect(state.rumLogPeriod).toBe(600)
   })
 
   it('uses content-hashed DR snapshot baseline rather than every 5m tick', () => {

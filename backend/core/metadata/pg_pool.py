@@ -490,30 +490,37 @@ class PgConnectionWrapper:
         # can take this for: handing a busy libpq connection back to the pool from another thread
         # segfaults the owner mid-query.
         self._busy = threading.RLock()
+        self._open_transactions = 0
+
+    def _reconnect_if_lost(self) -> None:
+        """Swap a connection the server dropped, as a Postgres restart does to all of them, for one from the pool.
+
+        Never inside a transaction: the rest of its statements would be saved without the ones before.
+        """
+        if self._open_transactions or not getattr(self._conn, "closed", False):
+            return
+        pool = self._pool or get_pg_pool()
+        _return_to_pool_once(self._conn, self._returned, pool)
+        self._conn = pool.getconn()
+        self._returned = [False]
+        self._pool = pool
+        self._finalizer = weakref.finalize(self, _return_to_pool_once, self._conn, self._returned, pool)
 
     def _get_cursor(self):
-        try:
-            return self._conn.cursor()
-        except psycopg.OperationalError:
-            pool = self._pool or get_pg_pool()
-            if pool is not None:
-                _return_to_pool_once(self._conn, self._returned, pool)
-                self._conn = pool.getconn()
-                self._returned = [False]
-                self._pool = pool
-                self._finalizer = weakref.finalize(self, _return_to_pool_once, self._conn, self._returned, pool)
-                return self._conn.cursor()
-            raise
+        self._reconnect_if_lost()
+        return self._conn.cursor()
 
     @contextlib.contextmanager
     def transaction(self):
-        tx_fn = getattr(self._conn, "transaction", None)
-        if callable(tx_fn):
-            with self._busy, tx_fn():
-                yield self
-        else:
-            with self._busy:
-                yield self
+        with self._busy:
+            self._reconnect_if_lost()
+            begin = getattr(self._conn, "transaction", contextlib.nullcontext)
+            with begin():
+                self._open_transactions += 1
+                try:
+                    yield self
+                finally:
+                    self._open_transactions -= 1
 
     def execute(self, sql: str, params: Any = None):
         with self._busy:
@@ -574,7 +581,8 @@ class PgConnectionWrapper:
         return PgCursorWrapper(cur)
 
     def cursor(self):
-        return PgCursorWrapper(self._conn.cursor())
+        with self._busy:
+            return PgCursorWrapper(self._get_cursor())
 
     def commit(self):
         # autocommit=True: every statement already committed. A no-op here

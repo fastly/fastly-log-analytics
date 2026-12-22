@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
 
@@ -355,6 +356,8 @@ def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
             executed.append((sql, tuple(params or ())))
             res = MagicMock()
             res.fetchone.return_value = (1.5, 0.5, 0.25, 0)
+            if "high_scale_source_objects" in sql:
+                res.fetchone.return_value += (None,)
             return res
 
     class FakePool:
@@ -524,6 +527,180 @@ def test_initialize_service_runs_all_four_prewarms_concurrently():
         lifespan._initialize_service({"service_id": "svc-par"})
 
     assert sorted(passed) == ["log_accounting", "scoring", "sync", "usage_storage"]
+
+
+def _discovery_owner():
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    service_id = f"svc-puts-{uuid4().hex}"
+    epoch = control.initialize_owner(service_id, owner="high_scale", source_cursor="initial").owner_epoch
+    return control, service_id, {"expected_owner": "high_scale", "expected_owner_epoch": epoch}
+
+
+def _log_object(domain_path: str, stamp: str):
+    day, hour = stamp[:10], stamp[11:13]
+    year, month, dom = day.split("-")
+    key = f"{domain_path}/year={year}/month={month}/day={dom}/hour={hour}/minute=00/{stamp}-a1.log.gz"
+    return SimpleNamespace(object_key=key, checksum="etag", size_bytes=100, version=None)
+
+
+def test_discovery_records_one_class_a_put_per_new_log_object():
+    from backend.core.metadata import fos_usage
+
+    control, sid, fence = _discovery_owner()
+    first = _log_object("raw/request", "2026-03-10T05:00:00.000")
+    second = _log_object("raw/request", "2026-03-10T05:30:00.000")
+    third = _log_object("raw/request", "2026-03-10T06:00:00.000")
+    rum = _log_object("raw/rum", "2026-03-10T05:00:00.000")
+
+    control.discover_sources_batch(sid, "request", [first, second], **fence)
+    control.discover_sources_batch(sid, "request", [first, second, third], **fence)
+    for domain in ("rum_vitals", "rum_errors"):
+        control.discover_source(sid, domain, rum.object_key, rum.checksum, size_bytes=rum.size_bytes, **fence)
+
+    points = fos_usage.get_usage_operation_buckets(sid, "2026-03-10T00:00:00Z", "2026-03-10T23:00:00Z", by="hour")
+    assert {p["date"]: p["class_a"] for p in points["data"] if p["class_a"]} == {
+        "2026-03-10T05:00": 3,
+        "2026-03-10T06:00": 1,
+    }
+
+
+def test_discovery_survives_a_failed_usage_write(monkeypatch):
+    from backend.high_scale.postgres_control import control_plane
+
+    control, sid, fence = _discovery_owner()
+    monkeypatch.setattr(
+        control_plane,
+        "record_log_delivery_puts",
+        lambda connection, *_: connection.execute("SELECT * FROM no_such_usage_table"),
+    )
+    source = _log_object("raw/request", "2026-03-10T05:00:00.000")
+
+    control.discover_sources_batch(sid, "request", [source], **fence)
+
+    with control.transaction(read_only=True) as connection:
+        stored = connection.execute(
+            "SELECT count(*) FROM high_scale_source_objects WHERE service_id=%s", (sid,)
+        ).fetchone()
+    assert stored[0] == 1
+
+
+def test_log_activity_counts_raw_log_lines_not_expanded_rows():
+    control, sid, fence = _discovery_owner()
+    beacon = _log_object("raw/rum", "2026-03-10T05:00:00.000")
+    request = _log_object("raw/request", "2026-03-10T05:00:00.000")
+    control.discover_sources_batch(sid, "rum_vitals", [beacon], **fence)
+    control.discover_sources_batch(sid, "request", [request], **fence)
+    keys = [beacon.object_key, request.object_key]
+    control.claim_sources_batch(sid, keys, "w1", lease_seconds=60, **fence)
+    control.record_source_counts_batch(
+        sid,
+        [(beacon.object_key, 25, 0, 500, 1), (request.object_key, 9, 1, 900)],
+        expected_owner_epoch=fence["expected_owner_epoch"],
+    )
+    with control.transaction() as connection:
+        connection.execute("UPDATE high_scale_source_objects SET status='appended' WHERE service_id=%s", (sid,))
+
+    now = datetime.now(UTC)
+    activity = control.source_activity(sid, now - timedelta(hours=1), now + timedelta(hours=1), "day")
+
+    # One beacon line, plus ten request lines from a row recorded before line counts existed.
+    assert sum(rows for _, rows, _ in activity) == 11
+
+
+@pytest.mark.parametrize("delete_after", [True, False], ids=["delete_after", "keep_raw"])
+def test_storage_breakdown_splits_raw_files_by_whether_they_are_still_stored(monkeypatch, delete_after):
+    from backend import config as svcconfig
+    from backend.routers import usage
+
+    control, sid, _fence = _discovery_owner()
+    now = datetime.now(UTC)
+    objects = [
+        ("kept-old", "request", "acknowledged", 1000, 45),
+        ("pending", "rum_vitals", "discovered", 200, 0),
+        ("deleted", "request", "source_deleted", 30, 1),
+        ("deleted-rum", "rum_errors", "source_deleted", 4, 1),
+        ("deleted-past-minimum", "request", "source_deleted", 9999, 45),
+    ]
+    with control.transaction() as connection:
+        for key, domain, status, size, age_days in objects:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, discovered_at) VALUES (%s, %s, %s, %s, 'c', %s, %s, %s)",
+                (f"{sid}:{key}", sid, domain, key, size, status, now - timedelta(days=age_days, minutes=1)),
+            )
+    cfg = {"provisioning": {"cron_sync": {"delete_after": delete_after}}}
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: SimpleNamespace(resolve=lambda _: sid))
+    monkeypatch.setattr(svcconfig, "load_config", lambda _: cfg)
+    monkeypatch.setattr(svcconfig, "get_status", lambda _: {})
+
+    response = usage.usage_current_storage(
+        start=(now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:00Z"),
+        end=now.strftime("%Y-%m-%dT%H:%M:00Z"),
+        source={"name": sid, "service_id": sid, "bucket": "b", "prefix": ""},
+    )
+
+    assert (response.raw_stored_request_bytes, response.raw_stored_rum_bytes) == (1000, 200)
+    assert (response.regular_log_bytes, response.rum_bytes) == (30, 4)
+    assert (response.live_bytes, response.live_files, response.deleted_bytes) == (1200, 2, 34)
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["ok", "clickhouse_error"])
+def test_archive_query_records_clickhouse_object_storage_requests(monkeypatch, fails):
+    from backend.config import ClickHouseConfig
+    from backend.core import fos_client
+    from backend.core.clickhouse import ClickHouseClient
+    from backend.core.metadata import fos_usage
+    from backend.high_scale import query as hs_query
+    from backend.models.analytics import QueryRequest
+
+    # Usage logging is off (always, under pytest): S3 requests are metered either way.
+    monkeypatch.setattr(
+        fos_client,
+        "get_source_for_service",
+        lambda _: {"endpoint": "fos.example", "bucket": "b", "access_key_id": "AK", "secret_access_key": "SK"},
+    )
+    monkeypatch.setattr(hs_query, "_resolve_archive_manifest_ids", lambda *_: ("aaaa1111", "bbbb2222"))
+    client = ClickHouseClient(
+        ClickHouseConfig(host="localhost", port=8123, database="default", user="default", password="")
+    )
+    tags: list[str] = []
+    lookups: list[str] = []
+
+    def _fake_request(_operation, *, data=None, settings=None, content=None):
+        sql = data["query"]
+        if sql == "SYSTEM FLUSH LOGS query_log":
+            return []
+        if "system.query_log" in sql:
+            lookups.append(data["param_log_comment"])
+            return [{"queries": 1, "head_objects": 2, "get_objects": 3, "list_objects": 1}]
+        tags.append((settings or {}).get("log_comment", ""))
+        if fails:
+            raise RuntimeError("S3 access denied")
+        return [{"url": "/a"}]
+
+    monkeypatch.setattr(client, "_request", _fake_request)
+    service = SimpleNamespace(service_id=f"svc{uuid4().hex[:19]}", client=client)
+    request = QueryRequest(sql="SELECT url FROM archive_logs LIMIT 5")
+
+    if fails:
+        with pytest.raises(RuntimeError, match="access denied"):
+            hs_query.query_endpoint(service, request, None, None, mask_ips=False)
+    else:
+        assert hs_query.query_endpoint(service, request, None, None, mask_ips=False)["row_count"] == 1
+
+    assert len(tags) == 1 and tags[0]
+    assert lookups == tags
+    now = datetime.now(UTC)
+    ledger = fos_usage.get_usage_operation_buckets(
+        service.service_id,
+        (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00Z"),
+        (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00Z"),
+        by="hour",
+    )
+    assert (ledger["total_class_b"], ledger["total_class_a"]) == (5, 1)
 
 
 @pytest.mark.no_postgres

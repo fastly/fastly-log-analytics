@@ -959,7 +959,7 @@ fn storage_reconcile_sums_bytes_and_objects_per_dataset_across_resumed_steps() {
     );
     // Two LIST pages per request: each step advances the persisted cursor.
     let mut done = None;
-    for _ in 0..8 {
+    for _ in 0..16 {
         fake.new_request();
         fake.calls.set(BUDGET - 4);
         let report = ingest::retention::storage_reconcile_step(&store(&fake, &service()), 0)
@@ -1098,7 +1098,7 @@ fn storage_reconcile_paginates_over_1000_objects_into_inventory_snapshot() {
     fake.new_request();
     assert!(ingest::retention::request_storage_reconcile(&fake, "admin").unwrap());
     let mut rows = Vec::new();
-    for _ in 0..16 {
+    for _ in 0..24 {
         fake.new_request();
         fake.calls.set(BUDGET - 4);
         let report = ingest::retention::storage_reconcile_step(&store(&fake, &service()), 0)
@@ -1212,9 +1212,9 @@ fn scheduled_storage_reconcile_uses_one_read_and_two_writes_when_single_step() {
             && row["expected_bytes"] == 10
             && row["completed_at"] == BASE * 1000
     }));
-    // 1 KV GET + 8 LISTs + 1 inventory PUT + 1 state CAS; backend_calls excludes the initial GET.
-    assert_eq!(fake.calls.get(), 11);
-    assert_eq!(report.backend_calls, 10);
+    // 1 KV GET + 12 LISTs + 1 inventory PUT + 1 state CAS; backend_calls excludes the initial GET.
+    assert_eq!(fake.calls.get(), 15);
+    assert_eq!(report.backend_calls, 14);
 }
 
 #[test]

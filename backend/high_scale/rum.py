@@ -41,6 +41,8 @@ _rum_memo = ResponseMemo(ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer
 CacheRegistry.register("high_scale.rum._rum_memo", _rum_memo.cache)
 
 _iso = format_iso_utc_or_empty
+# TTL of rum_vitals_facts and rum_error_facts (sql/rum_schema.sql).
+RUM_FACT_RETENTION_DAYS = 30
 _FILTER_ALIASES: dict[str, str] = {
     "path": "pathname",
     "page_url": "pathname",
@@ -887,8 +889,14 @@ def _rum_analytics_compute(
     return result
 
 
-def rum_beacons_by_date(service: HighScaleService, start_time: str | None, end_time: str | None) -> dict[str, int]:
-    """``{UTC date: distinct visible beacons}`` across vitals and errors in the inclusive window."""
+def rum_beacons_by_date(
+    service: HighScaleService, start_time: str | None, end_time: str | None
+) -> dict[str, tuple[int, int]]:
+    """``{UTC date: (beacon requests, log objects)}`` across vitals and errors in the inclusive window.
+
+    A beacon request is one RUM log line (not a page view, which sends several). Each log object was one
+    Class A PUT, so an object spanning midnight counts on its first day only.
+    """
     start, end = parse_time_window(start_time, end_time, utc=True, now=datetime.now(UTC))
     if end < start:
         raise ValueError("RUM end time precedes start time")
@@ -896,14 +904,18 @@ def rum_beacons_by_date(service: HighScaleService, start_time: str | None, end_t
     prewhere_vitals = " AND ".join([*visible_fact_clauses("rum_vitals"), *window])
     prewhere_errors = " AND ".join([*visible_fact_clauses("rum_errors"), *window])
     rows = service.client.execute(
-        f"WITH events AS (SELECT event_timestamp, {_BEACON_IDENTITY} AS beacon_id FROM rum_vitals_facts "
-        f"PREWHERE {prewhere_vitals} WHERE {_PAGE_VITALS} UNION ALL SELECT event_timestamp, {_BEACON_IDENTITY} AS beacon_id "
+        "WITH events AS (SELECT event_timestamp, source_object_key, line_ordinal FROM rum_vitals_facts "
+        f"PREWHERE {prewhere_vitals} UNION ALL SELECT event_timestamp, source_object_key, line_ordinal "
         f"FROM rum_error_facts PREWHERE {prewhere_errors}) "
-        "/* rum_beacons_by_date */ SELECT toString(toDate(event_timestamp, 'UTC')) AS date, "
-        "uniqExact(beacon_id) AS beacons FROM events GROUP BY date ORDER BY date",
+        "/* rum_beacons_by_date */ SELECT toString(day) AS date, sum(lines) AS beacons, "
+        "countIf(day = first_day) AS log_objects FROM ("
+        "SELECT day, lines, min(day) OVER (PARTITION BY source_object_key) AS first_day FROM ("
+        "SELECT toDate(event_timestamp, 'UTC') AS day, source_object_key, uniqExact(line_ordinal) AS lines "
+        "FROM events GROUP BY day, source_object_key)) "
+        "GROUP BY day ORDER BY day",
         {"service_id": service.service_id, "start": start, "end": end},
     )
-    return {str(row["date"]): int(row["beacons"]) for row in rows}
+    return {str(row["date"]): (int(row["beacons"]), int(row["log_objects"])) for row in rows}
 
 
 def _parse_ttfb_ms(value: Any, *, min_value: float = 0.0, scale_lt: float = 1.0, truncate: bool = False) -> int | None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
@@ -28,6 +29,14 @@ logger = logging.getLogger(__name__)
 
 _USAGE_AGG_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
 CacheRegistry.register("metadata.fos_usage._USAGE_AGG_CACHE", _USAGE_AGG_CACHE)
+
+# Fastly names each log object with its write time.
+_LOG_KEY_TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
+
+
+def log_key_written_at(key: str) -> datetime | None:
+    stamp = _LOG_KEY_TIMESTAMP_RE.search(key)
+    return parse_iso_utc(stamp.group(1)) if stamp else None
 
 
 def _invalidate_usage_agg_cache(service_id: str) -> None:
@@ -130,7 +139,7 @@ def register_source(service_id: str, name: str, config_json: str, table_name: st
 
 
 def _upsert_hourly_summary(
-    con: pg_connection.PgConnectionWrapper,
+    con: pg_connection.PgConnectionWrapper | pg_connection.PgCursorWrapper,
     summary_map: dict[tuple[str, str, str, str], list[int]],
     now_iso: str,
 ) -> None:
@@ -163,6 +172,9 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
         op_type = (c.get("method") or "").upper()
         details = c.get("details") or ""
         svc = c.get("service", "FOS")
+        if svc not in ("FOS", "CDN"):
+            # Request tracking also records ClickHouse, Fastly API and registry calls; none are billed operations.
+            continue
 
         # Fastly Object Storage S3 API billing classification:
         # https://www.fastly.com/documentation/guides/platform/object-storage/working-with-object-storage/#using-the-s3-compatible-api
@@ -172,14 +184,10 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
         normalized_op = op_type.replace("_", "")
         if svc == "CDN":
             op_class = "CDN"
-        elif svc == "FOS":
+        else:
             op_class = (
                 "B" if normalized_op in ("GET", "HEAD", "GETOBJECT", "HEADOBJECT") and "Class A" not in details else "A"
             )
-        elif "Class A" in details:
-            op_class = "A"
-        else:
-            op_class = "B"
 
         op_bytes = c.get("bytes")
         if op_class == "CDN" and op_bytes is not None:
@@ -216,6 +224,8 @@ def log_usage_calls(service_id: str, calls: list[dict], process_context: str | N
             summary_map[key][0] += 1
             summary_map[key][1] += op_bytes or 0
 
+    if not rows:
+        return
     try:
         tx_ctx = con.transaction() if hasattr(con, "transaction") else con
         with tx_ctx:
@@ -312,6 +322,37 @@ def log_synthetic_usage(service_id: str, calls: list[dict]) -> int:
     except Exception as e:
         logger.error("[metadata_db] Synthetic usage log failed: %s", e)
         return 0
+
+
+def record_log_delivery_puts(connection: Any, service_id: str, objects: list[tuple[str, int]]) -> None:
+    """Count Fastly's log delivery as one Class A PUT per new ``(object_key, size_bytes)``.
+
+    Writes on the caller's raw psycopg connection so the rows commit with the discovery that found the objects.
+    """
+    if not objects:
+        return
+    now_iso = iso_z_now()
+    rows = []
+    summary_map: dict[tuple[str, str, str, str], list[int]] = {}
+    for key, size_bytes in objects:
+        stamp = _LOG_KEY_TIMESTAMP_RE.search(key)
+        ts = f"{stamp.group(1)}Z" if stamp else now_iso
+        rows.append(
+            (ts, service_id, "A", "PUT_OBJECT", key, "OK", 0.0, "fastly.edge", "fastly:log_write", int(size_bytes))
+        )
+        counts = summary_map.setdefault((service_id, ts[:13], "A", "PUT_OBJECT"), [0, 0])
+        counts[0] += 1
+        counts[1] += int(size_bytes)
+    with connection.cursor() as cursor:
+        db = pg_connection.PgCursorWrapper(cursor)
+        db.executemany(
+            "INSERT INTO usage_log "
+            "(timestamp, service_id, operation_class, operation_type, url, status, "
+            " duration_ms, function_name, process_context, bytes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        _upsert_hourly_summary(db, summary_map, now_iso)
 
 
 class _HourlyStatsRecordModel(BaseModel):

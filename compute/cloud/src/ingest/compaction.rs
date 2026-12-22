@@ -1653,7 +1653,7 @@ fn commit_watermark<R: Runtime>(
     Err("compact_watermark_conflict".into())
 }
 
-fn mtime(object: &Object) -> Option<u64> {
+pub(super) fn mtime(object: &Object) -> Option<u64> {
     let at = object.last_modified.as_deref()?;
     let at =
         time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()?;
