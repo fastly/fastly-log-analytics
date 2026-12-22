@@ -213,6 +213,7 @@ def test_mcp_insights_bubbleup_accounting_billing_wired(monkeypatch: pytest.Monk
     )
     bill_body = json.loads(bill.result["content"][0]["text"])[0]
     assert bill_body["quarantine_bytes"] == 128 and bill_body["retention"]["log_retention_days"] == 30
+    assert bill_body["billing_summary"]["total_gb_hours"] == 6.0
 
 
 def test_mcp_router_passes_is_admin_and_analyst_session() -> None:
