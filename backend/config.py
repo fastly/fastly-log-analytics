@@ -1345,7 +1345,7 @@ _USAGE_LOGGING_CONFIG_PATH = SYSTEM_DATA_DIR / "usage_logging.json"
 class _UsageLoggingConfigModel(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    enabled: bool = False
+    enabled: bool = True
     retention_days: int = 30
     class_a_rate_per_1k: float = 0.0025
     class_b_rate_per_10k: float = 0.004
