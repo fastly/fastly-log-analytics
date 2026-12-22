@@ -9,7 +9,7 @@ import re as _re
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -99,22 +99,20 @@ def _rum_sample_stride(span_s: float) -> int:
     return 1
 
 
-_RUM_EXACT_MAX_ROWS = 250_000
+# Up to about 2 s of ClickHouse work to count every row.
+_RUM_EXACT_MAX_ROWS = 1_000_000
+# Rows a sampled read may spend on whole days (see ``_rum_sample``).
+_RUM_WHOLE_DAY_ROWS = 250_000
+_DAY_S = 86_400
 
 
-def _rum_pk_sample_clauses(
-    stride: int,
-    *,
-    start: datetime,
-    end: datetime,
-    req_margin_s: int = 600,
-) -> tuple[str, str]:
+def _rum_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
+    """One contiguous ``1/stride`` window of every UTC day in ``[start, end)``."""
     if stride <= 1 or end <= start:
-        return "1", "1"
+        return []
     s_utc = start.astimezone(UTC)
     e_utc = end.astimezone(UTC)
-    rum_windows: list[tuple[int, int]] = []
-    req_raw: list[tuple[int, int]] = []
+    windows: list[tuple[int, int]] = []
     day_cur = s_utc.replace(hour=0, minute=0, second=0, microsecond=0)
     day_index = 0
     while day_cur < e_utc:
@@ -129,20 +127,88 @@ def _rum_pk_sample_clauses(
             w_start = int(seg_start.timestamp()) + offset_s
             w_end = w_start + win_s
             if w_end > w_start:
-                rum_windows.append((w_start, w_end))
-                req_raw.append((w_start - req_margin_s, w_end + req_margin_s))
+                windows.append((w_start, w_end))
         day_cur += timedelta(days=1)
         day_index += 1
+    return windows
+
+
+def _rum_pk_sample_clauses(
+    stride: int,
+    *,
+    start: datetime,
+    end: datetime,
+    req_margin_s: int = 600,
+) -> tuple[str, str]:
+    rum_windows = _rum_sample_windows(stride, start=start, end=end)
     if not rum_windows:
         return "1", "1"
     req_merged: list[tuple[int, int]] = []
-    for rs, re in req_raw:
+    for w_start, w_end in rum_windows:
+        rs, re = w_start - req_margin_s, w_end + req_margin_s
         if req_merged and rs <= req_merged[-1][1]:
             req_merged[-1] = (req_merged[-1][0], max(req_merged[-1][1], re))
         else:
             req_merged.append((rs, re))
 
     return pk_range_or_expr(rum_windows), pk_range_or_expr(req_merged)
+
+
+class _RumSample(NamedTuple):
+    """How one kind of row is read over a sampled range."""
+
+    windows: list[tuple[int, int]]
+    # UTC day start -> how many real rows a row read from that day stands for.
+    day_weights: dict[int, float]
+
+    @property
+    def pk_clause(self) -> str:
+        return pk_range_or_expr(self.windows) if self.windows else "1"
+
+    @property
+    def weight(self) -> str:
+        if not self.day_weights:
+            return _ROW_WEIGHT
+        days = ", ".join(str(day) for day in self.day_weights)
+        weights = ", ".join(f"{weight:.6f}" for weight in self.day_weights.values())
+        day = "toUnixTimestamp(toStartOfDay(event_timestamp, 'UTC'))"
+        return f"(({_ROW_WEIGHT}) * transform({day}, [{days}], [{weights}], 1.0))"
+
+
+_RUM_UNSAMPLED = _RumSample([], {})
+
+
+def _rum_sample(
+    windows: list[tuple[int, int]], days: dict[int, tuple[int, int]], *, whole_day_rows: int = 0
+) -> _RumSample:
+    """Weights a sample so that every UTC day adds up to its real row count.
+
+    ``days`` maps a day to its ``(total, sampled)`` rows. Traffic comes in bursts, so a day's window
+    can hold any share of it, or none: up to ``whole_day_rows`` rows are read as whole days instead,
+    first the days whose window is empty, then the smallest. Rows of a day still missed are spread
+    over the others, which keeps the total right.
+    """
+    whole: set[int] = set()
+    for day, (total, sampled) in sorted(days.items(), key=lambda item: (item[1][1] > 0, item[1][0])):
+        if 0 < total <= whole_day_rows:
+            whole_day_rows -= total
+            whole.add(day)
+    read: list[tuple[int, int]] = []
+    weights: dict[int, float] = {}
+    for w_start, w_end in windows:
+        day = w_start - w_start % _DAY_S
+        total, sampled = days.get(day, (0, 0))
+        if day in whole:
+            read.append((day, day + _DAY_S))
+            weights[day] = 1.0
+        elif sampled:
+            read.append((w_start, w_end))
+            weights[day] = total / sampled
+    covered = sum(days[day][0] for day in weights)
+    if not covered:
+        return _RumSample(windows, {})
+    missed = sum(total for total, _ in days.values()) / covered
+    return _RumSample(read, {day: weight * missed for day, weight in weights.items()})
 
 
 _decode_pct = decode_pct
@@ -334,9 +400,9 @@ def _rum_analytics_compute(
     live_ch = _is_live_clickhouse_client(service.client)
     span_s = max(0.0, (end - start).total_seconds())
     rum_stride = _rum_sample_stride(span_s) if (live_ch and allow_sampling) else 1
-    rum_pk_clause, req_pk_clause = _rum_pk_sample_clauses(rum_stride, start=start, end=end)
-    row_weight_expr = f"(({_ROW_WEIGHT}) * {rum_stride})" if rum_stride > 1 else _ROW_WEIGHT
-    q_exact = "quantileTDigest" if rum_stride > 1 else "quantileExactInclusive"
+    # Resource timings join request rows, so they keep the narrow windows both tables read.
+    vitals_read = errors_read = ttlb_read = _RUM_UNSAMPLED
+    req_pk_clause = "1"
 
     def prewhere_scope(domain: str, *extra: str) -> str:
         return " AND ".join(
@@ -349,18 +415,46 @@ def _rum_analytics_compute(
         )
 
     if rum_stride > 1:
-        probe_sql = (
-            "/* rum_analytics_sample_probe */ SELECT "
-            f"(SELECT count() FROM rum_vitals_facts PREWHERE {prewhere_scope('rum_vitals', _PAGE_VITALS)}) + "
-            f"(SELECT count() FROM rum_error_facts PREWHERE {prewhere_scope('rum_errors')}) AS total_rows"
+        windows = _rum_sample_windows(rum_stride, start=start, end=end)
+        in_window, req_pk_clause = _rum_pk_sample_clauses(rum_stride, start=start, end=end)
+        by_day = (
+            f"toUnixTimestamp(toStartOfDay(event_timestamp, 'UTC')) AS day, count() AS total, "
+            f"countIf({in_window}) AS in_sample"
         )
-        probe_rows = service.client.execute(probe_sql, params)
-        if probe_rows and int(probe_rows[0].get("total_rows") or 0) <= _RUM_EXACT_MAX_ROWS:
+        probe_sql = (
+            f"/* rum_analytics_sample_probe */ SELECT if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind, {by_day} "
+            f"FROM rum_vitals_facts PREWHERE {prewhere_scope('rum_vitals')} GROUP BY kind, day "
+            f"UNION ALL SELECT 'errors' AS kind, {by_day} "
+            f"FROM rum_error_facts PREWHERE {prewhere_scope('rum_errors')} GROUP BY kind, day"
+        )
+        rows_by_kind: dict[str, dict[int, tuple[int, int]]] = {"vitals": {}, "ttlb": {}, "errors": {}}
+        for row in service.client.execute(probe_sql, params):
+            rows_by_kind[row["kind"]][int(row["day"])] = (int(row["total"]), int(row["in_sample"]))
+        totals = {kind: sum(total for total, _ in days.values()) for kind, days in rows_by_kind.items()}
+        if totals["vitals"] + totals["errors"] <= _RUM_EXACT_MAX_ROWS:
             rum_stride = 1
-            rum_pk_clause = "1"
             req_pk_clause = "1"
-            row_weight_expr = _ROW_WEIGHT
-            q_exact = "quantileExactInclusive"
+        else:
+            vitals_read = _rum_sample(windows, rows_by_kind["vitals"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
+            ttlb_read = _rum_sample(windows, rows_by_kind["ttlb"])
+            if totals["errors"] > _RUM_EXACT_MAX_ROWS:
+                errors_read = _rum_sample(windows, rows_by_kind["errors"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
+
+    def quantile(level: float, value: str, *, weight: str = "w", combine: str = "", when: str = "") -> str:
+        """A percentile over real rows: a sampled row counts for every row it stands for."""
+        sampled = rum_stride > 1
+        args = [value, *([f"toUInt64(round({weight}))"] if sampled else []), *([when] if when else [])]
+        name = "quantileTDigestWeighted" if sampled else "quantileExactInclusive"
+        return f"{name}{combine}({level})({', '.join(args)})"
+
+    def average(value: str, *, when: str = "") -> str:
+        if rum_stride > 1:
+            when = when or "1"
+            return f"sumIf({value} * w, {when}) / nullIf(sumIf(w, {when}), 0)"
+        return f"avgOrNullIf({value}, {when})" if when else f"avg({value})"
+
+    def vital_p75(metric: str) -> str:
+        return quantile(0.75, "metric_value", combine="OrNullIf", when=f"lower(metric_name) = '{metric}'")
 
     pre_flt = list(prewhere_filters) if prewhere_filters is not None else []
     rem_flt = list(where_filters) if where_filters is not None else list(filter_clauses)
@@ -373,10 +467,13 @@ def _rum_analytics_compute(
     err_rem_sql = " AND ".join(err_rem_flt)
 
     if live_ch:
-        pk_extra = [rum_pk_clause] if rum_pk_clause != "1" else []
-        vitals_prewhere = prewhere_scope("rum_vitals", _PAGE_VITALS, *pk_extra, *pre_flt)
-        ttlb_prewhere = prewhere_scope("rum_vitals", "metric_name = 'ttlb'", *pk_extra, *pre_flt)
-        errors_prewhere = prewhere_scope("rum_errors", *pk_extra, *err_pre_flt)
+
+        def pk(read: _RumSample) -> list[str]:
+            return [read.pk_clause] if read.windows else []
+
+        vitals_prewhere = prewhere_scope("rum_vitals", _PAGE_VITALS, *pk(vitals_read), *pre_flt)
+        ttlb_prewhere = prewhere_scope("rum_vitals", "metric_name = 'ttlb'", *pk(ttlb_read), *pre_flt)
+        errors_prewhere = prewhere_scope("rum_errors", *pk(errors_read), *err_pre_flt)
         vitals_where_clause = f" WHERE {rem_sql}" if rem_sql else ""
         errors_where_clause = f" WHERE {err_rem_sql}" if err_rem_sql else ""
         ttlb_req_where_clause = f" WHERE {rem_sql} AND req_id != ''" if rem_sql else " WHERE req_id != ''"
@@ -405,15 +502,15 @@ def _rum_analytics_compute(
     )
     slowest_agg_select = (
         "toUInt64(round(sum(w))) AS requests, "
-        "avg(metric_value) AS avg_ms, "
-        f"{q_exact}(0.5)(metric_value) AS p50_ms, "
-        f"{q_exact}(0.95)(metric_value) AS p95_ms, "
-        f"{q_exact}(0.99)(metric_value) AS p99_ms, "
+        f"{average('metric_value')} AS avg_ms, "
+        f"{quantile(0.5, 'metric_value')} AS p50_ms, "
+        f"{quantile(0.95, 'metric_value')} AS p95_ms, "
+        f"{quantile(0.99, 'metric_value')} AS p99_ms, "
         "toUInt64(round(sumIf(w, edge_ms IS NOT NULL))) AS matched_requests, "
-        "avgOrNullIf(edge_ms, edge_ms IS NOT NULL) AS edge_avg_ms, "
-        f"{q_exact}OrNullIf(0.5)(edge_ms, edge_ms IS NOT NULL) AS edge_p50_ms, "
-        f"{q_exact}OrNullIf(0.95)(edge_ms, edge_ms IS NOT NULL) AS edge_p95_ms, "
-        f"{q_exact}OrNullIf(0.99)(edge_ms, edge_ms IS NOT NULL) AS edge_p99_ms"
+        f"{average('edge_ms', when='edge_ms IS NOT NULL')} AS edge_avg_ms, "
+        f"{quantile(0.5, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p50_ms, "
+        f"{quantile(0.95, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p95_ms, "
+        f"{quantile(0.99, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p99_ms"
     )
     identity = _BEACON_IDENTITY
     beacon_expr = f"cityHash64({identity})" if live_ch else identity
@@ -423,6 +520,7 @@ def _rum_analytics_compute(
     pageview = "src = 'vitals' AND metric_name NOT LIKE 'event_%'"
     interaction = "src = 'vitals' AND metric_name LIKE 'event_%'"
     is_vital, is_error = "src = 'vitals'", "src = 'errors'"
+    page_load = "metric_name = 'page_load'"
 
     vitals_good = (
         "metric_rating = 'good' OR (metric_rating = '' AND multiIf("
@@ -451,24 +549,25 @@ def _rum_analytics_compute(
     )
     vitals_sql = (
         f"/* rum_analytics_vitals */ SELECT lower(metric_name) AS metric_name, "
-        f"{q_exact}OrNull(0.75)(metric_value) as p75, sum({row_weight_expr}) as total, "
-        f"sumIf({row_weight_expr}, {vitals_good}) as good, "
-        f"sumIf({row_weight_expr}, {vitals_ni}) as ni, "
-        f"sumIf({row_weight_expr}, {vitals_poor}) as poor "
+        f"{quantile(0.75, 'metric_value', weight=vitals_read.weight, combine='OrNull')} as p75, "
+        f"sum({vitals_read.weight}) as total, "
+        f"sumIf({vitals_read.weight}, {vitals_good}) as good, "
+        f"sumIf({vitals_read.weight}, {vitals_ni}) as ni, "
+        f"sumIf({vitals_read.weight}, {vitals_poor}) as poor "
         f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} GROUP BY metric_name"
     )
     env_identity = f"cityHash64({identity})" if live_ch else identity
     environments_sql = (
         f"/* rum_analytics_environments */ SELECT if(browser = '', 'Unknown', browser) AS env_browser, "
         f"if(os = '', 'Unknown', os) AS env_os, if(device = '', 'Unknown', device) AS env_device, "
-        f"{_weighted_beacons(identity=env_identity, weight=row_weight_expr)} AS beacons, "
+        f"{_weighted_beacons(identity=env_identity, weight=vitals_read.weight)} AS beacons, "
         f"grouping(browser) AS g_browser, grouping(os) AS g_os, "
         f"grouping(device) AS g_device FROM rum_vitals_facts PREWHERE {vitals_prewhere}"
         f"{vitals_where_clause} GROUP BY GROUPING SETS ((browser), (os), (device))"
     )
     exceptions_sql = (
         f"/* rum_analytics_exceptions */ SELECT error_message, error_file, error_line, error_col, "
-        f"toUInt64(round(sum({row_weight_expr}))) AS count "
+        f"toUInt64(round(sum({errors_read.weight}))) AS count "
         f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause} "
         f"GROUP BY error_message, error_file, error_line, error_col "
         f"ORDER BY count DESC, error_message, error_file, error_line, error_col LIMIT 3"
@@ -476,7 +575,7 @@ def _rum_analytics_compute(
     ttlb_where_clause = f" WHERE {rem_sql}" if live_ch and rem_sql else ("" if live_ch else f" WHERE {ttlb_where}")
     slowest_sql = (
         f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
-        f"SELECT req_id, resource_url, asn, metric_value, {row_weight_expr} AS w "
+        f"SELECT req_id, resource_url, asn, metric_value, {ttlb_read.weight} AS w "
         f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
         f"{req_edge_cte}, "
         f"ttlb_joined AS ("
@@ -495,14 +594,18 @@ def _rum_analytics_compute(
     )
 
     if live_ch:
+        # An error often shares its beacon with page views. Outside the ranges those were read from,
+        # it would count that beacon again, on top of the sampled ones standing for it.
+        error_beacon_w = f"if({vitals_read.pk_clause}, {vitals_read.weight}, 0)" if vitals_read.windows else "w"
         events_folded = (
             f"WITH events AS ("
             f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "
-            f"metric_name, metric_value, pathname, {row_weight_expr} AS w "
+            f"metric_name, metric_value, pathname, {vitals_read.weight} AS w, w AS beacon_w "
             f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
             f"UNION ALL "
             f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'errors' AS src, "
-            f"'' AS metric_name, CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {row_weight_expr} AS w "
+            f"'' AS metric_name, CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {errors_read.weight} AS w, "
+            f"{error_beacon_w} AS beacon_w "
             f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
         )
         counts_trends_pages_sql = (
@@ -518,17 +621,17 @@ def _rum_analytics_compute(
             "FROM ("
             "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, "
             "bucket_col AS bucket, pathname AS path, "
-            f"{_weighted_beacons(identity=beacon_col)} AS beacons, "
+            f"{_weighted_beacons(identity=beacon_col, weight='beacon_w')} AS beacons, "
             f"{_weighted_beacons(is_vital, identity=beacon_col)} AS views, "
             f"{_weighted_beacons(pageview, identity=beacon_col)} AS pageviews, "
             f"{_weighted_beacons(interaction, identity=beacon_col)} AS interactions, "
             f"{_weighted_beacons(is_error, identity=beacon_col)} AS errors, "
             "countIf(w > 1) > 0 AS sampled, "
-            "avgOrNullIf(metric_value, metric_name = 'page_load') AS avg_load, "
-            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'lcp') AS lcp, "
-            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'cls') AS cls, "
-            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'fcp') AS fcp, "
-            f"{q_exact}OrNullIf(0.75)(metric_value, lower(metric_name) = 'ttfb') AS ttfb "
+            f"{average('metric_value', when=page_load)} AS avg_load, "
+            f"{vital_p75('lcp')} AS lcp, "
+            f"{vital_p75('cls')} AS cls, "
+            f"{vital_p75('fcp')} AS fcp, "
+            f"{vital_p75('ttfb')} AS ttfb "
             "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ())) "
             "WHERE g_p = 1 OR views > 0) "
             "WHERE kind != 'page' OR page_rn <= 5 "

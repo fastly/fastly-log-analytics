@@ -40,6 +40,53 @@ def _service(client: Any, service_id: str = "svc-ch-rum") -> HighScaleService:
     return HighScaleService(service_id, client, b"test-secret", wm)
 
 
+_MONTH = range(
+    int(datetime(2026, 10, 28, tzinfo=UTC).timestamp()), int(datetime(2026, 11, 27, tzinfo=UTC).timestamp()), 86_400
+)
+
+
+def _probe(vitals: tuple[int, int], errors: tuple[int, int] = (0, 0)) -> list[dict[str, Any]]:
+    """The sample probe's answer when every day of the month has the same ``(total, in_sample)`` rows."""
+    return [
+        {"kind": kind, "day": day, "total": total, "in_sample": sampled}
+        for kind, (total, sampled) in (("vitals", vitals), ("errors", errors))
+        for day in _MONTH
+        if total
+    ]
+
+
+def test_rum_sample_adds_up_to_each_days_rows_however_bursty() -> None:
+    day = 86_400
+    windows = [(d * day + d * 600, d * day + d * 600 + 5_400) for d in range(6)]
+    # Day 0's window caught a burst, day 1's almost nothing, day 2's nothing; day 3 is quiet, day 4
+    # empty, and day 5's burst missed its window and is too large to read whole.
+    days = {
+        0: (400_000, 390_000),
+        day: (400_000, 1_000),
+        2 * day: (90_000, 0),
+        3 * day: (2_000, 125),
+        5 * day: (600_000, 0),
+    }
+    read = hs_rum._rum_sample(windows, days, whole_day_rows=250_000)
+
+    def rows_read(window: tuple[int, int]) -> int:
+        total, sampled = days[window[0] - window[0] % day]
+        return total if window[1] - window[0] == day else sampled
+
+    weighted = {w[0] - w[0] % day: rows_read(w) * read.day_weights[w[0] - w[0] % day] for w in read.windows}
+    assert sum(weighted.values()) == pytest.approx(sum(total for total, _ in days.values()))
+    missed = sum(total for total, _ in days.values()) / sum(days[d][0] for d in weighted)
+    assert weighted == pytest.approx({d: days[d][0] * missed for d in (0, day, 2 * day, 3 * day)})
+    assert (2 * day, 3 * day) in read.windows and (3 * day, 4 * day) in read.windows
+    assert windows[0] in read.windows and windows[1] in read.windows
+
+    # A fixed 1-in-16 weight would have counted day 0's burst sixteen times over.
+    assert sum(sampled for _, sampled in days.values()) * 16 > 4 * sum(total for total, _ in days.values())
+
+    without_whole_days = hs_rum._rum_sample(windows, days)
+    assert without_whole_days.windows == [windows[0], windows[1], windows[3]]
+
+
 def test_rum_sample_stride_tiers() -> None:
     assert hs_rum._rum_sample_stride(2 * 3600) == 1
     assert hs_rum._rum_sample_stride(86_400) == 1
@@ -87,14 +134,18 @@ def test_rum_pk_sample_clauses_30d_covers_every_utc_day_and_bounds_request_facts
     assert req_covered_s / span_s < 0.10
 
 
-def test_rum_analytics_30d_samples_pk_uses_tdigest_and_scales_weights(
+def errors_select(sql: str) -> str:
+    return sql.split("UNION ALL", 1)[1].split("FROM rum_error_facts", 1)[0]
+
+
+def test_rum_analytics_30d_weights_each_day_to_its_real_rows_and_counts_errors_exactly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* rum_analytics_sample_probe */" in sql:
-            return [{"total_rows": 300_000}]
+            return _probe(vitals=(400_000, 50_000), errors=(1_000, 0))
         if "/* rum_analytics_counts_trends_pages */" in sql:
             return [
                 {
@@ -129,10 +180,20 @@ def test_rum_analytics_30d_samples_pk_uses_tdigest_and_scales_weights(
     data_calls = [c for c in client.calls if "/* rum_analytics_sample_probe */" not in c[0]]
     assert len(data_calls) == 5
     for sql, _ in data_calls:
+        errors_read = sql.rsplit("FROM rum_error_facts PREWHERE", 1)[-1] if "rum_error_facts" in sql else ""
+        # Errors are few enough to count exactly even though every window missed them.
+        assert "event_timestamp >= toDateTime(" not in errors_read
+        if "rum_analytics_exceptions" in sql:
+            assert "transform(" not in sql
+            continue
         assert "event_timestamp >= toDateTime(" in sql
-        assert "* 16" in sql
-        if "rum_analytics_exceptions" not in sql and "rum_analytics_environments" not in sql:
-            assert "quantileTDigest" in sql
+        if "rum_analytics_counts_trends_pages" in sql:
+            # Every error counts once as an error, but as a beacon only where page views were read.
+            assert errors_select(sql).count("AS w, if((") == 1
+        if "rum_analytics_slowest" not in sql:
+            assert f"[{', '.join(['8.000000'] * 30)}], 1.0)" in sql
+        if "rum_analytics_environments" not in sql:
+            assert "quantileTDigestWeighted" in sql
             assert "quantileExactInclusive" not in sql
 
     slowest_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
@@ -160,7 +221,7 @@ def test_rum_analytics_30d_empty_sample_falls_back_to_unsampled(
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         calls.append(sql)
         if "/* rum_analytics_sample_probe */" in sql:
-            return [{"total_rows": 300_000}]
+            return _probe(vitals=(400_000, 0))
         sampled = "event_timestamp >= toDateTime(" in sql
         if "/* rum_analytics_counts_trends_pages */" in sql:
             if sampled:
@@ -211,7 +272,7 @@ def test_rum_analytics_30d_small_dataset_runs_exact_without_sampling(
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* rum_analytics_sample_probe */" in sql:
-            return [{"total_rows": 33_366}]
+            return _probe(vitals=(30_000, 1_900), errors=(12, 0))
         if "/* rum_analytics_counts_trends_pages */" in sql:
             return [
                 {
@@ -237,6 +298,6 @@ def test_rum_analytics_30d_small_dataset_runs_exact_without_sampling(
     data_calls = [sql for sql, _ in client.calls if "/* rum_analytics_sample_probe */" not in sql]
     assert len(data_calls) == 5
     assert all("event_timestamp >= toDateTime(" not in sql for sql in data_calls)
-    assert all("* 16" not in sql for sql in data_calls)
+    assert all("transform(" not in sql for sql in data_calls)
     assert res["beacon_count"] == 1200
     assert res["estimated"] is False
