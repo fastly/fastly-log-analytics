@@ -28,7 +28,12 @@ import {
 import { summarizeBotEfficiencyRows, summarizeWellKnownBotRows } from "./bots/summarize";
 import { hasFilterValues, SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
 import { loadAsnNames } from "./asn-names";
-import { clearSecurityResidualCache, readSecurityResidual, SECURITY_RESIDUAL_MAX_BYTES } from "./security-residual";
+import {
+  clearSecurityResidualCache,
+  readSecurityResidual,
+  readTlsPopulatedForIntervals,
+  SECURITY_RESIDUAL_MAX_BYTES,
+} from "./security-residual";
 import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
 import { dimensionBreakdownFromRollup, type CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
@@ -691,9 +696,10 @@ function decodeCached(
 }
 
 export type SecurityRollup = {
-  files: { key: string; summary: SecuritySummary }[];
+  files: { key: string; summary: SecuritySummary; covers?: readonly ManifestFile[] }[];
   dataFromMs: number;
   dataThroughMs: number;
+  rawFiles?: readonly ManifestFile[];
 };
 
 const isDayBundle = (key: string) => key.includes("/day_bundle=");
@@ -773,11 +779,12 @@ async function executeSecurityRollupQuery(
       if (parts.some((part) => part === null)) return null;
       return {
         files: [
-          ...plan.files.map((use, i) => ({ key: use.file.key, summary: parts[i]! })),
+          ...plan.files.map((use, i) => ({ key: use.file.key, summary: parts[i]!, covers: use.covers })),
           ...residualParts,
         ],
         dataFromMs: plan.dataFromMs,
         dataThroughMs: plan.dataThroughMs,
+        rawFiles: raw.files,
       };
     }
   } finally {
@@ -1099,6 +1106,7 @@ function proxySample(rollup: SecurityRollup) {
 export async function securityAggregatesFromRollup(
   rollup: SecurityRollup,
   body: SecurityRollupBody,
+  rawTlsFallback?: (truncated: SecurityRollup["files"]) => Promise<number | null>,
 ): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta }) | null> {
   const sections = expandSecuritySections(body.sections);
   const out: SecurityAggregatesResponse = {
@@ -1135,13 +1143,22 @@ export async function securityAggregatesFromRollup(
 
   if (sections.has("fingerprint_coverage")) {
     let populated = 0;
-    for (const { summary } of rollup.files) {
-      const total = summary.totals.get(TLS);
+    const truncatedEntries: SecurityRollup["files"] = [];
+    for (const entry of rollup.files) {
+      const total = entry.summary.totals.get(TLS);
       if (!total) continue;
-      const empty = summary.fields.get(TLS)?.get("");
+      const empty = entry.summary.fields.get(TLS)?.get("");
       // A cut field may have dropped '' with the other rare values.
-      if (empty === undefined && total.truncated) return null;
+      if (empty === undefined && total.truncated) {
+        truncatedEntries.push(entry);
+        continue;
+      }
       populated += total.count - (empty ?? 0);
+    }
+    if (truncatedEntries.length > 0) {
+      const recovered = await rawTlsFallback?.(truncatedEntries);
+      if (recovered === null || recovered === undefined) return null;
+      populated += recovered;
     }
     out.fingerprint_coverage = { tls_ciphers_sha: requests > 0 ? populated / requests : 0.0 };
   }
@@ -1339,5 +1356,9 @@ export async function securityFromRollup(
     expanded?.has("proxies") ? loadAsnNames() : Promise.resolve(null),
   ]);
   if (!rollup) return null;
-  return threatIntel ? threatIntelFromRollup(rollup) : securityAggregatesFromRollup(rollup, body);
+  return threatIntel
+    ? threatIntelFromRollup(rollup)
+    : securityAggregatesFromRollup(rollup, body, (truncated) =>
+        readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal),
+      );
 }

@@ -4,7 +4,7 @@ import { refStem } from "./bots/ref-stem";
 import { joinSharedWork } from "./shared-work";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 import { Hll } from "./dashboard/hll";
-import type { ManifestFile } from "./dashboard/manifest";
+import { filesOverlapping, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader } from "./dashboard/projected-read";
 import type { TimeInterval } from "./dashboard/rollup-query";
@@ -651,4 +651,116 @@ async function executeReadSecurityResidual(
       acc.summary.minutes = [...acc.minuteSet].sort((a, b) => a - b);
       return { key: `residual:${hourMs}`, summary: acc.summary };
     });
+}
+
+/**
+ * Counts populated (non-null, non-empty) `tlsField` rows in raw Parquet files
+ * covering only the given truncated summary entries, clipped to `[fromMs, toMs)`.
+ * Returns `null` if any entry lacks raw file coverage mapping.
+ */
+export async function readTlsPopulatedForIntervals(
+  source: SummaryProjectionSource,
+  truncatedEntries: readonly { covers?: readonly ManifestFile[] }[],
+  rawFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  tlsField: string,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  if (!rawFiles.length) return null;
+  const rawByKey = new Map(rawFiles.map((f) => [f.key, f]));
+  const intervalsByKey = new Map<string, TimeInterval[]>();
+  const addInterval = (key: string, startMs: number, endMs: number) => {
+    const s = Math.max(fromMs, startMs);
+    const e = Math.min(toMs, endMs);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
+    let list = intervalsByKey.get(key);
+    if (!list) {
+      list = [];
+      intervalsByKey.set(key, list);
+    }
+    list.push({ startMs: s, endMs: e });
+  };
+
+  for (const entry of truncatedEntries) {
+    if (!entry.covers?.length) return null;
+    for (const cover of entry.covers) {
+      const s = Date.parse(cover.start);
+      const e = Date.parse(cover.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+      if (rawByKey.has(cover.key)) {
+        addInterval(cover.key, s, e);
+      } else {
+        for (const rawFile of filesOverlapping([...rawFiles], Math.max(fromMs, s), Math.min(toMs, e))) {
+          addInterval(rawFile.key, s, e);
+        }
+      }
+    }
+  }
+
+  const work = [...intervalsByKey.entries()].map(([key, ivs]) => ({
+    file: rawByKey.get(key)!,
+    intervals: ivs.sort((a, b) => a.startMs - b.startMs),
+  }));
+  if (!work.length) return 0;
+
+  const wanted = ["timestamp", "ts_ms", tlsField];
+  const abortController = signal ? null : new AbortController();
+  const effectiveSignal = signal ?? abortController!.signal;
+  let populated = 0;
+  let next = 0;
+
+  const worker = async () => {
+    while (next < work.length) {
+      const { file, intervals } = work[next++];
+      effectiveSignal.throwIfAborted();
+      let bytes: ArrayBuffer;
+      if (source.fetchRange && file.size > 0) {
+        const project = projectedReader(source, wanted, effectiveSignal, {
+          fromMs: intervals[0].startMs,
+          toMs: intervals[intervals.length - 1].endMs,
+          intervals,
+        });
+        const projected = await project(file);
+        if (projected.empty) continue;
+        bytes = (await projected.read()).bytes;
+      } else {
+        bytes = (
+          await fetchLanes.run(
+            rawLaneForBytes(file.size),
+            () => {
+              effectiveSignal.throwIfAborted();
+              const lane = rawLaneForBytes(file.size);
+              return source.fetchFile(
+                file.key,
+                effectiveSignal,
+                lane === "large" ? { priority: "low" } : undefined,
+              );
+            },
+            effectiveSignal,
+          )
+        ).bytes;
+      }
+      effectiveSignal.throwIfAborted();
+      const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));
+      if (!schemaNames.has(tlsField)) continue;
+      const colsToRead = wanted.filter((c) => schemaNames.has(c));
+      const { rows, columns } = await readColumns(bytes, colsToRead);
+      const tsCol = columns.get("timestamp");
+      const tsMsCol = columns.get("ts_ms");
+      const tlsCol = columns.get(tlsField);
+      if (!tlsCol) continue;
+      for (let i = 0; i < rows; i++) {
+        const ts = toNum(tsCol?.[i]) ?? toNum(tsMsCol?.[i]);
+        if (ts === null || !intervals.some((iv) => ts >= iv.startMs && ts < iv.endMs)) continue;
+        const val = toStr(tlsCol[i]);
+        if (val !== null && val !== "") populated += 1;
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, work.length) }, worker),
+  );
+  return populated;
 }

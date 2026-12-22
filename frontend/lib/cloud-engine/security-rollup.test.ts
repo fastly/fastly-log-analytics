@@ -1330,4 +1330,78 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     expect(r3).not.toBeNull();
     expect(etagFetches).toBe(1);
   });
+
+  it("reads raw only for the truncated hour when fingerprint_coverage drops empty tls_ciphers_sha", async () => {
+    const h10 = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const h11 = h10 + HOUR;
+    const h12 = h11 + HOUR;
+    const row = (ts: number, tls: string, ip: string): Row => ({
+      ts,
+      ip,
+      tls,
+      cipher: "TLS_AES_128_GCM_SHA256",
+      hdr: 256,
+      conn: 1,
+      v6: false,
+      ptype: "public",
+      waf: null,
+    });
+    const h10Rows: Row[] = [
+      row(h10 + 60_000, "fp-a", "10.0.0.1"),
+      row(h10 + 120_000, "", "10.0.0.2"),
+    ];
+    const h11Rows: Row[] = [
+      row(h11 + 60_000, "fp-hot", "10.0.1.1"),
+      row(h11 + 120_000, "fp-hot", "10.0.1.2"),
+      row(h11 + 180_000, "fp-hot", "10.0.1.3"),
+      row(h11 + 240_000, "fp-rare", "10.0.1.4"),
+      row(h11 + 300_000, "", "10.0.1.5"),
+    ];
+    // Bridge file spans 10:55–11:05: only the 11:05 row belongs to the truncated 11Z hour.
+    const bridgeRows: Row[] = [
+      row(h10 + 55 * 60_000, "fp-bridge-h10", "10.0.2.1"),
+      row(h11 + 5 * 60_000, "fp-bridge-h11", "10.0.2.2"),
+    ];
+    const h10RawKey = "processed/request/year=2026/month=12/day=22/hour=10/part-0.parquet";
+    const h11RawKey = "processed/request/year=2026/month=12/day=22/hour=11/part-0.parquet";
+    const bridgeRawKey = "processed/request/year=2026/month=12/day=22/hour=10/bridge-1055-1105.parquet";
+    const h10SumKey = "processed/summary_bundle/request/year=2026/month=12/day=22/hour_bundle=10-c4-n1-h0000000000000001.parquet";
+    const h11SumKey = "processed/summary_bundle/request/year=2026/month=12/day=22/hour_bundle=11-c4-n1-h0000000000000002.parquet";
+
+    const h10RawBuf = rawParquet(h10Rows);
+    const h11RawBuf = rawParquet(h11Rows);
+    const bridgeRawBuf = rawParquet(bridgeRows);
+    const h10SumBuf = summaryParquet([...h10Rows, bridgeRows[0]]);
+    // topK: 1 keeps only "fp-hot" (count 3) and drops "" and the rare ciphers, marking tls_ciphers_sha truncated.
+    const h11SumBuf = summaryParquet([...h11Rows, bridgeRows[1]], { topK: 1 });
+
+    const rawFiles: ManifestFile[] = [
+      { key: h10RawKey, start: new Date(h10).toISOString(), end: new Date(h11).toISOString(), size: h10RawBuf.byteLength, rows: h10Rows.length },
+      { key: h11RawKey, start: new Date(h11).toISOString(), end: new Date(h12).toISOString(), size: h11RawBuf.byteLength, rows: h11Rows.length },
+      { key: bridgeRawKey, start: new Date(h10 + 55 * 60_000).toISOString(), end: new Date(h11 + 6 * 60_000).toISOString(), size: bridgeRawBuf.byteLength, rows: bridgeRows.length },
+    ];
+    const sumFiles: ManifestFile[] = [
+      { key: h10SumKey, start: new Date(h10).toISOString(), end: new Date(h11).toISOString(), size: h10SumBuf.byteLength, rows: h10Rows.length + 1, kind: "hour", sources: 4 },
+      { key: h11SumKey, start: new Date(h11).toISOString(), end: new Date(h12).toISOString(), size: h11SumBuf.byteLength, rows: h11Rows.length + 1, kind: "hour", sources: 4 },
+    ];
+    const buffers: Record<string, ArrayBuffer> = {
+      [h10RawKey]: h10RawBuf,
+      [h11RawKey]: h11RawBuf,
+      [bridgeRawKey]: bridgeRawBuf,
+      [h10SumKey]: h10SumBuf,
+      [h11SumKey]: h11SumBuf,
+    };
+    const s = fixtureSource([fixturePage(rawFiles)], buffers, { json: [], files: [] }, [fixturePage(sumFiles)]);
+    const got = await securityFromRollup(
+      PATH,
+      { start_time: new Date(h10).toISOString(), end_time: new Date(h12).toISOString(), sections: ["fingerprint_coverage", "tls_fingerprints"] },
+      s,
+    );
+    expect(got).not.toBeNull();
+    // 9 total rows: h10 has 2 populated (fp-a, fp-bridge-h10) + 1 empty; h11 has 5 populated (3 fp-hot, fp-rare, fp-bridge-h11) + 1 empty.
+    expect((got as SecurityAggregatesResponse).fingerprint_coverage).toEqual({ tls_ciphers_sha: 7 / 9 });
+    expect(s.log.files).toContain(h11RawKey);
+    expect(s.log.files).toContain(bridgeRawKey);
+    expect(s.log.files).not.toContain(h10RawKey);
+  });
 });
