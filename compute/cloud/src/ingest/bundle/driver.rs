@@ -57,6 +57,10 @@ pub(super) struct State {
     /// Current open-hour partial bundle per open hour.
     #[serde(default)]
     pub(super) open_bundles: BTreeMap<i64, String>,
+    /// Cached `partial=` keys per open hour on the catalog path so subsequent batches skip
+    /// re-listing the hour folder until the hour closes or a cached partial vanishes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) open_partials: BTreeMap<i64, Vec<String>>,
     /// Current day bundle per day, while it may be revisited.
     pub(super) days: BTreeMap<i64, String>,
     /// Days to (re)build once the forward pass is past them.
@@ -269,6 +273,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     return Ok(None);
                 };
                 if needs_init {
+                    state.open_partials.remove(&hour);
                     state.open_inventories.insert(
                         hour,
                         crate::ingest::catalog::bundles::Inventory::new(
@@ -812,6 +817,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let mut done = 0;
         let mut extra = 0;
         let mut partials = job.partials;
+        let cache_open_partials =
+            open_from.is_some() && self.catalog.version == crate::ingest::catalog::VERSION;
+        let mut open_partials_vanished = false;
         for (count, key) in candidates {
             let key = key.as_str();
             if !self.room(3) {
@@ -834,18 +842,33 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         .partition(|p| p == key || p.starts_with(&parts));
                     partials = kept;
                     self.report.discarded += 1;
-                    if self.room(1) {
-                        self.delete_stale(&gone);
+                    let deleted = if self.room(1) {
+                        self.delete_stale(&gone)
                     } else {
-                        partials.extend(gone);
+                        Vec::new()
+                    };
+                    partials.extend(gone.into_iter().filter(|k| !deleted.contains(k)));
+                    if cache_open_partials && !open_partials_vanished && !deleted.is_empty() {
+                        if let Some(Open { state, .. }) = open.as_mut() {
+                            if let Some(cached) = state.open_partials.get_mut(&job.start) {
+                                cached.retain(|k| !deleted.contains(k));
+                            }
+                        }
                     }
                 }
                 // A partial that cannot be read is skipped for the next one, or a fresh build,
                 // and deleted with the other stale partials once this build writes.
-                Some(Err(error)) => self
-                    .report
-                    .errors
-                    .push(format!("{error}:{}", file_name(key))),
+                Some(Err(error)) => {
+                    if cache_open_partials && error == "partial_vanished" {
+                        open_partials_vanished = true;
+                        if let Some(Open { state, .. }) = open.as_mut() {
+                            state.open_partials.remove(&job.start);
+                        }
+                    }
+                    self.report
+                        .errors
+                        .push(format!("{error}:{}", file_name(key)));
+                }
                 None => return Ok(Step::Pending),
             }
         }
@@ -982,7 +1005,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         };
         if let Some(key) = key {
             self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
-            self.put_parts(&key, &mut objects)?;
+            let part_keys = self.put_parts(&key, &mut objects)?;
             let body = objects.pop().ok_or("bundle_body_missing")?;
             if is_final {
                 if let Some(mut coverage) = job.coverage {
@@ -1012,8 +1035,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 .into_iter()
                 .filter(|p| *p != key && !p.starts_with(&parts))
                 .collect();
-            if !stale.is_empty() && self.room(1) {
-                self.delete_stale(&stale);
+            let deleted = if !stale.is_empty() && self.room(1) {
+                self.delete_stale(&stale)
+            } else {
+                Vec::new()
+            };
+            if wrote_partial && cache_open_partials && !open_partials_vanished {
+                let mut next_partials = part_keys;
+                next_partials.push(key);
+                next_partials.extend(stale.into_iter().filter(|k| !deleted.contains(k)));
+                if let Some(Open { state, .. }) = open.as_mut() {
+                    state.open_partials.insert(job.start, next_partials);
+                }
             }
         }
         if is_final {
@@ -1161,10 +1194,16 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         Ok(Some(Ok(objects)))
     }
 
-    fn delete_stale(&mut self, keys: &[String]) {
+    fn delete_stale(&mut self, keys: &[String]) -> Vec<String> {
         match self.store.delete_objects(keys) {
-            Ok(result) => self.report.deleted += result.deleted.len() as u64,
-            Err(error) => self.report.errors.push(error),
+            Ok(result) => {
+                self.report.deleted += result.deleted.len() as u64;
+                result.deleted
+            }
+            Err(error) => {
+                self.report.errors.push(error);
+                Vec::new()
+            }
         }
     }
 
@@ -1338,13 +1377,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     }
                     state.inventory = None;
                     state.open_inventories.remove(&hour);
+                    state.open_partials.remove(&hour);
                     return Ok(Step::Done);
                 }
                 let key = hour_bundle_key(&self.bundles, hour, &committed);
                 if had.as_deref() == Some(key.as_str()) {
                     state.inventory = None;
                     state.open_inventories.remove(&hour);
+                    state.open_partials.remove(&hour);
                     return Ok(Step::Done);
+                }
+                // LIST (1) plus at least 3 calls for build_tree/build_with_sizes.
+                if !self.room(4) {
+                    self.report.stopped.get_or_insert("call_budget");
+                    self.report.more_pending = true;
+                    return Ok(Step::Pending);
                 }
                 let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
                     return Ok(Step::Pending);
@@ -1382,12 +1429,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             state.inventory = None;
             state.open_inventories.remove(&hour);
+            state.open_partials.remove(&hour);
             return Ok(Step::Done);
         }
         let key = hour_bundle_key(&self.bundles, hour, &windows);
         if had.as_deref() == Some(key.as_str()) {
             state.inventory = None;
             state.open_inventories.remove(&hour);
+            state.open_partials.remove(&hour);
             return Ok(Step::Done);
         }
         let coverage = (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
@@ -1416,6 +1465,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         if let Step::Done = step {
             self.retire(state, had, Some(&key));
             let prev_open = state.open_bundles.remove(&hour);
+            state.open_partials.remove(&hour);
             self.retire(state, prev_open, Some(&key));
             state.hours.insert(hour, key);
             state.dirty.insert(day);
@@ -1465,14 +1515,26 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if foldable.saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
                 return Ok(Step::Done);
             }
-            let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
-                return Ok(Step::Pending);
+            let partials = if let Some(cached) = state.open_partials.get(&hour) {
+                cached.clone()
+            } else {
+                // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
+                if !self.room(5) {
+                    self.report.stopped.get_or_insert("call_budget");
+                    self.report.more_pending = true;
+                    return Ok(Step::Pending);
+                }
+                let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
+                    return Ok(Step::Pending);
+                };
+                let keys: Vec<String> = listed
+                    .into_iter()
+                    .map(|o| o.key)
+                    .filter(|k| file_name(k).starts_with("partial="))
+                    .collect();
+                state.open_partials.insert(hour, keys.clone());
+                keys
             };
-            let partials = listed
-                .into_iter()
-                .map(|o| o.key)
-                .filter(|k| file_name(k).starts_with("partial="))
-                .collect();
             (committed, partials)
         } else {
             let Some(listed) = self.list_all(&folder, None)? else {
@@ -1555,6 +1617,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             return Ok(Step::Done);
         }
         let folder = format!("{}{}", self.bundles, day_dir(day));
+        if self.vcpu() >= DAY_VCPU_STOP_MS {
+            self.report.stopped.get_or_insert("vcpu");
+            self.report.more_pending = true;
+            return Ok(Step::Pending);
+        }
+        // LIST (1) plus build_with_sizes' minimum read/fold budget (3).
+        if !self.room(4) {
+            self.report.stopped.get_or_insert("call_budget");
+            self.report.more_pending = true;
+            return Ok(Step::Pending);
+        }
         let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
             return Ok(Step::Pending);
         };
@@ -2251,6 +2324,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 state.inventory = None;
                 if publication.end - publication.start == HOUR_S {
                     state.open_inventories.remove(&publication.start);
+                    state.open_partials.remove(&publication.start);
                 }
             }
         };
@@ -2615,6 +2689,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         .open_inventories
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
     state
+        .open_partials
+        .retain(|h, _| *h >= next && *h <= now + HOUR_S);
+    state
         .days
         .retain(|d, _| *d >= keep_from || dirty.contains(d));
     state
@@ -2648,4 +2725,680 @@ pub(super) fn run<R: Runtime, A: Fold>(
     }
     ctx.report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
     Ok(ctx.report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admin::{FosRequest, FosResponse, Service};
+    use crate::ingest::catalog::{Block, Day, Head, Reference, VERSION};
+    use crate::ingest::worker::Output;
+    use crate::setup::SetupStores;
+    use std::cell::{Cell, RefCell};
+    use std::time::Instant;
+
+    const HOUR: i64 = 1_800_000_000;
+    const DAY: i64 = HOUR - HOUR.rem_euclid(DAY_S);
+    const WINDOWS: &str = "processed/summary/request/";
+    const BUNDLES: &str = "processed/summary_bundle/request/";
+
+    struct FakeFold {
+        count: usize,
+    }
+
+    impl Fold for FakeFold {
+        fn fresh(_: Unit) -> Self {
+            Self { count: 0 }
+        }
+        fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+            self.count += 1;
+            Ok(())
+        }
+        fn prune_state(&mut self) {}
+        fn encode(&self) -> Result<Vec<u8>, String> {
+            let mut out = Vec::with_capacity(PARTIAL_MAGIC.len() + 8);
+            out.extend_from_slice(PARTIAL_MAGIC);
+            out.extend_from_slice(&(self.count as u64).to_le_bytes());
+            Ok(out)
+        }
+        fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+            let rest = raw
+                .strip_prefix(PARTIAL_MAGIC)
+                .ok_or("partial_unreadable")?;
+            let bytes: [u8; 8] = rest.try_into().map_err(|_| "partial_unreadable")?;
+            Ok(Self {
+                count: u64::from_le_bytes(bytes) as usize,
+            })
+        }
+        fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+            Ok(format!("bundle:{}", self.count).into_bytes())
+        }
+        fn layout() -> String {
+            "fake".into()
+        }
+    }
+
+    fn percent_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    out.push((hi * 16 + lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8(out).expect("valid utf8 query prefix")
+    }
+
+    fn query_param(query: &str, name: &str) -> Option<String> {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+            .map(percent_decode)
+    }
+
+    struct GateRt {
+        objects: RefCell<BTreeMap<String, Vec<u8>>>,
+        partial_lists: Cell<u32>,
+        remaining: Cell<u32>,
+        vcpu: Cell<u64>,
+    }
+
+    impl GateRt {
+        fn new(remaining: u32) -> Self {
+            Self {
+                objects: RefCell::new(BTreeMap::new()),
+                partial_lists: Cell::new(0),
+                remaining: Cell::new(remaining),
+                vcpu: Cell::new(0),
+            }
+        }
+
+        fn spend(&self) -> Result<(), String> {
+            let left = self
+                .remaining
+                .get()
+                .checked_sub(1)
+                .ok_or("backend_budget_exhausted")?;
+            self.remaining.set(left);
+            Ok(())
+        }
+    }
+
+    impl SetupStores for GateRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for GateRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            (HOUR + HOUR_S) as u64
+        }
+        fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+            Ok(serde_json::Value::Null)
+        }
+        fn versions(&self) -> Result<serde_json::Value, String> {
+            Ok(serde_json::Value::Null)
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.vcpu.get()
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            Some(32)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining.get()
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.spend()?;
+            if request.method == "GET" && request.query.contains("list-type=2") {
+                let prefix = query_param(request.query, "prefix").unwrap_or_default();
+                if prefix.contains("partial=") {
+                    self.partial_lists.set(self.partial_lists.get() + 1);
+                }
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                for (key, body) in self.objects.borrow().iter() {
+                    if key.starts_with(&prefix) {
+                        xml.push_str(&format!(
+                            "<Contents><Key>{key}</Key><Size>{}</Size></Contents>",
+                            body.len()
+                        ));
+                    }
+                }
+                xml.push_str("</ListBucketResult>");
+                return Ok(FosResponse {
+                    status: 200,
+                    body: xml.into_bytes(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            let key = request.key.trim_start_matches('/').to_owned();
+            if request.method == "GET" {
+                return match self.objects.borrow().get(&key).cloned() {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body,
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                };
+            }
+            if request.method == "PUT" {
+                self.objects.borrow_mut().insert(key, request.body);
+                return Ok(FosResponse {
+                    status: 200,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            if request.method == "POST" && request.query.contains("delete") {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let mut out = String::from("<DeleteResult>");
+                let mut objs = self.objects.borrow_mut();
+                for part in body.split("<Key>").skip(1) {
+                    if let Some((k, _)) = part.split_once("</Key>") {
+                        objs.remove(k);
+                        out.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                    }
+                }
+                out.push_str("</DeleteResult>");
+                return Ok(FosResponse {
+                    status: 200,
+                    body: out.into_bytes(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            Err(format!(
+                "unexpected_fos:{}:{}",
+                request.method, request.query
+            ))
+        }
+        fn admin_fos_etag(
+            &self,
+            request: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            use md5::{Digest, Md5};
+            let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+            let response = self.admin_fos(request)?;
+            Ok((response, Some(etag)))
+        }
+        fn admin_cdn_get(
+            &self,
+            _: &str,
+            key: &str,
+            _: &str,
+            _: usize,
+            _: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            self.spend()?;
+            let key = key.trim_start_matches('/');
+            Ok(match self.objects.borrow().get(key).cloned() {
+                Some(body) => FosResponse {
+                    status: 200,
+                    body,
+                    cdn_cache: None,
+                    retry_after: None,
+                },
+                None => FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                },
+            })
+        }
+    }
+
+    fn test_service() -> Service {
+        serde_json::from_value(serde_json::json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null
+        }))
+        .unwrap()
+    }
+
+    fn make_ctx<'s, 'a>(
+        store: &'s Store<'a, GateRt>,
+        reserve: u32,
+        catalog: Head,
+    ) -> Ctx<'s, 'a, GateRt> {
+        Ctx {
+            store,
+            cdn_key: "cdn",
+            reserve,
+            windows: WINDOWS.into(),
+            bundles: BUNDLES.into(),
+            marker: "summary=",
+            now: HOUR + HOUR_S,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog,
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        }
+    }
+
+    fn win_key(i: i64) -> String {
+        format!(
+            "{WINDOWS}{}summary={}-{}-p1s0-n1.parquet",
+            hour_dir(HOUR),
+            HOUR + i * 60,
+            HOUR + (i + 1) * 60
+        )
+    }
+
+    fn output(key: &str) -> Output {
+        Output {
+            key: key.to_owned(),
+            rows: 1,
+            bytes: 1,
+            md5: "md5".into(),
+            metadata: None,
+        }
+    }
+
+    fn put_block(
+        rt: &GateRt,
+        key: &str,
+        generation: u64,
+        previous: Option<Reference>,
+        keys: &[String],
+    ) {
+        let block = Block {
+            version: VERSION,
+            service_id: "svc".into(),
+            generation,
+            hour: HOUR,
+            previous,
+            files: Vec::new(),
+            summaries: keys.iter().map(|k| output(k)).collect(),
+            replaces: Vec::new(),
+            committed_at: BTreeMap::new(),
+        };
+        rt.objects
+            .borrow_mut()
+            .insert(key.to_owned(), serde_json::to_vec(&block).unwrap());
+    }
+
+    fn put_day(rt: &GateRt, key: &str, block_ref: Reference) {
+        let day = Day {
+            version: VERSION,
+            service_id: Some("svc".into()),
+            hours: BTreeMap::from([(HOUR, block_ref)]),
+            ..Default::default()
+        };
+        rt.objects
+            .borrow_mut()
+            .insert(key.to_owned(), serde_json::to_vec(&day).unwrap());
+    }
+
+    fn completed_inventory(
+        windows: BTreeSet<String>,
+        closed: bool,
+    ) -> crate::ingest::catalog::bundles::Inventory {
+        let mut inv = crate::ingest::catalog::bundles::Inventory::new(HOUR, None, 5, None, closed);
+        inv.windows = windows;
+        inv
+    }
+
+    #[test]
+    fn open_hour_pre_gate_skips_partial_list_without_call_budget() {
+        let svc = test_service();
+        let reserve = 1;
+        let rt = GateRt::new(reserve + 4);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let mut ctx = make_ctx(&store, reserve, catalog);
+        let windows: BTreeSet<String> = (0..OPEN_BUNDLE_MIN as i64).map(win_key).collect();
+        let mut state = State {
+            open_inventories: BTreeMap::from([(HOUR, completed_inventory(windows, false))]),
+            ..Default::default()
+        };
+        let step = ctx
+            .open_hour::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(ctx.report.stopped, Some("call_budget"));
+        assert!(ctx.report.more_pending);
+        assert_eq!(rt.partial_lists.get(), 0);
+        assert!(state.open_partials.is_empty());
+    }
+
+    #[test]
+    fn day_pre_gates_skip_partial_list_on_vcpu_and_call_budget() {
+        let svc = test_service();
+        let reserve = 1;
+        let block_ref = Reference {
+            key: "processed/_catalog/hour-bundle.json".into(),
+            generation: 5,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            hour_bundles: BTreeMap::from([(HOUR, block_ref.clone())]),
+            ..Default::default()
+        };
+        let make_state = || State {
+            catalog_hours: BTreeMap::from([(
+                HOUR,
+                (block_ref.clone(), "hour_bundle=08.parquet".into()),
+            )]),
+            ..Default::default()
+        };
+
+        let rt_vcpu = GateRt::new(32);
+        rt_vcpu.vcpu.set(DAY_VCPU_STOP_MS);
+        let store_vcpu = Store {
+            runtime: &rt_vcpu,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_vcpu = make_ctx(&store_vcpu, reserve, catalog.clone());
+        let mut state_vcpu = make_state();
+        let step = ctx_vcpu.day::<FakeFold>(&mut state_vcpu, DAY).unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(ctx_vcpu.report.stopped, Some("vcpu"));
+        assert!(ctx_vcpu.report.more_pending);
+        assert_eq!(rt_vcpu.partial_lists.get(), 0);
+
+        let rt_calls = GateRt::new(reserve + 3);
+        let store_calls = Store {
+            runtime: &rt_calls,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_calls = make_ctx(&store_calls, reserve, catalog);
+        let mut state_calls = make_state();
+        let step = ctx_calls.day::<FakeFold>(&mut state_calls, DAY).unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(ctx_calls.report.stopped, Some("call_budget"));
+        assert!(ctx_calls.report.more_pending);
+        assert_eq!(rt_calls.partial_lists.get(), 0);
+    }
+
+    #[test]
+    fn hour_pre_gate_skips_partial_list_without_call_budget() {
+        let svc = test_service();
+        let reserve = 1;
+        let rt = GateRt::new(reserve + 3);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let mut ctx = make_ctx(&store, reserve, catalog);
+        ctx.present.insert(DAY, BTreeSet::from([HOUR]));
+        let windows = BTreeSet::from([win_key(0)]);
+        let mut state = State {
+            inventory: Some(completed_inventory(windows, true)),
+            ..Default::default()
+        };
+        let step = ctx.hour::<FakeFold>(&mut state, HOUR).unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(ctx.report.stopped, Some("call_budget"));
+        assert!(ctx.report.more_pending);
+        assert_eq!(rt.partial_lists.get(), 0);
+    }
+
+    #[test]
+    fn open_hour_caches_open_partials_clears_on_vanished_and_hour_close_relists() {
+        let svc = test_service();
+        let rt = GateRt::new(64);
+        let batch1: Vec<String> = (0..24).map(win_key).collect();
+        for key in &batch1 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let blk1_key = "processed/_catalog/blk-1.json".to_owned();
+        let day_key = "processed/_catalog/day-1.json".to_owned();
+        put_block(&rt, &blk1_key, 5, None, &batch1);
+        put_day(
+            &rt,
+            &day_key,
+            Reference {
+                key: blk1_key.clone(),
+                generation: 5,
+            },
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            days: BTreeMap::from([(DAY, day_key.clone())]),
+            ..Default::default()
+        };
+        let mut ctx = make_ctx(&store, 1, catalog);
+        let mut state = State::default();
+        assert!(serde_json::to_value(&state)
+            .unwrap()
+            .get("open_partials")
+            .is_none());
+
+        // Turn 1: cache miss lists once and stores partial=c16.
+        let step = ctx
+            .open_hour::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(rt.partial_lists.get(), 1);
+        let cached_after_1 = state.open_partials.get(&HOUR).cloned().unwrap();
+        assert_eq!(cached_after_1.len(), 1);
+        assert!(cached_after_1[0].contains("partial=c16-"));
+
+        // Turn 2: reuses cached partial=c16 with zero partial= LISTs and updates cache to c24.
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        ctx.publication = None;
+        let step = ctx
+            .open_hour::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(rt.partial_lists.get(), 1);
+        let cached_after_2 = state.open_partials.get(&HOUR).cloned().unwrap();
+        assert_eq!(cached_after_2.len(), 1);
+        assert!(cached_after_2[0].contains("partial=c24-"));
+
+        // Turn 3: partial_vanished clears open_partials[&HOUR] without re-listing in this turn.
+        rt.objects.borrow_mut().remove(&cached_after_2[0]);
+        let batch2: Vec<String> = (24..30).map(win_key).collect();
+        for key in &batch2 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let blk2_key = "processed/_catalog/blk-2.json".to_owned();
+        let day2_key = "processed/_catalog/day-2.json".to_owned();
+        put_block(
+            &rt,
+            &blk2_key,
+            6,
+            Some(Reference {
+                key: blk1_key,
+                generation: 5,
+            }),
+            &batch2,
+        );
+        put_day(
+            &rt,
+            &day2_key,
+            Reference {
+                key: blk2_key,
+                generation: 6,
+            },
+        );
+        ctx.catalog.generation = 6;
+        ctx.catalog.days.insert(DAY, day2_key);
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        ctx.publication = None;
+        let step = ctx
+            .open_hour::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(rt.partial_lists.get(), 1);
+        assert!(ctx
+            .report
+            .errors
+            .iter()
+            .any(|e| e.starts_with("partial_vanished:")));
+        assert!(!state.open_partials.contains_key(&HOUR));
+
+        // Turn 4: cleared entry forces a fresh partial= LIST and repopulates open_partials.
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        ctx.publication = None;
+        let step = ctx
+            .open_hour::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(rt.partial_lists.get(), 2);
+        assert!(state.open_partials.contains_key(&HOUR));
+
+        // Hour close always runs partial= LIST, reclaims orphans, and removes open_partials[&HOUR].
+        let orphan = format!(
+            "{WINDOWS}{}partial=c1-n1-h0000000000000000.parquet",
+            hour_dir(HOUR)
+        );
+        rt.objects
+            .borrow_mut()
+            .insert(orphan.clone(), b"orphan".to_vec());
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        ctx.publication = None;
+        let step = ctx.hour::<FakeFold>(&mut state, HOUR).unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.partial_lists.get(), 3);
+        assert!(!rt.objects.borrow().contains_key(&orphan));
+        assert!(!state.open_partials.contains_key(&HOUR));
+    }
+
+    #[test]
+    fn open_hour_partial_unreadable_prunes_cached_key() {
+        let svc = test_service();
+        let rt = GateRt::new(64);
+        let windows: Vec<String> = (0..6).map(win_key).collect();
+        for key in &windows {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let names: Vec<&str> = windows.iter().map(|k| file_name(k)).collect();
+        let layout = FakeFold::layout();
+        let folder = format!("{WINDOWS}{}", hour_dir(HOUR));
+        let bad_fp = partial_fp(&layout, names[..5].iter().copied());
+        let bad_key = format!("{folder}partial=c5-n5-h{bad_fp:016x}.parquet");
+        let good_fp = partial_fp(&layout, names[..4].iter().copied());
+        let good_key = format!("{folder}partial=c4-n4-h{good_fp:016x}.parquet");
+        let good_body = FakeFold { count: 4 }.encode().unwrap();
+        rt.objects
+            .borrow_mut()
+            .insert(bad_key.clone(), b"corrupt".to_vec());
+        rt.objects.borrow_mut().insert(good_key.clone(), good_body);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let mut ctx = make_ctx(&store, 1, catalog);
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                completed_inventory(windows.into_iter().collect(), false),
+            )]),
+            open_partials: BTreeMap::from([(HOUR, vec![bad_key.clone(), good_key])]),
+            ..Default::default()
+        };
+        let step = ctx
+            .open_hour::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(rt.partial_lists.get(), 0);
+        assert_eq!(ctx.report.discarded, 1);
+        assert!(!rt.objects.borrow().contains_key(&bad_key));
+        let cached = state.open_partials.get(&HOUR).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].contains("partial=c6-"));
+    }
 }
