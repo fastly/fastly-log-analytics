@@ -647,7 +647,7 @@ fn catalog_delta_pins_a_target_across_empty_pages_and_reports_expired_cursors() 
         iso_url(BASE + 3600)
     );
     fake.new_request();
-    fake.calls.set(BUDGET - 6);
+    fake.calls.set(BUDGET - 3);
     let first = api::files(&fake, &service(), &query, Instant::now()).unwrap();
     assert_eq!(first["complete"], false);
     assert!(fake.calls.get() <= BUDGET);
@@ -1755,7 +1755,7 @@ fn scheduler_retries_a_durable_rum_held_queue_alongside_inline_request_cleanup()
             "retained",
             &[line(BASE + minute * 60, "request")],
         );
-        run_tick(&fake);
+        freshness::finish_tick(&fake);
         fake.now.set(fake.now.get() + 120);
     }
     assert!(

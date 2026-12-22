@@ -5,8 +5,9 @@
 //! `active_txn` happen in a single cursor CAS; step 6 clears both atomically.
 
 use super::{
-    audit_event_id, auth_audit_row, bucket_key, outbox_bucket, outbox_stem, schema, svc_audit_row,
-    LogKind, OperationalLogSettings, LOG_SHARDS, MAX_SCAN_MIN, OUTBOX_BUCKET_S,
+    audit_event_id, auth_audit_row, bucket_key, outbox_bucket, outbox_bucket_start, outbox_stem,
+    schema, svc_audit_row, LogKind, OperationalLogSettings, LOG_SHARDS, MAX_SCAN_MIN,
+    OUTBOX_BUCKET_S,
 };
 use crate::{
     admin::{FosRequest, Record},
@@ -469,10 +470,11 @@ fn scan(
 /// The bucket of an outbox key the flush may take: one closed at least a whole bucket ago.
 /// KV has no conditional delete, so a writer that read a key before the flush did must have
 /// finished its CAS before the flush reads it. Writers recompute the bucket per attempt and an
-/// execution lasts at most 60 s, so a key untouched for a full 120 s bucket is final, which also
-/// covers KV's cross-POP propagation delay.
+/// execution lasts at most 60 s, so a key untouched for a full `OUTBOX_BUCKET_S` bucket is final,
+/// which also covers KV's cross-POP propagation delay.
 fn closed_bucket(key: &str, sid: &str, now: u64) -> Option<u64> {
-    outbox_bucket(key, sid).filter(|bucket| *bucket < (now / OUTBOX_BUCKET_S).saturating_sub(1))
+    outbox_bucket(key, sid)
+        .filter(|bucket| *bucket < outbox_bucket_start(now).saturating_sub(OUTBOX_BUCKET_S))
 }
 
 /// Closed outbox keys from a sorted listing, excluding `skip`.
@@ -496,16 +498,13 @@ fn check_due(
     manual: bool,
 ) -> Due {
     let rows = cursor.pending.rows + outbox.len() as u64;
-    let oldest_s =
-        cursor
-            .pending
-            .oldest_min
-            .map(|minute| minute.saturating_mul(60))
-            .into_iter()
-            .chain(outbox.iter().filter_map(|key| {
-                outbox_bucket(key, sid).and_then(|b| b.checked_mul(OUTBOX_BUCKET_S))
-            }))
-            .min();
+    let oldest_s = cursor
+        .pending
+        .oldest_min
+        .map(|minute| minute.saturating_mul(60))
+        .into_iter()
+        .chain(outbox.iter().filter_map(|key| outbox_bucket(key, sid)))
+        .min();
     if rows == 0 && !cursor.behind {
         return Due {
             due: false,
@@ -2294,9 +2293,7 @@ pub fn log_flush_reserving(
         {
             let outbox_oldest_s = outbox_page
                 .iter()
-                .filter_map(|key| {
-                    outbox_bucket(key, sid).and_then(|b| b.checked_mul(OUTBOX_BUCKET_S))
-                })
+                .filter_map(|key| outbox_bucket(key, sid))
                 .min();
             store_outbox_hint(
                 runtime,

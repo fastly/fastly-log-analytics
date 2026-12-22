@@ -1971,6 +1971,7 @@ impl Runtime for FastlyRuntime {
         println!("{event}");
         if event["event"] != "cron.execution"
             && event["event"] != "admin.state.confirm"
+            && event["event"] != "admin.state.cas_confirm"
             && event["event"] != "admin.state.healed_stale_pop_cache"
             && !(event["event"] == "cron.finalize" && event["stage"] == "dispatch_start")
         {

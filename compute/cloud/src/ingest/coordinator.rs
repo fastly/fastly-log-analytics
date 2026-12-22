@@ -86,9 +86,8 @@ const SWEEP_EMPTY_INTERVAL_S: u64 = SWEEP_INTERVAL_S.saturating_mul(5);
 /// Calls after the dispatch: results save (re-read + CAS) or commit (fence read, delete queue and
 /// watermark).
 const AFTER_DISPATCH: u32 = 3;
-/// `worker_dispatch` reads the `worker_secret` once per execution; Secret Store reads charge the
-/// budget.
-const DISPATCH_SECRET: u32 = 1;
+/// `worker_secret` is read from Secret Store (separate quota from the 32 backend calls).
+const DISPATCH_SECRET: u32 = 0;
 /// Two state reads, LIST, plan CAS, worker secret, one shard and its fenced tail.
 pub(crate) const MIN_PLAN_CALLS: u32 = 3 + 1 + DISPATCH_SECRET + 1 + AFTER_DISPATCH;
 /// Calls after the last manifest read of an abandon cleanup: two DeleteObjects, the delete-queue
@@ -1801,6 +1800,9 @@ fn next_sweep_state(
 ) -> Value {
     let mut obj = json!({"after": next_after, "at": now});
     if !indexed {
+        if empty && next_after.is_empty() {
+            obj["empty"] = true.into();
+        }
         return obj;
     }
     let full_at = if sweep_full == Some(true) && next_after.is_empty() {
@@ -1832,15 +1834,17 @@ fn sweep_eligible<R: Runtime>(ctx: &Ctx<'_, '_, R>, watermark: Option<&Record>) 
     let mark = value["key"].as_str().unwrap_or_default();
     let sweep = &value["sweep"];
     let last_sweep = sweep["at"].as_u64().unwrap_or(0);
-    let indexed = !ctx.rum() && !value["raw_sources"].is_null();
+    let rum = ctx.rum();
+    let indexed = !rum && !value["raw_sources"].is_null();
     let saved_after = sweep["after"].as_str().unwrap_or_default();
     let full_at = sweep["full_at"].as_u64().unwrap_or(0);
     let full_due = full_at == 0 || now >= full_at.saturating_add(SWEEP_S);
-    let interval = if indexed && saved_after.is_empty() && !full_due && sweep["empty"] == true {
-        SWEEP_EMPTY_INTERVAL_S
-    } else {
-        SWEEP_INTERVAL_S
-    };
+    let interval =
+        if ((indexed && !full_due) || rum) && saved_after.is_empty() && sweep["empty"] == true {
+            SWEEP_EMPTY_INTERVAL_S
+        } else {
+            SWEEP_INTERVAL_S
+        };
     // The LISTs and the plan write must still leave room for one shard.
     !mark.is_empty()
         && now >= last_sweep.saturating_add(interval)
@@ -1965,7 +1969,7 @@ fn sweep<R: Runtime>(
             apply_recent_clear(&mut updated, set_scan_due);
         }
         let next_after = if complete { &cursor } else { &after };
-        let is_empty = indexed && complete && cursor.is_empty();
+        let is_empty = (indexed || ctx.rum()) && complete && cursor.is_empty();
         updated["sweep"] = next_sweep_state(
             indexed,
             indexed.then_some(run_full),
@@ -4212,7 +4216,8 @@ mod tests {
         });
         assert!(check(false, full_due, true, NOW + SWEEP_INTERVAL_S));
 
-        // Partial cursor, prior non-empty sweep, unindexed, and RUM keep SWEEP_INTERVAL_S.
+        // Partial cursor, prior non-empty sweep, and unindexed request keep SWEEP_INTERVAL_S;
+        // empty completed RUM sweeps back off to SWEEP_EMPTY_INTERVAL_S.
         let partial = json!({"after": WM_KEY, "at": NOW, "full_at": NOW, "empty": true});
         assert!(check(false, partial, true, NOW + SWEEP_INTERVAL_S));
         let non_empty = json!({"after": "", "at": NOW, "full_at": NOW});
@@ -4229,7 +4234,23 @@ mod tests {
             false,
             NOW + SWEEP_INTERVAL_S
         ));
-        assert!(check(true, empty_unindexed, false, NOW + SWEEP_INTERVAL_S));
+        assert!(!check(
+            true,
+            empty_unindexed.clone(),
+            false,
+            NOW + SWEEP_INTERVAL_S
+        ));
+        assert!(check(
+            true,
+            empty_unindexed,
+            false,
+            NOW + SWEEP_EMPTY_INTERVAL_S
+        ));
+        assert_eq!(
+            next_sweep_state(false, None, "", None, NOW, true)["empty"],
+            true
+        );
+        assert!(next_sweep_state(false, None, "", None, NOW, false)["empty"].is_null());
     }
 
     #[test]

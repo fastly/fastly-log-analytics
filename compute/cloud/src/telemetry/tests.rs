@@ -1806,7 +1806,7 @@ fn outbox_lines(rt: &Rt, key: &str) -> Vec<String> {
 #[test]
 fn outbox_appends_batch_into_the_bucket_key_and_merge_after_lost_cas() {
     let rt = Rt::default();
-    let key = outbox_key("svc1", NOW_S / OUTBOX_BUCKET_S, None);
+    let key = outbox_key("svc1", outbox_bucket_start(NOW_S), None);
     append_outbox(&rt, "svc1", "e1", "{\"a\":1}").unwrap();
     rt.races.set(2);
     append_outbox(&rt, "svc1", "e2", "{\"a\":2}").unwrap();
@@ -1825,9 +1825,9 @@ fn outbox_falls_back_to_an_overflow_key_after_bounded_retries() {
     let before = rt.gets.get();
     append_outbox(&rt, "svc1", "e2", "{\"a\":2}").unwrap();
     assert!(rt.gets.get() - before <= OUTBOX_RETRIES + 1);
-    let overflow = outbox_key("svc1", NOW_S / OUTBOX_BUCKET_S, Some("xe2"));
+    let overflow = outbox_key("svc1", outbox_bucket_start(NOW_S), Some("xe2"));
     assert_eq!(outbox_lines(&rt, &overflow), ["{\"a\":2}"]);
-    let base = outbox_key("svc1", NOW_S / OUTBOX_BUCKET_S, None);
+    let base = outbox_key("svc1", outbox_bucket_start(NOW_S), None);
     assert!(!outbox_lines(&rt, &base).contains(&"{\"a\":2}".to_owned()));
     assert!(rt
         .kv
@@ -1839,7 +1839,7 @@ fn outbox_falls_back_to_an_overflow_key_after_bounded_retries() {
 #[test]
 fn a_full_outbox_key_rolls_over_and_a_short_budget_costs_one_call() {
     let rt = Rt::default();
-    let bucket = NOW_S / OUTBOX_BUCKET_S;
+    let bucket = outbox_bucket_start(NOW_S);
     rt.put_kv(
         &outbox_key("svc1", bucket, None),
         json!({"ndjson": "x".repeat(OUTBOX_VALUE_CAP - 4)}),
@@ -1861,7 +1861,7 @@ fn a_full_outbox_key_rolls_over_and_a_short_budget_costs_one_call() {
 #[test]
 fn a_reserve_keeps_the_outbox_append_to_one_overflow_call() {
     let rt = Rt::default();
-    let bucket = NOW_S / OUTBOX_BUCKET_S;
+    let bucket = outbox_bucket_start(NOW_S);
     rt.gets.set(28);
     append_outbox_reserving(&rt, "svc1", "e3", "{\"a\":3}", 3).unwrap();
     assert_eq!(
@@ -1879,7 +1879,7 @@ fn a_reserve_keeps_the_outbox_append_to_one_overflow_call() {
 #[test]
 fn the_outbox_append_counts_its_own_calls_when_remaining_does_not_move() {
     let rt = Rt::default();
-    let bucket = NOW_S / OUTBOX_BUCKET_S;
+    let bucket = outbox_bucket_start(NOW_S);
     rt.put_kv(
         &outbox_key("svc1", bucket, None),
         json!({"ndjson": "x".repeat(OUTBOX_VALUE_CAP - 4)}),
@@ -2036,7 +2036,7 @@ fn overflow_replay_finishes_remaining_chunks_without_overwriting_a_collision() {
     let rt = Rt::default();
     let first = "a".repeat(OUTBOX_VALUE_CAP - 3);
     let payload = format!("{first}\nxé");
-    let bucket = NOW_S / OUTBOX_BUCKET_S;
+    let bucket = outbox_bucket_start(NOW_S);
     let key = outbox_key("svc1", bucket, Some("xinventory"));
     rt.put_kv(&key, json!({"ndjson":first}));
     append_outbox(&rt, "svc1", "inventory", &payload).unwrap();
@@ -2052,7 +2052,7 @@ fn overflow_replay_finishes_remaining_chunks_without_overwriting_a_collision() {
 #[test]
 fn oversized_outbox_payload_splits_into_bounded_overflow_keys() {
     let rt = Rt::default();
-    let bucket = NOW_S / OUTBOX_BUCKET_S;
+    let bucket = outbox_bucket_start(NOW_S);
     let line = format!("{{\"row\":\"{}\"}}", "a".repeat(250));
     let lines_per_chunk = (OUTBOX_VALUE_CAP + 1) / (line.len() + 1);
     let total_lines = lines_per_chunk * 2 + 5;

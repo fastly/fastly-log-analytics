@@ -1776,7 +1776,7 @@ mod summary_bundles {
         assert_eq!(got, keys);
 
         fake.new_request();
-        fake.calls.set(BUDGET - 3);
+        fake.calls.set(BUDGET);
         let query = format!(
             "view=summary&from={}&to={}",
             iso_url(day),

@@ -37,11 +37,11 @@ pub const MAX_RELAY_SHARDS: usize = 16;
 pub const RELAY_BODY_LIMIT: usize = 60_000;
 /// A relay answers this long before its caller's deadline; relayed shards stop this much earlier.
 pub const RELAY_MARGIN: Duration = Duration::from_secs(2);
-pub const SHARD_MAX_OBJECTS: usize = 22;
+pub const SHARD_MAX_OBJECTS: usize = 26;
 /// Calls one worker execution may make (the platform per-execution backend limit).
 pub const WORKER_CALLS: usize = 32;
-/// worker_secret, fos_sk.<sid> (envelope with access_key + secret_key), cdn_key: Secret Store reads charge the budget.
-pub const WORKER_SECRET_READS: usize = 3;
+/// Secret Store reads use Fastly's separate per-request secret quota, not the 32 backend calls.
+pub const WORKER_SECRET_READS: usize = 0;
 /// The worker starts no new GET or PUT this long after receiving the request.
 pub const WORKER_STOP: Duration = Duration::from_secs(28);
 /// Stop decompressing or skipping a segment prefix once this much worker vCPU is spent.
@@ -142,8 +142,8 @@ pub struct ShardResult {
 }
 
 /// Distinct windows a shard of `keys` objects may write: what is left of the worker's budget after
-/// the secret reads, one GET per object, the manifest PUT and one spare call (for one retry), at
-/// two PUTs (window file and summary) per window.
+/// one GET per object, the manifest PUT and one spare call (for one retry), at two PUTs (window
+/// file and summary) per window.
 pub fn window_room(keys: usize) -> usize {
     WORKER_CALLS.saturating_sub(WORKER_SECRET_READS + keys + 2) / 2
 }
@@ -1066,7 +1066,7 @@ mod tests {
 
     #[test]
     fn singleton_cmcd_windows_are_written_once() {
-        singleton_windows(false, 9);
+        singleton_windows(false, 10);
     }
 
     #[test]

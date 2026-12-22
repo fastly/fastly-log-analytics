@@ -445,9 +445,7 @@ impl Runtime for Fake {
         })
     }
     fn secret(&self, name: &str) -> Result<Option<String>, String> {
-        if self.secrets_read.borrow_mut().insert(name.into()) {
-            self.charge()?;
-        }
+        self.secrets_read.borrow_mut().insert(name.into());
         if self.no_fos.get() && matches!(name, "ak" | "sk") {
             return Ok(Some(String::new()));
         }

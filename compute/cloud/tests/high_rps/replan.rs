@@ -532,7 +532,7 @@ fn small_objects_pack_multi_key_shards_within_compressed_shard_cap() {
     assert!(!shards.is_empty());
     for (id, keys) in shards {
         let count = keys.as_array().unwrap().len();
-        // 512 KiB / 22 KiB = 23 max, capped by SHARD_MAX_OBJECTS (22); balance packs fewer across 8 workers.
+        // 512 KiB / 22 KiB = 23 max, below SHARD_MAX_OBJECTS (26); balance packs fewer across 8 workers.
         assert!((1..=22).contains(&count), "shard {id} packed {count} keys");
     }
 }

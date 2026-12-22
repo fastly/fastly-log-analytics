@@ -52,8 +52,9 @@ pub const MAX_PAGE: usize = 2000;
 pub const MAX_SCAN_MIN: u64 = 30;
 const LIST_PAGE: u32 = 1000;
 const MAX_LIST_PAGES: usize = 50;
-/// Seconds per outbox batch key, the clock tick interval.
-pub const OUTBOX_BUCKET_S: u64 = 120;
+/// Seconds per outbox batch key, matching `flush_min_interval_s` default so steady traffic
+/// writes fewer KV keys to read and delete.
+pub const OUTBOX_BUCKET_S: u64 = 300;
 /// Most NDJSON bytes appended to one outbox key before writers roll to the next, well under
 /// the 2 MiB a KV read accepts.
 pub const OUTBOX_VALUE_CAP: usize = 512 * 1024;
@@ -582,7 +583,13 @@ pub fn outbox_key(sid: &str, bucket: u64, suffix: Option<&str>) -> String {
     }
 }
 
-/// The 2-minute bucket of a batch, rollover or overflow key belonging to `sid`.
+/// Unix-second start of the outbox bucket containing `now`. Using Unix seconds rather than
+/// `now / OUTBOX_BUCKET_S` keeps keys ordered and drainable if `OUTBOX_BUCKET_S` changes.
+pub fn outbox_bucket_start(now: u64) -> u64 {
+    (now / OUTBOX_BUCKET_S) * OUTBOX_BUCKET_S
+}
+
+/// The bucket start (Unix seconds, or legacy bucket index) encoded in an outbox key for `sid`.
 pub fn outbox_bucket(key: &str, sid: &str) -> Option<u64> {
     key.strip_prefix(&outbox_stem(sid))?.get(..10)?.parse().ok()
 }
@@ -615,13 +622,13 @@ pub fn append_outbox_reserving(
     let spent = Cell::new(0u32);
     let call = || spent.set(spent.get() + 1);
     let (mut roll, mut losses) = (0u32, 0u32);
-    let mut bucket = runtime.now() / OUTBOX_BUCKET_S;
+    let mut bucket = outbox_bucket_start(runtime.now());
     // A GET and a CAS, leaving one call for the overflow key.
     while ndjson.len() < OUTBOX_VALUE_CAP
         && spent.get() + 2 <= OUTBOX_APPEND_CALLS
         && runtime.admin_remaining_calls() >= 3 + reserve
     {
-        let now_bucket = runtime.now() / OUTBOX_BUCKET_S;
+        let now_bucket = outbox_bucket_start(runtime.now());
         if now_bucket != bucket {
             (bucket, roll) = (now_bucket, 0);
         }
@@ -655,7 +662,7 @@ pub fn append_outbox_reserving(
             _ => break,
         }
     }
-    let bucket = runtime.now() / OUTBOX_BUCKET_S;
+    let bucket = outbox_bucket_start(runtime.now());
     let chunks = split_ndjson_chunks(ndjson, OUTBOX_VALUE_CAP);
     for (idx, &chunk) in chunks.iter().enumerate() {
         let suffix = if idx == 0 {

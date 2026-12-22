@@ -1837,7 +1837,7 @@ fn record_tick_logs_only_runs_carries_idle_ticks_and_keeps_fifty_runs() {
     freshness::finish_tick(&fake);
     let committed_at = fake.kv.borrow()["cron:state"].1["last_ingest_at"].clone();
     fake.now.set(fake.now.get() + 60);
-    run_tick(&fake);
+    freshness::finish_tick(&fake);
     assert!(
         rows(&fake, LogKind::CronTicks).is_empty(),
         "cron_ticks is retired"
@@ -2143,7 +2143,7 @@ fn idle_ticks_and_flush_probes_make_no_backend_call_or_kv_write() {
     freshness::finish_tick(&fake);
     run_flush(&fake);
     fake.now.set(fake.now.get() + 60);
-    run_tick(&fake);
+    freshness::finish_tick(&fake);
     run_flush(&fake);
     for _ in 0..20 {
         fake.now.set(fake.now.get() + 1);
@@ -2185,9 +2185,10 @@ fn catch_up_dispatches_in_one_bucket_share_its_outbox_key() {
 fn a_committed_flush_left_behind_runs_again_on_the_next_probe() {
     let fake = Fake::new(BASE + 3600);
     tick_runtime(&fake);
-    let bucket = (BASE as u64 + 3600) / 120 - 40;
+    let bucket =
+        telemetry::outbox_bucket_start(BASE as u64 + 3600) - 40 * telemetry::OUTBOX_BUCKET_S;
     for i in 0..40 {
-        let line = json!({"kind": "ingest_files", "timestamp": (bucket * 120) * 1000 + i,
+        let line = json!({"kind": "ingest_files", "timestamp": bucket * 1000 + i,
                           "event_id": format!("f{i:02}"), "service_id": SID,
                           "severity": "info", "raw_key": "k"});
         fake.kv.borrow_mut().insert(
@@ -2468,8 +2469,8 @@ fn request_ingest_keeps_the_logging_cadence_after_consecutive_idles() {
     );
     let record = peek(&fake, SCHED_KEY).unwrap();
     assert_eq!(
-        record.mirror.jobs.ingest.idle_streak, 1,
-        "the resumed snapshot is followed by one empty forward poll"
+        record.mirror.jobs.ingest.idle_streak, 0,
+        "a single-tick done commit leaves idle_streak at 0 until the next empty poll"
     );
     // Hold maintenance dispatch and straggler sweep past the 4-step 60s cadence window so
     // consecutive pure request_ingest idle polls are exercised uninterrupted (matching
@@ -2508,7 +2509,7 @@ fn request_ingest_keeps_the_logging_cadence_after_consecutive_idles() {
         );
         assert_eq!(ran["run"]["outcome"], "idle", "step {step}: {ran}");
         let record = peek(&fake, SCHED_KEY).unwrap();
-        assert_eq!(record.mirror.jobs.ingest.idle_streak, step + 2);
+        assert_eq!(record.mirror.jobs.ingest.idle_streak, step + 1);
         let now = fake.now.get();
         assert!((now + 1..=now + 60).contains(&next_ingest_at(&record.mirror)));
     }
@@ -2529,7 +2530,7 @@ fn request_ingest_keeps_the_logging_cadence_after_consecutive_idles() {
     );
     assert_eq!(processed_ips(&fake), ["a", "b"]);
     let record = peek(&fake, SCHED_KEY).unwrap();
-    assert_eq!(record.mirror.jobs.ingest.idle_streak, 1);
+    assert_eq!(record.mirror.jobs.ingest.idle_streak, 0);
     assert_eq!(record.mirror.jobs.ingest.retry_after, 0);
     assert!(record.deferred_idle.is_empty());
     assert!((fake.now.get() + 1..=fake.now.get() + 60).contains(&tick_wake_at(&record)));

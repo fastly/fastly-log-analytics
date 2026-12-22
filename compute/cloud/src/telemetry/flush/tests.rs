@@ -342,7 +342,11 @@ fn run_err(rt: &Rt) -> String {
 
 /// An outbox key in a bucket the flush treats as closed.
 fn q(id: &str) -> String {
-    outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 2, Some(id))
+    outbox_key(
+        SID,
+        outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S,
+        Some(id),
+    )
 }
 
 fn seed_api(rt: &Rt, minute: u64, ids: &[&str]) {
@@ -724,9 +728,13 @@ fn flush_archives_only_current_service_batches() {
     rt.set_cursor(NOW_MIN - 4);
     let row = |id: &str| json!({"ndjson": json!({"kind":"cron_runs","timestamp":1_700_000_000_000i64,"event_id":id,"service_id":SID,"severity":"info","cron_kind":"request_ingest"}).to_string()});
     let legacy = format!("logq:{SID}:{:013}-old", (NOW_S - 86_400) * 1000);
-    let batch = outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 2, None);
+    let batch = outbox_key(SID, outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S, None);
     rt.put_kv(&batch, row("batch"));
-    let other = outbox_key("othersvc", NOW_S / OUTBOX_BUCKET_S - 2, None);
+    let other = outbox_key(
+        "othersvc",
+        outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S,
+        None,
+    );
     rt.put_kv(&legacy, row("legacy"));
     rt.put_kv(&other, row("other"));
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
@@ -823,7 +831,11 @@ fn a_flush_crossing_an_hour_mid_run_stays_within_budget() {
             .map(|row| format!("{row}\n"))
             .collect();
             rt.put_kv(
-                &outbox_key(SID, start / OUTBOX_BUCKET_S - 2, Some(&format!("{i:02}"))),
+                &outbox_key(
+                    SID,
+                    outbox_bucket_start(start) - 2 * OUTBOX_BUCKET_S,
+                    Some(&format!("{i:02}")),
+                ),
                 json!({"ndjson": rows}),
             );
         }
@@ -1449,7 +1461,7 @@ fn an_overflow_backlog_drains_while_new_batches_keep_arriving() {
     for i in 0..200u64 {
         let at = start + i * 72;
         rt.put_kv(
-            &outbox_key(SID, at / OUTBOX_BUCKET_S, Some(&format!("x{i:032x}"))),
+            &outbox_key(SID, outbox_bucket_start(at), Some(&format!("x{i:032x}"))),
             line(&format!("overflow{i}"), at),
         );
         expected += 1;
@@ -1469,7 +1481,7 @@ fn an_overflow_backlog_drains_while_new_batches_keep_arriving() {
             "outbox depth {} after {flushes} flushes",
             depth(&rt)
         );
-        let bucket = rt.now.get() / OUTBOX_BUCKET_S;
+        let bucket = outbox_bucket_start(rt.now.get());
         rt.put_kv(
             &outbox_key(SID, bucket, None),
             line(&format!("new{flushes}"), rt.now.get()),
@@ -1519,7 +1531,11 @@ fn multi_hour_svc_audit_outbox_drains_across_flushes_without_livelocking_behind(
         json!({"service_id": SID, "_audit_outbox": entries}),
     );
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("aa")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+            Some("aa"),
+        ),
         cron_line("r1"),
     );
     rt.budget.set(rt.calls.get() + 32);
@@ -1547,13 +1563,13 @@ fn multi_hour_svc_audit_outbox_drains_across_flushes_without_livelocking_behind(
 #[test]
 fn closed_outbox_buckets_wait_for_full_batch_or_max_age_after_interval_floor() {
     let settings = OperationalLogSettings::default();
-    let now = 1_000_000 * OUTBOX_BUCKET_S;
-    let bucket = now / OUTBOX_BUCKET_S - 3;
+    let now = 1_700_000 * 1_000;
+    let bucket = outbox_bucket_start(now) - 3 * OUTBOX_BUCKET_S;
     let key = |offset: u64| {
         format!(
             "{}{:010}",
             crate::telemetry::outbox_stem("svc"),
-            bucket - offset
+            bucket - offset * OUTBOX_BUCKET_S
         )
     };
     let cursor = Cursor {
@@ -1570,7 +1586,7 @@ fn closed_outbox_buckets_wait_for_full_batch_or_max_age_after_interval_floor() {
         check_due(&cursor, &full, "svc", now, &settings, false).due,
         "a full MAX_OUTBOX_BATCH of closed buckets is due once the interval floor passes"
     );
-    let aged_bucket = (now - u64::from(settings.flush_max_age_s)) / OUTBOX_BUCKET_S;
+    let aged_bucket = outbox_bucket_start(now - u64::from(settings.flush_max_age_s));
     let aged = vec![format!(
         "{}{aged_bucket:010}",
         crate::telemetry::outbox_stem("svc")
@@ -1608,7 +1624,11 @@ fn outbox_reanchors_svc_outbox_cursor_after_external_kv_reset() {
         }),
     );
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("r1")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+            Some("r1"),
+        ),
         cron_line("tick1"),
     );
 
@@ -1638,7 +1658,11 @@ fn outbox_reanchors_svc_outbox_cursor_after_external_kv_reset() {
     );
     rt.put_kv("svc:svc1", updated_svc);
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("r2")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+            Some("r2"),
+        ),
         cron_line("tick2"),
     );
     rt.budget.set(rt.calls.get() + 32);
@@ -1666,7 +1690,11 @@ fn outbox_equal_len_reset_and_58_plus_3_unique_event_ids() {
         }),
     );
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("pre")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+            Some("pre"),
+        ),
         cron_line("pre-tick"),
     );
     rt.budget.set(rt.calls.get() + 32);
@@ -1691,7 +1719,11 @@ fn outbox_equal_len_reset_and_58_plus_3_unique_event_ids() {
         }),
     );
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("post")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+            Some("post"),
+        ),
         cron_line("post-tick"),
     );
     rt.budget.set(rt.calls.get() + 32);
@@ -1741,7 +1773,11 @@ fn outbox_equal_len_reset_and_58_plus_3_unique_event_ids() {
         json!({"service_id": SID, "_audit_outbox": pre58}),
     );
     rt2.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("b58")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+            Some("b58"),
+        ),
         cron_line("t58"),
     );
     rt2.budget.set(rt2.calls.get() + 64);
@@ -1760,7 +1796,11 @@ fn outbox_equal_len_reset_and_58_plus_3_unique_event_ids() {
         json!({"service_id": SID, "_audit_outbox": post3}),
     );
     rt2.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("b3")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+            Some("b3"),
+        ),
         cron_line("t3"),
     );
     rt2.budget.set(rt2.calls.get() + 64);
@@ -1807,7 +1847,11 @@ fn outbox_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detectio
         }),
     );
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("b-gt0")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+            Some("b-gt0"),
+        ),
         cron_line("pre-gt0"),
     );
     rt.budget.set(rt.calls.get() + 32);
@@ -1827,7 +1871,11 @@ fn outbox_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detectio
         }),
     );
     rt.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("b-rst")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+            Some("b-rst"),
+        ),
         cron_line("post-gt0"),
     );
     let audit_rows = |r: &Rt| -> Vec<Value> {
@@ -1888,7 +1936,11 @@ fn outbox_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detectio
         }),
     );
     rt2.put_kv(
-        &outbox_key(SID, (NOW_S - 100) / OUTBOX_BUCKET_S - 40, Some("tight")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S - 100) - 40 * OUTBOX_BUCKET_S,
+            Some("tight"),
+        ),
         cron_line("tight-tick"),
     );
     // Simulate an audit check taking 2 calls so spare(1, 0, true) == 1 <= 1 skips svc:svc1 at
@@ -1998,7 +2050,11 @@ fn outbox_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detectio
     // Full flush at NOW_S must still detect the reset and archive all 3 rows at 3..6!
     rt2.now.set(NOW_S);
     rt2.put_kv(
-        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 38, Some("full")),
+        &outbox_key(
+            SID,
+            outbox_bucket_start(NOW_S) - 38 * OUTBOX_BUCKET_S,
+            Some("full"),
+        ),
         cron_line("full-tick"),
     );
     rt2.budget.set(rt2.calls.get() + 32);
@@ -2065,7 +2121,11 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("gc1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("gc1"),
+            ),
             cron_line("gc-tick-1"),
         );
         // Simulate a committed GcPending manifest from Flush 1 (svc_observed_base = Some(10), svc_range = (10, 90))
@@ -2095,11 +2155,19 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
                 }),
             );
             probe.put_kv(
-                &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("gc1")),
+                &outbox_key(
+                    SID,
+                    outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                    Some("gc1"),
+                ),
                 cron_line("gc-tick-1"),
             );
             probe.put_kv(
-                &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("gc2")),
+                &outbox_key(
+                    SID,
+                    outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                    Some("gc2"),
+                ),
                 cron_line("gc-tick-2"),
             );
             probe.budget.set(probe.calls.get() + cap);
@@ -2336,7 +2404,11 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             }),
         );
         inner.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("race")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("race"),
+            ),
             cron_line("race-tick"),
         );
         inner.budget.set(inner.calls.get() + 64);
@@ -2444,7 +2516,11 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             }),
         );
         rt_rb.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("rb1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("rb1"),
+            ),
             cron_line("rb-tick-1"),
         );
         rt_rb.budget.set(rt_rb.calls.get() + 64);
@@ -2464,7 +2540,11 @@ fn outbox_trim_observed_base_guards_and_matching_anchor_rollback() {
             }),
         );
         rt_rb.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("rb2")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("rb2"),
+            ),
             cron_line("rb-tick-2"),
         );
         rt_rb.budget.set(rt_rb.calls.get() + 64);
@@ -2536,7 +2616,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("f1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("f1"),
+            ),
             cron_line("f1-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -2557,7 +2641,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         svc_val["_audit_outbox"] = Value::Array(entries);
         rt.put_kv("svc:svc1", svc_val);
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("f2")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("f2"),
+            ),
             cron_line("f2-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -2566,7 +2654,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         assert_eq!(audit_rows(&rt).len(), 4);
 
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 38, Some("f3")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 38 * OUTBOX_BUCKET_S,
+                Some("f3"),
+            ),
             cron_line("f3-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -2609,7 +2701,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("l1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("l1"),
+            ),
             cron_line("l1-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -2631,7 +2727,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
         svc_val["_audit_outbox"] = Value::Array(entries);
         rt.put_kv("svc:svc1", svc_val);
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("l2")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("l2"),
+            ),
             cron_line("l2-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -2699,7 +2799,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("lv")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("lv"),
+            ),
             cron_line("lv-tick"),
         );
         let mut statuses = Vec::new();
@@ -2905,7 +3009,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
                 }),
             );
             inner.put_kv(
-                &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("r1d")),
+                &outbox_key(
+                    SID,
+                    outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                    Some("r1d"),
+                ),
                 cron_line("r1d-tick"),
             );
             inner.budget.set(inner.calls.get() + 64);
@@ -2938,7 +3046,11 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
 
             // Subsequent flush must detect replacement via anchor mismatch and archive all 80!
             race_rt.inner.put_kv(
-                &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("r1d2")),
+                &outbox_key(
+                    SID,
+                    outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                    Some("r1d2"),
+                ),
                 cron_line("r1d2-tick"),
             );
             race_rt.inner.budget.set(race_rt.inner.calls.get() + 64);
@@ -2985,7 +3097,7 @@ fn outbox_epoch_anchor_rebase_and_gc_pending_continuity() {
             rt.put_kv(
                 &outbox_key(
                     SID,
-                    NOW_S / OUTBOX_BUCKET_S - 40 + i,
+                    outbox_bucket_start(NOW_S) - (40 - i) * OUTBOX_BUCKET_S,
                     Some(&format!("t{i}")),
                 ),
                 cron_line(&format!("t{i}-tick")),
@@ -3062,7 +3174,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("f1a1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("f1a1"),
+            ),
             cron_line("f1a1-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3076,7 +3192,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         assert_eq!(audit_rows(&rt).len(), 200);
 
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("f1a2")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("f1a2"),
+            ),
             cron_line("f1a2-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3120,7 +3240,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("f1b1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("f1b1"),
+            ),
             cron_line("f1b1-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3142,7 +3266,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         svc_val["_audit_outbox"] = Value::Array(entries);
         rt.put_kv("svc:svc1", svc_val);
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("f1b2")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("f1b2"),
+            ),
             cron_line("f1b2-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3186,7 +3314,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("f2a1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("f2a1"),
+            ),
             cron_line("f2a1-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3219,7 +3351,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("f2a2")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("f2a2"),
+            ),
             cron_line("f2a2-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3268,7 +3404,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("f2b")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("f2b"),
+            ),
             cron_line("f2b-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3315,7 +3455,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("f3-1")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("f3-1"),
+            ),
             cron_line("f3-1-tick"),
         );
         // Tick 1: collect svc_range=(100, 120), save manifest, hit WALL_STOP -> Stopped!
@@ -3354,7 +3498,11 @@ fn rt_f1_f2_f3_cloud_outbox_coordinate_space_slice_anchor_and_stopped_resume() {
         ));
 
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("f3-3")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                Some("f3-3"),
+            ),
             cron_line("f3-3-tick"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3472,7 +3620,11 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
 
                     // Worker C commits T2 (cursor txn_id moves from T1 -> T2):
                     self.inner.put_kv(
-                        &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 39, Some("c")),
+                        &outbox_key(
+                            SID,
+                            outbox_bucket_start(NOW_S) - 39 * OUTBOX_BUCKET_S,
+                            Some("c"),
+                        ),
                         cron_line("worker-c"),
                     );
                     self.inner.budget.set(self.inner.calls.get() + 64);
@@ -3483,7 +3635,11 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
                     if self.with_t3 {
                         // Worker D starts T3 and hits WALL_STOP -> leaves active uncommitted T3 txn:
                         self.inner.put_kv(
-                            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 38, Some("d")),
+                            &outbox_key(
+                                SID,
+                                outbox_bucket_start(NOW_S) - 38 * OUTBOX_BUCKET_S,
+                                Some("d"),
+                            ),
                             cron_line("worker-d"),
                         );
                         self.inner.elapsed_s.set(WALL_STOP.as_secs());
@@ -3556,7 +3712,11 @@ fn pre_lease_stale_manifest_cannot_delete_committed_fos_or_active_manifest() {
             }),
         );
         inner.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("a")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("a"),
+            ),
             cron_line("worker-a"),
         );
         // Create uncommitted T1 manifest (Stopped at WALL_STOP):
@@ -3665,7 +3825,11 @@ fn legacy_svc_zero_anchor_without_prefix_anchor_fails_closed() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some(label)),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some(label),
+            ),
             cron_line(label),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3735,7 +3899,11 @@ fn svc_outbox_u64_max_base_overflow_resets_cleanly() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some(label)),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some(label),
+            ),
             cron_line(label),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -3778,7 +3946,11 @@ fn svc_outbox_u64_max_base_overflow_resets_cleanly() {
             }),
         );
         rt.put_kv(
-            &outbox_key(SID, NOW_S / OUTBOX_BUCKET_S - 40, Some("ovf_arch_max")),
+            &outbox_key(
+                SID,
+                outbox_bucket_start(NOW_S) - 40 * OUTBOX_BUCKET_S,
+                Some("ovf_arch_max"),
+            ),
             cron_line("ovf_arch_max"),
         );
         rt.budget.set(rt.calls.get() + 64);
@@ -4054,6 +4226,8 @@ fn flush_u64_max_bucket_and_oldest_min_zero_do_not_panic_or_wrap() {
     assert_eq!(closed_bucket(&zero_key, SID, 0), None);
     assert_eq!(closed_bucket(&zero_key, SID, OUTBOX_BUCKET_S), None);
     assert_eq!(closed_bucket(&zero_key, SID, OUTBOX_BUCKET_S * 2), Some(0));
+    let legacy_key = outbox_key(SID, NOW_S / 120, None);
+    assert_eq!(closed_bucket(&legacy_key, SID, NOW_S), Some(NOW_S / 120));
     let cursor = Cursor::default();
     let due = check_due(
         &cursor,
@@ -4599,9 +4773,12 @@ fn outbox_hint_skips_list_until_adaptive_poll_interval_and_handles_empty_oldest(
     // depth == 1..=3 -> poll interval is 600s; depth == 4..=7 -> poll interval is 180s.
     for (count, interval_s) in [(2u64, 600u64), (4, 180)] {
         let inner = Rt::new();
-        let base_bucket = NOW_S / OUTBOX_BUCKET_S - 2;
+        let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
         for i in 0..count {
-            inner.put_kv(&outbox_key(SID, base_bucket - i, None), cron_line("r"));
+            inner.put_kv(
+                &outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None),
+                cron_line("r"),
+            );
         }
         inner.put_kv(
             &cursor_key(SID),

@@ -248,6 +248,9 @@ fn compact_end(b_seconds: i64) -> i64 {
 
 /// `GET /api/files?from&to&cursor`: one page of window files overlapping `[from, to)`.
 pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: Instant) -> Api {
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("api:files");
+    }
     let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
         .collect();
@@ -1655,6 +1658,9 @@ pub fn ingested_files<R: Runtime>(
     query: &str,
     started: Instant,
 ) -> Api {
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("api:ingested_files");
+    }
     let secret = signing_key(runtime)?;
     let after = token_from_cursor(secret.as_bytes(), query, "ingested", "")?;
     let store = open(runtime, service, started)?;
@@ -1789,6 +1795,13 @@ pub fn tree<R: Runtime>(
     started: Instant,
     raw: bool,
 ) -> Api {
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller(if raw {
+            "api:raw_tree"
+        } else {
+            "api:storage_tree"
+        });
+    }
     let kind = if raw { "raw-tree" } else { "storage-tree" };
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
@@ -2011,6 +2024,9 @@ fn quarantine_item(service: &Service, record: &Value, object: &Value, mark: Opti
 /// `GET /api/admin/quarantine?cursor`: failed and quarantined raw objects of committed plans, one
 /// bounded page of up to [`QUARANTINE_GET_LIMIT`] `ingest:quarantine:*` records at a time.
 pub fn quarantine<R: Runtime>(runtime: &R, service: &Service, query: &str) -> Api {
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("api:quarantine");
+    }
     let secret = signing_key(runtime)?;
     let raw_cursor = url::form_urlencoded::parse(query.as_bytes())
         .find(|(k, v)| k == "cursor" && !v.is_empty())
@@ -2124,6 +2140,9 @@ pub fn quarantine_purge<R: Runtime>(
     buffer: &LogBuffer,
     started: Instant,
 ) -> Result<Purge, Failure> {
+    if let Some(usage) = runtime.usage_agg() {
+        usage.set_caller("api:quarantine_purge");
+    }
     if crate::admin::reset::fencing(service) {
         return Err((409, "data_reset_in_progress"));
     }

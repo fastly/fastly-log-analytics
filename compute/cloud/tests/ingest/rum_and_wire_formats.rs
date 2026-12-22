@@ -965,12 +965,12 @@ fn rum_listings_need_room_for_discovery_between_fresh_reads() {
             iso_url(BASE),
             iso_url(BASE + 60)
         );
-        // Four secrets and two plan/watermark pairs, but no room for LIST.
-        fake.calls.set(BUDGET - 8);
+        // Two plan/watermark pairs (secrets use their own quota), but no room for LIST.
+        fake.calls.set(BUDGET - 4);
         let response = ingest::api::files(&fake, &service(), &query, Instant::now());
         assert!(matches!(response, Err((503, _))), "{view}: {response:?}");
         fake.new_request();
-        fake.calls.set(BUDGET - 10);
+        fake.calls.set(BUDGET - 6);
         let page = ingest::api::files(&fake, &service(), &query, Instant::now()).unwrap();
         assert_eq!(page["complete"], true, "{view}: {page}");
     }
@@ -1044,6 +1044,11 @@ fn rum_idle_sweep_does_not_replay_expired_recent_overflow_receipts() {
 
     fake.now.set((BASE + 684) as u64);
     upload(BASE, "0001-extra", 680);
+    let cooled = rum_tick(&fake, &svc).unwrap();
+    assert_eq!((cooled.stragglers, cooled.converted), (0, 0));
+
+    fake.now
+        .set((BASE + 552) as u64 + ingest::SWEEP_INTERVAL_S * 5);
     let late = rum_tick(&fake, &svc).unwrap();
     assert_eq!((late.stragglers, late.converted), (1, 1));
     assert_eq!(fake.kv.borrow()[&wm].1["rum_stats"]["rows"], 5);
