@@ -285,11 +285,14 @@ class BaseClickHouseBatchAdapter:
             raise
 
     def _existing_publication(self, batch: HighScaleBatch, batch_uuid: str) -> dict[str, Any] | None:
+        # Every batch asks this once per domain. FINAL would read whole rows of a granule per part to merge them;
+        # the newest version of one key is the same row.
         rows = self._client.execute(
             "SELECT batch_id, service_id, domain, generation, batch_digest, expected_rows, "
-            "visible_rows, publication_state, manifest_version FROM high_scale_batch_publications FINAL "
-            "WHERE service_id={service_id:String} AND domain={domain:String} "
-            "AND generation={generation:String} AND batch_id={batch_id:String}",
+            "visible_rows, publication_state, manifest_version FROM high_scale_batch_publications "
+            "PREWHERE service_id={service_id:String} AND domain={domain:String} "
+            "AND generation={generation:String} AND batch_id={batch_id:String} "
+            "ORDER BY manifest_version DESC LIMIT 1",
             {
                 "service_id": batch.service_id,
                 "domain": batch.domain,
@@ -297,11 +300,7 @@ class BaseClickHouseBatchAdapter:
                 "batch_id": batch_uuid,
             },
         )
-        if not rows:
-            return None
-        if len(rows) != 1:
-            raise ValueError("ClickHouse publication receipt is ambiguous")
-        return rows[0]
+        return rows[0] if rows else None
 
     def _count_rows(
         self,

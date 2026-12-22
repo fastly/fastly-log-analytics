@@ -178,6 +178,21 @@ def _unpublished_predicate(client: Any, source_id: str, domain: str, domain_para
     return f"batch_id IN ({_UNPUBLISHED_BATCH_IDS.format(param=domain_param)})"
 
 
+def _every_row_extent(src: _ExtentSource) -> str:
+    """The service's row count and first and last event, without reading its rows.
+
+    The primary key alone answers a bare count. A row of the service in the table's first hour holds its first
+    event, and one in the last hour its last; when there is none the end comes back null.
+    """
+    own = f"FROM {src.table} WHERE service_id={{service_id:String}} AND {src.ts_col}"
+    parts = f"FROM system.parts WHERE database=currentDatabase() AND table='{src.table}' AND active"
+    return (
+        f"(SELECT count() FROM {src.table} WHERE service_id={{service_id:String}}) AS total_rows, "
+        f"(SELECT minOrNull({src.ts_col}) {own} <= (SELECT min(min_time) {parts}) + INTERVAL 1 HOUR) AS earliest_log_at, "
+        f"(SELECT maxOrNull({src.ts_col}) {own} >= (SELECT max(max_time) {parts}) - INTERVAL 1 HOUR) AS latest_log_at"
+    )
+
+
 def _source_extents(
     client: Any, source_id: str, sources: Sequence[_ExtentSource], *, tag: str
 ) -> dict[str, tuple[int, str | None, str | None]]:
@@ -191,7 +206,8 @@ def _source_extents(
             f"{src.count_expr} AS total_rows, min({src.ts_col}) AS earliest_log_at, "
             f"max({src.ts_col}) AS latest_log_at FROM {src.table} WHERE service_id={{service_id:String}}"
         )
-        selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {cols}")
+        every_row = _every_row_extent(src) if src.count_expr == "count()" else cols
+        selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {every_row}")
         selects.append(f"SELECT '{src.label}' AS domain, 'pending' AS part, {cols} AND publication_state != 'visible'")
         selects.append(
             f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} "
@@ -207,16 +223,14 @@ def _source_extents(
     for idx, src in enumerate(sources):
         total, earliest, latest = _parse_extent_row(by_part.get((src.label, "all")))
         hidden = [_parse_extent_row(by_part.get((src.label, part))) for part in ("pending", "unpublished")]
-        hidden_total = sum(part[0] for part in hidden)
-        if total and hidden_total:
-            total -= hidden_total
-            if total <= 0:
-                total, earliest, latest = 0, None, None
-            else:
-                if any(_iso_at_or_past(part[1], earliest, earlier=True) for part in hidden):
-                    earliest = _published_edge(client, src, params, f"domain_{idx}", "ASC")
-                if any(_iso_at_or_past(part[2], latest, earlier=False) for part in hidden):
-                    latest = _published_edge(client, src, params, f"domain_{idx}", "DESC")
+        total -= sum(part[0] for part in hidden)
+        if total <= 0:
+            out[src.label] = (0, None, None)
+            continue
+        if earliest is None or any(_iso_at_or_past(part[1], earliest, earlier=True) for part in hidden):
+            earliest = _published_edge(client, src, params, f"domain_{idx}", "ASC")
+        if latest is None or any(_iso_at_or_past(part[2], latest, earlier=False) for part in hidden):
+            latest = _published_edge(client, src, params, f"domain_{idx}", "DESC")
         out[src.label] = (total, earliest, latest)
     return out
 

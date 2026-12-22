@@ -976,6 +976,48 @@ def test_real_clickhouse_header_extents_count_only_published_rows_even_at_the_ed
 
 
 @_CH_GATE
+@pytest.mark.no_postgres
+def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shared_table(server: _Server) -> None:
+    from backend.high_scale.dashboard import _query_all_source_extents
+
+    base, rng = datetime(2026, 11, 2, 12, 0, tzinfo=UTC), random.Random(77)
+    busy, idle = (f"extent-shared-{name}-{uuid.uuid4()}" for name in ("busy", "idle"))
+    for service_id, hours in ((busy, range(-30, 31, 10)), (idle, (-2, 0, 3))):
+        batch = str(uuid.uuid4())
+        rows = [_request(rng, base, batch, service=service_id) for _ in hours]
+        server.insert(
+            "request_facts",
+            [
+                {**row, "event_timestamp": (base + timedelta(hours=hour)).isoformat(), "publication_state": "visible"}
+                for row, hour in zip(rows, hours, strict=True)
+            ],
+        )
+    for service_id, first, last, count in ((busy, -30, 30, 7), (idle, -2, 3, 3)):
+        total, earliest, latest = _query_all_source_extents(server.client(), service_id)["request"]
+        assert total == count
+        assert earliest is not None and datetime.fromisoformat(earliest) == base + timedelta(hours=first)
+        assert latest is not None and datetime.fromisoformat(latest) == base + timedelta(hours=last)
+
+
+@_CH_GATE
+@pytest.mark.no_postgres
+def test_real_clickhouse_publication_lookup_returns_the_newest_unmerged_version(server: _Server) -> None:
+    from backend.high_scale.archive import ClickHouseBatchAdapter, HighScaleBatch
+
+    batch_id, service_id = str(uuid.uuid4()), f"publication-lookup-{uuid.uuid4()}"
+    adapter = ClickHouseBatchAdapter(server.client())
+    batch = HighScaleBatch("lookup", service_id, "request", "1", ())
+    assert adapter._existing_publication(batch, batch_id) is None
+    for version, state in ((1, "pending"), (3, "visible"), (2, "pending")):
+        adapter._insert_publication(batch, batch_id, version=version, state=state, visible_rows=version)
+    found = adapter._existing_publication(batch, batch_id)
+    assert found is not None
+    assert (found["publication_state"], int(found["manifest_version"]), int(found["visible_rows"])) == ("visible", 3, 3)
+    other = HighScaleBatch("lookup", service_id, "request_aggregate", "1", ())
+    assert adapter._existing_publication(other, batch_id) is None
+
+
+@_CH_GATE
 def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server) -> None:
     client = server.client()
     stale = _plan_changes(client)
