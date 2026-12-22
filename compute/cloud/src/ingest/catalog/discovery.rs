@@ -207,10 +207,40 @@ pub fn page_reserving<R: Runtime>(
     skip_days: &BTreeMap<i64, String>,
     skip_hours: &BTreeMap<i64, u64>,
 ) -> Result<Page, String> {
+    page_reserving_with_watermark(
+        store,
+        from,
+        to,
+        summary,
+        include_summaries,
+        checkpoint,
+        reserve,
+        skip_days,
+        skip_hours,
+        None,
+    )
+}
+
+/// Like [`page_reserving`], optionally reusing an already-fetched `WATERMARK_KEY` snapshot
+/// (`Some(record_opt)`) when starting a fresh discovery walk.
+#[allow(clippy::too_many_arguments)]
+pub fn page_reserving_with_watermark<R: Runtime>(
+    store: &Store<'_, R>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    include_summaries: bool,
+    checkpoint: Option<&str>,
+    reserve: u32,
+    skip_days: &BTreeMap<i64, String>,
+    skip_hours: &BTreeMap<i64, u64>,
+    watermark: Option<Option<&crate::admin::Record>>,
+) -> Result<Page, String> {
     let state = if let Some(token) = checkpoint {
         load(store, token, from, to, summary, (from, to))?
     } else {
-        let mut state = fresh(store, None, from, to, summary, (from, to))?;
+        let mut state =
+            fresh_with_watermark(store, None, from, to, summary, (from, to), watermark)?;
         if !skip_days.is_empty() {
             state
                 .days
@@ -445,8 +475,22 @@ fn fresh<R: Runtime>(
     summary: bool,
     summary_bounds: (i64, i64),
 ) -> Result<State, String> {
+    fresh_with_watermark(store, root, from, to, summary, summary_bounds, None)
+}
+
+fn fresh_with_watermark<R: Runtime>(
+    store: &Store<'_, R>,
+    root: Option<Head>,
+    from: i64,
+    to: i64,
+    summary: bool,
+    summary_bounds: (i64, i64),
+    watermark: Option<Option<&crate::admin::Record>>,
+) -> Result<State, String> {
     let root = if let Some(root) = root {
         root
+    } else if let Some(record) = watermark {
+        head(record.map(|r| &r.value).unwrap_or(&Value::Null))?
     } else {
         let record = store.runtime.admin_get(WATERMARK_KEY)?;
         head(record.as_ref().map(|r| &r.value).unwrap_or(&Value::Null))?
@@ -2991,5 +3035,121 @@ mod tests {
             hit.files[0]["row_group_spans"],
             json!([[rg0_lo, rg0_hi], [rg1_lo, rg1_hi + 999]])
         );
+    }
+
+    #[test]
+    fn fresh_with_watermark_skips_watermark_read_when_supplied() {
+        use std::cell::Cell;
+
+        struct CountingRt {
+            inner: MockRt,
+            watermark_gets: Cell<u32>,
+        }
+        impl SetupStores for CountingRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CountingRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.inner.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == WATERMARK_KEY {
+                    self.watermark_gets.set(self.watermark_gets.get() + 1);
+                }
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+        }
+
+        let svc = test_service();
+        let record = Record {
+            generation: "3".into(),
+            value: json!({
+                "catalog": {
+                    "version": VERSION,
+                    "generation": 7,
+                }
+            }),
+        };
+        let rt = CountingRt {
+            inner: MockRt {
+                now: BASE as u64,
+                kv: RefCell::new(BTreeMap::from([(
+                    WATERMARK_KEY.into(),
+                    record.value.clone(),
+                )])),
+                objects: RefCell::new(BTreeMap::new()),
+            },
+            watermark_gets: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        let reused = fresh_with_watermark(
+            &store,
+            None,
+            0,
+            i64::MAX,
+            false,
+            (0, i64::MAX),
+            Some(Some(&record)),
+        )
+        .unwrap();
+        assert_eq!(reused.generation, 7);
+        assert_eq!(rt.watermark_gets.get(), 0);
+
+        let absent =
+            fresh_with_watermark(&store, None, 0, i64::MAX, false, (0, i64::MAX), Some(None))
+                .unwrap();
+        assert_eq!(absent.generation, 0);
+        assert_eq!(rt.watermark_gets.get(), 0);
+
+        let fetched =
+            fresh_with_watermark(&store, None, 0, i64::MAX, false, (0, i64::MAX), None).unwrap();
+        assert_eq!(fetched.generation, 7);
+        assert_eq!(rt.watermark_gets.get(), 1);
     }
 }

@@ -540,6 +540,8 @@ struct Run<'s, 'a, R: Runtime> {
     rum_watermark_gen: Option<String>,
     /// RUM: initial `ingest:rum:watermark` record reused by `RumPublication::read_with_watermark`.
     rum_watermark: Option<Option<crate::admin::Record>>,
+    /// RUM: earliest hour pushed into closing with >= 2 compacts during this pass.
+    rum_revisit_hour: Option<i64>,
     /// Request: `ingest:watermark` catalog generation read at the start of this pass.
     watermark_gen: Option<u64>,
     /// Request: day epochs present in `ingest:watermark` at the start of this pass.
@@ -741,6 +743,7 @@ fn compact_pass_inner<R: Runtime>(
         restore_vcpu: 0,
         rum_watermark_gen,
         rum_watermark,
+        rum_revisit_hour: None,
         watermark_gen,
         watermark_days,
         request_recheck_at: None,
@@ -842,7 +845,7 @@ fn compact_pass_inner<R: Runtime>(
     } else if rum && !run.rum_scan_due() {
         Ok(())
     } else {
-        run.scan().map(|found| pending = found)
+        run.scan(watermark.as_ref()).map(|found| pending = found)
     };
     match scanned {
         Err(error) if error == STATE_LAG => {
@@ -1067,7 +1070,15 @@ fn compact_pass_inner<R: Runtime>(
             }
         }
     }
-    run.report.more_pending |= run.report.compacts > 0;
+    let rum_clean_scan = rum
+        && run.state.list_after.is_none()
+        && run.state.job.is_none()
+        && run.state.upload.is_none()
+        && run.report.stopped.is_none()
+        && run.report.errors.is_empty();
+    if !rum_clean_scan {
+        run.report.more_pending |= run.report.compacts > 0;
+    }
     if rum {
         let busy = run.report.more_pending
             || run.state.job.is_some()
@@ -1672,7 +1683,7 @@ impl<R: Runtime> Run<'_, '_, R> {
     }
 
     /// Only the pinned committed catalog may supply request compaction inputs.
-    fn scan(&mut self) -> Result<Vec<Queued>, String> {
+    fn scan(&mut self, watermark: Option<&crate::admin::Record>) -> Result<Vec<Queued>, String> {
         if let Dataset::Rum(_) = self.dataset {
             return self.rum_scan();
         }
@@ -1682,6 +1693,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             self.state.clean_target = Some(self.target);
             self.changed = true;
         }
+        let mut reuse_watermark = self.state.catalog_cursor.is_none();
         let mut pending = Vec::new();
         loop {
             if let Some(stop) = self.limit_stop(4) {
@@ -1723,7 +1735,14 @@ impl<R: Runtime> Run<'_, '_, R> {
                     })
                     .map(|(&h, &g)| (h, g))
                     .collect();
-                let page = match super::catalog::discovery::page_reserving(
+                let scan_watermark = if self.state.catalog_cursor.is_none()
+                    && std::mem::take(&mut reuse_watermark)
+                {
+                    Some(watermark)
+                } else {
+                    None
+                };
+                let page = match super::catalog::discovery::page_reserving_with_watermark(
                     self.store,
                     self.state.catalog_from,
                     to,
@@ -1733,6 +1752,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     self.tail + COMMIT_RESERVE,
                     &self.state.clean_days,
                     &skip_hours,
+                    scan_watermark,
                 ) {
                     Ok(page) => page,
                     Err(error) if error == "catalog_cursor_expired" => {
@@ -1958,6 +1978,12 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
     }
 
+    fn note_rum_revisit_hour(&mut self, hour: i64) {
+        if self.rum_revisit_hour.is_none_or(|prev| hour < prev) {
+            self.rum_revisit_hour = Some(hour);
+        }
+    }
+
     fn note_request_recheck(&mut self, at: u64) {
         if self.request_recheck_at.is_none_or(|prev| at < prev) {
             self.request_recheck_at = Some(at);
@@ -1981,9 +2007,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 self.changed = true;
             }
         }
-        let uncommitted =
-            super::RumPublication::read_with_watermark(self.store, self.rum_watermark.take())?
-                .uncommitted();
+        let mut uncommitted: Option<Option<String>> = None;
         loop {
             if let Some(stop) = self.limit_stop(4) {
                 self.report.more_pending = true;
@@ -2027,9 +2051,11 @@ impl<R: Runtime> Run<'_, '_, R> {
             };
             let first = hours.keys().next().copied();
             for (hour, objects) in hours {
-                if !self.rum_hour(hour, &objects, uncommitted.as_deref(), &mut pending)? {
-                    if Some(hour) != first {
-                        self.state.list_after = Some(format!("{}{}", self.root, hour_dir(hour)));
+                if !self.rum_hour(hour, &objects, &mut uncommitted, &mut pending)? {
+                    let resume_hour = self.rum_revisit_hour.map_or(hour, |rh| rh.min(hour));
+                    if Some(resume_hour) != first {
+                        self.state.list_after =
+                            Some(format!("{}{}", self.root, hour_dir(resume_hour)));
                     }
                     self.changed = true;
                     self.report.more_pending = true;
@@ -2039,7 +2065,10 @@ impl<R: Runtime> Run<'_, '_, R> {
             self.changed = true;
             if next.is_none() || next == start_after {
                 let now = self.now as i64;
-                let floor = now - now.rem_euclid(3600) - RUM_REVISIT_S;
+                let mut floor = now - now.rem_euclid(3600) - RUM_REVISIT_S;
+                if let Some(revisit) = self.rum_revisit_hour.take() {
+                    floor = floor.min(revisit);
+                }
                 self.state.list_after = None;
                 self.state.next_hour = Some(floor);
                 self.state.rum_scanned = true;
@@ -2060,7 +2089,7 @@ impl<R: Runtime> Run<'_, '_, R> {
         &mut self,
         hour: i64,
         objects: &[Object],
-        uncommitted: Option<&str>,
+        uncommitted: &mut Option<Option<String>>,
         pending: &mut Vec<Queued>,
     ) -> Result<bool, String> {
         let (valid, uncovered) = compact::covering(objects);
@@ -2116,7 +2145,18 @@ impl<R: Runtime> Run<'_, '_, R> {
                     self.note_rum_recheck(at.saturating_add(MIN_AGE_S));
                     continue;
                 }
-                if super::uncommitted_rum_output(&object.key, uncommitted) {
+                let plan = match uncommitted {
+                    Some(plan) => plan.as_deref(),
+                    None => {
+                        let loaded = super::RumPublication::read_with_watermark(
+                            self.store,
+                            self.rum_watermark.take(),
+                        )?
+                        .uncommitted();
+                        uncommitted.insert(loaded).as_deref()
+                    }
+                };
+                if super::uncommitted_rum_output(&object.key, plan) {
                     self.note_rum_recheck(self.now.saturating_add(RUM_CHECK_S));
                     continue;
                 }
@@ -2228,6 +2268,9 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
         let prefix = format!("{}{}", self.root, hour_dir(hour));
         let mut index = 0;
+        let mut rum_windows_consumed = 0usize;
+        let mut rum_compacts_consumed = 0usize;
+        let mut rum_compacts_created = 0usize;
         while candidates.len() - index >= 2 {
             if !self.within_limits() {
                 return Ok(false);
@@ -2268,12 +2311,47 @@ impl<R: Runtime> Run<'_, '_, R> {
                 continue;
             }
             self.state.split_sources_once = 0;
+            let queue_len_before = self.state.queue.len();
             match self.merge(&prefix, &candidates[index..index + take], pending)? {
-                Outcome::Consumed(n) => index += n,
+                Outcome::Consumed(n) => {
+                    if matches!(self.dataset, Dataset::Rum(_))
+                        && self.state.queue.len() > queue_len_before
+                    {
+                        for candidate in &candidates[index..index + n] {
+                            if compact::parse_compact_name(&candidate.key).is_some() {
+                                rum_compacts_consumed += 1;
+                            } else {
+                                rum_windows_consumed += 1;
+                            }
+                        }
+                        rum_compacts_created += self.state.queue[queue_len_before..]
+                            .iter()
+                            .filter(|queued| queued.output_bytes() < self.target)
+                            .count();
+                    }
+                    index += n;
+                }
                 Outcome::Stop => return Ok(false),
             }
             if self.state.job.is_some() {
                 return Ok(false);
+            }
+        }
+        if matches!(self.dataset, Dataset::Rum(_)) && rum_compacts_created > 0 {
+            let remaining_windows = windows.saturating_sub(rum_windows_consumed);
+            let total_compacts = compacts
+                .saturating_sub(rum_compacts_consumed)
+                .saturating_add(rum_compacts_created);
+            if remaining_windows < 2
+                && total_compacts >= 2
+                && (closed || total_compacts >= COMPACT_TRIGGER)
+            {
+                self.note_rum_revisit_hour(hour);
+                self.note_rum_recheck(self.now);
+                self.report.more_pending = true;
+            } else if !closing && total_compacts >= 2 {
+                let closes_at = (hour + 3600).max(0) as u64;
+                self.note_rum_recheck(closes_at.saturating_add(min_age_s));
             }
         }
         Ok(true)
@@ -2629,7 +2707,20 @@ impl<R: Runtime> Run<'_, '_, R> {
                     copying: None,
                 };
                 self.completed_job(&job, pending);
-                if !matches!(self.dataset, Dataset::Rum(_)) {
+                if matches!(self.dataset, Dataset::Rum(_)) {
+                    // RUM compacts are self-describing by filename tags (rum_hour re-queues any
+                    // lost sources if the final state write fails), so queue immediately and keep
+                    // compacting remaining due groups in this pass.
+                    if let Some(queued) = pending.pop() {
+                        self.report.created_files.push(CompactedFile {
+                            key: queued.compact.clone(),
+                            bytes: queued.output_bytes(),
+                            at: queued.at,
+                        });
+                        self.state.queue.push(queued);
+                    }
+                    self.state.job = None;
+                } else {
                     // Persist `job` before `commit_watermark` so a post-publish state write
                     // crash recovers `queue[0].at` from `catalog.last_compaction`.
                     self.save()?;
@@ -3379,8 +3470,11 @@ mod tests {
         heap_mib: Cell<Option<u32>>,
         linear_memory_high_water_bytes: Cell<Option<u64>>,
         fos: RefCell<BTreeMap<String, Vec<u8>>>,
+        fos_mtimes: RefCell<BTreeMap<String, i64>>,
         trip_linear_memory_on_get: Cell<Option<u64>>,
         watermark_gets: Cell<u32>,
+        fresh_plan_gets: Cell<u32>,
+        fresh_wm_gets: Cell<u32>,
         trip_wm_gen_zero_on_second_get: Cell<bool>,
     }
 
@@ -3396,11 +3490,54 @@ mod tests {
                 heap_mib: Cell::new(None),
                 linear_memory_high_water_bytes: Cell::new(None),
                 fos: RefCell::new(BTreeMap::new()),
+                fos_mtimes: RefCell::new(BTreeMap::new()),
                 trip_linear_memory_on_get: Cell::new(None),
                 watermark_gets: Cell::new(0),
+                fresh_plan_gets: Cell::new(0),
+                fresh_wm_gets: Cell::new(0),
                 trip_wm_gen_zero_on_second_get: Cell::new(false),
             }
         }
+    }
+
+    fn pct_decode(input: &str) -> String {
+        let bytes = input.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                    if let Ok(byte) = u8::from_str_radix(hex_str, 16) {
+                        out.push(byte);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn query_param(query: &str, name: &str) -> Option<String> {
+        query.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == name).then(|| pct_decode(v))
+        })
+    }
+
+    fn test_parquet_bytes(rows: usize) -> Vec<u8> {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+        let values: Vec<i64> = (0..rows as i64).collect();
+        let batch =
+            RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(values)) as ArrayRef)])
+                .unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.into_inner().unwrap()
     }
 
     impl crate::setup::SetupStores for TestRt {
@@ -3474,6 +3611,11 @@ mod tests {
             key: &str,
             _: &str,
         ) -> Result<Option<crate::admin::Record>, String> {
+            if key == super::super::plan_key(super::super::rum::STREAM) {
+                self.fresh_plan_gets.set(self.fresh_plan_gets.get() + 1);
+            } else if key == watermark_key(super::super::rum::STREAM) {
+                self.fresh_wm_gets.set(self.fresh_wm_gets.get() + 1);
+            }
             self.admin_get(key)
         }
         fn admin_cas(
@@ -3511,10 +3653,35 @@ mod tests {
         ) -> Result<crate::admin::FosResponse, String> {
             if request.method == "GET" && request.query.contains("list-type=2") {
                 self.fos_lists.set(self.fos_lists.get() + 1);
-                let xml = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+                let prefix = query_param(request.query, "prefix").unwrap_or_default();
+                let start_after = query_param(request.query, "start-after");
+                let mut xml = String::from("<ListBucketResult>");
+                let default_mtime = self.now.get() as i64 - 3600;
+                for (key, body) in self.fos.borrow().iter() {
+                    if !key.starts_with(&prefix) {
+                        continue;
+                    }
+                    if let Some(after) = start_after.as_deref() {
+                        if key.as_str() <= after {
+                            continue;
+                        }
+                    }
+                    let mtime = self
+                        .fos_mtimes
+                        .borrow()
+                        .get(key)
+                        .copied()
+                        .unwrap_or(default_mtime);
+                    xml.push_str(&format!(
+                        "<Contents><Key>{key}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>",
+                        body.len(),
+                        super::super::rfc3339(mtime),
+                    ));
+                }
+                xml.push_str("<IsTruncated>false</IsTruncated></ListBucketResult>");
                 return Ok(crate::admin::FosResponse {
                     status: 200,
-                    body: xml.to_vec(),
+                    body: xml.into_bytes(),
                     cdn_cache: None,
                     retry_after: None,
                 });
@@ -3551,6 +3718,27 @@ mod tests {
                 "unexpected fos call: {} {}",
                 request.method, request.query
             ))
+        }
+        fn admin_fos_etag(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
+            if request.method == "PUT" {
+                use md5::{Digest, Md5};
+                let key = request.key.trim_start_matches('/').to_owned();
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                self.fos.borrow_mut().insert(key, request.body);
+                return Ok((
+                    crate::admin::FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(etag),
+                ));
+            }
+            self.admin_fos(request).map(|response| (response, None))
         }
     }
 
@@ -3886,9 +4074,35 @@ mod tests {
         rt.kv
             .borrow_mut()
             .insert(WATERMARK_KEY.into(), (1, wm_value.clone()));
+        let cursor_key = "processed/_catalog/cur.json".to_owned();
+        rt.fos.borrow_mut().insert(
+            cursor_key.clone(),
+            serde_json::to_vec(&serde_json::json!({
+                "version": super::super::catalog::VERSION,
+                "service": "svc",
+                "from": 0,
+                "to": i64::MAX,
+                "summary": false,
+                "generation": 0,
+                "created": 1_700_000_000u64,
+                "days": [],
+                "day": 0,
+                "hours": [],
+                "hour": 0,
+                "current": null,
+                "offset": 0,
+                "summary_offset": 0,
+                "retired": [],
+                "seen": [],
+                "summaries_seen": [],
+                "summary_bounds": [0, i64::MAX],
+            }))
+            .unwrap(),
+        );
         let state = State {
             state_epoch: STATE_EPOCH,
             catalog_generation: Some(0),
+            catalog_cursor: Some(cursor_key),
             clean_target: Some(MAX_COMPACT_BYTES),
             ..State::default()
         };
@@ -4576,5 +4790,535 @@ mod tests {
         assert_eq!(empty.cas_conflicts, 0);
         assert_eq!(empty.bloom_written, 0);
         assert_eq!(empty.sources_skipped, 0);
+    }
+
+    #[test]
+    fn rum_single_put_compacts_multiple_groups_in_one_pass_and_skips_empty_confirmation() {
+        let hour = 1_699_999_200i64;
+        let now = (hour + 4 * 3600) as u64;
+        let svc = test_service();
+        let root = Dataset::Rum(super::super::rum::ERRORS).root(&svc);
+        let body = test_parquet_bytes(2);
+
+        // Two closed hours each with 3 windows compact into 2 compacts in a single pass with
+        // more_pending == false and zero extra confirmation passes.
+        let rt = TestRt::new(now);
+        for h in [hour, hour + 3600] {
+            for i in 0..3 {
+                let start = h + i * 60;
+                let key =
+                    super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
+                rt.fos.borrow_mut().insert(key, body.clone());
+            }
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.compacts, 2);
+        assert_eq!(report.sources, 6);
+        assert_eq!(report.rows, 12);
+        assert_eq!(report.created_files.len(), 2);
+        assert!(!report.more_pending);
+        assert_eq!(rt.cas_calls.get(), 2, "only lease acquire and final save");
+        let saved: State = serde_json::from_value(
+            rt.kv.borrow()[Dataset::Rum(super::super::rum::ERRORS).state_key()]
+                .1
+                .clone(),
+        )
+        .unwrap();
+        assert!(saved.job.is_none());
+        assert_eq!(saved.queue.len(), 2);
+        assert!(saved.rum_scanned);
+        assert!(!rum_due(
+            Some(&serde_json::to_value(&saved).unwrap()),
+            None,
+            now
+        ));
+
+        // One closed hour with 34 windows compacts into 2 compacts (32 + 2) in pass 1, keeps
+        // more_pending == true with next_hour pinned back to `hour` so pass 2 merges them into
+        // one compact and finishes with more_pending == false (no pass 3).
+        let rt = TestRt::new(now);
+        for i in 0..34 {
+            let start = hour + i * 60;
+            let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
+            rt.fos.borrow_mut().insert(key, body.clone());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let first = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.compacts, 2);
+        assert_eq!(first.sources, 34);
+        assert!(first.more_pending);
+        let saved_first: State = serde_json::from_value(
+            rt.kv.borrow()[Dataset::Rum(super::super::rum::ERRORS).state_key()]
+                .1
+                .clone(),
+        )
+        .unwrap();
+        assert!(saved_first.job.is_none());
+        assert_eq!(saved_first.next_hour, Some(hour));
+        assert_eq!(saved_first.rum_recheck_at, Some(now));
+
+        let second = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.compacts, 1);
+        assert_eq!(second.sources, 2);
+        assert!(!second.more_pending);
+    }
+
+    #[test]
+    fn rum_scan_loads_publication_lazily_only_for_uncovered_aged_windows() {
+        let hour = 1_699_999_200i64;
+        let now = (hour + 4 * 3600) as u64;
+        let svc = test_service();
+        let root = Dataset::Rum(super::super::rum::ERRORS).root(&svc);
+        let body = test_parquet_bytes(2);
+
+        // Empty folder: 0 fresh publication reads.
+        let rt = TestRt::new(now);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(rt.fresh_plan_gets.get(), 0);
+        assert_eq!(rt.fresh_wm_gets.get(), 0);
+
+        // Compact-only folder: 0 fresh publication reads.
+        let rt = TestRt::new(now);
+        let w0 = super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2);
+        let w1 = super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2);
+        let folder = format!("{root}{}", hour_dir(hour));
+        let compact_file = compact::compact_key(
+            &folder,
+            hour as u64,
+            (hour + 120) as u64,
+            &[w0.clone(), w1.clone()],
+            4,
+        );
+        rt.fos.borrow_mut().insert(compact_file, body.clone());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert_eq!(rt.fresh_plan_gets.get(), 0);
+        assert_eq!(rt.fresh_wm_gets.get(), 0);
+
+        // Young uncovered windows (< MIN_AGE_S): 0 fresh publication reads.
+        let rt = TestRt::new(now);
+        rt.fos.borrow_mut().insert(w0.clone(), body.clone());
+        rt.fos_mtimes
+            .borrow_mut()
+            .insert(w0.clone(), now as i64 - 60);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert_eq!(rt.fresh_plan_gets.get(), 0);
+        assert_eq!(rt.fresh_wm_gets.get(), 0);
+
+        // Multiple uncovered aged windows across 2 hours: loaded exactly once.
+        let rt = TestRt::new(now);
+        let w2 = super::super::processed_key(&root, hour + 3600, hour + 3660, "abcdef012345s0", 2);
+        rt.fos.borrow_mut().insert(w0, body.clone());
+        rt.fos.borrow_mut().insert(w1, body.clone());
+        rt.fos.borrow_mut().insert(w2, body);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(super::super::rum::ERRORS),
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(rt.fresh_plan_gets.get(), 1);
+        assert_eq!(rt.fresh_wm_gets.get(), 1);
+    }
+
+    #[test]
+    fn write_uses_authoritative_cas_gen_and_falls_back_cleanly() {
+        use std::collections::VecDeque;
+
+        struct CasTestRt {
+            kv: RefCell<BTreeMap<String, (String, Value)>>,
+            responses: RefCell<VecDeque<(bool, Option<String>)>>,
+            seen_gens: RefCell<Vec<Option<String>>>,
+            fresh_gets: Cell<u32>,
+            land_on_false: Cell<bool>,
+        }
+        impl crate::setup::SetupStores for CasTestRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for CasTestRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                Ok(self
+                    .kv
+                    .borrow()
+                    .get(key)
+                    .map(|(g, v)| crate::admin::Record {
+                        generation: g.clone(),
+                        value: v.clone(),
+                    }))
+            }
+            fn admin_get_fresh(
+                &self,
+                key: &str,
+                _: &str,
+            ) -> Result<Option<crate::admin::Record>, String> {
+                self.fresh_gets.set(self.fresh_gets.get() + 1);
+                self.admin_get(key)
+            }
+            fn admin_cas_gen(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<(bool, Option<String>), String> {
+                self.seen_gens
+                    .borrow_mut()
+                    .push(generation.map(str::to_owned));
+                let (ok, ret_gen) = self.responses.borrow_mut().pop_front().unwrap();
+                if ok {
+                    let stored_gen = ret_gen.clone().unwrap_or_else(|| "7".into());
+                    self.kv
+                        .borrow_mut()
+                        .insert(key.into(), (stored_gen, value.clone()));
+                } else if self.land_on_false.get() {
+                    self.kv
+                        .borrow_mut()
+                        .insert(key.into(), ("9".into(), value.clone()));
+                }
+                Ok((ok, ret_gen))
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                100
+            }
+            fn admin_fos(
+                &self,
+                _: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                Err("unexpected fos call".into())
+            }
+        }
+
+        let svc = test_service();
+        let state_key = Dataset::Rum(super::super::rum::ERRORS).state_key();
+
+        // (true, Some("42")): zero read-backs, zero fresh reads, next CAS receives Some("42").
+        let rt = CasTestRt {
+            kv: RefCell::new(BTreeMap::new()),
+            responses: RefCell::new(VecDeque::from([
+                (true, Some("42".into())),
+                (true, Some("43".into())),
+            ])),
+            seen_gens: RefCell::new(Vec::new()),
+            fresh_gets: Cell::new(0),
+            land_on_false: Cell::new(false),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Rum(super::super::rum::ERRORS),
+            root: Dataset::Rum(super::super::rum::ERRORS).root(&svc),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now: 1_700_000_000,
+            state: State::default(),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+        };
+        run.save().unwrap();
+        assert_eq!(run.report.read_backs, 0);
+        assert_eq!(run.report.read_back_retries, 0);
+        assert_eq!(rt.fresh_gets.get(), 0);
+        assert_eq!(run.generation.as_deref(), Some("42"));
+        run.state.next_check = 1_700_000_100;
+        run.save().unwrap();
+        assert_eq!(*rt.seen_gens.borrow(), vec![None, Some("42".to_owned())]);
+        assert_eq!(rt.fresh_gets.get(), 0);
+        assert_eq!(run.generation.as_deref(), Some("43"));
+
+        // (true, None): falls back to read_back (read_backs == 1).
+        let rt = CasTestRt {
+            kv: RefCell::new(BTreeMap::new()),
+            responses: RefCell::new(VecDeque::from([(true, None)])),
+            seen_gens: RefCell::new(Vec::new()),
+            fresh_gets: Cell::new(0),
+            land_on_false: Cell::new(false),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Rum(super::super::rum::ERRORS),
+            root: Dataset::Rum(super::super::rum::ERRORS).root(&svc),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now: 1_700_000_000,
+            state: State::default(),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+        };
+        run.save().unwrap();
+        assert_eq!(run.report.cas_conflicts, 0);
+        assert_eq!(run.report.read_backs, 1);
+        assert_eq!(rt.fresh_gets.get(), 2);
+        assert_eq!(run.generation.as_deref(), Some("7"));
+
+        // (false, None) with landed write: increments cas_conflicts and recovers via read_back.
+        let rt = CasTestRt {
+            kv: RefCell::new(BTreeMap::new()),
+            responses: RefCell::new(VecDeque::from([(false, None)])),
+            seen_gens: RefCell::new(Vec::new()),
+            fresh_gets: Cell::new(0),
+            land_on_false: Cell::new(true),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Rum(super::super::rum::ERRORS),
+            root: Dataset::Rum(super::super::rum::ERRORS).root(&svc),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now: 1_700_000_000,
+            state: State::default(),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+        };
+        run.save().unwrap();
+        assert_eq!(run.report.cas_conflicts, 1);
+        assert_eq!(run.report.read_backs, 1);
+        assert_eq!(rt.fresh_gets.get(), 2);
+        assert_eq!(run.generation.as_deref(), Some("9"));
+        assert!(rt.kv.borrow().contains_key(state_key));
+    }
+
+    #[test]
+    fn request_compact_reuses_initial_watermark_in_discovery() {
+        let now = 1_700_000_000u64;
+        let rt = TestRt::new(now);
+        let svc = test_service();
+        let wm_value = serde_json::json!({
+            "catalog": {
+                "version": super::super::catalog::VERSION,
+                "generation": 0,
+                "compaction_due": false,
+                "next_compaction_check": now - 60,
+            }
+        });
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value));
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            Dataset::Request.state_key().into(),
+            (1, serde_json::to_value(&state).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            rt.watermark_gets.get(),
+            1,
+            "discovery::page_reserving_with_watermark must reuse the pass-start WATERMARK_KEY read"
+        );
     }
 }
