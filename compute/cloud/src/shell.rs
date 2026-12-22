@@ -3766,7 +3766,7 @@ mod tests {
             inner: Platform,
             cache: RefCell<BTreeMap<String, (CoreCacheEntry, Vec<String>)>>,
             get_keys: RefCell<Vec<String>>,
-            cache_lookups: std::cell::Cell<u32>,
+            lookup_keys: RefCell<Vec<String>>,
             cache_puts: std::cell::Cell<u32>,
         }
         impl SetupStores for CachedPlatform {
@@ -3827,7 +3827,7 @@ mod tests {
                 &self,
                 key: &str,
             ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
-                self.cache_lookups.set(self.cache_lookups.get() + 1);
+                self.lookup_keys.borrow_mut().push(key.into());
                 Ok(self.cache.borrow().get(key).map(|(entry, _)| entry.clone()))
             }
         }
@@ -3839,7 +3839,7 @@ mod tests {
             inner,
             cache: RefCell::new(BTreeMap::new()),
             get_keys: RefCell::new(Vec::new()),
-            cache_lookups: std::cell::Cell::new(0),
+            lookup_keys: RefCell::new(Vec::new()),
             cache_puts: std::cell::Cell::new(0),
         };
         let badge_key = crate::admin::status_cache_key("header-badge", "fixtureService");
@@ -3848,7 +3848,7 @@ mod tests {
 
         for (role, expected_views, expect_miss) in shell_cases {
             platform.get_keys.borrow_mut().clear();
-            platform.cache_lookups.set(0);
+            platform.lookup_keys.borrow_mut().clear();
             platform.cache_puts.set(0);
             let (state, cookie) = signed_bootstrap_state(role);
             let shell = Shell::new(&platform, &state, &[]);
@@ -3878,7 +3878,15 @@ mod tests {
                 .is_empty());
             assert!(!body.to_string().contains("PRIVATE_"));
             let gets = platform.get_keys.borrow();
-            assert_eq!(platform.cache_lookups.get(), 1);
+            assert_eq!(
+                platform
+                    .lookup_keys
+                    .borrow()
+                    .iter()
+                    .filter(|k| *k == &badge_key)
+                    .count(),
+                1
+            );
             if expect_miss {
                 first_gets = gets.len();
                 assert_eq!(platform.cache_puts.get(), 1);

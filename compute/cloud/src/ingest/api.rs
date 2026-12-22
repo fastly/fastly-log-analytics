@@ -733,7 +733,9 @@ fn hour_files<R: Runtime>(
         store,
         dataset,
         root,
-        dataset == "request" || dataset == super::rum::STREAM,
+        // RUM compaction rewrites closed-hour client_vitals/client_errors without touching
+        // ingest:rum:watermark, so only request hour listings can be Core-Cache-keyed here.
+        dataset == "request",
         (first_hour, last_hour),
         &mut calls,
     );

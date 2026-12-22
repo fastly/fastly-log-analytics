@@ -137,6 +137,7 @@ pub(super) struct Open<'s> {
     pub(super) state: &'s mut State,
     pub(super) covered: usize,
     pub(super) settled: i64,
+    pub(super) cached_partials: bool,
 }
 
 pub(super) struct Job<'j> {
@@ -859,15 +860,31 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 // A partial that cannot be read is skipped for the next one, or a fresh build,
                 // and deleted with the other stale partials once this build writes.
                 Some(Err(error)) => {
+                    let mut stale_cached_partial = false;
                     if cache_open_partials && error == "partial_vanished" {
                         open_partials_vanished = true;
-                        if let Some(Open { state, .. }) = open.as_mut() {
+                        if let Some(Open {
+                            state,
+                            cached_partials,
+                            ..
+                        }) = open.as_mut()
+                        {
+                            stale_cached_partial = *cached_partials;
                             state.open_partials.remove(&job.start);
                         }
                     }
-                    self.report
-                        .errors
-                        .push(format!("{error}:{}", file_name(key)));
+                    if stale_cached_partial {
+                        self.store.runtime.admin_event(serde_json::json!({
+                            "event": "bundle.open_partials_stale",
+                            "bundles": self.bundles,
+                            "hour": job.start,
+                            "key": file_name(key),
+                        }));
+                    } else {
+                        self.report
+                            .errors
+                            .push(format!("{error}:{}", file_name(key)));
+                    }
                 }
                 None => return Ok(Step::Pending),
             }
@@ -1494,7 +1511,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
-        let (windows, partials) = if self.catalog.version == crate::ingest::catalog::VERSION {
+        let (windows, partials, cached_partials) = if self.catalog.version
+            == crate::ingest::catalog::VERSION
+        {
             let Some(committed) = self.catalog_windows(state, hour, false)? else {
                 return Ok(Step::Pending);
             };
@@ -1515,8 +1534,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if foldable.saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
                 return Ok(Step::Done);
             }
-            let partials = if let Some(cached) = state.open_partials.get(&hour) {
-                cached.clone()
+            let (partials, cached_partials) = if let Some(cached) = state.open_partials.get(&hour) {
+                (cached.clone(), true)
             } else {
                 // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
                 if !self.room(5) {
@@ -1533,9 +1552,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .filter(|k| file_name(k).starts_with("partial="))
                     .collect();
                 state.open_partials.insert(hour, keys.clone());
-                keys
+                (keys, false)
             };
-            (committed, partials)
+            (committed, partials, cached_partials)
         } else {
             let Some(listed) = self.list_all(&folder, None)? else {
                 return Ok(Step::Pending);
@@ -1549,7 +1568,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     partials.push(o.key);
                 }
             }
-            (windows, partials)
+            (windows, partials, false)
         };
         // Progress, not proof: a late window sorting inside the snapshot's coverage must not
         // send the snapshot back to zero, since readers check its exact coverage themselves.
@@ -1573,6 +1592,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 state,
                 covered: open_covered,
                 settled,
+                cached_partials,
             }),
         )?;
         Ok(step)
@@ -3312,11 +3332,7 @@ mod tests {
             .unwrap();
         assert!(matches!(step, Step::Pending));
         assert_eq!(rt.partial_lists.get(), 1);
-        assert!(ctx
-            .report
-            .errors
-            .iter()
-            .any(|e| e.starts_with("partial_vanished:")));
+        assert!(ctx.report.errors.is_empty(), "{:?}", ctx.report.errors);
         assert!(!state.open_partials.contains_key(&HOUR));
 
         // Turn 4: cleared entry forces a fresh partial= LIST and repopulates open_partials.
@@ -3342,7 +3358,9 @@ mod tests {
         ctx.report = BundleReport::default();
         ctx.publication = None;
         let step = ctx.hour::<FakeFold>(&mut state, HOUR).unwrap();
-        assert!(matches!(step, Step::Done));
+        assert!(matches!(step, Step::Pending));
+        assert!(ctx.publication.is_some());
+        assert_eq!(ctx.report.hours, 1);
         assert_eq!(rt.partial_lists.get(), 3);
         assert!(!rt.objects.borrow().contains_key(&orphan));
         assert!(!state.open_partials.contains_key(&HOUR));

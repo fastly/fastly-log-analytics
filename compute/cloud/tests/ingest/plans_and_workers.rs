@@ -2671,11 +2671,19 @@ mod summary_bundles {
         let view = cmcd_view(&fake, BASE, BASE + HOUR);
         assert_eq!(view, [("hour".to_owned(), bundles[0].clone(), 20)]);
 
-        // A window written after the bundle is read on top of it.
+        let bump_manifest = || {
+            let mut kv = fake.kv.borrow_mut();
+            let (gen, mut value) = kv.get(ingest::WATERMARK_KEY).cloned().unwrap();
+            value["manifest_gen"] = (value["manifest_gen"].as_u64().unwrap_or(0) + 1).into();
+            kv.insert(ingest::WATERMARK_KEY.into(), (gen + 1, value));
+        };
+
+        // A window written after the bundle is read on top of it (late commit bumps manifest_gen).
         let late = cmcd_window(&fake, BASE + 600, 1, 2);
         fake.mtimes
             .borrow_mut()
             .insert(late.clone(), BASE + 2 * HOUR);
+        bump_manifest();
         let view = cmcd_view(&fake, BASE, BASE + HOUR);
         assert_eq!(
             view,
@@ -2688,6 +2696,7 @@ mod summary_bundles {
         // A window the bundle does not name but listed no later than it breaks the proof, so
         // every window is read instead.
         fake.mtimes.borrow_mut().remove(&late);
+        bump_manifest();
         let view = cmcd_view(&fake, BASE, BASE + HOUR);
         assert!(view.iter().all(|v| v.0 == "window"), "{view:?}");
         assert_eq!(view.len(), 5);

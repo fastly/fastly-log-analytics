@@ -4192,6 +4192,7 @@ fn summary_bundle_memory_guards_prevent_oom_without_livelock() {
                 state: &mut state,
                 covered: 0,
                 settled: 1_800_003_600,
+                cached_partials: false,
             }),
         )
         .unwrap();
@@ -4474,6 +4475,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
                 state: &mut state,
                 covered: 0,
                 settled: 1_800_003_600,
+                cached_partials: false,
             }),
         )
         .unwrap();
