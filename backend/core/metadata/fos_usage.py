@@ -34,6 +34,11 @@ CacheRegistry.register("metadata.fos_usage._USAGE_AGG_CACHE", _USAGE_AGG_CACHE)
 _LOG_KEY_TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 
 
+def log_key_written_at(key: str) -> datetime | None:
+    stamp = _LOG_KEY_TIMESTAMP_RE.search(key)
+    return parse_iso_utc(stamp.group(1)) if stamp else None
+
+
 def _invalidate_usage_agg_cache(service_id: str) -> None:
     for key in _USAGE_AGG_CACHE.keys():
         if isinstance(key, tuple) and key and key[0] == service_id:

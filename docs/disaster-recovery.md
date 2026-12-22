@@ -18,7 +18,7 @@ Use this when a High-Scale install's PostgreSQL and ClickHouse are gone but its 
        --bucket "$FOS_BUCKET" \
        --region "$FOS_REGION"
      ```
-3. The restore mints a fresh bucket-scoped FOS key, writes the service config to PostgreSQL, restores views, alerts, scoring labels and recent audit logs from `meta/dr_state.json`, registers the committed archive manifests so normal ingest won't ingest those objects twice, and rebuilds the ClickHouse serving tables from the archive. The CLI exits non-zero if any serving domain didn't fully rebuild.
+3. The restore mints a fresh bucket-scoped FOS key, writes the service config to PostgreSQL, restores views, alerts, scoring labels and recent audit logs from `meta/dr_state.json`, registers the committed archive manifests so normal ingest won't ingest those objects twice, and rebuilds the ClickHouse serving tables from the archive. The CLI exits non-zero if any serving domain didn't fully rebuild. In the usage storage ledger, restored raw and archive objects keep their original write times (from the raw file's name and the archive's coverage end), so `/usage` doesn't bill them again as new. Restored RUM files have no raw line count, so **Log Lines Ingested** counts their expanded rows.
 4. Open the dashboard and check that historical data and saved views load. The usage log and cron history start empty; restore them from your own PostgreSQL backup if you need them.
 
 If `meta/dr_state.json` is missing or unreadable, the restore still rebuilds the service config from the request and replays the archive; views, alerts, labels and audit logs are skipped.

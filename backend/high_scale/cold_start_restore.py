@@ -38,6 +38,7 @@ from backend.core.fos_client import build_direct_fos_s3_client as _build_direct_
 from backend.core.fos_client import clear_fos_client, validate_cdn_url
 from backend.core.fos_keys import ensure_fos_access_key
 from backend.core.metadata import get_con
+from backend.core.metadata.fos_usage import log_key_written_at
 from backend.core.metadata.pg_schema import ensure_pg_schema
 from backend.core.metadata.state_sync import read_dr_state
 from backend.core.service_defaults import DEFAULT_LOG_PERIOD_SECONDS
@@ -546,10 +547,13 @@ def _record_restored_archive_sources(
     *,
     owner_epoch: int,
     status: str,
+    observed: datetime | None = None,
 ) -> int:
     """Idempotently record archived source objects in ``high_scale_source_objects``.
 
     Prevents double-ingestion when normal ingest resumes at ``__initial__``.
+    Storage is billed from ``discovered_at`` until ``updated_at`` for deleted rows, so both are
+    set to when the raw file was written and deleted rather than to the restore time.
     Uses ``control.record_restored_archive_sources(...)`` if provided on a test double,
     otherwise executes a single batched ``INSERT ... ON CONFLICT DO NOTHING`` inside
     ``control.transaction()`` matching ``control_plane.py``'s exact column layout.
@@ -568,10 +572,12 @@ def _record_restored_archive_sources(
     if not service_id:
         raise ValueError("service_id is required on manifest")
 
-    entries: list[tuple[str, str, int, str | None, int]] = []
+    entries: list[tuple[str, str, int, str | None, int, datetime]] = []
     if manifest.sources:
         for src in manifest.sources:
-            entries.append((src.key, src.checksum, int(src.size_bytes), src.version, int(src.row_count)))
+            entries.append(
+                (src.key, src.checksum, int(src.size_bytes), src.version, int(src.row_count), src.deletion_deadline)
+            )
     elif manifest.source is not None:
         src_obj = manifest.source
         entries.append(
@@ -581,18 +587,24 @@ def _record_restored_archive_sources(
                 int(src_obj.size_bytes),
                 src_obj.version,
                 int(manifest.artifact.row_count),
+                manifest.deletion_authorization_deadline,
             )
         )
 
     if not entries:
         return 0
 
+    observed = (observed or datetime.now(UTC)).astimezone(UTC)
     with control.transaction() as connection:
         for offset in range(0, len(entries), _SOURCE_INSERT_CHUNK_SIZE):
             chunk = entries[offset : offset + _SOURCE_INSERT_CHUNK_SIZE]
-            placeholders = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(chunk))
+            placeholders = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"] * len(chunk))
             params: list[Any] = []
-            for object_key, checksum, size_bytes, version, row_count in chunk:
+            for object_key, checksum, size_bytes, version, row_count, deletion_deadline in chunk:
+                written_at = min(log_key_written_at(object_key) or manifest.coverage_end, observed)
+                updated_at = observed
+                if status == "source_deleted":
+                    updated_at = max(written_at, min(deletion_deadline, observed))
                 params.extend(
                     (
                         _source_object_id(service_id, domain, object_key, checksum),
@@ -606,12 +618,14 @@ def _record_restored_archive_sources(
                         manifest.manifest_id,
                         owner_epoch,
                         row_count,
+                        written_at,
+                        updated_at,
                     )
                 )
             connection.execute(
                 "INSERT INTO high_scale_source_objects ("
                 "object_id, service_id, domain, object_key, checksum, size_bytes, version, "
-                "status, archive_manifest_id, owner_epoch, accepted_rows"
+                "status, archive_manifest_id, owner_epoch, accepted_rows, discovered_at, updated_at"
                 f") VALUES {placeholders} ON CONFLICT (service_id, object_key) DO NOTHING",
                 tuple(params),
             )
@@ -624,10 +638,11 @@ def _register_manifest_idempotent(
     *,
     owner_epoch: int,
     state: ArchiveState,
+    created_at: datetime | None = None,
 ) -> None:
     """Register a restored archive manifest, tolerating prior-epoch idempotent re-runs."""
     try:
-        control.register_archive_manifest(manifest, owner_epoch=owner_epoch, state=state)
+        control.register_archive_manifest(manifest, owner_epoch=owner_epoch, state=state, created_at=created_at)
     except ValueError:
         archive_manifest_fn = getattr(control, "archive_manifest", None)
         if callable(archive_manifest_fn):
@@ -851,6 +866,7 @@ def _register_committed_archive_manifests(
     clean_archive_prefix: str,
     direct_s3: Any,
     observed: datetime,
+    delete_after: bool,
     control: Any | None,
     archive: ArchivePublication | None,
 ) -> tuple[Any, ArchivePublication, list[ArchiveManifest], int]:
@@ -868,11 +884,20 @@ def _register_committed_archive_manifests(
     grace_cutoff = observed - _GRACE_SAFETY_BUFFER
     manifests_registered = 0
     for manifest in manifests:
-        in_grace = manifest.deletion_authorization_deadline.astimezone(UTC) > grace_cutoff
-        manifest_state = ArchiveState.MANIFEST_COMMITTED if in_grace else ArchiveState.SOURCE_DELETED
-        source_status = "acknowledged" if in_grace else "source_deleted"
-        _register_manifest_idempotent(ctrl, manifest, owner_epoch=owner_rec.owner_epoch, state=manifest_state)
-        _record_restored_archive_sources(ctrl, manifest, owner_epoch=owner_rec.owner_epoch, status=source_status)
+        # With delete_after off the raw files are still stored, so they stay live in the ledger.
+        raw_deleted = delete_after and manifest.deletion_authorization_deadline.astimezone(UTC) <= grace_cutoff
+        manifest_state = ArchiveState.SOURCE_DELETED if raw_deleted else ArchiveState.MANIFEST_COMMITTED
+        source_status = "source_deleted" if raw_deleted else "acknowledged"
+        _register_manifest_idempotent(
+            ctrl,
+            manifest,
+            owner_epoch=owner_rec.owner_epoch,
+            state=manifest_state,
+            created_at=min(manifest.coverage_end, observed),
+        )
+        _record_restored_archive_sources(
+            ctrl, manifest, owner_epoch=owner_rec.owner_epoch, status=source_status, observed=observed
+        )
         manifests_registered += 1
 
     return ctrl, archive_pub, manifests, manifests_registered
@@ -1022,6 +1047,7 @@ def restore_from_fos(
             clean_archive_prefix=clean_archive_prefix,
             direct_s3=direct_s3,
             observed=observed,
+            delete_after=svcconfig.resolve_raw_delete_after(cfg),
             control=control,
             archive=archive,
         )

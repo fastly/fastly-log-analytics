@@ -1785,7 +1785,12 @@ class PostgresControlPlane:
             return int(cursor.rowcount or 0)
 
     def register_archive_manifest(
-        self, manifest: ArchiveManifest, *, owner_epoch: int, state: ArchiveState = ArchiveState.ARTIFACT_UPLOADING
+        self,
+        manifest: ArchiveManifest,
+        *,
+        owner_epoch: int,
+        state: ArchiveState = ArchiveState.ARTIFACT_UPLOADING,
+        created_at: datetime | None = None,
     ) -> ArchiveManifestRecord:
         manifest.validate()
         if owner_epoch <= 0:
@@ -1828,8 +1833,9 @@ class PostgresControlPlane:
                 "manifest_id, service_id, domain, source_key, source_checksum, source_size, source_version, "
                 "artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
                 "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
-                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, sources_json"
-                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "deletion_authorization_deadline, archive_epoch, owner_epoch, state, sources_json, created_at"
+                ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+                "COALESCE(%s, clock_timestamp())) "
                 "ON CONFLICT (manifest_id) DO NOTHING",
                 (
                     manifest.manifest_id,
@@ -1852,6 +1858,7 @@ class PostgresControlPlane:
                     owner_epoch,
                     state.value,
                     sources_json,
+                    created_at,
                 ),
             )
             if sources:
