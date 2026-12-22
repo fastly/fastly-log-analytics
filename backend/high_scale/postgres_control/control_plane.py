@@ -47,6 +47,8 @@ _REQUEST_KEY_BASE_CTE = (
 )
 _FLUSH_TIMESTAMP_RE = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
 _INGESTED = "status NOT IN ('discovered', 'claimed')"
+# Raw lines Fastly delivered; rows recorded before line counts existed fall back to their decoded rows.
+_LOG_LINES = "coalesce(log_lines, accepted_rows + malformed_rows)"
 # Fastly names the minute partition and the basename from the same timestamp; the pad matches the legacy reader.
 _FLUSH_PARTITION_PAD = timedelta(hours=2)
 
@@ -144,9 +146,11 @@ CREATE TABLE IF NOT EXISTS high_scale_source_objects (
     log_lines BIGINT CHECK (log_lines >= 0),
     UNIQUE (service_id, object_key)
 );
+-- A NULL log_lines marks an hour stored as decoded rows, which is counted again. accepted_rows repeats log_lines
+-- so pods from before the column still read these rows.
 CREATE TABLE IF NOT EXISTS high_scale_source_activity_hours (
     service_id TEXT NOT NULL, hour TIMESTAMPTZ NOT NULL, objects BIGINT NOT NULL,
-    accepted_rows BIGINT NOT NULL, size_bytes BIGINT NOT NULL,
+    accepted_rows BIGINT NOT NULL, size_bytes BIGINT NOT NULL, log_lines BIGINT,
     PRIMARY KEY (service_id, hour)
 );
 -- Catalog-guarded like high_scale_archive_manifests below: unguarded ALTER/CREATE INDEX locks the table even as a no-op and deadlocks against _CONCURRENT_BILLING_INDEXES builds.
@@ -157,6 +161,12 @@ BEGIN
         WHERE attrelid = 'high_scale_source_objects'::regclass AND attname = 'log_lines' AND NOT attisdropped
     ) THEN
         ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS log_lines BIGINT CHECK (log_lines >= 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'high_scale_source_activity_hours'::regclass AND attname = 'log_lines' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE high_scale_source_activity_hours ADD COLUMN IF NOT EXISTS log_lines BIGINT;
     END IF;
     IF to_regclass('high_scale_source_objects_claim_idx') IS NULL THEN
         CREATE INDEX IF NOT EXISTS high_scale_source_objects_claim_idx ON high_scale_source_objects (service_id, status, lease_until);
@@ -2574,7 +2584,7 @@ class PostgresControlPlane:
         with self.transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT to_char(date_trunc(%s, discovered_at AT TIME ZONE 'UTC'), %s) AS bucket, "
-                "coalesce(sum(coalesce(log_lines, accepted_rows + malformed_rows)), 0), coalesce(sum(size_bytes), 0) "
+                f"coalesce(sum({_LOG_LINES}), 0), coalesce(sum(size_bytes), 0) "
                 "FROM high_scale_source_objects "
                 "WHERE service_id=%s AND status NOT IN ('discovered', 'claimed') "
                 "AND discovered_at >= %s AND discovered_at <= %s GROUP BY bucket ORDER BY bucket",
@@ -2600,16 +2610,16 @@ class PostgresControlPlane:
         totals: dict[str, list[int]] = {}
 
         def add(hours: Mapping[datetime, tuple[int, int, int]]) -> None:
-            for at, (objects, rows, size) in hours.items():
+            for at, (objects, lines, size) in hours.items():
                 if objects:
                     total = totals.setdefault(at.strftime(label), [0, 0])
-                    total[0] += rows
+                    total[0] += lines
                     total[1] += size
 
         if first >= last:
             with self.transaction(read_only=True) as connection:
                 add(self._ledger_activity_hours(connection, service_id, start, end, "<="))
-            return [(bucket, rows, size) for bucket, (rows, size) in sorted(totals.items())]
+            return [(bucket, lines, size) for bucket, (lines, size) in sorted(totals.items())]
 
         with self.transaction(read_only=True) as connection:
             add(self._ledger_activity_hours(connection, service_id, start, first, "<"))
@@ -2617,8 +2627,8 @@ class PostgresControlPlane:
             stored = {
                 row[0].astimezone(UTC): (int(row[1]), int(row[2]), int(row[3]))
                 for row in connection.execute(
-                    "SELECT hour, objects, accepted_rows, size_bytes FROM high_scale_source_activity_hours "
-                    "WHERE service_id=%s AND hour >= %s AND hour < %s",
+                    "SELECT hour, objects, log_lines, size_bytes FROM high_scale_source_activity_hours "
+                    "WHERE service_id=%s AND hour >= %s AND hour < %s AND log_lines IS NOT NULL",
                     (service_id, first, last),
                 ).fetchall()
             }
@@ -2633,14 +2643,14 @@ class PostgresControlPlane:
                 runs.append([at])
         for run in runs:
             add(self._finish_activity_hours(service_id, run))
-        return [(bucket, rows, size) for bucket, (rows, size) in sorted(totals.items())]
+        return [(bucket, lines, size) for bucket, (lines, size) in sorted(totals.items())]
 
     @staticmethod
     def _ledger_activity_hours(
         connection: Any, service_id: str, start: datetime, end: datetime, until: str
     ) -> dict[datetime, tuple[int, int, int]]:
         rows = connection.execute(
-            "SELECT date_trunc('hour', discovered_at, 'UTC'), count(*), sum(accepted_rows), sum(size_bytes) "
+            f"SELECT date_trunc('hour', discovered_at, 'UTC'), count(*), sum({_LOG_LINES}), sum(size_bytes) "
             f"FROM high_scale_source_objects WHERE service_id=%s AND {_INGESTED} "
             f"AND discovered_at >= %s AND discovered_at {until} %s GROUP BY 1",
             (service_id, start, end),
@@ -2666,9 +2676,14 @@ class PostgresControlPlane:
             if finished:
                 columns = list(zip(*(counted.get(at, (0, 0, 0)) for at in finished), strict=True))
                 connection.execute(
-                    "INSERT INTO high_scale_source_activity_hours (service_id, hour, objects, accepted_rows, size_bytes) "
-                    "SELECT %s, * FROM UNNEST(%s::timestamptz[], %s::bigint[], %s::bigint[], %s::bigint[]) "
-                    "ON CONFLICT DO NOTHING",
+                    "INSERT INTO high_scale_source_activity_hours "
+                    "(service_id, hour, objects, accepted_rows, size_bytes, log_lines) "
+                    "SELECT %s, hour, objects, lines, size_bytes, lines "
+                    "FROM UNNEST(%s::timestamptz[], %s::bigint[], %s::bigint[], %s::bigint[]) "
+                    "AS counted(hour, objects, lines, size_bytes) "
+                    "ON CONFLICT (service_id, hour) DO UPDATE SET objects = EXCLUDED.objects, "
+                    "accepted_rows = EXCLUDED.accepted_rows, size_bytes = EXCLUDED.size_bytes, "
+                    "log_lines = EXCLUDED.log_lines",
                     (service_id, finished, *(list(column) for column in columns)),
                 )
         return counted

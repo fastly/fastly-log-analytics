@@ -4189,7 +4189,7 @@ def test_source_activity_buckets_processed_rows_and_bytes_by_discovery_time_in_t
 def _stored_activity_hours(control: PostgresControlPlane, sid: str) -> dict[datetime, tuple[int, int, int]]:
     with control.transaction(read_only=True) as connection:
         rows = connection.execute(
-            "SELECT hour, objects, accepted_rows, size_bytes FROM high_scale_source_activity_hours WHERE service_id=%s",
+            "SELECT hour, objects, log_lines, size_bytes FROM high_scale_source_activity_hours WHERE service_id=%s",
             (sid,),
         ).fetchall()
     return {row[0].astimezone(UTC): (row[1], row[2], row[3]) for row in rows}
@@ -4241,6 +4241,27 @@ def test_source_activity_counts_a_finished_hour_once_and_an_unfinished_one_every
     assert led.activity("hour") == [want[0], (led.stuck.strftime(label), 5, 7), want[1]]
     assert _stored_activity_hours(led.control, led.sid)[led.stuck] == (1, 5, 7)
     assert sum(rows for _, rows, _ in led.activity("day")) == 45
+
+
+def test_activity_counts_raw_log_lines_and_recounts_hours_stored_as_decoded_rows(activity_ledger) -> None:
+    led = activity_ledger
+    label = "%Y-%m-%dT%H:00"
+    with led.control.transaction() as connection:
+        connection.execute("ALTER TABLE high_scale_source_activity_hours DROP COLUMN log_lines")
+    led.control.create_schema()
+    with led.control.transaction() as connection:
+        # RUM beacon lines expand into several rows each, which hours stored before this counted.
+        connection.execute("UPDATE high_scale_source_objects SET log_lines=2 WHERE object_key='raw/request/old'")
+        connection.execute("UPDATE high_scale_source_objects SET log_lines=1 WHERE object_key='raw/request/new'")
+        connection.execute(
+            "INSERT INTO high_scale_source_activity_hours (service_id, hour, objects, accepted_rows, size_bytes) "
+            "VALUES (%s, %s, 1, 10, 100)",
+            (led.sid, led.old),
+        )
+
+    assert led.activity("hour") == [(led.old.strftime(label), 2, 100), (led.hour.strftime(label), 1, 300)]
+    assert _stored_activity_hours(led.control, led.sid)[led.old] == (1, 2, 100)
+    assert sum(lines for _, lines, _ in led.activity("day")) == 3
 
 
 def test_a_first_month_of_activity_keeps_the_hours_counted_before_a_timeout(activity_ledger, monkeypatch) -> None:
