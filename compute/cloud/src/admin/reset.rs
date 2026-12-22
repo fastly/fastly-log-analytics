@@ -1529,10 +1529,14 @@ fn collect_keys(value: &Value, prefix: &str, keys: &mut BTreeSet<String>) {
 /// so a lost save retries the finish rather than leaving a job in cleanup with no marker.
 pub fn finish<R: Runtime>(store: &Store<'_, R>, job: &mut ResetJob) -> Result<(), String> {
     let runtime = store.runtime;
-    if runtime.admin_remaining_calls() < 2 + CALL_RESERVE {
+    if runtime.admin_remaining_calls() < 4 + CALL_RESERVE {
         return Ok(());
     }
-    retention::request_storage_reconcile(runtime, "system:delete_data")?;
+    super::logs::mark_reconcile_requested(runtime, runtime.now())?;
+    // A running reconcile may have listed objects before they were deleted, so start over.
+    if !retention::restart_storage_reconcile(runtime, "system:delete_data")? {
+        return Ok(());
+    }
     let now = runtime.now();
     job.status = "complete".into();
     job.pending = 0;

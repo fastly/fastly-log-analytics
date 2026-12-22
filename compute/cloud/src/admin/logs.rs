@@ -964,7 +964,8 @@ fn mark_backfill_active(runtime: &impl Runtime, now: u64) -> Result<(), String> 
     Err("cron_state_conflict".into())
 }
 
-fn mark_reconcile_requested(runtime: &impl Runtime, now: u64) -> Result<(), String> {
+/// Makes maintenance read `storage:reconcile` now instead of at the next scheduled time.
+pub(super) fn mark_reconcile_requested(runtime: &impl Runtime, now: u64) -> Result<(), String> {
     let hold_until = now.saturating_add(super::RECONCILE_HOLD_S);
     for _ in 0..3 {
         let record = runtime.admin_get("cron:state")?;

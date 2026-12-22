@@ -1389,6 +1389,12 @@ pub fn request_storage_reconcile(runtime: &impl Runtime, actor: &str) -> Result<
     start_reconcile(runtime, actor, record.map(|r| r.generation).as_deref())
 }
 
+/// Starts a storage reconcile, replacing a running one. `false` on a concurrent write.
+pub fn restart_storage_reconcile(runtime: &impl Runtime, actor: &str) -> Result<bool, String> {
+    let record = runtime.admin_get(RECONCILE_KEY)?;
+    start_reconcile(runtime, actor, record.map(|r| r.generation).as_deref())
+}
+
 fn new_reconcile_state(runtime: &impl Runtime, actor: &str) -> ReconcileState {
     let requested_at = runtime.now();
     ReconcileState {
