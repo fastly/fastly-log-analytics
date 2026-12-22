@@ -1358,6 +1358,132 @@ fn storage_reconcile_stops_listing_once_its_vcpu_share_is_spent() {
     );
 }
 
+/// The inventory rows every outbox chunk holds, terminal markers included.
+fn outbox_inventory(fake: &LaggingKv) -> Vec<Value> {
+    fake.kv
+        .borrow()
+        .iter()
+        .filter(|(key, _)| key.starts_with("logq_"))
+        .flat_map(|(_, (_, value))| {
+            value["ndjson"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect()
+}
+
+#[test]
+fn storage_reconcile_sums_index_folders_into_one_row_per_day() {
+    const DAY: u64 = 86_400;
+    let fake = LaggingKv::default();
+    for (key, size, age) in [
+        ("processed/request/year=2027/part.parquet", 100, 0),
+        ("processed/_catalog/day-a.json", 10, 2 * DAY),
+        ("processed/_catalog/day-b.json", 30, 2 * DAY - 3600),
+        ("processed/_catalog/blk.json", 5, 10 * DAY),
+        ("processed/_catalog/old-1.json", 4, 100 * DAY),
+        ("processed/_catalog/old-2.json", 6, 200 * DAY),
+        ("processed/_sources/x.json", 7, 0),
+        ("meta/cron-runs/dt=2027-01-15/r.json", 3, 0),
+    ] {
+        fake.bucket.borrow_mut().insert(key.into(), size);
+        fake.mtimes.borrow_mut().insert(key.into(), BASE - age);
+    }
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    fake.new_execution();
+    let snapshot = ingest::retention::scheduled_storage_reconcile_step(&store, 0)
+        .unwrap()
+        .unwrap()
+        .snapshot
+        .expect("completes in one execution");
+    assert_eq!(
+        snapshot["datasets"]["internal"],
+        json!({"bytes": 62, "objects": 6})
+    );
+    assert_eq!(snapshot["datasets"]["pq_ops"]["bytes"], 3);
+
+    let (markers, rows): (Vec<Value>, Vec<Value>) = outbox_inventory(&fake)
+        .into_iter()
+        .partition(|row| row["complete"] == true);
+    let mut internal: Vec<(u64, String)> = rows
+        .iter()
+        .filter(|row| row["dataset"] == "internal")
+        .map(|row| {
+            let at = row["last_modified"].as_str().unwrap().to_owned();
+            (row["size"].as_u64().unwrap(), at)
+        })
+        .collect();
+    internal.sort();
+    // Each row is dated at its bytes' mean; files older than 62 days share one.
+    assert_eq!(
+        internal,
+        [
+            (5, "2027-01-05T08:00:00Z".to_string()),
+            (7, "2027-01-15T08:00:00Z".to_string()),
+            (10, "2026-08-08T08:00:00Z".to_string()),
+            (40, "2027-01-13T08:45:00Z".to_string()),
+        ]
+    );
+    assert_eq!(rows.len(), 6);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["expected_objects"], 6);
+    assert_eq!(markers[0]["expected_bytes"], 165);
+}
+
+#[test]
+fn storage_reconcile_keeps_index_folder_totals_across_executions() {
+    let fake = LaggingKv::default();
+    for i in 0..2500 {
+        let key = format!("processed/_catalog/blk-{i:04}.json");
+        fake.bucket.borrow_mut().insert(key.clone(), 2);
+        fake.mtimes.borrow_mut().insert(key, BASE - 3600);
+    }
+    fake.vcpu_per_fos.set(500);
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &fake,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut snapshot = None;
+    for _ in 0..40 {
+        fake.new_execution();
+        match ingest::retention::scheduled_storage_reconcile_step(&store, 0) {
+            Ok(report) => snapshot = report.and_then(|report| report.snapshot),
+            // This fake's reads lag writes, so the turn that finishes listing completes next turn.
+            Err(error) => assert_eq!(error, ingest::retention::StorageReconcileError::Conflict),
+        }
+        if snapshot.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        snapshot.unwrap()["datasets"]["internal"],
+        json!({"bytes": 5000, "objects": 2500})
+    );
+    let (markers, rows): (Vec<Value>, Vec<Value>) = outbox_inventory(&fake)
+        .into_iter()
+        .partition(|row| row["complete"] == true);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["size"], 5000);
+    assert_eq!(markers[0]["expected_objects"], 1);
+    assert_eq!(markers[0]["expected_bytes"], 5000);
+}
+
 fn seed_delete_queue(fake: &LaggingKv, run_id: &str, raw_key: &str) {
     fake.bucket.borrow_mut().insert(raw_key.into(), 12);
     fake.kv.borrow_mut().insert(

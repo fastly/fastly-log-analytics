@@ -7,6 +7,7 @@
 //! are deleted only by an admin purge.
 
 use super::{
+    compaction::mtime,
     hour_dir, scope,
     storage::{DeleteResult, Store},
     DELETEQ_PREFIX, QUARANTINE_PREFIX,
@@ -1282,7 +1283,25 @@ const RECONCILE_LIST: &[(&str, &str)] = &[
     ("pq_request", "processed/summary/"),
     ("pq_request", "processed/summary_bundle/"),
     ("pq_request", "processed/bloom/"),
+    // Index and working state, summed per day (see `summed_by_day`). `processed/_` is every
+    // `_`-prefixed folder (catalog, sources, in-flight and compaction work) in one LIST.
+    ("internal", "processed/_"),
+    ("internal", "processed/scoring/"),
+    ("internal", "processed/ngwaf_bots/"),
+    // DR state and cron records, which the operation ledger also counts as pq_ops.
+    ("pq_ops", "meta/"),
 ];
+
+/// Summed folders give files older than this one shared row.
+const SUMMED_DAYS: u64 = 62;
+/// The most rows a summed folder adds: one per day, one for older files and one for a listing
+/// that crosses midnight.
+const SUMMED_ROWS: usize = SUMMED_DAYS as usize + 2;
+
+/// Folders that can hold tens of thousands of small files get one row per day, not per file.
+fn summed_by_day(dataset: &str, folder: &str) -> bool {
+    dataset == "internal" || folder == "meta/"
+}
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ReconcileReport {
@@ -1301,6 +1320,12 @@ struct ReconcileState {
     token: Option<String>,
     totals: Vec<(u64, u64)>,
     by_kind: std::collections::BTreeMap<String, (u64, u64)>,
+    /// Bytes, files and Σ bytes × `LastModified` per day of the summed folder being listed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    days: BTreeMap<u64, (u64, u64, f64)>,
+    /// Files counted in `totals` that share a summed row with another.
+    #[serde(default)]
+    merged: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_completion_at: Option<u64>,
     #[serde(default)]
@@ -1450,7 +1475,7 @@ fn build_completion_marker(state: &ReconcileState, completed: u64) -> Value {
     json!({
         "snapshot_id": state.snapshot_id,
         "completed_at": completed.saturating_mul(1000),
-        "expected_objects": state.totals.iter().map(|t| t.1).sum::<u64>(),
+        "expected_objects": state.totals.iter().map(|t| t.1).sum::<u64>() - state.merged,
         "expected_bytes": state.totals.iter().map(|t| t.0).sum::<u64>(),
         "dataset": Value::Null,
         "key": Value::Null,
@@ -1489,6 +1514,31 @@ fn build_snapshot(state: &ReconcileState, completed: u64) -> Value {
     })
 }
 
+/// Empties the per-day sums into rows, each dated at its bytes' mean `LastModified` so the page
+/// bills them as it would the files themselves.
+fn summed_rows(state: &mut ReconcileState, dataset: &str, prefix: &str) -> Vec<Value> {
+    std::mem::take(&mut state.days)
+        .into_iter()
+        .map(|(day, (bytes, files, weighted))| {
+            let start = day * DAY_S as u64;
+            let at = if bytes > 0 {
+                (weighted / bytes as f64) as u64
+            } else {
+                start
+            };
+            state.merged += files - 1;
+            json!({
+                "snapshot_id": state.snapshot_id,
+                "dataset": dataset,
+                "key": format!("{prefix}*/{}", &super::rfc3339(start as i64)[..10]),
+                "size": bytes,
+                "last_modified": super::rfc3339(at as i64),
+                "complete": false,
+            })
+        })
+        .collect()
+}
+
 fn storage_reconcile_step_state<R: Runtime>(
     store: &Store<'_, R>,
     reserve: u32,
@@ -1519,15 +1569,21 @@ fn storage_reconcile_step_state<R: Runtime>(
             break;
         }
         let chunks = (runtime.admin_remaining_calls() - reserve - 2) as usize;
-        let limit = (chunks * CHUNK_BYTES).saturating_sub(rows_ndjson.len())
-            / (telemetry::MAX_ROW_BYTES + 1);
+        let space = (chunks * CHUNK_BYTES).saturating_sub(rows_ndjson.len());
+        let (dataset, folder) = RECONCILE_LIST[state.index];
+        let summed = summed_by_day(dataset, folder);
+        // A summed folder writes rows only once it completes, at most `SUMMED_ROWS` of them.
+        let limit = match summed {
+            true if space >= SUMMED_ROWS * (telemetry::MAX_ROW_BYTES + 1) => 1000,
+            true => 0,
+            false => space / (telemetry::MAX_ROW_BYTES + 1),
+        };
         // With only a LIST and the cursor CAS left, we can still advance past an
         // empty folder. Never consume an object without room for its outbox row.
         let empty_only = limit == 0 && listed && inventory_rows.is_empty() && state.token.is_none();
         if limit == 0 && !empty_only {
             break;
         }
-        let (dataset, folder) = RECONCILE_LIST[state.index];
         let prefix = format!("{scope}{folder}");
         let page = store.list(
             &prefix,
@@ -1545,6 +1601,18 @@ fn storage_reconcile_step_state<R: Runtime>(
             let total = &mut state.totals[state.index];
             total.0 += object.size;
             total.1 += 1;
+            if summed {
+                let at = mtime(object).unwrap_or(state.requested_at);
+                let oldest = (state.requested_at / DAY_S as u64).saturating_sub(SUMMED_DAYS);
+                let day = state
+                    .days
+                    .entry((at / DAY_S as u64).max(oldest))
+                    .or_default();
+                day.0 += object.size;
+                day.1 += 1;
+                day.2 += object.size as f64 * at as f64;
+                continue;
+            }
             inventory_rows.push(json!({
                 "snapshot_id": state.snapshot_id,
                 "dataset": dataset,
@@ -1575,6 +1643,7 @@ fn storage_reconcile_step_state<R: Runtime>(
         match page.next_token {
             Some(token) => state.token = Some(token),
             None => {
+                inventory_rows.extend(summed_rows(&mut state, dataset, &prefix));
                 state.index += 1;
                 state.token = None;
             }

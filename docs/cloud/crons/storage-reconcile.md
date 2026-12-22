@@ -4,12 +4,16 @@ A resumable job that LISTs every dataset with object sizes and records a byte/ob
 
 ## Purpose
 
-Provides an exact-at-listing-time count of bytes and objects for:
-- `raw/request/`
-- `raw/rum/`
-- `processed/request/`, plus the window summaries in `processed/summary/` and `processed/summary_bundle/`, which count as request Parquet (`pq_request`)
-- `processed/rum/`
-- `processed/ops/`, with a per-kind breakdown
+Provides an exact-at-listing-time count of bytes and objects for every folder the app writes (`RECONCILE_LIST`):
+
+| Dataset | Folders | Inventory rows |
+| --- | --- | --- |
+| `raw_request`, `raw_rum` | `raw/request/`, `raw/rum/` | one per object |
+| `pq_request` | `processed/request/`, the window summaries in `processed/summary/` and `processed/summary_bundle/`, and `processed/bloom/` | one per object |
+| `pq_rum` | `processed/rum/` | one per object |
+| `pq_ops` | `processed/ops/` (with a per-kind breakdown) | one per object |
+| `pq_ops` | `meta/` (DR state and cron records) | one per day |
+| `internal` | `processed/_*` (`_catalog/`, `_sources/`, `_inflight/` and `_compact_work/`, listed together), `processed/scoring/`, `processed/ngwaf_bots/` | one per listing and day |
 
 The `/usage` storage panel adds later `fos_usage` PUT bytes and subtracts deleted bytes on top of the snapshot. The result is labelled "estimated".
 
@@ -21,7 +25,7 @@ A recursive storage-tree walk on every page load would consume too many backend 
 
 **Request** (`POST /api/admin/usage/reconcile-storage`, `reconcile` in `admin/logs.rs`)
 - `request_storage_reconcile` (`ingest/retention.rs`) CASes KV `storage:reconcile`, create-only when the key is absent, otherwise against the completed record's generation:
-  - `{snapshot_id, requested_at, actor, index: 0, token: null, totals: [(0,0)×7], by_kind: {}, completed_at: null}`. `snapshot_id` is `snap-{requested_at}-{16 hex}`.
+  - `{snapshot_id, requested_at, actor, index: 0, token: null, totals: [(0,0)×12], by_kind: {}, completed_at: null}`. `snapshot_id` is `snap-{requested_at}-{16 hex}`.
 - It returns `{started: false}` if a reconcile is already running (`completed_at` unset). Only one runs at a time. A KV error returns 503.
 
 **Schedule** (`request_scheduled_reconcile`, `ingest/retention.rs`)
@@ -35,9 +39,10 @@ A recursive storage-tree walk on every page load would consume too many backend 
    - After the first page, no further page is listed once the execution has spent `RECONCILE_VCPU_STOP_MS` (500 ms) of vCPU.
    - Each page is small enough that its rows, at worst-case size, still fit the outbox chunks the step can write, counting the bytes of the rows already encoded.
 3. Add the sizes and counts to `totals[index]`, and emit one `storage_inventory` row per object (`snapshot_id`, `dataset`, `key`, `size`, `last_modified`), encoded page by page. For `processed/ops/`, also add them to `by_kind[first path segment]`.
+   - The `internal` folders and `meta/` can hold tens of thousands of small files (catalog blocks), so their sizes are summed per `LastModified` day in the state and emitted when the folder finishes, as one row per day: `key` is `{prefix}*/{date}` (such as `processed/_*/2027-01-13`), `size` the day's bytes and `last_modified` their byte-weighted mean, so the page bills them as it would the files. Files older than `SUMMED_DAYS` (62) share one row. Such a folder's pages are always 1,000 keys, and it is listed only while the step has outbox room for its `SUMMED_ROWS` rows.
 4. Advance `token`, or move to the next folder. The state is CASed once per step, after the last page it listed, against the generation read at the start: a KV read right after a write can still return the old generation, so a second CAS in the same execution could fail against its own write. A lost CAS returns `reconcile_state_conflict`.
 5. After the last dataset:
-   - emit a final `storage_inventory` row with `complete: true`;
+   - emit a final `storage_inventory` row with `complete: true`, whose `expected_objects` counts rows rather than files and `expected_bytes` their bytes;
    - build `{snapshot_id, datasets: {name: {bytes, objects[, by_kind]}}, requested_at, completed_at}`, summing folders that share a dataset name;
    - keep `storage:reconcile` with `completed_at` set (one CAS on the generation read at the start of the step, as no cursor was written in it). The schedule reads this record; the logs status reports a reconcile only while `completed_at` is unset.
 
@@ -45,7 +50,7 @@ A recursive storage-tree walk on every page load would consume too many backend 
 - The step runs on its round-robin turn in the stage worker ([stage-worker.md](stage-worker.md)), when `enough(RECONCILE_CALLS)` (4) holds, performing both the schedule check and step progression from a single `storage:reconcile` KV read.
 - It runs with reserve `TAIL` (3).
 
-**Output:** the totals are stored as `details_json` on a `cron_runs` row with `outcome = done`, and every object is written as a `storage_inventory` row ending in a `complete` marker.
+**Output:** the totals are stored as `details_json` on a `cron_runs` row with `outcome = done` (its `objects` counts files), and the listing is written as `storage_inventory` rows ending in a `complete` marker.
 
 **How usage reads it** (`fetchCloudStorageInventory`, `frontend/lib/cloud-engine/usage/summary.ts`)
 - Live objects come from the newest complete snapshot. A newer snapshot still listing doesn't invalidate it.
@@ -84,7 +89,7 @@ Admin only (`authorize_admin` in `Shell::route`, then `admin_route`, `shell.rs`)
 - `by_kind` keys come from FOS keys. The state keeps at most `MAX_RECONCILE_KINDS` (32) of them and folds further folders into `other`. The whole map is rewritten into the KV state on every step.
 
 **Where the snapshot lives**
-- Completed snapshots persist as `storage_inventory` ops-log rows (per object, closed by the `complete` marker), which `fetchCloudStorageInventory` reads with `latestCompleteSnapshotOnly`, and as totals in `cron_runs` (`cron_kind = storage_reconcile`). Both keep their history under the ops-log retention window (30 days by default).
+- Completed snapshots persist as `storage_inventory` ops-log rows (per object or per summed day, closed by the `complete` marker), which `fetchCloudStorageInventory` reads with `latestCompleteSnapshotOnly`, and as totals in `cron_runs` (`cron_kind = storage_reconcile`). Both keep their history under the ops-log retention window (30 days by default).
 
 **Web summary**
 - `reconcileSnapshot` scans the `done` and `partial` `storage_reconcile` runs, newest first, for the first whose `details_json` carries non-empty `datasets`, so an in-progress reconcile never hides the previous completed snapshot. With none, it returns the newest run with empty `datasets`.
@@ -103,7 +108,7 @@ Admin only (`authorize_admin` in `Shell::route`, then `admin_route`, `shell.rs`)
 ## Tests
 
 - `compute/cloud/tests/ingest/sweep_and_api.rs`: `storage_reconcile_does_nothing_until_requested`, `storage_reconcile_sums_bytes_and_objects_per_dataset_across_resumed_steps`, `storage_reconcile_sizes_pages_by_the_rows_actual_bytes`, `sweep_and_reconcile_endpoints_run_on_demand_and_are_audited`, `retention_loops_stop_at_the_wall_and_resume`.
-- `compute/cloud/tests/retention_state.rs`: `storage_reconcile_stops_listing_once_its_vcpu_share_is_spent`.
+- `compute/cloud/tests/retention_state.rs`: `storage_reconcile_stops_listing_once_its_vcpu_share_is_spent`, `storage_reconcile_sums_index_folders_into_one_row_per_day`, `storage_reconcile_keeps_index_folder_totals_across_executions`.
 - Web: `frontend/lib/cloud-engine/usage/summary.test.ts`.
 
 ## Notes
@@ -112,7 +117,7 @@ Admin only (`authorize_admin` in `Shell::route`, then `admin_route`, `shell.rs`)
 
 ## Code
 
-- `compute/cloud/src/ingest/retention.rs`: `RECONCILE_KEY`, `RECONCILE_INTERVAL_S`, `MAX_RECONCILE_KINDS`, `RECONCILE_VCPU_STOP_MS`, `RECONCILE_LIST`, `ReconcileState`, `request_storage_reconcile`, `request_scheduled_reconcile`, `storage_reconcile_step`.
+- `compute/cloud/src/ingest/retention.rs`: `RECONCILE_KEY`, `RECONCILE_INTERVAL_S`, `MAX_RECONCILE_KINDS`, `RECONCILE_VCPU_STOP_MS`, `RECONCILE_LIST`, `summed_by_day`, `ReconcileState`, `request_storage_reconcile`, `request_scheduled_reconcile`, `storage_reconcile_step`.
 - `compute/cloud/src/admin/logs.rs`: `reconcile` (endpoint), `status`, `RECONCILE_CALLS`, `reconcile_stage`.
 - `frontend/lib/cloud-engine/usage/summary.ts`: `fetchCloudStorageInventory`, `INVENTORY_STALE_MS`, `reconcileSnapshot`.
 - `frontend/lib/cloud-engine/usage/storageImpact.ts`: `liveSinceSnapshot`.
