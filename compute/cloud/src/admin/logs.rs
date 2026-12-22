@@ -1456,7 +1456,7 @@ fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool
     let now = runtime.now();
     let watermark = runtime.admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM));
     let mut verified = watermark.is_ok();
-    let rum_watermark_gen = watermark.ok().flatten().map(|r| r.generation);
+    let rum_watermark = watermark.ok().flatten();
     let mut due = Vec::new();
     let mut min_next_check: Option<u64> = None;
     for table in compaction::RUM_TABLES {
@@ -1466,7 +1466,8 @@ fn rum_compact_due<R: Runtime>(store: &Store<'_, R>) -> (Vec<&'static str>, bool
             continue;
         };
         let state = record.as_ref().map(|r| &r.value);
-        if compaction::rum_due(state, rum_watermark_gen.as_deref(), now) {
+        let marker = compaction::rum_table_marker(table, rum_watermark.as_ref());
+        if compaction::rum_due(state, marker.as_deref(), now) {
             due.push(table);
         } else {
             // rum_due schedules work, not lease or pending-state confirmation.

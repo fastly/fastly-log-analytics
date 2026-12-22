@@ -542,6 +542,7 @@ pub(crate) fn watermark_value(
         RUM_RECENT_DONE_FIELD,
         RUM_RECENT_OVERFLOW_FIELD,
         RUM_RECENT_FLOOR_FIELD,
+        compaction::RUM_TABLE_SEQS_FIELD,
     ] {
         if let Some(saved) = prev.map(|v| &v[field]).filter(|v| !v.is_null()) {
             value[field] = saved.clone();

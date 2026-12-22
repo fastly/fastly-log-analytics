@@ -2538,9 +2538,14 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
         let at_end = next == group.len();
         let mut output_too_large = false;
+        let put_need = if matches!(self.dataset, Dataset::Rum(_)) {
+            2
+        } else {
+            4
+        };
         if at_end
             && stop.is_none()
-            && self.remaining() >= self.tail + 2
+            && self.remaining() >= self.tail + put_need
             && writer.flushed == 0
             && writer.buffer.len() < PART_BYTES
         {
@@ -2568,6 +2573,11 @@ impl<R: Runtime> Run<'_, '_, R> {
                     copying: None,
                 };
                 self.completed_job(&job, pending);
+                if !matches!(self.dataset, Dataset::Rum(_)) {
+                    // Persist `job` before `commit_watermark` so a post-publish state write
+                    // crash recovers `queue[0].at` from `catalog.last_compaction`.
+                    self.save()?;
+                }
                 self.write_bloom_sidecar(&key, job.metadata.as_ref(), bloom_hashes);
                 return Ok(Outcome::Consumed(group.len()));
             }
@@ -3717,15 +3727,8 @@ mod tests {
             started: std::time::Instant::now(),
             vcpu_start: 0,
         };
-        let report = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(
             rt.kv.borrow()[WATERMARK_KEY],
@@ -3769,15 +3772,8 @@ mod tests {
             started: std::time::Instant::now(),
             vcpu_start: 0,
         };
-        let report = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let (wm_gen, wm_after) = &rt.kv.borrow()[WATERMARK_KEY];
         assert_eq!(*wm_gen, 2);
