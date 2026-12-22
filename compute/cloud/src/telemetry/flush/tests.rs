@@ -5185,7 +5185,7 @@ fn audit_probe_handles_0_1_2_3_plus_and_error_fallback() {
         assert_eq!(*rt.audit_gets.borrow(), expected_gets, "count={count}");
         assert_eq!(
             rt.inner.cursor().audit_seq,
-            (count > 0).then_some(count - 1),
+            count.checked_sub(1),
             "count={count}"
         );
     }

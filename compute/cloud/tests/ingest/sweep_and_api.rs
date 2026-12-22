@@ -979,7 +979,11 @@ fn storage_reconcile_sums_bytes_and_objects_per_dataset_across_resumed_steps() {
         snapshot["datasets"]["pq_rum"],
         json!({"bytes": 10, "objects": 1})
     );
-    assert_eq!(snapshot["datasets"]["pq_ops"]["objects"], 1);
+    let inv_objects = snapshot["datasets"]["pq_ops"]["by_kind"]["storage_inventory"]["objects"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(inv_objects >= 1, "{snapshot}");
+    assert_eq!(snapshot["datasets"]["pq_ops"]["objects"], 1 + inv_objects);
     assert_eq!(
         snapshot["datasets"]["pq_ops"]["by_kind"]["cron_ticks"]["bytes"],
         10
@@ -1148,24 +1152,23 @@ fn storage_reconcile_sizes_pages_by_the_rows_actual_bytes() {
         report.snapshot.expect("one step lists every object")["datasets"]["raw_request"],
         json!({"bytes": 56_000, "objects": 8000})
     );
+    assert!(fake.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
     let mut published = BTreeSet::new();
-    for (key, (_, value)) in fake.kv.borrow().iter() {
-        if !key.starts_with("logq_") {
+    let mut inv_objects = 0usize;
+    for (key, body) in fake.bucket.borrow().iter() {
+        if !key.starts_with("processed/ops/storage_inventory/") {
             continue;
         }
-        let ndjson = value["ndjson"].as_str().unwrap();
-        assert!(
-            ndjson.len() <= telemetry::OUTBOX_VALUE_CAP,
-            "{}",
-            ndjson.len()
-        );
-        for line in ndjson.lines() {
-            let row: Value = serde_json::from_str(line).unwrap();
+        inv_objects += 1;
+        let rows =
+            telemetry::schema::from_parquet(LogKind::StorageInventory, body.clone()).unwrap();
+        for row in rows {
             if row["complete"] == false {
                 published.insert(row["key"].as_str().unwrap().to_owned());
             }
         }
     }
+    assert!(inv_objects >= 1);
     assert_eq!(published.len(), 8000);
 }
 
@@ -1188,20 +1191,17 @@ fn scheduled_storage_reconcile_uses_one_read_and_two_writes_when_single_step() {
         fake.kv.borrow()["storage:reconcile"].1["completed_at"],
         BASE
     );
-    let outbox: Vec<_> = fake
-        .kv
+    assert!(fake.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
+    let inv_objects: Vec<_> = fake
+        .bucket
         .borrow()
         .iter()
-        .filter(|(key, _)| key.starts_with("logq_"))
-        .map(|(key, (_, value))| (key.clone(), value.clone()))
+        .filter(|(key, _)| key.starts_with("processed/ops/storage_inventory/"))
+        .map(|(key, body)| (key.clone(), body.clone()))
         .collect();
-    assert_eq!(outbox.len(), 1);
-    let rows: Vec<Value> = outbox[0].1["ndjson"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    assert_eq!(inv_objects.len(), 1);
+    let rows = telemetry::schema::from_parquet(LogKind::StorageInventory, inv_objects[0].1.clone())
+        .unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows
         .iter()
@@ -1212,7 +1212,7 @@ fn scheduled_storage_reconcile_uses_one_read_and_two_writes_when_single_step() {
             && row["expected_bytes"] == 10
             && row["completed_at"] == BASE * 1000
     }));
-    // 1 KV GET + 8 LISTs + 1 outbox CAS + 1 state CAS; backend_calls excludes the initial GET.
+    // 1 KV GET + 8 LISTs + 1 inventory PUT + 1 state CAS; backend_calls excludes the initial GET.
     assert_eq!(fake.calls.get(), 11);
     assert_eq!(report.backend_calls, 10);
 }
@@ -1828,7 +1828,15 @@ fn sweep_and_reconcile_endpoints_run_on_demand_and_are_audited() {
         kept["completed_at"].is_u64(),
         "the completed record stays for the hourly schedule"
     );
-    let inv = rows(&fake, LogKind::StorageInventory);
+    let inv: Vec<Value> = fake
+        .bucket
+        .borrow()
+        .iter()
+        .filter(|(key, _)| key.starts_with("processed/ops/storage_inventory/"))
+        .flat_map(|(_, body)| {
+            telemetry::schema::from_parquet(LogKind::StorageInventory, body.clone()).unwrap()
+        })
+        .collect();
     assert_eq!(
         inv.iter().filter(|r| r["complete"] == true).count(),
         1,

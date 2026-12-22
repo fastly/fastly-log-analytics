@@ -2286,7 +2286,9 @@ pub fn log_flush_reserving(
         let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
         let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
         let depth = outbox_page.len() as u64;
-        if !more
+        let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
+        if !due.due
+            && !more
             && depth < MAX_OUTBOX_BATCH as u64
             && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
         {
@@ -2307,7 +2309,6 @@ pub fn log_flush_reserving(
                 settings.flush_max_age_s,
             );
         }
-        let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
         // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
         ((!more).then_some(listed), due, depth)
     };

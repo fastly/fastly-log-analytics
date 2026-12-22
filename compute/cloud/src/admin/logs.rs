@@ -2814,10 +2814,17 @@ mod tests {
         ) -> Result<crate::admin::FosResponse, String> {
             let body = match request.method {
                 "PUT" => {
+                    if self.reject_outbox.get()
+                        && request.key.starts_with("processed/ops/storage_inventory/")
+                    {
+                        return Err("outbox_unavailable".into());
+                    }
                     if request.key.ends_with("meta/cloud_dr_state.json") {
                         *self.mirror.borrow_mut() = serde_json::from_slice(&request.body).unwrap();
                     }
-                    self.objects.borrow_mut().insert(request.key.into(), request.body);
+                    self.objects
+                        .borrow_mut()
+                        .insert(request.key.into(), request.body);
                     String::new()
                 }
                 "GET" if !request.key.is_empty() => {
@@ -3228,29 +3235,28 @@ mod tests {
             retention::storage_reconcile_step(&store, 0),
             Err(retention::StorageReconcileError::Conflict)
         );
-        let outbox = || {
-            rt.kv
+        let inventory_objects = || {
+            rt.objects
                 .borrow()
                 .iter()
-                .filter(|(key, _)| key.starts_with("logq_"))
-                .map(|(key, value)| (key.clone(), value.clone()))
+                .filter(|(key, _)| key.starts_with("processed/ops/storage_inventory/"))
+                .map(|(key, body)| (key.clone(), body.clone()))
                 .collect::<BTreeMap<_, _>>()
         };
-        let first = outbox();
+        let first = inventory_objects();
+        assert!(!first.is_empty());
+        assert!(rt.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
         rt.elapsed.set(14 * 3600);
         let report = retention::storage_reconcile_step(&store, 0)
             .unwrap()
             .unwrap();
-        assert_eq!(outbox(), first);
+        assert_eq!(inventory_objects(), first);
         assert_eq!(report.snapshot.unwrap()["completed_at"], completed);
+        let kind = telemetry::LogKind::StorageInventory;
         let rows: Vec<Value> = first
             .values()
-            .flat_map(|entry| entry["ndjson"].as_str().unwrap().lines())
-            .map(|line| serde_json::from_str(line).unwrap())
+            .flat_map(|bytes| telemetry::schema::from_parquet(kind, bytes.clone()).unwrap())
             .collect();
-        let kind = telemetry::LogKind::StorageInventory;
-        let bytes = telemetry::schema::to_parquet(kind, &rows).unwrap();
-        let rows = telemetry::schema::from_parquet(kind, bytes).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row["timestamp"] == requested * 1000));
         let terminal = rows.iter().find(|row| row["complete"] == true).unwrap();
@@ -3278,16 +3284,15 @@ mod tests {
             report.snapshot.unwrap()["datasets"]["pq_request"]["bytes"],
             17
         );
-        let rows = telemetry::read_live(
-            &rt,
-            "svc",
-            telemetry::LogKind::StorageInventory,
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-        .rows;
+        assert!(rt.kv.borrow().keys().all(|k| !k.starts_with("logq_")));
+        let kind = telemetry::LogKind::StorageInventory;
+        let rows: Vec<Value> = rt
+            .objects
+            .borrow()
+            .iter()
+            .filter(|(key, _)| key.starts_with("processed/ops/storage_inventory/"))
+            .flat_map(|(_, bytes)| telemetry::schema::from_parquet(kind, bytes.clone()).unwrap())
+            .collect();
         assert_eq!(rows.len(), 2);
         assert!(rows
             .iter()

@@ -4600,9 +4600,9 @@ mod tests {
             (1, wm_value),
             "WATERMARK_KEY generation must not bump when compaction_due is already false"
         );
-        // Clean idle scan skips acquiring a lease and skips WATERMARK_KEY CAS.
-        assert_eq!(rt.cas_calls.get(), 1);
-        assert_eq!(rt.compact_state_cas_calls.get(), 1);
+        // Clean idle scan skips acquiring a lease, skips compact_state write, and skips WATERMARK_KEY CAS.
+        assert_eq!(rt.cas_calls.get(), 0);
+        assert_eq!(rt.compact_state_cas_calls.get(), 0);
         assert_eq!(rt.watermark_cas_calls.get(), 0);
         assert!(!rt.saw_compact_lease_write.get());
     }
@@ -4650,8 +4650,8 @@ mod tests {
             wm_after["catalog"]["next_compaction_check"],
             rt.now.get() + REQUEST_MIN_AGE_S
         );
-        assert_eq!(rt.cas_calls.get(), 2);
-        assert_eq!(rt.compact_state_cas_calls.get(), 1);
+        assert_eq!(rt.cas_calls.get(), 1);
+        assert_eq!(rt.compact_state_cas_calls.get(), 0);
         assert_eq!(rt.watermark_cas_calls.get(), 1);
         assert!(!rt.saw_compact_lease_write.get());
     }
@@ -4858,6 +4858,18 @@ mod tests {
         let rt = TestRt::new(1_700_000_000);
         rt.fail_cas_on_call.set(Some(2));
         let svc = test_service();
+        let table = super::super::rum::ERRORS;
+        let root = Dataset::Rum(table).root(&svc);
+        let hour = 1_699_999_200i64 - 4 * 3600;
+        let body = test_parquet_bytes(2);
+        rt.fos.borrow_mut().insert(
+            super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2),
+            body.clone(),
+        );
+        rt.fos.borrow_mut().insert(
+            super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2),
+            body,
+        );
         let store = Store {
             runtime: &rt,
             service: &svc,
@@ -4866,15 +4878,7 @@ mod tests {
             started: std::time::Instant::now(),
             vcpu_start: 0,
         };
-        let report = compact_pass(
-            &store,
-            "ck",
-            64 << 20,
-            0,
-            None,
-            Dataset::Rum(super::super::rum::ERRORS),
-        )
-        .unwrap();
+        let report = compact_pass(&store, "ck", 64 << 20, 0, None, Dataset::Rum(table)).unwrap();
         assert_eq!(rt.cas_calls.get(), 2);
         assert!(report.more_pending);
         assert_eq!(report.stopped.as_deref(), Some("state_lag"));
@@ -4916,6 +4920,18 @@ mod tests {
         rt.cas_error.set("backend_deadline");
         rt.fail_cas_on_call.set(Some(2));
         let svc = test_service();
+        let table = super::super::rum::ERRORS;
+        let root = Dataset::Rum(table).root(&svc);
+        let hour = 1_699_999_200i64 - 4 * 3600;
+        let body = test_parquet_bytes(2);
+        rt.fos.borrow_mut().insert(
+            super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2),
+            body.clone(),
+        );
+        rt.fos.borrow_mut().insert(
+            super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2),
+            body,
+        );
         let store = Store {
             runtime: &rt,
             service: &svc,
@@ -4924,15 +4940,7 @@ mod tests {
             started: std::time::Instant::now(),
             vcpu_start: 0,
         };
-        let report = compact_pass(
-            &store,
-            "ck",
-            64 << 20,
-            0,
-            None,
-            Dataset::Rum(super::super::rum::ERRORS),
-        )
-        .unwrap();
+        let report = compact_pass(&store, "ck", 64 << 20, 0, None, Dataset::Rum(table)).unwrap();
         assert_eq!(rt.cas_calls.get(), 2);
         assert!(report.more_pending);
         assert_eq!(report.stopped.as_deref(), Some("state_lag"));

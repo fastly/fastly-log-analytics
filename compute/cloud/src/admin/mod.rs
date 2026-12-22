@@ -4908,21 +4908,32 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
             "rum_log_period_s": svc.rum.enabled.then_some(svc.rum.log_period),
         })
     });
+    let cached_sched = runtime
+        .on_log_shield()
+        .then(|| schedule::peek(runtime, schedule::SCHED_KEY))
+        .flatten();
     let rum_enabled = active_service.as_ref().is_some_and(|svc| svc.rum.enabled);
     let active_service_id = active_service.map(|svc| svc.service_id);
     let last_ingest_at = active_service_id
         .as_deref()
         .and_then(|sid| ingest_time(&cron_state, sid));
+    let rum_last_run = |rum: &schedule::JobState| {
+        rum.service_id
+            .as_deref()
+            .is_none_or(|sid| Some(sid) == active_service_id.as_deref())
+            .then_some(rum.last_run)
+            .flatten()
+    };
     let last_rum_sync_at = rum_enabled
         .then(|| {
-            cron_state
-                .jobs
-                .rum
-                .service_id
-                .as_deref()
-                .is_none_or(|sid| Some(sid) == active_service_id.as_deref())
-                .then_some(cron_state.jobs.rum.last_run)
-                .flatten()
+            rum_last_run(&cron_state.jobs.rum)
+                .into_iter()
+                .chain(
+                    cached_sched
+                        .as_ref()
+                        .and_then(|sched| rum_last_run(&sched.mirror.jobs.rum)),
+                )
+                .max()
                 .map(rfc3339_from_secs)
         })
         .flatten();
@@ -4938,7 +4949,10 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
     };
     CronAuditSnapshot {
         service_id: active_service_id,
-        last_tick: schedule::last_seen(runtime).or(cron_state.last_tick),
+        last_tick: cached_sched
+            .as_ref()
+            .map(|sched| sched.last_seen)
+            .or(cron_state.last_tick),
         runs: active_runs,
         service_audit,
         last_ingest_at,

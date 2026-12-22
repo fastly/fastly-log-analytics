@@ -2378,7 +2378,7 @@ mod tests {
             Ok(None)
         }
         fn secret(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(Some("secret-value".into()))
+            Ok(Some("secret-value-0123456789abcdef0123".into()))
         }
         fn random(&self) -> Result<[u8; 32], String> {
             Ok([0; 32])
@@ -2820,7 +2820,7 @@ mod tests {
 
         // Legacy TokenCursor format stays accepted.
         let legacy = seal(
-            b"secret-value",
+            b"secret-value-0123456789abcdef0123",
             &json!({"kind": "quarantine", "prefix": "", "token": format!("{}{}", super::super::QUARANTINE_PREFIX, "23")}),
         )
         .unwrap();
@@ -2925,7 +2925,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*rt.inner.kv_list_limits.borrow(), vec![1000]);
-        assert_eq!(rt.inner.kv_gets.borrow().len(), QUARANTINE_GET_LIMIT);
+        let q_gets = rt
+            .inner
+            .kv_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with(super::super::QUARANTINE_PREFIX))
+            .count();
+        assert_eq!(q_gets, QUARANTINE_GET_LIMIT);
         assert_eq!(first.body["complete"], false);
         let next_cursor = first.body["next_cursor"].as_str().unwrap().to_owned();
         let next_confirm = first.body["confirm_token"].as_str().unwrap().to_owned();
@@ -2943,11 +2950,16 @@ mod tests {
             Instant::now(),
         )
         .unwrap();
-        assert_eq!(rt.inner.kv_gets.borrow().len(), QUARANTINE_GET_LIMIT);
-        assert_eq!(
-            rt.inner.kv_gets.borrow()[0],
-            format!("{}10", super::super::QUARANTINE_PREFIX)
-        );
+        let q_keys: Vec<String> = rt
+            .inner
+            .kv_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with(super::super::QUARANTINE_PREFIX))
+            .cloned()
+            .collect();
+        assert_eq!(q_keys.len(), QUARANTINE_GET_LIMIT);
+        assert_eq!(q_keys[0], format!("{}10", super::super::QUARANTINE_PREFIX));
         assert_eq!(second.body["complete"], false);
     }
 }

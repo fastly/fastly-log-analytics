@@ -5634,6 +5634,16 @@ mod tests {
             WATERMARK_KEY.to_owned(),
             (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
         );
+        let seeded = State {
+            next_hour: Some(HOUR),
+            revisited_at: now,
+            hours: BTreeMap::from([(0, "expired".into())]),
+            ..State::default()
+        };
+        rt.inner.kv.borrow_mut().insert(
+            CMCD_STATE_KEY.to_owned(),
+            (1, serde_json::to_value(&seeded).unwrap()),
+        );
         let store = Store {
             runtime: &rt,
             service: &svc,

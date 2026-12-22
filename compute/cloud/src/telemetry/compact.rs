@@ -2178,6 +2178,17 @@ pub(in crate::telemetry) mod tests {
                 fn admin_fos(&self, r: FosRequest<'_>) -> Result<FosResponse, String> {
                     self.inner.admin_fos(r)
                 }
+                fn admin_cdn_get(
+                    &self,
+                    sid: &str,
+                    key: &str,
+                    cdn_key: &str,
+                    max_bytes: usize,
+                    timeout: std::time::Duration,
+                ) -> Result<FosResponse, String> {
+                    self.inner
+                        .admin_cdn_get(sid, key, cdn_key, max_bytes, timeout)
+                }
                 fn core_cache_lookup(
                     &self,
                     k: &str,
@@ -2223,7 +2234,7 @@ pub(in crate::telemetry) mod tests {
 
             let inner2 = OpenDayRt::new(now);
             seed_state_checked_other_kinds(&inner2, day, now);
-            for i in 0..26 {
+            for i in 0..48 {
                 put_api_window(&inner2, day, base_min + i * 2, i as usize);
             }
             let rt2 = QueueCountRt {
@@ -2239,6 +2250,7 @@ pub(in crate::telemetry) mod tests {
                 vcpu_start: 0,
             };
             let rep2 = log_compact(&store2, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep2.errors.is_empty(), "{:?}", rep2.errors);
             assert_eq!(rep2.chunks, 2);
             assert_eq!(rt2.queue_reads.get(), 1);
         }

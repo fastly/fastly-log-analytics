@@ -1427,7 +1427,15 @@ fn a_catalog_bundle_whose_object_is_missing_is_dropped_on_the_next_run() {
     }
     assert_eq!(dangling(&fake), Vec::<String>::new());
     // The dropped hour is rebuilt from its windows.
-    run_catalog(&fake, &svc, now + 60, now + 1800, &mut written);
+    for _ in 0..30 {
+        now += 60;
+        fake.now.set(now);
+        run(&fake, &svc);
+        assert!(dangling(&fake).is_empty());
+        if catalog_head(&fake).hour_bundles.contains_key(&BASE) {
+            break;
+        }
+    }
     assert!(catalog_head(&fake).hour_bundles.contains_key(&BASE));
 }
 

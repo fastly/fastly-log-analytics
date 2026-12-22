@@ -4415,6 +4415,7 @@ mod tests {
                 "key": WM_KEY,
                 "raw_sources": {},
                 "raw_scan": "raw/request/year=2027/month=01/day=15/hour=07/minute=59/a.zst",
+                "raw_scan_stop": "raw/request/year=2027/month=01/day=15/hour=07/minute=59/z.zst",
                 "raw_scan_due": false,
                 "sweep": { "at": NOW - SWEEP_INTERVAL_S },
             }),
