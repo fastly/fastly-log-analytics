@@ -17,7 +17,7 @@ Architecture, subsystem reference, shared helpers, and numbered correctness trap
 
 ## Overview
 
-FastAPI + Next.js dashboard for Fastly Real-Time VCL logs streamed to Fastly Object Storage (FOS). It ingests `.gz`/`.zst` logs via a stateless worker (`python -m backend.high_scale.worker`), checkpoints canonical Archive Parquet to FOS, publishes verified batches into ClickHouse, and serves per-service analytics, alerts, NGWAF bot detection, custom log fields, edge session scoring, RUM, and live-share analyst access. Scales from a 1-worker laptop Compose setup (~2–4 GiB RAM: `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) to 19,500 requests per second on Kubernetes.
+FastAPI + Next.js dashboard for Fastly Real-Time VCL logs streamed to Fastly Object Storage (FOS). It ingests `.gz`/`.zst` logs via a stateless worker (`python -m backend.high_scale.worker`), checkpoints canonical Archive Parquet to FOS, publishes verified batches into ClickHouse, and serves per-service analytics, alerts, NGWAF bot detection, custom log fields, edge session scoring, RUM, and live-share analyst access. Scales from a 1-worker laptop Compose setup (~2–4 GiB RAM: `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) to 11,000 requests per second on Kubernetes.
 
 **Stack:** FastAPI + ClickHouse + PostgreSQL 16 + APScheduler + boto3 (`uv`, `ruff`, `mypy`, `pytest`) | Next.js 16 + React 19 + TanStack Query v5 + Zustand + shadcn/ui + openapi-fetch (`vitest`, `playwright`) | Rust Fastly Compute (`compute/cloud/`, `compute/scorer/`, `compute/common/`).
 

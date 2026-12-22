@@ -19,7 +19,7 @@ Architectural decisions are recorded under [`docs/adr/`](adr/) — see the [ADR 
 | **Ingest Pipeline** | Coordinator on `fla` dispatches shard workers on `fla-worker` (`/_internal/ingest`) to convert raw `.zst`/`.gz` logs into Parquet windows + v3 summaries; `/_internal/stage` folds hour/day bundles, compacts, and sweeps retention | Stateless Python workers (`python -m backend.high_scale.worker`) with PostgreSQL fenced cursors: Arrow decode → FOS Archive Parquet → ClickHouse `pending` → `visible` atomic publication gate |
 | **Scheduler / Heartbeat** | Autonomous VCL health checks (`fla_clock` → `/_tick` every **120 s** / POP, `2×` shortest log period clamped `1–120 s`; `fla_flush` → `/_flush` every **240 s** / POP), shield-cached with Compute sleep TTL (up to 60 s idle, up to 5 s while a lease is held); ingest cadence follows service `log_period` (≥ 60 s) with immediate self-continuation on backlog | In-process **APScheduler** jobs (`log_discovery`, `metadata_cleanup`, `ledger_sweep`, `gap_heal`, etc.) alongside continuous worker polling and archive-expiration loops |
 | **Auth & Sharing** | WebAuthn passkeys for both admins and invited analysts (`analyst` / `analyst_masked` one-time registration links), signed HMAC CDN cookies (`__Host-fla_cdn`) for edge-verified Parquet & admin-shell caching | Admin gateway / local auth, live direct-mode HTTPS `public_endpoint` sharing with passcode or OAuth/OIDC invites, `RemoteAccessMiddleware` isolation, IP allowlists & PII masking |
-| **Requests per second** | Up to 240, for one service per install | Up to 19,500, with 12 ingest workers and one ClickHouse pod |
+| **Requests per second** | Up to 240, for one service per install | Up to 11,000, with 12 ingest workers and one ClickHouse pod |
 
 Fastly Object Storage decouples delivery from processing, so a log can be stored a little before the dashboard can query it. The [capacity runbook](runbooks/high-scale-capacity-and-recovery.md#rated-capacity) has the hardware behind the High-Scale number.
 
@@ -111,7 +111,7 @@ separately.
 
 ## 1. High-Scale edition architecture (Kubernetes / Docker)
 
-The High-Scale edition uses a unified ClickHouse + PostgreSQL 16 + FOS Archive architecture across every container topology — from a 1-worker laptop Docker Compose setup (~2–4 GiB RAM with `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) up to multi-node Kubernetes clusters. With 12 ingest workers and one ClickHouse pod it handles up to 19,500 requests per second.
+The High-Scale edition uses a unified ClickHouse + PostgreSQL 16 + FOS Archive architecture across every container topology — from a 1-worker laptop Docker Compose setup (~2–4 GiB RAM with `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) up to multi-node Kubernetes clusters. With 12 ingest workers and one ClickHouse pod it handles up to 11,000 requests per second.
 
 | Layer | Location / Connection | Purpose |
 |---|---|---|

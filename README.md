@@ -57,7 +57,7 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
 |---|---|---|---|---|
 | **Cloud edition** | **Up to 240**, for one service per install | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
 | **Single-Host Docker Compose** | Not rated yet | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
-| **Multi-Pod Kubernetes (Helm)** | **Up to 19,500**, on [this hardware](docs/runbooks/high-scale-capacity-and-recovery.md#rated-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
+| **Multi-Pod Kubernetes (Helm)** | **Up to 11,000**, on [this hardware](docs/runbooks/high-scale-capacity-and-recovery.md#rated-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
 
 These are requests to your Fastly service. With shielding, a request that also reaches your shield counts twice, unless you log at the edge only. Leave room for spikes, and try your own traffic before you plan around the top of the range.
 
@@ -79,7 +79,6 @@ ClickHouse keeps compressed data on disk for fast queries, Fastly Object Storage
 | 2,000 | 173M | 69 GB | 480 GB | 150 GB |
 | 5,000 | 432M | 170 GB | 1.2 TB | 370 GB |
 | 10,000 | 864M | 350 GB | 2.4 TB | 730 GB |
-| 19,500 | 1.7B | 670 GB | 4.7 TB | 1.4 TB |
 
 Allow ~20% headroom on the ClickHouse data volume for background MergeTree merges. Put the ClickHouse data volume on its own disk where possible so large merges cannot starve PostgreSQL or the OS.
 

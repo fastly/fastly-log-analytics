@@ -37,7 +37,7 @@ _spec.loader.exec_module(awv)
 def test_capacity_and_recovery_contract_is_explicit() -> None:
     text = " ".join((_REPO_ROOT / "docs/runbooks/high-scale-capacity-and-recovery.md").read_text().split())
     for needle in (
-        "19,500 requests per second",
+        "11,000 requests per second",
         "never silently samples or discards events",
         "15 minutes",
         "FOS is the durable source of truth",
