@@ -145,47 +145,121 @@ struct State {
     current: Option<Reference>,
     offset: usize,
     summary_offset: usize,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     retired: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     seen: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     summaries_seen: BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     visited_blocks: BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hour_bundles: BTreeMap<i64, Reference>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_bundles: BTreeMap<i64, Reference>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     day_bundles: BTreeMap<i64, Reference>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     day_hours: BTreeMap<i64, Reference>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     covered_windows: BTreeSet<String>,
     #[serde(default)]
     summary_ready: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     summary_counts: BTreeMap<i64, u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     day_bundle: Option<Reference>,
     #[serde(default)]
     day_bundle_ready: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     summary_bounds: Option<(i64, i64)>,
     /// A fork after the first of its day, whose day bundle an earlier fork lists.
     #[serde(default)]
     day_bundle_listed: bool,
     /// Closed hours already verified clean at this head generation (skipped on entry).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     skip_hours: BTreeMap<i64, u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     current_day: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     day_compacts: Vec<Output>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     day_compact_committed_at: BTreeMap<String, String>,
     #[serde(default)]
     day_compact_offset: usize,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     empty_raw_hours: BTreeSet<i64>,
+}
+
+fn trim_compact_metadata(file: &mut Output) {
+    if !is_day_compact(&file.key) {
+        file.metadata = None;
+        return;
+    }
+    if let Some(meta) = file.metadata.as_mut() {
+        for group in &mut meta.row_groups {
+            group
+                .columns
+                .retain(|c| matches!(c.name.as_str(), "ts_ms" | "timestamp"));
+        }
+        meta.row_groups.retain(|g| !g.columns.is_empty());
+        if meta.row_groups.is_empty() {
+            file.metadata = None;
+        }
+    }
+}
+
+fn compact_state_for_cursor(state: &mut State) {
+    if state.day_compact_offset > 0 {
+        let drain = state.day_compact_offset.min(state.day_compacts.len());
+        state.day_compacts.drain(..drain);
+        state.day_compact_offset = 0;
+    }
+    for file in &mut state.day_compacts {
+        trim_compact_metadata(file);
+    }
+    if !state.day_compact_committed_at.is_empty() {
+        state
+            .day_compact_committed_at
+            .retain(|k, _| state.day_compacts.iter().any(|f| &f.key == k));
+    }
+    if state.day > 0 {
+        let drain = state.day.min(state.days.len());
+        state.days.drain(..drain);
+        state.day = 0;
+    }
+    if state.hour > 0 {
+        let drain = state.hour.min(state.hours.len());
+        state.hours.drain(..drain);
+        state.hour = 0;
+    }
+    if state.hours.is_empty() && !state.day_bundle_due() {
+        state.day_hours.clear();
+        state.summary_counts.clear();
+        state.empty_raw_hours.clear();
+    } else if let Some((cur_h, _)) = state.hours.first() {
+        let cur_h = *cur_h;
+        state.summary_counts.retain(|h, _| *h >= cur_h);
+        state.empty_raw_hours.retain(|h| *h >= cur_h);
+    }
+    let keep_from = match (state.hours.first(), state.days.first()) {
+        (Some((h, _)), Some((d, _))) => Some((*h).min(*d)),
+        (Some((h, _)), None) => Some(*h),
+        (None, Some((d, _))) => Some(*d),
+        (None, None) => None,
+    };
+    if let Some(from) = keep_from {
+        let keep_day = day_start(from);
+        state.hour_bundles.retain(|h, _| *h >= from);
+        state.open_bundles.retain(|h, _| *h >= from);
+        state.day_bundles.retain(|d, _| *d >= keep_day);
+        state.skip_hours.retain(|h, _| *h >= from);
+    } else {
+        state.hour_bundles.clear();
+        state.open_bundles.clear();
+        state.day_bundles.clear();
+        state.skip_hours.clear();
+    }
 }
 
 impl State {
@@ -737,6 +811,10 @@ fn enter_day(
                         spans.iter().any(|&(lo, hi)| hi >= from_ms && lo < to_ms)
                     })
             })
+            .map(|mut file| {
+                trim_compact_metadata(&mut file);
+                file
+            })
             .collect()
     } else {
         Vec::new()
@@ -1045,6 +1123,7 @@ fn walk<R: Runtime>(
     let next = if complete {
         None
     } else {
+        compact_state_for_cursor(&mut state);
         let body = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
         if body.len() > STATE_LIMIT {
             return Err("catalog_cursor_admission".into());
@@ -1359,8 +1438,9 @@ fn forked_page_with_mode<R: Runtime>(
     let tokens = match mode {
         CursorMode::Ephemeral => {
             let mut out = Vec::with_capacity(shards.len());
-            for shard in &shards {
-                let body = serde_json::to_vec(shard).map_err(|e| e.to_string())?;
+            for mut shard in shards {
+                compact_state_for_cursor(&mut shard);
+                let body = serde_json::to_vec(&shard).map_err(|e| e.to_string())?;
                 if body.len() > STATE_LIMIT {
                     return Err("catalog_cursor_admission".into());
                 }
@@ -1369,6 +1449,9 @@ fn forked_page_with_mode<R: Runtime>(
             out
         }
         CursorMode::Fos => {
+            for shard in &mut shards {
+                compact_state_for_cursor(shard);
+            }
             let body = serde_json::to_vec(&shards).map_err(|e| e.to_string())?;
             if body.len() > STATE_LIMIT {
                 return Err("catalog_cursor_admission".into());
@@ -3941,5 +4024,160 @@ mod tests {
         assert!(tokens.len() > 1);
         assert!(tokens.iter().all(|t| t.starts_with(CURSOR_INLINE_PREFIX)));
         assert_eq!(rt.fos_puts.get(), 0);
+    }
+
+    #[test]
+    fn compact_state_for_cursor_strips_unused_metadata_and_prunes_passed_work() {
+        use crate::ingest::file_metadata::{Column, Metadata, RowGroup};
+        let day0 = 1_799_971_200i64;
+        let day1 = day0 + 86_400;
+        let h0 = day0;
+        let h1 = day0 + 3600;
+        let mut columns = vec![Column {
+            name: "ts_ms".into(),
+            physical_type: "INT64".into(),
+            offset: 0,
+            length: 1,
+            nulls: Some(0),
+            min: Some(hex::encode((h1 * 1000).to_le_bytes())),
+            max: Some(hex::encode(((h1 + 60) * 1000).to_le_bytes())),
+        }];
+        for i in 0..50 {
+            columns.push(Column {
+                name: format!("extra_col_{i}"),
+                physical_type: "BYTE_ARRAY".into(),
+                offset: 0,
+                length: 1,
+                nulls: Some(0),
+                min: Some("aa".repeat(40)),
+                max: Some("bb".repeat(40)),
+            });
+        }
+        let mk_compact = |key: &str| Output {
+            key: key.to_owned(),
+            rows: 10,
+            bytes: 100,
+            md5: "md5".into(),
+            metadata: Some(Metadata {
+                columns_complete: true,
+                row_groups: vec![RowGroup {
+                    rows: 10,
+                    columns: columns.clone(),
+                }],
+            }),
+        };
+        let emitted_key =
+            "processed/request/year=2027/month=01/day=15/compact=1-2-c1-n10-h.parquet";
+        let kept_key = "processed/request/year=2027/month=01/day=15/compact=3-4-c1-n10-h.parquet";
+        let mut state = State {
+            version: VERSION,
+            service: "svc".into(),
+            from: h0,
+            to: day1 + 3600,
+            days: vec![(day0, "d0".into()), (day1, "d1".into())],
+            day: 1,
+            hours: vec![
+                (
+                    h0,
+                    Reference {
+                        key: "k0".into(),
+                        generation: 1,
+                    },
+                ),
+                (
+                    h1,
+                    Reference {
+                        key: "k1".into(),
+                        generation: 1,
+                    },
+                ),
+            ],
+            hour: 1,
+            hour_bundles: BTreeMap::from([
+                (
+                    h0,
+                    Reference {
+                        key: "hb0".into(),
+                        generation: 1,
+                    },
+                ),
+                (
+                    h1,
+                    Reference {
+                        key: "hb1".into(),
+                        generation: 1,
+                    },
+                ),
+            ]),
+            open_bundles: BTreeMap::from([
+                (
+                    h0,
+                    Reference {
+                        key: "ob0".into(),
+                        generation: 1,
+                    },
+                ),
+                (
+                    h1,
+                    Reference {
+                        key: "ob1".into(),
+                        generation: 1,
+                    },
+                ),
+            ]),
+            day_bundles: BTreeMap::from([
+                (
+                    day0,
+                    Reference {
+                        key: "db0".into(),
+                        generation: 1,
+                    },
+                ),
+                (
+                    day1,
+                    Reference {
+                        key: "db1".into(),
+                        generation: 1,
+                    },
+                ),
+            ]),
+            summary_counts: BTreeMap::from([(h0, 1), (h1, 2)]),
+            skip_hours: BTreeMap::from([(h0, 1), (h1, 1)]),
+            empty_raw_hours: BTreeSet::from([h0, h1]),
+            day_compacts: vec![mk_compact(emitted_key), mk_compact(kept_key)],
+            day_compact_committed_at: BTreeMap::from([
+                (emitted_key.into(), "t0".into()),
+                (kept_key.into(), "t1".into()),
+            ]),
+            day_compact_offset: 1,
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&state).unwrap().len();
+        let spans_before = day_compact_row_group_spans_ms(&state.day_compacts[1]);
+        compact_state_for_cursor(&mut state);
+        let after = serde_json::to_vec(&state).unwrap().len();
+        assert!(
+            after * 5 < before,
+            "expected >80% shrink: {before} -> {after}"
+        );
+        assert_eq!(state.day_compacts.len(), 1);
+        assert_eq!(state.day_compact_offset, 0);
+        assert_eq!(
+            day_compact_row_group_spans_ms(&state.day_compacts[0]),
+            spans_before
+        );
+        assert_eq!(state.day_compact_committed_at.len(), 1);
+        assert!(state.day_compact_committed_at.contains_key(kept_key));
+        assert_eq!(state.days, vec![(day1, "d1".into())]);
+        assert_eq!(state.day, 0);
+        assert_eq!(state.hours.len(), 1);
+        assert_eq!(state.hours[0].0, h1);
+        assert_eq!(state.hour, 0);
+        assert!(!state.hour_bundles.contains_key(&h0) && state.hour_bundles.contains_key(&h1));
+        assert!(!state.open_bundles.contains_key(&h0) && state.open_bundles.contains_key(&h1));
+        assert!(state.day_bundles.contains_key(&day0) && state.day_bundles.contains_key(&day1));
+        assert!(!state.summary_counts.contains_key(&h0) && state.summary_counts.contains_key(&h1));
+        assert!(!state.skip_hours.contains_key(&h0) && state.skip_hours.contains_key(&h1));
+        assert!(!state.empty_raw_hours.contains(&h0) && state.empty_raw_hours.contains(&h1));
     }
 }

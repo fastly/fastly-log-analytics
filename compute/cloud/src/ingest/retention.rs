@@ -710,7 +710,24 @@ pub fn datasets(
         ),
         ledger_days,
     ));
+    // Ephemeral catalog discovery cursors expire after `SNAPSHOT_SECONDS` (600 s); a 1-day
+    // cutoff keeps a 144x margin while stopping unbounded `processed/_catalog/` growth.
+    for (name, tag) in [
+        ("catalog_cursor", "cursor-"),
+        ("catalog_forks", "forks-"),
+        ("catalog_delta", "delta-"),
+    ] {
+        out.push((
+            name.to_owned(),
+            format!("{scope}processed/_catalog/{tag}"),
+            1,
+        ));
+    }
     out
+}
+
+fn is_catalog_cursor_dataset(name: &str) -> bool {
+    matches!(name, "catalog_cursor" | "catalog_forks" | "catalog_delta")
 }
 
 /// End of the folder a key lives in, or `None` if the key is not under a `year=/month=/day=`
@@ -882,6 +899,13 @@ pub fn retention_sweep_from_state<R: Runtime>(
             first_unfinished.get_or_insert(index);
             break;
         }
+        // Keep room to persist dirty state (and re-read its generation if `mark_purge` lost it)
+        // before starting another dataset.
+        if state_dirty && !room(3 + u32::from(state_gen_lost)) {
+            report.more_pending = true;
+            first_unfinished.get_or_insert(index);
+            break;
+        }
         let now = runtime.now() as i64;
         let cutoff_ts = (now - days as i64 * DAY_S).div_euclid(3600) * 3600;
         let wanted = format!("{name}@{}", day_name(cutoff_ts));
@@ -922,6 +946,7 @@ pub fn retention_sweep_from_state<R: Runtime>(
             }
             Ok(())
         };
+        let cursor_dataset = is_catalog_cursor_dataset(&name);
         let (finished, save) = sweep_target(
             store,
             &Target {
@@ -929,10 +954,10 @@ pub fn retention_sweep_from_state<R: Runtime>(
                 prefix: &prefix,
                 cutoff: None,
                 days,
-                purge: Some(&marked),
+                purge: (!cursor_dataset).then_some(&marked),
             },
             stored_dataset.as_ref(),
-            Some(&mut mark_purge),
+            (!cursor_dataset).then_some(&mut mark_purge as &mut MarkPurgeFn<'_>),
             settings,
             &room,
             &mut report,
@@ -1263,7 +1288,20 @@ fn sweep_target<R: Runtime>(
         let mut expired = Vec::new();
         let mut expired_sizes = Vec::new();
         let mut reached_live = false;
+        let cursor_dataset = is_catalog_cursor_dataset(name);
         for object in &page.objects {
+            if cursor_dataset {
+                match mtime(object) {
+                    Some(at) if (at as i64) <= state.cutoff_ts => {
+                        expired.push(object.key.clone());
+                        expired_sizes.push(object.size);
+                        report.bytes += object.size;
+                    }
+                    Some(_) => reached_live = true,
+                    None => {}
+                }
+                continue;
+            }
             match folder_end(&object.key, prefix) {
                 Some(end) if end <= state.cutoff_ts => {
                     expired.push(object.key.clone());
@@ -1279,6 +1317,7 @@ fn sweep_target<R: Runtime>(
         state.cursor = next_cursor;
         state.done = page.next_token.is_none()
             || (reached_live
+                && !cursor_dataset
                 && !prefix.contains("/summary_bundle/")
                 && !prefix.ends_with("processed/bloom/rum/")
                 && !prefix.ends_with("processed/rum/"));
@@ -2388,5 +2427,205 @@ mod tests {
             ("pq_request", 130)
         );
         assert_eq!(by_key["processed/bloom/*/2027-01-15"], ("pq_request", 12));
+    }
+
+    #[test]
+    fn sweep_deletes_only_expired_catalog_cursors_without_edge_purge() {
+        use crate::{
+            admin::{FosRequest, FosResponse, Record},
+            ingest::storage::Store,
+            setup::SetupStores,
+            shell::Runtime,
+        };
+        use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+
+        struct SweepRt {
+            now: u64,
+            objects: RefCell<Vec<(String, u64, Option<String>)>>,
+            kv: RefCell<BTreeMap<String, Record>>,
+            deleted: RefCell<Vec<String>>,
+        }
+        impl SetupStores for SweepRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for SweepRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([1; 32])
+            }
+            fn now(&self) -> u64 {
+                self.now
+            }
+            fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != expected {
+                    return Ok(false);
+                }
+                let next_gen = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    + 1;
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next_gen.to_string(),
+                        value: value.clone(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                if request.method == "POST" && request.query.contains("delete") {
+                    let body = String::from_utf8_lossy(&request.body);
+                    let mut keys = Vec::new();
+                    for chunk in body.split("<Key>").skip(1) {
+                        if let Some((k, _)) = chunk.split_once("</Key>") {
+                            keys.push(k.to_owned());
+                        }
+                    }
+                    self.objects
+                        .borrow_mut()
+                        .retain(|(k, _, _)| !keys.contains(k));
+                    let mut xml = String::from("<DeleteResult>");
+                    for k in &keys {
+                        self.deleted.borrow_mut().push(k.clone());
+                        xml.push_str(&format!("<Deleted><Key>{k}</Key></Deleted>"));
+                    }
+                    xml.push_str("</DeleteResult>");
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: xml.into_bytes(),
+                        retry_after: None,
+                        cdn_cache: None,
+                    });
+                }
+                let mut prefix = String::new();
+                for (k, v) in url::form_urlencoded::parse(request.query.as_bytes()) {
+                    if k == "prefix" {
+                        prefix = v.into_owned();
+                    }
+                }
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                for (key, size, lm) in self.objects.borrow().iter() {
+                    if key.starts_with(&prefix) {
+                        let lm_tag = lm
+                            .as_deref()
+                            .map(|t| format!("<LastModified>{t}</LastModified>"))
+                            .unwrap_or_default();
+                        xml.push_str(&format!(
+                            "<Contents><Key>{key}</Key><Size>{size}</Size>{lm_tag}</Contents>"
+                        ));
+                    }
+                }
+                xml.push_str("</ListBucketResult>");
+                Ok(FosResponse {
+                    status: 200,
+                    body: xml.into_bytes(),
+                    retry_after: None,
+                    cdn_cache: None,
+                })
+            }
+        }
+
+        let now = 1_800_000_000u64;
+        let old = super::super::rfc3339((now - 2 * 86_400) as i64);
+        let fresh = super::super::rfc3339((now - 3600) as i64);
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "").unwrap();
+        let rt = SweepRt {
+            now,
+            objects: RefCell::new(vec![
+                (
+                    "processed/_catalog/cursor-000fresh.json".into(),
+                    10,
+                    Some(fresh),
+                ),
+                ("processed/_catalog/cursor-111missing.json".into(), 10, None),
+                (
+                    "processed/_catalog/cursor-222old.json".into(),
+                    10,
+                    Some(old.clone()),
+                ),
+                (
+                    "processed/_catalog/forks-old.json".into(),
+                    20,
+                    Some(old.clone()),
+                ),
+                (
+                    "processed/_catalog/delta-old.json".into(),
+                    30,
+                    Some(old.clone()),
+                ),
+                (
+                    "processed/_catalog/manifest-keep.json".into(),
+                    40,
+                    Some(old),
+                ),
+            ]),
+            kv: RefCell::new(BTreeMap::new()),
+            deleted: RefCell::new(Vec::new()),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        for name in ["catalog_cursor", "catalog_forks", "catalog_delta"] {
+            let report =
+                super::retention_sweep(&store, &Default::default(), 0, Some(name)).unwrap();
+            assert!(!report.more_pending, "{name}: {report:?}");
+        }
+        let mut deleted = rt.deleted.borrow().clone();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec![
+                "processed/_catalog/cursor-222old.json",
+                "processed/_catalog/delta-old.json",
+                "processed/_catalog/forks-old.json",
+            ]
+        );
+        let state = &rt.kv.borrow()[super::STATE_KEY].value;
+        assert!(state.get("purge_pending").is_none() || state["purge_pending"].is_null());
     }
 }
