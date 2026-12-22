@@ -63554,7 +63554,14 @@
             "title": "Time"
           },
           "miss_count": {
-            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Miss Count"
           },
           "value": {
@@ -63583,8 +63590,7 @@
         "additionalProperties": true,
         "type": "object",
         "required": [
-          "time",
-          "miss_count"
+          "time"
         ],
         "title": "OriginTimeseriesPoint"
       },

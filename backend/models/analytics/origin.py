@@ -63,7 +63,8 @@ class OriginIpHealthRow(_OriginLatencyTailMixin):
 
 class OriginTimeseriesPoint(WireSafeModel):
     time: str
-    miss_count: int
+    # Null for buckets of a Cloud summary written before it counted misses.
+    miss_count: int | None = None
     value: float | None = None
     edge: bool | None = None
 

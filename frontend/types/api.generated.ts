@@ -12233,7 +12233,7 @@ export interface components {
             /** Time */
             time: string;
             /** Miss Count */
-            miss_count: number;
+            miss_count?: number | null;
             /** Value */
             value?: number | null;
             /** Edge */
