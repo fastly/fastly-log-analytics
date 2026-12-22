@@ -23,7 +23,7 @@ from backend.core.metadata.pg_pool import (
     get_con_readonly as open_readonly,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
-from backend.utils.date_utils import ensure_utc, iso_z, iso_z_now, parse_hour_key, parse_iso_utc
+from backend.utils.date_utils import iso_z, iso_z_now, parse_hour_key, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -112,15 +112,6 @@ _SCHEMA = [
     )""",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_sections_page ON telemetry_sections (page_load_id)",
     "CREATE INDEX IF NOT EXISTS idx_telemetry_sections_ts ON telemetry_sections (timestamp)",
-    # Bytes the cloud copy deleted from FOS (compaction, retention). FOS bills a deleted object for 30
-    # days, so the Usage page needs them; rows older than the billing window are pruned on insert.
-    """CREATE TABLE IF NOT EXISTS cloud_copy_deletions (
-        service_id TEXT NOT NULL,
-        deleted_at TEXT NOT NULL,
-        bytes BIGINT NOT NULL DEFAULT 0,
-        objects INTEGER NOT NULL DEFAULT 0
-    )""",
-    "CREATE INDEX IF NOT EXISTS idx_cloud_copy_deletions_svc ON cloud_copy_deletions(service_id, deleted_at)",
 ]
 
 
@@ -553,88 +544,10 @@ def purge_usage_log(service_id: str, retention_days: int) -> None:
     _invalidate_usage_agg_cache(service_id)
 
 
-_FOS_MIN_BILLING_DAYS = 30
-
-
-def record_cloud_copy_deletion(service_id: str, deleted_bytes: int, objects: int) -> None:
-    """Remember bytes the cloud copy deleted from FOS; they keep billing for the 30-day minimum."""
-    if objects <= 0:
-        return
-    con = _ul(service_id)
-    now = datetime.now(UTC)
-    con.execute(
-        "INSERT INTO cloud_copy_deletions (service_id, deleted_at, bytes, objects) VALUES (?, ?, ?, ?)",
-        (service_id, iso_z(now), int(deleted_bytes), int(objects)),
-    )
-    con.execute(
-        "DELETE FROM cloud_copy_deletions WHERE service_id = ? AND deleted_at < ?",
-        (service_id, iso_z(now - timedelta(days=_FOS_MIN_BILLING_DAYS + 5))),
-    )
-    con.commit()
-
-
-def cloud_copy_deleted_bytes_in_billing_window(service_id: str) -> int:
-    """Bytes the cloud copy deleted in the last 30 days: deleted, but still billed."""
-    con = _ul(service_id)
-    cutoff = iso_z(datetime.now(UTC) - timedelta(days=_FOS_MIN_BILLING_DAYS))
-    row = con.execute(
-        "SELECT COALESCE(SUM(bytes), 0) FROM cloud_copy_deletions WHERE service_id = ? AND deleted_at >= ?",
-        (service_id, cutoff),
-    ).fetchone()
-    return int(row[0]) if row and row[0] is not None else 0
-
-
-def cloud_copy_deletion_records_in_window(
-    service_id: str,
-    start: datetime,
-    end: datetime,
-    minimum_days: int = _FOS_MIN_BILLING_DAYS,
-) -> list[dict[str, Any]]:
-    """Return conservative minimum-billing intervals for local cloud-copy deletions overlapping [start, end)."""
-    start_utc = ensure_utc(start)
-    end_utc = ensure_utc(end)
-    min_days = max(0, int(minimum_days))
-    min_window_ms = min_days * 86_400_000
-    cutoff = iso_z(start_utc - timedelta(days=min_days))
-    upper = iso_z(end_utc)
-    con = _ul(service_id)
-    rows = con.execute(
-        "SELECT deleted_at, bytes, objects FROM cloud_copy_deletions "
-        "WHERE service_id = ? AND deleted_at >= ? AND deleted_at < ? ORDER BY deleted_at",
-        (service_id, cutoff, upper),
-    ).fetchall()
-    intervals: list[dict[str, Any]] = []
-    for idx, row in enumerate(rows):
-        deleted_at_str = row[0]
-        deleted_bytes = int(row[1] or 0)
-        if deleted_bytes <= 0:
-            continue
-        dt = parse_iso_utc(str(deleted_at_str))
-        if dt is None:
-            continue
-        deleted_ms = int(dt.timestamp() * 1000)
-        intervals.append(
-            {
-                "id": f"high-scale:cloud-copy:{deleted_at_str}:{idx}",
-                "dataset": "cloud_copy",
-                "kind": "minimum_billed",
-                "bytes": deleted_bytes,
-                "created_at": None,
-                "deleted_at": deleted_ms,
-                "billed_from": deleted_ms,
-                "billed_until": deleted_ms + min_window_ms,
-                "complete": False,
-                "provenance": "high-scale:cloud_copy_deletions",
-            }
-        )
-    return intervals
-
-
 def clear_usage_log(service_id: str) -> None:
     con = _ul(service_id)
     con.execute("DELETE FROM usage_log WHERE service_id = ?", (service_id,))
     con.execute("DELETE FROM usage_log_hourly_summary WHERE service_id = ?", (service_id,))
-    con.execute("DELETE FROM cloud_copy_deletions WHERE service_id = ?", (service_id,))
     con.commit()
     _invalidate_usage_agg_cache(service_id)
 

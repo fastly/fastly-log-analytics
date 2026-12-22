@@ -160,9 +160,9 @@ def test_storage_billing_summary_uses_bounded_union_all_branches():
     assert "archive_expired_at > %s" in arc_sql
 
 
-def test_usage_current_storage_groups_metadata_reads_on_one_thread_and_releases_connection(monkeypatch):
+def test_usage_current_storage_reads_metadata_off_thread_and_releases_connection(monkeypatch):
     from backend import config as svcconfig
-    from backend.core.metadata import fos_usage, pg_pool, usage_log
+    from backend.core.metadata import pg_pool
     from backend.high_scale import postgres_control
     from backend.routers import usage
 
@@ -191,14 +191,6 @@ def test_usage_current_storage_groups_metadata_reads_on_one_thread_and_releases_
         meta_threads.append(threading.get_ident())
         return 10
 
-    def _cc_deleted(_n):
-        meta_threads.append(threading.get_ident())
-        return 20
-
-    def _cc_intervals(*_a, **_kw):
-        meta_threads.append(threading.get_ident())
-        return []
-
     def _release():
         released_threads.append(threading.get_ident())
 
@@ -207,17 +199,14 @@ def test_usage_current_storage_groups_metadata_reads_on_one_thread_and_releases_
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 100, "storage_files": 1})
     monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", _quarantine)
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", _cc_deleted)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", _cc_intervals)
     monkeypatch.setattr(pg_pool, "release_thread_connection", _release)
 
     src = {"name": "svc-meta-thr", "service_id": "svc-meta-thr", "bucket": "b", "prefix": ""}
     resp = usage.usage_current_storage(start="2026-11-24T10:00:05Z", end="2026-11-24T11:00:05Z", source=src)
 
     assert resp.quarantine_bytes == 10
-    assert resp.cloud_copy_deleted_bytes == 20
-    assert len(meta_threads) == 3
-    assert len(set(meta_threads)) == 1
+    assert len(meta_threads) == 1
+    assert meta_threads[0] != threading.get_ident()
     assert meta_threads[0] in released_threads
 
 

@@ -392,7 +392,6 @@ def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
 
 def test_usage_current_storage_rolling_swr_cache_and_invalidation(monkeypatch):
     from backend import config as svcconfig
-    from backend.core.metadata import fos_usage, usage_log
     from backend.high_scale import postgres_control
     from backend.repositories.utils.response_cache import invalidate_service_cache
     from backend.routers import usage
@@ -433,8 +432,6 @@ def test_usage_current_storage_rolling_swr_cache_and_invalidation(monkeypatch):
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 100, "storage_files": 1})
     monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", lambda _n: 0)
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", lambda _n: 0)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", lambda *_a, **_kw: [])
 
     src = {"name": "svc-roll", "service_id": "svc-roll", "bucket": "b", "prefix": ""}
     now = datetime.now(UTC)

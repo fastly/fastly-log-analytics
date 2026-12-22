@@ -79,8 +79,6 @@ _USAGE_ROLLING_STORAGE_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=
 _SOURCE_STORAGE_WINDOW_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
 _ARCHIVE_STORAGE_SUMMARY_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
 _PG_BILLING_SUMMARY_CACHE: SWRTTLCache = SWRTTLCache(maxsize=128, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
-_CLOUD_COPY_DELETED_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=60.0, stale_ttl_seconds=900.0)
-_CLOUD_COPY_INTERVALS_CACHE: SWRTTLCache = SWRTTLCache(maxsize=128, ttl_seconds=60.0, stale_ttl_seconds=900.0)
 _rolling_storage_bg_guard = threading.Lock()
 _rolling_storage_bg_inflight: set[Any] = set()
 _CacheRegistry.register("routers.usage._FASTLY_STATS_CACHE", _FASTLY_STATS_CACHE)
@@ -93,8 +91,6 @@ _CacheRegistry.register("routers.usage._USAGE_ROLLING_STORAGE_CACHE", _USAGE_ROL
 _CacheRegistry.register("routers.usage._SOURCE_STORAGE_WINDOW_CACHE", _SOURCE_STORAGE_WINDOW_CACHE)
 _CacheRegistry.register("routers.usage._ARCHIVE_STORAGE_SUMMARY_CACHE", _ARCHIVE_STORAGE_SUMMARY_CACHE)
 _CacheRegistry.register("routers.usage._PG_BILLING_SUMMARY_CACHE", _PG_BILLING_SUMMARY_CACHE)
-_CacheRegistry.register("routers.usage._CLOUD_COPY_DELETED_CACHE", _CLOUD_COPY_DELETED_CACHE)
-_CacheRegistry.register("routers.usage._CLOUD_COPY_INTERVALS_CACHE", _CLOUD_COPY_INTERVALS_CACHE)
 
 
 def _clear_swr_for_service(cache: SWRTTLCache, service_id: str) -> int:
@@ -121,8 +117,6 @@ def _invalidate_rolling_storage_cache(service_id: str) -> int:
         _SOURCE_STORAGE_WINDOW_CACHE,
         _ARCHIVE_STORAGE_SUMMARY_CACHE,
         _PG_BILLING_SUMMARY_CACHE,
-        _CLOUD_COPY_DELETED_CACHE,
-        _CLOUD_COPY_INTERVALS_CACHE,
     ):
         removed += _clear_swr_for_service(cache, service_id)
     return removed
@@ -760,7 +754,7 @@ def usage_current_storage(
     if not src.get("bucket"):
         raise HTTPException(status_code=400, detail={"error": "Fastly Object Storage bucket not configured."})
 
-    from backend.core.storage_billing import StorageBillingInterval, calculate_storage_billing
+    from backend.core.storage_billing import StorageBillingInterval
     from backend.utils.date_utils import iso_z, parse_date_window, parse_window_str_to_dt
 
     want_intervals = include_intervals if isinstance(include_intervals, bool) else True
@@ -893,24 +887,6 @@ def usage_current_storage(
             start_min = bucket_time_to_minute(start_str)
             end_min = bucket_time_to_minute(end_str)
 
-            def _read_cloud_copy_deleted() -> tuple[int, bool]:
-                def _fetch_cc_deleted() -> tuple[int, bool]:
-                    try:
-                        from backend.core.metadata.usage_log import cloud_copy_deleted_bytes_in_billing_window
-
-                        return cloud_copy_deleted_bytes_in_billing_window(src["name"]), True
-                    except Exception:
-                        logger.debug("usage_current_storage: cloud copy deletions failed (ignored)", exc_info=True)
-                        return 0, False
-
-                return _swr_storage_fetch(
-                    _CLOUD_COPY_DELETED_CACHE,
-                    (service_id, src.get("name")),
-                    _fetch_cc_deleted,
-                    label="cloud-copy-deleted",
-                    should_cache=lambda res: bool(res[1]),
-                )
-
             def _read_pg_billing() -> tuple[float, float, float, bool, list[str]]:
                 def _fetch_pg_billing() -> tuple[float, float, float, bool, list[str]]:
                     try:
@@ -931,35 +907,9 @@ def usage_current_storage(
                     should_cache=lambda res: "high-scale:postgres_unavailable" not in res[4],
                 )
 
-            def _read_cloud_copy_intervals() -> tuple[list[dict[str, Any]], bool]:
-                def _fetch_cc_intervals() -> tuple[list[dict[str, Any]], bool]:
-                    try:
-                        from backend.core.metadata.fos_usage import cloud_copy_deletion_records_in_window
-
-                        return (
-                            cloud_copy_deletion_records_in_window(
-                                src["name"], start_dt, end_dt, minimum_days=MIN_BILLING_DAYS
-                            ),
-                            True,
-                        )
-                    except Exception:
-                        logger.debug("usage_current_storage: cloud copy deletion records failed", exc_info=True)
-                        return [], False
-
-                return _swr_storage_fetch(
-                    _CLOUD_COPY_INTERVALS_CACHE,
-                    (service_id, src.get("name"), start_min, end_min, MIN_BILLING_DAYS),
-                    _fetch_cc_intervals,
-                    label="cloud-copy-intervals",
-                    should_cache=lambda res: bool(res[1]),
-                )
-
-            def _read_metadata_bundle() -> tuple[int, tuple[int, bool], tuple[list[dict[str, Any]], bool] | None]:
+            def _read_metadata_bundle() -> int:
                 try:
-                    q_total = _read_quarantine() if cached_insp is None else 0
-                    cc_del = _read_cloud_copy_deleted()
-                    cc_int = _read_cloud_copy_intervals() if high_scale_service is not None else None
-                    return q_total, cc_del, cc_int
+                    return _read_quarantine() if cached_insp is None else 0
                 finally:
                     try:
                         from backend.core.metadata import pg_pool
@@ -996,9 +946,7 @@ def usage_current_storage(
                     archive_bytes = archive_objects = archive_expired_bytes = 0
                     archive_rum_bytes = archive_rum_objects = 0
                 pg_billing_res = fut_pg_billing.result() if fut_pg_billing is not None else None
-                quarantine_from_db, (cloud_copy_deleted_bytes, cloud_copy_deleted_bytes_complete), cc_intervals_res = (
-                    fut_meta.result()
-                )
+                quarantine_from_db = fut_meta.result()
 
             total_files = stats["total_files"]
             total_bytes = stats["total_bytes"]
@@ -1069,16 +1017,9 @@ def usage_current_storage(
 
             live_bytes = stored_bytes + storage_bytes + quarantine_bytes + archive_bytes
             live_files = stored_files + storage_files + archive_objects
-            deleted_bytes = total_bytes - stored_bytes + archive_expired_bytes + cloud_copy_deleted_bytes
+            deleted_bytes = total_bytes - stored_bytes + archive_expired_bytes
 
-            billed_bytes = (
-                total_bytes
-                + storage_bytes
-                + quarantine_bytes
-                + archive_bytes
-                + archive_expired_bytes
-                + cloud_copy_deleted_bytes
-            )
+            billed_bytes = total_bytes + storage_bytes + quarantine_bytes + archive_bytes + archive_expired_bytes
             billed_gb = billed_bytes / 1_000_000_000
             gb_hours = billed_gb * (MIN_BILLING_DAYS * 24)
 
@@ -1090,37 +1031,24 @@ def usage_current_storage(
             storage_intervals: list[StorageBillingInterval] = []
 
             storage_reads_ok = False
-            if (
-                high_scale_service is not None
-                and isinstance(pg_billing_res, tuple)
-                and len(pg_billing_res) == 5
-                and isinstance(cc_intervals_res, tuple)
-                and len(cc_intervals_res) == 2
-            ):
+            if high_scale_service is not None and isinstance(pg_billing_res, tuple) and len(pg_billing_res) == 5:
                 pg_live, pg_deleted, pg_min, pg_complete, pg_provenance = pg_billing_res
-                cloud_copy_intervals, cloud_copy_intervals_ok = cc_intervals_res
                 pg_unavailable = "high-scale:postgres_unavailable" in pg_provenance
 
                 if end_ms >= start_ms:
-                    cc_summary = calculate_storage_billing(cloud_copy_intervals, start_ms, end_ms)
-                    live_billed_gb_hours = pg_live + cc_summary.live_gb_hours
-                    deleted_billed_gb_hours = pg_deleted + cc_summary.deleted_gb_hours
-                    minimum_billed_gb_hours = pg_min + cc_summary.minimum_billed_gb_hours
+                    live_billed_gb_hours = pg_live
+                    deleted_billed_gb_hours = pg_deleted
+                    minimum_billed_gb_hours = pg_min
                     gb_hours = live_billed_gb_hours + deleted_billed_gb_hours + minimum_billed_gb_hours
-                    storage_reads_ok = (
-                        not pg_unavailable
-                        and archive_storage_complete
-                        and cloud_copy_deleted_bytes_complete
-                        and cloud_copy_intervals_ok
-                    )
-                    storage_billing_complete = pg_complete and cc_summary.complete and storage_reads_ok
-                    storage_billing_provenance = sorted(set(pg_provenance) | set(cc_summary.provenance))
+                    storage_reads_ok = not pg_unavailable and archive_storage_complete
+                    storage_billing_complete = pg_complete and storage_reads_ok
+                    storage_billing_provenance = sorted(set(pg_provenance))
                 else:
                     gb_hours = 0.0
                     storage_billing_complete = False
                     storage_billing_provenance = sorted(set(pg_provenance))
             else:
-                storage_reads_ok = archive_storage_complete and cloud_copy_deleted_bytes_complete
+                storage_reads_ok = archive_storage_complete
                 storage_billing_complete = storage_reads_ok
                 storage_billing_provenance = (
                     ["metadata_ledgers"] if storage_billing_complete else ["metadata_ledgers_incomplete"]
@@ -1131,11 +1059,9 @@ def usage_current_storage(
                 "live_bytes": live_bytes,
                 "live_files": live_files,
                 "deleted_bytes": deleted_bytes,
-                "deleted_bytes_complete": archive_storage_complete and cloud_copy_deleted_bytes_complete,
+                "deleted_bytes_complete": archive_storage_complete,
                 "deleted_bytes_provenance": (
-                    "metadata_ledgers"
-                    if archive_storage_complete and cloud_copy_deleted_bytes_complete
-                    else "metadata_ledgers_incomplete"
+                    "metadata_ledgers" if archive_storage_complete else "metadata_ledgers_incomplete"
                 ),
                 "quarantine_bytes": quarantine_bytes,
                 "total_billed_bytes": billed_bytes,
@@ -1150,7 +1076,6 @@ def usage_current_storage(
                 "archive_bytes": archive_bytes,
                 "archive_objects": archive_objects,
                 "archive_expired_bytes": archive_expired_bytes,
-                "cloud_copy_deleted_bytes": cloud_copy_deleted_bytes,
                 "total_files": total_files,
                 "total_bytes": total_bytes,
                 "rum_bytes": rum_bytes,

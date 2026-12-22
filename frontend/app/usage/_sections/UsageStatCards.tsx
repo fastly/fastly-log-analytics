@@ -401,9 +401,9 @@ export function UsageStatCards({
                 </span>
               </TooltipTrigger>
               <TooltipContent side="top" className="max-w-[280px] text-xs">
-                Objects deleted early: raw logs after ingest, data files compaction (or High-Scale&apos;s cloud
-                copy) replaced, and data the retention job or Delete Data removed before it was 30 days old.
-                Fastly Object Storage bills every object for a minimum of 30 days.
+                Objects deleted early: raw logs after ingest, data files compaction replaced, and data the
+                retention job or Delete Data removed before it was 30 days old. Fastly Object Storage bills every
+                object for a minimum of 30 days.
               </TooltipContent>
             </Tooltip>
           </TooltipProvider>
@@ -418,7 +418,7 @@ export function UsageStatCards({
           ),
       },
       ...(rawGone ? rawRows('deleted', storage?.regular_log_bytes, storage?.rum_bytes, '', deletedTint) : []),
-      ...sub('deleted-compaction', 'Compaction', storage?.cloud_copy_deleted_bytes, undefined, deletedTint),
+      ...sub('deleted-compaction', 'Compaction', storage?.compaction_deleted_bytes, undefined, deletedTint),
       ...sub('deleted-retention', 'Retention and Delete Data', storage?.archive_expired_bytes, undefined, deletedTint),
     ]
   }, [storage, deletedBytesComplete, deletedBytesProvenance])

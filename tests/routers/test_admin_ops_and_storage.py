@@ -1820,7 +1820,6 @@ def test_current_storage_counts_the_high_scale_archive_and_recently_expired_arti
             patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 0, "total_bytes": 0}),
             patch("backend.config.load_config", return_value={}),
             patch("backend.routers.usage.get_high_scale_service_registry") as registry,
-            patch("backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window", return_value=3_000),
             patch("backend.high_scale.postgres_control.PostgresControlPlane") as control_plane,
         ):
             registry.return_value.resolve.return_value = object()
@@ -1834,10 +1833,9 @@ def test_current_storage_counts_the_high_scale_archive_and_recently_expired_arti
             2_000_000,
         )
         assert body["live_bytes"] == 1000 + 5_000_000 and body["live_files"] == 2 + 30
-        assert body["deleted_bytes"] == 2_000_000 + 3_000, "expired artifacts stay billed for the FOS 30-day minimum"
-        assert body["total_billed_bytes"] == 1000 + 5_000_000 + 2_000_000 + 3_000
+        assert body["deleted_bytes"] == 2_000_000, "expired artifacts stay billed for the FOS 30-day minimum"
+        assert body["total_billed_bytes"] == 1000 + 5_000_000 + 2_000_000
         control_plane.return_value.archive_storage_summary.assert_called_once()
-        assert body["cloud_copy_deleted_bytes"] == 3_000, "cloud-copy deletions stay billed for 30 days"
         assert body["deleted_bytes_complete"] is True
         assert body["deleted_bytes_provenance"] == "metadata_ledgers"
         assert (body["processed_request_bytes"], body["processed_rum_bytes"], body["processed_objects"]) == (
@@ -1852,38 +1850,6 @@ def test_current_storage_counts_the_high_scale_archive_and_recently_expired_arti
 
 
 @pytest.mark.no_postgres
-def test_current_storage_marks_missing_cloud_copy_deletion_ledger_incomplete(client):
-    from backend.routers.usage import _STORAGE_INSPECTION_CACHE
-
-    svc = "svc-cloud-copy-incomplete"
-    src = {"name": svc, "service_id": svc, "bucket": "b", "prefix": ""}
-    _STORAGE_INSPECTION_CACHE[(svc, "b", "")] = (1000, 1, 0, 0)
-    app.dependency_overrides[get_source] = lambda: src
-    try:
-        with (
-            patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 0, "total_bytes": 0}),
-            patch("backend.config.load_config", return_value={}),
-            patch(
-                "backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window",
-                side_effect=RuntimeError("ledger unavailable"),
-            ),
-            patch("backend.high_scale.postgres_control.PostgresControlPlane") as control_plane,
-        ):
-            control_plane.return_value.archive_storage_summary.return_value = {
-                "live_bytes": 0,
-                "live_objects": 0,
-                "expired_30d_bytes": 0,
-            }
-            r = client.get("/api/usage/current-storage", headers={"x-fastly-service-id": svc})
-        assert r.status_code == 200
-        assert r.json()["deleted_bytes_complete"] is False
-        assert r.json()["deleted_bytes_provenance"] == "metadata_ledgers_incomplete"
-    finally:
-        app.dependency_overrides.pop(get_source, None)
-        _STORAGE_INSPECTION_CACHE.pop((svc, "b", ""), None)
-
-
-@pytest.mark.no_postgres
 def test_current_storage_treats_archive_as_not_applicable_for_standard_install(client):
     from backend.routers.usage import _STORAGE_INSPECTION_CACHE
 
@@ -1895,7 +1861,6 @@ def test_current_storage_treats_archive_as_not_applicable_for_standard_install(c
         with (
             patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 0, "total_bytes": 0}),
             patch("backend.config.load_config", return_value={}),
-            patch("backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window", return_value=125),
             patch("backend.routers.usage.get_high_scale_service_registry") as registry,
             patch("backend.high_scale.postgres_control.PostgresControlPlane") as control_plane,
         ):
@@ -1904,7 +1869,7 @@ def test_current_storage_treats_archive_as_not_applicable_for_standard_install(c
 
         body = r.json()
         assert r.status_code == 200
-        assert body["deleted_bytes"] == 125
+        assert body["deleted_bytes"] == 0
         assert body["deleted_bytes_complete"] is True
         assert body["deleted_bytes_provenance"] == "metadata_ledgers"
         control_plane.assert_not_called()
@@ -1925,10 +1890,6 @@ def test_current_storage_marks_archive_summary_failure_incomplete(client):
         with (
             patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 0, "total_bytes": 0}),
             patch("backend.config.load_config", return_value={}),
-            patch(
-                "backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window",
-                return_value=0,
-            ),
             patch("backend.routers.usage.get_high_scale_service_registry") as registry,
             patch("backend.high_scale.postgres_control.PostgresControlPlane") as control_plane,
         ):
@@ -1960,7 +1921,6 @@ def test_current_storage_reads_high_scale_source_and_rum_bytes_from_the_source_l
             patch("backend.core.metadata.ingest_log.get_rum_storage_stats_window", side_effect=legacy),
             patch("backend.config.get_status", return_value={"storage_bytes": 10_000, "storage_files": 5}),
             patch("backend.config.load_config", return_value={}),
-            patch("backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window", return_value=0),
             patch(
                 "backend.high_scale.postgres_control.PostgresControlPlane.archive_storage_summary",
                 return_value={"live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0},
@@ -2010,11 +1970,6 @@ def test_current_storage_uses_local_high_scale_intervals_and_ignores_platform(cl
             patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 1, "total_bytes": gib}),
             patch("backend.config.load_config", return_value={}),
             patch("backend.routers.usage.get_high_scale_service_registry") as registry,
-            patch("backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window", return_value=0),
-            patch(
-                "backend.core.metadata.fos_usage.cloud_copy_deletion_records_in_window",
-                return_value=[],
-            ),
             patch("backend.high_scale.postgres_control.PostgresControlPlane") as control_plane,
             patch("backend.routers.usage._fastly_api") as platform_api,
         ):
@@ -2073,8 +2028,6 @@ def test_current_storage_marks_postgres_lifecycle_failure_incomplete(client):
             patch("backend.routers.usage._get_storage_stats", return_value={"total_files": 0, "total_bytes": 0}),
             patch("backend.config.load_config", return_value={}),
             patch("backend.routers.usage.get_high_scale_service_registry") as registry,
-            patch("backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window", return_value=0),
-            patch("backend.core.metadata.fos_usage.cloud_copy_deletion_records_in_window", return_value=[]),
             patch("backend.high_scale.postgres_control.PostgresControlPlane") as control_plane,
             patch("backend.routers.usage._fastly_api") as platform_api,
         ):
@@ -2145,7 +2098,6 @@ def test_prefill_rates_skips_metadata_averages_and_current_storage_reads_rum_byt
             ),
             patch("backend.config.get_status", return_value={"storage_bytes": 10_000, "storage_files": 5}),
             patch("backend.config.load_config", return_value={}),
-            patch("backend.core.metadata.usage_log.cloud_copy_deleted_bytes_in_billing_window", return_value=0),
             patch("backend.core.fos_client._get_fos_client") as mock_fos_client,
         ):
             r = client.get("/api/usage/current-storage", headers={"x-fastly-service-id": svc})

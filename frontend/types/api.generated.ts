@@ -7093,10 +7093,10 @@ export interface components {
              */
             archive_expired_bytes: number;
             /**
-             * Cloud Copy Deleted Bytes
+             * Compaction Deleted Bytes
              * @default 0
              */
-            cloud_copy_deleted_bytes: number;
+            compaction_deleted_bytes: number;
             /** Total Files */
             total_files: number;
             /** Total Bytes */

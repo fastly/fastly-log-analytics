@@ -195,7 +195,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         archive_bytes: archiveBytes,
         archive_objects: archiveObjects,
         archive_expired_bytes: sb?.impact.retentionDeletedBytes ?? 0,
-        cloud_copy_deleted_bytes: sb?.impact.compactionDeletedBytes ?? 0,
+        compaction_deleted_bytes: sb?.impact.compactionDeletedBytes ?? 0,
         total_files: liveFiles,
         total_bytes: liveBytes,
         start: startIso,

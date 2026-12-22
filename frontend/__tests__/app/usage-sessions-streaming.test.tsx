@@ -625,7 +625,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
             total_files: 0, total_bytes: 0, start: '', end: '',
             processed_request_bytes: 7 * GB, processed_rum_bytes: 2 * GB, processed_objects: 30,
             raw_logs_deleted: true, regular_log_bytes: 5 * GB, rum_bytes: 3 * GB,
-            deleted_bytes: 20 * GB, cloud_copy_deleted_bytes: 4 * GB, archive_expired_bytes: 6 * GB,
+            deleted_bytes: 20 * GB, compaction_deleted_bytes: 4 * GB, archive_expired_bytes: 6 * GB,
           },
         } as never
       }
@@ -643,7 +643,6 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(rows[1]).toHaveTextContent('30 objects')
     expect(rows[3]).toHaveTextContent('1 GB')
     expect(rows[5]).toHaveTextContent('5 GB')
-    expect(screen.queryByText('↳ Cloud copy & compaction:')).toBeNull()
   })
 
   test('storage breakdown lists kept raw logs under Live Storage when raw deletion is off', async () => {

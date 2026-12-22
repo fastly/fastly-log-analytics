@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **High-Scale usage logging is on by default**, as on Cloud, so a new install records the app's own CDN-URL reads and the Fastly reconciliation rows without being switched on. Turn it off with `enabled` in the usage-logging settings.
 
+### Removed
+
+- **High-Scale `cloud_copy_deletions` ledger** — removed the unused table and helpers (nothing wrote to it, so "Compaction" deleted bytes on High-Scale was always 0) and renamed `CurrentStorageResponse.cloud_copy_deleted_bytes` to `compaction_deleted_bytes` (populated on Cloud, `0` on High-Scale).
+
 ### Fixed
 
 - **High-Scale Delete Data and usage history** — Deleting one log type no longer deletes the other's. Deleting RUM data now removes its archive objects and control-plane rows (it matched none before), and deleting request logs leaves RUM data alone. Delete Data also keeps storage billing: deleted archive and raw files stay under "Deleted (Still Billed)" for their minimum billing term, and raw files it keeps stay billed while they are ingested again without counting their log delivery PUTs twice.

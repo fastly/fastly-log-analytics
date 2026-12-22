@@ -38,7 +38,7 @@ const storage: StorageUsageData = {
   archive_bytes: 0,
   archive_objects: 0,
   archive_expired_bytes: 0,
-  cloud_copy_deleted_bytes: 0,
+  compaction_deleted_bytes: 0,
   total_files: 1,
   total_bytes: 1024 ** 3,
   rum_bytes: 0,

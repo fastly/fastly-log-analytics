@@ -1040,7 +1040,7 @@ describe("adapter.ts domain route dispatching", () => {
       live_bytes: 850,
       processed_request_bytes: 850,
       processed_objects: 2,
-      cloud_copy_deleted_bytes: 400,
+      compaction_deleted_bytes: 400,
     });
   });
 

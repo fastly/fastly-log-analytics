@@ -8,7 +8,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from backend import config as svcconfig
-from backend.core.metadata import fos_usage, usage_log
 from backend.high_scale import postgres_control
 from backend.repositories.utils.response_cache import ResponseMemo, invalidate_service_cache
 from backend.routers import usage
@@ -129,8 +128,6 @@ def test_prewarm_usage_storage_warms_24h_6h_and_1h_sharing_30d_source_and_archiv
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 100, "storage_files": 1})
     monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", lambda _n: 0)
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", lambda _n: 0)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", lambda *_a, **_kw: [])
     monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda _sid: src)
 
     usage.prewarm_usage_storage("svc-pw11")
@@ -235,7 +232,7 @@ def test_rolling_storage_cache_key_supports_sub_hour_run_window_and_swr_billing_
     assert k_run_1[4] == ("5m", 2)
 
     invalidate_service_cache("svc-run")
-    calls = {"billing": 0, "cc_del": 0, "cc_int": 0}
+    calls = {"billing": 0}
     pg_fail = {"value": False}
 
     class _FakePG:
@@ -251,39 +248,29 @@ def test_rolling_storage_cache_key_supports_sub_hour_run_window_and_swr_billing_
                 raise RuntimeError("pg transient down")
             return (1.0, 0.0, 0.0, True, ["high-scale:archive_manifests"])
 
-    def _cc_del(_n):
-        calls["cc_del"] += 1
-        return 0
-
-    def _cc_int(*_a, **_kw):
-        calls["cc_int"] += 1
-        return []
-
     monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_reg({"svc-run"}))
     monkeypatch.setattr(postgres_control, "PostgresControlPlane", _FakePG)
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 10, "storage_files": 1})
     monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", lambda _n: 0)
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", _cc_del)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", _cc_int)
 
     real_now = datetime.now(UTC)
     s_iso = (real_now - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     e_iso = real_now.strftime("%Y-%m-%dT%H:%M:%SZ")
     r1 = usage.usage_current_storage(start=s_iso, end=e_iso, source=src)
     assert r1.storage_billing_complete is True
-    assert calls == {"billing": 1, "cc_del": 1, "cc_int": 1}
+    assert calls == {"billing": 1}
 
     s2_iso = (real_now - timedelta(minutes=10) + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     e2_iso = (real_now + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     r2 = usage.usage_current_storage(start=s2_iso, end=e2_iso, source=src)
     assert r2.is_cached is True
-    assert calls == {"billing": 1, "cc_del": 1, "cc_int": 1}
+    assert calls == {"billing": 1}
 
     usage._USAGE_ROLLING_STORAGE_CACHE.clear()
     usage._USAGE_RESPONSE_MEMO.cache.clear()
     usage.usage_current_storage(start=s_iso, end=e_iso, source=src)
-    assert calls == {"billing": 1, "cc_del": 1, "cc_int": 1}
+    assert calls == {"billing": 1}
 
     invalidate_service_cache("svc-run")
     pg_fail["value"] = True
@@ -341,8 +328,6 @@ def test_prewarm_usage_storage_batches_pg_billing_multi_window_and_uses_330s_ttl
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 100, "storage_files": 1})
     monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", lambda _n: 0)
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", lambda _n: 0)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", lambda *_a, **_kw: [])
     monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda _sid: src)
 
     usage.prewarm_usage_storage("svc-multi")

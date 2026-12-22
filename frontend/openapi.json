@@ -47305,9 +47305,9 @@
             "title": "Archive Expired Bytes",
             "default": 0
           },
-          "cloud_copy_deleted_bytes": {
+          "compaction_deleted_bytes": {
             "type": "integer",
-            "title": "Cloud Copy Deleted Bytes",
+            "title": "Compaction Deleted Bytes",
             "default": 0
           },
           "total_files": {

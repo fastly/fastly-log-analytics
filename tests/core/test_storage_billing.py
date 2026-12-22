@@ -103,8 +103,8 @@ def test_deleted_interval_stops_at_deletion_and_excludes_non_overlapping() -> No
 def test_incomplete_contributing_interval_marks_summary_incomplete() -> None:
     intervals = [
         {
-            "id": "incomplete-copy-del",
-            "dataset": "cloud_copy",
+            "id": "incomplete-del",
+            "dataset": "request",
             "kind": "minimum_billed",
             "bytes": GB,
             "created_at": None,
@@ -112,7 +112,7 @@ def test_incomplete_contributing_interval_marks_summary_incomplete() -> None:
             "billed_from": _h(1),
             "billed_until": _h(5),
             "complete": False,
-            "provenance": "high-scale:cloud_copy_deletions",
+            "provenance": "high-scale:archive_manifests",
         }
     ]
 
@@ -121,7 +121,7 @@ def test_incomplete_contributing_interval_marks_summary_incomplete() -> None:
     assert summary.complete is False
     assert summary.minimum_billed_gb_hours == pytest.approx(2.0)
     assert summary.total_gb_hours == pytest.approx(2.0)
-    assert summary.provenance == ["high-scale:cloud_copy_deletions"]
+    assert summary.provenance == ["high-scale:archive_manifests"]
 
 
 def test_deduplicates_by_interval_id_and_clamps_negative_bytes() -> None:
@@ -360,7 +360,6 @@ def test_python_matches_typescript_shared_storage_billing_fixtures() -> None:
 def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.MonkeyPatch) -> None:
     import re
     import subprocess
-    from datetime import UTC, datetime, timedelta, timezone
     from pathlib import Path
 
     from backend.core.metadata import fos_usage
@@ -373,24 +372,13 @@ def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.M
             return self
 
         def fetchall(self):
-            if len(captured_params) == 1:
-                return [("2026-06-01T12:00:00Z", GB, 2)]
             return []
 
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(fos_usage, "_ul", lambda _sid: FakeCon())
     monkeypatch.setattr(fos_usage, "open_readonly", lambda _sid: FakeCon())
 
-    naive_start = datetime(2026, 6, 4, 10, 0, 0)
-    est = timezone(timedelta(hours=-4))
-    offset_end = datetime(2026, 6, 4, 10, 0, 0, tzinfo=est)  # 14:00:00Z
-    records = fos_usage.cloud_copy_deletion_records_in_window("svc-fos", naive_start, offset_end, minimum_days=7)
-    assert len(records) == 1
-    assert captured_params[0] == ("svc-fos", "2026-05-28T10:00:00Z", "2026-06-04T14:00:00Z")
-
-    captured_params.clear()
     fos_usage.get_usage_operation_buckets("svc-fos", "2026-06-04T23:15:00Z", "2026-06-05T02:00:00.000Z", "hour")
     assert captured_params[0][5] == "2026-06-05T00:00:00.000Z"
 
@@ -414,7 +402,6 @@ def test_fos_usage_utc_date_helpers_and_ratchet_compliance(monkeypatch: pytest.M
     if (repo_root / ".git").exists() and ratchet_script.exists():
         proc = subprocess.run(["bash", str(ratchet_script)], cwd=str(repo_root), capture_output=True, text=True)
         assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
-    assert naive_start.replace(tzinfo=UTC) < offset_end.astimezone(UTC)
 
 
 def test_get_usage_operation_buckets_uses_covering_index_and_bounded_earliest_probe(

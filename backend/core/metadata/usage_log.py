@@ -48,7 +48,6 @@ from backend.core.metadata.cron_runs import (
     update_cron_duration,
 )
 from backend.core.metadata.fos_usage import (
-    _FOS_MIN_BILLING_DAYS,
     _SCHEMA,
     _TELEMETRY_FLUSH_BATCH_SIZE,
     _TELEMETRY_FLUSH_INTERVAL_S,
@@ -67,7 +66,6 @@ from backend.core.metadata.fos_usage import (
     _upsert_hourly_summary,
     _usage_class_predicate,
     clear_usage_log,
-    cloud_copy_deleted_bytes_in_billing_window,
     flush_telemetry_buffer,
     get_usage_logs,
     iter_usage_logs_chunks,
@@ -77,7 +75,6 @@ from backend.core.metadata.fos_usage import (
     log_usage_calls,
     purge_usage_log,
     reconcile_fastly_stats,
-    record_cloud_copy_deletion,
     register_source,
 )
 from backend.core.metadata.pg_pool import (
@@ -123,7 +120,6 @@ __all__ = [
     "_CronRunEntryModel",
     "_FLUSH_BATCH_SIZE",
     "_FLUSH_INTERVAL_S",
-    "_FOS_MIN_BILLING_DAYS",
     "_HourlyStatsRecordModel",
     "_INSERT_SQL",
     "_JSON_ANY_ADAPTER",
@@ -172,7 +168,6 @@ __all__ = [
     "adaptive_stale_minutes",
     "clear_usage_log",
     "close_all_connections",
-    "cloud_copy_deleted_bytes_in_billing_window",
     "count_slow_queries",
     "cron_busy",
     "delete_cron_run",
@@ -207,7 +202,6 @@ __all__ = [
     "purge_usage_log",
     "reap_running_cron_runs",
     "reconcile_fastly_stats",
-    "record_cloud_copy_deletion",
     "record_scoring_audit",
     "register_source",
     "release_thread_connection",

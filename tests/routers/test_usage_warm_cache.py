@@ -10,7 +10,7 @@ import pytest
 from backend import config as svcconfig
 from backend.core import metadata as metadata_db
 from backend.core.fastly import client as fastly_client
-from backend.core.metadata import fos_usage, usage_log
+from backend.core.metadata import fos_usage
 from backend.high_scale import postgres_control
 from backend.high_scale import rum as hs_rum
 from backend.repositories.utils.response_cache import invalidate_service_cache
@@ -174,8 +174,6 @@ def test_usage_current_storage_warm_hit_service_isolation_time_range_and_invalid
     monkeypatch.setattr(postgres_control, "PostgresControlPlane", _FakePG)
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 1000, "storage_files": 2})
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", lambda _n: 0)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", lambda *_a, **_kw: [])
     monkeypatch.setattr(
         "backend.core.metadata.ingest_log.get_quarantine_storage_total",
         lambda _n: 0,
@@ -494,7 +492,7 @@ def test_usage_current_storage_runs_independent_postgres_queries_concurrently(mo
             barrier.wait()
             return (1.5, 0.5, 0.25, True, ["high-scale:postgres"])
 
-    def _cloud_copy_deleted(_name: str) -> int:
+    def _quarantine_total(_name: str) -> int:
         barrier.wait()
         return 123
 
@@ -502,13 +500,11 @@ def test_usage_current_storage_runs_independent_postgres_queries_concurrently(mo
     monkeypatch.setattr(postgres_control, "PostgresControlPlane", _ConcurrentPG)
     monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
     monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 1000, "storage_files": 2})
-    monkeypatch.setattr(usage_log, "cloud_copy_deleted_bytes_in_billing_window", _cloud_copy_deleted)
-    monkeypatch.setattr(fos_usage, "cloud_copy_deletion_records_in_window", lambda *_a, **_kw: [])
-    monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", lambda _n: 0)
+    monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", _quarantine_total)
 
     resp = usage.usage_current_storage(start="2026-11-24T10:00:05Z", end="2026-11-24T11:00:05Z", source=src)
     assert resp.archive_bytes == 2000
-    assert resp.cloud_copy_deleted_bytes == 123
+    assert resp.quarantine_bytes == 123
     assert resp.storage_billing_complete is True
 
 
