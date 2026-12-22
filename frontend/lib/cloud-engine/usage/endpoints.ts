@@ -277,7 +277,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
     logActivity(): ApiSchemas["UsageLogActivityResponse"] {
       const data = points.map((p) => ({
         time: new Date(p.t).toISOString(),
-        row_count: p.ingestedRows,
+        row_count: p.logLines,
         bytes: p.bytesOut,
         api_requests: hasCdnRequests ? p.requests : null,
         fastly_log_records: null,

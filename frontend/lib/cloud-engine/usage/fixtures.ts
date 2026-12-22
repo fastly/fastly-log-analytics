@@ -164,6 +164,7 @@ export const fixtureUsageInput: UsageInput = {
         cache_lookups: 0,
         backend_requests_used: 20,
         details_json: "{}",
+        lines_read: 1_200,
         rows_written: 1_200,
       },
       {
