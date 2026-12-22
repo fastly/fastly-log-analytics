@@ -565,6 +565,24 @@ pub fn prepare_reserving<R: Runtime>(
     replaces: &[String],
     reserve: u32,
 ) -> Result<Value, String> {
+    prepare_reserving_with_attempt(
+        store, watermark, batch, schema, files, summaries, sources, replaces, reserve, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_reserving_with_attempt<R: Runtime>(
+    store: &Store<'_, R>,
+    watermark: &Value,
+    batch: &str,
+    schema: &str,
+    files: &[Output],
+    summaries: &[Output],
+    sources: &[String],
+    replaces: &[String],
+    reserve: u32,
+    first_attempt: bool,
+) -> Result<Value, String> {
     if store.runtime.admin_remaining_calls() <= reserve + 2 {
         return Err("catalog_prepare_pending".into());
     }
@@ -616,19 +634,26 @@ pub fn prepare_reserving<R: Runtime>(
     } else {
         REPLACEMENT_PREPARING
     };
-    let record = runtime.admin_get(preparing_key)?;
-    let saved: Option<Preparing> = record
-        .as_ref()
-        .map(|r| Deserialize::deserialize(&r.value))
-        .transpose()
-        .map_err(|_| "catalog_preparation_invalid")?;
-    if saved.as_ref().is_some_and(|p| {
-        p.generation == generation
-            && p.identity != identity
-            && p.touched.saturating_add(70) > runtime.now()
-    }) {
-        return Err("catalog_prepare_pending".into());
-    }
+    let skip_preparing_read = first_attempt && replaces.is_empty();
+    let pending_read_extra = u32::from(skip_preparing_read);
+    let (record, saved) = if skip_preparing_read {
+        (None, None)
+    } else {
+        let record = runtime.admin_get(preparing_key)?;
+        let saved: Option<Preparing> = record
+            .as_ref()
+            .map(|r| Deserialize::deserialize(&r.value))
+            .transpose()
+            .map_err(|_| "catalog_preparation_invalid")?;
+        if saved.as_ref().is_some_and(|p| {
+            p.generation == generation
+                && p.identity != identity
+                && p.touched.saturating_add(70) > runtime.now()
+        }) {
+            return Err("catalog_prepare_pending".into());
+        }
+        (Some(record), saved)
+    };
     let mut work = saved
         .filter(|p| p.generation == generation && p.identity == identity)
         .unwrap_or_else(|| Preparing {
@@ -653,18 +678,19 @@ pub fn prepare_reserving<R: Runtime>(
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MANIFEST_LIMIT {
             return Err("catalog_preparation_too_large".into());
         }
-        runtime.admin_cas(
-            preparing_key,
-            record.as_ref().map(|r| r.generation.as_str()),
-            &value,
-        )?;
+        let existing_gen = match &record {
+            Some(existing) => existing.as_ref().map(|r| r.generation.clone()),
+            None => runtime.admin_get(preparing_key)?.map(|r| r.generation),
+        };
+        runtime.admin_cas(preparing_key, existing_gen.as_deref(), &value)?;
         Err("catalog_prepare_pending".into())
     };
     for day in &days {
         if work.days.contains_key(day) {
             continue;
         }
-        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        if runtime.admin_remaining_calls() <= reserve + 1 + pending_read_extra
+            || !pass_admitted(store, pass_vcpu_start)
         {
             return pending(&mut work);
         }
@@ -718,7 +744,7 @@ pub fn prepare_reserving<R: Runtime>(
             visited_blocks: BTreeSet::new(),
         });
         while !work.proofs[hour].remaining.is_empty() {
-            if runtime.admin_remaining_calls() <= reserve + 1
+            if runtime.admin_remaining_calls() <= reserve + 1 + pending_read_extra
                 || !pass_admitted(store, pass_vcpu_start)
             {
                 return pending(&mut work);
@@ -783,7 +809,7 @@ pub fn prepare_reserving<R: Runtime>(
             .collect::<Vec<_>>();
         let mut offset = work.offsets.get(hour).copied().unwrap_or(0);
         while offset < entries.len().max(1) {
-            if runtime.admin_remaining_calls() <= reserve + 3
+            if runtime.admin_remaining_calls() <= reserve + 3 + pending_read_extra
                 || !pass_admitted(store, pass_vcpu_start)
             {
                 return pending(&mut work);
@@ -1076,7 +1102,8 @@ pub fn prepare_reserving<R: Runtime>(
         if work.published.contains_key(day) {
             continue;
         }
-        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        if runtime.admin_remaining_calls() <= reserve + 1 + pending_read_extra
+            || !pass_admitted(store, pass_vcpu_start)
         {
             return pending(&mut work);
         }
@@ -1088,7 +1115,8 @@ pub fn prepare_reserving<R: Runtime>(
         work.published_statistics.insert(*day, index.statistics);
     }
     if work.manifest.is_none() {
-        if runtime.admin_remaining_calls() <= reserve + 1 || !pass_admitted(store, pass_vcpu_start)
+        if runtime.admin_remaining_calls() <= reserve + 1 + pending_read_extra
+            || !pass_admitted(store, pass_vcpu_start)
         {
             return pending(&mut work);
         }
@@ -3145,5 +3173,220 @@ mod tests {
             head.bundle_retired,
             BTreeMap::from([(open_hour_recent_zero, 0), (due_pending, now + 300),])
         );
+    }
+
+    #[test]
+    fn prepare_reserving_with_attempt_skips_preparing_read_until_pause() {
+        struct TrackedRt {
+            inner: MockRt,
+            get_keys: RefCell<Vec<String>>,
+            cas_calls: RefCell<Vec<(String, Option<String>)>>,
+            vcpu_ms: Cell<u64>,
+        }
+        impl SetupStores for TrackedRt {
+            fn config_present(&self, n: &str) -> Result<bool, String> {
+                self.inner.config_present(n)
+            }
+            fn secret_present(&self, n: &str) -> Result<bool, String> {
+                self.inner.secret_present(n)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for TrackedRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, l: bool) -> Result<Value, String> {
+                self.inner.checks(l)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.get_keys.borrow_mut().push(key.to_owned());
+                Ok(self.inner.kv.borrow().get(key).map(|v| Record {
+                    generation: "7".into(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.cas_calls
+                    .borrow_mut()
+                    .push((k.to_owned(), g.map(str::to_owned)));
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.vcpu_ms.get()
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+        }
+
+        let svc = test_service();
+        let file = Output {
+            key: "processed/request/year=2027/month=01/day=15/hour=08/window=1800000000-1800000120-0.parquet"
+                .to_owned(),
+            bytes: 128,
+            rows: 10,
+            ..Default::default()
+        };
+        let make_rt = |vcpu_ms: u64, kv: BTreeMap<String, Value>| TrackedRt {
+            inner: MockRt {
+                kv: RefCell::new(kv),
+                objects: RefCell::new(BTreeMap::new()),
+                remaining: Cell::new(32),
+                gets: Cell::new(0),
+            },
+            get_keys: RefCell::new(Vec::new()),
+            cas_calls: RefCell::new(Vec::new()),
+            vcpu_ms: Cell::new(vcpu_ms),
+        };
+        let make_store = |rt: &TrackedRt| Store {
+            runtime: rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // 1. First attempt, single-pass commit: zero PREPARING reads and zero writes.
+        let rt_commit = make_rt(0, BTreeMap::new());
+        let wm = json!({});
+        let prepared = prepare_reserving_with_attempt(
+            &make_store(&rt_commit),
+            &wm,
+            "batch-1",
+            "v2",
+            std::slice::from_ref(&file),
+            &[],
+            &[],
+            &[],
+            0,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prepared["catalog"]["generation"], 1);
+        assert!(rt_commit.get_keys.borrow().is_empty());
+        assert!(rt_commit.cas_calls.borrow().is_empty());
+
+        // 2. First attempt, must pause: lazily reads PREPARING once and CASes with its generation.
+        let existing = json!({
+            "generation": 1,
+            "identity": "old-plan",
+            "at": "2027-01-15T08:00:00Z",
+            "touched": 1_800_003_590,
+            "days": {},
+            "published": {},
+            "manifest": null,
+        });
+        let rt_pause = make_rt(
+            super::super::coordinator::VCPU_STOP_MS,
+            BTreeMap::from([(PREPARING.to_owned(), existing.clone())]),
+        );
+        assert_eq!(
+            prepare_reserving_with_attempt(
+                &make_store(&rt_pause),
+                &wm,
+                "batch-2",
+                "v2",
+                std::slice::from_ref(&file),
+                &[],
+                &[],
+                &[],
+                0,
+                true,
+            )
+            .err()
+            .as_deref(),
+            Some("catalog_prepare_pending")
+        );
+        assert_eq!(*rt_pause.get_keys.borrow(), vec![PREPARING.to_owned()]);
+        assert_eq!(
+            *rt_pause.cas_calls.borrow(),
+            vec![(PREPARING.to_owned(), Some("7".to_owned()))]
+        );
+
+        // 3. Subsequent attempt still reads PREPARING up front and honors the 70s soft pause.
+        let rt_retry = make_rt(0, BTreeMap::from([(PREPARING.to_owned(), existing)]));
+        assert_eq!(
+            prepare_reserving(
+                &make_store(&rt_retry),
+                &wm,
+                "batch-3",
+                "v2",
+                std::slice::from_ref(&file),
+                &[],
+                &[],
+                &[],
+                0,
+            )
+            .err()
+            .as_deref(),
+            Some("catalog_prepare_pending")
+        );
+        assert_eq!(*rt_retry.get_keys.borrow(), vec![PREPARING.to_owned()]);
+        assert!(rt_retry.cas_calls.borrow().is_empty());
+
+        // 4. Non-empty replaces still reads REPLACEMENT_PREPARING even when first_attempt is true.
+        let rep = json!({
+            "generation": 1,
+            "identity": "other-compaction",
+            "at": "2027-01-15T08:00:00Z",
+            "touched": 1_800_003_590,
+            "days": {},
+            "published": {},
+            "manifest": null,
+        });
+        let rt_replace = make_rt(0, BTreeMap::from([(REPLACEMENT_PREPARING.to_owned(), rep)]));
+        assert_eq!(
+            prepare_reserving_with_attempt(
+                &make_store(&rt_replace),
+                &wm,
+                "compaction",
+                "v2",
+                std::slice::from_ref(&file),
+                &[],
+                &[],
+                &[file.key.clone()],
+                0,
+                true,
+            )
+            .err()
+            .as_deref(),
+            Some("catalog_prepare_pending")
+        );
+        assert_eq!(
+            *rt_replace.get_keys.borrow(),
+            vec![REPLACEMENT_PREPARING.to_owned()]
+        );
+        assert!(rt_replace.cas_calls.borrow().is_empty());
     }
 }

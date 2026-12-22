@@ -1,9 +1,8 @@
 //! `log_flush`: archives unflushed operational rows to `processed/ops/{kind}/` Parquet files.
 //!
-//! One global cursor (`logs:cursor:{sid}`) tracks the scan watermark and a summary of pending
-//! buckets. A flush persists an immutable manifest (`logs:flush_txn:{sid}`) that carries its
-//! lease for fresh runs and the exact cursor it will commit, so a retry rewrites identical files
-//! and only a CAS on the cursor generation recorded in the manifest can commit.
+//! One global cursor (`logs:cursor:{sid}`) tracks the scan watermark, pending buckets, the
+//! flush lease, and any in-flight transaction (`active_txn`). Claiming the lease and saving
+//! `active_txn` happen in a single cursor CAS; step 6 clears both atomically.
 
 use super::{
     audit_event_id, auth_audit_row, bucket_key, outbox_bucket, outbox_stem, schema, svc_audit_row,
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
@@ -37,18 +36,19 @@ pub const OUTBOX_WARN_DEPTH: usize = 60;
 /// Newest `audit:<seq>` keys kept regardless of age.
 pub const AUDIT_KEEP: usize = 50;
 pub const SVC_OUTBOX_KEEP: usize = 50;
-const FIXED_CALLS: u32 = 9;
-/// Cursor, manifest and outbox-list reads spent before a due flush is admitted.
-const PRECHECK_CALLS: u32 = 3;
+const FIXED_CALLS: u32 = 8;
+/// Cursor and outbox-list reads spent before a due flush is admitted.
+const PRECHECK_CALLS: u32 = 2;
 /// Calls a due flush needs once admitted.
 pub const FLUSH_MIN_CALLS: u32 = FIXED_CALLS + 1;
 /// Calls a due flush needs from its start, pre-check reads included.
 pub const FLUSH_TICK_CALLS: u32 = PRECHECK_CALLS + FLUSH_MIN_CALLS;
 const MAX_GROUPS: usize = 6;
-/// Calls a fresh committed transaction spends after `collect`, besides one PUT per file group,
-/// one delete per outbox key and the conditional [`SVC_TRIM_CALLS`]: the manifest write (which
-/// also claims the lease), the cursor CAS, and GC's manifest read/write headroom.
-const POST_COLLECT_CALLS: u32 = 4;
+/// Calls a fresh transaction spends after `collect`, besides one PUT per file group,
+/// one delete per outbox key and the conditional [`SVC_TRIM_CALLS`]: the cursor claim CAS
+/// (`admin_cas_gen`), the fallback cursor GET when `admin_cas_gen` returns no generation, and
+/// the commit cursor CAS.
+const POST_COLLECT_CALLS: u32 = 3;
 /// The svc audit outbox trim's read and CAS, spent only when the transaction archived svc rows.
 const SVC_TRIM_CALLS: u32 = 2;
 /// Bucket bodies a scan keeps in memory for `collect`, so a bucket found and archived by the
@@ -73,8 +73,6 @@ const KV_PAGE: u32 = 1000;
 const MAX_SVC_ENTRIES: u64 = 200;
 const FOS_PUT_TIMEOUT: Duration = Duration::from_secs(30);
 const CURSOR_PREFIX: &str = "logs:cursor:";
-const MANIFEST_PREFIX: &str = "logs:flush_txn:";
-const LEASE_KEY: &str = "logs:flush_lease";
 const CACHE_KINDS: [LogKind; 3] = [
     LogKind::FosUsage,
     LogKind::ApiTelemetry,
@@ -127,13 +125,19 @@ pub struct Cursor {
     pub expired: u64,
     pub dropped: u64,
     pub global_end: u64,
-    /// Last committed flush transaction; a manifest is committed only when this matches its id.
+    /// Last committed flush transaction id.
     pub txn_id: String,
     /// `(kind, epoch_hour, sid)` flushed hours whose Core Cache surrogate key is not yet purged.
     pub purge_due: Vec<(String, u64, String)>,
     /// The last flush left sources it could not read within its call, cache-op or size bounds;
     /// the next one is due without waiting for `flush_min_interval_s`.
     pub behind: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_txn: Option<PendingTxn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_owner: Option<String>,
+    #[serde(default)]
+    lease_expires_at: u64,
 }
 
 impl Pending {
@@ -144,6 +148,10 @@ impl Pending {
 }
 
 impl Cursor {
+    fn is_lease_held(&self, now: u64) -> bool {
+        self.lease_expires_at > now
+    }
+
     fn advance_cache_min(&mut self) {
         self.pending.recompute();
         let bound = self
@@ -162,11 +170,10 @@ struct Notes {
     outbox_depth: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-struct Manifest {
+struct PendingTxn {
     txn_id: String,
-    cursor_generation: Option<String>,
     start_min: u64,
     buckets: Vec<Entry>,
     outbox_keys: Vec<String>,
@@ -196,27 +203,16 @@ struct Manifest {
     svc_planned_trim: Option<usize>,
     #[serde(default)]
     svc_caught_up: bool,
+    #[serde(default)]
+    left: bool,
     notes: Notes,
     outputs: Vec<String>,
-    next_cursor: Cursor,
     created_at: u64,
-    committed: bool,
     gc_next: usize,
-    gc_done: bool,
-    /// Only manifests built before `cron_ticks` retired carry its rows; new ones leave this
+    /// Only transactions built before `cron_ticks` retired carry its rows; new ones leave this
     /// false, so resuming an old one rebuilds the same files.
     keep_idle: bool,
     note_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lease_owner: Option<String>,
-    #[serde(default)]
-    lease_expires_at: u64,
-}
-
-impl Manifest {
-    fn is_lease_held(&self, now: u64) -> bool {
-        self.lease_expires_at > now
-    }
 }
 
 pub struct FlushTarget<'a> {
@@ -270,10 +266,6 @@ pub enum ClearError {
 
 fn cursor_key(sid: &str) -> String {
     format!("{CURSOR_PREFIX}{sid}")
-}
-
-fn manifest_key(sid: &str) -> String {
-    format!("{MANIFEST_PREFIX}{sid}")
 }
 
 fn parse<T: for<'de> Deserialize<'de> + Default>(record: &Option<Record>) -> T {
@@ -531,8 +523,8 @@ pub(crate) fn svc_slice_anchor(entries: &[Value]) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn manifest_svc_matches(manifest: &Manifest, svc_val: Option<&Value>) -> bool {
-    if manifest.svc_range.0 >= manifest.svc_range.1 {
+fn txn_svc_matches(txn: &PendingTxn, svc_val: Option<&Value>) -> bool {
+    if txn.svc_range.0 >= txn.svc_range.1 {
         return true;
     }
     let Some(value) = svc_val else {
@@ -543,17 +535,17 @@ fn manifest_svc_matches(manifest: &Manifest, svc_val: Option<&Value>) -> bool {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let Some(obs_base) = manifest.svc_observed_base else {
+    let Some(obs_base) = txn.svc_observed_base else {
         return false;
     };
     if raw_base != obs_base {
         return false;
     }
-    let eff_base = manifest.svc_virtual_base.unwrap_or(obs_base);
-    let Some(archived_in_kv_u64) = manifest
+    let eff_base = txn.svc_virtual_base.unwrap_or(obs_base);
+    let Some(archived_in_kv_u64) = txn
         .svc_kv_archived
         .and_then(|kv_arch| kv_arch.checked_sub(raw_base))
-        .or_else(|| manifest.svc_range.1.checked_sub(eff_base))
+        .or_else(|| txn.svc_range.1.checked_sub(eff_base))
     else {
         return false;
     };
@@ -563,8 +555,7 @@ fn manifest_svc_matches(manifest: &Manifest, svc_val: Option<&Value>) -> bool {
     if archived_in_kv == 0 || archived_in_kv > entries.len() {
         return false;
     }
-    manifest.svc_prefix_anchor.as_deref()
-        == Some(svc_slice_anchor(&entries[..archived_in_kv]).as_str())
+    txn.svc_prefix_anchor.as_deref() == Some(svc_slice_anchor(&entries[..archived_in_kv]).as_str())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -839,9 +830,9 @@ fn rollup_idle_ticks(rows: Vec<Value>) -> Vec<Value> {
     out
 }
 
-fn note_rows(sid: &str, manifest: &Manifest) -> Vec<LogRow> {
-    let notes = &manifest.notes;
-    let now_ms = manifest.note_ms;
+fn note_rows(sid: &str, txn: &PendingTxn) -> Vec<LogRow> {
+    let notes = &txn.notes;
+    let now_ms = txn.note_ms;
     let mut rows = Vec::new();
     for (code, count, message) in [
         (
@@ -872,7 +863,7 @@ fn note_rows(sid: &str, manifest: &Manifest) -> Vec<LogRow> {
                 LogKind::PlatformErrors,
                 json!({
                     "timestamp": now_ms,
-                    "event_id": audit_event_id(&format!("flush_note:{code}:{sid}"), manifest.start_min),
+                    "event_id": audit_event_id(&format!("flush_note:{code}:{sid}"), txn.start_min),
                     "service_id": sid, "severity": "warn", "error_domain": "telemetry",
                     "code": code, "caller": "cron:log_flush", "message": message,
                 }),
@@ -946,19 +937,27 @@ struct Lease<'a, R: Runtime> {
     runtime: &'a R,
     expires_at: u64,
     owner: String,
-    separate_key: bool,
+    cursor_gen: RefCell<Option<String>>,
     released: Cell<bool>,
 }
 
 impl<'a, R: Runtime> Lease<'a, R> {
-    fn manifest(runtime: &'a R, expires_at: u64, owner: String) -> Self {
+    fn new(runtime: &'a R, expires_at: u64, owner: String, cursor_gen: Option<String>) -> Self {
         Self {
             runtime,
             expires_at,
             owner,
-            separate_key: false,
+            cursor_gen: RefCell::new(cursor_gen),
             released: Cell::new(false),
         }
+    }
+
+    fn known_gen(&self) -> Option<String> {
+        self.cursor_gen.borrow().clone()
+    }
+
+    fn set_gen(&self, cursor_gen: Option<String>) {
+        *self.cursor_gen.borrow_mut() = cursor_gen;
     }
 
     fn is_fresh(&self) -> bool {
@@ -977,76 +976,94 @@ impl<'a, R: Runtime> Lease<'a, R> {
         self.released.set(true);
     }
 
-    fn release(self) {
-        if !self.separate_key {
+    fn release_cursor(self, sid: &str, cursor_state: &Cursor) {
+        if self.released.get() || !self.is_fresh() {
             return;
         }
-        if !self.is_fresh() {
-            if !self.is_unexpired() || self.runtime.admin_remaining_calls() < 2 {
-                return;
+        let key = cursor_key(sid);
+        let known = self.known_gen();
+        let min_calls = if known.is_some() { 1 } else { 2 };
+        if self.runtime.admin_remaining_calls() < min_calls {
+            return;
+        }
+        let (generation, mut cleared) = match known {
+            Some(g) => (g, cursor_state.clone()),
+            None => {
+                let Ok(Some(record)) = self.runtime.admin_get(&key) else {
+                    return;
+                };
+                let cursor: Cursor = parse(&Some(record.clone()));
+                if cursor.lease_owner.as_deref() != Some(self.owner.as_str())
+                    || !self.is_unexpired()
+                {
+                    return;
+                }
+                (record.generation, cursor)
             }
-            let Ok(Some(record)) = self.runtime.admin_get(LEASE_KEY) else {
-                return;
-            };
-            if record.value["owner"].as_str() != Some(self.owner.as_str()) || !self.is_unexpired() {
-                return;
-            }
-        }
-        let _ = self.runtime.kv_delete(LEASE_KEY);
-    }
-
-    fn release_manifest(self, sid: &str) {
-        if self.separate_key
-            || self.released.get()
-            || !self.is_fresh()
-            || self.runtime.admin_remaining_calls() < 2
-        {
-            return;
-        }
-        let key = manifest_key(sid);
-        let Ok(Some(record)) = self.runtime.admin_get(&key) else {
-            return;
         };
-        let mut manifest: Manifest = parse(&Some(record.clone()));
-        if manifest.lease_owner.as_deref() != Some(self.owner.as_str()) || !self.is_unexpired() {
+        if !self.is_unexpired() {
             return;
         }
-        manifest.lease_owner = None;
-        manifest.lease_expires_at = 0;
+        cleared.lease_owner = None;
+        cleared.lease_expires_at = 0;
         let _ = self
             .runtime
-            .admin_cas(&key, Some(&record.generation), &to_value(&manifest));
+            .admin_cas(&key, Some(&generation), &to_value(&cleared));
     }
 }
 
-fn acquire_lease<'a, R: Runtime>(
-    runtime: &'a R,
-    txn_id: Option<&str>,
-) -> Result<Option<Lease<'a, R>>, String> {
-    let now = runtime.now();
-    let expires_at = now.saturating_add(LEASE_SECONDS);
-    let owner = runtime
-        .random()
-        .map(hex::encode)
-        .unwrap_or_else(|_| format!("{now}-{}", txn_id.unwrap_or("")));
-    let value = json!({"txn_id": txn_id, "owner": owner, "expires_at": expires_at});
-    let current = runtime.admin_get(LEASE_KEY)?;
-    let generation = match &current {
-        None => None,
-        Some(record) if record.value["expires_at"].as_u64().unwrap_or(0) <= now => {
-            Some(record.generation.as_str())
+enum CursorCommit {
+    Committed,
+    Fenced,
+    Stopped,
+}
+
+fn commit_cursor_update<R: Runtime>(
+    runtime: &R,
+    sid: &str,
+    cursor: &Cursor,
+    lease: &Lease<'_, R>,
+    started: Instant,
+) -> Result<CursorCommit, String> {
+    let key = cursor_key(sid);
+    let generation = match lease.known_gen() {
+        Some(g) => g,
+        None => {
+            let Some(record) = runtime.admin_get(&key)? else {
+                return Ok(CursorCommit::Fenced);
+            };
+            lease.set_gen(Some(record.generation.clone()));
+            record.generation
         }
-        Some(_) => return Ok(None),
     };
-    Ok(runtime
-        .admin_cas(LEASE_KEY, generation, &value)?
-        .then_some(Lease {
-            runtime,
-            expires_at,
-            owner,
-            separate_key: true,
-            released: Cell::new(false),
-        }))
+    if !lease.can_mutate(started) {
+        return Ok(CursorCommit::Stopped);
+    }
+    if runtime.admin_cas(&key, Some(&generation), &to_value(cursor))? {
+        lease.mark_released();
+        Ok(CursorCommit::Committed)
+    } else {
+        Ok(CursorCommit::Fenced)
+    }
+}
+
+fn head_file(runtime: &impl Runtime, target: &FlushTarget<'_>, key: &str) -> Result<bool, String> {
+    let response = runtime.admin_fos(FosRequest {
+        timeout: FOS_PUT_TIMEOUT,
+        ..FosRequest::new(
+            "HEAD",
+            target.region,
+            target.bucket,
+            key,
+            target.access_key,
+            target.secret_key,
+        )
+    })?;
+    match response.status {
+        200..=299 => Ok(true),
+        404 => Ok(false),
+        status => Err(format!("object_head_failed:{status}")),
+    }
 }
 
 fn put_file(
@@ -1074,20 +1091,13 @@ fn put_file(
     }
 }
 
-fn save_manifest(runtime: &impl Runtime, sid: &str, manifest: &Manifest) -> Result<(), String> {
-    let key = manifest_key(sid);
-    let generation = runtime.admin_get(&key)?.map(|record| record.generation);
-    if runtime.admin_cas(&key, generation.as_deref(), &to_value(manifest))? {
-        Ok(())
-    } else {
-        Err("manifest_conflict".into())
-    }
-}
-
 /// Removes flushed entries and records the purge obligations for the flushed hours.
-fn build_next_cursor(cursor: &Cursor, manifest: &Manifest, now: u64) -> Cursor {
+fn build_next_cursor(cursor: &Cursor, txn: &PendingTxn, now: u64) -> Cursor {
     let mut next = cursor.clone();
-    let flushed: BTreeSet<&Entry> = manifest.buckets.iter().collect();
+    next.active_txn = None;
+    next.lease_owner = None;
+    next.lease_expires_at = 0;
+    let flushed: BTreeSet<&Entry> = txn.buckets.iter().collect();
     next.pending
         .nonempty
         .retain(|entry| !flushed.contains(entry));
@@ -1097,55 +1107,55 @@ fn build_next_cursor(cursor: &Cursor, manifest: &Manifest, now: u64) -> Cursor {
         None => next.scan_min.max(cursor.cache_min),
     };
     let mut due: BTreeSet<(String, u64, String)> = next.purge_due.iter().cloned().collect();
-    for (kind, minute, _, _, bucket_sid) in &manifest.buckets {
+    for (kind, minute, _, _, bucket_sid) in &txn.buckets {
         due.insert((kind.clone(), minute / 60, bucket_sid.clone()));
     }
     next.purge_due = due.into_iter().collect();
-    if let Some(max_seq) = manifest.auth_keys.iter().filter_map(|k| auth_seq(k)).max() {
+    if let Some(max_seq) = txn.auth_keys.iter().filter_map(|k| auth_seq(k)).max() {
         next.audit_seq = Some(max_seq.max(next.audit_seq.unwrap_or(0)));
     }
     let prev_svc_flush_s = cursor
         .last_svc_flush_s
         .or((cursor.last_flush_s > 0).then_some(cursor.last_flush_s));
-    if manifest.svc_range.0 < manifest.svc_range.1 {
-        next.svc_outbox_archived = manifest.svc_range.1;
-        next.svc_kv_archived = manifest.svc_kv_archived;
-        next.svc_rebased_base = manifest.svc_virtual_base;
-        next.svc_archived_anchor = manifest.svc_archived_anchor.clone();
-        next.svc_head_anchor = manifest.svc_head_anchor.clone();
-        next.svc_prefix_anchor = manifest.svc_prefix_anchor.clone();
-        next.svc_trimmed_base = manifest.svc_trimmed_base;
-        next.svc_trimmed_prefix_anchor = manifest.svc_trimmed_prefix_anchor.clone();
-        if let Some(obs_base) = manifest.svc_observed_base {
+    if txn.svc_range.0 < txn.svc_range.1 {
+        next.svc_outbox_archived = txn.svc_range.1;
+        next.svc_kv_archived = txn.svc_kv_archived;
+        next.svc_rebased_base = txn.svc_virtual_base;
+        next.svc_archived_anchor = txn.svc_archived_anchor.clone();
+        next.svc_head_anchor = txn.svc_head_anchor.clone();
+        next.svc_prefix_anchor = txn.svc_prefix_anchor.clone();
+        next.svc_trimmed_base = txn.svc_trimmed_base;
+        next.svc_trimmed_prefix_anchor = txn.svc_trimmed_prefix_anchor.clone();
+        if let Some(obs_base) = txn.svc_observed_base {
             next.svc_last_base = Some(obs_base);
             if obs_base == 0 {
-                if let Some(ref anchor) = manifest.svc_zero_anchor {
+                if let Some(ref anchor) = txn.svc_zero_anchor {
                     next.svc_zero_anchor = Some(anchor.clone());
-                    next.svc_zero_virtual_base = manifest.svc_zero_virtual_base;
+                    next.svc_zero_virtual_base = txn.svc_zero_virtual_base;
                 }
             } else {
                 next.svc_zero_anchor = None;
                 next.svc_zero_virtual_base = 0;
             }
-        } else if let Some(ref anchor) = manifest.svc_zero_anchor {
+        } else if let Some(ref anchor) = txn.svc_zero_anchor {
             next.svc_zero_anchor = Some(anchor.clone());
-            next.svc_zero_virtual_base = manifest.svc_zero_virtual_base;
+            next.svc_zero_virtual_base = txn.svc_zero_virtual_base;
         }
         next.last_svc_flush_s = Some(now);
-    } else if manifest.svc_caught_up {
-        next.svc_kv_archived = manifest.svc_kv_archived;
-        next.svc_rebased_base = manifest.svc_virtual_base;
-        next.svc_archived_anchor = manifest.svc_archived_anchor.clone();
-        next.svc_head_anchor = manifest.svc_head_anchor.clone();
-        next.svc_prefix_anchor = manifest.svc_prefix_anchor.clone();
-        next.svc_trimmed_base = manifest.svc_trimmed_base;
-        next.svc_trimmed_prefix_anchor = manifest.svc_trimmed_prefix_anchor.clone();
-        if let Some(obs_base) = manifest.svc_observed_base {
+    } else if txn.svc_caught_up {
+        next.svc_kv_archived = txn.svc_kv_archived;
+        next.svc_rebased_base = txn.svc_virtual_base;
+        next.svc_archived_anchor = txn.svc_archived_anchor.clone();
+        next.svc_head_anchor = txn.svc_head_anchor.clone();
+        next.svc_prefix_anchor = txn.svc_prefix_anchor.clone();
+        next.svc_trimmed_base = txn.svc_trimmed_base;
+        next.svc_trimmed_prefix_anchor = txn.svc_trimmed_prefix_anchor.clone();
+        if let Some(obs_base) = txn.svc_observed_base {
             next.svc_last_base = Some(obs_base);
             if obs_base == 0 {
-                if let Some(ref anchor) = manifest.svc_zero_anchor {
+                if let Some(ref anchor) = txn.svc_zero_anchor {
                     next.svc_zero_anchor = Some(anchor.clone());
-                    next.svc_zero_virtual_base = manifest.svc_zero_virtual_base;
+                    next.svc_zero_virtual_base = txn.svc_zero_virtual_base;
                 }
             } else {
                 next.svc_zero_anchor = None;
@@ -1156,56 +1166,50 @@ fn build_next_cursor(cursor: &Cursor, manifest: &Manifest, now: u64) -> Cursor {
     } else {
         next.last_svc_flush_s = prev_svc_flush_s;
     }
-    next.txn_id = manifest.txn_id.clone();
+    next.txn_id = txn.txn_id.clone();
     next.last_flush_s = now;
     next.expired = 0;
     next.dropped = 0;
+    next.behind = txn.left;
     next
 }
 
-fn manifest_sources(manifest: &Manifest) -> Vec<SourceId> {
-    let mut sources: Vec<SourceId> = manifest
-        .buckets
-        .iter()
-        .cloned()
-        .map(SourceId::Bucket)
-        .collect();
-    sources.extend(manifest.outbox_keys.iter().cloned().map(SourceId::Outbox));
-    sources.extend(manifest.auth_keys.iter().cloned().map(SourceId::Auth));
-    if manifest.svc_range.0 < manifest.svc_range.1 {
-        sources.push(SourceId::Svc(manifest.svc_range.0, manifest.svc_range.1));
+fn txn_sources(txn: &PendingTxn) -> Vec<SourceId> {
+    let mut sources: Vec<SourceId> = txn.buckets.iter().cloned().map(SourceId::Bucket).collect();
+    sources.extend(txn.outbox_keys.iter().cloned().map(SourceId::Outbox));
+    sources.extend(txn.auth_keys.iter().cloned().map(SourceId::Auth));
+    if txn.svc_range.0 < txn.svc_range.1 {
+        sources.push(SourceId::Svc(txn.svc_range.0, txn.svc_range.1));
     }
     sources
 }
 
-fn read_manifest_rows_with(
+fn read_txn_rows_with(
     runtime: &impl Runtime,
     sid: &str,
-    manifest: &Manifest,
+    txn: &PendingTxn,
     verified_svc: Option<&Value>,
 ) -> Result<Vec<LogRow>, String> {
-    let mut rows = note_rows(sid, manifest);
+    let mut rows = note_rows(sid, txn);
     let mut kept = Kept::default();
-    for source in manifest_sources(manifest) {
+    for source in txn_sources(txn) {
         rows.extend(read_source_with(
             runtime,
             sid,
             &source,
             &mut kept,
             verified_svc,
-            manifest.svc_virtual_base,
+            txn.svc_virtual_base,
         )?);
     }
     Ok(rows)
 }
 
 struct Collected {
-    manifest: Manifest,
+    txn: PendingTxn,
     rows: Vec<LogRow>,
-    /// Some source was left for a later flush.
-    left: bool,
     /// Prelisted `"audit:"` keys so commit GC skips re-listing; `Some(vec![])` when the
-    /// sequential next-key probe found no new audit key, `None` when listing was deferred.
+    /// bounded sequential probe stopped at `Ok(None)`, `None` when listing was deferred.
     audit_keys: Option<Vec<String>>,
 }
 
@@ -1224,7 +1228,6 @@ fn collect(
     runtime: &impl Runtime,
     sid: &str,
     cursor: &Cursor,
-    generation: Option<String>,
     skip: &BTreeSet<String>,
     reserve: u32,
     kept: &mut Kept,
@@ -1246,7 +1249,7 @@ fn collect(
             + if svc { SVC_TRIM_CALLS } else { 0 }
             + (groups + deletes) as u32
     };
-    let mut prefetched_auth: Option<(String, Record)> = None;
+    let mut prefetched_auth: BTreeMap<String, Record> = BTreeMap::new();
     let mut auth_list_deferred = false;
     let (mut auth, all_audit_keys): (Vec<(u64, String)>, Option<Vec<String>>) =
         match cursor.audit_seq {
@@ -1261,25 +1264,47 @@ fn collect(
             Some(archived) => {
                 let mut auth = Vec::new();
                 let mut all_keys = Some(Vec::new());
-                if let Some(next_seq) = archived.checked_add(1) {
-                    // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys and GC only
-                    // removes `seq <= archived`, so probing `archived + 1` replaces a Class A list.
-                    let next_key = format!("audit:{next_seq:020}");
-                    if let Some(record) = runtime.admin_get(&next_key)? {
-                        prefetched_auth = Some((next_key.clone(), record));
-                        if runtime.admin_remaining_calls() > after(0, 0, false) + 1 {
-                            let (keys, _) = list_keys(runtime, "audit:", 11)?;
-                            auth = keys
-                                .iter()
-                                .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
-                                .filter(|(seq, _)| *seq > archived)
-                                .collect();
-                            all_keys = Some(keys);
-                        } else {
-                            auth.push((next_seq, next_key));
-                            all_keys = None;
-                            auth_list_deferred = true;
+                let mut found_burst = false;
+                let mut probe_err = false;
+                // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys and GC only
+                // removes `seq <= archived`, so probing up to 3 contiguous keys replaces a Class A list.
+                for offset in 1..=3u64 {
+                    let Some(seq) = archived.checked_add(offset) else {
+                        break;
+                    };
+                    if offset > 1 && runtime.admin_remaining_calls() <= after(0, 0, false) + 1 {
+                        all_keys = None;
+                        auth_list_deferred = true;
+                        break;
+                    }
+                    let key = format!("audit:{seq:020}");
+                    match runtime.admin_get(&key) {
+                        Ok(Some(record)) => {
+                            prefetched_auth.insert(key.clone(), record);
+                            auth.push((seq, key));
+                            if offset == 3 {
+                                found_burst = true;
+                            }
                         }
+                        Ok(None) => break,
+                        Err(_) => {
+                            probe_err = true;
+                            break;
+                        }
+                    }
+                }
+                if (found_burst || probe_err) && !auth_list_deferred {
+                    if runtime.admin_remaining_calls() > after(0, 0, false) + 1 {
+                        let (keys, _) = list_keys(runtime, "audit:", 11)?;
+                        auth = keys
+                            .iter()
+                            .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
+                            .filter(|(seq, _)| *seq > archived)
+                            .collect();
+                        all_keys = Some(keys);
+                    } else {
+                        all_keys = None;
+                        auth_list_deferred = true;
                     }
                 }
                 (auth, all_keys)
@@ -1351,8 +1376,7 @@ fn collect(
         }
     }
 
-    let mut manifest = Manifest {
-        cursor_generation: generation,
+    let mut txn = PendingTxn {
         start_min: now / 60,
         created_at: now,
         svc_virtual_base,
@@ -1370,7 +1394,7 @@ fn collect(
     };
     let mut rows = Vec::new();
     // The note rows' file is written with the sources', so it is budgeted from the start.
-    let mut groups = group_count(&note_rows(sid, &manifest));
+    let mut groups = group_count(&note_rows(sid, &txn));
     let mut left = auth_list_deferred;
     let mut included = 0usize;
     let mut unkept_lookups = 0u32;
@@ -1393,18 +1417,16 @@ fn collect(
                 open[class] = false;
                 continue;
             };
-            let deletes = manifest.outbox_keys.len();
-            let has_svc = manifest.svc_range.1 > 0 || matches!(source, SourceId::Svc(..));
+            let deletes = txn.outbox_keys.len();
+            let has_svc = txn.svc_range.1 > 0 || matches!(source, SourceId::Svc(..));
             let in_kept = match &source {
                 SourceId::Bucket(entry) => LogKind::parse(&entry.0)
                     .map(|kind| bucket_key(kind, &entry.4, entry.1, entry.2))
                     .is_some_and(|key| kept.bodies.contains_key(&key)),
                 _ => false,
             };
-            let auth_prefetched = matches!(
-                &source,
-                SourceId::Auth(key) if prefetched_auth.as_ref().is_some_and(|(k, _)| k == key)
-            );
+            let auth_prefetched =
+                matches!(&source, SourceId::Auth(key) if prefetched_auth.contains_key(key));
             let fits = match &source {
                 SourceId::Bucket(_) => {
                     in_kept
@@ -1425,23 +1447,22 @@ fn collect(
                 if matches!(source, SourceId::Bucket(_)) && !in_kept {
                     unkept_lookups += 1;
                 }
-                source_rows = match (&source, &prefetched_auth) {
-                    (SourceId::Auth(key), Some((prefetched_key, record)))
-                        if key == prefetched_key =>
-                    {
-                        auth_seq(key)
-                            .map(|seq| {
+                source_rows = match &source {
+                    SourceId::Auth(key) if prefetched_auth.contains_key(key) => prefetched_auth
+                        .get(key)
+                        .and_then(|record| {
+                            auth_seq(key).map(|seq| {
                                 vec![(LogKind::AdminAudit, auth_audit_row(sid, seq, &record.value))]
                             })
-                            .unwrap_or_default()
-                    }
+                        })
+                        .unwrap_or_default(),
                     _ => read_source_with(
                         runtime,
                         sid,
                         &source,
                         kept,
                         svc.as_ref(),
-                        manifest.svc_virtual_base,
+                        txn.svc_virtual_base,
                     )?,
                 };
                 let mut next = groups.clone();
@@ -1468,14 +1489,14 @@ fn collect(
             included += 1;
             rows.extend(source_rows);
             match source {
-                SourceId::Bucket(entry) => manifest.buckets.push(entry),
-                SourceId::Outbox(key) => manifest.outbox_keys.push(key),
-                SourceId::Auth(key) => manifest.auth_keys.push(key),
+                SourceId::Bucket(entry) => txn.buckets.push(entry),
+                SourceId::Outbox(key) => txn.outbox_keys.push(key),
+                SourceId::Auth(key) => txn.auth_keys.push(key),
                 SourceId::Svc(from, to) => {
-                    if manifest.svc_range.0 == manifest.svc_range.1 {
-                        manifest.svc_range = (from, to);
+                    if txn.svc_range.0 == txn.svc_range.1 {
+                        txn.svc_range = (from, to);
                     } else {
-                        manifest.svc_range.1 = to;
+                        txn.svc_range.1 = to;
                     }
                 }
             }
@@ -1487,40 +1508,39 @@ fn collect(
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        if manifest.svc_range.0 < manifest.svc_range.1 {
-            let archived_in_kv_after = (manifest.svc_range.1 - effective_svc_base) as usize;
-            manifest.svc_kv_archived = raw_base.checked_add(archived_in_kv_after as u64);
-            manifest.svc_archived_anchor = entries
+        if txn.svc_range.0 < txn.svc_range.1 {
+            let archived_in_kv_after = (txn.svc_range.1 - effective_svc_base) as usize;
+            txn.svc_kv_archived = raw_base.checked_add(archived_in_kv_after as u64);
+            txn.svc_archived_anchor = entries
                 .get(archived_in_kv_after.saturating_sub(1))
                 .map(svc_entry_anchor);
-            manifest.svc_head_anchor = entries.first().map(svc_entry_anchor);
+            txn.svc_head_anchor = entries.first().map(svc_entry_anchor);
             if archived_in_kv_after > 0 && archived_in_kv_after <= entries.len() {
-                manifest.svc_prefix_anchor =
-                    Some(svc_slice_anchor(&entries[..archived_in_kv_after]));
+                txn.svc_prefix_anchor = Some(svc_slice_anchor(&entries[..archived_in_kv_after]));
                 let planned_trim = entries
                     .len()
                     .saturating_sub(SVC_OUTBOX_KEEP)
                     .min(archived_in_kv_after);
-                manifest.svc_planned_trim = Some(planned_trim);
+                txn.svc_planned_trim = Some(planned_trim);
                 if planned_trim > 0 && planned_trim < archived_in_kv_after {
-                    manifest.svc_trimmed_base = effective_svc_base.checked_add(planned_trim as u64);
-                    manifest.svc_trimmed_prefix_anchor = Some(svc_slice_anchor(
+                    txn.svc_trimmed_base = effective_svc_base.checked_add(planned_trim as u64);
+                    txn.svc_trimmed_prefix_anchor = Some(svc_slice_anchor(
                         &entries[planned_trim..archived_in_kv_after],
                     ));
                 }
             }
-        } else if manifest.svc_caught_up {
-            manifest.svc_kv_archived = raw_base.checked_add(svc_epoch_archived_in_kv as u64);
-            manifest.svc_archived_anchor = if svc_epoch_archived_in_kv > 0 {
+        } else if txn.svc_caught_up {
+            txn.svc_kv_archived = raw_base.checked_add(svc_epoch_archived_in_kv as u64);
+            txn.svc_archived_anchor = if svc_epoch_archived_in_kv > 0 {
                 entries
                     .get(svc_epoch_archived_in_kv - 1)
                     .map(svc_entry_anchor)
             } else {
                 cursor.svc_archived_anchor.clone()
             };
-            manifest.svc_head_anchor = entries.first().map(svc_entry_anchor);
+            txn.svc_head_anchor = entries.first().map(svc_entry_anchor);
             if svc_epoch_archived_in_kv > 0 && svc_epoch_archived_in_kv <= entries.len() {
-                manifest.svc_prefix_anchor =
+                txn.svc_prefix_anchor =
                     Some(svc_slice_anchor(&entries[..svc_epoch_archived_in_kv]));
             }
         }
@@ -1529,109 +1549,51 @@ fn collect(
         effective_svc_base
             .saturating_add(value["_audit_outbox"].as_array().map_or(0, Vec::len) as u64)
     });
-    left |= truncated || manifest.svc_range.1.max(svc_effective_archived) < svc_end;
+    txn.left = left || truncated || txn.svc_range.1.max(svc_effective_archived) < svc_end;
     Ok(Collected {
-        manifest,
+        txn,
         rows,
-        left,
         audit_keys: all_audit_keys,
     })
 }
 
-fn txn_id(sid: &str, manifest: &Manifest) -> String {
+fn txn_id(sid: &str, txn: &PendingTxn) -> String {
     let inputs = json!([
         sid,
-        manifest.start_min,
-        manifest.buckets,
-        manifest.outbox_keys,
-        manifest.auth_keys,
-        manifest.svc_range,
-        manifest.notes,
+        txn.start_min,
+        txn.buckets,
+        txn.outbox_keys,
+        txn.auth_keys,
+        txn.svc_range,
+        txn.notes,
     ]);
     compute_common::crypto::sha256_hex(inputs.to_string().as_bytes())
 }
 
-struct PreparedFiles(Vec<(String, LogKind, Vec<Value>)>);
-
-/// Core of a transaction. `prepared` is `None` on resume, when durable sources are re-read.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn run_txn(
-    runtime: &impl Runtime,
-    sid: &str,
-    target: &FlushTarget<'_>,
-    manifest: &mut Manifest,
-    prepared: Option<PreparedFiles>,
-    started: Instant,
-    report: &mut FlushReport,
-) -> Result<bool, String> {
-    run_txn_with(
-        runtime, sid, target, manifest, prepared, None, None, started, report,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_txn_with<R: Runtime>(
+fn put_txn_files<R: Runtime>(
     runtime: &R,
-    sid: &str,
     target: &FlushTarget<'_>,
-    manifest: &mut Manifest,
-    prepared: Option<PreparedFiles>,
-    verified_svc: Option<&Value>,
-    lease: Option<&Lease<'_, R>>,
+    files: Vec<(String, LogKind, Vec<Value>)>,
+    only_keys: Option<&BTreeSet<String>>,
+    lease: &Lease<'_, R>,
     started: Instant,
     report: &mut FlushReport,
 ) -> Result<bool, String> {
-    let can_mutate = || {
-        lease.map_or_else(
-            || !over_wall_time(runtime, started),
-            |l| l.can_mutate(started),
-        )
-    };
-    // A fresh transaction (rows in hand) has a new id no cursor can carry yet.
-    let already_committed = prepared.is_none()
-        && runtime.admin_get(&cursor_key(sid))?.is_some_and(|record| {
-            record.value["txn_id"].as_str() == Some(manifest.txn_id.as_str())
-        });
-    if !already_committed {
-        let files = match prepared {
-            Some(PreparedFiles(files)) => files,
-            None => build_files(
-                target.ops_prefix,
-                manifest.start_min,
-                &manifest.txn_id,
-                manifest.keep_idle,
-                read_manifest_rows_with(runtime, sid, manifest, verified_svc)?,
-            ),
-        };
-        for (key, kind, file_rows) in files {
-            if !can_mutate() {
-                report.status = FlushStatus::Stopped;
-                return Ok(false);
-            }
-            let encoded = schema::to_parquet(kind, &file_rows)?;
-            let encoded_len = encoded.len() as u64;
-            put_file(runtime, target, &key, encoded)?;
-            report.files += 1;
-            report.rows += file_rows.len() as u64;
-            report.bytes_written += encoded_len;
+    for (key, kind, file_rows) in files {
+        if only_keys.is_some_and(|keys| !keys.contains(&key)) {
+            continue;
         }
-        if !can_mutate() {
+        if !lease.can_mutate(started) {
             report.status = FlushStatus::Stopped;
             return Ok(false);
         }
-        let committed = runtime.admin_cas(
-            &cursor_key(sid),
-            manifest.cursor_generation.as_deref(),
-            &to_value(&manifest.next_cursor),
-        )?;
-        if !committed {
-            return Err("flush_fenced".into());
-        }
+        let encoded = schema::to_parquet(kind, &file_rows)?;
+        let encoded_len = encoded.len() as u64;
+        put_file(runtime, target, &key, encoded)?;
+        report.files += 1;
+        report.rows += file_rows.len() as u64;
+        report.bytes_written += encoded_len;
     }
-    // The cursor carrying the txn id is the commit; the GC's manifest write records it, so a
-    // second write here would only spend a call a source delete needs.
-    manifest.committed = true;
     Ok(true)
 }
 
@@ -1691,102 +1653,50 @@ fn delete_files(
     }
 }
 
-enum AbandonOutcome {
-    NotFenced,
-    Abandoned,
-    Deferred,
-    Stopped,
-}
-
-/// An uncommitted manifest whose cursor generation moved without carrying its txn id can never
-/// commit (the CAS is fenced). Drops its orphan outputs and the manifest so the next tick re-plans
-/// from the current cursor; sources are untouched, so nothing is lost.
-fn abandon_fenced<R: Runtime>(
-    runtime: &R,
-    sid: &str,
-    target: &FlushTarget<'_>,
-    manifest: &Manifest,
-    cursor_record: &Option<Record>,
-    lease: &Lease<'_, R>,
-    started: Instant,
-) -> Result<AbandonOutcome, String> {
-    let moved = cursor_record.as_ref().map(|r| r.generation.as_str())
-        != manifest.cursor_generation.as_deref();
-    let carries_txn = cursor_record
-        .as_ref()
-        .is_some_and(|r| r.value["txn_id"].as_str() == Some(manifest.txn_id.as_str()));
-    if !moved || carries_txn {
-        return Ok(AbandonOutcome::NotFenced);
-    }
-    if !lease.can_mutate(started) {
-        return Ok(AbandonOutcome::Stopped);
-    }
-    let delete_calls = manifest.outputs.len().div_ceil(1000) as u32;
-    if runtime.admin_remaining_calls() < delete_calls + 2 {
-        return Ok(AbandonOutcome::Deferred);
-    }
-    if !lease.can_mutate(started) {
-        return Ok(AbandonOutcome::Stopped);
-    }
-    delete_files(runtime, target, &manifest.outputs)?;
-    if !lease.can_mutate(started) {
-        return Ok(AbandonOutcome::Stopped);
-    }
-    runtime.kv_delete(&manifest_key(sid))?;
-    Ok(AbandonOutcome::Abandoned)
-}
-
-/// Idempotent cleanup driven by a committed manifest. Returns whether everything finished.
-/// Every step keeps the purge cursor write, the lease release and the caller's `reserve`.
+/// Idempotent cleanup driven by `active_txn` before step 6 commits `next_cursor`.
+/// Returns whether all outbox deletes and `trim_svc_outbox` finished.
 fn gc<R: Runtime>(
     runtime: &R,
     sid: &str,
-    manifest: &mut Manifest,
+    base_cursor: &mut Cursor,
+    txn: &mut PendingTxn,
     reserve: u32,
-    newly_committed: bool,
     lease: &Lease<'_, R>,
     started: Instant,
 ) -> Result<bool, String> {
-    let mut progressed = newly_committed;
+    let mut progressed = false;
     // With no svc rows archived (`svc_range.1 == 0`) the trim would remove nothing.
-    let trim = if manifest.svc_range.1 > 0 {
+    let trim = if txn.svc_range.1 > 0 {
         SVC_TRIM_CALLS
     } else {
         0
     };
-    // GC manifest read/write headroom plus the caller's reserve (and separate lease release on resume).
-    let tail = if lease.separate_key { 3 } else { 2 } + reserve;
-    while manifest.gc_next < manifest.outbox_keys.len() {
+    // Keep headroom for step 6 (or checkpointing `gc_next`): cursor CAS plus fallback GET when
+    // `admin_cas_gen` did not return a generation.
+    let tail = if lease.known_gen().is_some() { 1 } else { 2 } + reserve;
+    while txn.gc_next < txn.outbox_keys.len() {
         if !lease.can_mutate(started) || runtime.admin_remaining_calls() < 1 + trim + tail {
             break;
         }
-        runtime.kv_delete(&manifest.outbox_keys[manifest.gc_next])?;
-        manifest.gc_next += 1;
+        runtime.kv_delete(&txn.outbox_keys[txn.gc_next])?;
+        txn.gc_next += 1;
+        base_cursor.active_txn = Some(txn.clone());
         progressed = true;
     }
-    let mut done = manifest.gc_next >= manifest.outbox_keys.len();
+    let mut done = txn.gc_next >= txn.outbox_keys.len();
     if done && trim > 0 {
         done = lease.can_mutate(started)
             && runtime.admin_remaining_calls() >= trim + tail
-            && trim_svc_outbox(runtime, sid, manifest)?;
+            && trim_svc_outbox(runtime, sid, txn)?;
     }
-    if done && lease.can_mutate(started) {
-        manifest.gc_done = true;
-        runtime.kv_delete(&manifest_key(sid))?;
-        if !lease.separate_key {
-            lease.mark_released();
-        }
+    if done {
         Ok(true)
     } else {
         if progressed && lease.can_mutate(started) {
-            if !lease.separate_key {
-                manifest.lease_owner = None;
-                manifest.lease_expires_at = 0;
-            }
-            save_manifest(runtime, sid, manifest)?;
-            if !lease.separate_key {
-                lease.mark_released();
-            }
+            base_cursor.active_txn = Some(txn.clone());
+            base_cursor.lease_owner = None;
+            base_cursor.lease_expires_at = 0;
+            let _ = commit_cursor_update(runtime, sid, base_cursor, lease, started)?;
         }
         Ok(false)
     }
@@ -1797,7 +1707,7 @@ fn gc<R: Runtime>(
 /// so `GcPending` or same-tick DR replacements (including same-base `10 -> 10` and shifted-base
 /// `10 -> 20` or `10 -> 0`) never lose unarchived entries.
 /// A generation conflict leaves the outbox intact; the next tick retries.
-fn trim_svc_outbox(runtime: &impl Runtime, sid: &str, manifest: &Manifest) -> Result<bool, String> {
+fn trim_svc_outbox(runtime: &impl Runtime, sid: &str, txn: &PendingTxn) -> Result<bool, String> {
     let key = format!("svc:{sid}");
     let Some(record) = runtime.admin_get(&key)? else {
         return Ok(true);
@@ -1807,20 +1717,20 @@ fn trim_svc_outbox(runtime: &impl Runtime, sid: &str, manifest: &Manifest) -> Re
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let Some(exp_arch_anchor) = manifest.svc_archived_anchor.as_deref() else {
+    let Some(exp_arch_anchor) = txn.svc_archived_anchor.as_deref() else {
         return Ok(true);
     };
-    let Some(obs_base) = manifest.svc_observed_base else {
+    let Some(obs_base) = txn.svc_observed_base else {
         return Ok(true);
     };
     if raw_base != obs_base {
         return Ok(true);
     }
-    let eff_base = manifest.svc_virtual_base.unwrap_or(obs_base);
-    let Some(archived_in_kv_u64) = manifest
+    let eff_base = txn.svc_virtual_base.unwrap_or(obs_base);
+    let Some(archived_in_kv_u64) = txn
         .svc_kv_archived
         .and_then(|kv_arch| kv_arch.checked_sub(raw_base))
-        .or_else(|| manifest.svc_range.1.checked_sub(eff_base))
+        .or_else(|| txn.svc_range.1.checked_sub(eff_base))
     else {
         return Ok(true);
     };
@@ -1834,17 +1744,17 @@ fn trim_svc_outbox(runtime: &impl Runtime, sid: &str, manifest: &Manifest) -> Re
     if outbox.get(anchor_pos).map(svc_entry_anchor).as_deref() != Some(exp_arch_anchor) {
         return Ok(true);
     }
-    if let Some(exp_head) = manifest.svc_head_anchor.as_deref() {
+    if let Some(exp_head) = txn.svc_head_anchor.as_deref() {
         if outbox.first().map(svc_entry_anchor).as_deref() != Some(exp_head) {
             return Ok(true);
         }
     }
-    if let Some(exp_prefix) = manifest.svc_prefix_anchor.as_deref() {
+    if let Some(exp_prefix) = txn.svc_prefix_anchor.as_deref() {
         if svc_slice_anchor(&outbox[..archived_in_kv]) != exp_prefix {
             return Ok(true);
         }
     }
-    let removable = match manifest.svc_planned_trim {
+    let removable = match txn.svc_planned_trim {
         Some(planned) => outbox
             .len()
             .saturating_sub(SVC_OUTBOX_KEEP)
@@ -1984,43 +1894,50 @@ fn purge_ready_up_to(runtime: &impl Runtime, cursor: &mut Cursor, max_cache_min:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_committed<R: Runtime>(
+fn finish_active_txn<R: Runtime>(
     runtime: &R,
     sid: &str,
-    manifest: &mut Manifest,
+    base_cursor: &mut Cursor,
+    txn: &mut PendingTxn,
     settings: &OperationalLogSettings,
     report: &mut FlushReport,
     reserve: u32,
-    newly_committed: bool,
     lease: &Lease<'_, R>,
     started: Instant,
     prelisted_audit_keys: Option<Vec<String>>,
 ) -> Result<(), String> {
-    if gc(
-        runtime,
-        sid,
-        manifest,
-        reserve,
-        newly_committed,
-        lease,
-        started,
-    )? {
-        let retention = settings
-            .retention_days_by_kind
-            .get("admin_audit")
-            .copied()
-            .unwrap_or(365);
-        audit_key_gc_leased(
-            runtime,
-            manifest.next_cursor.audit_seq,
-            retention,
-            reserve,
-            Some(lease),
-            Some(started),
-            prelisted_audit_keys,
-        )?;
-        report.status = FlushStatus::Committed;
-        report.behind = manifest.next_cursor.behind;
+    if gc(runtime, sid, base_cursor, txn, reserve, lease, started)? {
+        if !lease.can_mutate(started) {
+            report.status = FlushStatus::GcPending;
+            return Ok(());
+        }
+        let next_cursor = build_next_cursor(base_cursor, txn, txn.created_at);
+        match commit_cursor_update(runtime, sid, &next_cursor, lease, started)? {
+            CursorCommit::Committed => {
+                let retention = settings
+                    .retention_days_by_kind
+                    .get("admin_audit")
+                    .copied()
+                    .unwrap_or(365);
+                audit_key_gc_leased(
+                    runtime,
+                    next_cursor.audit_seq,
+                    retention,
+                    reserve,
+                    Some(lease),
+                    Some(started),
+                    prelisted_audit_keys,
+                )?;
+                report.status = FlushStatus::Committed;
+                report.behind = next_cursor.behind;
+            }
+            CursorCommit::Stopped => {
+                report.status = FlushStatus::GcPending;
+            }
+            CursorCommit::Fenced => {
+                return Err("flush_fenced".into());
+            }
+        }
     } else {
         report.status = FlushStatus::GcPending;
     }
@@ -2085,232 +2002,162 @@ pub fn log_flush_reserving(
         Ok((record, cursor))
     };
     let (mut cursor_record, mut cursor) = load_cursor()?;
-    let mut manifest_record = runtime.admin_get(&manifest_key(sid))?;
-    let mut manifest: Manifest = parse(&manifest_record);
-    // `run_txn` does not write the commit mark separately: a cursor carrying the txn id is it.
-    if !manifest.txn_id.is_empty()
-        && cursor_record
-            .as_ref()
-            .is_some_and(|r| r.value["txn_id"].as_str() == Some(manifest.txn_id.as_str()))
-    {
-        manifest.committed = true;
-    }
-    let mut skip = BTreeSet::new();
 
-    if manifest_record.is_some()
-        && (!manifest.committed || !manifest.gc_done || manifest.is_lease_held(now))
-    {
-        if manifest.is_lease_held(now) {
+    if let Some(txn) = cursor.active_txn.clone() {
+        if cursor.is_lease_held(now) {
             report.status = FlushStatus::Busy;
             return Ok(report);
         }
-        if runtime.admin_remaining_calls() < 5 {
+        if runtime.admin_remaining_calls() < 3 {
             report.status = FlushStatus::Deferred;
             return Ok(report);
         }
-        let pre_lease_txn_id = manifest.txn_id.clone();
-        let Some(lease) = acquire_lease(runtime, Some(&pre_lease_txn_id))? else {
+        let lease_now = runtime.now();
+        let expires_at = lease_now.saturating_add(LEASE_SECONDS);
+        let owner = runtime
+            .random()
+            .map(hex::encode)
+            .unwrap_or_else(|_| format!("{lease_now}-{}", txn.txn_id));
+        let mut claimed_cursor = cursor.clone();
+        claimed_cursor.lease_owner = Some(owner.clone());
+        claimed_cursor.lease_expires_at = expires_at;
+        let Some(prev_gen) = cursor_record.as_ref().map(|r| r.generation.as_str()) else {
             report.status = FlushStatus::Busy;
             return Ok(report);
         };
-        // Re-read both `manifest_key(sid)` and `cursor_key(sid)` strictly UNDER the lease so
-        // a worker holding a stale pre-lease manifest can never delete another worker's already-
-        // committed FOS outputs or a newer active transaction's manifest.
-        let live_manifest_record = match runtime.admin_get(&manifest_key(sid)) {
-            Ok(rec) => rec,
-            Err(error) => {
-                lease.release();
-                return Err(error);
-            }
-        };
-        let (live_cursor_record, live_cursor) = match load_cursor() {
-            Ok(pair) => pair,
-            Err(error) => {
-                lease.release();
-                return Err(error);
-            }
-        };
-        cursor_record = live_cursor_record;
-        cursor = live_cursor;
-
-        match live_manifest_record {
-            None => {
-                manifest_record = None;
-                lease.release();
-                if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
-                    return Ok(report);
-                }
-                report.status = FlushStatus::NotDue;
-            }
-            Some(live_rec) => {
-                let mut live_manifest: Manifest = parse(&Some(live_rec.clone()));
-                if live_manifest.txn_id != pre_lease_txn_id
-                    || live_manifest.is_lease_held(runtime.now())
-                {
-                    // A newer manifest superseded `pre_lease_txn_id` (or holds an active lease)
-                    // before we acquired the lease: never delete its outputs or manifest.
-                    report.status = FlushStatus::Busy;
-                    lease.release();
-                    return Ok(report);
-                }
-                if !live_manifest.txn_id.is_empty()
-                    && cursor_record.as_ref().is_some_and(|r| {
-                        r.value["txn_id"].as_str() == Some(live_manifest.txn_id.as_str())
-                    })
-                {
-                    live_manifest.committed = true;
-                }
-                if !live_manifest.committed {
-                    match abandon_fenced(
-                        runtime,
-                        sid,
-                        target,
-                        &live_manifest,
-                        &cursor_record,
-                        &lease,
-                        started,
-                    ) {
-                        Ok(AbandonOutcome::Abandoned) => {
-                            lease.release();
-                            return Ok(report);
-                        }
-                        Ok(AbandonOutcome::Deferred) => {
-                            report.status = FlushStatus::Deferred;
-                            lease.release();
-                            return Ok(report);
-                        }
-                        Ok(AbandonOutcome::Stopped) => {
-                            report.status = FlushStatus::Stopped;
-                            lease.release();
-                            return Ok(report);
-                        }
-                        Ok(AbandonOutcome::NotFenced) => {}
-                        Err(error) => {
-                            lease.release();
-                            return Err(error);
-                        }
-                    }
-                    let mut verified_svc: Option<Value> = None;
-                    let stale_svc = if live_manifest.svc_range.0 < live_manifest.svc_range.1 {
-                        let svc_rec = match runtime.admin_get(&format!("svc:{sid}")) {
-                            Ok(rec) => rec,
-                            Err(error) => {
-                                lease.release();
-                                return Err(error);
-                            }
-                        };
-                        if manifest_svc_matches(&live_manifest, svc_rec.as_ref().map(|r| &r.value))
-                        {
-                            verified_svc = svc_rec.map(|r| r.value);
-                            false
-                        } else {
-                            true
-                        }
-                    } else {
-                        false
-                    };
-                    if stale_svc {
-                        if !lease.can_mutate(started) {
-                            report.status = FlushStatus::Stopped;
-                            lease.release();
-                            return Ok(report);
-                        }
-                        let delete_calls = live_manifest.outputs.len().div_ceil(1000) as u32;
-                        if runtime.admin_remaining_calls() < delete_calls + 2 {
-                            report.status = FlushStatus::Deferred;
-                            lease.release();
-                            return Ok(report);
-                        }
-                        if let Err(error) = delete_files(runtime, target, &live_manifest.outputs) {
-                            lease.release();
-                            return Err(error);
-                        }
-                        if !lease.can_mutate(started) {
-                            report.status = FlushStatus::Stopped;
-                            lease.release();
-                            return Ok(report);
-                        }
-                        if let Err(error) = runtime.kv_delete(&manifest_key(sid)) {
-                            lease.release();
-                            return Err(error);
-                        }
-                        manifest_record = None;
-                        lease.release();
-                        if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4
-                        {
-                            return Ok(report);
-                        }
-                        report.status = FlushStatus::NotDue;
-                        (cursor_record, cursor) = load_cursor()?;
-                    } else {
-                        let result = run_txn_with(
-                            runtime,
-                            sid,
-                            target,
-                            &mut live_manifest,
-                            None,
-                            verified_svc.as_ref(),
-                            Some(&lease),
-                            started,
-                            &mut report,
-                        );
-                        let finished = match result {
-                            Ok(true) => finish_committed(
-                                runtime,
-                                sid,
-                                &mut live_manifest,
-                                settings,
-                                &mut report,
-                                reserve,
-                                true,
-                                &lease,
-                                started,
-                                None,
-                            ),
-                            Ok(false) => Ok(()),
-                            Err(error) => Err(error),
-                        };
-                        lease.release();
-                        finished?;
-                        return Ok(report);
-                    }
-                } else if !live_manifest.gc_done {
-                    skip.extend(live_manifest.outbox_keys.iter().cloned());
-                    let finished = finish_committed(
-                        runtime,
-                        sid,
-                        &mut live_manifest,
-                        settings,
-                        &mut report,
-                        reserve,
-                        false,
-                        &lease,
-                        started,
-                        None,
-                    );
-                    lease.release();
-                    finished?;
-                    if report.status == FlushStatus::GcPending {
-                        return Ok(report);
-                    }
-                    manifest_record = None;
-                    if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
-                        return Ok(report);
-                    }
-                    report.status = FlushStatus::NotDue;
-                    // Refresh cursor generation after GC finishes.
-                    (cursor_record, cursor) = load_cursor()?;
-                } else {
-                    manifest_record = Some(live_rec);
-                    lease.release();
-                }
-            }
+        let (claimed, maybe_gen) =
+            runtime.admin_cas_gen(&cursor_key(sid), Some(prev_gen), &to_value(&claimed_cursor))?;
+        if !claimed {
+            report.status = FlushStatus::Busy;
+            return Ok(report);
         }
+        let lease = Lease::new(runtime, expires_at, owner, maybe_gen);
+        let mut live_cursor = claimed_cursor;
+        let mut live_txn = txn;
+        let outcome: Result<bool, String> = (|| {
+            // If `cursor.txn_id` already matches `active_txn.txn_id`, step 4 completed earlier.
+            let already_committed =
+                !live_txn.txn_id.is_empty() && live_cursor.txn_id == live_txn.txn_id;
+            let mut missing_outputs = BTreeSet::new();
+            let mut all_present = already_committed || live_txn.outputs.is_empty();
+            if !all_present {
+                let mut found_missing = false;
+                for key in &live_txn.outputs {
+                    if !lease.can_mutate(started) {
+                        report.status = FlushStatus::Stopped;
+                        return Ok(false);
+                    }
+                    if runtime.admin_remaining_calls() < 2 {
+                        report.status = FlushStatus::Deferred;
+                        return Ok(false);
+                    }
+                    if !head_file(runtime, target, key)? {
+                        found_missing = true;
+                        missing_outputs.insert(key.clone());
+                    }
+                }
+                all_present = !found_missing;
+            }
+            if !all_present {
+                let mut verified_svc: Option<Value> = None;
+                let stale_svc = if live_txn.svc_range.0 < live_txn.svc_range.1 {
+                    let svc_rec = runtime.admin_get(&format!("svc:{sid}"))?;
+                    if txn_svc_matches(&live_txn, svc_rec.as_ref().map(|r| &r.value)) {
+                        verified_svc = svc_rec.map(|r| r.value);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if stale_svc {
+                    if !lease.can_mutate(started) {
+                        report.status = FlushStatus::Stopped;
+                        return Ok(false);
+                    }
+                    let delete_calls = live_txn.outputs.len().div_ceil(1000) as u32;
+                    let cur_get_calls = u32::from(lease.known_gen().is_none());
+                    if runtime.admin_remaining_calls() < delete_calls + cur_get_calls + 1 {
+                        report.status = FlushStatus::Deferred;
+                        return Ok(false);
+                    }
+                    delete_files(runtime, target, &live_txn.outputs)?;
+                    if !lease.can_mutate(started) {
+                        report.status = FlushStatus::Stopped;
+                        return Ok(false);
+                    }
+                    live_cursor.active_txn = None;
+                    live_cursor.lease_owner = None;
+                    live_cursor.lease_expires_at = 0;
+                    match commit_cursor_update(runtime, sid, &live_cursor, &lease, started)? {
+                        CursorCommit::Committed => return Ok(true),
+                        CursorCommit::Stopped => {
+                            report.status = FlushStatus::Stopped;
+                            return Ok(false);
+                        }
+                        CursorCommit::Fenced => {
+                            report.status = FlushStatus::Busy;
+                            return Ok(false);
+                        }
+                    }
+                }
+                let files = build_files(
+                    target.ops_prefix,
+                    live_txn.start_min,
+                    &live_txn.txn_id,
+                    live_txn.keep_idle,
+                    read_txn_rows_with(runtime, sid, &live_txn, verified_svc.as_ref())?,
+                );
+                if !put_txn_files(
+                    runtime,
+                    target,
+                    files,
+                    Some(&missing_outputs),
+                    &lease,
+                    started,
+                    &mut report,
+                )? {
+                    return Ok(false);
+                }
+            }
+            finish_active_txn(
+                runtime,
+                sid,
+                &mut live_cursor,
+                &mut live_txn,
+                settings,
+                &mut report,
+                reserve,
+                &lease,
+                started,
+                None,
+            )?;
+            Ok(false)
+        })();
+        lease.release_cursor(sid, &live_cursor);
+        let abandoned = outcome?;
+        if !abandoned {
+            return Ok(report);
+        }
+        if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
+            return Ok(report);
+        }
+        report.status = FlushStatus::NotDue;
+        (cursor_record, cursor) = load_cursor()?;
     }
+
+    if cursor.is_lease_held(runtime.now()) {
+        report.status = FlushStatus::Busy;
+        return Ok(report);
+    }
+
+    let old_cache_min = cursor.cache_min;
     let generation = cursor_record
         .as_ref()
         .map(|record| record.generation.clone());
     let fresh = cursor_record.is_none();
+    let skip = BTreeSet::new();
 
     let dev_telemetry = super::effective_dev_telemetry(runtime);
     // Keep scan sleep within one Core Cache scan budget (~46 ops after caller and reserve):
@@ -2386,29 +2233,14 @@ pub fn log_flush_reserving(
             && matches!(scanned.stop, ScanStop::Done)
             && without_scan == stored
             && closed_end.saturating_sub(stored.scan_min) < max_scan_lag;
-        if !scan_only_advance && (fresh || cursor != stored) {
-            if let Some(lease) = acquire_lease(runtime, None)? {
-                let written = match runtime.admin_get(&manifest_key(sid)) {
-                    Ok(record) => {
-                        let open = record.is_some_and(|rec| {
-                            let m: Manifest = parse(&Some(rec));
-                            !m.committed || m.is_lease_held(runtime.now())
-                        });
-                        if open {
-                            Ok(false)
-                        } else {
-                            runtime.admin_cas(
-                                &cursor_key(sid),
-                                generation.as_deref(),
-                                &to_value(&cursor),
-                            )
-                        }
-                    }
-                    Err(error) => Err(error),
-                };
-                lease.release();
-                written?;
-            }
+        if !scan_only_advance
+            && (fresh || cursor != stored)
+            && stored.active_txn.is_none()
+            && !stored.is_lease_held(runtime.now())
+        {
+            cursor.lease_owner = None;
+            cursor.lease_expires_at = 0;
+            runtime.admin_cas(&cursor_key(sid), generation.as_deref(), &to_value(&cursor))?;
         }
         report.next_due_at = Some(if cursor.scan_min < closed_end {
             now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
@@ -2432,62 +2264,51 @@ pub fn log_flush_reserving(
         return Ok(report);
     }
     let Collected {
-        mut manifest,
+        mut txn,
         rows,
-        left,
         audit_keys,
     } = collect(
-        runtime,
-        sid,
-        &cursor,
-        generation.clone(),
-        &skip,
-        reserve,
-        &mut kept,
-        listed,
-        now,
+        runtime, sid, &cursor, &skip, reserve, &mut kept, listed, now,
     )?;
     drop(kept);
-    report.outbox_depth = manifest.notes.outbox_depth;
-    manifest.txn_id = txn_id(sid, &manifest);
-    let mut all_rows = note_rows(sid, &manifest);
+    report.outbox_depth = txn.notes.outbox_depth;
+    txn.txn_id = txn_id(sid, &txn);
+    let mut all_rows = note_rows(sid, &txn);
     all_rows.extend(rows);
-    let prepared = PreparedFiles(build_files(
+    let prepared = build_files(
         target.ops_prefix,
-        manifest.start_min,
-        &manifest.txn_id,
-        manifest.keep_idle,
+        txn.start_min,
+        &txn.txn_id,
+        txn.keep_idle,
         all_rows,
-    ));
-    manifest.outputs = prepared.0.iter().map(|(key, _, _)| key.clone()).collect();
-    manifest.next_cursor = build_next_cursor(&cursor, &manifest, now);
-    manifest.next_cursor.behind = left;
-    // Purge only hours already past the previously committed `cache_min` so this single cursor
-    // CAS clears them with zero extra KV round-trips and never purges uncommitted data.
-    report.purged = purge_ready_up_to(runtime, &mut manifest.next_cursor, cursor.cache_min);
-    let committed_scan_min = manifest.next_cursor.scan_min;
+    );
+    txn.outputs = prepared.iter().map(|(key, _, _)| key.clone()).collect();
+    // Step 2: purge only hours already past the previously committed `cache_min`.
+    report.purged = purge_ready_up_to(runtime, &mut cursor, old_cache_min);
+    let committed_scan_min = cursor.scan_min;
     let timed_out = over_wall_time(runtime, started);
     let lease_now = runtime.now();
     let expires_at = lease_now.saturating_add(LEASE_SECONDS);
+    let mut claimed_cursor = cursor.clone();
+    claimed_cursor.active_txn = Some(txn.clone());
     let owner = if timed_out {
+        claimed_cursor.lease_owner = None;
+        claimed_cursor.lease_expires_at = 0;
         String::new()
     } else {
         let owner = runtime
             .random()
             .map(hex::encode)
-            .unwrap_or_else(|_| format!("{lease_now}-{}", manifest.txn_id));
-        manifest.lease_owner = Some(owner.clone());
-        manifest.lease_expires_at = expires_at;
+            .unwrap_or_else(|_| format!("{lease_now}-{}", txn.txn_id));
+        claimed_cursor.lease_owner = Some(owner.clone());
+        claimed_cursor.lease_expires_at = expires_at;
         owner
     };
-    // Create-only CAS on `logs:flush_txn:{sid}` atomically claims the fresh-flush lease and
-    // persists the immutable manifest without a separate `logs:flush_lease` key.
-    let claimed = runtime.admin_cas(
-        &manifest_key(sid),
-        manifest_record
-            .as_ref()
-            .map(|record| record.generation.as_str()),
-        &to_value(&manifest),
+    // Step 3: atomically claim the lease and save `active_txn` inside `logs:cursor:{sid}`.
+    let (claimed, maybe_gen1) = runtime.admin_cas_gen(
+        &cursor_key(sid),
+        generation.as_deref(),
+        &to_value(&claimed_cursor),
     )?;
     if !claimed {
         report.status = FlushStatus::Busy;
@@ -2504,27 +2325,28 @@ pub fn log_flush_reserving(
         report.status = FlushStatus::Stopped;
         return Ok(report);
     }
-    let lease = Lease::manifest(runtime, expires_at, owner);
+    let lease = Lease::new(runtime, expires_at, owner, maybe_gen1);
     let outcome: Result<(), String> = (|| {
-        if run_txn_with(
+        // Step 4: upload Parquet outputs.
+        if put_txn_files(
             runtime,
-            sid,
             target,
-            &mut manifest,
-            Some(prepared),
+            prepared,
             None,
-            Some(&lease),
+            &lease,
             started,
             &mut report,
         )? {
-            finish_committed(
+            // Steps 5-6: delete outbox keys, trim svc outbox, then commit next_cursor clearing
+            // `active_txn` and the lease.
+            finish_active_txn(
                 runtime,
                 sid,
-                &mut manifest,
+                &mut claimed_cursor,
+                &mut txn,
                 settings,
                 &mut report,
                 reserve,
-                true,
                 &lease,
                 started,
                 audit_keys,
@@ -2532,7 +2354,7 @@ pub fn log_flush_reserving(
         }
         Ok(())
     })();
-    lease.release_manifest(sid);
+    lease.release_cursor(sid, &claimed_cursor);
     outcome?;
     if report.status == FlushStatus::Committed && !report.behind {
         report.next_due_at = Some(if committed_scan_min < closed_end {
@@ -2552,29 +2374,11 @@ pub fn clear_cache(
     kind: Option<LogKind>,
 ) -> Result<(), ClearError> {
     let failed = |error: String| ClearError::Failed(error);
-    let Some(lease) = acquire_lease(runtime, None).map_err(failed)? else {
-        return Err(ClearError::Busy);
-    };
-    let result = clear_cache_leased(runtime, sid, kind);
-    lease.release();
-    result
-}
-
-fn clear_cache_leased(
-    runtime: &impl Runtime,
-    sid: &str,
-    kind: Option<LogKind>,
-) -> Result<(), ClearError> {
-    let failed = |error: String| ClearError::Failed(error);
-    let manifest_record = runtime.admin_get(&manifest_key(sid)).map_err(failed)?;
-    if manifest_record.is_some() {
-        let m: Manifest = parse(&manifest_record);
-        if !m.committed || m.is_lease_held(runtime.now()) {
-            return Err(ClearError::Busy);
-        }
-    }
     let record = runtime.admin_get(&cursor_key(sid)).map_err(failed)?;
     let mut cursor: Cursor = parse(&record);
+    if cursor.active_txn.is_some() || cursor.is_lease_held(runtime.now()) {
+        return Err(ClearError::Busy);
+    }
     let closed_end = (runtime.now() / 60).saturating_sub(2);
     match kind {
         Some(kind) => {
@@ -2614,6 +2418,8 @@ fn clear_cache_leased(
         Some(oldest) => oldest.saturating_sub(1).max(cursor.cache_min),
         None => closed_end.max(cursor.cache_min),
     };
+    cursor.lease_owner = None;
+    cursor.lease_expires_at = 0;
     let committed = runtime
         .admin_cas(
             &cursor_key(sid),

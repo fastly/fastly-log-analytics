@@ -1130,7 +1130,7 @@ fn sweep_target<R: Runtime>(
 
 /// The running reconcile's cursor, or, once it finishes, the completed record (`completed_at`) the
 /// scheduler reads to take the next snapshot `RECONCILE_INTERVAL_S` later without an admin asking.
-const RECONCILE_KEY: &str = "storage:reconcile";
+pub(crate) const RECONCILE_KEY: &str = "storage:reconcile";
 /// Usage reads the live inventory from the newest complete snapshot and adds the Parquet files
 /// ingest wrote since, so a full listing on the retention sweep's 6-hour cadence keeps it current.
 pub const RECONCILE_INTERVAL_S: u64 = SWEEP_INTERVAL_S;
@@ -1521,20 +1521,29 @@ fn storage_reconcile_step_state<R: Runtime>(
         }
         let value =
             serde_json::to_value(&state).map_err(|_| "state_encoding_failed".to_string())?;
-        if !runtime.admin_cas(RECONCILE_KEY, generation.as_deref(), &value)? {
+        let (committed, new_gen) =
+            runtime.admin_cas_gen(RECONCILE_KEY, generation.as_deref(), &value)?;
+        if !committed {
             return Err(StorageReconcileError::Conflict);
         }
-        if state.pending_completion_at.is_some() && room(3) {
-            let current = runtime
-                .admin_get(RECONCILE_KEY)?
-                .ok_or(StorageReconcileError::Conflict)?;
-            if current.value["snapshot_id"] != state.snapshot_id
-                || current.value["pending_completion_at"] != value["pending_completion_at"]
-                || completed_at(&current.value).is_some()
-            {
-                return Err(StorageReconcileError::Conflict);
+        if state.pending_completion_at.is_some() && room(2) {
+            if let Some(new_gen) = new_gen {
+                generation = Some(new_gen);
+            } else if room(3) {
+                let current = runtime
+                    .admin_get(RECONCILE_KEY)?
+                    .ok_or(StorageReconcileError::Conflict)?;
+                if current.value["snapshot_id"] != state.snapshot_id
+                    || current.value["pending_completion_at"] != value["pending_completion_at"]
+                    || completed_at(&current.value).is_some()
+                {
+                    return Err(StorageReconcileError::Conflict);
+                }
+                generation = Some(current.generation);
+            } else {
+                report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
+                return Ok(Some(report));
             }
-            generation = Some(current.generation);
         } else {
             report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
             return Ok(Some(report));
@@ -1643,6 +1652,201 @@ mod tests {
         assert_eq!(
             StorageReconcileError::from("state_encoding_failed").to_string(),
             "state_encoding_failed"
+        );
+    }
+
+    #[test]
+    fn storage_reconcile_skips_reread_when_admin_cas_gen_returns_generation() {
+        use crate::{
+            admin::{FosRequest, FosResponse, Record},
+            ingest::storage::Store,
+            setup::SetupStores,
+            shell::Runtime,
+        };
+        use std::{
+            cell::{Cell, RefCell},
+            collections::BTreeMap,
+            time::Instant,
+        };
+
+        struct CasGenRt {
+            kv: RefCell<BTreeMap<String, Record>>,
+            return_gen: bool,
+            next_gen: Cell<u64>,
+            get_keys: RefCell<Vec<String>>,
+            cas_gens: RefCell<Vec<(String, Option<String>)>>,
+        }
+        impl SetupStores for CasGenRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for CasGenRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([1; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.get_keys.borrow_mut().push(key.to_owned());
+                Ok(self.kv.borrow().get(key).cloned())
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                self.admin_cas_gen(key, generation, value)
+                    .map(|(committed, _)| committed)
+            }
+            fn admin_cas_gen(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<(bool, Option<String>), String> {
+                self.cas_gens
+                    .borrow_mut()
+                    .push((key.to_owned(), generation.map(str::to_owned)));
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|r| r.generation.as_str()) != generation {
+                    return Ok((false, None));
+                }
+                let next = self.next_gen.get().to_string();
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(
+                    key.to_owned(),
+                    Record {
+                        generation: next.clone(),
+                        value: value.clone(),
+                    },
+                );
+                Ok((true, self.return_gen.then_some(next)))
+            }
+            fn admin_fos(&self, _request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let body = "<ListBucketResult><Contents><Key>processed/bloom/request/a.bf</Key><Size>42</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>";
+                Ok(FosResponse {
+                    status: 200,
+                    body: body.as_bytes().to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let service = crate::ingest::worker::worker_service(
+            "svc1",
+            "us-east-1",
+            "fos-abcdefghijklmnopqrst12-logs",
+            "",
+        )
+        .unwrap();
+        let initial = json!({
+            "snapshot_id": "snap-1",
+            "requested_at": 1_799_999_900,
+            "actor": "admin",
+            "index": super::RECONCILE_LIST.len() - 1,
+            "token": null,
+            "totals": vec![[0u64, 0u64]; super::RECONCILE_LIST.len()],
+            "by_kind": {},
+        });
+
+        let rt_gen = CasGenRt {
+            kv: RefCell::new(BTreeMap::from([(
+                super::RECONCILE_KEY.to_owned(),
+                Record {
+                    generation: "1".into(),
+                    value: initial.clone(),
+                },
+            )])),
+            return_gen: true,
+            next_gen: Cell::new(2),
+            get_keys: RefCell::new(Vec::new()),
+            cas_gens: RefCell::new(Vec::new()),
+        };
+        let store = Store {
+            runtime: &rt_gen,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = super::storage_reconcile_step(&store, 0).unwrap().unwrap();
+        assert!(report.snapshot.is_some());
+        assert_eq!(
+            *rt_gen.get_keys.borrow(),
+            vec![super::RECONCILE_KEY.to_owned()]
+        );
+        let reconcile_cases: Vec<Option<String>> = rt_gen
+            .cas_gens
+            .borrow()
+            .iter()
+            .filter(|(k, _)| k == super::RECONCILE_KEY)
+            .map(|(_, g)| g.clone())
+            .collect();
+        assert_eq!(reconcile_cases, vec![Some("1".into()), Some("2".into())]);
+
+        let rt_fallback = CasGenRt {
+            kv: RefCell::new(BTreeMap::from([(
+                super::RECONCILE_KEY.to_owned(),
+                Record {
+                    generation: "1".into(),
+                    value: initial,
+                },
+            )])),
+            return_gen: false,
+            next_gen: Cell::new(2),
+            get_keys: RefCell::new(Vec::new()),
+            cas_gens: RefCell::new(Vec::new()),
+        };
+        let store_fallback = Store {
+            runtime: &rt_fallback,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let report_fallback = super::storage_reconcile_step(&store_fallback, 0)
+            .unwrap()
+            .unwrap();
+        assert!(report_fallback.snapshot.is_some());
+        assert_eq!(
+            *rt_fallback.get_keys.borrow(),
+            vec![
+                super::RECONCILE_KEY.to_owned(),
+                super::RECONCILE_KEY.to_owned(),
+            ]
         );
     }
 }

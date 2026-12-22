@@ -112,6 +112,7 @@ const STATE_BUDGET: &str = "compact_state_budget";
 /// written over the landed state, so the pass stops with more pending and a later pass, once the
 /// landed lease lapses, redoes whatever this write would have recorded.
 const STATE_LAG: &str = "compact_state_lag";
+const LEASE_ABORT: &str = "compact_lease_abort";
 const STALE_CONFIRMATION: &str = "admin_state_confirmation_stale";
 
 /// The window files a pass merges. Each has its own state record, so a lease or job held on one
@@ -479,6 +480,10 @@ pub struct State {
     pub catalog_from: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backfill_scan: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_compaction_gen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compaction_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -548,6 +553,8 @@ struct Run<'s, 'a, R: Runtime> {
     watermark_days: BTreeSet<i64>,
     /// Request: earliest timestamp at which open-hour files seen during scanning may become eligible.
     request_recheck_at: Option<u64>,
+    lease_held: bool,
+    lease_secs: u64,
 }
 
 /// One bounded compaction pass: abort a stale upload, delete sources past the grace, then merge
@@ -712,6 +719,7 @@ fn compact_pass_inner<R: Runtime>(
     let watermark_gen = watermark_head.as_ref().map(|h| h.generation);
     let watermark_compaction_due = watermark_head.as_ref().map(|h| h.compaction_due);
     let watermark_days = watermark_head
+        .as_ref()
         .map(|h| h.days.keys().copied().collect())
         .unwrap_or_default();
     let store = &Store {
@@ -747,6 +755,8 @@ fn compact_pass_inner<R: Runtime>(
         watermark_gen,
         watermark_days,
         request_recheck_at: None,
+        lease_held: false,
+        lease_secs: if turn.is_some() { 35 } else { 70 },
     };
     // Only the final state write sets a handoff, so a stale read can't show one meant for this
     // pass: an earlier pass's handoff names an earlier pass.
@@ -774,46 +784,40 @@ fn compact_pass_inner<R: Runtime>(
     {
         return Ok(run.report);
     }
-    run.state.handoff = None;
-    let lease_secs = if turn.is_some() { 35 } else { 70 };
-    if !handed {
-        // Two contenders can compute the same expiry. Only our own landed CAS
-        // may be recovered by value after an ambiguous write.
-        run.state.lease_id = Some(hex::encode(&runtime.random()?[..16]));
-        run.state.lease_until = now.saturating_add(lease_secs);
-        match run.save() {
-            Err(error)
-                if error == "compact_state_conflict"
-                    || error == STATE_LAG
-                    || error == STATE_BUDGET
-                    || is_transient_state_write_error(&error) =>
-            {
-                run.report.more_pending = true;
-                run.report.stopped = Some(
-                    if error == "compact_state_conflict" {
-                        "lease_conflict"
-                    } else if error == STATE_BUDGET {
-                        "call_budget"
-                    } else {
-                        "state_lag"
-                    }
-                    .into(),
-                );
-                run.report.lease_generation = run.generation;
-                return Ok(run.report);
-            }
+    run.lease_held = handed;
+    if handed {
+        run.state.handoff = None;
+    } else if rum {
+        match run.ensure_lease() {
+            Err(error) if error == LEASE_ABORT => return Ok(run.report),
             result => result?,
         }
     }
-    if let Some(upload) = run.state.upload.take() {
-        run.changed = true;
-        if let Err(error) = store.multipart_abort(&upload.key, &upload.id) {
-            run.report.errors.push(error);
-            run.state.upload = Some(upload);
+    if let (false, Some(head)) = (rum, watermark_head.as_ref()) {
+        run.recover_last_compaction(head);
+    }
+    if run.state.upload.is_some() {
+        match run.ensure_lease() {
+            Err(error) if error == LEASE_ABORT => return Ok(run.report),
+            result => result?,
+        }
+        if let Some(upload) = run.state.upload.take() {
+            run.changed = true;
+            if let Err(error) = store.multipart_abort(&upload.key, &upload.id) {
+                run.report.errors.push(error);
+                run.state.upload = Some(upload);
+            }
         }
     }
-    run.drain();
+    match run.drain() {
+        Err(error) if error == LEASE_ABORT => return Ok(run.report),
+        result => result?,
+    }
     if !rum && run.state.state_epoch < STATE_EPOCH {
+        match run.ensure_lease() {
+            Err(error) if error == LEASE_ABORT => return Ok(run.report),
+            result => result?,
+        }
         if run.state.state_epoch == 0 && run.state.clean_target == Some(MAX_COMPACT_BYTES) {
             run.state.group_limit = 0;
             run.state.skip.retain(|key| !key.contains("/window="));
@@ -842,7 +846,8 @@ fn compact_pass_inner<R: Runtime>(
     let mut pending = Vec::new();
     let mut rum_did_scan = false;
     let scanned = if run.state.job.is_some() {
-        run.resume_job(&mut pending)
+        run.ensure_lease()
+            .and_then(|()| run.resume_job(&mut pending))
     } else if rum && !run.rum_scan_due() {
         Ok(())
     } else {
@@ -852,6 +857,7 @@ fn compact_pass_inner<R: Runtime>(
         })
     };
     match scanned {
+        Err(error) if error == LEASE_ABORT => return Ok(run.report),
         Err(error) if error == STATE_LAG => {
             // Nothing this pass merged is published yet; the next pass resumes the landed job.
             run.report.compacts = 0;
@@ -876,9 +882,9 @@ fn compact_pass_inner<R: Runtime>(
         run.finish_job();
         run.changed = true;
     } else if run.bump {
-        let (committed, new_catalog_gen) =
+        let (committed, new_catalog_gen, new_commit_id) =
             match commit_watermark(store, watermark.take(), &mut pending, tail + 2) {
-                Ok((new, committed_gen)) => {
+                Ok((new, committed_gen, committed_id)) => {
                     if new {
                         run.report
                             .created_files
@@ -892,14 +898,14 @@ fn compact_pass_inner<R: Runtime>(
                         run.report.sources = 0;
                         run.report.rows = 0;
                     }
-                    (true, committed_gen)
+                    (true, committed_gen, committed_id)
                 }
                 Err(error) if error == "catalog_prepare_pending" => {
                     run.report.more_pending = true;
                     run.report.compacts = 0;
                     run.report.sources = 0;
                     run.report.rows = 0;
-                    (false, None)
+                    (false, None, None)
                 }
                 Err(error) if error == "catalog_replacement_not_active" => {
                     run.report.errors.push(error);
@@ -943,7 +949,7 @@ fn compact_pass_inner<R: Runtime>(
                     run.state.catalog_day_keys.clear();
                     run.state.backfill_scan = false;
                     run.report.more_pending = true;
-                    (false, None)
+                    (false, None, None)
                 }
                 // Ingest publishes to the same watermark several times a second, so losing both
                 // CAS attempts is contention: save the finished job and let the next pass commit it.
@@ -973,6 +979,12 @@ fn compact_pass_inner<R: Runtime>(
                 Err(error) => return Err(error),
             };
         if committed {
+            if let Some(committed_gen) = new_catalog_gen {
+                run.state.last_compaction_gen = run.state.last_compaction_gen.max(committed_gen);
+            }
+            if let Some(commit_id) = new_commit_id {
+                run.state.last_compaction_id = Some(commit_id);
+            }
             let replaced_keys: BTreeSet<&str> = pending
                 .iter()
                 .flat_map(|q| q.keys.iter().map(String::as_str))
@@ -1031,6 +1043,7 @@ fn compact_pass_inner<R: Runtime>(
     }
     run.state.lease_until = 0;
     run.state.lease_id = None;
+    run.state.handoff = None;
     if !rum
         && !run.bump
         && run.state.job.is_none()
@@ -1056,7 +1069,12 @@ fn compact_pass_inner<R: Runtime>(
                     }
                 }
             }
-        } else if run.state.catalog_generation.is_some() && run.remaining() >= run.tail + 3 {
+        } else if run
+            .state
+            .catalog_generation
+            .is_some_and(|s| watermark_gen.is_none_or(|w| s > w))
+            && run.remaining() >= run.tail + 3
+        {
             let current = runtime.admin_get(WATERMARK_KEY)?;
             if let Some(record) = current {
                 let mut value = record.value;
@@ -1146,7 +1164,8 @@ fn compact_pass_inner<R: Runtime>(
         .saturating_sub(runtime.admin_elapsed(store.started))
         .as_secs();
     if let Some(turn) = turn.filter(|turn| {
-        !turn.last
+        run.lease_held
+            && !turn.last
             && run.report.more_pending
             && run.report.errors.is_empty()
             && left >= HANDOFF_MIN_WALL_S
@@ -1174,6 +1193,11 @@ fn compact_pass_inner<R: Runtime>(
                 run.report.more_pending = true;
                 run.report.stopped = Some("state_lag".into());
             }
+            Err(error) if !run.lease_held && error == "compact_state_conflict" => {
+                run.report.more_pending = true;
+                run.report.stopped = Some("lease_conflict".into());
+                run.report.lease_generation = run.generation;
+            }
             result => result?,
         }
     }
@@ -1187,12 +1211,27 @@ fn without_written_ms(mut value: Value) -> Value {
     value
 }
 
+fn compaction_commit_id<'a>(
+    at: u64,
+    file_keys: impl IntoIterator<Item = &'a str>,
+    replaces: &BTreeSet<String>,
+) -> String {
+    let mut keys: Vec<&str> = file_keys.into_iter().collect();
+    keys.sort_unstable();
+    let payload = serde_json::json!({
+        "at": at,
+        "files": keys,
+        "replaces": replaces,
+    });
+    compute_common::crypto::sha256_hex(&serde_json::to_vec(&payload).unwrap_or_default())
+}
+
 fn commit_watermark<R: Runtime>(
     store: &Store<'_, R>,
     mut watermark: Option<crate::admin::Record>,
     pending: &mut [Queued],
     reserve: u32,
-) -> Result<(bool, Option<u64>), String> {
+) -> Result<(bool, Option<u64>, Option<String>), String> {
     let runtime = store.runtime;
     for _ in 0..2 {
         let prev = watermark.as_ref().map(|r| &r.value);
@@ -1210,10 +1249,15 @@ fn commit_watermark<R: Runtime>(
                     })
                 })
             {
+                let commit_id = compaction_commit_id(
+                    receipt.at,
+                    receipt.files.iter().map(|file| file.key.as_str()),
+                    &receipt.replaces,
+                );
                 for queued in pending.iter_mut() {
                     queued.at = receipt.at;
                 }
-                return Ok((false, Some(catalog.generation)));
+                return Ok((false, Some(catalog.generation), Some(commit_id)));
             }
         }
         let value = bump_manifest_gen(
@@ -1254,10 +1298,13 @@ fn commit_watermark<R: Runtime>(
             let at = value["catalog"]["last_compaction"]["at"]
                 .as_u64()
                 .ok_or("compact_publication_receipt_invalid")?;
+            let replaces_set: BTreeSet<String> = replaces.into_iter().collect();
+            let commit_id =
+                compaction_commit_id(at, files.iter().map(|f| f.key.as_str()), &replaces_set);
             for queued in pending.iter_mut() {
                 queued.at = at;
             }
-            return Ok((true, committed_gen));
+            return Ok((true, committed_gen, Some(commit_id)));
         }
         watermark = runtime.admin_get(WATERMARK_KEY)?;
     }
@@ -1535,8 +1582,153 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
     }
 
-    fn drain(&mut self) {
+    fn ensure_lease(&mut self) -> Result<(), String> {
+        if self.lease_held {
+            return Ok(());
+        }
+        let runtime = self.store.runtime;
+        let prev_lease_id = self.state.lease_id.take();
+        let prev_lease_until = self.state.lease_until;
+        let prev_handoff = self.state.handoff.take();
+        // Two contenders can compute the same expiry. Only our own landed CAS
+        // may be recovered by value after an ambiguous write.
+        self.state.lease_id = Some(hex::encode(&runtime.random()?[..16]));
+        self.state.lease_until = runtime.now().saturating_add(self.lease_secs);
+        match self.save() {
+            Ok(()) => {
+                self.lease_held = true;
+                Ok(())
+            }
+            Err(error)
+                if error == "compact_state_conflict"
+                    || error == STATE_LAG
+                    || error == STATE_BUDGET
+                    || is_transient_state_write_error(&error) =>
+            {
+                self.state.lease_id = prev_lease_id;
+                self.state.lease_until = prev_lease_until;
+                self.state.handoff = prev_handoff;
+                self.report.more_pending = true;
+                self.report.stopped = Some(
+                    if error == "compact_state_conflict" {
+                        "lease_conflict"
+                    } else if error == STATE_BUDGET {
+                        "call_budget"
+                    } else {
+                        "state_lag"
+                    }
+                    .into(),
+                );
+                self.report.lease_generation = self.generation.clone();
+                Err(LEASE_ABORT.into())
+            }
+            Err(error) => {
+                self.state.lease_id = prev_lease_id;
+                self.state.lease_until = prev_lease_until;
+                self.state.handoff = prev_handoff;
+                Err(error)
+            }
+        }
+    }
+
+    fn recover_last_compaction(&mut self, head: &super::catalog::Head) {
+        let Some(receipt) = head.last_compaction.as_ref() else {
+            return;
+        };
+        if head.generation <= self.state.last_compaction_gen || receipt.replaces.is_empty() {
+            return;
+        }
+        let Some(file) = receipt.files.first() else {
+            return;
+        };
+        let commit_id = compaction_commit_id(
+            receipt.at,
+            receipt.files.iter().map(|file| file.key.as_str()),
+            &receipt.replaces,
+        );
+        if self.state.last_compaction_id.as_deref() == Some(commit_id.as_str()) {
+            return;
+        }
+        let mut recovered = false;
+        if !self
+            .state
+            .queue
+            .iter()
+            .any(|queued| queued.compact == file.key)
+        {
+            let job_matches = self.state.job.as_ref().is_some_and(|job| {
+                receipt.files.len() == 1
+                    && job.upload.key == file.key
+                    && job
+                        .sources
+                        .iter()
+                        .map(|c| c.key.as_str())
+                        .collect::<BTreeSet<&str>>()
+                        == receipt
+                            .replaces
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<BTreeSet<&str>>()
+            });
+            let matched_job = if job_matches {
+                self.state.job.take()
+            } else {
+                None
+            };
+            let queued = if let Some(job) = matched_job {
+                if let Some(cp) = job.checkpoint {
+                    self.state.work_cleanup.push(cp);
+                }
+                if let Some(copying) = job.copying {
+                    self.state.work_cleanup.push(copying.footer);
+                }
+                let bytes = job.sources.iter().map(|c| c.size).sum();
+                let sizes = job.sources.iter().map(|c| c.size).collect();
+                let keys = job.sources.into_iter().map(|c| c.key).collect();
+                Queued {
+                    compact: file.key.clone(),
+                    keys,
+                    at: receipt.at,
+                    bytes,
+                    sizes,
+                    compact_bytes: if job.bytes > 0 { job.bytes } else { file.bytes },
+                    metadata: job.metadata,
+                }
+            } else {
+                Queued {
+                    compact: file.key.clone(),
+                    keys: receipt.replaces.iter().cloned().collect(),
+                    at: receipt.at,
+                    bytes: 0,
+                    sizes: Vec::new(),
+                    compact_bytes: file.bytes,
+                    metadata: None,
+                }
+            };
+            self.state.queue.push(queued);
+            recovered = true;
+        }
+        if recovered {
+            self.state.catalog_objects.clear();
+            self.state.catalog_carry.clear();
+            self.state.catalog_cursor = None;
+            self.state.catalog_to = None;
+            self.state.catalog_from = 0;
+            self.state.catalog_completed_hours.clear();
+            self.state.catalog_open_hour = None;
+            self.state.catalog_open_day = None;
+            self.state.catalog_day_keys.clear();
+            self.state.catalog_generation = None;
+            self.state.backfill_scan = false;
+        }
+        self.state.last_compaction_gen = self.state.last_compaction_gen.max(head.generation);
+        self.state.last_compaction_id = Some(commit_id);
+        self.changed = true;
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
         if !self.state.work_cleanup.is_empty() && self.affordable(1) && self.within_limits() {
+            self.ensure_lease()?;
             let start = self.state.work_cleanup.len().saturating_sub(4);
             let keys: Vec<String> = self.state.work_cleanup[start..].to_vec();
             match self.store.delete_objects(&keys) {
@@ -1568,8 +1760,9 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
         }
         if due.is_empty() || !self.affordable(1) {
-            return;
+            return Ok(());
         }
+        self.ensure_lease()?;
         if let Some(usage) = self.store.runtime.usage_agg() {
             usage.forget_sizes(&keys);
         }
@@ -1588,7 +1781,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             Ok(result) => result,
             Err(error) => {
                 self.report.errors.push(error);
-                return;
+                return Ok(());
             }
         };
         self.report.deleted += result.deleted.len() as u64;
@@ -1649,6 +1842,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
         }
         self.changed = true;
+        Ok(())
     }
 
     fn within_limits(&self) -> bool {
@@ -2513,15 +2707,17 @@ impl<R: Runtime> Run<'_, '_, R> {
                 .iter()
                 .all(|c| c.size <= MAX_SOURCE_BYTES && c.rows <= MAX_EXECUTION_ROWS);
         if fast_eligible {
-            if !self.checkpointable(3) {
+            if !self.checkpointable(if self.lease_held { 3 } else { 4 }) {
                 return Ok(Outcome::Stop);
             }
+            self.ensure_lease()?;
             return self.merge_single_put(key, group, pending);
         }
         // The upload, the job's save and a first source read with its checkpoint.
-        if !self.checkpointable(5) {
+        if !self.checkpointable(if self.lease_held { 5 } else { 6 }) {
             return Ok(Outcome::Stop);
         }
+        self.ensure_lease()?;
         let id = self.store.multipart_create(&key)?;
         self.state.job = Some(Job {
             version: 1,
@@ -2679,7 +2875,7 @@ impl<R: Runtime> Run<'_, '_, R> {
         let put_need = if matches!(self.dataset, Dataset::Rum(_)) {
             2
         } else {
-            4
+            3
         };
         if at_end
             && stop.is_none()
@@ -2724,11 +2920,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                         self.state.queue.push(queued);
                     }
                     self.state.job = None;
-                } else {
-                    // Persist `job` before `commit_watermark` so a post-publish state write
-                    // crash recovers `queue[0].at` from `catalog.last_compaction`.
-                    self.save()?;
                 }
+                // Request compacts recover post-CAS crashes from `catalog.last_compaction`.
                 self.write_bloom_sidecar(&key, job.metadata.as_ref(), bloom_hashes);
                 return Ok(Outcome::Consumed(group.len()));
             }
@@ -3480,6 +3673,9 @@ mod tests {
         fresh_plan_gets: Cell<u32>,
         fresh_wm_gets: Cell<u32>,
         trip_wm_gen_zero_on_second_get: Cell<bool>,
+        compact_state_cas_calls: Cell<u32>,
+        watermark_cas_calls: Cell<u32>,
+        saw_compact_lease_write: Cell<bool>,
     }
 
     impl TestRt {
@@ -3500,6 +3696,9 @@ mod tests {
                 fresh_plan_gets: Cell::new(0),
                 fresh_wm_gets: Cell::new(0),
                 trip_wm_gen_zero_on_second_get: Cell::new(false),
+                compact_state_cas_calls: Cell::new(0),
+                watermark_cas_calls: Cell::new(0),
+                saw_compact_lease_write: Cell::new(false),
             }
         }
     }
@@ -3630,6 +3829,16 @@ mod tests {
         ) -> Result<bool, String> {
             let call = self.cas_calls.get() + 1;
             self.cas_calls.set(call);
+            if key == STATE_KEY {
+                self.compact_state_cas_calls
+                    .set(self.compact_state_cas_calls.get() + 1);
+                if value["lease_until"].as_u64().unwrap_or(0) > 0 || !value["lease_id"].is_null() {
+                    self.saw_compact_lease_write.set(true);
+                }
+            } else if key == WATERMARK_KEY {
+                self.watermark_cas_calls
+                    .set(self.watermark_cas_calls.get() + 1);
+            }
             if self.fail_cas_on_call.get() == Some(call) {
                 return Err(self.cas_error.get().into());
             }
@@ -3706,6 +3915,26 @@ mod tests {
                 return Ok(crate::admin::FosResponse {
                     status: 404,
                     body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                });
+            }
+            if request.method == "POST" && request.query == "delete" {
+                let body = std::str::from_utf8(&request.body).unwrap_or_default();
+                let mut xml = String::from("<DeleteResult>");
+                let mut rest = body;
+                while let Some((_, after)) = rest.split_once("<Key>") {
+                    let Some((key, next)) = after.split_once("</Key>") else {
+                        break;
+                    };
+                    self.fos.borrow_mut().remove(key);
+                    xml.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                    rest = next;
+                }
+                xml.push_str("</DeleteResult>");
+                return Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: xml.into_bytes(),
                     cdn_cache: None,
                     retry_after: None,
                 });
@@ -4033,8 +4262,11 @@ mod tests {
             (1, wm_value),
             "WATERMARK_KEY generation must not bump when compaction_due is already false"
         );
-        // Only lease acquire + final state save on compact_state (no WATERMARK_KEY CAS).
-        assert_eq!(rt.cas_calls.get(), 2);
+        // Clean idle scan skips acquiring a lease and skips WATERMARK_KEY CAS.
+        assert_eq!(rt.cas_calls.get(), 1);
+        assert_eq!(rt.compact_state_cas_calls.get(), 1);
+        assert_eq!(rt.watermark_cas_calls.get(), 0);
+        assert!(!rt.saw_compact_lease_write.get());
     }
 
     #[test]
@@ -4080,7 +4312,10 @@ mod tests {
             wm_after["catalog"]["next_compaction_check"],
             rt.now.get() + REQUEST_MIN_AGE_S
         );
-        assert_eq!(rt.cas_calls.get(), 3);
+        assert_eq!(rt.cas_calls.get(), 2);
+        assert_eq!(rt.compact_state_cas_calls.get(), 1);
+        assert_eq!(rt.watermark_cas_calls.get(), 1);
+        assert!(!rt.saw_compact_lease_write.get());
     }
 
     #[test]
@@ -5199,6 +5434,8 @@ mod tests {
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
             request_recheck_at: None,
+            lease_held: true,
+            lease_secs: 70,
         };
         run.save().unwrap();
         assert_eq!(run.report.read_backs, 0);
@@ -5252,6 +5489,8 @@ mod tests {
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
             request_recheck_at: None,
+            lease_held: true,
+            lease_secs: 70,
         };
         run.save().unwrap();
         assert_eq!(run.report.cas_conflicts, 0);
@@ -5300,6 +5539,8 @@ mod tests {
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
             request_recheck_at: None,
+            lease_held: true,
+            lease_secs: 70,
         };
         run.save().unwrap();
         assert_eq!(run.report.cas_conflicts, 1);
@@ -5351,5 +5592,302 @@ mod tests {
             1,
             "discovery::page_reserving_with_watermark must reuse the pass-start WATERMARK_KEY read"
         );
+    }
+
+    #[test]
+    fn request_single_put_normal_path_uses_two_state_writes_and_three_total_cas() {
+        let hour = 1_699_999_200i64;
+        let now = (hour + 7200) as u64;
+        let rt = TestRt::new(now);
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let body = test_parquet_bytes(2);
+        let w0 = super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2);
+        let w1 = super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2);
+        rt.fos.borrow_mut().insert(w0.clone(), body.clone());
+        rt.fos.borrow_mut().insert(w1.clone(), body.clone());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let wm_value = super::super::catalog::prepare_reserving(
+            &store,
+            &Value::Object(Default::default()),
+            "ingest",
+            "",
+            &[
+                super::super::worker::Output {
+                    key: w0,
+                    rows: 2,
+                    bytes: body.len() as u64,
+                    ..Default::default()
+                },
+                super::super::worker::Output {
+                    key: w1,
+                    rows: 2,
+                    bytes: body.len() as u64,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value));
+        let init = State {
+            state_epoch: STATE_EPOCH,
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(STATE_KEY.into(), (1, serde_json::to_value(&init).unwrap()));
+        let report = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.compacts, 1);
+        assert_eq!(rt.cas_calls.get(), 3, "lease + watermark + final save");
+        assert_eq!(rt.compact_state_cas_calls.get(), 2);
+        assert_eq!(rt.watermark_cas_calls.get(), 1);
+        assert!(rt.saw_compact_lease_write.get());
+        let saved: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(saved.job.is_none());
+        assert_eq!(saved.queue.len(), 1);
+        assert_eq!(saved.last_compaction_gen, 2);
+        assert!(saved.last_compaction_id.is_some());
+    }
+
+    #[test]
+    fn request_single_put_skips_pre_commit_save_and_recovers_from_last_compaction() {
+        let hour = 1_699_999_200i64;
+        let first_now = (hour + 7200) as u64;
+        let rt = TestRt::new(first_now);
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let body = test_parquet_bytes(2);
+        let w0 = super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2);
+        let w1 = super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2);
+        rt.fos.borrow_mut().insert(w0.clone(), body.clone());
+        rt.fos.borrow_mut().insert(w1.clone(), body.clone());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let wm_value = super::super::catalog::prepare_reserving(
+            &store,
+            &Value::Object(Default::default()),
+            "ingest",
+            "",
+            &[
+                super::super::worker::Output {
+                    key: w0.clone(),
+                    rows: 2,
+                    bytes: body.len() as u64,
+                    ..Default::default()
+                },
+                super::super::worker::Output {
+                    key: w1.clone(),
+                    rows: 2,
+                    bytes: body.len() as u64,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value));
+        let init = State {
+            state_epoch: STATE_EPOCH,
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(STATE_KEY.into(), (1, serde_json::to_value(&init).unwrap()));
+
+        // Call 1: lease, Call 2: watermark commit, Call 3: final save fails.
+        rt.fail_cas_on_call.set(Some(3));
+        let first = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert_eq!(first.stopped.as_deref(), Some("state_lag"));
+        assert_eq!(rt.cas_calls.get(), 3, "no pre-commit state save before CAS");
+        assert_eq!(rt.compact_state_cas_calls.get(), 2);
+        assert_eq!(rt.watermark_cas_calls.get(), 1);
+        let after_crash: State =
+            serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(after_crash.job.is_none());
+        assert!(after_crash.queue.is_empty());
+        assert_eq!(after_crash.last_compaction_gen, 0);
+        let wm_after = rt.kv.borrow()[WATERMARK_KEY].1.clone();
+        let compact_key = wm_after["catalog"]["last_compaction"]["files"][0]["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(wm_after["catalog"]["last_compaction"]["at"], first_now);
+
+        // Next pass after lease expiry recovers queue entry from catalog.last_compaction without a lease.
+        rt.fail_cas_on_call.set(None);
+        rt.saw_compact_lease_write.set(false);
+        rt.now.set(first_now + 120);
+        let recovered = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(recovered.errors.is_empty(), "{:?}", recovered.errors);
+        assert_eq!(recovered.compacts, 0);
+        assert!(!rt.saw_compact_lease_write.get());
+        let saved: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert_eq!(saved.queue.len(), 1);
+        assert_eq!(saved.queue[0].compact, compact_key);
+        assert_eq!(saved.queue[0].at, first_now);
+        assert!(saved.queue[0].sizes.is_empty());
+        assert_eq!(
+            saved.queue[0].keys.iter().cloned().collect::<BTreeSet<_>>(),
+            [w0.clone(), w1.clone()]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+        assert_eq!(saved.last_compaction_gen, 2);
+        assert!(saved.last_compaction_id.is_some());
+
+        // Drain after grace deletes both sources safely without per-source sizes.
+        rt.now.set(first_now + DELETE_GRACE_S);
+        let drained = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(drained.errors.is_empty(), "{:?}", drained.errors);
+        assert_eq!(drained.deleted, 2);
+        assert!(!rt.fos.borrow().contains_key(&w0));
+        assert!(!rt.fos.borrow().contains_key(&w1));
+        let after_drain: State =
+            serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(after_drain.queue.is_empty());
+
+        // A later ingest generation bump keeping last_compaction must not re-queue drained sources.
+        {
+            let mut kv = rt.kv.borrow_mut();
+            let (wm_gen, wm) = kv.get_mut(WATERMARK_KEY).unwrap();
+            *wm_gen += 1;
+            wm["catalog"]["generation"] = serde_json::json!(3);
+            wm["catalog"]["recent"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "cursor": "svc:3",
+                    "generation": 3,
+                    "committed_at": null,
+                    "manifest": "processed/_catalog/m3.json",
+                }));
+        }
+        let after_ingest = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            MAX_DAY_COMPACT_BYTES,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(after_ingest.errors.is_empty(), "{:?}", after_ingest.errors);
+        let final_state: State =
+            serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(final_state.queue.is_empty());
+        assert_eq!(final_state.last_compaction_gen, 2);
+    }
+
+    #[test]
+    fn request_compact_skips_watermark_reread_when_catalog_generation_is_behind_watermark() {
+        let rt = TestRt::new(1_700_000_000);
+        let svc = test_service();
+        let wm_value = serde_json::json!({
+            "catalog": {
+                "version": super::super::catalog::VERSION,
+                "generation": 1,
+                "recent": [{
+                    "cursor": "svc:1",
+                    "generation": 1,
+                    "committed_at": null,
+                    "manifest": "processed/_catalog/m.json",
+                }],
+                "compaction_due": true,
+                "next_compaction_check": 0u64,
+            }
+        });
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value.clone()));
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            catalog_generation: Some(0),
+            catalog_cursor: Some("processed/_catalog/missing.json".into()),
+            clean_target: Some(MAX_COMPACT_BYTES),
+            ..State::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(STATE_KEY.into(), (1, serde_json::to_value(&state).unwrap()));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.more_pending);
+        assert_eq!(
+            rt.watermark_gets.get(),
+            1,
+            "catalog_generation < watermark_gen must skip WATERMARK_KEY re-read"
+        );
+        assert!(!rt.saw_compact_lease_write.get());
+        assert_eq!(rt.watermark_cas_calls.get(), 0);
+        assert_eq!(rt.compact_state_cas_calls.get(), 1);
+        assert_eq!(rt.kv.borrow()[WATERMARK_KEY], (1, wm_value));
     }
 }
