@@ -23,8 +23,6 @@ FastAPI + Next.js dashboard for Fastly Real-Time VCL logs streamed to Fastly Obj
 
 **VCL editing:** Any log format, `vcl_log_expression`, or VCL snippet must pass `falco lint` (optional binary via `shutil.which("falco")`, regex fallback when absent). Use `+` concatenation and `{"literal"}` heredocs; RHS of `~`/`!~` must be a literal ([backend/core/vcl_generator.py](backend/core/vcl_generator.py), [backend/provision/fastly_api.py](backend/provision/fastly_api.py), [backend/routers/services/custom_fields.py](backend/routers/services/custom_fields.py), [docs/ARCHITECTURE.md §4](docs/ARCHITECTURE.md#4-vcl-log-format--custom-fields)).
 
-**Capacity in docs:** say how many requests per second an edition handles from the user's Fastly service, and what hardware that takes. Nothing else: no rows, log files, storage writes, or how it was tested. The numbers are 19,500 for High-Scale and 240 for Cloud; change them everywhere at once (README, `docs/ARCHITECTURE.md`, `docs/features.md`, the [capacity runbook](docs/runbooks/high-scale-capacity-and-recovery.md#rated-capacity) and the line above).
-
 **Deploying:** [docs/deploy/](docs/deploy/) — single-host prod uses `docker-compose.yml` + `docker-compose.prod.yml` (verify `1000:1000` ownership on `data/` and `configs/`); Kubernetes uses [deploy/chart/](deploy/chart/).
 
 ## Architecture
