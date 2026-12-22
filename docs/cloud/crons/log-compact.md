@@ -54,7 +54,7 @@ Small files make browser reads slow and LIST-heavy. Request and RUM window files
 
 `/usage` needs 30 days of the `ingest_files` ledger to price storage minimum terms. The rollup summarizes compacted days into `processed/ops/ingest_billing/` so the browser does not download all of them (`telemetry/billing_rollup.rs`).
 
-**Trigger.** It runs in the `log_compact` turn, after compaction, when compaction has nothing pending and no error, `delete_after` is on, and under 400 ms of vCPU is used. Its work is reported on the `log_compact` run as `details_json.billing_rollup` (`parts`, `sources`, `bytes`, `deleted`).
+**Trigger.** It runs in the `log_compact` turn, after compaction, when `delete_after` is on and under 400 ms of vCPU is used. A backlog that compaction can still work through defers it. A compaction error does not, because a log kind that cannot compact stays pending for weeks. Its work is reported on the `log_compact` run as `details_json.billing_rollup` (`parts`, `sources`, `bytes`, `deleted`).
 
 **Days.** Newest first, over the ledger's retention (at most 31 days), and only days compaction has finished. The last 2 days are checked again at most every 6 h. State is in KV `logs:billing_state`.
 
@@ -64,7 +64,7 @@ Small files make browser reads slow and LIST-heavy. Request and RUM window files
 - `open`: any other raw key, kept by name so later rows can still be merged into it.
 - `conv`: conversions grouped by minute, with a mask of the seconds that had one.
 
-If a day's ledger file set changes, its parts are deleted and rebuilt. A day with more than 1,000 objects, more than 5,000 unpaired raw keys, or an unreadable ledger file gets no parts.
+If a day's ledger file set changes, its parts are deleted and rebuilt. If a delete fails, the parts stay in state and a later turn retries the day. A day with more than 1,000 objects, more than 5,000 unpaired raw keys, or an unreadable ledger file gets no parts.
 
 **Reader rule** (`telemetry/engine.ts`, `telemetry/billing-part.ts`). A part is used only while every ledger file it names is still listed; everything else is read from the ledger, so a missing or stale part costs requests, not accuracy. Summaries have no output keys or deleted Parquet keys, so billing reads use them only for days that end before the storage snapshot's cutoffs; the Cost Estimator's conversions-only read uses them for any day.
 

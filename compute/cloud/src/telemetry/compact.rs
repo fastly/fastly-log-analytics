@@ -1218,6 +1218,7 @@ pub(in crate::telemetry) mod tests {
             linear_memory_high_water_bytes: Cell<Option<u64>>,
             pub(in crate::telemetry) kv: RefCell<BTreeMap<String, (u64, Value)>>,
             pub(in crate::telemetry) bucket: RefCell<BTreeMap<String, Vec<u8>>>,
+            pub(in crate::telemetry) fail_deletes: Cell<bool>,
         }
 
         impl OpenDayRt {
@@ -1229,6 +1230,7 @@ pub(in crate::telemetry) mod tests {
                     linear_memory_high_water_bytes: Cell::new(None),
                     kv: RefCell::new(BTreeMap::new()),
                     bucket: RefCell::new(BTreeMap::new()),
+                    fail_deletes: Cell::new(false),
                 }
             }
         }
@@ -1357,6 +1359,9 @@ pub(in crate::telemetry) mod tests {
                     return ok(Vec::new());
                 }
                 if request.method == "POST" && request.query == "delete" {
+                    if self.fail_deletes.get() {
+                        return Err("delete_unavailable".into());
+                    }
                     let xml = String::from_utf8(request.body).unwrap();
                     let mut out = String::from("<DeleteResult>");
                     for part in xml.split("<Key>").skip(1) {

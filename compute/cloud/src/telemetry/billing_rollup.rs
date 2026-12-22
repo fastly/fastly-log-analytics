@@ -18,7 +18,6 @@ use super::{LogKind, OperationalLogSettings};
 use crate::ingest::{
     convert::{rows_to_parquet, Column, Kind},
     parse_processed,
-    retention::delete_keys,
     storage::{Object, Store, CDN_READ_LIMIT},
 };
 use crate::shell::Runtime;
@@ -129,15 +128,7 @@ pub fn billing_rollup<R: Runtime>(
         if entry.complete && !revisit {
             continue;
         }
-        let outcome = roll_day(
-            store,
-            cdn_key,
-            settings,
-            reserve,
-            day,
-            &mut entry,
-            &mut report,
-        );
+        let outcome = roll_day(store, cdn_key, reserve, day, &mut entry, &mut report);
         state.days.insert(day, entry);
         match outcome {
             Ok(DayOutcome::Continue) => {}
@@ -168,7 +159,6 @@ pub fn billing_rollup<R: Runtime>(
 fn roll_day<R: Runtime>(
     store: &Store<'_, R>,
     cdn_key: &str,
-    settings: &OperationalLogSettings,
     reserve: u32,
     day: i64,
     entry: &mut Day,
@@ -204,12 +194,8 @@ fn roll_day<R: Runtime>(
     let set = tag(sources.iter().map(String::as_str));
     entry.checked = runtime.now() as i64;
     if entry.set != set {
-        if !entry.parts.is_empty() {
-            if !room(1) {
-                return Ok(DayOutcome::Stop);
-            }
-            let result = delete_keys(store, &entry.parts, settings, &mut Vec::new())?;
-            report.deleted += result.deleted.len() as u64;
+        if !entry.parts.is_empty() && (!room(1) || !drop_parts(store, entry, report)?) {
+            return Ok(DayOutcome::Stop);
         }
         *entry = Day {
             set,
@@ -234,10 +220,10 @@ fn roll_day<R: Runtime>(
             };
             if let Err(error) = part.add(key, body) {
                 report.errors.push(format!("billing_source_{error}: {key}"));
-                return skip_day(store, settings, entry, report);
+                return skip_day(store, entry, report);
             }
             if part.open_count() > MAX_OPEN {
-                return skip_day(store, settings, entry, report);
+                return skip_day(store, entry, report);
             }
         }
         if part.sources.is_empty() {
@@ -268,18 +254,37 @@ fn roll_day<R: Runtime>(
 
 fn skip_day<R: Runtime>(
     store: &Store<'_, R>,
-    settings: &OperationalLogSettings,
     entry: &mut Day,
     report: &mut BillingReport,
 ) -> Result<DayOutcome, String> {
-    if !entry.parts.is_empty() {
-        let result = delete_keys(store, &entry.parts, settings, &mut Vec::new())?;
-        report.deleted += result.deleted.len() as u64;
-        entry.parts.clear();
+    if !drop_parts(store, entry, report)? {
+        return Ok(DayOutcome::Stop);
     }
     entry.next = 0;
     entry.complete = true;
     Ok(DayOutcome::Continue)
+}
+
+/// Deletes the day's parts through the endpoint only, since worker fan-out is not charged to the
+/// tick budget. Survivors stay in state and the day stays open, so a later turn retries them.
+fn drop_parts<R: Runtime>(
+    store: &Store<'_, R>,
+    entry: &mut Day,
+    report: &mut BillingReport,
+) -> Result<bool, String> {
+    if entry.parts.is_empty() {
+        return Ok(true);
+    }
+    let set = std::mem::take(&mut entry.set);
+    entry.complete = false;
+    let result = store.delete_objects(&entry.parts)?;
+    report.deleted += result.deleted.len() as u64;
+    entry.parts = result.failed;
+    let dropped = entry.parts.is_empty();
+    if dropped {
+        entry.set = set;
+    }
+    Ok(dropped)
 }
 
 /// The files a reader of the day folder counts, oldest first.
@@ -821,6 +826,32 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_ne!(after, before);
         assert_eq!(of(&part_rows(&rt, &after[0]), "pair").len(), 1);
+    }
+
+    #[test]
+    fn retries_the_parts_a_failed_delete_left_behind() {
+        let rt = rt_at(5);
+        let t = day_ms(DAY);
+        put_ledger(&rt, DAY, 1, &[converted("raw/a", t, 1)]);
+        run(&rt);
+        let before = parts(&rt);
+        put_ledger(&rt, DAY, 2, &[deleted("raw/a", t + 5_000, 1)]);
+        rt.now.set(rt.now.get() + REVISIT_INTERVAL_S as u64);
+        rt.fail_deletes.set(true);
+
+        let failed = run(&rt);
+        assert_eq!((failed.parts, failed.deleted), (0, 0), "{failed:?}");
+        assert!(!failed.errors.is_empty(), "{failed:?}");
+        assert_eq!(parts(&rt), before);
+
+        // Past the revisit window, only the open state can bring the day back.
+        rt.fail_deletes.set(false);
+        rt.now.set(rt.now.get() + 5 * DAY_S as u64);
+        set_compacted(&rt, DAY);
+        let retried = run(&rt);
+        assert_eq!((retried.parts, retried.deleted), (1, 1), "{retried:?}");
+        assert_eq!(parts(&rt).len(), 1);
+        assert_ne!(parts(&rt), before);
     }
 
     #[test]

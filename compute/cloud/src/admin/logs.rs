@@ -1320,8 +1320,8 @@ fn compact_stage<R: Runtime>(
             row.error = Some(error);
         }
     }
-    if !row.more_pending
-        && row.outcome != "error"
+    // A kind that cannot compact stays pending for weeks, so only a clean backlog defers it.
+    if (!row.more_pending || row.error.is_some())
         && store.service.delete_after
         && runtime.vcpu_ms() < billing_rollup::START_VCPU_MS
     {
@@ -1350,19 +1350,17 @@ fn roll_up_billing<R: Runtime>(
     };
     let worked = report.parts > 0 || report.deleted > 0;
     if worked {
-        row.more_pending = report.more_pending;
-        row.outcome = if report.more_pending {
-            "partial"
-        } else {
-            "done"
-        };
+        row.more_pending |= report.more_pending;
+        if row.outcome != "error" {
+            row.outcome = if row.more_pending { "partial" } else { "done" };
+        }
         row.details = Some(json!({"billing_rollup": {
             "parts": report.parts, "sources": report.sources,
             "bytes": report.bytes, "deleted": report.deleted,
         }}));
     }
     if let Some(error) = report.errors.into_iter().next() {
-        if !worked {
+        if !worked && row.outcome == "idle" {
             row.outcome = "error";
         }
         row.error.get_or_insert(error);

@@ -2669,6 +2669,36 @@ mod compaction {
     }
 
     #[test]
+    fn a_log_kind_that_cannot_compact_does_not_stop_the_billing_rollup() {
+        let fake = Fake::new(BASE);
+        seed_idle_backlog(&fake);
+        for index in 0..4 {
+            let key = window_key(&ops_prefix(KIND), index);
+            fake.bucket
+                .borrow_mut()
+                .insert(key, b"not parquet".to_vec());
+        }
+        let ts = day_start() * 1000;
+        let ledger = [
+            json!({"timestamp": ts, "dataset": "request", "raw_key": "raw/a",
+            "raw_size": 1, "raw_bytes": 10, "rows": 1, "status": "converted",
+            "state_version": 1, "raw_deleted": false}),
+        ];
+        fake.bucket.borrow_mut().insert(
+            window_key(&ops_prefix("ingest_files"), 0),
+            telemetry::schema::to_parquet(LogKind::IngestFiles, &ledger).unwrap(),
+        );
+
+        for _ in 0..16 {
+            fake.now.set(fake.now.get() + 120);
+            run_tick(&fake);
+        }
+
+        assert!(compacts(&fake, KIND).is_empty(), "the kind stays blocked");
+        assert!(!fake.keys(&ops_prefix("ingest_billing")).is_empty());
+    }
+
+    #[test]
     fn the_retention_sweep_still_runs_on_ticks_with_a_compaction_backlog() {
         let fake = Fake::new(BASE);
         seed_idle_backlog(&fake);
