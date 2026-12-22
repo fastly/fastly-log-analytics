@@ -250,7 +250,7 @@ class CurrentStorageResponse(BaseResponse):
     # Data kept after processing (High-Scale archive, Cloud Parquet), split by domain.
     processed_request_bytes: int = 0
     processed_rum_bytes: int = 0
-    processed_objects: int = 0
+    processed_objects: int = 0  # objects holding the request data
     # True when raw logs are deleted after ingest, so rum_bytes / regular_log_bytes are deleted-but-billed.
     raw_logs_deleted: bool = True
     # High-Scale only: raw files still stored. When set, rum_bytes / regular_log_bytes are only the deleted ones.

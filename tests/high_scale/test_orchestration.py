@@ -4035,11 +4035,9 @@ def test_archive_storage_summary_counts_expired_bytes_only_while_their_30_day_mi
         insert("vitals", "source_deleted", 30, domain="rum_vitals")
         insert("errors", "source_deleted", 20, domain="rum_errors")
         assert control.archive_storage_summary(sid) == {
-            "live_bytes": 150, "live_objects": 9, "expired_30d_bytes": 200, "live_rum_bytes": 50
+            "live_bytes": 150, "live_objects": 9, "expired_30d_bytes": 200, "live_rum_bytes": 50, "live_rum_objects": 6
         }  # fmt: skip
-        assert control.archive_storage_summary("svc-with-no-archive") == {
-            "live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0, "live_rum_bytes": 0
-        }  # fmt: skip
+        assert set(control.archive_storage_summary("svc-with-no-archive").values()) == {0}
     finally:
         with control.transaction() as connection:
             connection.execute("DELETE FROM high_scale_archive_manifests WHERE service_id = %s", (sid,))

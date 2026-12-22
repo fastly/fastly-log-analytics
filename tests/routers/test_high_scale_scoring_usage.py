@@ -153,7 +153,7 @@ def test_archive_storage_summary_filters_to_live_and_30d_expired():
         def execute(self, sql, params=None):
             executed_sql.append(sql)
             res = MagicMock()
-            res.fetchone.return_value = (100, 2, 50, 25)
+            res.fetchone.return_value = (100, 2, 50, 25, 1)
             return res
 
     class FakePool:
@@ -164,7 +164,13 @@ def test_archive_storage_summary_filters_to_live_and_30d_expired():
     cp = PostgresControlPlane(pool=FakePool())
     summary = cp.archive_storage_summary("svc-1")
 
-    assert summary == {"live_bytes": 100, "live_objects": 6, "expired_30d_bytes": 50, "live_rum_bytes": 25}
+    assert summary == {
+        "live_bytes": 100,
+        "live_objects": 6,
+        "expired_30d_bytes": 50,
+        "live_rum_bytes": 25,
+        "live_rum_objects": 3,
+    }
     select_sql = [s for s in executed_sql if "FROM high_scale_archive_manifests" in s][0]
     assert "UNION ALL" in select_sql
     assert "archive_expired_at IS NULL" in select_sql

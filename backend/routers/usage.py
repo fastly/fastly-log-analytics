@@ -917,8 +917,8 @@ def usage_current_storage(
                 finally:
                     pg_pool.release_thread_connection()
 
-            def _read_archive() -> tuple[int, int, int, int, bool]:
-                def _fetch_archive() -> tuple[int, int, int, int, bool]:
+            def _read_archive() -> tuple[int, int, int, int, int, bool]:
+                def _fetch_archive() -> tuple[int, int, int, int, int, bool]:
                     try:
                         from backend.high_scale.postgres_control import PostgresControlPlane
 
@@ -928,18 +928,19 @@ def usage_current_storage(
                             summary["live_objects"],
                             summary["expired_30d_bytes"],
                             int(summary.get("live_rum_bytes", 0)),
+                            int(summary.get("live_rum_objects", 0)),
                             True,
                         )
                     except Exception:
                         logger.debug("usage_current_storage: archive summary failed (ignored)", exc_info=True)
-                        return 0, 0, 0, 0, False
+                        return 0, 0, 0, 0, 0, False
 
                 return _swr_storage_fetch(
                     _ARCHIVE_STORAGE_SUMMARY_CACHE,
                     service_id,
                     _fetch_archive,
                     label="archive-summary",
-                    should_cache=lambda res: bool(res[4]),
+                    should_cache=lambda res: bool(res[-1]),
                 )
 
             start_min = bucket_time_to_minute(start_str)
@@ -1041,10 +1042,12 @@ def usage_current_storage(
                         archive_objects,
                         archive_expired_bytes,
                         archive_rum_bytes,
+                        archive_rum_objects,
                         archive_storage_complete,
                     ) = fut_archive.result()
                 else:
-                    archive_bytes = archive_objects = archive_expired_bytes = archive_rum_bytes = 0
+                    archive_bytes = archive_objects = archive_expired_bytes = 0
+                    archive_rum_bytes = archive_rum_objects = 0
                 pg_billing_res = fut_pg_billing.result() if fut_pg_billing is not None else None
                 quarantine_from_db, (cloud_copy_deleted_bytes, cloud_copy_deleted_bytes_complete), cc_intervals_res = (
                     fut_meta.result()
@@ -1209,7 +1212,7 @@ def usage_current_storage(
                 "raw_stored_rum_bytes": raw_stored_rum_bytes,
                 "processed_request_bytes": archive_bytes - archive_rum_bytes,
                 "processed_rum_bytes": archive_rum_bytes,
-                "processed_objects": archive_objects,
+                "processed_objects": archive_objects - archive_rum_objects,
                 "raw_logs_deleted": bool(delete_after),
                 "start": start_str,
                 "end": end_str,

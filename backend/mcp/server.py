@@ -395,7 +395,13 @@ def _dispatch_tool(
         try:
             archive_summary = ctrl.archive_storage_summary(service_id)
         except Exception:
-            archive_summary = {"live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0, "live_rum_bytes": 0}
+            archive_summary = {
+                "live_bytes": 0,
+                "live_objects": 0,
+                "expired_30d_bytes": 0,
+                "live_rum_bytes": 0,
+                "live_rum_objects": 0,
+            }
             bill_limitations.append("archive_summary_unavailable")
 
         try:

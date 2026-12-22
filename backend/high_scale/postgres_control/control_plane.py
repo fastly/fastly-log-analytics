@@ -2028,13 +2028,15 @@ class PostgresControlPlane:
                 "coalesce(sum(live_bytes), 0), "
                 "coalesce(sum(live_count), 0), "
                 "coalesce(sum(expired_30d_bytes), 0), "
-                "coalesce(sum(live_rum_bytes), 0) "
+                "coalesce(sum(live_rum_bytes), 0), "
+                "coalesce(sum(live_rum_count), 0) "
                 "FROM ("
                 "SELECT "
                 "coalesce(sum(artifact_size), 0) AS live_bytes, "
                 "count(*) AS live_count, "
                 "0::bigint AS expired_30d_bytes, "
-                "coalesce(sum(artifact_size) FILTER (WHERE domain LIKE 'rum%%'), 0) AS live_rum_bytes "
+                "coalesce(sum(artifact_size) FILTER (WHERE domain LIKE 'rum%%'), 0) AS live_rum_bytes, "
+                "count(*) FILTER (WHERE domain LIKE 'rum%%') AS live_rum_count "
                 "FROM high_scale_archive_manifests "
                 "WHERE service_id = %s AND state <> 'artifact_uploading' AND archive_expired_at IS NULL "
                 "UNION ALL "
@@ -2042,6 +2044,7 @@ class PostgresControlPlane:
                 "0::bigint, "
                 "0::bigint, "
                 "coalesce(sum(artifact_size), 0), "
+                "0::bigint, "
                 "0::bigint "
                 "FROM high_scale_archive_manifests "
                 "WHERE service_id = %s AND state <> 'artifact_uploading' AND archive_expired_at IS NOT NULL "
@@ -2054,6 +2057,7 @@ class PostgresControlPlane:
             "live_objects": int(row[1]) * 3,
             "expired_30d_bytes": int(row[2]),
             "live_rum_bytes": int(row[3]),
+            "live_rum_objects": int(row[4]) * 3,
         }
 
     def storage_billing_summary(
