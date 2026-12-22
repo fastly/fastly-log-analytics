@@ -683,11 +683,17 @@ fn open_lister<'a, 's, R: Runtime>(
     cached: bool,
     bounds: (i64, i64),
     calls: &mut u32,
+    publication: Option<&super::RumPublication>,
 ) -> super::listing::Lister<'a, 's, R> {
     if dataset == super::rum::STREAM {
         let watermark = super::watermark_key(super::rum::STREAM);
         let plan = super::plan_key(super::rum::STREAM);
-        super::listing::Lister::for_stream(
+        let prefetched = publication.map(|p| super::listing::StreamState {
+            manifest_gen: p.manifest_gen,
+            run_id: p.committed.as_deref(),
+            plan_id: p.plan_id.as_deref(),
+        });
+        super::listing::Lister::for_stream_with_state(
             store,
             store.service,
             root,
@@ -700,6 +706,7 @@ fn open_lister<'a, 's, R: Runtime>(
                 store.service.rum.log_period,
                 store.service.rum_retention_days,
             ),
+            prefetched,
         )
     } else {
         super::listing::Lister::new(store, store.service, root, cached, bounds, calls)
@@ -738,6 +745,7 @@ fn hour_files<R: Runtime>(
         dataset == "request",
         (first_hour, last_hour),
         &mut calls,
+        None,
     );
     let (mut used, mut full) = (0, false);
     let mut files = Vec::new();
@@ -1312,6 +1320,7 @@ fn summary_files<R: Runtime>(
         kind.cached,
         (first_hour, last_hour),
         &mut calls,
+        publication.as_ref(),
     );
     let bundle_ns = (service.data_reset.is_none()
         && matches!(kind.dataset, "cmcd_summary" | "rum"))
@@ -1473,8 +1482,8 @@ fn summary_files<R: Runtime>(
             }
         )?)
     };
-    lister.finish(false);
     verify_rum_publication(&store, publication)?;
+    lister.finish(false);
     Ok(json!({
         "files": files,
         "next_cursor": next_cursor,
@@ -1895,8 +1904,9 @@ pub fn extents<R: Runtime>(runtime: &R, _service: &Service, _started: Instant) -
     }))
 }
 
-const QUARANTINE_PAGE: u32 = 10;
-const PURGE_LIST: u32 = 20;
+const QUARANTINE_PAGE: u32 = 1000;
+const QUARANTINE_GET_LIMIT: usize = 10;
+const PURGE_LIST: u32 = 1000;
 const PURGE_RECORDS: u32 = 8;
 const PURGE_KEYS: usize = super::storage::DELETE_BATCH;
 /// Calls kept free for the request's telemetry flush and the audit write.
@@ -1958,16 +1968,50 @@ fn quarantine_item(service: &Service, record: &Value, object: &Value, mark: Opti
 }
 
 /// `GET /api/admin/quarantine?cursor`: failed and quarantined raw objects of committed plans, one
-/// page of `ingest:quarantine:*` records at a time.
+/// bounded page of up to [`QUARANTINE_GET_LIMIT`] `ingest:quarantine:*` records at a time.
 pub fn quarantine<R: Runtime>(runtime: &R, service: &Service, query: &str) -> Api {
     let secret = signing_key(runtime)?;
-    let token = token_from_cursor(secret.as_bytes(), query, "quarantine", "")?;
+    let raw_cursor = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, v)| k == "cursor" && !v.is_empty())
+        .map(|(_, v)| v.into_owned());
+    let (token, after) = match raw_cursor.as_deref() {
+        Some(value) => {
+            let claims = unseal(secret.as_bytes(), value, (400, "Invalid cursor"))?;
+            if claims["kind"] != "quarantine"
+                || !claims
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err((400, "Invalid cursor"));
+            }
+            (
+                claims["token"]
+                    .as_str()
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned),
+                claims["after"].as_str().map(str::to_owned),
+            )
+        }
+        None => (None, None),
+    };
     let page = runtime
         .kv_list(super::QUARANTINE_PREFIX, token.as_deref(), QUARANTINE_PAGE)
         .map_err(state_failure)?;
+    let pending: Vec<&String> = page
+        .keys
+        .iter()
+        .filter(|k| after.as_deref().is_none_or(|a| k.as_str() > a))
+        .collect();
     let mark = watermark_key(runtime)?;
     let mut items = Vec::new();
-    for key in &page.keys {
+    let mut stop: Option<String> = None;
+    for (index, key) in pending.iter().enumerate() {
+        if index >= QUARANTINE_GET_LIMIT {
+            stop = index.checked_sub(1).map(|i| pending[i].to_string());
+            break;
+        }
         let Some(record) = runtime.admin_get(key).map_err(state_failure)? else {
             continue;
         };
@@ -1980,10 +2024,16 @@ pub fn quarantine<R: Runtime>(runtime: &R, service: &Service, query: &str) -> Ap
             ));
         }
     }
-    let complete = page.next_cursor.is_none();
+    let next = match stop {
+        Some(last_key) => Some(json!({"kind": "quarantine", "token": token, "after": last_key})),
+        None => page
+            .next_cursor
+            .map(|t| json!({"kind": "quarantine", "token": t})),
+    };
+    let complete = next.is_none();
     Ok(json!({
         "items": items,
-        "next_cursor": next_token_cursor(secret.as_bytes(), "quarantine", "", page.next_cursor)?,
+        "next_cursor": next.map(|c| seal(secret.as_bytes(), &c)).transpose()?,
         "complete": complete,
     }))
 }
@@ -2123,6 +2173,7 @@ pub fn quarantine_purge<R: Runtime>(
             // A get and an update per record in KV, plus the one DeleteObjects call.
             let next_records = chosen.len() as u32 + 1;
             if next_records > PURGE_RECORDS
+                || index >= QUARANTINE_GET_LIMIT
                 || !kv_room(2 * next_records)
                 || !room(1)
                 || keys >= PURGE_KEYS
@@ -2281,6 +2332,10 @@ mod tests {
         cache_lookups: Cell<u32>,
         cache_puts: Cell<u32>,
         list_prefixes: RefCell<Vec<String>>,
+        kv_gets: RefCell<Vec<String>>,
+        fresh_gets: RefCell<Vec<String>>,
+        kv_list_limits: RefCell<Vec<u32>>,
+        flip_rum_wm_on_fresh_get: Cell<u32>,
     }
 
     impl MockRt {
@@ -2298,6 +2353,10 @@ mod tests {
                 cache_lookups: Cell::new(0),
                 cache_puts: Cell::new(0),
                 list_prefixes: RefCell::new(Vec::new()),
+                kv_gets: RefCell::new(Vec::new()),
+                fresh_gets: RefCell::new(Vec::new()),
+                kv_list_limits: RefCell::new(Vec::new()),
+                flip_rum_wm_on_fresh_get: Cell::new(0),
             }
         }
     }
@@ -2343,10 +2402,57 @@ mod tests {
             self.remaining_calls.get()
         }
         fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.kv_gets.borrow_mut().push(key.to_owned());
             Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
                 generation: g.to_string(),
                 value: v.clone(),
             }))
+        }
+        fn admin_get_fresh(&self, key: &str, _token: &str) -> Result<Option<Record>, String> {
+            self.fresh_gets.borrow_mut().push(key.to_owned());
+            let left = self.flip_rum_wm_on_fresh_get.get();
+            if left > 0 && key == super::super::watermark_key(super::super::rum::STREAM) {
+                if left == 1 {
+                    self.kv.borrow_mut().insert(
+                        key.to_owned(),
+                        (2, json!({"manifest_gen": 4, "run_id": "rum-2"})),
+                    );
+                }
+                self.flip_rum_wm_on_fresh_get.set(left - 1);
+            }
+            Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                generation: g.to_string(),
+                value: v.clone(),
+            }))
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<crate::shell::KvPage, String> {
+            self.kv_list_limits.borrow_mut().push(limit);
+            let mut matching: Vec<String> = self
+                .kv
+                .borrow()
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            if let Some(after) = cursor {
+                matching.retain(|k| k.as_str() > after);
+            }
+            let next_cursor = if matching.len() > limit as usize {
+                let last = matching[limit as usize - 1].clone();
+                matching.truncate(limit as usize);
+                Some(last)
+            } else {
+                None
+            };
+            Ok(crate::shell::KvPage {
+                keys: matching,
+                next_cursor,
+            })
         }
         fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
             Ok(true)
@@ -2598,5 +2704,250 @@ mod tests {
         assert_eq!(low_budget.cache_lookups.get(), 0);
         assert_eq!(low_budget.cache_puts.get(), 0);
         assert!(!low_budget.cache.borrow().contains_key(&bundle_key));
+    }
+
+    #[test]
+    fn rum_summary_files_reuses_publication_and_verifies_before_caching() {
+        let now = 1_800_000_000u64;
+        let hour = hour_floor(now as i64 - 3 * 3600);
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let pl_rum = super::super::plan_key(super::super::rum::STREAM);
+        let w = format!(
+            "{prefix}processed/rum/summary/{}summary={hour}-{}-r1-n5.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        let query = encode_query(hour, hour + 3600, "rum");
+
+        let rt = MockRt::new(now);
+        rt.keys.borrow_mut().insert(w.clone());
+        rt.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 3, "run_id": "rum-1"})),
+        );
+        let res = files(&rt, &svc, &query, Instant::now()).expect("rum summary");
+        assert_eq!(res["files"].as_array().unwrap().len(), 1);
+        assert!(rt.kv_gets.borrow().is_empty());
+        assert_eq!(
+            rt.fresh_gets.borrow().as_slice(),
+            &[
+                pl_rum.clone(),
+                wm_rum.clone(),
+                pl_rum.clone(),
+                wm_rum.clone()
+            ]
+        );
+        assert!(!rt.cache.borrow().is_empty());
+
+        // Mid-LIST publication change returns 503 and does not populate Core Cache.
+        let changed = MockRt::new(now);
+        changed.keys.borrow_mut().insert(w);
+        changed
+            .kv
+            .borrow_mut()
+            .insert(wm_rum, (1, json!({"manifest_gen": 3, "run_id": "rum-1"})));
+        changed.flip_rum_wm_on_fresh_get.set(2);
+        let err = files(&changed, &svc, &query, Instant::now()).unwrap_err();
+        assert_eq!(err.0, 503);
+        assert!(changed
+            .cache
+            .borrow()
+            .keys()
+            .all(|k| !k.starts_with("fla-manifest:")));
+    }
+
+    #[test]
+    fn quarantine_lists_with_limit_1000_caps_gets_at_10_and_paginates_cleanly() {
+        let now = 1_800_000_000u64;
+        let rt = MockRt::new(now);
+        let svc = test_service();
+        for i in 0..25 {
+            let key = format!("{}{i:02}", super::super::QUARANTINE_PREFIX);
+            rt.kv.borrow_mut().insert(
+                key,
+                (
+                    1,
+                    json!({
+                        "run_id": format!("r{i:02}"),
+                        "at": now as i64,
+                        "objects": [{"key": format!("raw/r{i:02}.gz"), "status": "quarantined", "reason": "bad", "size": 1, "attempts": 1}]
+                    }),
+                ),
+            );
+        }
+
+        let mut all_records = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut page_sizes = Vec::new();
+        loop {
+            let query = cursor
+                .as_deref()
+                .map(|c| {
+                    url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("cursor", c)
+                        .finish()
+                })
+                .unwrap_or_default();
+            rt.kv_gets.borrow_mut().clear();
+            let page = quarantine(&rt, &svc, &query).expect("quarantine page");
+            let q_gets = rt
+                .kv_gets
+                .borrow()
+                .iter()
+                .filter(|k| k.starts_with(super::super::QUARANTINE_PREFIX))
+                .count();
+            assert!(
+                q_gets <= QUARANTINE_GET_LIMIT,
+                "got {q_gets} admin_get calls"
+            );
+            let items = page["items"].as_array().unwrap();
+            page_sizes.push(items.len());
+            for item in items {
+                all_records.push(item["record"].as_str().unwrap().to_owned());
+            }
+            if page["complete"] == true {
+                assert!(page["next_cursor"].is_null());
+                break;
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert_eq!(page_sizes, vec![10, 10, 5]);
+        let expected: Vec<String> = (0..25).map(|i| format!("r{i:02}")).collect();
+        assert_eq!(all_records, expected);
+        assert!(rt.kv_list_limits.borrow().iter().all(|&l| l == 1000));
+
+        // Legacy TokenCursor format stays accepted.
+        let legacy = seal(
+            b"secret-value",
+            &json!({"kind": "quarantine", "prefix": "", "token": format!("{}{}", super::super::QUARANTINE_PREFIX, "23")}),
+        )
+        .unwrap();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("cursor", &legacy)
+            .finish();
+        let tail = quarantine(&rt, &svc, &query).expect("legacy cursor");
+        assert_eq!(tail["complete"], true);
+        assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["items"][0]["record"], "r24");
+    }
+
+    #[test]
+    fn quarantine_purge_requests_limit_1000_and_caps_missing_record_gets_at_10() {
+        struct MissingPurgeRt {
+            inner: MockRt,
+        }
+        impl SetupStores for MissingPurgeRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for MissingPurgeRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key.starts_with(super::super::QUARANTINE_PREFIX) {
+                    self.inner.kv_gets.borrow_mut().push(key.to_owned());
+                    return Ok(None);
+                }
+                self.inner.admin_get(key)
+            }
+            fn kv_list(
+                &self,
+                prefix: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> Result<crate::shell::KvPage, String> {
+                self.inner.kv_list(prefix, cursor, limit)
+            }
+        }
+
+        let now = 1_800_000_000u64;
+        let inner = MockRt::new(now);
+        for i in 0..25 {
+            inner.kv.borrow_mut().insert(
+                format!("{}{i:02}", super::super::QUARANTINE_PREFIX),
+                (1, json!({})),
+            );
+        }
+        let rt = MissingPurgeRt { inner };
+        let svc = test_service();
+        let issued = quarantine_purge(
+            &rt,
+            &svc,
+            "admin",
+            br#"{"target":"all"}"#,
+            &LogBuffer::new("svc-1", "req-1"),
+            Instant::now(),
+        )
+        .unwrap();
+        let confirm = issued.body["confirm_token"].as_str().unwrap().to_owned();
+        let body = serde_json::to_vec(&json!({"target": "all", "confirm": confirm})).unwrap();
+        let first = quarantine_purge(
+            &rt,
+            &svc,
+            "admin",
+            &body,
+            &LogBuffer::new("svc-1", "req-1"),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(*rt.inner.kv_list_limits.borrow(), vec![1000]);
+        assert_eq!(rt.inner.kv_gets.borrow().len(), QUARANTINE_GET_LIMIT);
+        assert_eq!(first.body["complete"], false);
+        let next_cursor = first.body["next_cursor"].as_str().unwrap().to_owned();
+        let next_confirm = first.body["confirm_token"].as_str().unwrap().to_owned();
+        rt.inner.kv_gets.borrow_mut().clear();
+        let body2 = serde_json::to_vec(
+            &json!({"target": "all", "confirm": next_confirm, "cursor": next_cursor}),
+        )
+        .unwrap();
+        let second = quarantine_purge(
+            &rt,
+            &svc,
+            "admin",
+            &body2,
+            &LogBuffer::new("svc-1", "req-1"),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(rt.inner.kv_gets.borrow().len(), QUARANTINE_GET_LIMIT);
+        assert_eq!(
+            rt.inner.kv_gets.borrow()[0],
+            format!("{}10", super::super::QUARANTINE_PREFIX)
+        );
+        assert_eq!(second.body["complete"], false);
     }
 }

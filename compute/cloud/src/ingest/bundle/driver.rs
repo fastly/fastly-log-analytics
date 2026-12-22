@@ -55,11 +55,64 @@ pub struct OpenCheck {
     pub next_settle_at: Option<i64>,
 }
 
+const OPEN_CHECK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(7200);
+const OPEN_CHECK_CACHE_RESERVE: u32 = 4;
+
+fn open_check_cache_key(service: &crate::admin::Service, dataset: &str, hour: i64) -> String {
+    let digest = Sha256::digest(
+        format!(
+            "{}\n{}\n{}\n{}\n{dataset}\n{hour}",
+            service.service_id, service.fos_region, service.fos_bucket, service.fos_prefix
+        )
+        .as_bytes(),
+    );
+    format!("fla-open-check:v1:{}", hex::encode(&digest[..16]))
+}
+
+fn load_open_check_cache(
+    runtime: &impl Runtime,
+    service: &crate::admin::Service,
+    dataset: &str,
+    hour: i64,
+) -> Option<OpenCheck> {
+    if crate::shell::cache_ops_remaining(runtime) <= OPEN_CHECK_CACHE_RESERVE {
+        return None;
+    }
+    let key = open_check_cache_key(service, dataset, hour);
+    let (body, _) = runtime.core_cache_lookup(&key).ok()??;
+    serde_json::from_slice(&body).ok()
+}
+
+fn store_open_check_cache(
+    runtime: &impl Runtime,
+    service: &crate::admin::Service,
+    dataset: &str,
+    hour: i64,
+    entry: &OpenCheck,
+) {
+    if crate::shell::cache_ops_remaining(runtime) <= OPEN_CHECK_CACHE_RESERVE {
+        return;
+    }
+    let Ok(body) = serde_json::to_vec(entry) else {
+        return;
+    };
+    let key = open_check_cache_key(service, dataset, hour);
+    let surrogate = format!("fla-open-check-{}-{dataset}", service.service_id);
+    let _ = runtime.core_cache_put(
+        &key,
+        &[surrogate.as_str()],
+        OPEN_CHECK_CACHE_TTL,
+        body,
+        Vec::new(),
+    );
+}
+
 struct OpenCheckCtx<'a> {
     dataset: &'static str,
     checks: &'a mut BTreeMap<i64, OpenCheck>,
     marker: Option<String>,
     rum_watermark_loaded: bool,
+    pending_cache: Vec<(i64, OpenCheck)>,
 }
 
 fn request_marker(watermark: Option<&crate::admin::Record>) -> Option<String> {
@@ -1641,10 +1694,25 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     check.marker = rum_marker(wm.as_ref());
                 }
                 if let Some(marker) = check.marker.as_deref() {
-                    if check.checks.get(&hour).is_some_and(|prev| {
-                        prev.marker == marker && prev.next_settle_at.is_none_or(|t| settled < t)
-                    }) {
-                        return Ok(Step::Done);
+                    if let Some(prev) = check.checks.get(&hour) {
+                        if prev.marker == marker && prev.next_settle_at.is_none_or(|t| settled < t)
+                        {
+                            return Ok(Step::Done);
+                        }
+                    } else if self.store.service.data_reset.is_none() {
+                        if let Some(cached) = load_open_check_cache(
+                            self.store.runtime,
+                            self.store.service,
+                            check.dataset,
+                            hour,
+                        ) {
+                            if cached.marker == marker
+                                && cached.next_settle_at.is_none_or(|t| settled < t)
+                            {
+                                check.checks.insert(hour, cached);
+                                return Ok(Step::Done);
+                            }
+                        }
                     }
                 }
                 // Drop any prior entry once we commit to re-listing so Pending/Err cannot leave it stale.
@@ -1696,13 +1764,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
                 sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
                 let next_settle_at = next_open_settle_at(&sorted, open_covered_after);
-                check.checks.insert(
-                    hour,
-                    OpenCheck {
-                        marker,
-                        next_settle_at,
-                    },
-                );
+                let entry = OpenCheck {
+                    marker,
+                    next_settle_at,
+                };
+                check.checks.insert(hour, entry.clone());
+                check.pending_cache.push((hour, entry));
             }
         }
         Ok(step)
@@ -2850,20 +2917,20 @@ pub(super) fn run<R: Runtime, A: Fold>(
     } else {
         watermark_cache.clone().flatten()
     };
-    let mut open_check_ctx = match (spec.catalog, open_checks) {
-        (false, Some(checks)) if spec.dataset == CMCD_TABLE => Some(OpenCheckCtx {
+    let mut local_open_checks = BTreeMap::new();
+    let mut open_check_ctx = if !spec.catalog && matches!(spec.dataset, CMCD_TABLE | RUM_TABLE) {
+        let checks = open_checks.unwrap_or(&mut local_open_checks);
+        Some(OpenCheckCtx {
             dataset: spec.dataset,
             checks,
-            marker: request_marker(watermark.as_ref()),
-            rum_watermark_loaded: true,
-        }),
-        (false, Some(checks)) if spec.dataset == RUM_TABLE => Some(OpenCheckCtx {
-            dataset: spec.dataset,
-            checks,
-            marker: None,
-            rum_watermark_loaded: false,
-        }),
-        _ => None,
+            marker: (spec.dataset == CMCD_TABLE)
+                .then(|| request_marker(watermark.as_ref()))
+                .flatten(),
+            rum_watermark_loaded: spec.dataset == CMCD_TABLE,
+            pending_cache: Vec::new(),
+        })
+    } else {
+        None
     };
     let stale_watermark;
     ctx.catalog = if spec.catalog {
@@ -3439,13 +3506,24 @@ pub(super) fn run<R: Runtime, A: Fold>(
     {
         state.led = now;
     }
+    let mut state_persisted = true;
     let mut wrote_state = false;
     if state_sha256(&state)? != orig_digest {
         let value = serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?;
         if !runtime.admin_cas(state_key, record_gen.as_deref(), &value)? {
             ctx.report.more_pending = true;
+            state_persisted = false;
         }
         wrote_state = true;
+    }
+    if state_persisted && store.service.data_reset.is_none() {
+        if let Some(check) = open_check_ctx.as_mut() {
+            for (hour, entry) in check.pending_cache.drain(..) {
+                if hour >= next && hour <= now + HOUR_S {
+                    store_open_check_cache(runtime, store.service, check.dataset, hour, &entry);
+                }
+            }
+        }
     }
     if !wrote_state {
         if let Some(slot) = idle_out {
@@ -4210,6 +4288,7 @@ mod tests {
             checks: &mut checks,
             marker: Some("run-1".into()),
             rum_watermark_loaded: true,
+            pending_cache: Vec::new(),
         };
 
         // 6 windows ending at HOUR+60..=HOUR+360; index 0 + OPEN_BUNDLE_MIN - 1 = 5 ends at HOUR+360.
@@ -4409,6 +4488,7 @@ mod tests {
             checks: &mut checks,
             marker: None,
             rum_watermark_loaded: false,
+            pending_cache: Vec::new(),
         };
         let step = ctx
             .open_hour_with_check::<FakeFold>(
@@ -4448,6 +4528,7 @@ mod tests {
             checks: &mut checks,
             marker: None,
             rum_watermark_loaded: false,
+            pending_cache: Vec::new(),
         };
         let step = ctx
             .open_hour_with_check::<FakeFold>(
@@ -4491,6 +4572,7 @@ mod tests {
             checks: &mut checks,
             marker: None,
             rum_watermark_loaded: false,
+            pending_cache: Vec::new(),
         };
         let step = ctx
             .open_hour_with_check::<FakeFold>(
@@ -4521,6 +4603,7 @@ mod tests {
             checks: &mut checks,
             marker: Some("run-pending".into()),
             rum_watermark_loaded: true,
+            pending_cache: Vec::new(),
         };
         let step = ctx
             .open_hour_with_check::<FakeFold>(
@@ -5430,5 +5513,178 @@ mod tests {
             parsed["reports"]["closed_present"][TABLE][(DAY - DAY_S).to_string()],
             serde_json::json!([DAY - DAY_S])
         );
+    }
+
+    #[test]
+    fn open_check_core_cache_reuses_across_passes_and_guards_failed_cas() {
+        assert_eq!(HEAL_INTERVAL_S, 21_600);
+        struct CachingRunRt {
+            inner: RunRt,
+            cache: RefCell<BTreeMap<String, crate::shell::CoreCacheEntry>>,
+            cache_ops: Cell<u32>,
+            fail_next_cas: Cell<bool>,
+        }
+        impl SetupStores for CachingRunRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CachingRunRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<serde_json::Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.heap_mib()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                if self.fail_next_cas.replace(false) {
+                    return Ok(false);
+                }
+                self.inner.admin_cas(key, expected, value)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+            fn cache_ops(&self) -> u32 {
+                self.cache_ops.get()
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError>
+            {
+                self.cache_ops.set(self.cache_ops.get() + 1);
+                Ok(self.cache.borrow().get(key).cloned())
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                _: &[&str],
+                _: std::time::Duration,
+                update: &dyn Fn(
+                    Option<crate::shell::CoreCacheEntry>,
+                ) -> crate::shell::CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                self.cache_ops.set(self.cache_ops.get() + 1);
+                let prev = self.cache.borrow().get(key).cloned();
+                self.cache.borrow_mut().insert(key.to_owned(), update(prev));
+                Ok(())
+            }
+        }
+
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 1;
+        let now = HOUR + 600;
+        let rt = CachingRunRt {
+            inner: RunRt::new(now as u64, 64),
+            cache: RefCell::new(BTreeMap::new()),
+            cache_ops: Cell::new(0),
+            fail_next_cas: Cell::new(true),
+        };
+        let raw_key = format!("{}{}minute=05/r.json.gz", raw_prefix(&svc), hour_dir(HOUR));
+        rt.inner.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let spec = || Spec {
+            dataset: CMCD_TABLE,
+            windows: cmcd_summary::cmcd_summary_prefix(&scope(&svc), TABLE),
+            bundles: bundle_prefix(&scope(&svc), CMCD_TABLE),
+            marker: "window=",
+            state_key: CMCD_STATE_KEY,
+            catalog: false,
+            caller: "cron:cmcd_bundle",
+            pass: DatasetPass::default(),
+        };
+        let mut wm = None;
+        // Failed state CAS must not flush pending_cache into Core Cache.
+        let _ = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert_eq!(rt.inner.folder_lists.get(), 1);
+        assert!(rt.cache.borrow().is_empty());
+
+        // Succeeding run populates Core Cache (not KV state).
+        rt.inner.remaining.set(64);
+        let mut wm = None;
+        let _ = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert_eq!(rt.inner.folder_lists.get(), 2);
+        assert_eq!(rt.cache.borrow().len(), 1);
+        assert!(rt.inner.kv.borrow()[CMCD_STATE_KEY]
+            .1
+            .get("open_checks")
+            .is_none());
+
+        // Fresh execution with empty PassCache reuses Core Cache with 0 FOS LISTs and 0 KV writes.
+        rt.inner.remaining.set(64);
+        rt.inner.cas_keys.borrow_mut().clear();
+        let mut wm = None;
+        let _ = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert_eq!(rt.inner.folder_lists.get(), 2);
+        assert!(rt.inner.cas_keys.borrow().is_empty());
+
+        // Marker bump invalidates cached OpenCheck and re-lists once.
+        rt.inner.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (2, serde_json::json!({ "key": raw_key, "run_id": "r2" })),
+        );
+        rt.inner.remaining.set(64);
+        let mut wm = None;
+        let _ = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert_eq!(rt.inner.folder_lists.get(), 3);
     }
 }

@@ -34,9 +34,17 @@ pub struct Block {
     pub next: Option<String>,
 }
 
+/// Already-fetched stream publication state used to avoid re-reading watermark and plan KV keys.
+pub struct StreamState<'a> {
+    pub manifest_gen: u64,
+    pub run_id: Option<&'a str>,
+    pub plan_id: Option<&'a str>,
+}
+
 struct Cache {
     generation: u64,
     run_id: Option<String>,
+    prefetched_plan_id: Option<Option<String>>,
     /// Hours in `[from, before)` may be cached.
     from: i64,
     before: i64,
@@ -119,9 +127,25 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
         service: &Service,
         root: &str,
         cached: bool,
+        bounds: (i64, i64),
+        calls: &mut u32,
+        stream: (&str, &str, u32, u32),
+    ) -> Self {
+        Self::for_stream_with_state(store, service, root, cached, bounds, calls, stream, None)
+    }
+
+    /// Like [`Self::for_stream`], reusing already-fetched publication metadata when provided so
+    /// neither `watermark_key` nor `plan_key` is re-read from KV.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_stream_with_state(
+        store: &'s Store<'a, R>,
+        service: &Service,
+        root: &str,
+        cached: bool,
         (first_hour, last_hour): (i64, i64),
         calls: &mut u32,
         (watermark_key, plan_key, log_period, retention_days): (&str, &str, u32, u32),
+        prefetched: Option<StreamState<'_>>,
     ) -> Self {
         let runtime = store.runtime;
         let now = i64::try_from(runtime.now()).unwrap_or(i64::MAX);
@@ -129,20 +153,36 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
         let before = hour_floor(now.saturating_sub(settle).saturating_sub(CLOSE_MARGIN_S));
         let oldest = now - i64::from(retention_days) * 86_400 + RETENTION_MARGIN_S;
         let from = hour_floor(oldest + 3599);
+        let min_calls = if prefetched.is_some() { 2 } else { 4 };
         let useful = cached
             && first_hour < before
             && last_hour >= from
-            && *calls >= 4
+            && *calls >= min_calls
             && cache_ops_remaining(runtime) > CACHE_OPS_RESERVE;
         let cache = useful
             .then(|| {
-                *calls -= 2;
-                let watermark = runtime.admin_get(watermark_key).ok()?;
-                let value = watermark.map(|r| r.value).unwrap_or(Value::Null);
+                let (generation, run_id, prefetched_plan_id) = match prefetched {
+                    Some(state) => (
+                        state.manifest_gen,
+                        state.run_id.map(str::to_owned),
+                        Some(state.plan_id.map(str::to_owned)),
+                    ),
+                    None => {
+                        *calls -= 2;
+                        let watermark = runtime.admin_get(watermark_key).ok()?;
+                        let value = watermark.map(|r| r.value).unwrap_or(Value::Null);
+                        (
+                            value["manifest_gen"].as_u64().unwrap_or(0),
+                            value["run_id"].as_str().map(str::to_owned),
+                            None,
+                        )
+                    }
+                };
                 let digest = Sha256::digest(format!("{}\n{root}", service.fos_bucket).as_bytes());
                 Some(Cache {
-                    generation: value["manifest_gen"].as_u64().unwrap_or(0),
-                    run_id: value["run_id"].as_str().map(str::to_owned),
+                    generation,
+                    run_id,
+                    prefetched_plan_id,
                     from,
                     before,
                     namespace: hex::encode(&digest[..8]),
@@ -311,15 +351,20 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
             return Value::Null;
         }
         let runtime = self.store.runtime;
-        let in_flight = match runtime.admin_get(&cache.plan_key) {
-            Ok(None) => false,
-            Ok(Some(record)) => {
-                let id = record.value["plan_id"]
-                    .as_str()
-                    .or_else(|| record.value["run_id"].as_str());
-                id != cache.run_id.as_deref()
-            }
-            Err(_) => true,
+        let in_flight = match &cache.prefetched_plan_id {
+            Some(plan_id) => plan_id
+                .as_deref()
+                .is_some_and(|id| Some(id) != cache.run_id.as_deref()),
+            None => match runtime.admin_get(&cache.plan_key) {
+                Ok(None) => false,
+                Ok(Some(record)) => {
+                    let id = record.value["plan_id"]
+                        .as_str()
+                        .or_else(|| record.value["run_id"].as_str());
+                    id != cache.run_id.as_deref()
+                }
+                Err(_) => true,
+            },
         };
         if in_flight {
             return Value::Null;
@@ -719,6 +764,102 @@ mod tests {
             .next_block(day, &rum_blocked.start(hour), hour, &mut used)
             .unwrap();
         rum_blocked.finish(false);
+        assert!(rt.cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn for_stream_with_state_skips_kv_reads_and_respects_in_flight_plan() {
+        let now = 1_800_000_000u64;
+        let rt = MockRt::new(now);
+        let svc = test_service();
+        let store = make_store(&rt, &svc);
+        let wm_rum = watermark_key(rum::STREAM);
+        let pl_rum = plan_key(rum::STREAM);
+        let hour = hour_floor(now as i64 - 10 * 86_400);
+        let day = hour - hour.rem_euclid(86_400);
+        let root = "processed/rum/summary/";
+        let key = format!(
+            "{root}{}summary={hour}-{}-r1-n1.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        rt.keys.borrow_mut().insert(key);
+
+        // plan_id: None caches with 0 KV reads.
+        let mut calls = 4;
+        let mut lister = Lister::for_stream_with_state(
+            &store,
+            &svc,
+            root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+            Some(StreamState {
+                manifest_gen: 7,
+                run_id: Some("rum-1"),
+                plan_id: None,
+            }),
+        );
+        assert_eq!(calls, 4);
+        let cache_key = lister.cache_key(hour).expect("cacheable");
+        assert!(cache_key.contains(":g7:"));
+        let mut used = 0;
+        let _ = lister
+            .next_block(day, &lister.start(hour), hour, &mut used)
+            .unwrap();
+        lister.finish(false);
+        assert!(rt.kv_gets.borrow().is_empty());
+        assert!(rt.cache.borrow().contains_key(&cache_key));
+
+        // Matching plan_id == run_id caches with 0 KV reads.
+        rt.cache.borrow_mut().clear();
+        let mut calls = 4;
+        let mut lister = Lister::for_stream_with_state(
+            &store,
+            &svc,
+            root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+            Some(StreamState {
+                manifest_gen: 7,
+                run_id: Some("rum-1"),
+                plan_id: Some("rum-1"),
+            }),
+        );
+        let mut used = 0;
+        let _ = lister
+            .next_block(day, &lister.start(hour), hour, &mut used)
+            .unwrap();
+        lister.finish(false);
+        assert!(rt.kv_gets.borrow().is_empty());
+        assert!(rt.cache.borrow().contains_key(&cache_key));
+
+        // Different in-flight plan_id skips caching with 0 KV reads.
+        rt.cache.borrow_mut().clear();
+        let mut calls = 4;
+        let mut lister = Lister::for_stream_with_state(
+            &store,
+            &svc,
+            root,
+            true,
+            (hour, hour),
+            &mut calls,
+            (&wm_rum, &pl_rum, svc.rum.log_period, svc.rum_retention_days),
+            Some(StreamState {
+                manifest_gen: 7,
+                run_id: Some("rum-1"),
+                plan_id: Some("rum-2"),
+            }),
+        );
+        let mut used = 0;
+        let _ = lister
+            .next_block(day, &lister.start(hour), hour, &mut used)
+            .unwrap();
+        lister.finish(false);
+        assert!(rt.kv_gets.borrow().is_empty());
         assert!(rt.cache.borrow().is_empty());
     }
 }
