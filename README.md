@@ -78,7 +78,7 @@ Choose between the **Cloud edition** (zero origin servers) and the **High-Scale 
   - During both 12M-row seeded runs, the load-generator FOS uploader sustained `~19.7k rows/s` (`~608s` write window); higher sustained rates require a cloud-side or in-cluster generator.
 - **Cloud (Compute, `ingest_fanout=8`, `ingest_relay=4`, `DEFAULT_SEGMENT_BYTES=6 MiB`):**
   - **Live:** **2,500 target RPS** (`285,127 / 285,127` matched, lag `259.7s`, `summary_bundle` peak `588 ms / 72 MiB`); clean pass at **252 live RPS**; **498 live RPS** passed with warning.
-  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **819.2 rows/s sustained** (720k rows drained in `879.0s`, `raw_waiting=0`, `max_vcpu 125 ms / 52 MiB`, `summary_bundle max 170 ms / 72 MiB`); reached **2,266 rows/s burst** when uncontended by `busy` plan leases.
+  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **5,888 rows/s sustained**, keeping pace with the uploader (`720,000 / 720,000` matched, 0 missing, 0 duplicates, lag `77.2s`; the last rows were in within `10 s` of the last file, `raw_waiting=0`, `max_vcpu 96 ms / 39 MiB`, `summary_bundle max 669 ms / 80 MiB`).
 
 **Earlier RC2 measurements (`8b3fa623e`):** At 498 live RPS for 10 minutes, Cloud matched all 296,611 requests and 10,726 RUM beacons. Ingest lag reached 385 seconds, and the warm six-hour Insights view failed its readiness check. Don't size for continuous 500 RPS on that result. At 973 live RPS, High-Scale completed all 200 page checks, but one request never reached raw storage. The next live stage hit transport errors before reaching 2,500 RPS.
 

@@ -154,7 +154,7 @@ vitals.
   - The load-generator FOS uploader sustained `~19.7k rows/s` during those 12M-row runs (`~608s` write window), so higher sustained rates require a cloud-side or in-cluster generator.
 - **Cloud (Compute, `ingest_fanout=8`, `ingest_relay=4`, `DEFAULT_SEGMENT_BYTES=6 MiB`):**
   - **Live:** **2,500 target RPS** (`285,127 / 285,127` matched, lag `259.7s`, `summary_bundle` peak `588 ms / 72 MiB`); clean pass at **252 live RPS**; **498 live RPS** pass with warning.
-  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **819.2 rows/s sustained** (720k rows drained in `879.0s`, `raw_waiting=0`, `max_vcpu 125 ms / 52 MiB`, `summary_bundle max 170 ms / 72 MiB`); reached **2,266 rows/s burst** when uncontended by `busy` plan leases.
+  - **Seeded (`p=60s`, 6,000 target rows/s × 120s = 720,000 rows):** **5,888 rows/s sustained**, keeping pace with the uploader (`720,000 / 720,000` matched, 0 missing, 0 duplicates, lag `77.2s`; the last rows were in within `10 s` of the last file, `raw_waiting=0`, `max_vcpu 96 ms / 39 MiB`, `summary_bundle max 669 ms / 80 MiB`).
 
 ### Earlier RC2 measurements (`8b3fa623e`)
 
