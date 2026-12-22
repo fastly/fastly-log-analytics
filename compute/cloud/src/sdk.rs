@@ -1230,7 +1230,7 @@ impl Runtime for FastlyRuntime {
             Some(g) => Some(g.parse::<u64>().map_err(|_| "invalid_generation")?),
             None => None,
         };
-        let direct_rest_token = if crate::admin::transport::is_compaction_state(key)
+        let direct_rest_token = if crate::admin::transport::is_direct_rest_cas_key(key)
             && parsed_gen.is_some()
             && self.budget.remaining() > 0
         {

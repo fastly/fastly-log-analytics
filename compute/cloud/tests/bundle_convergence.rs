@@ -2185,7 +2185,9 @@ fn open_hour_runs_before_revisit_and_dirty_days_without_rewalking_catalog() {
             Some(0),
             "revisit ran ahead of open_hour"
         );
-        if state_after_build["publication"]["start"].as_i64() == Some(open_hour) {
+        if state_after_build["publication"]["start"].as_i64() == Some(open_hour)
+            || catalog_head(&fake).open_bundles.contains_key(&open_hour)
+        {
             built_open = true;
             break;
         }

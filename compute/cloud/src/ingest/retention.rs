@@ -1663,16 +1663,11 @@ mod tests {
             setup::SetupStores,
             shell::Runtime,
         };
-        use std::{
-            cell::{Cell, RefCell},
-            collections::BTreeMap,
-            time::Instant,
-        };
+        use std::{cell::RefCell, collections::BTreeMap, time::Instant};
 
         struct CasGenRt {
             kv: RefCell<BTreeMap<String, Record>>,
             return_gen: bool,
-            next_gen: Cell<u64>,
             get_keys: RefCell<Vec<String>>,
             cas_gens: RefCell<Vec<(String, Option<String>)>>,
         }
@@ -1741,8 +1736,11 @@ mod tests {
                 if kv.get(key).map(|r| r.generation.as_str()) != generation {
                     return Ok((false, None));
                 }
-                let next = self.next_gen.get().to_string();
-                self.next_gen.set(self.next_gen.get() + 1);
+                let next = kv
+                    .get(key)
+                    .and_then(|r| r.generation.parse::<u64>().ok())
+                    .map_or(1, |g| g + 1)
+                    .to_string();
                 kv.insert(
                     key.to_owned(),
                     Record {
@@ -1789,7 +1787,6 @@ mod tests {
                 },
             )])),
             return_gen: true,
-            next_gen: Cell::new(2),
             get_keys: RefCell::new(Vec::new()),
             cas_gens: RefCell::new(Vec::new()),
         };
@@ -1825,7 +1822,6 @@ mod tests {
                 },
             )])),
             return_gen: false,
-            next_gen: Cell::new(2),
             get_keys: RefCell::new(Vec::new()),
             cas_gens: RefCell::new(Vec::new()),
         };

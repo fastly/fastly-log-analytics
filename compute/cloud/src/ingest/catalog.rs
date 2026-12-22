@@ -3268,20 +3268,25 @@ mod tests {
             cas_calls: RefCell::new(Vec::new()),
             vcpu_ms: Cell::new(vcpu_ms),
         };
-        let make_store = |rt: &TrackedRt| Store {
-            runtime: rt,
-            service: &svc,
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            started: Instant::now(),
-            vcpu_start: 0,
-        };
+        fn make_store<'a>(
+            rt: &'a TrackedRt,
+            svc: &'a crate::admin::Service,
+        ) -> Store<'a, TrackedRt> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            }
+        }
 
         // 1. First attempt, single-pass commit: zero PREPARING reads and zero writes.
         let rt_commit = make_rt(0, BTreeMap::new());
         let wm = json!({});
         let prepared = prepare_reserving_with_attempt(
-            &make_store(&rt_commit),
+            &make_store(&rt_commit, &svc),
             &wm,
             "batch-1",
             "v2",
@@ -3313,7 +3318,7 @@ mod tests {
         );
         assert_eq!(
             prepare_reserving_with_attempt(
-                &make_store(&rt_pause),
+                &make_store(&rt_pause, &svc),
                 &wm,
                 "batch-2",
                 "v2",
@@ -3338,7 +3343,7 @@ mod tests {
         let rt_retry = make_rt(0, BTreeMap::from([(PREPARING.to_owned(), existing)]));
         assert_eq!(
             prepare_reserving(
-                &make_store(&rt_retry),
+                &make_store(&rt_retry, &svc),
                 &wm,
                 "batch-3",
                 "v2",
@@ -3368,14 +3373,14 @@ mod tests {
         let rt_replace = make_rt(0, BTreeMap::from([(REPLACEMENT_PREPARING.to_owned(), rep)]));
         assert_eq!(
             prepare_reserving_with_attempt(
-                &make_store(&rt_replace),
+                &make_store(&rt_replace, &svc),
                 &wm,
                 "compaction",
                 "v2",
                 std::slice::from_ref(&file),
                 &[],
                 &[],
-                &[file.key.clone()],
+                std::slice::from_ref(&file.key),
                 0,
                 true,
             )

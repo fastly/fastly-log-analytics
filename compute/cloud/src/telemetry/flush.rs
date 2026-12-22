@@ -2002,6 +2002,7 @@ pub fn log_flush_reserving(
         Ok((record, cursor))
     };
     let (mut cursor_record, mut cursor) = load_cursor()?;
+    let mut resumed_committed = false;
 
     if let Some(txn) = cursor.active_txn.clone() {
         if cursor.is_lease_held(now) {
@@ -2137,12 +2138,13 @@ pub fn log_flush_reserving(
         })();
         lease.release_cursor(sid, &live_cursor);
         let abandoned = outcome?;
-        if !abandoned {
+        if !abandoned && report.status != FlushStatus::Committed {
             return Ok(report);
         }
         if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
             return Ok(report);
         }
+        resumed_committed = !abandoned && report.status == FlushStatus::Committed;
         report.status = FlushStatus::NotDue;
         (cursor_record, cursor) = load_cursor()?;
     }
@@ -2182,6 +2184,9 @@ pub fn log_flush_reserving(
         && now < floor_at
         && closed_end.saturating_sub(cursor.scan_min) <= floor_scan_max_lag
     {
+        if resumed_committed {
+            report.status = FlushStatus::Committed;
+        }
         report.next_due_at = Some(floor_at.min(now.saturating_add(max_scan_sleep_s)));
         return Ok(report);
     }
@@ -2241,6 +2246,9 @@ pub fn log_flush_reserving(
             cursor.lease_owner = None;
             cursor.lease_expires_at = 0;
             runtime.admin_cas(&cursor_key(sid), generation.as_deref(), &to_value(&cursor))?;
+        }
+        if resumed_committed {
+            report.status = FlushStatus::Committed;
         }
         report.next_due_at = Some(if cursor.scan_min < closed_end {
             now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)

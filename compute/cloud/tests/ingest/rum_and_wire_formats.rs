@@ -2575,7 +2575,7 @@ mod request_compaction {
     /// finds its own value stored and goes on, whichever of its writes it was.
     #[test]
     fn a_state_write_that_landed_but_reported_a_conflict_is_not_a_conflict() {
-        for nth in 0..3 {
+        for nth in 0..2 {
             let fake = Fake::new(NOW);
             seed(&fake, 2);
             fake.kv.borrow_mut().insert(
@@ -2925,13 +2925,13 @@ mod request_compaction {
             "must not write a checkpoint object"
         );
         // Single-PUT request compact skips multipart/checkpoint PUTs (only compact + catalog
-        // replacement PUTs run) and uses 3 state writes: lease, post-PUT job save, and release.
+        // replacement PUTs run) and uses 2 state writes: lease and release.
         let total_puts = fake.puts.get() - puts_before;
         assert!(
             total_puts <= 4 + report.bloom_written,
             "unexpected PUT count {total_puts}"
         );
-        assert_eq!(fake.compact_state_writes.get(), 3);
+        assert_eq!(fake.compact_state_writes.get(), 2);
         let made = compacts(&fake);
         assert_eq!(made.len(), 1);
         assert_eq!(

@@ -1943,8 +1943,14 @@ mod summary_bundles {
         assert!(fake.keys(WINDOWS).iter().all(|k| !k.contains("partial=")));
         let key = one_of(&fake, "hour_bundle=");
         let want = fake.bucket.borrow()[&key].clone();
+        assert!(
+            fake.kv.borrow()[ingest::WATERMARK_KEY].1["catalog"]["hour_bundles"]
+                .get(BASE.to_string())
+                .is_some(),
+            "turn 2 publishes hour_bundle inline"
+        );
         fake.vcpu_step.set(1);
-        assert_eq!(run(&fake).hours, 1);
+        assert_eq!(run(&fake).hours, 0);
 
         // If a legacy non-PARTIAL_MAGIC partial= exists, summary_bundle ignores and deletes it.
         fake.kv.borrow_mut().remove(bundle::STATE_KEY);
@@ -2991,12 +2997,16 @@ mod summary_bundles {
         seed_hour(&fake, BASE, 4);
         let bundle = || fake.kv.borrow()[bundle::STATE_KEY].1.clone();
         let hour = BASE.to_string();
-        run(&fake);
-        assert!(bundle()["publication"].is_object() && bundle()["hours"][&hour].is_string());
-        // KV can answer the execution after a commit with the record from before it.
+        // Inline publish commits during tick 1, so snapshot the pre-publication watermark first.
         let (generation, value) = fake.kv.borrow()[ingest::WATERMARK_KEY].clone();
         run(&fake);
         assert!(bundle()["publication"].is_null(), "{}", bundle());
+        assert!(bundle()["hours"][&hour].is_string(), "{}", bundle());
+        assert!(
+            fake.kv.borrow()[ingest::WATERMARK_KEY].1["catalog"]["hour_bundles"]
+                .get(&hour)
+                .is_some()
+        );
         *fake.previous_watermark.borrow_mut() = Some(fastly_log_analytics::admin::Record {
             generation: generation.to_string(),
             value,
@@ -3007,13 +3017,34 @@ mod summary_bundles {
         assert!(state["hours"][&hour].is_string(), "{state}");
     }
 
+    fn stale_state_with_open_publication(fake: &Fake) -> (u64, Value) {
+        let mut stale_state = fake
+            .kv
+            .borrow()
+            .get(bundle::STATE_KEY)
+            .cloned()
+            .expect("bundle state saved after tick 1");
+        if stale_state.1["publication"].is_null() {
+            let cov_key = fake.kv.borrow()[ingest::WATERMARK_KEY].1["catalog"]["open_bundles"]
+                [&BASE.to_string()]["key"]
+                .as_str()
+                .expect("inline-published open bundle coverage key")
+                .to_owned();
+            let coverage: Value = serde_json::from_slice(&fake.bucket.borrow()[&cov_key])
+                .expect("open bundle coverage JSON");
+            stale_state.1["publication"] = coverage;
+        }
+        stale_state
+    }
+
     #[test]
     fn summary_bundle_drops_superseded_publication_without_error() {
-        // Tick 1 builds an open-hour bundle and saves `state.publication` in KV `STATE_KEY`.
-        // If KV eventual consistency later serves that stale `STATE_KEY` after a newer open
-        // bundle (higher catalog generation) has already been published for the same hour,
-        // `summary_bundle` should drop the superseded publication, record an observability
-        // event, and NOT fail the cron stage with `catalog_bundle_not_active`.
+        // Tick 1 builds (and may inline-publish) an open-hour bundle.
+        // If KV eventual consistency later serves a stale `STATE_KEY` holding that open
+        // `state.publication` after a newer open bundle (higher catalog generation) has already
+        // been published for the same hour, `summary_bundle` should drop the superseded
+        // publication, record an observability event, and NOT fail the cron stage with
+        // `catalog_bundle_not_active`.
         let fake = Fake::new(BASE + 1200);
         watermark(&fake, BASE + 1200);
         for i in 0..8 {
@@ -3021,12 +3052,7 @@ mod summary_bundles {
         }
         let first = run(&fake);
         assert!(first.errors.is_empty(), "tick 1 errors: {:?}", first.errors);
-        let stale_state = fake
-            .kv
-            .borrow()
-            .get(bundle::STATE_KEY)
-            .cloned()
-            .expect("bundle state saved after tick 1");
+        let stale_state = stale_state_with_open_publication(&fake);
 
         // Advance with a second open bundle so `WATERMARK_KEY` moves to a newer generation for
         // `open_bundles[BASE]`.
@@ -3082,12 +3108,7 @@ mod summary_bundles {
         }
         let first = run(fake);
         assert!(first.errors.is_empty(), "tick 1 errors: {:?}", first.errors);
-        let stale_state = fake
-            .kv
-            .borrow()
-            .get(bundle::STATE_KEY)
-            .cloned()
-            .expect("bundle state saved after tick 1");
+        let stale_state = stale_state_with_open_publication(fake);
         for i in 8..16 {
             window(fake, BASE + i * 60, i as u32, 3);
         }
@@ -3231,6 +3252,12 @@ mod summary_bundles {
         }
         let first = run(&fake);
         assert!(first.errors.is_empty(), "tick 1 errors: {:?}", first.errors);
+        let stale_state = stale_state_with_open_publication(&fake);
+        let state_generation = fake.kv.borrow()[bundle::STATE_KEY].0;
+        fake.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            (state_generation + 1, stale_state.1),
+        );
         fake.kv.borrow_mut().remove(ingest::WATERMARK_KEY);
         fake.events.borrow_mut().clear();
 

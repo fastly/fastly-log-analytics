@@ -26,7 +26,7 @@ Rows are buffered by tier (`Tier`, `LogKind::tier`, `telemetry/mod.rs`):
 **Trigger** (the flush probe)
 1. The front service's health check `fla_flush` sends `GET /_flush` from every POP (`1,000 ms` at provisioning, then set by every reconcile to `FLUSH_CLOCK_INTERVAL_MS` = `240 s`), on dummy backend `fla_flush_clock` (`clock_healthcheck`, `flush_clock_backend` and `resource_plan` in `compute/cloud/infra/provision.py`). Its VCL path is the same as `/_tick`'s: `vcl_recv` (`main.vcl`) drops the query string and marks it as a clock request, it is shielded at `iad-va-us` and cached for up to 5 s while a lease is held, or for `next_ttl_s_capped(..., 3_600)` while idle (`300 s` default `flush_min_interval_s`, capped at `180 s` when dev telemetry is enabled so Core Cache scans keep pace). `main.rs` calls `Shell::prepare_clock` to claim the lease before answering 200 and `Shell::finish_clock` to execute, calling `Shell::continue_clock` when work left `more_pending`. Drafts provisioned before the probe existed get it from `ensure_flush_clock` on the next deploy (`provision.py`).
 2. `Shell::route` (`shell.rs`) accepts only the exact path `/_flush` and calls `admin::record_flush` (`admin/mod.rs`), which refuses the worker service like `record_tick` does, and returns `off_shield` with no work off the IAD shield.
-3. **Time precheck.** `record_flush` claims its own Core Cache record `fla-flush-sched-v1` (`schedule::claim` with `flush_wanted`). Until `wake_at` the probe only counts an idle tick: no backend call, no KV write. A due probe takes the 55 s lease and runs `flush_once`. The KV `logs:flush_lease` stays the authority over flush transactions; the record only decides when to look.
+3. **Time precheck.** `record_flush` claims its own Core Cache record `fla-flush-sched-v1` (`schedule::claim` with `flush_wanted`). Until `wake_at` the probe only counts an idle tick: no backend call, no KV write. A due probe takes the 55 s lease and runs `flush_once`. The lease embedded in KV `logs:cursor:{sid}` (`lease_owner`, `lease_expires_at`) stays the authority over flush transactions; the record only decides when to look.
 4. `flush_once` loads the installed service and FOS credentials, then runs `log_flush_reserving` with `FLUSH_TAIL_CALLS` (3) held back for its own `cron_runs` outbox write and the status purge. Usage caller: `cron:log_flush`. It sets `wake_at`: `now` when `more_pending` (including `FlushReport::behind`), `now + 5` after `busy`, `now + 30` after an error, otherwise `next_due_at` from `telemetry/flush.rs` (the earliest of `flush_min_interval_s` once caught up, `scan_behind` catch-up `60 s` when minutes remain unscanned, or `180 s` ceiling when `dev_telemetry` is active). When caught up with zero pending cache buckets and no cursor advancement needed, `log_flush` skips redundant `kv_list("logq_{sid}_")`, `scan()`, and cursor CAS writes; and `purge_status_cache` runs only when `carried` is true (`flush_once`, `admin/mod.rs`). A run that did nothing writes no row; its idle counters carry to the next row.
 5. The flush never runs inside the clock tick. It has the execution's whole 32-call budget and Core Cache operation budget, and never shares an execution with FOS maintenance, whose sends fail once the per-execution Core Cache transaction limit is hit (`{"diagnostic":"instance_limit","limit":"cache_transactions"}`).
 
@@ -37,10 +37,10 @@ Rows are buffered by tier (`Tier`, `LogKind::tier`, `telemetry/mod.rs`):
 
 **Steps** (`log_flush_reserving`, `telemetry/flush.rs`)
 1. Return `Unprovisioned` if there is no FOS target. Return `Deferred` if fewer than 4 calls remain.
-2. Read cursor `logs:cursor:{sid}` and manifest `logs:flush_txn:{sid}`.
+2. Read cursor `logs:cursor:{sid}` (which embeds the lease and any in-flight `active_txn`).
    - A new cursor starts at `closed_end − MAX_SCAN_MIN` (30 minutes back), with the `global` sid scanned up to `closed_end` (`log_flush_reserving`). That is exactly the range `read_live` shows without a cursor (`telemetry/mod.rs`), so nothing a user can see disappears. Rows older than 30 minutes before the first flush are in the 24 h buckets but no reader shows them, so they are not archived.
-3. **Uncommitted manifest:** take the lease and resume `run_txn`. A held lease returns `Busy`.
-4. **Committed manifest with GC not done:** finish GC (`finish_committed`), then reload the cursor.
+3. **In-flight `active_txn`:** if the lease is held, return `Busy`. Otherwise claim the lease in the cursor (`admin_cas_gen`), `HEAD` each output to find missing files (re-uploading only missing outputs), and run `finish_active_txn`.
+4. **Idle lease check:** if `lease_expires_at` is still in the future, return `Busy`.
 5. **Scan** (`scan`):
    - Check closed minutes `(scan_min, now−2]`, at most 30 per run (`MAX_SCAN_MIN`), and only whole minutes the cache-op budget covers.
    - Non-empty bucket bodies found by the scan are kept in memory (≤ 16 MiB, `SCAN_KEEP_BYTES`), so a due flush archives them without a second lookup.
@@ -54,30 +54,28 @@ Rows are buffered by tier (`Tier`, `LogKind::tier`, `telemetry/mod.rs`):
    `behind` is set when `collect` left sources unread (cache-op or call budget, row or group cap, truncated outbox listing). Without it, steady traffic (12–16 non-empty buckets a minute) outran one transaction per 5 minutes and pending grew to `MAX_PENDING_ENTRIES` (regression `every_bucket_busy_for_hours_drains_with_bounded_pending_and_scan_lag`).
 7. **Not due:** purge ready hours, then CAS the cursor under the lease if it changed, unless a manifest is open.
 8. **Due:**
-   - Require `FIXED_CALLS + 1` (17) calls beyond the caller's reserve, otherwise `Deferred`.
-   - Take the lease, re-check the cursor generation, then `collect`. The complete pre-check listing is reused, so the outbox is not listed twice.
-   - `collect` takes sources round-robin from four classes: pending buckets, closed outbox keys, `audit:` keys after `audit_seq`, and `svc` outbox entries (≤ 200). Each class gets a turn, so a bucket backlog cannot starve the outbox or the audit sources (`a_bucket_backlog_cannot_starve_the_outbox_or_audit_sources`).
-   - Each read is admitted only if the rest of the transaction still fits, counted from the actual file groups so far: `POST_COLLECT_CALLS` (5: manifest write, cursor CAS, GC manifest read and write, lease release) + one PUT per group + one delete per outbox key + the svc trim (2, only if svc rows were taken) + the purge (2, only if one is ready) + the caller's reserve. Bucket reads also need a kept body or Core Cache ops above `FLUSH_CACHE_RESERVE`.
+   - Require `FIXED_CALLS + 1` (9) calls beyond the caller's reserve (`FLUSH_TICK_CALLS` = 11 including pre-check reads), otherwise `Deferred`.
+   - `collect` reuses the complete pre-check outbox listing so the outbox is not listed twice.
+   - `collect` takes sources round-robin from four classes: pending buckets, closed outbox keys, `audit:` keys after `audit_seq` (probing up to 3 contiguous `audit:<seq>` keys before falling back to `LIST`), and `svc` outbox entries (≤ 200). Each class gets a turn, so a bucket backlog cannot starve the outbox or the audit sources (`a_bucket_backlog_cannot_starve_the_outbox_or_audit_sources`).
+   - Each read is admitted only if the rest of the transaction still fits, counted from the actual file groups so far: `POST_COLLECT_CALLS` (3: claim cursor CAS, fallback cursor GET if `admin_cas_gen` returns no generation, and commit cursor CAS) + one PUT per group + one delete per outbox key + the svc trim (2, only if svc rows were taken) + the caller's reserve. Bucket reads also need a kept body or Core Cache ops above `FLUSH_CACHE_RESERVE`.
    - A batch is limited to 6 (kind, hour) groups and 5,000 rows (`MAX_GROUPS`, `MAX_COLLECT_ROWS`). The rest stays pending and sets `behind`.
-9. Build the manifest:
+9. Build the transaction (`active_txn`) and files:
    - `txn_id` (SHA-256)
    - `notes` rows (`note_rows`), stamped with the flush's single `now` reading that `collect` also budgeted their file group with, so a run crossing an hour cannot add an unbudgeted PUT
    - idle-tick rollup (`rollup_idle_ticks`)
    - outputs: one file per (kind, hour), deduplicated on `event_id` (`build_files`)
    - `next_cursor`
 
-   CAS the manifest (`manifest_conflict` on loss).
-10. **`run_txn`**:
-    - PUT each file, stopping with `Stopped` once 40 s of wall time have passed (`WALL_STOP`).
-    - Commit by cursor CAS against the manifest's `cursor_generation`. A failed CAS is `flush_fenced`.
-    - No separate commit-mark write: a cursor carrying the `txn_id` is the commit, and the load treats such a manifest as committed. The GC's manifest write records it. The 2 calls saved go to outbox deletes.
-11. **`finish_committed`**. Every step keeps `FLUSH_TAIL_CALLS` back, so `record_flush`'s own row write always fits:
+   Atomically claim the lease and persist `active_txn` in a single `logs:cursor:{sid}` CAS (`admin_cas_gen`; `Busy` on conflict).
+10. **Upload outputs (`put_txn_files`):** PUT each file, stopping with `Stopped` once 40 s of wall time have passed (`WALL_STOP`).
+11. **`finish_active_txn`.** Every step keeps `FLUSH_TAIL_CALLS` back, so `record_flush`'s own row write always fits:
     - Delete the archived outbox keys and trim the `svc` outbox to the newest 50 (`gc`, `trim_svc_outbox`). The trim is skipped when no svc rows were archived.
-    - Audit-key GC (`audit_key_gc`): only archived keys older than the `admin_audit` retention, always keeping the newest 50.
-    - Core Cache purge `fla-log-{kind}-{sid}-h{hour}` for every hour fully below `cache_min` (`purge_ready`). It is skipped when no purge is pending.
+    - Commit `next_cursor` via CAS, clearing `active_txn` and the lease atomically.
+    - Audit-key GC (`audit_key_gc_leased`): only archived keys older than the `admin_audit` retention, always keeping the newest 50.
+    - Core Cache purge `fla-log-{kind}-{sid}-h{hour}` for every hour fully below `cache_min` (`purge_ready_up_to`). It is skipped when no purge is pending.
 
 **State**
-- KV: `logs:cursor:{sid}`, `logs:flush_txn:{sid}`, `logs:flush_lease` (Add-CAS with a 120 s expiry, `acquire_lease`, `LEASE_SECONDS`), `logq_{sid}_*`, `audit:*`.
+- KV: `logs:cursor:{sid}` (embeds `active_txn` plus `lease_owner`/`lease_expires_at` with a 120 s expiry, `LEASE_SECONDS`), `logq_{sid}_*`, `audit:*`.
 - Core Cache: buckets and surrogate purges.
 - FOS: window Parquet files.
 
@@ -110,8 +108,8 @@ Admin only. The manual flush, clear-cache and settings endpoints go through `She
 ## Constraints and gotchas
 
 - Call cost:
-  - A not-due flush needs 3–4 calls: cursor, manifest and outbox list, plus the cursor CAS when the scan advanced.
-  - A due flush needs ≥ 19 calls plus GETs. `run_txn` skips the cursor re-read for a transaction it has just built.
+  - A not-due flush needs 2–3 calls: cursor and outbox list, plus the cursor CAS when the scan advanced.
+  - A due flush needs ≥ 11 calls (`FLUSH_TICK_CALLS`, 9 after pre-check reads) plus GETs.
 - Scan lookups are Core Cache operations. They do not count against the call budget, but they do count against the 64-op budget. A 30-minute catch-up (480 lookups) used to exhaust the platform's cache-transaction limit and fail every later send in the same execution.
 - Wall time is measured from the start of the `/_flush` execution. `Stopped` resumes from the manifest.
 - The manual and automatic flushes share the lease. Clear-cache also takes it.

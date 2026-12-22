@@ -825,10 +825,7 @@ mod tests {
     #[test]
     fn prepare_and_covered_optimize_preparing_and_source_cache() {
         use crate::{
-            admin::{
-                model::{DataReset, ResetPhase},
-                FosRequest, FosResponse, Record,
-            },
+            admin::{DataReset, FosRequest, FosResponse, Record, ResetPhase},
             ingest::storage::Store,
             setup::SetupStores,
             shell::{CoreCacheEntry, CoreCacheError, Runtime, CACHE_OP_BUDGET},
@@ -841,11 +838,13 @@ mod tests {
             time::{Duration, Instant},
         };
 
+        type CacheEntry = (Vec<u8>, Vec<String>);
+
         #[derive(Default)]
         struct TestRt {
             kv: RefCell<BTreeMap<String, Record>>,
             objects: RefCell<BTreeMap<String, Vec<u8>>>,
-            cache: RefCell<BTreeMap<String, (Vec<u8>, Vec<String>)>>,
+            cache: RefCell<BTreeMap<String, CacheEntry>>,
             get_keys: RefCell<Vec<String>>,
             cas_calls: RefCell<Vec<(String, Option<String>)>>,
             fos_gets: Cell<u32>,
@@ -997,14 +996,16 @@ mod tests {
             "",
         )
         .unwrap();
-        let make_store = |rt: &TestRt, svc: &crate::admin::Service| Store {
-            runtime: rt,
-            service: svc,
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            started: Instant::now(),
-            vcpu_start: 0,
-        };
+        fn make_store<'a>(rt: &'a TestRt, svc: &'a crate::admin::Service) -> Store<'a, TestRt> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            }
+        }
         let key_one =
             vec!["raw/request/year=2027/month=01/day=15/hour=08/minute=00/a.zst".to_owned()];
 

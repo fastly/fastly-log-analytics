@@ -3673,6 +3673,12 @@ mod tests {
         let head = crate::ingest::catalog::Head {
             version: crate::ingest::catalog::VERSION,
             generation: 1,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
             days: BTreeMap::from([(day, "processed/_catalog/d1.json".into())]),
             ..Default::default()
         };

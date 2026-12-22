@@ -578,7 +578,12 @@ fn manifest_is_deterministic_and_reused_after_a_failed_put() {
     let cursor = rt.get_kv("logs:cursor:svc1").unwrap();
     let txn = cursor["active_txn"].clone();
     assert!(txn.is_object(), "active_txn embedded in cursor");
-    assert_eq!(rt.cursor().pending.rows, 0, "cursor unchanged");
+    assert_eq!(rt.cursor().txn_id, "", "cursor commit not yet applied");
+    assert_eq!(
+        rt.cursor().pending.rows,
+        2,
+        "scan saved alongside active_txn"
+    );
     rt.fail_put.set(false);
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
     let after = rt.get_kv("logs:cursor:svc1").unwrap();

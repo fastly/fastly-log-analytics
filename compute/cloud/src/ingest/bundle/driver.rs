@@ -1127,7 +1127,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 Vec::new()
             };
             if wrote_partial && cache_open_partials && !open_partials_vanished {
-                if let Some(map) = open_partials.as_deref_mut() {
+                if let Some(map) = open_partials {
                     let mut next_partials = part_keys;
                     next_partials.push(key);
                     next_partials.extend(stale.into_iter().filter(|k| !deleted.contains(k)));
@@ -2698,7 +2698,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
     let idle_out = spec.pass.idle_out;
     let open_checks = spec.pass.open_checks;
     let mut open_partials = spec.pass.open_partials;
-    let mut closed_present = spec.pass.closed_present;
+    let closed_present = spec.pass.closed_present;
     let sibling_pending = spec.pass.sibling_pending;
     let runtime = store.runtime;
     let started_with = runtime.admin_remaining_calls();
@@ -2752,7 +2752,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     state.inventory = None;
                     if publication.end - publication.start == HOUR_S {
                         state.open_inventories.remove(&publication.start);
-                        if let Some(map) = open_partials.as_deref_mut() {
+                        if let Some(map) = open_partials {
                             map.remove(&publication.start);
                         }
                     }
@@ -3147,7 +3147,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                             continue;
                         }
                         if !state.hours.contains_key(&hour) {
-                            if ctx.catalog.days.get(&day).is_none() {
+                            if !ctx.catalog.days.contains_key(&day) {
                                 hour += HOUR_S;
                                 continue;
                             }
@@ -3227,13 +3227,14 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     state.inventory = None;
                     if publication.end - publication.start == HOUR_S {
                         state.open_inventories.remove(&publication.start);
-                        if let Some(map) = open_partials.as_deref_mut() {
+                        if let Some(map) = open_partials {
                             map.remove(&publication.start);
                         }
                     }
                 }
             };
-        if runtime.admin_remaining_calls() >= reserve + 7
+        if ctx.report.errors.is_empty()
+            && runtime.admin_remaining_calls() >= reserve + 7
             && crate::ingest::catalog::bundles::admitted(store)
         {
             let passed_wm = watermark_cache.as_ref().and_then(|w| w.clone());
@@ -3402,13 +3403,13 @@ pub(super) fn run<R: Runtime, A: Fold>(
     state
         .open_inventories
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
-    if let Some(map) = open_partials.as_deref_mut() {
+    if let Some(map) = open_partials {
         map.retain(|h, _| *h >= next && *h <= now + HOUR_S);
     }
     if let Some(check) = open_check_ctx.as_mut() {
         check.checks.retain(|h, _| *h >= next && *h <= now + HOUR_S);
     }
-    if let Some(saved) = closed_present.as_deref_mut() {
+    if let Some(saved) = closed_present {
         saved.retain(|&day, _| day + DAY_S <= next && day >= keep_from);
         for (&day, hours) in &ctx.present {
             if day + DAY_S <= next && day >= keep_from {
@@ -4213,7 +4214,13 @@ mod tests {
 
         // 6 windows ending at HOUR+60..=HOUR+360; index 0 + OPEN_BUNDLE_MIN - 1 = 5 ends at HOUR+360.
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 300, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 300,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 1);
@@ -4228,7 +4235,13 @@ mod tests {
         // Same marker and settled < next_settle_at skips LIST completely.
         rt.remaining.set(64);
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 359, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 359,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 1);
@@ -4236,7 +4249,13 @@ mod tests {
         // Same marker and settled == next_settle_at re-lists and builds open_bundle=c6.
         rt.remaining.set(64);
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 360, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 360,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 2);
@@ -4252,7 +4271,13 @@ mod tests {
         // Same marker and next_settle_at == None skips even when settled advances.
         rt.remaining.set(64);
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 720, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 720,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 2);
@@ -4264,7 +4289,13 @@ mod tests {
         check_ctx.marker = Some("run-2".into());
         rt.remaining.set(64);
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 719, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 719,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 3);
@@ -4279,14 +4310,26 @@ mod tests {
         // Same marker below HOUR+720 skips, then settled == HOUR+720 re-lists and advances to c12.
         rt.remaining.set(64);
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 719, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 719,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 3);
 
         rt.remaining.set(64);
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 720, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 720,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 4);
@@ -4368,7 +4411,13 @@ mod tests {
             rum_watermark_loaded: false,
         };
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 60,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(
@@ -4379,7 +4428,13 @@ mod tests {
         assert!(check_ctx.checks.is_empty());
 
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 60,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.kv_reads.borrow().len(), 1);
@@ -4395,14 +4450,26 @@ mod tests {
             rum_watermark_loaded: false,
         };
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 60,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 3);
         assert!(check_ctx.checks.contains_key(&HOUR));
 
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 60,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 3);
@@ -4426,7 +4493,13 @@ mod tests {
             rum_watermark_loaded: false,
         };
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 60, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 60,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Done));
         assert_eq!(rt.folder_lists.get(), 4);
@@ -4450,7 +4523,13 @@ mod tests {
             rum_watermark_loaded: true,
         };
         let step = ctx
-            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + 360, Some(&mut check_ctx))
+            .open_hour_with_check::<FakeFold>(
+                &mut state,
+                HOUR,
+                HOUR + 360,
+                Some(&mut check_ctx),
+                None,
+            )
             .unwrap();
         assert!(matches!(step, Step::Pending));
         assert!(check_ctx.checks.is_empty());
@@ -4734,6 +4813,12 @@ mod tests {
         let head = Head {
             version: VERSION,
             generation: 1,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
             days: BTreeMap::from([(day, day_key.clone())]),
             ..Default::default()
         };
@@ -4772,8 +4857,8 @@ mod tests {
         }
     }
 
-    fn run_request_fake<'a>(
-        store: &'a Store<'a, RunRt>,
+    fn run_request_fake(
+        store: &Store<'_, RunRt>,
         lead: bool,
         watermark: &mut Option<Option<crate::admin::Record>>,
         pass: DatasetPass<'_>,
@@ -4807,7 +4892,7 @@ mod tests {
 
         // Case A: inline publish commits WATERMARK_KEY, clears publication and more_pending,
         // advances next_hour, clears open_partials for the closed hour, and skips re-reading WM.
-        let rt = RunRt::new(now_s, 64);
+        let rt = RunRt::new(now_s as u64, 64);
         let wm_rec = seed_closed_hour_run(&rt, now_s, HOUR);
         let mut wm_cache = Some(Some(wm_rec));
         let mut open_partials = BTreeMap::from([(HOUR, vec!["stale-partial".to_owned()])]);
@@ -4846,7 +4931,7 @@ mod tests {
         assert!(head.hour_bundles.contains_key(&HOUR));
 
         // Case B: vcpu hitting VCPU_STOP_MS during build defers publication into state.publication.
-        let rt2 = RunRt::new(now_s, 64);
+        let rt2 = RunRt::new(now_s as u64, 64);
         let wm_rec2 = seed_closed_hour_run(&rt2, now_s, HOUR);
         rt2.vcpu_on_put.set(Some(VCPU_STOP_MS));
         let mut wm_cache2 = Some(Some(wm_rec2));
@@ -4919,6 +5004,12 @@ mod tests {
             let head = Head {
                 version: VERSION,
                 generation: 1,
+                recent: vec![crate::ingest::catalog::Event {
+                    cursor: String::new(),
+                    generation: 1,
+                    committed_at: None,
+                    manifest: None,
+                }],
                 ..Default::default()
             };
             let dt = time::OffsetDateTime::from_unix_timestamp(now_s).unwrap();
@@ -4960,7 +5051,7 @@ mod tests {
         // Start with 8 calls: 1 STATE_KEY GET (7 left), 1 partial= LIST (6 left), then
         // build_with_sizes_inner defers at room(10) -> !changed && more_pending.
         // sibling_pending == false: open_partials populated, no STATE_KEY CAS.
-        let rt = RunRt::new(now_s, 8);
+        let rt = RunRt::new(now_s as u64, 8);
         let wm_rec = setup(&rt);
         let mut wm_cache = Some(Some(wm_rec));
         let mut open_partials = BTreeMap::new();
@@ -4987,7 +5078,7 @@ mod tests {
         assert!(rt.cas_keys.borrow().is_empty());
 
         // sibling_pending == true with same !changed && more_pending stamps led = now.
-        let rt2 = RunRt::new(now_s, 8);
+        let rt2 = RunRt::new(now_s as u64, 8);
         let wm_rec2 = setup(&rt2);
         let mut wm_cache2 = Some(Some(wm_rec2));
         let mut open_partials2 = BTreeMap::new();
@@ -5022,7 +5113,7 @@ mod tests {
         let svc = test_service();
         let now_s = HOUR + HOUR_S + 300;
         let run_case = |with_day: bool, with_hour: bool, with_catalog_hour: bool| -> (u32, i64) {
-            let rt = RunRt::new(now_s, 32);
+            let rt = RunRt::new(now_s as u64, 32);
             let mut days = BTreeMap::new();
             let mut catalog_days = BTreeMap::new();
             if with_day {
@@ -5067,6 +5158,12 @@ mod tests {
             let head = Head {
                 version: VERSION,
                 generation: 1,
+                recent: vec![crate::ingest::catalog::Event {
+                    cursor: String::new(),
+                    generation: 1,
+                    committed_at: None,
+                    manifest: None,
+                }],
                 days,
                 hour_bundles,
                 ..Default::default()
@@ -5114,7 +5211,7 @@ mod tests {
         // Empty unchanged catalog day with no bundle -> skip.
         assert_eq!(run_case(false, false, false), (0, now_s));
         // Bundled locally but missing from catalog.hour_bundles -> must still check hour.
-        let rt = RunRt::new(now_s, 32);
+        let rt = RunRt::new(now_s as u64, 32);
         let wkey = win_key(0);
         rt.objects.borrow_mut().insert(wkey.clone(), b"w".to_vec());
         let blk_key = "processed/_catalog/blk-1.json".to_owned();
@@ -5156,6 +5253,12 @@ mod tests {
             "catalog": Head {
                 version: VERSION,
                 generation: 1,
+                recent: vec![crate::ingest::catalog::Event {
+                    cursor: String::new(),
+                    generation: 1,
+                    committed_at: None,
+                    manifest: None,
+                }],
                 days: BTreeMap::from([(DAY, day_key.clone())]),
                 ..Default::default()
             },

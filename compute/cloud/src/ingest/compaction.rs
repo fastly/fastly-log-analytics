@@ -5598,7 +5598,7 @@ mod tests {
     fn request_single_put_normal_path_uses_two_state_writes_and_three_total_cas() {
         let hour = 1_699_999_200i64;
         let now = (hour + 7200) as u64;
-        let rt = TestRt::new(now);
+        let rt = TestRt::new((hour + 120) as u64);
         let svc = test_service();
         let root = Dataset::Request.root(&svc);
         let body = test_parquet_bytes(2);
@@ -5639,6 +5639,7 @@ mod tests {
             0,
         )
         .unwrap();
+        rt.now.set(now);
         rt.kv
             .borrow_mut()
             .insert(WATERMARK_KEY.into(), (1, wm_value));
@@ -5650,15 +5651,8 @@ mod tests {
         rt.kv
             .borrow_mut()
             .insert(STATE_KEY.into(), (1, serde_json::to_value(&init).unwrap()));
-        let report = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.compacts, 1);
         assert_eq!(rt.cas_calls.get(), 3, "lease + watermark + final save");
@@ -5676,7 +5670,7 @@ mod tests {
     fn request_single_put_skips_pre_commit_save_and_recovers_from_last_compaction() {
         let hour = 1_699_999_200i64;
         let first_now = (hour + 7200) as u64;
-        let rt = TestRt::new(first_now);
+        let rt = TestRt::new((hour + 120) as u64);
         let svc = test_service();
         let root = Dataset::Request.root(&svc);
         let body = test_parquet_bytes(2);
@@ -5717,6 +5711,7 @@ mod tests {
             0,
         )
         .unwrap();
+        rt.now.set(first_now);
         rt.kv
             .borrow_mut()
             .insert(WATERMARK_KEY.into(), (1, wm_value));
@@ -5731,15 +5726,8 @@ mod tests {
 
         // Call 1: lease, Call 2: watermark commit, Call 3: final save fails.
         rt.fail_cas_on_call.set(Some(3));
-        let first = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let first =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert_eq!(first.stopped.as_deref(), Some("state_lag"));
         assert_eq!(rt.cas_calls.get(), 3, "no pre-commit state save before CAS");
         assert_eq!(rt.compact_state_cas_calls.get(), 2);
@@ -5760,15 +5748,8 @@ mod tests {
         rt.fail_cas_on_call.set(None);
         rt.saw_compact_lease_write.set(false);
         rt.now.set(first_now + 120);
-        let recovered = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let recovered =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert!(recovered.errors.is_empty(), "{:?}", recovered.errors);
         assert_eq!(recovered.compacts, 0);
         assert!(!rt.saw_compact_lease_write.get());
@@ -5788,15 +5769,8 @@ mod tests {
 
         // Drain after grace deletes both sources safely without per-source sizes.
         rt.now.set(first_now + DELETE_GRACE_S);
-        let drained = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let drained =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert!(drained.errors.is_empty(), "{:?}", drained.errors);
         assert_eq!(drained.deleted, 2);
         assert!(!rt.fos.borrow().contains_key(&w0));
@@ -5821,15 +5795,8 @@ mod tests {
                     "manifest": "processed/_catalog/m3.json",
                 }));
         }
-        let after_ingest = compact_pass(
-            &store,
-            "ck",
-            MAX_COMPACT_BYTES,
-            MAX_DAY_COMPACT_BYTES,
-            None,
-            Dataset::Request,
-        )
-        .unwrap();
+        let after_ingest =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
         assert!(after_ingest.errors.is_empty(), "{:?}", after_ingest.errors);
         let final_state: State =
             serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
