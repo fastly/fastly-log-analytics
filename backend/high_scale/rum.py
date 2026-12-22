@@ -41,6 +41,8 @@ _rum_memo = ResponseMemo(ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer
 CacheRegistry.register("high_scale.rum._rum_memo", _rum_memo.cache)
 
 _iso = format_iso_utc_or_empty
+# TTL of rum_vitals_facts and rum_error_facts (sql/rum_schema.sql).
+RUM_FACT_RETENTION_DAYS = 30
 _FILTER_ALIASES: dict[str, str] = {
     "path": "pathname",
     "page_url": "pathname",

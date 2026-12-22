@@ -1591,6 +1591,36 @@ def test_usage_rum_breakdown_counts_high_scale_beacons_in_the_exact_window(clien
     )
 
 
+def test_usage_rum_breakdown_averages_over_the_days_high_scale_still_keeps(client):
+    svc = "test_usage_rum_breakdown_ttl_svc"
+
+    class BeaconClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            return [{"date": "2026-11-07", "beacons": 3000, "log_objects": 12}] if "rum_beacons_by_date" in sql else []
+
+    now = datetime.now(UTC)
+    app.dependency_overrides[get_source] = lambda: {"name": svc, "service_id": svc}
+    try:
+        with patch(
+            "backend.routers.usage.get_high_scale_service_registry", return_value=_hs_registry(svc, BeaconClient())
+        ):
+            bodies = [
+                client.get(
+                    "/api/usage/rum-breakdown",
+                    params={"start": (now - timedelta(days=days)).isoformat(), "end": now.isoformat()},
+                ).json()
+                for days in (60, 30)
+            ]
+    finally:
+        app.dependency_overrides.pop(get_source, None)
+
+    long_window, preset = bodies
+    assert long_window["average_beacons_per_day"] == pytest.approx(100, rel=0.01)
+    assert "kept for 30 days" in long_window["note"]
+    assert preset["average_beacons_per_day"] == pytest.approx(100, rel=0.01)
+    assert "kept for 30 days" not in preset["note"]
+
+
 def _hs_registry(svc: str, client: object):
     from backend.high_scale.archive import ServingWatermark
     from backend.high_scale.ingest_controller import HighScaleService, HighScaleServiceRegistry
@@ -1652,6 +1682,7 @@ def test_prefill_rum_beacons_per_day_averages_high_scale_beacons_over_the_rum_re
             return [
                 {"date": "2026-11-06", "beacons": 100, "log_objects": 4},
                 {"date": "2026-11-07", "beacons": 50, "log_objects": 2},
+                {"date": datetime.now(UTC).strftime("%Y-%m-%d"), "beacons": 6, "log_objects": 1},
             ]
 
     beacon_client = BeaconClient()
