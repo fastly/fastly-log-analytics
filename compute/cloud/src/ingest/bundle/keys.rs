@@ -72,6 +72,9 @@ pub const VCPU_STOP_MS: u64 = 400;
 pub(super) const NODE_VCPU_STOP_MS: u64 = 650;
 /// The same for a node that merges others, which costs two to four times as much to write.
 pub(super) const MERGE_VCPU_STOP_MS: u64 = 500;
+/// The last merge of a tree writes the bundle itself unless it spent this much. Saving the merged
+/// node for another execution to read back costs more than the write it postpones.
+pub(super) const TREE_FINISH_VCPU_STOP_MS: u64 = 600;
 /// Upper bound for predicted fold cost before writing a partial.
 pub const WRITE_VCPU_STOP_MS: u64 = 420;
 /// Reserve 250 ms for the Parquet finish and 15 ms for the state and response tail.

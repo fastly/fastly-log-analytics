@@ -8,8 +8,8 @@ use super::{
         LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
         OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE,
         STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY, SUB_BUNDLE_MIN, SUB_CHUNK, TABLE,
-        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
-        WRITE_VCPU_STOP_MS,
+        TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
+        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
@@ -639,7 +639,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             // The Parquet write costs several nodes' worth of vCPU and memory. Without room for
             // it, one node covering the hour is saved and the next execution only writes that.
             let whole = can_finish && folded_nodes == tail.len();
-            if whole && (folded_nodes == 1 || !(self.write_stop() || self.final_memory_stop())) {
+            let room = self.vcpu() < TREE_FINISH_VCPU_STOP_MS && !self.final_memory_stop();
+            if whole && (folded_nodes == 1 || room) {
                 let body = acc.finish(start_s, Unit::Hour)?;
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {

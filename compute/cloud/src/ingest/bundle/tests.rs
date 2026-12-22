@@ -5057,6 +5057,12 @@ impl TreeHour {
         (step, ctx.report)
     }
 
+    fn fold_level_0(&self) {
+        while self.rt.partials().len() < self.sources.len() / SUB_CHUNK {
+            self.pass(SUB_CHUNK as u32 + 4, &BTreeMap::new());
+        }
+    }
+
     /// Runs executions until the bundle is written, and returns it and how many that took.
     fn bundle(&self, calls: u32) -> (Vec<u8>, usize) {
         for passes in 1..=2 * self.sources.len() + 8 {
@@ -5286,6 +5292,22 @@ fn a_tree_fold_advances_when_one_read_spends_the_execution() {
 }
 
 #[test]
+fn the_last_merge_writes_the_bundle_while_it_has_vcpu_to_spare() {
+    let last_reads = |read_ms: u64| {
+        let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+        hour.fold_level_0();
+        hour.rt.read_ms.set(read_ms);
+        let (bundle, _) = hour.bundle(BUDGET_CALLS);
+        assert_eq!(bundle, hour.one_fold());
+        let reads = hour.rt.fetched.borrow().len();
+        reads
+    };
+    // Eight level-0 nodes: read and finished together, or merged first and written from one node.
+    assert_eq!(last_reads(TREE_FINISH_VCPU_STOP_MS / 8 - 20), 8);
+    assert_eq!(last_reads(TREE_FINISH_VCPU_STOP_MS / 2), 1);
+}
+
+#[test]
 fn a_stage_pass_folds_less_than_a_worker_to_leave_vcpu_for_its_own_work() {
     let first_node = |reserve: u32| {
         let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
@@ -5304,9 +5326,7 @@ fn a_stage_pass_folds_less_than_a_worker_to_leave_vcpu_for_its_own_work() {
 #[test]
 fn a_tree_fold_rebuilds_a_node_it_cannot_read() {
     let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
-    while hour.rt.partials().len() < SUB_BUNDLE_MIN / SUB_CHUNK {
-        hour.pass(SUB_CHUNK as u32 + 4, &BTreeMap::new());
-    }
+    hour.fold_level_0();
     let broken = hour.rt.partials()[3].clone();
     hour.rt
         .objects
