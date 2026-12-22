@@ -357,6 +357,24 @@ export function LoggingSetupSection({ config, update, updateMany }: StorageSecti
               />
             </div>
           </div>
+          {config.sample_rate < 100 && (
+            <div className="flex items-center justify-between p-3 border rounded-md bg-muted/10">
+              <div className="space-y-0.5 pr-4">
+                <LabelWithInfo
+                  label="Keep all errors, WAF, and slow requests (IPW)"
+                  info="When sampling below 100%, logs 100% of 4xx/5xx responses, WAF-tagged requests, and requests >= 1s alongside your sample rate of normal traffic, and automatically records sample_prob so analytics stay unbiased."
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Logs 100% of errors, WAF hits, and &gt;=1s requests; emits <code>sample_prob</code> for weighting
+                </p>
+              </div>
+              <Switch
+                aria-label="Keep all errors, WAF, and slow requests (IPW)"
+                checked={Boolean(config.ipw_sampling)}
+                onCheckedChange={(v) => update("ipw_sampling", v)}
+              />
+            </div>
+          )}
           <div className="space-y-2">
             <div className="space-y-1.5">
               <LabelWithInfo

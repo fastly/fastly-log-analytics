@@ -198,7 +198,7 @@ export const API_BASE = 'http://127.0.0.1:8000'
 export const FULL_CONFIG: ProvisionConfig = {
   capture: 'managed', terraform_managed: false, endpoint_name: 'My EP', fos_region: 'us-east-1', fos_endpoint: '', fos_bucket_name: 'fla-000000000000000000000001',
   fos_bucket_generated: true,
-  fos_prefix: 'logs/', sample_rate: 1, edge_only: true,
+  fos_prefix: 'logs/', sample_rate: 1, ipw_sampling: false, edge_only: true,
   custom_condition: '', log_period: 60, rum_log_period: 300, cdn_service_name: 'My CDN',
   cdn_prefix: 'mycdn', cdn_domain_generated: false, cdn_shield: 'iad-va-us', cdn_url: '', cdn_secret: '', enable_cron_sync: true,
   delete_after: false, snapshot_interval_minutes: 5,

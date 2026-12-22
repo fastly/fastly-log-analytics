@@ -887,9 +887,12 @@ def _apply_diff(
                 cond_parts.append(_log_sampling_edge_clause(desired_state.scoring.enabled))
             if desired_state.sample_rate < 100:
                 if getattr(desired_state, "ipw_sampling", False):
+                    from backend.core.vcl_generator import IPW_TIER1_VCL_CONDITION
+
                     bps = desired_state.sample_rate * 100
+                    tier1_inner = IPW_TIER1_VCL_CONDITION[1:-1]
                     cond_parts.append(
-                        f'(resp.status >= 400 || (req.http.X-SigSci-Tags && req.http.X-SigSci-Tags != "") || time.elapsed.msec >= 1000 || randombool_seeded({bps}, 10000, std.strtol(substr(digest.hash_xxh64(client.ip), 0, 8), 16)))'
+                        f"({tier1_inner} || randombool_seeded({bps}, 10000, std.strtol(substr(digest.hash_xxh64(client.ip), 0, 8), 16)))"
                     )
                 else:
                     cond_parts.append(f"randombool({desired_state.sample_rate}, 100)")

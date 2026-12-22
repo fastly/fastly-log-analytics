@@ -10665,6 +10665,11 @@ export interface components {
             period: number;
             /** Sample Rate */
             sample_rate: number;
+            /**
+             * Ipw Sampling
+             * @default false
+             */
+            ipw_sampling: boolean;
             /** Edge Only */
             edge_only: boolean;
             /** Custom Condition */
@@ -13022,6 +13027,8 @@ export interface components {
             fos_prefix?: string | null;
             /** Sample Rate */
             sample_rate?: string | number | null;
+            /** Ipw Sampling */
+            ipw_sampling?: boolean | null;
             /** Edge Only */
             edge_only?: boolean | null;
             /** Custom Condition */
@@ -13086,6 +13093,8 @@ export interface components {
             fos_prefix?: string | null;
             /** Sample Rate */
             sample_rate?: number | null;
+            /** Ipw Sampling */
+            ipw_sampling?: boolean | null;
             /** Edge Only */
             edge_only?: boolean | null;
             /** Log Period */
@@ -13133,6 +13142,11 @@ export interface components {
              * @default 100
              */
             sample_rate: string;
+            /**
+             * Ipw Sampling
+             * @default false
+             */
+            ipw_sampling: boolean;
             /**
              * Edge Only
              * @default false
@@ -25501,6 +25515,7 @@ export interface operations {
             query?: {
                 period?: number | null;
                 sample_rate?: number | null;
+                ipw_sampling?: boolean | null;
                 prefix?: string | null;
                 edge_only?: boolean | null;
                 custom_condition?: string | null;

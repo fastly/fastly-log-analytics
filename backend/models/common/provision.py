@@ -50,6 +50,7 @@ class ProvisionExecuteRequest(BaseModel):
     fos_bucket_name: str = ""
     fos_prefix: str = ""
     sample_rate: str = "100"
+    ipw_sampling: bool = False
     edge_only: bool = False
     custom_condition: str | None = None
     log_period: str = "1 minute"
@@ -160,6 +161,7 @@ class ProvisionConfigRequest(PassthroughModel):
     fos_bucket_name: str | None = None
     fos_prefix: str | None = None
     sample_rate: str | int | None = None
+    ipw_sampling: bool | None = None
     edge_only: bool | None = None
     custom_condition: str | None = None
     log_period: str | int | None = None
@@ -197,6 +199,7 @@ class ProvisionDefaults(PassthroughModel):
     fos_bucket_name: str | None = None
     fos_prefix: str | None = None
     sample_rate: int | None = None
+    ipw_sampling: bool | None = None
     edge_only: bool | None = None
     log_period: str | None = None
     cdn_service_name: str | None = None

@@ -11736,6 +11736,22 @@
             }
           },
           {
+            "name": "ipw_sampling",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ipw Sampling"
+            }
+          },
+          {
             "name": "prefix",
             "in": "query",
             "required": false,
@@ -58560,6 +58576,11 @@
             "type": "number",
             "title": "Sample Rate"
           },
+          "ipw_sampling": {
+            "type": "boolean",
+            "title": "Ipw Sampling",
+            "default": false
+          },
           "edge_only": {
             "type": "boolean",
             "title": "Edge Only"
@@ -66129,6 +66150,17 @@
             ],
             "title": "Sample Rate"
           },
+          "ipw_sampling": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ipw Sampling"
+          },
           "edge_only": {
             "anyOf": [
               {
@@ -66446,6 +66478,17 @@
             ],
             "title": "Sample Rate"
           },
+          "ipw_sampling": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ipw Sampling"
+          },
           "edge_only": {
             "anyOf": [
               {
@@ -66540,6 +66583,11 @@
             "type": "string",
             "title": "Sample Rate",
             "default": "100"
+          },
+          "ipw_sampling": {
+            "type": "boolean",
+            "title": "Ipw Sampling",
+            "default": false
           },
           "edge_only": {
             "type": "boolean",

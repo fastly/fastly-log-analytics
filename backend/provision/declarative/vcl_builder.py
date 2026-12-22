@@ -389,6 +389,9 @@ def generate_log_format(state: FeatureState) -> str:
         d["preset"] = state.log_fields.preset
     if state.log_fields.pii_query_params:
         d["pii_query_params"] = state.log_fields.pii_query_params
+    if state.ipw_sampling and 1 <= state.sample_rate < 100:
+        d["ipw_sampling"] = True
+        d["sample_rate"] = state.sample_rate
     return load_log_format(d)
 
 

@@ -52,10 +52,30 @@ def validate_pii_query_params(rules: object) -> dict[str, str]:
     return dict(rules)
 
 
+IPW_TIER1_VCL_CONDITION = (
+    '(resp.status >= 400 || (req.http.X-SigSci-Tags && req.http.X-SigSci-Tags != "") || time.elapsed.msec >= 1000)'
+)
+
+
+def ipw_sample_prob_vcl(sample_rate: int) -> str:
+    """Log expression recording 1.0 for Tier-1 captures and sample_rate/100 for Tier-2."""
+    prob = f"{sample_rate / 100:.2f}"
+    return (
+        '"sample_prob":%{if(req.http.x-fla-sample-prob ~ "^(0\\\\.[0-9]+|1(\\\\.0+)?)$", '
+        f'req.http.x-fla-sample-prob, if({IPW_TIER1_VCL_CONDITION}, "1.0", "{prob}")'
+        ")}V"
+    )
+
+
 def generate_log_format(log_fields_config: dict) -> str:
     """Build a compact single-line JSON VCL log format string with aggregate-budget clamping (F013)."""
     pii_rules = validate_pii_query_params(log_fields_config.get("pii_query_params", {}))
-    enabled = resolve_enabled_fields(log_fields_config)
+    enabled = set(resolve_enabled_fields(log_fields_config))
+    raw_sr = log_fields_config.get("sample_rate", 100)
+    sample_rate = int(raw_sr) if raw_sr is not None else 100
+    use_ipw = bool(log_fields_config.get("ipw_sampling")) and 1 <= sample_rate < 100
+    if use_ipw:
+        enabled.add("sample_prob")
     limits = log_fields_config.get("field_limits") or {}
     custom_fields = [cf for cf in log_fields_config.get("custom_fields", []) if cf.get("enabled", True)]
 
@@ -71,8 +91,8 @@ def generate_log_format(log_fields_config: dict) -> str:
     for field in iter_logged_catalog_entries():
         if field["id"] not in enabled:
             continue
-        vcl = field["vcl"]
         fid = field["id"]
+        vcl = ipw_sample_prob_vcl(sample_rate) if fid == "sample_prob" and use_ipw else field["vcl"]
         if fid not in variable_limits:
             parts.append(vcl)
             continue

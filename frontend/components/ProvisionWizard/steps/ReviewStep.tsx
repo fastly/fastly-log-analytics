@@ -175,7 +175,7 @@ export function ExecuteStep({ s }: { s: WizardState }) {
                       <ReviewItem label="Log Endpoint" value={config.endpoint_name} />
                       <ReviewItem
                         label="Sampling Rate / Period"
-                        value={`${config.sample_rate}% / ${config.log_period}s`}
+                        value={`${config.sample_rate}%${config.ipw_sampling && config.sample_rate < 100 ? " (IPW)" : ""} / ${config.log_period}s`}
                       />
                     </>
                   )}

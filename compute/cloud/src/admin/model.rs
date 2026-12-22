@@ -38,6 +38,8 @@ pub struct Service {
     pub logging_endpoint_name: String,
     pub log_period: u32,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub ipw_sampling: bool,
     pub edge_only: bool,
     pub custom_condition: String,
     pub fos_bucket: String,
@@ -467,6 +469,8 @@ pub struct Provision {
     #[serde(default = "sample", deserialize_with = "deserialize_integer")]
     pub sample_rate: u32,
     #[serde(default)]
+    pub ipw_sampling: bool,
+    #[serde(default)]
     pub edge_only: bool,
     #[serde(default, deserialize_with = "deserialize_condition")]
     pub custom_condition: String,
@@ -890,6 +894,7 @@ mod tests {
                     logging_endpoint_name: "logs".into(),
                     log_period: 60,
                     sample_rate: 100,
+                    ipw_sampling: false,
                     edge_only: false,
                     custom_condition: String::new(),
                     fos_bucket: "fixture".into(),

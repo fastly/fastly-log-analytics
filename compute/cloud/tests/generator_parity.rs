@@ -531,6 +531,43 @@ fn invalid_limits_periods_and_sample_rates_fail_instead_of_generating_resources(
     let stmt = ipw[0]["statement"].as_str().unwrap();
     assert!(stmt.contains("resp.status >= 400"));
     assert!(stmt.contains("randombool_seeded(2500, 10000"));
+    let ipw_ep = logging::desired_logging_endpoints(&json!({
+        "logging_enabled": true,
+        "logging_endpoint_name": "Fastly Object Storage Logs",
+        "log_period": 60,
+        "sample_rate": 25,
+        "edge_only": true,
+        "ipw_sampling": true,
+        "log_fields": {"groups": ["A"], "custom_fields": [], "field_overrides": {}, "field_limits": {}}
+    }))
+    .unwrap();
+    let fmt = ipw_ep[0]["format"].as_str().unwrap();
+    assert!(fmt.contains("\"sample_prob\":"));
+    assert!(fmt.contains("resp.status >= 400"));
+    assert!(fmt.contains("\"1.0\", \"0.25\""));
+    let full_ep = logging::desired_logging_endpoints(&json!({
+        "logging_enabled": true,
+        "logging_endpoint_name": "Fastly Object Storage Logs",
+        "log_period": 60,
+        "sample_rate": 100,
+        "ipw_sampling": true,
+        "log_fields": {"groups": ["A"], "custom_fields": [], "field_overrides": {}, "field_limits": {}}
+    }))
+    .unwrap();
+    assert!(!full_ep[0]["format"].as_str().unwrap().contains("\"sample_prob\":"));
+    let array_ep = logging::desired_logging_endpoints(&json!({
+        "logging_enabled": true,
+        "logging_endpoint_name": "Fastly Object Storage Logs",
+        "log_period": 60,
+        "wire_format": "array",
+        "sample_rate": 25,
+        "ipw_sampling": true,
+        "log_fields": {"groups": ["A"], "custom_fields": [], "field_overrides": {}, "field_limits": {}}
+    }))
+    .unwrap();
+    let array_fmt = array_ep[0]["format"].as_str().unwrap();
+    assert!(array_fmt.contains("resp.status >= 400"));
+    assert!(array_fmt.contains("\"1.0\", \"0.25\""));
 }
 
 #[test]

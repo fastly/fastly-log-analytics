@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **High-Scale usage logging is on by default**, as on Cloud, so a new install records the app's own CDN-URL reads and the Fastly reconciliation rows without being switched on. Turn it off with `enabled` in the usage-logging settings.
+- **IPW sampling completed and exposed in the UI** — when `sample_rate < 100`, both the Provision Wizard and Log Settings modal now offer "Keep all errors, WAF, and slow requests (IPW)", plumbed through both editions' APIs and config. Enabling it auto-includes `sample_prob` in the generated log format (both JSON object and compact array formats) with the exact Tier-1 (`"1.0"`) vs Tier-2 (`sample_rate / 100`) probability inline, while still honoring an explicit `x-fla-sample-prob` header.
 - **Storage byte formatting matches billing** — Storage Impact rows on `/usage` and monthly volume estimates in both Cost Calculators now format bytes in decimal (base-1000) GB via `formatDecimalBytes` so displayed sizes match Fastly Object Storage and CDN egress billing (`1e9` bytes/GB) instead of binary GiB.
 
 ### Removed

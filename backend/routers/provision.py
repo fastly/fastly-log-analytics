@@ -875,6 +875,7 @@ def provision_execute(req: ProvisionExecuteRequest):
         "fos_bucket_name": req.fos_bucket_name,
         "fos_prefix": req.fos_prefix,
         "sample_rate": req.sample_rate,
+        "ipw_sampling": req.ipw_sampling,
         "edge_only": req.edge_only,
         "custom_condition": req.custom_condition,
         "log_period": req.log_period,

@@ -224,6 +224,7 @@ class LoggingSettingsResponse(BaseResponse):
     prefix: str
     period: int
     sample_rate: float
+    ipw_sampling: bool = False
     edge_only: bool
     custom_condition: str | None = None
     format_match: bool | None = None

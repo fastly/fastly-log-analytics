@@ -43,6 +43,7 @@ export {
 
 const logSettingsSchema = z.object({
   config: z.custom<LogFieldsConfig>(), period: z.string(), sampleRate: z.number().min(1).max(100),
+  ipwSampling: z.boolean(),
   edgeOnly: z.boolean(), customCondition: z.string(), cmcdEnabled: z.boolean(), cmcdMode: z.string(), cmcdVersion: z.number(),
 })
 type LogSettingsFormValues = z.infer<typeof logSettingsSchema>
@@ -69,11 +70,12 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
     defaultValues: {
       config: { groups: [], field_overrides: {} },
       period: String(effectiveLogPeriod(undefined)), sampleRate: SERVICE_DEFAULTS.sampleRatePercent,
+      ipwSampling: false,
       edgeOnly: true, customCondition: '',
       cmcdEnabled: false, cmcdMode: 'query_string', cmcdVersion: 1,
     },
   })
-  const { config, period, sampleRate, edgeOnly, customCondition, cmcdEnabled, cmcdMode, cmcdVersion } =
+  const { config, period, sampleRate, ipwSampling, edgeOnly, customCondition, cmcdEnabled, cmcdMode, cmcdVersion } =
     useWatch({ control }) as LogSettingsFormValues
   const setConfig = (next: LogFieldsConfig | ((prev: LogFieldsConfig) => LogFieldsConfig)) =>
     setValue('config', typeof next === 'function' ? next(getValues('config')) : next, { shouldDirty: true })
@@ -131,6 +133,7 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
     if (ls) {
       setValue('period', String(effectiveLogPeriod(ls.period)))
       setValue('sampleRate', ls.sample_rate ?? SERVICE_DEFAULTS.sampleRatePercent)
+      setValue('ipwSampling', ls.ipw_sampling ?? false)
       setValue('edgeOnly', ls.edge_only ?? false)
       setValue('customCondition', ls.custom_condition || '')
       setValue('cmcdEnabled', ls.cmcd?.enabled ?? false)
@@ -167,7 +170,7 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
     }
     const encodedCond = encodeURIComponent(customCondition)
     start(
-      `/api/services/${sid}/logging-settings/update?update_format=true&period=${period}&sample_rate=${sampleRate}&edge_only=${edgeOnly}&custom_condition=${encodedCond}&cmcd_enabled=${cmcdEnabled}&cmcd_mode=${cmcdMode}&cmcd_version=${cmcdVersion}`,
+      `/api/services/${sid}/logging-settings/update?update_format=true&period=${period}&sample_rate=${sampleRate}&ipw_sampling=${ipwSampling}&edge_only=${edgeOnly}&custom_condition=${encodedCond}&cmcd_enabled=${cmcdEnabled}&cmcd_mode=${cmcdMode}&cmcd_version=${cmcdVersion}`,
       { log_fields: logFieldsPayload },
     )
   }
@@ -264,6 +267,7 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
                       catalog={catalog} config={config} setConfig={setConfig}
                       period={period} setPeriod={bind('period')}
                       sampleRate={sampleRate} setSampleRate={bind('sampleRate')}
+                      ipwSampling={ipwSampling} setIpwSampling={bind('ipwSampling')}
                       edgeOnly={edgeOnly} setEdgeOnly={bind('edgeOnly')}
                       customCondition={customCondition} setCustomCondition={bind('customCondition')}
                       cmcdEnabled={cmcdEnabled} setCmcdEnabled={bind('cmcdEnabled')}
@@ -282,7 +286,7 @@ function LogSettingsModalBody({ service, open, onOpenChange }: LogSettingsModalP
                   {step === 3 && (
                     <ReviewStep
                       service={service} catalog={catalog} config={config}
-                      period={period} sampleRate={sampleRate} edgeOnly={edgeOnly}
+                      period={period} sampleRate={sampleRate} ipwSampling={ipwSampling} edgeOnly={edgeOnly}
                       customCondition={customCondition} estimatedBytes={estimatedBytes}
                       cmcdEnabled={cmcdEnabled} cmcdMode={cmcdMode} cmcdVersion={cmcdVersion}
                     />

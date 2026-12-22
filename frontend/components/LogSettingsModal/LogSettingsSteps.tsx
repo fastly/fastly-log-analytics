@@ -219,6 +219,7 @@ export function CollapsibleGroup({ group, catalog, config, toggleGroup, toggleFi
 interface StandardFieldsStepProps {
   catalog: Catalog | undefined; config: LogFieldsConfig; setConfig: (cfg: LogFieldsConfig) => void
   period: string; setPeriod: (v: string) => void; sampleRate: number; setSampleRate: (n: number) => void
+  ipwSampling?: boolean; setIpwSampling?: (v: boolean) => void
   edgeOnly: boolean; setEdgeOnly: (v: boolean) => void; customCondition: string; setCustomCondition: (v: string) => void
   cmcdEnabled?: boolean; setCmcdEnabled?: (v: boolean) => void; cmcdMode?: string; setCmcdMode?: (v: string) => void
   cmcdVersion?: number; setCmcdVersion?: (v: number) => void
@@ -305,6 +306,7 @@ function SessionScoringFieldsSection({
 
 export function StandardFieldsStep({
   catalog, config, setConfig, period, setPeriod, sampleRate, setSampleRate,
+  ipwSampling = false, setIpwSampling,
   edgeOnly, setEdgeOnly, customCondition, setCustomCondition,
   cmcdEnabled, setCmcdEnabled, cmcdMode, setCmcdMode, cmcdVersion, setCmcdVersion,
   toggleGroup, toggleField, updateFieldLimit, togglePreset, isPresetActive, capture,
@@ -374,6 +376,26 @@ export function StandardFieldsStep({
             />
             <Input id="sampleRate" type="number" min={1} max={100} value={sampleRate} onChange={(e) => setSampleRate(Number(e.target.value) || 100)} className="h-9" />
           </div>
+
+          {sampleRate < 100 && setIpwSampling && (
+            <div className="flex items-center justify-between p-3 border rounded-md bg-muted/10 md:col-span-2">
+              <div className="space-y-0.5 pr-4">
+                <LabelWithInfo
+                  label="Keep all errors, WAF, and slow requests (IPW)"
+                  info="When sampling below 100%, logs 100% of 4xx/5xx responses, WAF-tagged requests, and requests >= 1s alongside your sample rate of normal traffic, and automatically records sample_prob so analytics stay unbiased."
+                />
+                <p className="text-[10px] text-muted-foreground">
+                  Logs 100% of errors, WAF hits, and &gt;=1s requests; emits <code>sample_prob</code> for weighting
+                </p>
+              </div>
+              <Switch
+                id="ipwSampling"
+                aria-label="Keep all errors, WAF, and slow requests (IPW)"
+                checked={ipwSampling}
+                onCheckedChange={setIpwSampling}
+              />
+            </div>
+          )}
 
           <div className="flex items-center justify-between p-3 border rounded-md bg-muted/10 md:col-span-2">
             <div className="space-y-0.5 pr-4">
@@ -482,13 +504,13 @@ export function StandardFieldsStep({
 
 interface ReviewStepProps {
   service: ServiceConfig; catalog: components['schemas']['LogFieldsCatalogResponse'] | undefined
-  config: LogFieldsConfig; period: string; sampleRate: number; edgeOnly: boolean
+  config: LogFieldsConfig; period: string; sampleRate: number; ipwSampling?: boolean; edgeOnly: boolean
   customCondition: string; estimatedBytes: number
   cmcdEnabled?: boolean; cmcdMode?: string; cmcdVersion?: number
 }
 
 export function ReviewStep({
-  service, catalog, config, period, sampleRate, edgeOnly,
+  service, catalog, config, period, sampleRate, ipwSampling = false, edgeOnly,
   customCondition, estimatedBytes, cmcdEnabled, cmcdMode, cmcdVersion,
 }: ReviewStepProps) {
   const { enabledGroupsSet, bestPresetName, disabledCount } = evaluateLogFieldPresetSummary(config, catalog)
@@ -503,7 +525,9 @@ export function ReviewStep({
           <div className="p-4 border rounded-lg bg-muted/20 space-y-1">
             <p className="text-xs text-muted-foreground font-semibold uppercase tracking-wider">General Settings</p>
             <p className="text-sm font-medium">Log Period: {period} seconds</p>
-            <p className="text-sm font-medium">Sample Rate: {sampleRate}%</p>
+            <p className="text-sm font-medium">
+              Sample Rate: {sampleRate}%{ipwSampling && sampleRate < 100 ? ' (IPW — keeps all errors, WAF & slow)' : ''}
+            </p>
             <p className="text-sm font-medium">Edge Only: {edgeOnly ? 'Yes' : 'No'}</p>
             {customCondition && (
               <p className="text-sm font-medium truncate" title={customCondition}>

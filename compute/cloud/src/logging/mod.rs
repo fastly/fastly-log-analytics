@@ -572,11 +572,25 @@ fn scrubbed_url_expr(config: &Value) -> Result<String, String> {
     Ok(url_expr)
 }
 
+const IPW_TIER1_VCL_CONDITION: &str = "(resp.status >= 400 || (req.http.X-SigSci-Tags && req.http.X-SigSci-Tags != \"\") || time.elapsed.msec >= 1000)";
+
+fn ipw_sample_prob_vcl(sample_rate: i64) -> String {
+    let prob = format!("{:.2}", sample_rate as f64 / 100.0);
+    format!(
+        "\"sample_prob\":%{{if(req.http.x-fla-sample-prob ~ \"^(0\\\\.[0-9]+|1(\\\\.0+)?)$\", req.http.x-fla-sample-prob, if({IPW_TIER1_VCL_CONDITION}, \"1.0\", \"{prob}\"))}}V"
+    )
+}
+
 fn generate_log_format_for_fields(config: &Value, fields: &[Value]) -> Result<String, String> {
     if config["wire_format"].as_str() == Some("array") {
         return generate_compact_log_format_for_fields(config, false, fields);
     }
-    let enabled = catalog::resolve_enabled_fields(config);
+    let mut enabled = catalog::resolve_enabled_fields(config);
+    let sample_rate = number(&config["sample_rate"], 100)?;
+    let use_ipw = config["ipw_sampling"] == true && (1..100).contains(&sample_rate);
+    if use_ipw {
+        enabled.insert("sample_prob".to_owned());
+    }
     let custom = custom_fields(config);
     let mut budget = catalog::LOG_LINE_MAX_BYTES - (2 + (enabled.len() + custom.len()) as i64 * 5);
     for field in fields {
@@ -600,6 +614,9 @@ fn generate_log_format_for_fields(config: &Value, fields: &[Value]) -> Result<St
         };
         if !enabled.contains(id) {
             continue;
+        }
+        if id == "sample_prob" && use_ipw {
+            vcl = ipw_sample_prob_vcl(sample_rate);
         }
         let Some(default_lim) = field["default_limit"].as_i64() else {
             parts.push(vcl);
@@ -726,7 +743,12 @@ fn generate_compact_log_format_for_fields(
     known_unsampled_condition: bool,
     fields: &[Value],
 ) -> Result<String, String> {
-    let enabled = catalog::resolve_enabled_fields(config);
+    let mut enabled = catalog::resolve_enabled_fields(config);
+    let sample_rate = number(&config["sample_rate"], 100)?;
+    let use_ipw = config["ipw_sampling"] == true && (1..100).contains(&sample_rate);
+    if use_ipw {
+        enabled.insert("sample_prob".to_owned());
+    }
     if !catalog::source_marker_wire_slots_available(fields) {
         return Err("catalog wire slot collides with reserved source metadata bits".into());
     }
@@ -783,6 +805,12 @@ fn generate_compact_log_format_for_fields(
         if !enabled.contains(id) || (id == "timestamp" && has_ts_ms) {
             parts.push("null".to_owned());
             continue;
+        }
+        if id == "sample_prob" && use_ipw {
+            vcl = ipw_sample_prob_vcl(sample_rate)
+                .strip_prefix("\"sample_prob\":")
+                .unwrap()
+                .to_owned();
         }
         if id == "url" {
             let default_lim = field["default_limit"].as_i64().unwrap_or(2000);
@@ -1579,7 +1607,16 @@ pub fn desired_logging_endpoints(state: &Value) -> Result<Value, String> {
                 }
             }
         }
-        let known_unsampled_condition = number(&state["sample_rate"], 100)? == 100
+        let sample_rate = number(&state["sample_rate"], 100)?;
+        let ipw_sampling =
+            state["ipw_sampling"] == true || state["provisioning"]["ipw_sampling"] == true;
+        if ipw_sampling && (1..100).contains(&sample_rate) {
+            if let Some(obj) = request_log_fields.as_object_mut() {
+                obj.insert("ipw_sampling".into(), Value::Bool(true));
+                obj.insert("sample_rate".into(), json!(sample_rate));
+            }
+        }
+        let known_unsampled_condition = sample_rate == 100
             && text(state, "custom_condition", "").trim().is_empty();
         let request_format = if array_wire && known_unsampled_condition {
             generate_compact_log_format_with_capture(&request_log_fields, true)?
@@ -1670,8 +1707,9 @@ pub fn desired_conditions(state: &Value) -> Result<Value, String> {
         if sample_rate < 100 {
             if ipw_sampling {
                 let bps = sample_rate * 100;
+                let tier1_inner = &IPW_TIER1_VCL_CONDITION[1..IPW_TIER1_VCL_CONDITION.len() - 1];
                 parts.push(format!(
-                    "(resp.status >= 400 || (req.http.X-SigSci-Tags && req.http.X-SigSci-Tags != \"\") || time.elapsed.msec >= 1000 || randombool_seeded({bps}, 10000, std.strtol(substr(digest.hash_xxh64(client.ip), 0, 8), 16)))"
+                    "({tier1_inner} || randombool_seeded({bps}, 10000, std.strtol(substr(digest.hash_xxh64(client.ip), 0, 8), 16)))"
                 ));
             } else {
                 parts.push(format!("randombool({sample_rate}, 100)"));

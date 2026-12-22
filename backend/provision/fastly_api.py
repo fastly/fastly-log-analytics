@@ -896,8 +896,9 @@ def update_logging_endpoint(cfg: dict, token: str):
     endpoint_name = cfg.get("endpoint_name") or (cfg.get("provisioning") or {}).get(
         "endpoint_name", "Fastly Object Storage Logs"
     )
-    sample_rate, edge_only, period, path = (
+    sample_rate, ipw_sampling, edge_only, period, path = (
         cfg.get("sample_rate"),
+        cfg.get("ipw_sampling"),
         cfg.get("edge_only"),
         cfg.get("log_period"),
         cfg.get("fos_path"),
@@ -959,6 +960,8 @@ def update_logging_endpoint(cfg: dict, token: str):
         prov = target.setdefault("provisioning", {})
         if sample_rate is not None:
             prov["sample_rate"] = int(sample_rate)
+        if ipw_sampling is not None:
+            prov["ipw_sampling"] = bool(ipw_sampling)
         if edge_only is not None:
             prov["edge_only"] = bool(edge_only)
         if period is not None:

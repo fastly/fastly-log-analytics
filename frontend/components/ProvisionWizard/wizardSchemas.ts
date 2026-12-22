@@ -7,6 +7,7 @@ export const storageStepSchema = z.object({
   log_period: z.number().int().min(1),
   edge_only: z.boolean(),
   sample_rate: z.number().min(1).max(100),
+  ipw_sampling: z.boolean(),
   custom_condition: z.string(),
   rum_log_period: z.number().int().min(1),
   cdn_prefix: z.string(),

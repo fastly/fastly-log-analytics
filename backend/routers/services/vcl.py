@@ -107,6 +107,7 @@ def api_service_logging_settings(request: Request, service_id: str):
         "prefix": "",
         "period": int(cfg.get("log_period", DEFAULT_LOG_PERIOD_SECONDS)),
         "sample_rate": int(prov.get("sample_rate", 100)),
+        "ipw_sampling": bool(prov.get("ipw_sampling", False)),
         "edge_only": bool(prov.get("edge_only", False)),
         "custom_condition": str(prov.get("custom_condition") or ""),
         "format_match": True,
@@ -210,6 +211,7 @@ def api_service_update_logging_settings(
     service_id: str,
     period: int | None = Query(default=None),
     sample_rate: int | None = Query(default=None),
+    ipw_sampling: bool | None = Query(default=None),
     prefix: str | None = Query(default=None),
     edge_only: bool | None = Query(default=None),
     custom_condition: str | None = Query(default=None),
@@ -227,12 +229,14 @@ def api_service_update_logging_settings(
     prov = cfg.setdefault("provisioning", {})
     old_period = int(cfg.get("log_period", DEFAULT_LOG_PERIOD_SECONDS))
     old_sample_rate = int(prov.get("sample_rate", 100))
+    old_ipw_sampling = bool(prov.get("ipw_sampling", False))
     old_prefix = ""
     old_edge_only = prov.get("edge_only", False)
     old_custom_condition = prov.get("custom_condition", "")
 
     period = old_period if period is None else period
     sample_rate = old_sample_rate if sample_rate is None else sample_rate
+    ipw_sampling = old_ipw_sampling if ipw_sampling is None else ipw_sampling
     if prefix:
         raise HTTPException(status_code=400, detail={"error": "Custom FOS prefixes are not supported in v3"})
     prefix = ""
@@ -256,7 +260,12 @@ def api_service_update_logging_settings(
         body_log_fields = _normalize_log_fields_payload(raw_body_log_fields, cfg)
         body_log_fields["format_updated_at"] = datetime.now(UTC).isoformat()
 
-    effective_update_format = bool(update_format or body_log_fields is not None)
+    effective_update_format = bool(
+        update_format
+        or body_log_fields is not None
+        or ipw_sampling != old_ipw_sampling
+        or (ipw_sampling and sample_rate != old_sample_rate)
+    )
     if cfg.get("storage_mode") == "terraform":
 
         def tf_stream():
@@ -266,6 +275,7 @@ def api_service_update_logging_settings(
                     p = c.setdefault("provisioning", {})
                     c["log_period"] = period
                     p["sample_rate"] = sample_rate
+                    p["ipw_sampling"] = ipw_sampling
                     p["edge_only"] = edge_only
                     p["custom_condition"] = custom_condition
                     if body_log_fields is not None:
@@ -289,7 +299,13 @@ def api_service_update_logging_settings(
                 _record_audit_best_effort(
                     service_id,
                     "logging_settings_update",
-                    {"period": period, "sample_rate": sample_rate, "edge_only": edge_only, "terraform_managed": True},
+                    {
+                        "period": period,
+                        "sample_rate": sample_rate,
+                        "ipw_sampling": ipw_sampling,
+                        "edge_only": edge_only,
+                        "terraform_managed": True,
+                    },
                     "tf_stream",
                 )
                 yield _sse(
@@ -317,6 +333,7 @@ def api_service_update_logging_settings(
                 "log_period": period,
                 "fos_path": path,
                 "sample_rate": sample_rate,
+                "ipw_sampling": ipw_sampling,
                 "edge_only": edge_only,
                 "custom_condition": custom_condition,
                 "update_format": effective_update_format,
@@ -338,6 +355,7 @@ def api_service_update_logging_settings(
                             "prefix": "",
                             "period": period,
                             "sample_rate": sample_rate,
+                            "ipw_sampling": ipw_sampling,
                             "edge_only": edge_only,
                             "custom_condition": custom_condition,
                             "format_match": True,
@@ -350,6 +368,7 @@ def api_service_update_logging_settings(
                             for k, old_v, new_v in (
                                 ("period", old_period, period),
                                 ("sample_rate", old_sample_rate, sample_rate),
+                                ("ipw_sampling", old_ipw_sampling, ipw_sampling),
                                 ("prefix", old_prefix, prefix),
                                 ("edge_only", old_edge_only, edge_only),
                                 ("custom_condition", old_custom_condition, custom_condition),

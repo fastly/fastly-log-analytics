@@ -43,6 +43,7 @@ export interface ProvisionConfig {
   fos_bucket_generated: boolean
   fos_prefix: string
   sample_rate: number
+  ipw_sampling: boolean
   edge_only: boolean
   custom_condition: string
   log_period: number
@@ -79,6 +80,7 @@ export const INITIAL_CONFIG: ProvisionConfig = {
   fos_bucket_generated: true,
   fos_prefix: "",
   sample_rate: 100,
+  ipw_sampling: false,
   edge_only: false,
   custom_condition: "",
   log_period: SERVICE_DEFAULTS.logPeriodSeconds,
