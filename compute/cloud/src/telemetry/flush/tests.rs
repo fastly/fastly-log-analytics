@@ -627,11 +627,14 @@ fn held_lease_is_busy_and_stale_commit_is_fenced() {
     let rt = Rt::new();
     rt.set_cursor(NOW_MIN - 4);
     seed_api(&rt, NOW_MIN - 3, &["a"]);
-    rt.put_kv("logs:flush_lease", json!({"expires_at": NOW_S + 60}));
+    rt.put_kv(
+        "logs:flush_txn:svc1",
+        json!({"txn_id": "other", "lease_expires_at": NOW_S + 60}),
+    );
     assert_eq!(run(&rt, true).status, FlushStatus::Busy);
     assert_eq!(rt.puts.get(), 0);
 
-    rt.put_kv("logs:flush_lease", json!({"expires_at": NOW_S - 1}));
+    rt.kv.borrow_mut().remove("logs:flush_txn:svc1");
     rt.fail_put.set(true);
     run_err(&rt);
     let stale: Manifest =
@@ -1288,11 +1291,11 @@ fn due_flush_commits_on_an_idle_tick_budget_when_run_first() {
     assert_eq!(run(&rt, true).status, FlushStatus::Committed);
     assert!(rt.calls.get() <= start);
 
-    // The same flush after an idle ingest (9 more calls) never fits.
+    // The same flush below FLUSH_TICK_CALLS never fits.
     let rt = Rt::new();
     rt.set_cursor(NOW_MIN - 4);
     seed_api(&rt, NOW_MIN - 3, &["a"]);
-    rt.budget.set(rt.calls.get() + start - 9);
+    rt.budget.set(rt.calls.get() + FLUSH_TICK_CALLS - 1);
     assert_eq!(run(&rt, true).status, FlushStatus::Deferred);
 }
 
@@ -1837,9 +1840,99 @@ fn outbox_post_nonzero_base_reset_and_tight_budget_flush_preserve_reset_detectio
         &outbox_key(SID, (NOW_S - 100) / OUTBOX_BUCKET_S - 40, Some("tight")),
         cron_line("tight-tick"),
     );
-    // Grant exact tight budget (CALLS = 12 out of 32 -> 20 remaining == FLUSH_TICK_CALLS -> spare(1,0,true) == 1 <= 1 skips svc:svc1):
-    rt2.budget.set(rt2.calls.get() + 20);
-    let tight_rep = run(&rt2, true);
+    // Simulate an audit check taking 2 calls so spare(1, 0, true) == 1 <= 1 skips svc:svc1 at
+    // FLUSH_TICK_CALLS while still committing the outbox key.
+    struct ExtraAuditCallRt<'a>(&'a Rt);
+    impl SetupStores for ExtraAuditCallRt<'_> {
+        fn config_present(&self, n: &str) -> Result<bool, String> {
+            self.0.config_present(n)
+        }
+        fn secret_present(&self, n: &str) -> Result<bool, String> {
+            self.0.secret_present(n)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.0.state_linked()
+        }
+    }
+    impl Runtime for ExtraAuditCallRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.0.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.0.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.0.random()
+        }
+        fn now(&self) -> u64 {
+            self.0.now()
+        }
+        fn checks(&self, l: bool) -> Result<Value, String> {
+            self.0.checks(l)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.0.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.0.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.0.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key == "audit:00000000000000001002" {
+                self.0.charge();
+            }
+            self.0.admin_get(key)
+        }
+        fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+            self.0.admin_cas(k, g, v)
+        }
+        fn kv_list(&self, p: &str, c: Option<&str>, l: u32) -> Result<KvPage, String> {
+            self.0.kv_list(p, c, l)
+        }
+        fn kv_delete(&self, k: &str) -> Result<(), String> {
+            self.0.kv_delete(k)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.0.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.0.admin_remaining_calls()
+        }
+        fn core_cache_lookup(&self, k: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.0.core_cache_lookup(k)
+        }
+        fn core_cache_replace(
+            &self,
+            k: &str,
+            sk: &[&str],
+            ttl: Duration,
+            u: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.0.core_cache_replace(k, sk, ttl, u)
+        }
+        fn core_cache_purge(&self, s: &str) -> Result<(), CoreCacheError> {
+            self.0.core_cache_purge(s)
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.0.vcpu_ms()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.0.admin_elapsed(started)
+        }
+    }
+    rt2.budget.set(rt2.calls.get() + FLUSH_TICK_CALLS);
+    let tight_rt = ExtraAuditCallRt(&rt2);
+    let tight_rep = log_flush(
+        &tight_rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
     assert!(matches!(
         tight_rep.status,
         FlushStatus::Committed | FlushStatus::GcPending
@@ -4277,4 +4370,233 @@ fn idle_flush_skips_lease_and_cursor_write_when_scan_finishes_within_lag() {
         "idle scan past lag cap must persist cursor"
     );
     assert!(rt2.cursor().scan_min > NOW_MIN - 12);
+}
+
+#[test]
+fn normal_due_flush_kv_op_counts_and_audit_probe_and_manifest_lease_race() {
+    struct OpCountRt {
+        inner: Rt,
+        class_a: Cell<u32>,
+        class_b: Cell<u32>,
+        audit_lists: Cell<u32>,
+        audit_gets: RefCell<Vec<String>>,
+        race_on_manifest_add: Cell<bool>,
+    }
+    impl SetupStores for OpCountRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for OpCountRt {
+        fn checks(&self, front_rl: bool) -> Result<Value, String> {
+            self.inner.checks(front_rl)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.config(key)
+        }
+        fn secret(&self, key: &str) -> Result<Option<String>, String> {
+            self.inner.secret(key)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.class_b.set(self.class_b.get() + 1);
+            if key.starts_with("audit:") {
+                self.audit_gets.borrow_mut().push(key.into());
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.class_a.set(self.class_a.get() + 1);
+            if key == manifest_key(SID)
+                && generation.is_none()
+                && self.race_on_manifest_add.replace(false)
+            {
+                self.inner.put_kv(
+                    key,
+                    json!({"txn_id": "winner", "lease_expires_at": NOW_S + LEASE_SECONDS}),
+                );
+                return Ok(false);
+            }
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.class_a.set(self.class_a.get() + 1);
+            if prefix.starts_with("audit:") {
+                self.audit_lists.set(self.audit_lists.get() + 1);
+            }
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.class_a.set(self.class_a.get() + 1);
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogate_keys: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner
+                .core_cache_replace(key, surrogate_keys, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    // 1. Steady-state due flush: 2 closed outbox keys, known `audit_seq`, already-ready `purge_due`,
+    //    no new audit events -> 6 Class A (list outbox, cas manifest, cas cursor, 2 del outbox,
+    //    del manifest), 6 Class B (get cursor, get manifest, get audit_next, get svc, 2 get outbox),
+    //    0 `audit:` list calls, and the ready hour is purged in the commit cursor CAS.
+    let hour = NOW_MIN / 60 - 2;
+    let inner = Rt::new();
+    inner.put_kv(
+        &cursor_key(SID),
+        json!({
+            "scan_min": NOW_MIN - 2,
+            "cache_min": NOW_MIN - 2,
+            "audit_seq": 7,
+            "purge_due": [["api_telemetry", hour, SID]],
+        }),
+    );
+    inner.put_kv(&q("a"), cron_line("r1"));
+    inner.put_kv(&q("b"), cron_line("r2"));
+    let rt = OpCountRt {
+        inner,
+        class_a: Cell::new(0),
+        class_b: Cell::new(0),
+        audit_lists: Cell::new(0),
+        audit_gets: RefCell::default(),
+        race_on_manifest_add: Cell::new(false),
+    };
+    let rep = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Committed);
+    assert_eq!(rt.class_a.get(), 6);
+    assert_eq!(rt.class_b.get(), 6);
+    assert_eq!(rt.audit_lists.get(), 0);
+    assert_eq!(*rt.audit_gets.borrow(), vec!["audit:00000000000000000008"]);
+    assert_eq!(rep.purged, 1);
+    assert!(rt.inner.cursor().purge_due.is_empty());
+    assert_eq!(rt.inner.get_kv(LEASE_KEY), None);
+    assert_eq!(rt.inner.get_kv(&manifest_key(SID)), None);
+
+    // 2. When `audit:{seq+1:020}` exists, it is prefetched once (not re-fetched) while listing
+    //    finds any additional keys.
+    let inner = Rt::new();
+    inner.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "audit_seq": 7}),
+    );
+    inner.put_kv(&q("a"), cron_line("r1"));
+    inner.put_kv(
+        "audit:00000000000000000008",
+        json!({"time": NOW_S - 60, "actor": "u", "action": "login"}),
+    );
+    inner.put_kv(
+        "audit:00000000000000000009",
+        json!({"time": NOW_S - 50, "actor": "u", "action": "logout"}),
+    );
+    let rt = OpCountRt {
+        inner,
+        class_a: Cell::new(0),
+        class_b: Cell::new(0),
+        audit_lists: Cell::new(0),
+        audit_gets: RefCell::default(),
+        race_on_manifest_add: Cell::new(false),
+    };
+    let rep = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Committed);
+    assert_eq!(rt.audit_lists.get(), 1);
+    assert_eq!(
+        *rt.audit_gets.borrow(),
+        vec!["audit:00000000000000000008", "audit:00000000000000000009"]
+    );
+    assert_eq!(rt.inner.cursor().audit_seq, Some(9));
+    assert_eq!(string_rows(&rt.inner, "admin_audit").len(), 2);
+
+    // 3. Losing the create-only manifest claim returns Busy without uploading FOS files.
+    let inner = Rt::new();
+    inner.set_cursor(NOW_MIN - 4);
+    seed_api(&inner, NOW_MIN - 3, &["a"]);
+    let rt = OpCountRt {
+        inner,
+        class_a: Cell::new(0),
+        class_b: Cell::new(0),
+        audit_lists: Cell::new(0),
+        audit_gets: RefCell::default(),
+        race_on_manifest_add: Cell::new(true),
+    };
+    let rep = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Busy);
+    assert_eq!(rt.inner.puts.get(), 0);
 }

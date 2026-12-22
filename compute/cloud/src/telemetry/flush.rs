@@ -1,9 +1,9 @@
 //! `log_flush`: archives unflushed operational rows to `processed/ops/{kind}/` Parquet files.
 //!
 //! One global cursor (`logs:cursor:{sid}`) tracks the scan watermark and a summary of pending
-//! buckets. A flush persists an immutable manifest (`logs:flush_txn:{sid}`) that carries the
-//! exact cursor it will commit, so a retry rewrites identical files and only a CAS on the
-//! cursor generation recorded in the manifest can commit.
+//! buckets. A flush persists an immutable manifest (`logs:flush_txn:{sid}`) that carries its
+//! lease for fresh runs and the exact cursor it will commit, so a retry rewrites identical files
+//! and only a CAS on the cursor generation recorded in the manifest can commit.
 
 use super::{
     audit_event_id, auth_audit_row, bucket_key, outbox_bucket, outbox_stem, schema, svc_audit_row,
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
@@ -36,7 +37,7 @@ pub const OUTBOX_WARN_DEPTH: usize = 60;
 /// Newest `audit:<seq>` keys kept regardless of age.
 pub const AUDIT_KEEP: usize = 50;
 pub const SVC_OUTBOX_KEEP: usize = 50;
-const FIXED_CALLS: u32 = 16;
+const FIXED_CALLS: u32 = 9;
 /// Cursor, manifest and outbox-list reads spent before a due flush is admitted.
 const PRECHECK_CALLS: u32 = 3;
 /// Calls a due flush needs once admitted.
@@ -44,15 +45,12 @@ pub const FLUSH_MIN_CALLS: u32 = FIXED_CALLS + 1;
 /// Calls a due flush needs from its start, pre-check reads included.
 pub const FLUSH_TICK_CALLS: u32 = PRECHECK_CALLS + FLUSH_MIN_CALLS;
 const MAX_GROUPS: usize = 6;
-/// Calls a committed transaction spends after `collect`, besides one PUT per file group, one
-/// delete per outbox key and the conditional [`SVC_TRIM_CALLS`] and [`PURGE_CALLS`]: the
-/// manifest write, the cursor CAS, the GC manifest read and write (which also records the
-/// commit), and the lease release.
-const POST_COLLECT_CALLS: u32 = 5;
+/// Calls a fresh committed transaction spends after `collect`, besides one PUT per file group,
+/// one delete per outbox key and the conditional [`SVC_TRIM_CALLS`]: the manifest write (which
+/// also claims the lease), the cursor CAS, and GC's manifest read/write headroom.
+const POST_COLLECT_CALLS: u32 = 4;
 /// The svc audit outbox trim's read and CAS, spent only when the transaction archived svc rows.
 const SVC_TRIM_CALLS: u32 = 2;
-/// The post-commit purge's cursor read and CAS, spent only when a purge is ready.
-const PURGE_CALLS: u32 = 2;
 /// Bucket bodies a scan keeps in memory for `collect`, so a bucket found and archived by the
 /// same flush costs one lookup, not two.
 const SCAN_KEEP_BYTES: usize = 16 << 20;
@@ -209,6 +207,16 @@ struct Manifest {
     /// false, so resuming an old one rebuilds the same files.
     keep_idle: bool,
     note_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_owner: Option<String>,
+    #[serde(default)]
+    lease_expires_at: u64,
+}
+
+impl Manifest {
+    fn is_lease_held(&self, now: u64) -> bool {
+        self.lease_expires_at > now
+    }
 }
 
 pub struct FlushTarget<'a> {
@@ -938,9 +946,21 @@ struct Lease<'a, R: Runtime> {
     runtime: &'a R,
     expires_at: u64,
     owner: String,
+    separate_key: bool,
+    released: Cell<bool>,
 }
 
-impl<R: Runtime> Lease<'_, R> {
+impl<'a, R: Runtime> Lease<'a, R> {
+    fn manifest(runtime: &'a R, expires_at: u64, owner: String) -> Self {
+        Self {
+            runtime,
+            expires_at,
+            owner,
+            separate_key: false,
+            released: Cell::new(false),
+        }
+    }
+
     fn is_fresh(&self) -> bool {
         self.runtime.now().saturating_add(LEASE_SAFETY_MARGIN_S) < self.expires_at
     }
@@ -953,7 +973,14 @@ impl<R: Runtime> Lease<'_, R> {
         !over_wall_time(self.runtime, started) && self.is_fresh()
     }
 
+    fn mark_released(&self) {
+        self.released.set(true);
+    }
+
     fn release(self) {
+        if !self.separate_key {
+            return;
+        }
         if !self.is_fresh() {
             if !self.is_unexpired() || self.runtime.admin_remaining_calls() < 2 {
                 return;
@@ -966,6 +993,29 @@ impl<R: Runtime> Lease<'_, R> {
             }
         }
         let _ = self.runtime.kv_delete(LEASE_KEY);
+    }
+
+    fn release_manifest(self, sid: &str) {
+        if self.separate_key
+            || self.released.get()
+            || !self.is_fresh()
+            || self.runtime.admin_remaining_calls() < 2
+        {
+            return;
+        }
+        let key = manifest_key(sid);
+        let Ok(Some(record)) = self.runtime.admin_get(&key) else {
+            return;
+        };
+        let mut manifest: Manifest = parse(&Some(record.clone()));
+        if manifest.lease_owner.as_deref() != Some(self.owner.as_str()) || !self.is_unexpired() {
+            return;
+        }
+        manifest.lease_owner = None;
+        manifest.lease_expires_at = 0;
+        let _ = self
+            .runtime
+            .admin_cas(&key, Some(&record.generation), &to_value(&manifest));
     }
 }
 
@@ -994,6 +1044,8 @@ fn acquire_lease<'a, R: Runtime>(
             runtime,
             expires_at,
             owner,
+            separate_key: true,
+            released: Cell::new(false),
         }))
 }
 
@@ -1152,8 +1204,9 @@ struct Collected {
     rows: Vec<LogRow>,
     /// Some source was left for a later flush.
     left: bool,
-    /// All `"audit:"` keys returned by `list_keys` so commit GC can reuse them without re-listing.
-    audit_keys: Vec<String>,
+    /// Prelisted `"audit:"` keys so commit GC skips re-listing; `Some(vec![])` when the
+    /// sequential next-key probe found no new audit key, `None` when listing was deferred.
+    audit_keys: Option<Vec<String>>,
 }
 
 /// Source classes `collect` takes turns between, so a large backlog in one cannot starve the
@@ -1186,26 +1239,53 @@ fn collect(
     };
     let outbox = closed_outbox(outbox, sid, now, skip);
     let outbox_depth = outbox.len() as u64 + u64::from(truncated);
-    let (all_audit_keys, _) = list_keys(runtime, "audit:", 11)?;
-    let mut auth: Vec<(u64, String)> = all_audit_keys
-        .iter()
-        .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
-        .filter(|(seq, _)| cursor.audit_seq.is_none_or(|archived| *seq > archived))
-        .collect();
-    auth.sort();
-    let purge = if purge_pending(cursor) {
-        PURGE_CALLS
-    } else {
-        0
-    };
     // Calls the rest of the transaction needs, plus the caller's reserve.
     let after = |groups: usize, deletes: usize, svc: bool| {
         reserve
             + POST_COLLECT_CALLS
-            + purge
             + if svc { SVC_TRIM_CALLS } else { 0 }
             + (groups + deletes) as u32
     };
+    let mut prefetched_auth: Option<(String, Record)> = None;
+    let mut auth_list_deferred = false;
+    let (mut auth, all_audit_keys): (Vec<(u64, String)>, Option<Vec<String>>) =
+        match cursor.audit_seq {
+            None => {
+                let (keys, _) = list_keys(runtime, "audit:", 11)?;
+                let auth = keys
+                    .iter()
+                    .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
+                    .collect();
+                (auth, Some(keys))
+            }
+            Some(archived) => {
+                let mut auth = Vec::new();
+                let mut all_keys = Some(Vec::new());
+                if let Some(next_seq) = archived.checked_add(1) {
+                    // `state/projection.rs` writes contiguous 20-digit `audit:<seq>` keys and GC only
+                    // removes `seq <= archived`, so probing `archived + 1` replaces a Class A list.
+                    let next_key = format!("audit:{next_seq:020}");
+                    if let Some(record) = runtime.admin_get(&next_key)? {
+                        prefetched_auth = Some((next_key.clone(), record));
+                        if runtime.admin_remaining_calls() > after(0, 0, false) + 1 {
+                            let (keys, _) = list_keys(runtime, "audit:", 11)?;
+                            auth = keys
+                                .iter()
+                                .filter_map(|key| auth_seq(key).map(|seq| (seq, key.clone())))
+                                .filter(|(seq, _)| *seq > archived)
+                                .collect();
+                            all_keys = Some(keys);
+                        } else {
+                            auth.push((next_seq, next_key));
+                            all_keys = None;
+                            auth_list_deferred = true;
+                        }
+                    }
+                }
+                (auth, all_keys)
+            }
+        };
+    auth.sort();
     let spare = |groups: usize, deletes: usize, svc: bool| {
         runtime
             .admin_remaining_calls()
@@ -1291,7 +1371,7 @@ fn collect(
     let mut rows = Vec::new();
     // The note rows' file is written with the sources', so it is budgeted from the start.
     let mut groups = group_count(&note_rows(sid, &manifest));
-    let mut left = false;
+    let mut left = auth_list_deferred;
     let mut included = 0usize;
     let mut unkept_lookups = 0u32;
     let vcpu_start = runtime.vcpu_ms();
@@ -1321,6 +1401,10 @@ fn collect(
                     .is_some_and(|key| kept.bodies.contains_key(&key)),
                 _ => false,
             };
+            let auth_prefetched = matches!(
+                &source,
+                SourceId::Auth(key) if prefetched_auth.as_ref().is_some_and(|(k, _)| k == key)
+            );
             let fits = match &source {
                 SourceId::Bucket(_) => {
                     in_kept
@@ -1333,7 +1417,7 @@ fn collect(
                     deletes < MAX_OUTBOX_BATCH && spare(groups.len(), deletes, has_svc) >= 2
                 }
                 SourceId::Svc(..) => spare(groups.len(), deletes, has_svc) >= 1,
-                SourceId::Auth(_) => spare(groups.len(), deletes, has_svc) >= 2,
+                SourceId::Auth(_) => auth_prefetched || spare(groups.len(), deletes, has_svc) >= 2,
             };
             let mut take = fits;
             let mut source_rows = Vec::new();
@@ -1341,14 +1425,25 @@ fn collect(
                 if matches!(source, SourceId::Bucket(_)) && !in_kept {
                     unkept_lookups += 1;
                 }
-                source_rows = read_source_with(
-                    runtime,
-                    sid,
-                    &source,
-                    kept,
-                    svc.as_ref(),
-                    manifest.svc_virtual_base,
-                )?;
+                source_rows = match (&source, &prefetched_auth) {
+                    (SourceId::Auth(key), Some((prefetched_key, record)))
+                        if key == prefetched_key =>
+                    {
+                        auth_seq(key)
+                            .map(|seq| {
+                                vec![(LogKind::AdminAudit, auth_audit_row(sid, seq, &record.value))]
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => read_source_with(
+                        runtime,
+                        sid,
+                        &source,
+                        kept,
+                        svc.as_ref(),
+                        manifest.svc_virtual_base,
+                    )?,
+                };
                 let mut next = groups.clone();
                 next.extend(group_count(&source_rows));
                 let extra = usize::from(matches!(source, SourceId::Outbox(_)));
@@ -1659,8 +1754,8 @@ fn gc<R: Runtime>(
     } else {
         0
     };
-    // The GC manifest read and write and the lease release stay available.
-    let tail = 3 + reserve;
+    // GC manifest read/write headroom plus the caller's reserve (and separate lease release on resume).
+    let tail = if lease.separate_key { 3 } else { 2 } + reserve;
     while manifest.gc_next < manifest.outbox_keys.len() {
         if !lease.can_mutate(started) || runtime.admin_remaining_calls() < 1 + trim + tail {
             break;
@@ -1678,10 +1773,20 @@ fn gc<R: Runtime>(
     if done && lease.can_mutate(started) {
         manifest.gc_done = true;
         runtime.kv_delete(&manifest_key(sid))?;
+        if !lease.separate_key {
+            lease.mark_released();
+        }
         Ok(true)
     } else {
         if progressed && lease.can_mutate(started) {
+            if !lease.separate_key {
+                manifest.lease_owner = None;
+                manifest.lease_expires_at = 0;
+            }
             save_manifest(runtime, sid, manifest)?;
+            if !lease.separate_key {
+                lease.mark_released();
+            }
         }
         Ok(false)
     }
@@ -1842,22 +1947,14 @@ fn audit_key_gc_leased<R: Runtime>(
     Ok(deleted)
 }
 
-/// True when at least one fully archived hour in `cursor.purge_due` is ready for Core Cache surrogate-key purge.
-fn purge_pending(cursor: &Cursor) -> bool {
-    cursor
-        .purge_due
-        .iter()
-        .any(|(_, hour, _)| hour * 60 + 59 <= cursor.cache_min)
-}
-
-fn purge_ready(runtime: &impl Runtime, cursor: &mut Cursor) -> u32 {
+fn purge_ready_up_to(runtime: &impl Runtime, cursor: &mut Cursor, max_cache_min: u64) -> u32 {
     let mut purged = 0;
     let mut failed = false;
     let mut remaining = Vec::new();
     let mut max_hour = cursor.purged_hour;
     for entry in std::mem::take(&mut cursor.purge_due) {
         let (kind, hour, bucket_sid) = &entry;
-        let ready = hour * 60 + 59 <= cursor.cache_min;
+        let ready = hour * 60 + 59 <= max_cache_min;
         if !ready || failed {
             remaining.push(entry);
             continue;
@@ -1884,32 +1981,6 @@ fn purge_ready(runtime: &impl Runtime, cursor: &mut Cursor) -> u32 {
         cursor.purged_hour = max_hour;
     }
     purged
-}
-
-fn purge_after_commit(
-    runtime: &impl Runtime,
-    sid: &str,
-    committed: &Cursor,
-    reserve: u32,
-) -> Result<u32, String> {
-    // The committed cursor is what the lease holder just wrote, so it says whether a read is
-    // worth spending; the read, the CAS and the lease release must fit.
-    if !purge_pending(committed) || runtime.admin_remaining_calls() < PURGE_CALLS + 1 + reserve {
-        return Ok(0);
-    }
-    let record = runtime.admin_get(&cursor_key(sid))?;
-    let Some(record) = record else { return Ok(0) };
-    let mut cursor: Cursor = Deserialize::deserialize(&record.value).unwrap_or_default();
-    let before = cursor.clone();
-    let purged = purge_ready(runtime, &mut cursor);
-    if cursor != before {
-        runtime.admin_cas(
-            &cursor_key(sid),
-            Some(&record.generation),
-            &to_value(&cursor),
-        )?;
-    }
-    Ok(purged)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1948,9 +2019,6 @@ fn finish_committed<R: Runtime>(
             Some(started),
             prelisted_audit_keys,
         )?;
-        if lease.can_mutate(started) {
-            report.purged += purge_after_commit(runtime, sid, &manifest.next_cursor, reserve)?;
-        }
         report.status = FlushStatus::Committed;
         report.behind = manifest.next_cursor.behind;
     } else {
@@ -2017,7 +2085,7 @@ pub fn log_flush_reserving(
         Ok((record, cursor))
     };
     let (mut cursor_record, mut cursor) = load_cursor()?;
-    let manifest_record = runtime.admin_get(&manifest_key(sid))?;
+    let mut manifest_record = runtime.admin_get(&manifest_key(sid))?;
     let mut manifest: Manifest = parse(&manifest_record);
     // `run_txn` does not write the commit mark separately: a cursor carrying the txn id is it.
     if !manifest.txn_id.is_empty()
@@ -2029,7 +2097,13 @@ pub fn log_flush_reserving(
     }
     let mut skip = BTreeSet::new();
 
-    if manifest_record.is_some() && (!manifest.committed || !manifest.gc_done) {
+    if manifest_record.is_some()
+        && (!manifest.committed || !manifest.gc_done || manifest.is_lease_held(now))
+    {
+        if manifest.is_lease_held(now) {
+            report.status = FlushStatus::Busy;
+            return Ok(report);
+        }
         if runtime.admin_remaining_calls() < 5 {
             report.status = FlushStatus::Deferred;
             return Ok(report);
@@ -2061,6 +2135,7 @@ pub fn log_flush_reserving(
 
         match live_manifest_record {
             None => {
+                manifest_record = None;
                 lease.release();
                 if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
                     return Ok(report);
@@ -2068,10 +2143,12 @@ pub fn log_flush_reserving(
                 report.status = FlushStatus::NotDue;
             }
             Some(live_rec) => {
-                let mut live_manifest: Manifest = parse(&Some(live_rec));
-                if live_manifest.txn_id != pre_lease_txn_id {
-                    // A newer manifest superseded `pre_lease_txn_id` before we acquired the lease:
-                    // never delete pre-lease outputs or the newer active manifest.
+                let mut live_manifest: Manifest = parse(&Some(live_rec.clone()));
+                if live_manifest.txn_id != pre_lease_txn_id
+                    || live_manifest.is_lease_held(runtime.now())
+                {
+                    // A newer manifest superseded `pre_lease_txn_id` (or holds an active lease)
+                    // before we acquired the lease: never delete its outputs or manifest.
                     report.status = FlushStatus::Busy;
                     lease.release();
                     return Ok(report);
@@ -2157,6 +2234,7 @@ pub fn log_flush_reserving(
                             lease.release();
                             return Err(error);
                         }
+                        manifest_record = None;
                         lease.release();
                         if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4
                         {
@@ -2215,13 +2293,15 @@ pub fn log_flush_reserving(
                     if report.status == FlushStatus::GcPending {
                         return Ok(report);
                     }
+                    manifest_record = None;
                     if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
                         return Ok(report);
                     }
                     report.status = FlushStatus::NotDue;
-                    // The GC step may have advanced the cursor (purges), so its generation is stale.
+                    // Refresh cursor generation after GC finishes.
                     (cursor_record, cursor) = load_cursor()?;
                 } else {
+                    manifest_record = Some(live_rec);
                     lease.release();
                 }
             }
@@ -2288,7 +2368,8 @@ pub fn log_flush_reserving(
     report.oldest_pending_s = due.oldest_s;
     report.outbox_depth = outbox_page.len() as u64;
     if !due.due {
-        let purged = purge_ready(runtime, &mut cursor);
+        let max_cache_min = cursor.cache_min;
+        let purged = purge_ready_up_to(runtime, &mut cursor, max_cache_min);
         report.purged = purged;
         let stored: Cursor = parse(&cursor_record);
         let mut without_scan = cursor.clone();
@@ -2304,8 +2385,10 @@ pub fn log_flush_reserving(
             if let Some(lease) = acquire_lease(runtime, None)? {
                 let written = match runtime.admin_get(&manifest_key(sid)) {
                     Ok(record) => {
-                        let open =
-                            record.is_some_and(|rec| !parse::<Manifest>(&Some(rec)).committed);
+                        let open = record.is_some_and(|rec| {
+                            let m: Manifest = parse(&Some(rec));
+                            !m.committed || m.is_lease_held(runtime.now())
+                        });
                         if open {
                             Ok(false)
                         } else {
@@ -2343,7 +2426,63 @@ pub fn log_flush_reserving(
         report.status = FlushStatus::Deferred;
         return Ok(report);
     }
-    let Some(lease) = acquire_lease(runtime, None)? else {
+    let Collected {
+        mut manifest,
+        rows,
+        left,
+        audit_keys,
+    } = collect(
+        runtime,
+        sid,
+        &cursor,
+        generation.clone(),
+        &skip,
+        reserve,
+        &mut kept,
+        listed,
+        now,
+    )?;
+    drop(kept);
+    report.outbox_depth = manifest.notes.outbox_depth;
+    manifest.txn_id = txn_id(sid, &manifest);
+    let mut all_rows = note_rows(sid, &manifest);
+    all_rows.extend(rows);
+    let prepared = PreparedFiles(build_files(
+        target.ops_prefix,
+        manifest.start_min,
+        &manifest.txn_id,
+        manifest.keep_idle,
+        all_rows,
+    ));
+    manifest.outputs = prepared.0.iter().map(|(key, _, _)| key.clone()).collect();
+    manifest.next_cursor = build_next_cursor(&cursor, &manifest, now);
+    manifest.next_cursor.behind = left;
+    // Purge only hours already past the previously committed `cache_min` so this single cursor
+    // CAS clears them with zero extra KV round-trips and never purges uncommitted data.
+    report.purged = purge_ready_up_to(runtime, &mut manifest.next_cursor, cursor.cache_min);
+    let committed_scan_min = manifest.next_cursor.scan_min;
+    if over_wall_time(runtime, started) {
+        report.status = FlushStatus::Stopped;
+        return Ok(report);
+    }
+    let lease_now = runtime.now();
+    let expires_at = lease_now.saturating_add(LEASE_SECONDS);
+    let owner = runtime
+        .random()
+        .map(hex::encode)
+        .unwrap_or_else(|_| format!("{lease_now}-{}", manifest.txn_id));
+    manifest.lease_owner = Some(owner.clone());
+    manifest.lease_expires_at = expires_at;
+    // Create-only CAS on `logs:flush_txn:{sid}` atomically claims the fresh-flush lease and
+    // persists the immutable manifest without a separate `logs:flush_lease` key.
+    let claimed = runtime.admin_cas(
+        &manifest_key(sid),
+        manifest_record
+            .as_ref()
+            .map(|record| record.generation.as_str()),
+        &to_value(&manifest),
+    )?;
+    if !claimed {
         report.status = FlushStatus::Busy;
         report.next_due_at = Some(if cursor.scan_min < closed_end {
             now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
@@ -2353,65 +2492,9 @@ pub fn log_flush_reserving(
                 .min(now.saturating_add(max_scan_sleep_s))
         });
         return Ok(report);
-    };
-    let mut committed_scan_min = cursor.scan_min;
+    }
+    let lease = Lease::manifest(runtime, expires_at, owner);
     let outcome = (|| {
-        let current = runtime.admin_get(&cursor_key(sid))?;
-        let unchanged = current.as_ref().map(|r| r.generation.as_str()) == generation.as_deref();
-        let existing = runtime.admin_get(&manifest_key(sid))?;
-        let open = existing.as_ref().is_some_and(|record| {
-            let m: Manifest = parse(&Some(record.clone()));
-            !m.committed || !m.gc_done
-        });
-        if !unchanged || open {
-            report.status = FlushStatus::Busy;
-            return Ok(());
-        }
-        let Collected {
-            mut manifest,
-            rows,
-            left,
-            audit_keys,
-        } = collect(
-            runtime,
-            sid,
-            &cursor,
-            generation.clone(),
-            &skip,
-            reserve,
-            &mut kept,
-            listed,
-            now,
-        )?;
-        drop(kept);
-        report.outbox_depth = manifest.notes.outbox_depth;
-        manifest.txn_id = txn_id(sid, &manifest);
-        let mut all_rows = note_rows(sid, &manifest);
-        all_rows.extend(rows);
-        let prepared = PreparedFiles(build_files(
-            target.ops_prefix,
-            manifest.start_min,
-            &manifest.txn_id,
-            manifest.keep_idle,
-            all_rows,
-        ));
-        manifest.outputs = prepared.0.iter().map(|(key, _, _)| key.clone()).collect();
-        manifest.next_cursor = build_next_cursor(&cursor, &manifest, now);
-        manifest.next_cursor.behind = left;
-        committed_scan_min = manifest.next_cursor.scan_min;
-        if !lease.is_fresh() {
-            report.status = FlushStatus::Stopped;
-            return Ok(());
-        }
-        // Only the lease holder writes the manifest, so the generation read above still holds.
-        let ok = runtime.admin_cas(
-            &manifest_key(sid),
-            existing.as_ref().map(|record| record.generation.as_str()),
-            &to_value(&manifest),
-        )?;
-        if !ok {
-            return Err("manifest_conflict".to_string());
-        }
         if run_txn_with(
             runtime,
             sid,
@@ -2433,12 +2516,12 @@ pub fn log_flush_reserving(
                 true,
                 &lease,
                 started,
-                Some(audit_keys),
+                audit_keys,
             )?;
         }
         Ok(())
     })();
-    lease.release();
+    lease.release_manifest(sid);
     outcome?;
     if report.status == FlushStatus::Committed && !report.behind {
         report.next_due_at = Some(if committed_scan_min < closed_end {
@@ -2473,8 +2556,11 @@ fn clear_cache_leased(
 ) -> Result<(), ClearError> {
     let failed = |error: String| ClearError::Failed(error);
     let manifest_record = runtime.admin_get(&manifest_key(sid)).map_err(failed)?;
-    if manifest_record.is_some() && !parse::<Manifest>(&manifest_record).committed {
-        return Err(ClearError::Busy);
+    if manifest_record.is_some() {
+        let m: Manifest = parse(&manifest_record);
+        if !m.committed || m.is_lease_held(runtime.now()) {
+            return Err(ClearError::Busy);
+        }
     }
     let record = runtime.admin_get(&cursor_key(sid)).map_err(failed)?;
     let mut cursor: Cursor = parse(&record);
