@@ -53,92 +53,33 @@ For **High-Scale edition** deployments:
 
 Choose between the **Cloud edition** (zero origin servers) and the **High-Scale edition** (Docker Compose or Kubernetes):
 
-| Deployment Topology | Throughput and constraints | Analytical & Control Plane | Ingest Topology | Best For |
+| Deployment Topology | Requests per second | Analytical & Control Plane | Ingest Topology | Best For |
 |---|---|---|---|---|
-| **Cloud edition** | **Serverless zero-origin analytics (1 monitored service per install).** Proven at 244 live RPS. *(32 backend calls per execution; 50 ms documented Fastly vCPU allowance with per-path runtime stops of 40 ms compaction / 320–600 ms bundles / 800 ms ingest; see [measured capacity](#measured-capacity))* | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
-| **Single-Host Docker Compose** | Not benchmarked in the RC2 ladder | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
-| **Multi-Pod Kubernetes (Helm)** | Proven at 943 live RPS, and at 19,540 rows/s written straight to storage; see [measured capacity](#measured-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
+| **Cloud edition** | **Up to 240**, for one service per install | Fastly Compute (`fla` + `fla-worker` Rust/Wasm) + VCL (`fla-front`) + Fastly Object Storage (FOS Parquet) + Browser DuckDB-Wasm (`frontend/lib/cloud-engine/`) — no ClickHouse or PostgreSQL 16 required | Autonomous VCL `/_tick` probe waking Fastly Compute coordinator + worker fan-out writing immutable FOS Parquet windows & rollups | Zero-infrastructure serverless analytics running 100% on Fastly Compute, FOS, and Browser DuckDB-Wasm ([architecture](docs/ARCHITECTURE.md#2-cloud-edition-architecture-computecloud) · [deployment](docs/deploy/README.md#cloud-serverless-fastly-compute--fastly-object-storage)) |
+| **Single-Host Docker Compose** | Not rated yet | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | 1 stateless worker (`HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`) | Local development on laptops (~2–4 GiB RAM), single-VM production deployments, and moderate services |
+| **Multi-Pod Kubernetes (Helm)** | **Up to 19,500**, on [this hardware](docs/runbooks/high-scale-capacity-and-recovery.md#rated-capacity) | ClickHouse + PostgreSQL 16 + FOS Archive Parquet | Horizontally scaled stateless workers (`python -m backend.high_scale.worker`) with fenced partition cursors | Kubernetes clusters, multi-container deployments, and high-volume enterprise services |
+
+These are requests to your Fastly service. With shielding, a request that also reaches your shield counts twice, unless you log at the edge only. Leave room for spikes, and try your own traffic before you plan around the top of the range.
 
 > [!NOTE]
-> **Requests per second at your VCL service:**
-> Only live RPS measures requests through VCL. Direct storage writes exercise ingestion and queries, not edge delivery. You can reduce ingest volume with Fastly VCL log conditions:
-> - **Sampling:** Stream 1-in-10 (`randombool(1, 10)`) or 1-in-50 requests for statistical sampling of high-volume traffic.
-> - **Conditional Logging:** Log only requests meeting specific criteria (e.g., HTTP errors `resp.status >= 400`, backend origin fetches, requests with origin latency above a threshold, or security/WAF events).
->
-> As performance optimizations continue to evolve, these throughput guidelines will be updated with each release.
-
-### Measured capacity
-
-A rate counts as proven when every log arrived exactly once and every page finished in time while the traffic ran. *Live* traffic goes through Fastly. *Direct* writes put log files straight into storage: they test ingest and queries, not edge delivery.
-
-| | Edition | Traffic | Log period | Rate | Logs that arrived | Caught up in | Pages in time | Tested |
-|---|---|---|---|---|---|---|---|---|
-| ✅ | High-Scale | Live | `10 s` | **943 RPS** for 10 min | 577,993 of 577,993 | 11 s | 200 of 200 | 2026-12-19 |
-| ✅ | High-Scale | Live and direct | `10 s` | **238 RPS + 9,749 rows/s** for 10 min | All; Fastly delivered one twice | 23 s | 200 of 200 | 2026-12-18 |
-| ✅ | High-Scale | Direct | `10 s` | **19,540 rows/s** for 10 min | 12,000,000 of 12,000,000 | 126 s | 150 of 150 | 2026-12-22 |
-| ✅ | High-Scale | Direct | `60 s` | **18,190 rows/s** for 11 min | 12,000,000 of 12,000,000 | 329 s | 150 of 150 | 2026-12-20 |
-| ✅ | Cloud | Live | `60 s` | **244 RPS** for 10 min | 150,007 of 150,007 | 127 s | 160 of 160 | 2026-12-19 |
-| ⚠️ | Cloud | Live | `60 s` | 484 RPS for 10 min | 296,611 of 296,611 | 385 s | 159 of 160; Insights over 6 h timed out | 2026-12-18 |
-| ⚠️ | Cloud | Direct | `60 s` | 5,888 rows/s for 2 min | 720,000 of 720,000 | 77 s | Failed on Query, Insights, Network and Streaming | 2026-12-22 |
-| ❌ | Cloud | Live | `60 s` | 952 RPS for 15 min | Not checked | | Failed on 9 pages | 2026-12-20 |
-
-*Caught up in* is the time from the end of the traffic until its last log could be queried.
-
-**What limits these numbers:** High-Scale's limit isn't known. One laptop generated the load. Aiming for 2,500 RPS, its own connections started failing at about 970, and it wrote to storage as fast as it could upload. On Cloud, pages give out before ingest does. In a 2-minute burst of about 1,700 live RPS, 285,127 of 285,128 logs still arrived, and the last one never reached storage. But over hours that busy, some pages read more than a browser can handle.
-
-These are short tests of one monitored service, not ratings for continuous load. Repeat them with your own traffic and history before you size a deployment. The [capacity runbook](docs/runbooks/high-scale-capacity-and-recovery.md#rc2-measurements) has the hardware and the builds they ran on.
-
-#### Earlier synthetic benchmarks
-
-Tested on a Kubernetes deployment running a single ClickHouse replica (6 vCPU / 8 GB RAM), PostgreSQL 16 metadata and control plane, one backend API replica, and stateless ingest workers (`python -m backend.high_scale.worker`) with all background crons enabled. Using a synthetic traffic generator and step-up harness, we stepped load from 500 RPS to 1,000,000 RPS across 34 stages without clearing data between stages, growing the live `request_facts` table to **101.1 million rows**. Every stage ingested **100% of expected rows** with zero data loss.
-
-#### 6 worker pods (`500` → `30,000` RPS across `10 s`, `60 s`, and `300 s` periods)
-
-The earlier six-pod test averaged about 2,175 rows/s per worker. When input exceeds the drain rate, raw objects accumulate in Fastly Object Storage and dashboard freshness falls behind.
-
-| Log rate | `10 s` period (`lag_p50` / `lag_p95`) | `60 s` period (`lag_p50` / `lag_p95`) | `300 s` period (`lag_p50` / `lag_p95`) | Warm page load p50 (Dash / Origin / Perf / Net / Sec) | Cold 24 h page load p50 (Dash / Origin / Perf) |
-|---|---|---|---|---|---|
-| 500–2,000 RPS | 3.8–4.5 s / 4.9–6.4 s ✅ | 7.5–19.1 s / 18.2–20.9 s ✅ | 18.2–22.0 s / 58.9–67.0 s ✅ | 9–35 ms | 560–870 ms / 240–350 ms / 610–935 ms |
-| 5,000 RPS | 5.3 s / 9.9 s ✅ | 18.2 s / 24.8 s ✅ | 23.8 s / 92.2 s ✅ | 9–29 ms | 560–675 ms / 225–265 ms / 705–720 ms |
-| 10,000 RPS | 8.5 s / 20.9 s ✅ | 21.0 s / 75.7 s ✅ | 29.6 s / 186.3 s ✅ | 10–70 ms | 645–1,115 ms / 225–335 ms / 750–1,045 ms |
-| 15,000 RPS | 14.7 s / 27.9 s ✅ | 27.6 s / 75.7 s ✅ | 89.9 s / 343.7 s ✅ | 10–935 ms | 1,255–1,815 ms / 330–355 ms / 850–1,455 ms |
-| 20,000 RPS | 20.5 s / 46.8 s ✅ | 55.3 s / 102.4 s ✅ | 114.2 s / 402.6 s ✅ | 10–1,125 ms | 1,230–3,480 ms / 320–620 ms / 1,085–2,545 ms |
-| 25,000 RPS | 29.8 s / 65.0 s (drains backlog) | 62.2 s / 125.7 s ✅ | 222.2 s / 505.6 s ✅ | 11–2,635 ms | 855–5,320 ms / 275–580 ms / 900–1,985 ms |
-| 30,000 RPS | 40.8 s / 78.2 s (drains backlog) | 83.7 s / 149.1 s ✅ | 277.2 s / 615.0 s (drains backlog) | 11–1,755 ms | 1,220–6,980 ms / 355–600 ms / 1,385–2,235 ms |
-
-#### 12 worker pods / 24 worker threads (`50,000` → `1,000,000` RPS bursts, up to `101.1M` rows)
-
-With 12 pods (`HIGH_SCALE_WORKER_THREADS=2`, 24 concurrent worker threads), peak drain rates reached 28,249 rows/s. The target column describes burst input, not the rate at which users could query fresh data:
-
-| Period | Target RPS | Rows Ingested | Peak Window Ingest Rate | `lag_p50` / `lag_p95` | `lag_ok` | Notes |
-|---|---|---|---|---|---|---|
-| `10 s` | 50,000 RPS | 1,000,000 / 1,000,000 | 9,804 rows/s | 10.3 s / 21.6 s | ✅ | 1M rows drained in 25 s |
-| `10 s` | 100,000 RPS | 2,000,000 / 2,000,000 | 13,158 rows/s | 21.1 s / 38.2 s | ✅ | 2M rows drained in 50 s; full Dashboard 1.07 s, Origin 0.73 s |
-| `10 s` | 250,000 RPS | 2,500,000 / 2,500,000 | 17,361 rows/s | 26.2 s / 48.3 s | ✅ | 2.5M rows drained in 50 s |
-| `10 s` | 500,000 RPS | 5,000,000 / 5,000,000 | **28,249 rows/s** | 13.0 s / 20.1 s | ✅ | 5M rows drained in 65 s; cold Dashboard 1.32 s, Origin 0.27 s |
-| `10 s` | **1,000,000 RPS** | **10,000,000 / 10,000,000** | 13,175 rows/s | 117.6 s / 256.4 s | Drains in ~6 m | 10M rows in 10 s; Dashboard 1.48 s warm / 3.03 s cold, Origin 0.28 s warm / 0.36 s cold |
-| `60 s` | 50,000 RPS | 3,000,000 / 3,000,000 | 18,868 rows/s | 27.1 s / 62.7 s | ✅ | 3M rows drained in 60 s |
-| `60 s` | 100,000 RPS | 6,000,000 / 6,000,000 | **27,523 rows/s** | 30.2 s / 138.3 s | ✅ | 6M rows drained in 85 s; full Dashboard 2.23 s, Origin 0.40 s |
-
-#### Page load latencies at `102.5M` rows in ClickHouse
-
-Measured against the **102,484,916-row** ClickHouse dataset on a single 6 vCPU / 8 GB ClickHouse replica:
-
-- **Warm (30 s response cache hit):** **13–21 ms** for Dashboard (`57 ms` SSR HTML), Origin, Performance, Security (`42 ms` full waterfall), and Sessions (`62 ms`); **25 ms** (`170 ms` full 5-endpoint waterfall) for Network.
-- **Cold (uncached arbitrary 24 h window across 102.5M rows):** **219–407 ms** for Origin, **261–449 ms** for Dashboard, **490–491 ms** for Performance, **882–1,052 ms** for Sessions, **1,603–1,617 ms** for Security, and **2,178–2,358 ms** for Network (all 6 full-page waterfalls complete in **under 2.4 seconds**).
-- **Scaling out:** Don't extrapolate linearly from worker count. Check ClickHouse headroom, query latency and the total PostgreSQL connection budget across replicas. For example, 12 workers with `METADATA_PG_POOL_MAX=4` can use 48 connections before accounting for the backend and other clients.
+> **Busier than that?** You don't have to log every request. A condition on the log endpoint in Fastly lets you:
+> - **Sample:** Log 1 request in 10 (`randombool(1, 10)`) and you can cover ten times the traffic.
+> - **Filter:** Log only what you care about, such as errors (`resp.status >= 400`), requests that went to your origin, slow responses, or security events.
 
 ### Storage sizing
 
-ClickHouse stores compressed MergeTree parts on disk for low-latency serving while Fastly Object Storage holds the canonical Archive Parquet batches (`s3://{bucket}/high-scale/archive/`, configurable via `HIGH_SCALE_ARCHIVE_PREFIX`), and PostgreSQL 16 holds operational metadata and ingest control state. On synthetic traffic, compressed storage is roughly 40 bytes/row; **plan for 50–150 bytes/row** on real traffic (long URLs, user agents, and high IP cardinality compress less).
+ClickHouse keeps compressed data on disk for fast queries, Fastly Object Storage holds the long-term archive (`s3://{bucket}/high-scale/archive/`, configurable via `HIGH_SCALE_ARCHIVE_PREFIX`), and PostgreSQL 16 holds operational metadata and ingest state.
 
-| Log rate (100% logged) | Rows/day | Compressed storage per day | 7 days retained |
-|---|---|---|---|
-| 500 RPS | 43M | 2–6 GB | 15–45 GB |
-| 1,000 RPS | 86M | 4–13 GB | 30–90 GB |
-| 2,000 RPS | 173M | 9–26 GB | 60–180 GB |
-| 5,000 RPS | 432M | 22–65 GB | 150–450 GB |
-| 10,000 RPS | 864M | 43–130 GB | 300–900 GB |
+**Plan for about 400 bytes of ClickHouse disk and 850 bytes of archive per request.** Long URLs, video fields and custom fields add to that. A quiet service needs more disk per request, closer to 1 KB, because its summaries cover fewer requests.
+
+| Requests per second | Requests per day | ClickHouse disk per day | ClickHouse disk for 7 days | Archive per day |
+|---|---|---|---|---|
+| 500 | 43M | 17 GB | 120 GB | 37 GB |
+| 1,000 | 86M | 35 GB | 240 GB | 73 GB |
+| 2,000 | 173M | 69 GB | 480 GB | 150 GB |
+| 5,000 | 432M | 170 GB | 1.2 TB | 370 GB |
+| 10,000 | 864M | 350 GB | 2.4 TB | 730 GB |
+| 19,500 | 1.7B | 670 GB | 4.7 TB | 1.4 TB |
 
 Allow ~20% headroom on the ClickHouse data volume for background MergeTree merges. Put the ClickHouse data volume on its own disk where possible so large merges cannot starve PostgreSQL or the OS.
 

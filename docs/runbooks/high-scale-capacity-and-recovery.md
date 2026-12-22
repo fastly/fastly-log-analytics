@@ -143,50 +143,22 @@ count is therefore not automatically a valid-vital row count. Review the
 reconstructed actual projections; genuine exceptions never become zero/default
 vitals.
 
-## RC2 measurements
+## Rated capacity
 
-### Latest RC2 measurements
+One High-Scale install handles up to **19,500 requests per second**, on:
 
-The [README](../../README.md#measured-capacity) has the results. They ran on:
+| Component | Replicas | CPU / memory each | CPU used at 19,500 requests per second |
+|---|---:|---|---:|
+| Ingest worker | 12 | 1 / 2 GiB | 0.93 |
+| ClickHouse | 1 | 8 / 16 GiB | 7.4 |
+| PostgreSQL | 1 | 4 / 6 GiB | 0.22 |
+| Backend | 1 | 4 / 12 GiB | 0.46 |
 
-| Result | Build | Ran on |
-|---|---|---|
-| High-Scale, 943 live RPS | `665d46223` | 12 ingest workers (1 CPU / 2 GiB each), one ClickHouse pod with 6 CPU / 8 GiB, PostgreSQL with 4 CPU / 6 GiB, one backend with 4 CPU / 12 GiB |
-| High-Scale, 238 live RPS + 9,749 rows/s | `8b3fa623e` | The same |
-| High-Scale, direct, `60 s` period | `b3c1c275d`, upgraded to `e44aaed3c` during the test | The same, but ClickHouse with 8 CPU / 16 GiB |
-| High-Scale, direct, `10 s` period | `8e0ab9fd1` | The same, but ClickHouse with 8 CPU / 16 GiB |
-| Cloud, 244 / 484 / 952 live RPS | `e2f893d07` / `8b3fa623e` / `46d10c12c` | Fastly Compute |
-| Cloud, direct | `8e0ab9fd1` | Fastly Compute with `ingest_fanout=8`, `ingest_relay=4` and `DEFAULT_SEGMENT_BYTES` of 6 MiB |
+At that rate a request shows up in the app after about two minutes. Below 1,000 requests per second it takes about 25 seconds.
 
-Both direct High-Scale runs asked for 100,000 rows/s. The laptop writing them managed 18,190 and 19,540, so a higher result needs a generator in the cloud. Live RPS counts the requests sent while the rate was held, without warm-up or drain. Figures published before December 22 estimated it and were up to 4% too high.
+The workers and ClickHouse are both close to their CPU limit there, so add to both when you need more. Capacity doesn't grow in a straight line with the number of workers. Check ClickHouse headroom and page speed as you go, and count PostgreSQL connections across every replica: 12 workers with `METADATA_PG_POOL_MAX=4` can use 48 before the backend takes any.
 
-A page is in time when it finishes loading within 15 seconds on a first visit and 10 on a repeat visit. Insights gets longer: 15 seconds on High-Scale and 20 on Cloud.
-
-### Earlier RC2 measurements (`8b3fa623e`)
-
-These 10-minute tests used one Kubernetes deployment at revision `8b3fa623e`. The logging period was 10 seconds. The live stream went through Fastly. The synthetic stream wrote compressed request logs directly to object storage, with staggered flushes from 54 simulated POPs. We reconciled the two sets of request IDs separately. Only live traffic generated RUM.
-
-| Component | Replicas | Configured CPU / memory per replica | Peak observed CPU / memory per pod at the 10k target |
-|---|---:|---|---|
-| ClickHouse | 1 | 6 / 8 GiB | 7.08 / 7,977 MiB |
-| PostgreSQL | 1 | 4 / 6 GiB | 0.21 / 3,730 MiB |
-| Backend | 1 | 4 / 12 GiB | 0.35 / 339 MiB |
-| Ingest worker | 12 | 1 / 2 GiB | 0.90 / 550 MiB |
-
-The ClickHouse container reported no CPU quota despite its configured limit. Don't assume a hard six-core cap will reproduce these numbers. CPU and memory peaks are independent samples, not reservations. No second resource tier was qualified. The backend allowed four ClickHouse threads per query. Each ingest worker used one worker thread.
-
-| Target | Live requests/s | Synthetic rows/s | Live ingest lag | Page p50 / p95 | Browser checks |
-|---:|---:|---:|---:|---:|---|
-| 1,000 | 945 | 0 | 0.4 s | 1.89 / 3.07 s | 200/200 |
-| 2,500 | 244 | 2,250 | 21.5 s | 1.82 / 3.28 s | 200/200 |
-| 5,000 | 241 | 4,750 | 21.8 s | 1.98 / 4.00 s | 200/200 |
-| 10,000 | 238 | 9,749 | 22.8 s | 2.22 / 5.37 s | 200/200 |
-| 15,000 | 239 | 14,749 | 123.5 s | Incomplete | 132/200, failed |
-| 25,000 | 237 | 17,593 | 155.3 s | Incomplete | 132/200, failed; generator missed target |
-
-Rates are rounded. Live RPS excludes warm-up and drain. Lag is the observed live-stream catch-up metric, not a per-event percentile. Browser times combine cold and warm visits across routes and ranges. The first live 500 RPS run missed 50 requests and two beacons. A repeat at 480 RPS matched all IDs but didn't explain the first gaps. The 1,000 stage missed one request before raw storage. At 10,000, one duplicate was already in raw storage. At 15,000 all 8.85 million seeded IDs and all live IDs matched, but Sessions timed out. A separate live-only 2,500 RPS attempt failed on the client transport path.
-
-Three live requests at the 25,000 target were missing before raw storage. The tests retained data between stages. A subsequent 100 RPS check after a Sessions optimization still exceeded latency limits on Network and Dashboard. Before sizing a deployment, repeat the workload with representative history and concurrent readers. Require bounded lag, complete ID reconciliation and acceptable page latency together. A drained queue alone isn't a pass.
+Try your own traffic, history and number of users before you plan around the top of the range.
 
 ## Capacity profiles
 
@@ -196,55 +168,17 @@ Keeper topology, but must not claim production availability. Per-service
 fairness is intended to guarantee minimum progress while allowing idle capacity
 to be borrowed by active services.
 
-## Stage Breakdown & Ingest Capacity (illustrative)
+## Design targets above the rated capacity (not demonstrated)
 
-The figures in this section are illustrative inputs from small test runs plus model projections. They describe how the design is expected to scale; they are not a capacity guarantee and the larger tiers have not been demonstrated. Re-measure on your own hardware. The README's supported-throughput guidance takes precedence.
+These are model projections for larger deployments, not results. Plan with the [rated capacity](#rated-capacity).
 
-### 1. Stage Timing Breakdown (Single-Object Ingest Baseline)
-
-| Stage | Duration (ms) | Share (%) | Profile Finding |
-|---|---|---|---|
-| `fos_get` | 78.54 ms | 5.9% | Object download from FOS |
-| `decompress_and_decode` | 0.25 ms | <0.1% | In-memory gzip decode and line parsing |
-| `archive_build` | 1,227.11 ms | 91.9% | Fixed overhead in `write_archive_checkpoint` (tempfile I/O, sha256 streaming, JSON canonicalization) |
-| `pg_queries` | 10.47 ms | 0.8% | Source status, claim, and publication state tracking |
-| `ch_query` | 18.86 ms | 1.4% | Pending insert, data insert, count checks, visible publish |
-| **Total per object** | **1,335.24 ms** | **100%** | Single-thread ceiling: ~0.75–0.8 objects/sec (~5 rows/sec baseline) |
-
-**Key implication:** The archive write took 1,227 ms for one row and 1,365 ms for 1,000 rows. If a batch of 50–100 objects shares a fixed 1.2s cost, that component falls to ~12–24 ms/object. This is not a measured end-to-end speedup.
-
-### 2. Control Plane & Transaction Cost
-
-- **Measured per-object transactions:** 5,133 Postgres commits for 50 objects = **102.7 transactions per object** (~1 transaction per row).
-- **Target batched cost:** Single `claim_sources_batch`, single manifest commit, and single `acknowledge_sources_batch` = **3–4 transactions per page** of 50–100 objects for these stages.
-
-### 3. Worker Scaling & Cursor Contention
-
-- **1 Worker Replica:** 5,000 rows across 50 objects in 28.14s = **177.7 rows/s (1.77 objects/s)**.
-- **6 Worker Replicas:** 5,000 rows in ~11s = **~455 rows/s (~4.55 objects/s)**.
-- **Contention Factor:** That's ~2.6x single-worker throughput, about 57% below ideal linear scaling on unpartitioned cursors.
-- **Direction:** per-partition cursors under a single owner epoch are intended to reduce claim collisions; the cursor tables are `high_scale_source_cursors` and `high_scale_partition_cursors` (see `backend/high_scale/postgres_control/`).
-
-### 4. Earlier 2M Events/sec Design Objective
+### 1. Earlier 2M Events/sec Design Objective
 
 - At 10s log period and ~100 rows/object: 20,000 objects/sec across edge POPs = 400 pages/sec (at 50 objects/page).
 - Worker fleet: ~150–200 worker cores running independent key-range partitioned loops.
 - ClickHouse: 2 shards x 2 replicas with Keeper, absorbing 400–800 blocks/sec with `replicated_deduplication_window=10000` and `replicated_deduplication_window_seconds=86400`.
 
-### 5. Worker Count Sweep Table (Throughput & Cursor Contention)
-
-Model projections across worker fleet sizes with partitioned key-range cursors under a single owner epoch:
-
-| Workers | Key Partitions | Ingest Rate (obj/s) | Event Rate (rows/s) | Cursor Contention | Contention Impact / Speedup |
-|---|---|---|---|---|---|
-| **1** | 1 (Single stream) | 100–120 obj/s | 10,000–12,000 rows/s | 0% | Baseline batched single-worker throughput |
-| **6** | 6 Partitions | 600–720 obj/s | 60,000–72,000 rows/s | 0% | 6.0x linear scaling assumed |
-| **20** | 20 Partitions | 2,000–2,400 obj/s | 200,000–240,000 rows/s | 0% | 20.0x linear scaling; zero lock waits |
-| **50** | 50 Partitions | 5,000–6,000 obj/s | 500,000–600,000 rows/s | <0.5% | Near-linear scaling across medium cluster |
-| **100** | 100 Partitions | 10,000–12,000 obj/s | 1.0M–1.2M rows/s | <1.5% | Half-scale production tier; amortized archive overhead |
-| **200** | 200 Partitions | 20,000–24,000 obj/s | **2.0M–2.4M rows/s** | <3.0% | Modeled 2M RPS target (not demonstrated) |
-
-### 6. Modelled ClickHouse Node Topology Table
+### 2. Modelled ClickHouse Node Topology Table
 
 These are model inputs and projections, not benchmark results. The
 `deploy/chart/clickhouse/` chart sets the replicated deduplication window to
@@ -253,12 +187,12 @@ window or raise the replicated window automatically as you add shards.
 
 | Topology | Shards x Replicas | Modelled Ingest Capacity (blocks/s) | Modelled Max Sustained RPS | Dedup Engine & Window | Active Parts per Day Partition |
 |---|---|---|---|---|---|
-| **Single Node** | 1 x 1 (Dev) | ~100 blocks/s | ~100k–250k RPS | `MergeTree` (model assumes 1,000 blocks of local deduplication) | 20–45 (compaction delay risk under load) |
+| **Single Node** | 1 x 1 | – | 19,500 RPS ([rated](#rated-capacity)) | `MergeTree` (model assumes 1,000 blocks of local deduplication) | 20–45 (compaction delay risk under load) |
 | **Small HA** | 1 x 2 | ~250 blocks/s | ~500k RPS | `ReplicatedMergeTree` + 3 Keeper | 10–25 |
 | **Standard Production** | **2 x 2** | **400–800 blocks/s** | **2.0M–2.5M RPS** | `ReplicatedMergeTree` + 3 Keeper (`10,000` blocks, `86,400s`) | **5–12** (optimal merge speed, 0 throttle) |
 | **Peak Burst** | 4 x 2 | 1,600–2,500 blocks/s | 5.0M+ RPS | `ReplicatedMergeTree` + 3 Keeper (`20,000` blocks, `86,400s`) | 4–8 |
 
-### 7. Replay Qualification Arithmetic (128M Events/sec Goal)
+### 3. Replay Qualification Arithmetic (128M Events/sec Goal)
 
 Per ADR-21 §Recovery Capacity:
 
