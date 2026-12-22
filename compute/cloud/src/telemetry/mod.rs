@@ -337,13 +337,13 @@ pub fn write_log(
     write_log_inner(runtime, buffer, kind, row, None)
 }
 
-pub(crate) fn publish_inventory(
+pub(crate) fn encode_inventory(
     runtime: &impl Runtime,
     sid: &str,
     snapshot_id: &str,
     requested_at: u64,
     rows: &[Value],
-) -> Result<(), String> {
+) -> String {
     let buffer = LogBuffer::new(sid, snapshot_id);
     for mut row in rows.iter().cloned() {
         row["timestamp"] = requested_at.saturating_mul(1000).into();
@@ -359,20 +359,39 @@ pub(crate) fn publish_inventory(
             Some(&id),
         );
     }
-    let ndjson = buffer.inner.into_inner().outbox.join("\n");
-    let bucket = rows
-        .last()
-        .and_then(|row| row["completed_at"].as_u64())
-        .map_or_else(|| runtime.now(), |ms| ms / 1000)
-        / OUTBOX_BUCKET_S;
+    buffer.inner.into_inner().outbox.join("\n")
+}
+
+pub(crate) fn publish_inventory_ndjson(
+    runtime: &impl Runtime,
+    sid: &str,
+    bucket_at_s: u64,
+    ndjson: &str,
+) -> Result<(), String> {
+    let bucket = bucket_at_s / OUTBOX_BUCKET_S;
     // A lost cursor CAS replays these immutable chunks. Address them by content so an
     // existing chunk is success without a GET, even with only one call left per chunk.
-    for chunk in split_ndjson_chunks(&ndjson, OUTBOX_VALUE_CAP) {
+    for chunk in split_ndjson_chunks(ndjson, OUTBOX_VALUE_CAP) {
         let digest = compute_common::crypto::sha256_hex(chunk.as_bytes());
         let key = outbox_key(sid, bucket, Some(&format!("xinventory_{digest}")));
         runtime.admin_cas(&key, None, &json!({ "ndjson": chunk }))?;
     }
     Ok(())
+}
+
+pub(crate) fn publish_inventory(
+    runtime: &impl Runtime,
+    sid: &str,
+    snapshot_id: &str,
+    requested_at: u64,
+    rows: &[Value],
+) -> Result<(), String> {
+    let ndjson = encode_inventory(runtime, sid, snapshot_id, requested_at, rows);
+    let bucket_at_s = rows
+        .last()
+        .and_then(|row| row["completed_at"].as_u64())
+        .map_or_else(|| runtime.now(), |ms| ms / 1000);
+    publish_inventory_ndjson(runtime, sid, bucket_at_s, &ndjson)
 }
 
 /// Whether developer telemetry controls are unlocked in this deployment via `fla_config`
