@@ -295,6 +295,7 @@ def test_sources_without_an_archive_are_kept_and_reported_without_holding_up_the
         control=h.control, controller=DeletionController(raw, h.archive, ledger, ownership=ledger)
     )
 
+    ingested_at = {key: h.source(key).updated_at for key in lost}
     # Pages of two: the first holds only the two that can never be deleted.
     result = sweeper.sweep(service_id=h.sid, limit=2)
 
@@ -307,13 +308,20 @@ def test_sources_without_an_archive_are_kept_and_reported_without_holding_up_the
     monkeypatch.setattr("backend.ingest_status._resolve_ledger_service_ids", lambda: [h.sid])
     assert _read_ingest_ledger_summary()["problem"] == 2
 
+    assert {key: h.source(key).updated_at for key in lost} == ingested_at
+
     assert h.control.deletable_sources(h.sid) == ()
+    later = [h.add_source(f"raw/request/later-{i}.log.gz", _request_body(f"later{i}", 5)).object_key for i in range(2)]
+    assert h.run_page().failed == 0
+    _pass_deletion_grace(h)
     with h.control.transaction() as connection:
         connection.execute(
-            "UPDATE high_scale_source_objects SET updated_at = updated_at - interval '2 hours' WHERE service_id = %s",
+            "UPDATE high_scale_source_objects SET lease_until = lease_until - interval '2 hours' WHERE service_id = %s",
             (h.sid,),
         )
-    assert {s.object_key for s in h.control.deletable_sources(h.sid)} == set(lost)
+    # Due again, but behind the newer ones that can go.
+    assert {s.object_key for s in h.control.deletable_sources(h.sid, limit=2)} == set(later)
+    assert [s.object_key in lost for s in h.control.deletable_sources(h.sid)] == [False, False, True, True]
 
 
 def test_retry_after_a_derived_failure_reuses_the_visible_fact_batch(harness) -> None:

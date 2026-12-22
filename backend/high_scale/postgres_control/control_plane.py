@@ -1880,30 +1880,39 @@ class PostgresControlPlane:
     def deletable_sources(self, service_id: str, *, limit: int = 100) -> tuple[SourceObjectRecord, ...]:
         """List sources whose archive manifest has passed its deletion grace period, oldest first.
 
-        One that could not be deleted (``record_kept_sources``) waits an hour, or the oldest would fill every page.
+        Ones that could not be deleted (``record_kept_sources``) wait an hour and then come after all others, or
+        they would fill every page.
         """
         _require_text(service_id, "service_id")
         if limit <= 0:
             raise ValueError("limit must be positive")
+        rows: list[Any] = []
         with self.transaction(read_only=True) as connection:
-            rows = connection.execute(
-                "SELECT o.* FROM high_scale_source_objects o "
-                "JOIN high_scale_archive_manifests m ON m.manifest_id = o.archive_manifest_id "
-                "WHERE o.service_id = %s AND o.status = 'acknowledged' "
-                "AND m.state IN ('manifest_committed', 'deletion_eligible') "
-                "AND m.deletion_authorization_deadline <= statement_timestamp() "
-                "AND (o.last_error IS NULL OR o.updated_at < statement_timestamp() - interval '1 hour') "
-                "ORDER BY o.discovered_at LIMIT %s",
-                (service_id, limit),
-            ).fetchall()
-            return tuple(_source_from_row(row) for row in rows)
+            for condition in (
+                "o.last_error IS NULL",
+                "o.last_error IS NOT NULL AND (o.lease_until IS NULL OR o.lease_until <= statement_timestamp())",
+            ):
+                if len(rows) < limit:
+                    rows += connection.execute(
+                        "SELECT o.* FROM high_scale_source_objects o "
+                        "JOIN high_scale_archive_manifests m ON m.manifest_id = o.archive_manifest_id "
+                        "WHERE o.service_id = %s AND o.status = 'acknowledged' "
+                        "AND m.state IN ('manifest_committed', 'deletion_eligible') "
+                        "AND m.deletion_authorization_deadline <= statement_timestamp() "
+                        f"AND {condition} ORDER BY o.discovered_at LIMIT %s",
+                        (service_id, limit - len(rows)),
+                    ).fetchall()
+        return tuple(_source_from_row(row) for row in rows)
 
     def record_kept_sources(self, service_id: str, object_keys: Sequence[str], *, reason: str) -> None:
-        """Note on processed sources why their raw objects stay in storage; ``/admin/queue`` lists them."""
+        """Note on processed sources why their raw objects stay in storage; ``/admin/queue`` lists them.
+
+        ``lease_until`` holds when to look again. ``updated_at`` stays: pages show it as the time of ingest.
+        """
         _require_texts(service_id=service_id, reason=reason)
         with self.transaction() as connection:
             connection.execute(
-                "UPDATE high_scale_source_objects SET last_error=%s, updated_at=clock_timestamp() "
+                "UPDATE high_scale_source_objects SET last_error=%s, lease_until=clock_timestamp() + interval '1 hour' "
                 "WHERE service_id=%s AND object_key = ANY(%s) AND status='acknowledged'",
                 (f"Raw log kept: {reason}", service_id, sorted(set(object_keys))),
             )
