@@ -20,6 +20,7 @@ use std::{
 };
 
 pub const JOB_KEY: &str = "reset:delete_data";
+const USAGE_CALLER: &str = "cron:delete_data";
 const MAX_MESSAGES: usize = 50;
 const TERMINAL: [&str; 3] = ["complete", "failed", "cancelled"];
 
@@ -254,6 +255,7 @@ fn advance_job<R: Runtime>(store: &Store<'_, R>) -> Option<(Result<(), String>, 
     let runtime = store.runtime;
     let record = runtime.admin_get(JOB_KEY).ok().flatten()?;
     let mut job: ResetJob = serde_json::from_value(record.value).ok()?;
+    super::logs::caller(runtime, USAGE_CALLER);
     if TERMINAL.contains(&job.status.as_str()) {
         if marker.job_id != job.job_id {
             return None;
@@ -297,6 +299,8 @@ fn sync_dr_after_complete<R: Runtime>(store: &Store<'_, R>) {
     cleared_service.data_reset = None;
     cleared_service.updated_at = store.runtime.now();
     super::dr::sync_best_effort(store.runtime, &cleared_service);
+    // The DR mirror write labels itself; the rest of this step is still Delete Data.
+    super::logs::caller(store.runtime, USAGE_CALLER);
 }
 
 fn step<R: Runtime>(
@@ -1525,10 +1529,14 @@ fn collect_keys(value: &Value, prefix: &str, keys: &mut BTreeSet<String>) {
 /// so a lost save retries the finish rather than leaving a job in cleanup with no marker.
 pub fn finish<R: Runtime>(store: &Store<'_, R>, job: &mut ResetJob) -> Result<(), String> {
     let runtime = store.runtime;
-    if runtime.admin_remaining_calls() < 2 + CALL_RESERVE {
+    if runtime.admin_remaining_calls() < 4 + CALL_RESERVE {
         return Ok(());
     }
-    retention::request_storage_reconcile(runtime, "system:delete_data")?;
+    super::logs::mark_reconcile_requested(runtime, runtime.now())?;
+    // A running reconcile may have listed objects before they were deleted, so start over.
+    if !retention::restart_storage_reconcile(runtime, "system:delete_data")? {
+        return Ok(());
+    }
     let now = runtime.now();
     job.status = "complete".into();
     job.pending = 0;

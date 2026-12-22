@@ -43,6 +43,7 @@ describe("storageImpactBreakdown", () => {
         deletion("pq_request", "worker:request_compact", 200),
         deletion("pq_rum", "cron:rum_compact", 20),
         deletion("pq_request", "cron:retention", 90),
+        deletion("pq_request", "cron:delete_data", 5),
         deletion("pq_request", "cron:retention", 999, now - 40 * DAY),
         deletion("raw_request", "cron:raw_delete", 77),
       ],
@@ -56,7 +57,7 @@ describe("storageImpactBreakdown", () => {
       processedObjects: 2,
       processedRequestObjects: 1,
       compactionDeletedBytes: 220,
-      retentionDeletedBytes: 90,
+      retentionDeletedBytes: 95,
       rawLogsDeleted: true,
     });
   });
@@ -123,6 +124,26 @@ describe("storageImpactBreakdown", () => {
       window,
     });
     expect(out).toMatchObject({ rawLogsDeleted: false, requestLogBytes: 500, rumLogBytes: 40 });
+  });
+
+  it("keeps kept raw logs live when Delete Data removes some, and counts them with Delete Data", () => {
+    const out = storageImpactBreakdown({
+      live: [live("raw_request", 500)],
+      ingestDeleted: [],
+      fosRows: [deletion("raw_request", "cron:delete_data", 70), deletion("pq_request", "cron:delete_data", 5)],
+      window,
+    });
+    expect(out).toMatchObject({ rawLogsDeleted: false, requestLogBytes: 500, retentionDeletedBytes: 75 });
+  });
+
+  it("counts the raw logs Delete Data removes once when ingest deletes raw logs", () => {
+    const out = storageImpactBreakdown({
+      live: [],
+      ingestDeleted: [],
+      fosRows: [deletion("raw_request", "cron:delete_data", 70), deletion("pq_request", "cron:delete_data", 5)],
+      window,
+    });
+    expect(out).toMatchObject({ rawLogsDeleted: true, requestLogBytes: 70, retentionDeletedBytes: 5 });
   });
 });
 

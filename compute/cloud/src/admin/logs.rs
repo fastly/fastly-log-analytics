@@ -964,7 +964,8 @@ fn mark_backfill_active(runtime: &impl Runtime, now: u64) -> Result<(), String> 
     Err("cron_state_conflict".into())
 }
 
-fn mark_reconcile_requested(runtime: &impl Runtime, now: u64) -> Result<(), String> {
+/// Makes maintenance read `storage:reconcile` now instead of at the next scheduled time.
+pub(super) fn mark_reconcile_requested(runtime: &impl Runtime, now: u64) -> Result<(), String> {
     let hold_until = now.saturating_add(super::RECONCILE_HOLD_S);
     for _ in 0..3 {
         let record = runtime.admin_get("cron:state")?;
@@ -1325,7 +1326,7 @@ fn enough(runtime: &impl Runtime, needed: u32) -> bool {
     admit_stage(runtime.admin_remaining_calls(), TAIL + needed)
 }
 
-fn caller(runtime: &impl Runtime, name: &'static str) {
+pub(super) fn caller(runtime: &impl Runtime, name: &'static str) {
     if let Some(usage) = runtime.usage_agg() {
         usage.set_caller(name);
     }

@@ -87,6 +87,26 @@ def _purge_clickhouse_tables_gen(
         raise RuntimeError(f"Failed to purge {err_label}: {e}") from e
 
 
+def _rum_domains() -> list[str]:
+    from backend.high_scale.postgres_control.control_plane import RUM_PUBLICATION_DOMAINS
+
+    return list(RUM_PUBLICATION_DOMAINS)
+
+
+def _rum_domains_sql() -> str:
+    return ", ".join(f"'{domain}'" for domain in _rum_domains())
+
+
+def _hs_domain_clause(rum_only: bool) -> str:
+    return "domain = ANY(%s)" if rum_only else "domain <> ALL(%s)"
+
+
+def _has_hs_ledger(cur) -> bool:
+    cur.execute("SELECT to_regclass('high_scale_archive_manifests') AS tbl")
+    row = cur.fetchone()
+    return bool(row and (row["tbl"] if isinstance(row, dict) else row[0]))
+
+
 def _collect_hs_archive_keys(service_id: str, *, rum_only: bool) -> list[str]:
     from backend.core.metadata.pg_pool import get_pg_pool, is_postgres
 
@@ -94,16 +114,14 @@ def _collect_hs_archive_keys(service_id: str, *, rum_only: bool) -> list[str]:
         return []
     from backend.high_scale.archive.manifests import _artifact_key
 
-    domain_op = "=" if rum_only else "!="
     with get_pg_pool().connection() as conn, conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('high_scale_archive_manifests') AS tbl")
-        row = cur.fetchone()
-        if not row or not (row["tbl"] if isinstance(row, dict) else row[0]):
+        if not _has_hs_ledger(cur):
             return []
+        # Tombstones left by an earlier reset have no objects left to delete.
         cur.execute(
             f"SELECT manifest_id, artifact_uri FROM high_scale_archive_manifests "
-            f"WHERE service_id = %s AND domain {domain_op} 'rum'",
-            (service_id,),
+            f"WHERE service_id = %s AND {_hs_domain_clause(rum_only)} AND position(':reset-' in manifest_id) = 0",
+            (service_id, _rum_domains()),
         )
         keys: list[str] = []
         for r in cur.fetchall():
@@ -120,65 +138,74 @@ def _collect_hs_archive_keys(service_id: str, *, rum_only: bool) -> list[str]:
 
 
 def _purge_high_scale_pg(service_id: str, *, rum_only: bool) -> int:
+    """Clear a reset's High-Scale control-plane state, keeping what storage billing still needs.
+
+    Raw file rows stay: stored ones go back to ``discovered`` to be ingested again, so their upload time and the log
+    delivery PUTs already counted for them are kept. Archive manifests become expired tombstones, renamed because
+    ingesting the same raw files again produces the same manifest ids.
+    """
     from backend.core.metadata.pg_pool import get_pg_pool, is_postgres
 
     if not is_postgres():
         return 0
-    domain_op = "=" if rum_only else "!="
-    deleted_total = 0
+    clause = _hs_domain_clause(rum_only)
+    owned = (service_id, _rum_domains())
+    changed_total = 0
     with get_pg_pool().connection() as conn, conn.cursor() as cur:
-        cur.execute("SELECT to_regclass('high_scale_archive_manifests') AS tbl")
-        row = cur.fetchone()
-        if not row or not (row["tbl"] if isinstance(row, dict) else row[0]):
+        if not _has_hs_ledger(cur):
             return 0
-        statements: list[tuple[str, tuple[str, ...]]] = [
+        statements: list[tuple[str, tuple]] = [
             (
                 f"DELETE FROM high_scale_deletion_authorizations AS da "
                 f"USING (SELECT manifest_id FROM high_scale_archive_manifests "
-                f"WHERE service_id = %s AND domain {domain_op} 'rum') AS doomed "
+                f"WHERE service_id = %s AND {clause}) AS doomed "
                 "WHERE da.manifest_id = doomed.manifest_id",
-                (service_id,),
+                owned,
             ),
             (
                 f"DELETE FROM high_scale_deletion_authorizations AS da "
                 f"USING (SELECT object_id FROM high_scale_source_objects "
-                f"WHERE service_id = %s AND domain {domain_op} 'rum') AS doomed "
+                f"WHERE service_id = %s AND {clause}) AS doomed "
                 "WHERE da.object_id = doomed.object_id",
-                (service_id,),
+                owned,
             ),
             (
                 f"DELETE FROM high_scale_archive_manifest_sources "
-                f"WHERE manifest_id IN (SELECT manifest_id FROM high_scale_archive_manifests WHERE service_id = %s AND domain {domain_op} 'rum')",
-                (service_id,),
+                f"WHERE manifest_id IN (SELECT manifest_id FROM high_scale_archive_manifests "
+                f"WHERE service_id = %s AND {clause})",
+                owned,
             ),
             (
-                f"DELETE FROM high_scale_archive_manifests WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
+                f"DELETE FROM high_scale_archive_manifests WHERE service_id = %s AND {clause} "
+                "AND state = 'artifact_uploading'",
+                owned,
             ),
             (
-                f"DELETE FROM high_scale_source_objects WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
+                f"UPDATE high_scale_archive_manifests SET "
+                "manifest_id = manifest_id || ':reset-' || (extract(epoch FROM clock_timestamp()) * 1000000)::bigint, "
+                "state = 'source_deleted', archive_expired_at = COALESCE(archive_expired_at, clock_timestamp()), "
+                "updated_at = clock_timestamp() "
+                f"WHERE service_id = %s AND {clause} AND position(':reset-' in manifest_id) = 0",
+                owned,
             ),
             (
-                f"DELETE FROM high_scale_publication_manifests WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
+                f"UPDATE high_scale_source_objects SET status = 'discovered', owner = NULL, lease_until = NULL, "
+                "owner_epoch = NULL, archive_manifest_id = NULL, accepted_rows = 0, malformed_rows = 0, "
+                "last_error = NULL, updated_at = clock_timestamp() "
+                f"WHERE service_id = %s AND {clause} AND status NOT IN ('source_deleted', 'source_missing')",
+                owned,
             ),
+            # updated_at is when a deleted file stopped being billed, so only the manifest link is cleared.
             (
-                f"DELETE FROM high_scale_batch_claims WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
+                f"UPDATE high_scale_source_objects SET archive_manifest_id = NULL "
+                f"WHERE service_id = %s AND {clause} AND status = 'source_deleted'",
+                owned,
             ),
-            (
-                f"DELETE FROM high_scale_settled_watermarks WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
-            ),
-            (
-                f"DELETE FROM high_scale_source_cursors WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
-            ),
-            (
-                f"DELETE FROM high_scale_partition_cursors WHERE service_id = %s AND domain {domain_op} 'rum'",
-                (service_id,),
-            ),
+            (f"DELETE FROM high_scale_publication_manifests WHERE service_id = %s AND {clause}", owned),
+            (f"DELETE FROM high_scale_batch_claims WHERE service_id = %s AND {clause}", owned),
+            (f"DELETE FROM high_scale_settled_watermarks WHERE service_id = %s AND {clause}", owned),
+            (f"DELETE FROM high_scale_source_cursors WHERE service_id = %s AND {clause}", owned),
+            (f"DELETE FROM high_scale_partition_cursors WHERE service_id = %s AND {clause}", owned),
         ]
         # Each stored hour counts request and RUM objects together; the next view recounts what is left.
         statements.append(("DELETE FROM high_scale_source_activity_hours WHERE service_id = %s", (service_id,)))
@@ -196,8 +223,26 @@ def _purge_high_scale_pg(service_id: str, *, rum_only: bool) -> int:
         for sql, params in statements:
             cur.execute(sql, params)
             if cur.rowcount and cur.rowcount > 0:
-                deleted_total += cur.rowcount
-    return deleted_total
+                changed_total += cur.rowcount
+    return changed_total
+
+
+def _mark_hs_raw_deleted(service_id: str, *, rum_only: bool) -> None:
+    """Once a reset has deleted the raw files, record their rows as deleted so storage is billed from now."""
+    from backend.core.metadata.pg_pool import get_pg_pool, is_postgres
+
+    if not is_postgres():
+        return
+    with get_pg_pool().connection() as conn, conn.cursor() as cur:
+        if not _has_hs_ledger(cur):
+            return
+        cur.execute(
+            f"UPDATE high_scale_source_objects SET status = 'source_deleted', owner = NULL, lease_until = NULL, "
+            "archive_manifest_id = NULL, updated_at = clock_timestamp() "
+            f"WHERE service_id = %s AND {_hs_domain_clause(rum_only)} "
+            "AND status NOT IN ('source_deleted', 'source_missing')",
+            (service_id, _rum_domains()),
+        )
 
 
 def _delete_hs_archive_objects(fos_client, bucket: str, keys: list[str]) -> int:
@@ -275,8 +320,8 @@ def reset_service_logs(
                 "type": "status",
                 "message": f"Deleted {deleted_hs_archive:,} high-scale archive object(s) under high-scale/archive/.",
             }
-        if deleted_pg := _purge_high_scale_pg(service_id, rum_only=False):
-            yield {"type": "status", "message": f"Cleared {deleted_pg:,} Postgres high-scale control-plane row(s)."}
+        if changed_pg := _purge_high_scale_pg(service_id, rum_only=False):
+            yield {"type": "status", "message": f"Reset {changed_pg:,} Postgres high-scale control-plane row(s)."}
         if deleted_errors := (
             yield from _purge_prefix(
                 fos, bucket, f"{pfx}errors/", _delete_objects_robust, label="quarantined object(s) under errors/"
@@ -301,6 +346,7 @@ def reset_service_logs(
             )
             if deleted_archive:
                 yield {"type": "status", "message": f"Deleted {deleted_archive:,} high-scale archive object(s)."}
+            _mark_hs_raw_deleted(service_id, rum_only=False)
 
         yield {"type": "status", "message": "Purging local quarantine evidence..."}
         purge_evidence(service_id)
@@ -326,8 +372,9 @@ def reset_service_logs(
         )
         from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES
 
+        rum_domains = _rum_domains_sql()
         req_specs = [
-            (t, " AND domain != 'rum'" if t == "high_scale_batch_publications" else "")
+            (t, f" AND domain NOT IN ({rum_domains})" if t == "high_scale_batch_publications" else "")
             for t in CLICKHOUSE_HIGH_SCALE_TABLES
             if t not in _RUM_CH_TABLES
         ]
@@ -431,13 +478,14 @@ def reset_service_rum(
                 "type": "status",
                 "message": f"Deleted {deleted_hs_rum_archive:,} high-scale RUM archive object(s).",
             }
-        if deleted_pg := _purge_high_scale_pg(service_id, rum_only=True):
-            yield {"type": "status", "message": f"Cleared {deleted_pg:,} Postgres high-scale RUM row(s)."}
+        if changed_pg := _purge_high_scale_pg(service_id, rum_only=True):
+            yield {"type": "status", "message": f"Reset {changed_pg:,} Postgres high-scale RUM row(s)."}
         if delete_raw_logs or delete_fos:
             deleted_rum = yield from _purge_prefix(
                 fos, bucket, f"{pfx}raw/rum/", _delete_objects_robust, label="RUM raw object(s) under raw/rum/"
             )
             yield {"type": "status", "message": f"Deleted {deleted_rum:,} RUM raw object(s)."}
+            _mark_hs_raw_deleted(service_id, rum_only=True)
 
         yield {"type": "status", "message": "Truncating local ingestion indexes for RUM..."}
         con = metadata_db.get_con(service_id)
@@ -452,7 +500,10 @@ def reset_service_rum(
         svcconfig.update_status(service_id, {"rum_total_events": 0, "rum_vitals_count": 0, "rum_errors_count": 0})
 
         metadata_db.record_audit(service_id, "rum_reset", {"delete_raw_logs": delete_raw_logs}, actor=actor)
-        rum_specs = [*((t, "") for t in _RUM_CH_TABLES), ("high_scale_batch_publications", " AND domain='rum'")]
+        rum_specs = [
+            *((t, "") for t in _RUM_CH_TABLES),
+            ("high_scale_batch_publications", f" AND domain IN ({_rum_domains_sql()})"),
+        ]
         yield from _purge_clickhouse_tables_gen(
             service_id,
             rum_specs,

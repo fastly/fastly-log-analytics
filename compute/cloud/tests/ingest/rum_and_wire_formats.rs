@@ -6112,6 +6112,34 @@ mod delete_data_gate {
     }
 
     #[test]
+    fn delete_data_usage_is_labelled_delete_data_across_the_dr_mirror_write() {
+        let fake = cleanup_fixture(1_500);
+        fake.now.set(fake.now.get() + 120);
+        run_tick(&fake);
+        assert_eq!(left(&fake), 0);
+        let rows = rows(&fake, LogKind::FosUsage);
+        assert!(
+            job(&fake)["steps_done"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("dr_synced")),
+            "{}",
+            job(&fake)
+        );
+        let deletes: Vec<_> = rows
+            .iter()
+            .filter(|row| row["op"] == "DELETE_OBJECTS" && row["dataset"] == "pq_request")
+            .collect();
+        assert!(!deletes.is_empty(), "{rows:?}");
+        assert!(
+            deletes
+                .iter()
+                .all(|row| row["caller"] == "cron:delete_data"),
+            "{deletes:?}"
+        );
+    }
+
+    #[test]
     fn delete_data_sends_a_slowed_down_batch_again_after_its_retry_after() {
         let fake = cleanup_fixture(2_000);
         fake.transient

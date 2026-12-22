@@ -11,7 +11,7 @@ import {
   createIngestLifecycleFold,
   finalizeIngestLifecycle,
   foldIngestRows,
-  retentionCreatedAt,
+  deletedKeyCreatedAt,
 } from "../telemetry/ingest-lifecycle";
 import { reconcileStorage, adminRequest } from "../telemetry/admin";
 import { parseTimestampMs, snapshotRequestedAtMs, type LogsRange } from "../telemetry/kinds";
@@ -30,7 +30,7 @@ import {
   pricePeriodEgress,
   type IncurredCostLine as IncurredLine,
 } from "../../usage-incurred";
-import { billedVcpuForExecutions, billedVcpuMsPerRequest } from "./pricing";
+import { billedVcpuForExecutions, billedVcpuMsPerRequest, servedByCdn } from "./pricing";
 export { billedVcpuMsPerRequest, billedVcpuForExecutions };
 export type { IncurredLine };
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
@@ -640,6 +640,7 @@ export const DEFAULT_SETTINGS: UsageLoggingSettings = {
 };
 
 export { LIST_RATES } from "./rates";
+export { servedByCdn };
 
 export interface FosUsageRow {
   timestamp: number;
@@ -1409,10 +1410,6 @@ export function deriveFosUsageFromCronRuns(
   return derived;
 }
 
-/** Front-CDN requests (hit or miss); `DIRECT` rows are Compute calling Object Storage itself. */
-export const servedByCdn = (row: Pick<FosUsageRow, "cdn_cache">): boolean =>
-  row.cdn_cache !== "DIRECT";
-
 export function selectFosUsage(
   { fos_usage, cron_runs }: { fos_usage: FosUsageRow[]; cron_runs?: CronRunRow[] },
   settings: UsageLoggingSettings,
@@ -1846,7 +1843,7 @@ function parseRows(
         typeof row.bytes_deleted_complete === "boolean"
           ? row.bytes_deleted_complete
           : undefined,
-      created_at: retentionCreatedAt(row.caller, row.sample_key),
+      created_at: deletedKeyCreatedAt(row.caller, row.sample_key),
       est_cost_usd: num(row, "est_cost_usd", "fos_usage"),
     })),
     api_telemetry: rows(raw.api_telemetry, "api_telemetry", (row) => ({

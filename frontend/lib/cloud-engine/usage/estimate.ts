@@ -3,7 +3,6 @@ import type {
   FosUsageRow,
   UsageLoggingSettings,
 } from "./summary";
-import { servedByCdn } from "./summary";
 import {
   INGEST_ASSUMPTIONS,
   INGEST_LIMITS,
@@ -26,6 +25,7 @@ import {
   priceKvStorageGb,
   priceSecrets,
   priceStorageGb,
+  servedByCdn,
 } from "./pricing";
 
 export const MONTH_DAYS = 30;

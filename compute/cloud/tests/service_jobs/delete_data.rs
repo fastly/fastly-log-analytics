@@ -1319,13 +1319,35 @@ fn finish_reconciles_storage_clears_marker_and_audits() {
         fastly_log_analytics::ingest::bundle::RUM_STATE_KEY,
         json!({"next_hour": 1}),
     );
+    // Maintenance skips `storage:reconcile` until this time, so finishing has to clear it.
+    seed(
+        &platform,
+        "cron:state",
+        json!({"kept": true, "reconcile_next_at": u64::MAX}),
+    );
+    // A reconcile already running may have listed objects before they were deleted.
+    seed(
+        &platform,
+        "storage:reconcile",
+        json!({"snapshot_id": "running", "actor": "system:schedule"}),
+    );
     CACHE_PURGES.with(|purges| purges.borrow_mut().clear());
     platform.adapter.clear_calls();
     let job = run_cleanup(&platform);
     assert_eq!(job["status"], "complete");
     let records = platform.adapter.records();
     assert!(!records.contains_key(fastly_log_analytics::ingest::bundle::RUM_STATE_KEY));
-    assert!(records.contains_key("storage:reconcile"));
+    assert_eq!(
+        records["storage:reconcile"].value["actor"],
+        "system:delete_data"
+    );
+    let cron = &records["cron:state"].value;
+    assert_eq!(cron["reconcile_next_at"], 0);
+    assert!(
+        cron["reconcile_hold_until"].as_u64() > Some(cas_at),
+        "{cron}"
+    );
+    assert_eq!(cron["kept"], true);
     let svc = &records["svc:fixtureService"].value;
     assert!(svc.get("data_reset").is_none(), "{svc}");
     let audit = svc["_audit_outbox"].as_array().unwrap().last().unwrap();

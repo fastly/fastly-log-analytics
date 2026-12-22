@@ -1,5 +1,8 @@
 import { LIST_RATES } from "./rates";
 
+/** Front-CDN requests (hit or miss); `DIRECT` rows are Compute calling Object Storage itself. */
+export const servedByCdn = (row: { cdn_cache: string }): boolean => row.cdn_cache !== "DIRECT";
+
 export interface PricingTier {
   /** Upper cumulative bound for this tier (Infinity for the top tier). */
   readonly upTo: number;

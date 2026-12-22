@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
@@ -74,6 +75,16 @@ function runtimeModules(
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("Cost estimator import safety", () => {
+  it("runs outside the browser: no engine modules and only type-strippable TypeScript", () => {
+    const modules = [...runtimeModules("components/CostCalculator/costCalculatorModel.ts")];
+    expect(modules.map((file) => path.relative(root, file)).filter(
+      (file) => /^lib\/cloud-engine\/(dashboard|telemetry)\//.test(file),
+    )).toEqual([]);
+    for (const file of modules) stripTypeScriptTypes(readFileSync(file, "utf8"), { mode: "strip" });
+  });
 });
 
 describe("Cloud worker import safety", () => {

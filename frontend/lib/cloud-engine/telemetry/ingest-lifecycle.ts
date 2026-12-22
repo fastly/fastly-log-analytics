@@ -787,12 +787,14 @@ export interface FosDeletionEntry {
   created_at?: number;
 }
 
+export const isRetentionOrDeleteData = (caller: string): boolean => /cron:(retention|delete_data)$/.test(caller);
+
 /**
- * Retention removes objects long after they were written, so billing them from deletion would charge
- * the 30-day minimum twice; the deleted key's date partition says when they were created.
+ * Retention and Delete Data remove objects long after they were written, so billing them from deletion would
+ * charge the 30-day minimum twice; the deleted key's date partition says when they were created.
  */
-export function retentionCreatedAt(caller: unknown, sampleKey: unknown): number | undefined {
-  if (typeof caller !== "string" || !caller.endsWith("cron:retention") || typeof sampleKey !== "string") {
+export function deletedKeyCreatedAt(caller: unknown, sampleKey: unknown): number | undefined {
+  if (typeof caller !== "string" || !isRetentionOrDeleteData(caller) || typeof sampleKey !== "string") {
     return undefined;
   }
   return hivePartitionStartMs(sampleKey) ?? undefined;
@@ -837,7 +839,7 @@ function foldSingleFosDeletion(
   if (opVal !== "DELETE" && opVal !== "DELETE_OBJECTS") return;
   if (ts === null) return;
   const parsedBytes = parseNumericValue(bytesDeletedVal);
-  const createdAt = retentionCreatedAt(callerVal, sampleKeyVal);
+  const createdAt = deletedKeyCreatedAt(callerVal, sampleKeyVal);
   fold.rows.push({
     timestamp: ts,
     op: opVal,

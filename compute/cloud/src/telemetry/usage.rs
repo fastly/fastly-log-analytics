@@ -7,7 +7,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-const MAX_SIZES: usize = 4096;
+/// Listed sizes kept per generation, so the last 10,000 survive: one Delete Data round lists ten
+/// 1,000-key pages before deleting them.
+const MAX_SIZES: usize = 10_000;
 #[cfg(target_arch = "wasm32")]
 const MAX_PLATFORM_METRICS_PAGES: u32 = 4;
 
@@ -178,6 +180,56 @@ struct Key {
     caller: &'static str,
     status: u16,
     cdn_cache: &'static str,
+    partition: Option<String>,
+}
+
+impl Key {
+    fn same_group(&self, other: &Key) -> bool {
+        (
+            self.op,
+            self.dataset,
+            self.caller,
+            self.status,
+            self.cdn_cache,
+        ) == (
+            other.op,
+            other.dataset,
+            other.caller,
+            other.status,
+            other.cdn_cache,
+        )
+    }
+}
+
+/// Retention and Delete Data remove old objects, which the usage page bills from the date in the
+/// row's `sample_key`, so their deletion rows are split by day partition.
+fn dated_partition(caller: &str, key: &str) -> Option<String> {
+    if !matches!(caller, "cron:retention" | "cron:delete_data") {
+        return None;
+    }
+    let start = key.find("/year=")?;
+    key.get(start..start + "/year=2000/month=01/day=01".len())
+        .map(str::to_owned)
+}
+
+#[derive(Default)]
+struct Sizes {
+    recent: BTreeMap<String, u64>,
+    older: BTreeMap<String, u64>,
+}
+
+impl Sizes {
+    fn insert(&mut self, key: &str, size: u64) {
+        if self.recent.len() >= MAX_SIZES {
+            self.older = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key.to_owned(), size);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<u64> {
+        let older = self.older.remove(key);
+        self.recent.remove(key).or(older)
+    }
 }
 
 #[derive(Default)]
@@ -191,11 +243,48 @@ struct Row {
     bytes_deleted_complete: bool,
 }
 
+impl Row {
+    fn add(&mut self, other: Row) {
+        self.count += other.count;
+        self.duration_ms += other.duration_ms;
+        self.bytes_in += other.bytes_in;
+        self.bytes_out += other.bytes_out;
+        self.bytes_deleted += other.bytes_deleted;
+        self.bytes_deleted_complete &= other.bytes_deleted_complete;
+    }
+}
+
+/// Days dated individually per operation, dataset and caller. Anything older is past the 30-day
+/// minimum and bills nothing more, so it shares one row, keeping `fos_usage` under its row cap.
+const DATED_DAYS: usize = 31;
+
+fn merge_old_days(rows: BTreeMap<Key, Row>) -> Vec<(Key, Row)> {
+    let mut merged: Vec<(Key, Row)> = Vec::with_capacity(rows.len());
+    let mut days = 0;
+    // Newest day first within each group.
+    for (key, row) in rows.into_iter().rev() {
+        if key.partition.is_some() {
+            days = match merged.last() {
+                Some((last, _)) if last.partition.is_some() && last.same_group(&key) => days + 1,
+                _ => 1,
+            };
+            if days > DATED_DAYS + 1 {
+                if let Some((_, older)) = merged.last_mut() {
+                    older.add(row);
+                    continue;
+                }
+            }
+        }
+        merged.push((key, row));
+    }
+    merged
+}
+
 pub struct UsageAgg {
     caller: Cell<&'static str>,
     harness: RefCell<Option<String>>,
     rows: RefCell<BTreeMap<Key, Row>>,
-    sizes: RefCell<BTreeMap<String, u64>>,
+    sizes: RefCell<Sizes>,
 }
 
 impl Default for UsageAgg {
@@ -253,10 +342,7 @@ impl UsageAgg {
     pub fn note_sizes<'a>(&self, objects: impl IntoIterator<Item = (&'a str, u64)>) {
         let mut sizes = self.sizes.borrow_mut();
         for (key, size) in objects {
-            if sizes.len() >= MAX_SIZES {
-                break;
-            }
-            sizes.insert(key.to_owned(), size);
+            sizes.insert(key, size);
         }
     }
 
@@ -272,7 +358,8 @@ impl UsageAgg {
         let mut sizes = self.sizes.borrow_mut();
         let mut totals = BTreeMap::new();
         for key in keys {
-            let (_, bytes, complete) = totals.entry(dataset_of(key)).or_insert((key, 0, true));
+            let group = (dataset_of(key), dated_partition(self.caller.get(), key));
+            let (_, bytes, complete) = totals.entry(group).or_insert((key, 0, true));
             if let Some(size) = sizes.remove(key) {
                 *bytes += size;
             } else {
@@ -295,6 +382,7 @@ impl UsageAgg {
             caller: self.caller.get(),
             status: 200,
             cdn_cache: "DIRECT",
+            partition: dated_partition(self.caller.get(), first),
         };
         // Only record_fos bills the bucket-level POST. Dataset credits may belong
         // to several different rows, none of which represents another request.
@@ -327,6 +415,9 @@ impl UsageAgg {
             caller: self.caller.get(),
             status: status.unwrap_or(0),
             cdn_cache,
+            partition: (op == "DELETE")
+                .then(|| dated_partition(self.caller.get(), path))
+                .flatten(),
         };
         let mut rows = self.rows.borrow_mut();
         let row = rows.entry(key).or_insert_with(|| Row {
@@ -438,6 +529,7 @@ impl UsageAgg {
             caller: "browser",
             status: 200,
             cdn_cache,
+            partition: None,
         };
         let mut rows = self.rows.borrow_mut();
         let row = rows.entry(key).or_insert_with(|| Row {
@@ -455,7 +547,7 @@ impl UsageAgg {
     /// Takes the accumulated rows, priced with the configured rates.
     pub fn drain_rows(&self, rates: &UsageLogging) -> Vec<Value> {
         let harness = self.harness.borrow().clone();
-        std::mem::take(&mut *self.rows.borrow_mut())
+        merge_old_days(std::mem::take(&mut *self.rows.borrow_mut()))
             .into_iter()
             .map(|(key, row)| {
                 let class = op_class(key.op, key.cdn_cache);
@@ -875,6 +967,90 @@ mod billing_tests {
         assert!(rows
             .iter()
             .any(|row| row["dataset"] == "pq_rum" && row["bytes_deleted"] == 8));
+    }
+
+    #[test]
+    fn retention_and_delete_data_date_each_deleted_day() {
+        let keys = [
+            "processed/request/year=2027/month=01/day=01/hour=05/a.parquet",
+            "processed/request/year=2027/month=01/day=02/hour=05/b.parquet",
+            "raw/request/year=2027/month=01/day=02/hour=06/c.zst",
+        ]
+        .map(String::from);
+        let deletions = |caller| {
+            let agg = UsageAgg::default();
+            agg.set_caller(caller);
+            agg.record_fos("POST", "", "delete", Some(200), 1, 0, 0);
+            agg.note_sizes(keys.iter().map(String::as_str).zip([1, 2, 4]));
+            agg.record_deleted(&keys);
+            agg.drain_rows(&UsageLogging::default())
+                .into_iter()
+                .filter(|row| row["bytes_deleted"] != 0)
+                .map(|row| {
+                    (
+                        row["bytes_deleted"].as_u64().unwrap(),
+                        row["sample_key"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        for caller in ["cron:retention", "cron:delete_data"] {
+            assert_eq!(
+                deletions(caller),
+                [
+                    (1, keys[0].clone()),
+                    (2, keys[1].clone()),
+                    (4, keys[2].clone())
+                ]
+                .into()
+            );
+        }
+        // Other deletions are billed from the delete, so their days stay together.
+        assert_eq!(deletions("cron:request_compact").len(), 2);
+    }
+
+    #[test]
+    fn deleted_days_past_the_newest_31_share_one_row() {
+        let keys = (1..=40)
+            .map(|i| {
+                let (month, day) = if i <= 31 { (1, i) } else { (2, i - 31) };
+                format!("processed/request/year=2027/month={month:02}/day={day:02}/hour=00/a")
+            })
+            .collect::<Vec<_>>();
+        let agg = UsageAgg::default();
+        agg.set_caller("cron:delete_data");
+        agg.note_sizes(keys.iter().map(|key| (key.as_str(), 1)));
+        agg.record_deleted(&keys);
+        let rows = agg.drain_rows(&UsageLogging::default());
+        assert_eq!(rows.len(), 32);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["bytes_deleted"].as_u64().unwrap())
+                .sum::<u64>(),
+            40
+        );
+        // The shared row takes the newest of its days, which is still over 30 days old.
+        let shared = rows.iter().find(|row| row["bytes_deleted"] == 9).unwrap();
+        assert_eq!(shared["sample_key"], keys[8]);
+    }
+
+    #[test]
+    fn listed_sizes_of_a_delete_round_survive_earlier_listings() {
+        let agg = UsageAgg::default();
+        let names = |range: std::ops::Range<u32>| {
+            range
+                .map(|i| format!("processed/request/{i:05}.parquet"))
+                .collect::<Vec<_>>()
+        };
+        let kept = names(0..12_000);
+        agg.note_sizes(kept.iter().map(|key| (key.as_str(), 1)));
+        let round = names(20_000..30_000);
+        agg.note_sizes(round.iter().map(|key| (key.as_str(), 1)));
+        agg.record_deleted(&round);
+        let rows = agg.drain_rows(&UsageLogging::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["bytes_deleted"], 10_000);
+        assert_eq!(rows[0]["bytes_deleted_complete"], true);
     }
 
     #[test]
