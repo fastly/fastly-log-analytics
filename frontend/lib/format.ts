@@ -43,6 +43,18 @@ export function formatBytes(bytes: number): string {
   return `${formatDecimal(value, 0, 2)} ${BYTE_UNITS[i]}`
 }
 
+/** Decimal (base-1000) byte formatting to match Fastly Object Storage and egress GB billing. */
+export function formatDecimalBytes(bytes: number): string {
+  if (bytes === 0) return '0 B'
+  let value = bytes
+  let i = 0
+  while (value >= 1000 && i < BYTE_UNITS.length - 1) {
+    value /= 1000
+    i++
+  }
+  return `${formatDecimal(value, 0, 2)} ${BYTE_UNITS[i]}`
+}
+
 export function formatBytesTiered(
   bytes: number | null | undefined,
   options: { maxUnit?: 'MB' | 'GB'; nullText?: string } = {},

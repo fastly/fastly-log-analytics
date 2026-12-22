@@ -616,7 +616,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
   })
 
   test('storage breakdown keeps processed data under Live Storage and raw logs under Deleted (Still Billed)', async () => {
-    const GB = 1024 ** 3
+    const GB = 1_000_000_000
     mockGet.mockImplementation(async (path: string) => {
       if (path === '/api/usage/current-storage') {
         return {
@@ -646,7 +646,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
   })
 
   test('storage breakdown lists kept raw logs under Live Storage when raw deletion is off', async () => {
-    const GB = 1024 ** 3
+    const GB = 1_000_000_000
     mockGet.mockImplementation(async (path: string) => {
       if (path === '/api/usage/current-storage') {
         return {
@@ -668,7 +668,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
   })
 
   test('storage breakdown splits raw logs into those still stored and those deleted when High-Scale reports both', async () => {
-    const GB = 1024 ** 3
+    const GB = 1_000_000_000
     mockGet.mockImplementation(async (path: string) => {
       if (path === '/api/usage/current-storage') {
         return {

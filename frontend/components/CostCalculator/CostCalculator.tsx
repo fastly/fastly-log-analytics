@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useReducer } from 'react'
 import { flexRender, useTable } from '@tanstack/react-table'
 import { basicTableFeatures, type BasicColumnDef } from '@/lib/table'
-import { cn, buildServiceHref, formatBytes, formatUSD } from "@/lib/utils"
+import { cn, buildServiceHref, formatDecimalBytes, formatUSD } from "@/lib/utils"
 import { SNAPSHOT_INTERVAL_LABELS, SNAPSHOT_INTERVAL_OPTIONS } from '@/lib/serviceDefaults'
 import { useServiceStore } from '@/stores/filterStore'
 import { Input } from '@/components/ui/input'
@@ -388,8 +388,8 @@ export function Results({ s, r }: ResultsProps) {
             ['Est. log line size (uncompressed)', s.bytesPerLine + ' B'],
             ['Est. log line size (.zst compressed)', Math.max(1, Math.round(s.bytesPerLine / s.rawCompressionRatio)) + ' B'],
             ['Logged requests / month', fmtN(Math.round(r.reqDayEffective * 30))],
-            ['Raw volume / month (uncompressed)', formatBytes(r.totalBytesPerMonth)],
-            ['Est. volume / month (.zst compressed)', formatBytes(r.totalGzBytesPerMonth)],
+            ['Raw volume / month (uncompressed)', formatDecimalBytes(r.totalBytesPerMonth)],
+            ['Est. volume / month (.zst compressed)', formatDecimalBytes(r.totalGzBytesPerMonth)],
             ['Log files written / month', fmtN(Math.round(r.logFilesPerMonth))],
             ['Archive Parquet batches pushed to FOS / month', fmtN(Math.round(r.parquetFilesPerMonth))],
             ['DR state snapshots / month', fmtN(Math.round(r.drStateSnapshotsPerMonth))],

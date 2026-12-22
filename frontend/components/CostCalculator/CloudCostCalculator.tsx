@@ -1,7 +1,7 @@
 'use client'
 
 import { useState } from 'react'
-import { formatBytes, formatCount } from '@/lib/utils'
+import { formatCount, formatDecimalBytes } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 import {
   DEFAULT_INPUTS,
@@ -254,8 +254,8 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               ['Est. log line size (uncompressed)', `${lineBytesUncompressed} B`],
               ['Est. log line size (.zst compressed)', `${lineBytesCompressed} B`],
               ['Logged requests / month', fmtN(Math.round(result.linesPerDay * 30))],
-              ['Raw volume / month (uncompressed)', formatBytes(result.linesPerDay * 30 * lineBytesUncompressed)],
-              ['Est. volume / month (.zst compressed)', formatBytes(result.linesPerDay * 30 * inputs.gzBytesPerLine)],
+              ['Raw volume / month (uncompressed)', formatDecimalBytes(result.linesPerDay * 30 * lineBytesUncompressed)],
+              ['Est. volume / month (.zst compressed)', formatDecimalBytes(result.linesPerDay * 30 * inputs.gzBytesPerLine)],
               ['Log files written / month', fmtN(Math.round(result.filesPerDay * 30))],
               ['Window Parquet / summary files / month', fmtN(Math.round(result.summaries.windowFilesPerDay * 30))],
               ['Billed footprint', `${fmtN(Math.round(objectsBilled))} objects`],

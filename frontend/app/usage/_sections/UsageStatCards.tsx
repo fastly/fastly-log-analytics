@@ -18,8 +18,8 @@ import {
   buildServiceHref,
   cn,
   formatAbbreviatedCount,
-  formatBytes,
   formatCount,
+  formatDecimalBytes,
   formatDuration,
   formatUSD,
 } from '@/lib/utils'
@@ -341,7 +341,7 @@ export function UsageStatCards({
             id,
             rowClassName: className,
             label: <span>{`↳ ${label}:`}</span>,
-            value: <strong>{formatBytes(value)}{extra}</strong>,
+            value: <strong>{formatDecimalBytes(value)}{extra}</strong>,
           }]
         : []
     const deletedTint = 'text-amber-700/80 dark:text-amber-500/80'
@@ -373,7 +373,7 @@ export function UsageStatCards({
         label: <span>Live Storage:</span>,
         value: (
           <strong className="text-foreground">
-            {storage?.live_bytes != null ? formatBytes(storage.live_bytes) : '—'}
+            {storage?.live_bytes != null ? formatDecimalBytes(storage.live_bytes) : '—'}
           </strong>
         ),
       },
@@ -412,7 +412,7 @@ export function UsageStatCards({
           deletedBytesComplete === false ? (
             <strong title={`Provenance: ${deletedBytesProvenance}`}>Incomplete</strong>
           ) : storage?.deleted_bytes != null ? (
-            <strong>{formatBytes(storage.deleted_bytes)}</strong>
+            <strong>{formatDecimalBytes(storage.deleted_bytes)}</strong>
           ) : (
             <strong>—</strong>
           ),
