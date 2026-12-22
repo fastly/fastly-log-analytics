@@ -348,6 +348,17 @@ fn unsupported_delete_objects_falls_back_to_bounded_worker_fanout() {
     fake.worker_calls.borrow_mut().clear();
     assert_eq!(sweep(&fake, &service(), &settings).deleted, 14);
     assert!(keys.iter().all(|k| !fake.bucket.borrow().contains_key(k)));
+    // The worker writes no usage rows, so the sweep counts its billed DELETEs.
+    let rows = fake
+        .usage
+        .drain_rows(&fastly_log_analytics::auth::settings::UsageLogging::default());
+    let total = |field: &str| -> u64 {
+        rows.iter()
+            .filter(|row| row["op"] == "DELETE")
+            .map(|row| row[field].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!((total("op_count"), total("bytes_deleted")), (70, 700));
 }
 
 #[test]

@@ -136,7 +136,10 @@ fn fan_out<R: Runtime>(
         }
     }
     if let Some(usage) = store.runtime.usage_agg() {
-        usage.record_deleted(&result.deleted);
+        // The worker writes no usage rows, so its billed DELETEs are counted here.
+        for key in &result.deleted {
+            usage.record_fos("DELETE", key, "", Some(204), 0, 0, 0);
+        }
     }
     Ok(result)
 }
