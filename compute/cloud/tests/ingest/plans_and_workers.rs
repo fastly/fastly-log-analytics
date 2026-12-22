@@ -2976,6 +2976,29 @@ mod summary_bundles {
     }
 
     #[test]
+    fn a_catalog_read_from_before_a_publication_does_not_rebuild_its_hour() {
+        let fake = Fake::new(BASE + 3 * HOUR);
+        watermark(&fake, BASE + 3 * HOUR);
+        seed_hour(&fake, BASE, 4);
+        let bundle = || fake.kv.borrow()[bundle::STATE_KEY].1.clone();
+        let hour = BASE.to_string();
+        run(&fake);
+        assert!(bundle()["publication"].is_object() && bundle()["hours"][&hour].is_string());
+        // KV can answer the execution after a commit with the record from before it.
+        let (generation, value) = fake.kv.borrow()[ingest::WATERMARK_KEY].clone();
+        run(&fake);
+        assert!(bundle()["publication"].is_null(), "{}", bundle());
+        *fake.previous_watermark.borrow_mut() = Some(fastly_log_analytics::admin::Record {
+            generation: generation.to_string(),
+            value,
+        });
+        run(&fake);
+        let state = bundle();
+        assert_eq!(state["requeued"], json!({}), "{state}");
+        assert!(state["hours"][&hour].is_string(), "{state}");
+    }
+
+    #[test]
     fn summary_bundle_drops_superseded_publication_without_error() {
         // Tick 1 builds an open-hour bundle and saves `state.publication` in KV `STATE_KEY`.
         // If KV eventual consistency later serves that stale `STATE_KEY` after a newer open
