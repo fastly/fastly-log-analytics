@@ -25,6 +25,8 @@ struct State {
     base_checked: bool,
     journal: Option<String>,
     changes: Vec<Value>,
+    #[serde(default)]
+    changes_bytes: usize,
     days: BTreeSet<i64>,
     markers_sent: bool,
     strips: Vec<(i64, i64)>,
@@ -201,6 +203,7 @@ fn page_with_mode<R: Runtime>(
             root,
             created: runtime.now(),
             changes: Vec::new(),
+            changes_bytes: 0,
             days,
             markers_sent: false,
             strips,
@@ -274,8 +277,8 @@ fn page_with_mode<R: Runtime>(
             .filter(|file| overlaps(file, from, to))
             .map(|file| discovery::entry(file, manifest.generation))
             .collect::<Vec<_>>();
-        state.changes.push(json!({"generation":manifest.generation,
-            "files":files, "replaces":manifest.replaces}));
+        let entry = json!({"generation":manifest.generation,
+            "files":files, "replaces":manifest.replaces});
         if summaries {
             for file in &manifest.summaries {
                 if let Some((a, b)) = file_bounds(&file.key) {
@@ -287,13 +290,22 @@ fn page_with_mode<R: Runtime>(
         }
         state.journal = manifest.previous;
         state.expected -= 1;
-        if serde_json::to_vec(&state.changes)
-            .map_err(|e| e.to_string())?
-            .len()
-            > LIMIT
-        {
+        let entry_len = serde_json::to_vec(&entry).map_err(|e| e.to_string())?.len();
+        if state.changes_bytes == 0 && !state.changes.is_empty() {
+            state.changes_bytes = serde_json::to_vec(&state.changes)
+                .map_err(|e| e.to_string())?
+                .len();
+        }
+        let next_bytes = if state.changes.is_empty() {
+            2 + entry_len
+        } else {
+            state.changes_bytes + 1 + entry_len
+        };
+        if next_bytes > LIMIT {
             return Err("catalog_resync_required".into());
         }
+        state.changes_bytes = next_bytes;
+        state.changes.push(entry);
     }
     let mut changes = Vec::new();
     let mut partitions = Vec::new();
