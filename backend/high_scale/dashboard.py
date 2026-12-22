@@ -31,7 +31,6 @@ from backend.high_scale._common import (
     request_filter_clauses,
     visible_fact_clauses,
     visible_publication_fence_sql,
-    visible_rollup_publication_fence_sql,
 )
 from backend.high_scale._common import (
     range_value as _range_value,
@@ -40,6 +39,8 @@ from backend.high_scale.aggregate_query import (
     AggregateRequest,
     _hourly_edge_time_clause,
     can_use_hourly_rollup,
+    hourly_rollup_params,
+    hourly_rollup_sql,
     query_clickhouse_aggregate,
     query_clickhouse_aggregates_batch,
 )
@@ -495,15 +496,14 @@ def _time_series(
         h_start, h_end = hourly_bounds
         start_utc = start.astimezone(UTC)
         end_utc = end.astimezone(UTC)
-        h_params = {**params, "h_start": h_start, "h_end": h_end}
+        h_params = {**params, **hourly_rollup_params(h_start, h_end)}
         edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-        rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-        union_sql = (
-            "SELECT bucket_start, sum(request_count) AS request_count FROM request_aggregates_1h "
-            "WHERE service_id={service_id:String} AND dimension={count_dimension:String} "
-            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-            f"AND {rollup_fence} "
-            "GROUP BY bucket_start"
+        union_sql = hourly_rollup_sql(
+            service.client,
+            service.service_id,
+            select="bucket_start, sum(request_count) AS request_count",
+            where="dimension={count_dimension:String}",
+            group_by="bucket_start",
         )
         if edge_clause is not None:
             union_sql += (

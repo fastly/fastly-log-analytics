@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import json
 import logging
@@ -2195,6 +2196,20 @@ def test_maps_each_aggregate_domain_to_its_table(domain, table, metric_column) -
     AggregateBatchAdapter(client).insert(_batch(domain))
     facts = client.inserts[1]
     assert facts[0] == table and metric_column in facts[1]
+
+
+def test_rows_that_mark_a_batchs_hours_are_written_before_the_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hourly readers find a half-written batch by these rows, so no earlier chunk may hold only the others."""
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "2")
+    rows = tuple(
+        {"bucket_start": f"2026-09-11T0{hour}:00:00+00:00", "dimension": dimension, "value": "x", "count": 1}
+        for hour in (1, 2)
+        for dimension in ("url", "status", "country", "method")
+    )
+    client = FakeHttpClickHouse()
+    AggregateBatchAdapter(client).insert(dataclasses.replace(_batch(), rows=rows))
+    chunks = [[row[2] for row in rows] for table, _, rows in client.inserts if table == "request_aggregates"]
+    assert chunks == [["status", "method"], ["status", "method"], ["url", "country"], ["url", "country"]]
 
 
 def test_duplicate_retry_does_not_insert_twice() -> None:

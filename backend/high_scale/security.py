@@ -23,7 +23,6 @@ from backend.high_scale._common import (
     parse_time_window,
     pk_range_or_expr,
     visible_publication_fence_sql,
-    visible_rollup_publication_fence_sql,
 )
 from backend.high_scale._common import (
     bucket as _bucket,
@@ -555,18 +554,23 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, 
 
     is_real_ch = is_real_clickhouse_client(service.client)
     if is_real_ch and not scope.filtered and scope.start is not None and scope.end is not None:
-        from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
+        from backend.high_scale.aggregate_query import (
+            _hourly_edge_time_clause,
+            can_use_hourly_rollup,
+            hourly_rollup_params,
+            hourly_rollup_sql,
+        )
 
         hourly_bounds = can_use_hourly_rollup(service.client, "request", scope.start, scope.end)
         if hourly_bounds is not None:
             h_start, h_end = hourly_bounds
             edge_clause = _hourly_edge_time_clause(scope.start, scope.end, h_start, h_end)
-            rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-            ua_union = (
-                "SELECT DISTINCT value AS ua FROM request_aggregates_1h "
-                "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
-                "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-                f"AND {rollup_fence}"
+            ua_union = hourly_rollup_sql(
+                service.client,
+                service.service_id,
+                select="value AS ua",
+                where="dimension='ua' AND value != ''",
+                group_by="ua",
             )
             if edge_clause is not None:
                 agg_fence = visible_publication_fence_sql(
@@ -581,8 +585,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, 
                 scope,
                 "wellknown_bots_uas",
                 f"SELECT DISTINCT ua FROM ({ua_union}) LIMIT 5000",
-                h_start=h_start,
-                h_end=h_end,
+                **hourly_rollup_params(h_start, h_end),
             )
         else:
             agg_fence = visible_publication_fence_sql(
@@ -1439,7 +1442,12 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
         if (cached := _security_memo.get(memo_key)) is not None:
             return cached
 
-    from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
+    from backend.high_scale.aggregate_query import (
+        _hourly_edge_time_clause,
+        can_use_hourly_rollup,
+        hourly_rollup_params,
+        hourly_rollup_sql,
+    )
 
     hourly_bounds = (
         can_use_hourly_rollup(service.client, "request", scope.start, scope.end) if not scope.filtered else None
@@ -1454,13 +1462,12 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
     elif hourly_bounds is not None and scope.start is not None and scope.end is not None:
         h_start, h_end = hourly_bounds
         edge_clause = _hourly_edge_time_clause(scope.start, scope.end, h_start, h_end)
-        rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-        union_sql = (
-            "SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates_1h "
-            "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
-            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-            f"AND {rollup_fence} "
-            "GROUP BY ua"
+        union_sql = hourly_rollup_sql(
+            service.client,
+            service.service_id,
+            select="value AS ua, sum(request_count) AS cnt",
+            where="dimension='ua' AND value != ''",
+            group_by="ua",
         )
         if edge_clause is not None:
             union_sql += (
@@ -1472,7 +1479,7 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
                 "GROUP BY ua"
             )
         ua_sql = f"SELECT ua, sum(cnt) AS cnt FROM ({union_sql}) GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"
-        ua_extra_params = {"h_start": h_start, "h_end": h_end}
+        ua_extra_params = hourly_rollup_params(h_start, h_end)
     else:
         ua_sql = (
             f"SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates "

@@ -48,6 +48,7 @@ from backend.routers import rum as rum_router
 from tests.conftest import override_request_context
 from tests.gates import gate, require_gate
 from tests.high_scale._clickhouse_image import CLICKHOUSE_TEST_IMAGE
+from tests.high_scale.conftest import strip_ttl
 
 _TREND_KEYS = ("bucket", "lcp", "cls", "views", "pageviews", "interactions", "errors")
 
@@ -1094,10 +1095,8 @@ def run_analytics() -> Iterator[Callable[..., dict[str, Any]]]:
             Path("backend/high_scale/sql/publication_schema.sql").read_text(),
         )
         # RUM queries join request_facts for edge timing, so the request schema must exist too.
-        req_schema = re.sub(
-            r"\nTTL [^;]*;",
-            ";",
-            prepare_schema_sql(Path("backend/high_scale/sql/request_schema.sql").read_text(), replicated=False),
+        req_schema = strip_ttl(
+            prepare_schema_sql(Path("backend/high_scale/sql/request_schema.sql").read_text(), replicated=False)
         )
         seed = pub_schema + "\n" + req_schema + "\n" + schema
         for table, domain, rows in (

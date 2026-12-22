@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse import ClickHouseError
 from backend.high_scale._common import (
+    ROLLUP_HOUR_DIMENSIONS,
     is_real_clickhouse_client,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
@@ -184,6 +185,40 @@ def _hourly_edge_time_clause(start_utc: datetime, end_utc: datetime, h_start: da
     return f"({' OR '.join(parts)})"
 
 
+_ROLLUP_DOMAIN = "request_aggregate"
+# A bundle repeats the clause up to 36 times, and ClickHouse refuses query text over 256 KiB.
+_MAX_UNPUBLISHED_CLAUSE_CHARS = 4000
+
+
+def hourly_rollup_params(h_start: datetime, h_end: datetime) -> dict[str, Any]:
+    return {"h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN}
+
+
+def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, group_by: str = "") -> str:
+    """Published rows of ``request_aggregates_1h``, for the caller to sum: a group can come back twice.
+
+    The table holds a row per batch, so filtering on ``batch_id`` reads every batch of every hour. Its
+    ``proj_hour_totals`` projection has those hours already summed, but only answers queries that don't mention
+    ``batch_id``. So only the hours an unpublished batch touches are read by batch.
+    """
+    hours = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
+    rows = f"SELECT {select} FROM request_aggregates_1h WHERE service_id={{service_id:String}} AND {where} AND {hours}"
+    grouping = f" GROUP BY {group_by}" if group_by else ""
+    unpublished = None
+    if is_real_clickhouse_client(client) and callable(getattr(client, "unpublished_batch_clause", None)):
+        unpublished = client.unpublished_batch_clause(service_id, _ROLLUP_DOMAIN, "rollup_domain")
+    if unpublished is None or len(unpublished) > _MAX_UNPUBLISHED_CLAUSE_CHARS:
+        return f"{rows} AND {visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)}{grouping}"
+    open_hours = (
+        "(SELECT groupUniqArray(bucket_start) FROM request_aggregates_1h WHERE service_id={service_id:String} "
+        f"AND dimension IN {ROLLUP_HOUR_DIMENSIONS} AND {hours} AND {unpublished})"
+    )
+    return (
+        f"{rows} AND NOT has({open_hours}, bucket_start){grouping} UNION ALL "
+        f"{rows} AND has({open_hours}, bucket_start) AND NOT ({unpublished}){grouping}"
+    )
+
+
 _HEAVY_REQUEST_DIMENSIONS = frozenset({"client_ip", "ttl", "age", "asn", "city", "url", "ua", "referer", "digest"})
 
 _CONN_SMALL = "('2', '3', '4', '5', '2-5', '2\u20135')"
@@ -313,22 +348,21 @@ def query_clickhouse_aggregate(
                 h_start, h_end = hourly_bounds
                 start_utc = request.start.astimezone(UTC)
                 end_utc = request.end.astimezone(UTC)
-                h_params = {**params, "h_start": h_start, "h_end": h_end}
+                h_params = {**params, **hourly_rollup_params(h_start, h_end)}
                 edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
                 fence = visible_publication_fence_sql("request_aggregate")
-                rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-                tot_union = (
-                    "SELECT sum(request_count) AS request_count FROM request_aggregates_1h "
-                    "WHERE service_id={service_id:String} AND dimension={dimension:String} "
-                    f"AND bucket_start >= {{h_start:DateTime64(3)}} AND bucket_start < {{h_end:DateTime64(3)}} "
-                    f"AND {rollup_fence}"
+                tot_union = hourly_rollup_sql(
+                    client,
+                    request.service_id,
+                    select="sum(request_count) AS request_count",
+                    where="dimension={dimension:String}",
                 )
-                top_union = (
-                    f"SELECT {single_val_sql} AS value, sum(request_count) AS request_count FROM request_aggregates_1h "
-                    "WHERE service_id={service_id:String} AND dimension={dimension:String} "
-                    f"AND bucket_start >= {{h_start:DateTime64(3)}} AND bucket_start < {{h_end:DateTime64(3)}} "
-                    f"AND {rollup_fence} "
-                    "GROUP BY value"
+                top_union = hourly_rollup_sql(
+                    client,
+                    request.service_id,
+                    select=f"{single_val_sql} AS value, sum(request_count) AS request_count",
+                    where="dimension={dimension:String}",
+                    group_by="value",
                 )
                 if edge_clause is not None:
                     tot_union += (
@@ -561,19 +595,19 @@ def query_clickhouse_aggregates_batch(
                 h_start, h_end = hourly_bounds
                 start_utc = start.astimezone(UTC)
                 end_utc = end.astimezone(UTC)
-                h_params = {**params, "h_start": h_start, "h_end": h_end}
+                h_params = {**params, **hourly_rollup_params(h_start, h_end)}
                 edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
                 fence = visible_publication_fence_sql("request_aggregate")
-                rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
 
                 def _build_hourly_fast_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     sub_placeholders, sub_params = _dimension_query_params(h_params, dims_subset)
                     dim_in = f"dimension IN ({', '.join(sub_placeholders)})"
-                    union_sql = (
-                        f"SELECT dimension, {batch_val_sql} AS value, request_count FROM request_aggregates_1h "
-                        f"WHERE service_id={{service_id:String}} AND {dim_in} "
-                        "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-                        f"AND {rollup_fence}"
+                    union_sql = hourly_rollup_sql(
+                        client,
+                        service_id,
+                        select=f"dimension, {batch_val_sql} AS value, sum(request_count) AS request_count",
+                        where=dim_in,
+                        group_by="dimension, value",
                     )
                     if edge_clause is not None:
                         union_sql += (
@@ -609,11 +643,12 @@ def query_clickhouse_aggregates_batch(
                     for idx, dim in enumerate(dims_subset):
                         k = f"hdim_{idx}"
                         sub_params[k] = dim
-                        u_sql = (
-                            "SELECT value, request_count FROM request_aggregates_1h "
-                            f"WHERE service_id={{service_id:String}} AND dimension={{{k}:String}} "
-                            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-                            f"AND {rollup_fence}"
+                        u_sql = hourly_rollup_sql(
+                            client,
+                            service_id,
+                            select="value, sum(request_count) AS request_count",
+                            where=f"dimension={{{k}:String}}",
+                            group_by="value",
                         )
                         if edge_clause is not None:
                             u_sql += (

@@ -82,6 +82,7 @@ from backend.repositories.insights import registry
 from backend.repositories.query import MAX_QUERY_ROWS
 from tests.gates import gate
 from tests.high_scale._clickhouse_image import CLICKHOUSE_TEST_IMAGE
+from tests.high_scale.conftest import strip_ttl
 
 
 def identity(ordinal: int = 0, **overrides: Any) -> dict[str, Any]:
@@ -1087,7 +1088,7 @@ def _schema() -> str:
         )
         text = re.sub(r"ReplicatedMergeTree\([^;]*?\)", "MergeTree()", text)
         text = re.sub(r"ReplicatedSummingMergeTree\([^;]*?\)", "SummingMergeTree()", text)
-        parts.append(re.sub(r"\nTTL [^;]*;", ";", text))
+        parts.append(strip_ttl(text))
     return "\n".join(parts)
 
 
@@ -1210,6 +1211,62 @@ def test_fresh_clickhouse_schema_install_runs_every_statement_without_error(
         timeout=300,
     )
     assert completed.returncode == 0, completed.stderr[-2000:]
+
+
+@_CH_SKIP
+def test_hourly_rollup_answers_from_its_projection_exactly_as_the_batch_filter_does() -> None:
+    """Every hour of a day, one still being ingested, against the filter that reads a row per batch."""
+    from backend.high_scale import aggregate_query as aq
+    from backend.high_scale.archive import clickhouse_batch
+
+    day = (NOW - timedelta(days=2)).replace(hour=0, minute=0, second=0)
+    window = {"service_id": SERVICE, "h_start": f"{day:%F %T}", "h_end": f"{day + timedelta(days=1):%F %T}"}
+    installed: list[str] = []
+    clickhouse_batch.install_clickhouse_schema(SimpleNamespace(execute=installed.append))  # type: ignore[arg-type]
+    batch = "toUUID(MD5(toString(b)))"
+    seed = [
+        # 40 batches an hour; batch 25 is unpublished and also has rows in hour 3, far from its own.
+        "INSERT INTO high_scale_batch_publications (batch_id, service_id, domain, generation, batch_digest, "
+        "expected_rows, visible_rows, quorum_acked, publication_state, manifest_version, updated_at) "
+        f"SELECT toString({batch}), '{SERVICE}', 'request_aggregate', '1', 'd', 1, 1, 1, "
+        "if(b = 25, 'pending', 'visible'), 1, now() FROM (SELECT number AS b FROM numbers(960))",
+        "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
+        f"SELECT '{SERVICE}', toDateTime('{day:%F %T}', 'UTC') + INTERVAL intDiv(b, 40) HOUR, "
+        f"arrayJoin(['status', 'method', 'pop']), toString(b % 3), b + 1, {batch} "
+        "FROM (SELECT number AS b FROM numbers(960))",
+        "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
+        f"SELECT '{SERVICE}', toDateTime('{day:%F} 03:00:00', 'UTC'), arrayJoin(['status', 'pop']), '0', 5000, "
+        f"{batch} FROM (SELECT 25 AS b)",
+    ]
+    hidden = (
+        "batch_id IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='request_aggregate' "
+        "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
+    )
+    live = SimpleNamespace(_http=SimpleNamespace(_transport=object()), unpublished_batch_clause=lambda *_: hidden)
+    shape = {"select": "value, sum(request_count) AS n", "where": "dimension='pop'", "group_by": "value"}
+    split, fenced = (aq.hourly_rollup_sql(client, SERVICE, **shape) for client in (live, object()))
+    totals = "SELECT value, sum(n) AS n FROM ({}) GROUP BY value ORDER BY value FORMAT TSV"
+    script = [
+        *installed,
+        *seed,
+        totals.format(split),
+        totals.format(fenced),
+        "SELECT countIf(explain LIKE '%proj_hour_totals%') > 0 FROM (EXPLAIN indexes = 1, projections = 1 "
+        f"SELECT value, sum(n) AS n FROM ({split}) GROUP BY value)",
+    ]
+    completed = subprocess.run(
+        ["docker", "run", "--rm", "-i", "--entrypoint", "clickhouse", CLICKHOUSE_TEST_IMAGE, "local", "--multiquery"]
+        + [f"--param_{name}={value}" for name, value in window.items()],
+        input=";\n".join(script) + ";\n",
+        text=True,
+        capture_output=True,
+        timeout=300,
+    )
+    assert completed.returncode == 0, completed.stderr[-2000:]
+    lines = completed.stdout.strip().splitlines()
+    want = [f"{v}\t{sum(b + 1 for b in range(960) if b % 3 == v and b != 25)}" for v in range(3)]
+    assert lines == [*want, *want, "1"]
 
 
 @pytest.fixture
@@ -2653,15 +2710,17 @@ def test_request_schema_defines_dimension_projection_and_hourly_rollup_mv() -> N
     assert "CREATE TABLE IF NOT EXISTS request_aggregates_1h" in request_sql
     assert "ReplicatedSummingMergeTree" in request_sql
     assert "ORDER BY (service_id, dimension, bucket_start, value, batch_id)" in request_sql
+    hourly = " ".join(_create_body(request_sql, "request_aggregates_1h").split())
+    projection = hourly[hourly.index("PROJECTION proj_hour_totals") :]
+    assert "GROUP BY service_id, dimension, bucket_start, value" in projection and "batch_id" not in projection
+    assert "deduplicate_merge_projection_mode = 'rebuild'" in request_sql
     assert "CREATE MATERIALIZED VIEW IF NOT EXISTS request_aggregates_1h_mv" in request_sql
     assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair" in request_sql
     assert "ReplicatedReplacingMergeTree(repair_generation)" in request_sql
     assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker" in request_sql
     assert "CREATE VIEW IF NOT EXISTS request_insight_hourly_v2_effective" in request_sql
     assert "r.repair_generation = m.repair_generation" in request_sql
-    assert "\n    batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000')\n" in _create_body(
-        request_sql, "request_aggregates_1h"
-    )
+    assert "batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000'), PROJECTION" in hourly
     assert "sum(request_count) AS request_count" in request_sql
     assert "\n    `_cf_cache` LowCardinality(String) MATERIALIZED custom_fields['cache'],\n" in _create_body(
         request_sql, "request_facts"

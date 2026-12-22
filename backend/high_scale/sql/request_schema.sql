@@ -159,12 +159,27 @@ CREATE TABLE IF NOT EXISTS request_aggregates_1h
     dimension LowCardinality(String),
     value String,
     request_count UInt64,
-    batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000')
+    batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000'),
+    PROJECTION proj_hour_totals
+    (
+        SELECT
+            service_id,
+            dimension,
+            bucket_start,
+            value,
+            sum(request_count)
+        GROUP BY
+            service_id,
+            dimension,
+            bucket_start,
+            value
+    )
 )
 ENGINE = ReplicatedSummingMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h', '{replica}')
 PARTITION BY toYYYYMM(bucket_start)
 ORDER BY (service_id, dimension, bucket_start, value, batch_id)
-TTL bucket_start + INTERVAL 90 DAY;
+TTL bucket_start + INTERVAL 90 DAY
+SETTINGS deduplicate_merge_projection_mode = 'rebuild';
 
 DROP VIEW IF EXISTS request_aggregates_1h_mv;
 

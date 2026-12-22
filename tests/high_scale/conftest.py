@@ -566,6 +566,13 @@ def free_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def strip_ttl(ddl: str) -> str:
+    """Fixture rows outlive the TTL. The hourly table keeps its setting, which its projection needs to exist."""
+    import re
+
+    return re.sub(r"\nTTL [^;]*?(\nSETTINGS deduplicate_[^;]*)?;", r"\1;", ddl)
+
+
 def clickhouse_single_node_ddl(sql_root: Path = _SQL_ROOT) -> list[str]:
     """Load High-Scale ClickHouse schema SQL statements rewritten for single-node MergeTree."""
     import re
@@ -580,7 +587,7 @@ def clickhouse_single_node_ddl(sql_root: Path = _SQL_ROOT) -> list[str]:
         )
         text = re.sub(r"ReplicatedMergeTree\([^;]*?\)", "MergeTree()", text)
         text = re.sub(r"ReplicatedSummingMergeTree\([^;]*?\)", "SummingMergeTree()", text)
-        text = re.sub(r"\nTTL [^;]*;", ";", text)
+        text = strip_ttl(text)
         text = re.sub(r"--[^\n]*", "", text)
         statements += [s.strip() for s in text.split(";") if s.strip()]
     return statements

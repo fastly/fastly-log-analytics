@@ -33,7 +33,6 @@ from backend.high_scale._common import (
     pk_range_or_expr,
     resolve_asn_display_labels,
     visible_publication_fence_sql,
-    visible_rollup_publication_fence_sql,
 )
 from backend.high_scale._common import (
     percentiles as _percentiles,
@@ -827,7 +826,12 @@ def network_health(
                     shared_asns = top_asn_fut.result(timeout=5.0) if top_asn_fut is not None else None
                     local_top_asns = [asn for asn in shared_asns or [] if asn > 0][:top_n]
                     if not local_top_asns:
-                        from backend.high_scale.aggregate_query import _hourly_edge_time_clause, can_use_hourly_rollup
+                        from backend.high_scale.aggregate_query import (
+                            _hourly_edge_time_clause,
+                            can_use_hourly_rollup,
+                            hourly_rollup_params,
+                            hourly_rollup_sql,
+                        )
 
                         hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
                         agg_fence = visible_publication_fence_sql(
@@ -836,12 +840,12 @@ def network_health(
                         if hourly_bounds is not None:
                             h_start, h_end = hourly_bounds
                             edge_clause = _hourly_edge_time_clause(start, end, h_start, h_end)
-                            rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
-                            union_sql = (
-                                "SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates_1h "
-                                "WHERE service_id={service_id:String} AND dimension='asn' AND value != '' "
-                                "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
-                                f"AND {rollup_fence} GROUP BY asn_s"
+                            union_sql = hourly_rollup_sql(
+                                service.client,
+                                service.service_id,
+                                select="value AS asn_s, sum(request_count) AS cnt",
+                                where="dimension='asn' AND value != ''",
+                                group_by="asn_s",
                             )
                             if edge_clause is not None:
                                 union_sql += (
@@ -855,7 +859,7 @@ def network_health(
                             top_asn_rows = trace.run(
                                 "top_asns",
                                 lambda: service.client.execute(
-                                    top_asn_sql, {**params, "h_start": h_start, "h_end": h_end}
+                                    top_asn_sql, {**params, **hourly_rollup_params(h_start, h_end)}
                                 ),
                                 source="projection",
                             )

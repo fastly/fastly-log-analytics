@@ -41,6 +41,9 @@ class _FakeRealClickHouseClient(ClickHouseClient):
             return self._handler(query, params or {})
         return list(self._handler or [])
 
+    def unpublished_batch_clause(self, service_id: str, domain: str, domain_param: str) -> None:
+        return None
+
 
 def _service(client: _FakeRealClickHouseClient, sid: str = "svc-ch-ins") -> HighScaleService:
     return make_ch_test_service(client, sid, b"ch-ins-test-secret-32-bytes-000!")

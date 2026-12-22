@@ -200,3 +200,39 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
     assert res_1h["client_ip"].top_values == (("1.2.3.4", 8),)
     assert len(calls) == 2
     assert any("GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
+
+
+_HIDDEN = "batch_id IN (SELECT 'open')"
+
+
+def _live_client(hidden: str | None) -> SimpleNamespace:
+    return SimpleNamespace(
+        _http=SimpleNamespace(_transport=object()),
+        unpublished_batch_clause=lambda service_id, domain, param: hidden,
+    )
+
+
+def test_hourly_rollup_filters_by_batch_only_in_hours_an_unpublished_batch_touches() -> None:
+    sql = aq.hourly_rollup_sql(
+        _live_client(_HIDDEN),
+        "svc-1",
+        select="value, sum(request_count) AS n",
+        where="dimension='pop'",
+        group_by="value",
+    )
+    settled, unsettled = sql.split(" UNION ALL ")
+    open_hours = settled[settled.index("(SELECT groupUniqArray") : settled.index(", bucket_start) GROUP BY")]
+    assert _HIDDEN in open_hours and "dimension IN ('status', 'method')" in open_hours
+    assert "batch_id" not in settled.replace(open_hours, "")
+    assert unsettled.endswith(f"AND has({open_hours}, bucket_start) AND NOT ({_HIDDEN}) GROUP BY value")
+    assert settled.count("dimension='pop'") == unsettled.count("dimension='pop'") == 1
+
+
+# The last lists so many batches that repeating it per card would pass ClickHouse's query size limit.
+@pytest.mark.parametrize(
+    "client", [_live_client(None), SimpleNamespace(), object(), _live_client(f"batch_id IN ({'x' * 5000})")]
+)
+def test_hourly_rollup_filters_every_hour_when_unpublished_batches_are_unknown_or_many(client: object) -> None:
+    sql = aq.hourly_rollup_sql(client, "svc-1", select="sum(request_count) AS n", where="dimension='pop'")
+    assert "UNION ALL" not in sql
+    assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL" in sql

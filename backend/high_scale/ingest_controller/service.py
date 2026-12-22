@@ -28,6 +28,7 @@ from backend.high_scale._common import (  # noqa: F401
     GAMMA,
     MAX_PAGE_SIZE,
     RELATIVE_ERROR,
+    ROLLUP_HOUR_DIMENSIONS,
     VISIBLE_PUBLICATION_FENCE_SQL,
     ArchiveManifestCatalog,
     KeysetCursor,
@@ -680,6 +681,8 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
         else:
             table, metric_col = _AGGREGATE_TABLES[batch.domain]
             columns = ["service_id", "bucket_start", "dimension", "value", metric_col, "batch_id", "publication_state"]
+            # Readers find the hours a half-written batch touches by these rows, so they must land before the rest.
+            ordered = sorted(batch.rows, key=lambda row: row["dimension"] not in ROLLUP_HOUR_DIMENSIONS)
             mapped_rows = [
                 (
                     batch.service_id,
@@ -690,7 +693,7 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                     batch_uuid,
                     "visible",
                 )
-                for row in batch.rows
+                for row in ordered
             ]
         return self._publish_table_rows(
             table=table, columns=columns, mapped_rows=mapped_rows, batch=batch, batch_uuid=batch_uuid
