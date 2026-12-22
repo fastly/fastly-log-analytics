@@ -1313,12 +1313,19 @@ def test_usage_operations_prefers_local_service_log_over_platform(client):
         "service_id": svc,
         "logging_service_id": svc,
     }
+    params = {"start": "2026-11-22T12:00:00Z", "end": "2026-11-22T12:59:59Z", "by": "hour"}
     try:
         with patch("backend.routers.usage._fastly_api") as platform:
-            response = client.get(
-                "/api/usage/operations",
-                params={"start": "2026-11-22T12:00:00Z", "end": "2026-11-22T12:59:59Z", "by": "hour"},
-            )
+            # Usage logging is off by default: only Fastly's log deliveries reach the ledger.
+            with patch("backend.config.load_usage_logging_config", return_value={"enabled": False}):
+                logging_off = client.get("/api/usage/operations", params=params)
+            with patch("backend.config.load_usage_logging_config", return_value={"enabled": True}):
+                response = client.get("/api/usage/operations", params=params)
+        assert logging_off.status_code == 200
+        off_body = logging_off.json()
+        assert off_body["complete"] is False
+        assert off_body["total_class_a"] == 7
+        assert "Usage logging is off" in off_body["note"]
         assert response.status_code == 200
         body = response.json()
         assert body["source"] == "local"
@@ -1523,7 +1530,10 @@ def test_usage_operations_does_not_cache_incomplete_or_zero_totals(client):
 
     try:
         usage_router._USAGE_RESPONSE_MEMO.cache.clear()
-        with patch("backend.core.metadata.fos_usage.get_usage_operation_buckets", side_effect=fake_buckets):
+        with (
+            patch("backend.config.load_usage_logging_config", return_value={"enabled": True}),
+            patch("backend.core.metadata.fos_usage.get_usage_operation_buckets", side_effect=fake_buckets),
+        ):
             r1 = client.get(
                 "/api/usage/operations",
                 params={"start": "2026-11-22T12:00:00Z", "end": "2026-11-22T12:59:59Z", "by": "hour"},

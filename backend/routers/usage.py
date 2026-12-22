@@ -1220,6 +1220,7 @@ def usage_operations(
 ) -> UsageOperationsResponse:
     from typing import Literal, cast
 
+    from backend import config as svcconfig
     from backend.core.metadata.fos_usage import get_usage_operation_buckets
     from backend.utils.date_utils import parse_date_window
 
@@ -1230,6 +1231,7 @@ def usage_operations(
     src = source
     service_id = str(src.get("service_id") or src["name"])
     start_str, end_str = parse_date_window(start, end)
+    logging_on = bool(svcconfig.load_usage_logging_config().get("enabled"))
 
     ops_digest = digest_cache_key(
         {
@@ -1239,6 +1241,7 @@ def usage_operations(
             "g": granularity,
             "clamped": clamped_from_sub_hour,
             "req_by": requested_by if clamped_from_sub_hour else granularity,
+            "logging": logging_on,
         },
         {"service_id": service_id},
     )
@@ -1269,6 +1272,11 @@ def usage_operations(
             }
 
         note = "Measured from this service's local Object Storage operation ledger."
+        if not logging_on:
+            note = (
+                "Usage logging is off, so this install's own Object Storage operations aren't recorded "
+                "(Fastly's log deliveries still are). Turn on Log FOS / CDN usage in Admin."
+            )
         if clamped_from_sub_hour:
             note += f" Granularity '{requested_by}' normalized to '{granularity}'."
         payload = {
@@ -1277,12 +1285,12 @@ def usage_operations(
             "total_class_b": local["total_class_b"],
             "granularity": granularity,
             "source": "local",
-            "complete": True,
+            "complete": logging_on,
             "provenance": ["high-scale:usage_log"],
             "note": note,
             "fos_fields_found": ["usage_log.class_a", "usage_log.class_b"],
         }
-        if payload.get("complete") is not False and (payload["total_class_a"] != 0 or payload["total_class_b"] != 0):
+        if payload["total_class_a"] != 0 or payload["total_class_b"] != 0:
             _USAGE_RESPONSE_MEMO.put(ops_memo_key, payload)
         return payload
 
