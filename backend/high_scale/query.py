@@ -56,6 +56,7 @@ from backend.high_scale.archive import (
     build_rum_event_id,
     row_matches_serving_domain,
 )
+from backend.high_scale.archive.query_metering import archive_query_tag, record_archive_query_requests
 from backend.high_scale.capture import WAF_RULE_FIELDS
 from backend.models.analytics import QueryRequest as DashboardQueryRequest
 from backend.repositories.query import MAX_QUERY_ROWS
@@ -7695,6 +7696,8 @@ def query_endpoint(
             slo_views[mv_tbl] = view
 
     archive_manifests_truncated = False
+    archive_tag: str | None = None
+    archive_url = ""
     if archive_tables:
         from backend.core.fos_client import get_source_for_service
 
@@ -7738,6 +7741,9 @@ def query_endpoint(
         else:
             url = f"{url.rstrip('/')}/{bucket}/archive/{leaf}"
         settings["schema_inference_mode"] = "union"
+        archive_url = url
+        if archive_tag := archive_query_tag():
+            settings["log_comment"] = archive_tag
 
         timestamp_replace = (
             "ifNull(formatDateTime(_archive_precise_timestamp, '%Y-%m-%dT%H:%i:%s.%fZ', 'UTC'), timestamp) AS timestamp"
@@ -7888,6 +7894,9 @@ def query_endpoint(
                 **slo_coverage,
             )
         raise RuntimeError(err_msg) from e
+    finally:
+        if archive_tag:
+            record_archive_query_requests(client, service.service_id, archive_tag, archive_url)
     timer.mark("execute", t0)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     compact_sql = _compact_sql_for_debug(sql.strip())

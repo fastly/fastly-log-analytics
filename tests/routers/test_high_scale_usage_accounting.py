@@ -608,6 +608,63 @@ def test_log_activity_counts_raw_log_lines_not_expanded_rows():
     assert sum(rows for _, rows, _ in activity) == 11
 
 
+@pytest.mark.parametrize("fails", [False, True], ids=["ok", "clickhouse_error"])
+def test_archive_query_records_clickhouse_object_storage_requests(monkeypatch, fails):
+    from backend import config
+    from backend.config import ClickHouseConfig
+    from backend.core import fos_client
+    from backend.core.clickhouse import ClickHouseClient
+    from backend.core.metadata import fos_usage
+    from backend.high_scale import query as hs_query
+    from backend.models.analytics import QueryRequest
+
+    monkeypatch.setattr(config, "is_usage_logging_enabled", lambda: True)
+    monkeypatch.setattr(
+        fos_client,
+        "get_source_for_service",
+        lambda _: {"endpoint": "fos.example", "bucket": "b", "access_key_id": "AK", "secret_access_key": "SK"},
+    )
+    monkeypatch.setattr(hs_query, "_resolve_archive_manifest_ids", lambda *_: ("aaaa1111", "bbbb2222"))
+    client = ClickHouseClient(
+        ClickHouseConfig(host="localhost", port=8123, database="default", user="default", password="")
+    )
+    tags: list[str] = []
+    lookups: list[str] = []
+
+    def _fake_request(_operation, *, data=None, settings=None, content=None):
+        sql = data["query"]
+        if sql == "SYSTEM FLUSH LOGS query_log":
+            return []
+        if "system.query_log" in sql:
+            lookups.append(data["param_log_comment"])
+            return [{"queries": 1, "head_objects": 2, "get_objects": 3, "list_objects": 1}]
+        tags.append((settings or {}).get("log_comment", ""))
+        if fails:
+            raise RuntimeError("S3 access denied")
+        return [{"url": "/a"}]
+
+    monkeypatch.setattr(client, "_request", _fake_request)
+    service = SimpleNamespace(service_id=f"svc{uuid4().hex[:19]}", client=client)
+    request = QueryRequest(sql="SELECT url FROM archive_logs LIMIT 5")
+
+    if fails:
+        with pytest.raises(RuntimeError, match="access denied"):
+            hs_query.query_endpoint(service, request, None, None, mask_ips=False)
+    else:
+        assert hs_query.query_endpoint(service, request, None, None, mask_ips=False)["row_count"] == 1
+
+    assert len(tags) == 1 and tags[0]
+    assert lookups == tags
+    now = datetime.now(UTC)
+    ledger = fos_usage.get_usage_operation_buckets(
+        service.service_id,
+        (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00Z"),
+        (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:00:00Z"),
+        by="hour",
+    )
+    assert (ledger["total_class_b"], ledger["total_class_a"]) == (5, 1)
+
+
 @pytest.mark.no_postgres
 def test_clickhouse_row_counts_per_bucket_uses_prewhere(monkeypatch):
     from datetime import UTC, datetime, timedelta

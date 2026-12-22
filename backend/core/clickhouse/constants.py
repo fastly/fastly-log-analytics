@@ -197,6 +197,7 @@ _QUERY_SETTINGS = frozenset(
         "optimize_read_in_order",
         "insert_deduplication_token",
         "schema_inference_mode",
+        "log_comment",
     }
 )
 _PARAM_ESCAPES = {
