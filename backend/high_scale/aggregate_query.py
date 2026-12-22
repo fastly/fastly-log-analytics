@@ -219,7 +219,11 @@ def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, 
     )
 
 
-_HEAVY_REQUEST_DIMENSIONS = frozenset({"client_ip", "ttl", "age", "asn", "city", "url", "ua", "referer", "digest"})
+# Ranked one by one: sorting all their values together with the small fields' makes every card wait.
+# Browsers randomize ja3 per connection, so it has nearly as many values as there are requests.
+_HEAVY_REQUEST_DIMENSIONS = frozenset(
+    {"client_ip", "ttl", "age", "asn", "city", "url", "ua", "referer", "digest", "ja3"}
+)
 
 _CONN_SMALL = "('2', '3', '4', '5', '2-5', '2\u20135')"
 _CONN_MEDIUM = (

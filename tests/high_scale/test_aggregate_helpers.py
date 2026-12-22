@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -200,6 +201,32 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
     assert res_1h["client_ip"].top_values == (("1.2.3.4", 8),)
     assert len(calls) == 2
     assert any("GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
+
+
+def test_near_unique_ja3_is_never_ranked_in_the_same_sort_as_the_small_fields() -> None:
+    """A month of real browsers had 2.9 million JA3 values; sorted with 32 small fields they took 7 s of 8."""
+    ranked: list[tuple[str, set[Any]]] = []
+
+    class EmptyClient:
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            ranked.append((sql, set((params or {}).values())))
+            return []
+
+    aq.query_clickhouse_aggregates_batch(
+        EmptyClient(),
+        service_id="svc-1",
+        domain="request",
+        dimensions=["status", "country", "ja3"],
+        start=datetime(2026, 11, 17, 10, tzinfo=UTC),
+        end=datetime(2026, 11, 17, 16, tzinfo=UTC),
+        watermark=_wm(),
+    )
+    for table in ("request_aggregates_1h", "FROM request_aggregates "):
+        together = [values for sql, values in ranked if table in sql and "PARTITION BY dimension" in sql]
+        assert together and all("status" in values and "ja3" not in values for values in together)
+        assert any(table in sql and "ja3" in values for sql, values in ranked)
 
 
 _HIDDEN = "batch_id IN (SELECT 'open')"
