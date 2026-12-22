@@ -37,13 +37,9 @@ _spec.loader.exec_module(awv)
 def test_capacity_and_recovery_contract_is_explicit() -> None:
     text = " ".join((_REPO_ROOT / "docs/runbooks/high-scale-capacity-and-recovery.md").read_text().split())
     for needle in (
-        "1M request events/sec",
-        "2M sustained",
-        "5M burst",
-        "500k RUM sustained",
-        "1M RUM burst",
+        "19,500 requests per second",
+        "never silently samples or discards events",
         "15 minutes",
-        "silently sampling or discarding events",
         "FOS is the durable source of truth",
         "request, RUM vitals, RUM errors, and CMCD",
     ):

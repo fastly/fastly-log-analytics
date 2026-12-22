@@ -55,9 +55,7 @@ budget is feasible only when the slowest measured stage can sustain the
 required replay rate after reserving live-ingest capacity.
 
 As an illustrative calculation for 2,000,000 request events/sec and a 15-minute
-recovery window (beyond the 1,000,000 events/sec qualification goal — see
-[docs/runbooks/high-scale-capacity-and-recovery.md](../runbooks/high-scale-capacity-and-recovery.md)),
-the minimum replay rate would be 192,000,000 events/sec before live-ingest
+recovery window, the minimum replay rate would be 192,000,000 events/sec before live-ingest
 reservation (256,000,000 events/sec with a 25% reservation).
 
 ## Consequences

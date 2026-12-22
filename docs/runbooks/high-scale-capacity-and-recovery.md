@@ -1,18 +1,8 @@
-# High-Scale Capacity and Recovery Contract
+# High-Scale Capacity and Recovery
 
-**Qualification status:** the current initial sustained qualification goal is **1M request events/sec**, with 30 days of full request-level history, two active dashboard users and a five-user stress case. Higher burst rates remain qualification proposals. The 2M/5M rates and topology/replay figures below are earlier design objectives and mixed measurement/model inputs, not demonstrated production capacity. Small stage tests and passing correctness tests do not qualify target-scale ingest, query latency, availability or recovery. No target-scale traffic run or infrastructure change is authorized by these goals.
+One install handles up to **19,500 requests per second** on the [hardware below](#rated-capacity). When more than that arrives, High-Scale falls behind and catches up later. It never silently samples or discards events.
 
-The current qualification goal is for the High-Scale data plane to sustain 1M
-request events/sec without dropping data. Earlier 2M sustained, 5M burst, 500k
-RUM sustained, and 1M RUM burst figures remain modelled design objectives, not
-qualified production capacity. Overload must increase lag and backlog rather
-than silently sampling or discarding events.
-
-The replacement-instance target is ingest acceptance within two minutes and
-usable triage for the latest 24 hours within 15 minutes. The 15-minute target
-is decomposed into ingest acceptance, triage availability, exact raw-query
-availability, and full rebuild completion. RPO is zero for acknowledged
-archive writes.
+If an install has to be replaced, it should accept new logs within two minutes and have the latest 24 hours usable within 15 minutes. Anything the archive has acknowledged is never lost.
 
 ## Watermarks and tiers
 
@@ -28,13 +18,7 @@ pages at 500 rows and uses signed keyset cursors. Its `QueryResponseMetadata`
 includes the domain watermark, exactness, coverage, freshness lag and error
 state. This is not a common envelope for every dashboard response.
 
-## Recovery qualification
-
-Qualification measures FOS read/decode, normalization, archive verification,
-ClickHouse insert, replication, aggregate rebuild, and live-ingest reservation
-separately. A recovery claim is valid only when the slowest stage sustains the
-required replay rate for the complete target window while the live reservation
-remains available.
+## Recovery
 
 FOS is the durable source of truth and recovery authority. ClickHouse backups
 may accelerate recovery but cannot replace the verified archive. Source
@@ -167,42 +151,3 @@ three Keeper members. Development profiles may use one replica and a reduced
 Keeper topology, but must not claim production availability. Per-service
 fairness is intended to guarantee minimum progress while allowing idle capacity
 to be borrowed by active services.
-
-## Design targets above the rated capacity (not demonstrated)
-
-These are model projections for larger deployments, not results. Plan with the [rated capacity](#rated-capacity).
-
-### 1. Earlier 2M Events/sec Design Objective
-
-- At 10s log period and ~100 rows/object: 20,000 objects/sec across edge POPs = 400 pages/sec (at 50 objects/page).
-- Worker fleet: ~150–200 worker cores running independent key-range partitioned loops.
-- ClickHouse: 2 shards x 2 replicas with Keeper, absorbing 400–800 blocks/sec with `replicated_deduplication_window=10000` and `replicated_deduplication_window_seconds=86400`.
-
-### 2. Modelled ClickHouse Node Topology Table
-
-These are model inputs and projections, not benchmark results. The
-`deploy/chart/clickhouse/` chart sets the replicated deduplication window to
-10,000 blocks and 86,400 seconds by default. It doesn't set a local deduplication
-window or raise the replicated window automatically as you add shards.
-
-| Topology | Shards x Replicas | Modelled Ingest Capacity (blocks/s) | Modelled Max Sustained RPS | Dedup Engine & Window | Active Parts per Day Partition |
-|---|---|---|---|---|---|
-| **Single Node** | 1 x 1 | – | 19,500 RPS ([rated](#rated-capacity)) | `MergeTree` (model assumes 1,000 blocks of local deduplication) | 20–45 (compaction delay risk under load) |
-| **Small HA** | 1 x 2 | ~250 blocks/s | ~500k RPS | `ReplicatedMergeTree` + 3 Keeper | 10–25 |
-| **Standard Production** | **2 x 2** | **400–800 blocks/s** | **2.0M–2.5M RPS** | `ReplicatedMergeTree` + 3 Keeper (`10,000` blocks, `86,400s`) | **5–12** (optimal merge speed, 0 throttle) |
-| **Peak Burst** | 4 x 2 | 1,600–2,500 blocks/s | 5.0M+ RPS | `ReplicatedMergeTree` + 3 Keeper (`20,000` blocks, `86,400s`) | 4–8 |
-
-### 3. Replay Qualification Arithmetic (128M Events/sec Goal)
-
-Per ADR-21 §Recovery Capacity:
-
-1. **Recovery Target:** Usable triage for the latest 24 hours within 15 minutes (900 seconds) after volume loss.
-2. **Event Math:**
-   - At the 1,000,000 RPS sustained qualification goal, a 24-hour window holds $1{,}000{,}000 \times 86{,}400 = 86.4\text{ Billion events}$.
-   - Minimum raw replay rate required before live reservation: $\frac{86.4\text{B}}{900\text{s}} = 96{,}000{,}000\text{ events/sec}$.
-   - Reserving **25% live-ingest capacity** during recovery: $\frac{96{,}000{,}000}{0.75} = \mathbf{128{,}000{,}000\text{ events/sec}}$ qualification goal.
-3. **Stage-by-Stage Qualification:**
-   - **Archive Read:** Batch manifest Parquet files (50–100 sources per manifest, 5k–100k events per artifact) require reading ~1,280 to 25,600 artifacts/sec. At ~50 bytes/event compressed Parquet, aggregate FOS read bandwidth required across the replay worker pool is $\approx 6.4\text{ GB/s}$, distributed over parallel HTTP/S3 GET connections.
-   - **Decode & insert:** `iter_bounded_parquet_rows` reads PyArrow batches and calls `to_pylist()`. `_read_manifest_rows` materializes the Python row dictionaries for the artifact and verifies the row count and canonical digest. `ClickHouseClient.insert_rows` sends `JSONCompactEachRow` over HTTP. Include row conversion, verification and serialization in replay measurements.
-   - **ClickHouse Bulk Ingestion:** The model assumes a 2-shard ClickHouse cluster with `max_insert_block_size=1048576` can reach 150M–300M rows/sec during dedicated replay mode. Qualification must measure this stage.
-   - **Live Ingest Protection:** The model reserves 25% of CPU cores and database connections for live ingest. Qualification must verify that replay causes no dropped events or added ingest lag.
