@@ -696,12 +696,7 @@ fn reset_seeded() -> (Platform, admin::Service) {
             json!({"plan_id": "committed", "lease_until": 0}),
         );
     }
-    for key in [
-        "retention:last_sweep",
-        "retention:purge",
-        "history:x",
-        "cron:state",
-    ] {
+    for key in ["history:x", "cron:state"] {
         seed(&platform, key, json!({"kept": true}));
     }
     advance_clock(&platform, admin::reset::FENCE_WAIT_S);
@@ -794,12 +789,7 @@ fn reset_state_moves_cursor_and_floor_to_reset_minute() {
     ] {
         assert!(!records.contains_key(key), "{key}");
     }
-    for key in [
-        "retention:last_sweep",
-        "retention:purge",
-        "history:x",
-        "cron:state",
-    ] {
+    for key in ["history:x", "cron:state"] {
         assert_eq!(records[key].value["kept"], true, "{key}");
     }
 }

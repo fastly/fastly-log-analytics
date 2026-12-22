@@ -500,7 +500,7 @@ fn stage_reserve_bounds_backend_calls_and_converges_across_ticks() {
     for _ in 0..20 {
         ticks += 1;
         fake.new_execution();
-        // Simulate cron startup + LAST_SWEEP_KEY read before sweep_stage invokes retention_sweep_from.
+        // Simulate cron startup + STATE_KEY read before sweep_stage invokes retention_sweep_from_state.
         fake.calls.set(3);
         let report = ingest::retention::retention_sweep_from(
             &store,
@@ -569,9 +569,7 @@ fn retention_sweep_uses_single_state_key_read_and_write_across_datasets() {
             .borrow()
             .iter()
             .any(|k| k == "retention:done_days"
-                || (k.starts_with("retention:")
-                    && k != ingest::retention::STATE_KEY
-                    && k != ingest::retention::PURGE_KEY)),
+                || (k.starts_with("retention:") && k != ingest::retention::STATE_KEY)),
         "unexpected per-dataset retention GETs: {:?}",
         fake.admin_gets.borrow()
     );
@@ -581,7 +579,7 @@ fn retention_sweep_uses_single_state_key_read_and_write_across_datasets() {
             .iter()
             .filter(|k| k.as_str() == ingest::retention::STATE_KEY)
             .count(),
-        1
+        2
     );
     assert_eq!(
         fake.admin_cases
@@ -592,32 +590,476 @@ fn retention_sweep_uses_single_state_key_read_and_write_across_datasets() {
         1
     );
     let saved = &fake.kv.borrow()[ingest::retention::STATE_KEY].1;
-    assert!(saved["datasets"].get("ops:cron_runs").is_some(), "{saved}");
-    assert!(
-        saved["datasets"].get("ops:api_telemetry").is_some(),
-        "{saved}"
-    );
-    if !first.more_pending {
-        fake.new_execution();
-        let second = ingest::retention::retention_sweep_from(
-            &store,
-            &OperationalLogSettings::default(),
-            4,
-            None,
-            0,
-        )
-        .unwrap();
-        assert!(!second.more_pending);
-        assert_eq!(
-            *fake.admin_gets.borrow(),
-            vec![
-                "ingest:watermark".to_string(),
-                ingest::retention::STATE_KEY.to_string(),
-                ingest::retention::PURGE_KEY.to_string(),
-            ]
-        );
-        assert!(fake.admin_cases.borrow().is_empty());
+    assert!(saved["purge_pending"].is_u64(), "{saved}");
+    assert!(first.more_pending, "lagged Add reread must defer cleanly");
+    assert!(!fake.kv.borrow().contains_key("retention:purge"));
+    assert!(!fake.kv.borrow().contains_key("retention:last_sweep"));
+}
+
+#[test]
+fn retention_sweep_folds_last_sweep_and_purge_pending_with_admin_cas_gen() {
+    use fastly_log_analytics::admin::ApiRequest;
+
+    struct CasGenRt {
+        inner: LaggingKv,
+        return_gen: Cell<bool>,
+        api_calls: Cell<u32>,
+        api_status: Cell<u16>,
+        force_conflict: Cell<bool>,
     }
+    impl CasGenRt {
+        fn new() -> Self {
+            Self {
+                inner: LaggingKv::default(),
+                return_gen: Cell::new(true),
+                api_calls: Cell::new(0),
+                api_status: Cell::new(200),
+                force_conflict: Cell::new(false),
+            }
+        }
+        fn reset_exec(&self) {
+            self.inner.new_execution();
+            self.api_calls.set(0);
+        }
+    }
+    impl SetupStores for CasGenRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for CasGenRt {
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            if key == "front_service_id" {
+                return Ok(Some("front123".into()));
+            }
+            self.inner.config(key)
+        }
+        fn secret(&self, key: &str) -> Result<Option<String>, String> {
+            Ok(Some(format!("tok-{key}")))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn checks(&self, r: bool) -> Result<Value, String> {
+            self.inner.checks(r)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn kv_ops(&self) -> u32 {
+            self.inner.kv_ops()
+        }
+        fn kv_class_a_ops(&self) -> u32 {
+            self.inner.kv_class_a_ops()
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.admin_cas_gen(key, generation, value)
+                .map(|(committed, _)| committed)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            if self.force_conflict.get() && key == ingest::retention::STATE_KEY {
+                self.inner.charge()?;
+                self.inner.kv_ops.set(self.inner.kv_ops.get() + 1);
+                self.inner.kv_class_a.set(self.inner.kv_class_a.get() + 1);
+                self.inner.admin_cases.borrow_mut().push(key.into());
+                return Ok((false, None));
+            }
+            let committed = self.inner.admin_cas(key, generation, value)?;
+            if !committed {
+                return Ok((false, None));
+            }
+            let next_gen = self.inner.kv.borrow().get(key).map(|(g, _)| g.to_string());
+            Ok((true, self.return_gen.get().then_some(next_gen).flatten()))
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_api(
+            &self,
+            _request: ApiRequest<'_>,
+        ) -> Result<fastly_log_analytics::admin::ApiResponse, String> {
+            self.inner.charge()?;
+            self.api_calls.set(self.api_calls.get() + 1);
+            Ok(fastly_log_analytics::admin::ApiResponse {
+                status: self.api_status.get(),
+                body: json!({}),
+                retry_after: None,
+            })
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(request)
+        }
+    }
+
+    let rt = CasGenRt::new();
+    let service = service();
+    let store = ingest::storage::Store {
+        runtime: &rt,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let settings = OperationalLogSettings::default();
+
+    // 1. Seed existing state (steady state after first sweep), then sweep with expired data.
+    rt.inner.kv.borrow_mut().insert(
+        ingest::retention::STATE_KEY.into(),
+        (1, json!({"done_days": {}, "datasets": {}})),
+    );
+    rt.inner.bucket.borrow_mut().insert(
+        "processed/ops/cron_runs/year=2026/month=01/day=01/hour=00/part.parquet".into(),
+        100,
+    );
+    rt.reset_exec();
+    let pre = rt.admin_get(ingest::retention::STATE_KEY).unwrap();
+    let report = ingest::retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        4,
+        None,
+        0,
+        Some(pre),
+        true,
+    )
+    .unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(!report.more_pending);
+    assert_eq!(rt.api_calls.get(), 1);
+    // 1 GET (state) + 2 CAS (mark purge_pending, final commit clearing purge_pending + setting last_sweep).
+    assert_eq!(
+        rt.inner
+            .admin_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("retention:"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ingest::retention::STATE_KEY]
+    );
+    assert_eq!(
+        rt.inner
+            .admin_cases
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("retention:"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![ingest::retention::STATE_KEY, ingest::retention::STATE_KEY,]
+    );
+    let saved = rt.inner.kv.borrow()[ingest::retention::STATE_KEY].1.clone();
+    assert!(saved.get("purge_pending").is_none(), "{saved}");
+    assert_eq!(saved["last_sweep"]["complete"], true, "{saved}");
+    assert!(!rt.inner.kv.borrow().contains_key("retention:purge"));
+    assert!(!rt.inner.kv.borrow().contains_key("retention:last_sweep"));
+
+    // 2. Repeat sweep (nothing expired, nothing dirty): 1 GET + 1 CAS (0 KV A delta, -2 KV B vs baseline).
+    rt.inner.clock.set(ingest::retention::SWEEP_INTERVAL_S);
+    rt.reset_exec();
+    let pre = rt.admin_get(ingest::retention::STATE_KEY).unwrap();
+    let repeat = ingest::retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        4,
+        None,
+        0,
+        Some(pre),
+        true,
+    )
+    .unwrap();
+    assert_eq!(repeat.deleted, 0);
+    assert!(!repeat.more_pending);
+    assert_eq!(rt.api_calls.get(), 0);
+    assert_eq!(
+        rt.inner
+            .admin_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("retention:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rt.inner
+            .admin_cases
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("retention:"))
+            .count(),
+        1
+    );
+
+    // 3. Purge retry: existing purge_pending is retried and cleared in 1 GET + 1 CAS (-2 KV A, -2 KV B).
+    let (g, mut v) = rt.inner.kv.borrow()[ingest::retention::STATE_KEY].clone();
+    v["purge_pending"] = json!(BASE);
+    rt.inner
+        .kv
+        .borrow_mut()
+        .insert(ingest::retention::STATE_KEY.into(), (g + 1, v));
+    rt.api_status.set(503);
+    rt.reset_exec();
+    let pre = rt.admin_get(ingest::retention::STATE_KEY).unwrap();
+    let failed = ingest::retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        4,
+        None,
+        0,
+        Some(pre),
+        true,
+    )
+    .unwrap();
+    assert!(failed.more_pending);
+    assert_eq!(
+        rt.inner.kv.borrow()[ingest::retention::STATE_KEY].1["purge_pending"],
+        BASE
+    );
+    assert_eq!(
+        rt.inner.kv.borrow()[ingest::retention::STATE_KEY].1["last_sweep"]["complete"],
+        false
+    );
+
+    rt.api_status.set(200);
+    rt.reset_exec();
+    let pre = rt.admin_get(ingest::retention::STATE_KEY).unwrap();
+    let retried = ingest::retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        4,
+        None,
+        0,
+        Some(pre),
+        true,
+    )
+    .unwrap();
+    assert!(!retried.more_pending);
+    assert_eq!(rt.api_calls.get(), 1);
+    assert_eq!(
+        rt.inner
+            .admin_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("retention:"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        rt.inner
+            .admin_cases
+            .borrow()
+            .iter()
+            .filter(|k| k.starts_with("retention:"))
+            .count(),
+        1
+    );
+    let cleared = rt.inner.kv.borrow()[ingest::retention::STATE_KEY].1.clone();
+    assert!(cleared.get("purge_pending").is_none(), "{cleared}");
+    assert_eq!(cleared["last_sweep"]["complete"], true, "{cleared}");
+
+    // 4. CAS conflict never overwrites purge_pending or last_sweep.
+    let (g, mut v) = rt.inner.kv.borrow()[ingest::retention::STATE_KEY].clone();
+    v["purge_pending"] = json!(BASE + 99);
+    v["last_sweep"] = json!({"at": BASE + 100, "complete": false, "next": 3});
+    let snapshot_before = v.clone();
+    rt.inner
+        .kv
+        .borrow_mut()
+        .insert(ingest::retention::STATE_KEY.into(), (g + 1, v));
+    rt.force_conflict.set(true);
+    rt.reset_exec();
+    let pre = rt.admin_get(ingest::retention::STATE_KEY).unwrap();
+    let err = ingest::retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        4,
+        None,
+        3,
+        Some(pre),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(err, "retention_state_conflict");
+    assert_eq!(
+        rt.inner.kv.borrow()[ingest::retention::STATE_KEY].1,
+        snapshot_before
+    );
+    rt.force_conflict.set(false);
+
+    // 5. When admin_cas_gen returns None and a concurrent writer replaced purge_pending before
+    // the fallback GET, return retention_state_conflict instead of clobbering.
+    let mut base_v = snapshot_before.clone();
+    base_v.as_object_mut().unwrap().remove("purge_pending");
+    base_v["done_days"] = json!({});
+    base_v["datasets"] = json!({});
+    rt.inner
+        .kv
+        .borrow_mut()
+        .insert(ingest::retention::STATE_KEY.into(), (10, base_v));
+    rt.inner.bucket.borrow_mut().insert(
+        "processed/ops/cron_runs/year=2026/month=01/day=02/hour=00/part.parquet".into(),
+        100,
+    );
+    rt.return_gen.set(false);
+    rt.reset_exec();
+    let pre = rt.admin_get(ingest::retention::STATE_KEY).unwrap();
+    // Simulate a concurrent writer changing purge_pending after mark_purge by overwriting the
+    // stored value and disabling before_write lag for this key.
+    struct RaceRt<'a>(&'a CasGenRt, Cell<bool>);
+    impl SetupStores for RaceRt<'_> {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.0.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.0.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.0.state_linked()
+        }
+    }
+    impl Runtime for RaceRt<'_> {
+        fn config(&self, key: &str) -> Result<Option<String>, String> {
+            self.0.config(key)
+        }
+        fn secret(&self, key: &str) -> Result<Option<String>, String> {
+            self.0.secret(key)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.0.random()
+        }
+        fn now(&self) -> u64 {
+            self.0.now()
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.0.vcpu_ms()
+        }
+        fn checks(&self, r: bool) -> Result<Value, String> {
+            self.0.checks(r)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.0.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.0.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.0.compute_service_version()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.0.admin_remaining_calls()
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.0.kv_list(prefix, cursor, limit)
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if self.1.get() && key == ingest::retention::STATE_KEY {
+                return Ok(Some(Record {
+                    generation: "99".into(),
+                    value: json!({
+                        "purge_pending": BASE + 777,
+                        "last_sweep": {"at": BASE + 100, "complete": false, "next": 3}
+                    }),
+                }));
+            }
+            self.0.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.admin_cas_gen(key, generation, value).map(|(c, _)| c)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            let res = self.0.admin_cas_gen(key, generation, value)?;
+            if res.0 && key == ingest::retention::STATE_KEY {
+                self.1.set(true);
+            }
+            Ok(res)
+        }
+        fn admin_api(
+            &self,
+            request: ApiRequest<'_>,
+        ) -> Result<fastly_log_analytics::admin::ApiResponse, String> {
+            self.0.admin_api(request)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.0.admin_fos(request)
+        }
+    }
+    let race = RaceRt(&rt, Cell::new(false));
+    let race_store = ingest::storage::Store {
+        runtime: &race,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let race_err = ingest::retention::retention_sweep_from_state(
+        &race_store,
+        &settings,
+        4,
+        None,
+        0,
+        Some(pre),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(race_err, "retention_state_conflict");
 }
 
 #[test]

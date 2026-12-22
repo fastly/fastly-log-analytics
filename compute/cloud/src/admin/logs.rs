@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 const JOB_KEY: &str = "logs:delete_history";
-const LAST_SWEEP_KEY: &str = "retention:last_sweep";
 const MAX_HISTORY_DAYS: u64 = 3650;
 /// CDN key read, state read and write, and the smallest useful chunk.
 const MIN_COMPACT_CALLS: u32 = 6;
@@ -190,7 +189,9 @@ fn status(runtime: &impl Runtime) -> Outcome {
         json!({
             "delete_history": get(JOB_KEY),
             "storage_reconcile": reconcile,
-            "last_sweep": get(LAST_SWEEP_KEY),
+            "last_sweep": get(retention::STATE_KEY)
+                .as_ref()
+                .and_then(retention::last_sweep_of),
             "backfill": get(crate::ingest::BACKFILL_KEY),
         }),
         None,
@@ -428,20 +429,29 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
     }
     caller(runtime, "cron:retention");
     let settings = telemetry::api::operational_settings(runtime);
-    let last = runtime.admin_get(LAST_SWEEP_KEY).ok().flatten();
-    let resume_from = last
+    let state_record = match runtime.admin_get(retention::STATE_KEY) {
+        Ok(record) => record,
+        Err(error) => return fail(503, &error),
+    };
+    let resume_from = state_record
         .as_ref()
-        .filter(|record| !record.value["complete"].as_bool().unwrap_or(true))
-        .map_or(0, |record| {
-            record.value["next"].as_u64().unwrap_or(0) as usize
-        });
+        .and_then(|record| retention::last_sweep_of(&record.value))
+        .filter(|last| !last.complete)
+        .map_or(0, |last| last.next);
     let store = installed.store(runtime, Instant::now());
     let reserve = retention::STAGE_CALL_RESERVE.max(AUDIT_TAIL);
-    let report =
-        match retention::retention_sweep_from(&store, &settings, reserve, None, resume_from) {
-            Ok(report) => report,
-            Err(error) => return fail(502, &error),
-        };
+    let report = match retention::retention_sweep_from_state(
+        &store,
+        &settings,
+        reserve,
+        None,
+        resume_from,
+        Some(state_record),
+        true,
+    ) {
+        Ok(report) => report,
+        Err(error) => return fail(502, &error),
+    };
     if !report.deleted_keys.is_empty() && runtime.admin_remaining_calls() >= AUDIT_TAIL + 4 {
         let buffer = LogBuffer::new(&installed.service.service_id, "manual-retention");
         write_parquet_deleted_logs(
@@ -453,12 +463,6 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
         );
         telemetry::flush_request_buffer(runtime, &buffer);
     }
-    note_sweep(
-        runtime,
-        last.as_ref().map(|r| r.generation.as_str()),
-        report.more_pending,
-        report.resume_from,
-    );
     done(
         json!({
             "deleted": report.deleted, "failed": report.failed, "bytes": report.bytes,
@@ -467,16 +471,6 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
         }),
         Some(("log_retention_sweep_requested", "retention".into())),
     )
-}
-
-fn note_sweep(
-    runtime: &impl Runtime,
-    generation: Option<&str>,
-    more_pending: bool,
-    resume_from: usize,
-) {
-    let value = json!({"at": runtime.now(), "complete": !more_pending, "next": resume_from});
-    let _ = runtime.admin_cas(LAST_SWEEP_KEY, generation, &value);
 }
 
 /// Most hours one billing read may cover: 31 days of hourly buckets per field.
@@ -923,9 +917,9 @@ pub const MAINT_STAGES: [&str; 8] = [
 
 /// Calls kept back for the cron_runs outbox write and the sweep marker after a stage.
 const TAIL: u32 = 3;
-/// Calls kept back on synchronous HTTP admin routes for `note_sweep` (1), `ProjectedStore`
+/// Calls kept back on synchronous HTTP admin routes for `ProjectedStore`
 /// `record_admin_action` (6 KV calls: 2 snapshot reads + 1 root CAS + 2 audit projection calls
-/// + 1 projection marker), and request buffer flush (1).
+/// + 1 projection marker) and request buffer flush (1). (`last_sweep` folds into `retention:state`.)
 const AUDIT_TAIL: u32 = 8;
 
 pub(super) struct MaintOutcome {
@@ -1255,19 +1249,16 @@ fn sweep_stage<R: Runtime>(
     if !admit_stage(runtime.admin_remaining_calls(), reserve + 3) {
         return None;
     }
-    let last = runtime.admin_get(LAST_SWEEP_KEY).ok()?;
+    let state_record = runtime.admin_get(retention::STATE_KEY).ok()?;
+    let last = state_record
+        .as_ref()
+        .and_then(|record| retention::last_sweep_of(&record.value));
     let resume_from = last
         .as_ref()
-        .filter(|record| !record.value["complete"].as_bool().unwrap_or(true))
-        .map_or(0, |record| {
-            record.value["next"].as_u64().unwrap_or(0) as usize
-        });
-    let due = last.as_ref().is_none_or(|record| {
-        !record.value["complete"].as_bool().unwrap_or(false)
-            || runtime
-                .now()
-                .saturating_sub(record.value["at"].as_u64().unwrap_or(0))
-                >= SWEEP_INTERVAL_S
+        .filter(|last| !last.complete)
+        .map_or(0, |last| last.next);
+    let due = last.as_ref().is_none_or(|last| {
+        !last.complete || runtime.now().saturating_sub(last.at) >= SWEEP_INTERVAL_S
     });
     if !due {
         return None;
@@ -1276,7 +1267,15 @@ fn sweep_stage<R: Runtime>(
     let span = VcpuSpan::start(runtime);
     let began = Instant::now();
     let before = runtime.admin_remaining_calls();
-    match retention::retention_sweep_from(store, settings, reserve, None, resume_from) {
+    match retention::retention_sweep_from_state(
+        store,
+        settings,
+        reserve,
+        None,
+        resume_from,
+        Some(state_record),
+        true,
+    ) {
         Ok(report) => {
             if !report.deleted_keys.is_empty() {
                 write_parquet_deleted_logs(
@@ -1297,12 +1296,6 @@ fn sweep_stage<R: Runtime>(
             } else {
                 "done"
             };
-            note_sweep(
-                runtime,
-                last.as_ref().map(|r| r.generation.as_str()),
-                report.more_pending,
-                report.resume_from,
-            );
         }
         Err(error) => {
             row.outcome = "error";

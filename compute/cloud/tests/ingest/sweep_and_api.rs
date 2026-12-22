@@ -161,7 +161,10 @@ fn sweep_purges_the_service_edge_cache_only_after_deleting() {
             format!("/service/v/purge/fla-fos-{SID}")
         )]
     );
-    assert!(!fake.kv.borrow().contains_key("retention:purge"));
+    assert!(fake.kv.borrow()[ingest::retention::STATE_KEY]
+        .1
+        .get("purge_pending")
+        .is_none());
 }
 
 #[test]
@@ -175,14 +178,17 @@ fn failed_edge_purge_is_retried_by_the_next_sweep() {
         first.more_pending,
         "a pending purge keeps the sweep running"
     );
-    assert!(fake.kv.borrow().contains_key("retention:purge"));
+    assert!(fake.kv.borrow()[ingest::retention::STATE_KEY].1["purge_pending"].is_u64());
 
     fake.api_status.set(200);
     let second = sweep_request(&fake);
     assert_eq!(second.deleted, 0);
     assert!(!second.more_pending);
     assert_eq!(fake.api_calls.borrow().len(), 2);
-    assert!(!fake.kv.borrow().contains_key("retention:purge"));
+    assert!(fake.kv.borrow()[ingest::retention::STATE_KEY]
+        .1
+        .get("purge_pending")
+        .is_none());
     sweep_request(&fake);
     assert_eq!(fake.api_calls.borrow().len(), 2);
 }
@@ -205,7 +211,7 @@ fn sweep_without_room_to_purge_leaves_the_purge_pending() {
     assert_eq!(report.deleted, 1);
     assert!(report.more_pending);
     assert!(fake.api_calls.borrow().is_empty());
-    assert!(fake.kv.borrow().contains_key("retention:purge"));
+    assert!(fake.kv.borrow()[ingest::retention::STATE_KEY].1["purge_pending"].is_u64());
 }
 
 #[test]
@@ -1756,9 +1762,15 @@ fn sweep_and_reconcile_endpoints_run_on_demand_and_are_audited() {
         "{deletes:?}"
     );
     assert!(
-        fake.kv.borrow().contains_key("retention:last_sweep"),
-        "sweep must reserve budget to persist retention:last_sweep"
+        fake.kv
+            .borrow()
+            .get(ingest::retention::STATE_KEY)
+            .and_then(|(_, v)| v.get("last_sweep"))
+            .is_some(),
+        "sweep must reserve budget to persist retention:state.last_sweep"
     );
+    assert!(!fake.kv.borrow().contains_key("retention:last_sweep"));
+    assert!(!fake.kv.borrow().contains_key("retention:purge"));
     assert!(
         fastly_log_analytics::shell::Runtime::admin_remaining_calls(&fake) >= 6,
         "sweep must reserve >= 6 calls for ProjectedStore::record_admin_action"
@@ -1850,7 +1862,13 @@ fn ticks_delete_converted_raw_objects_and_sweep_every_six_hours() {
         .collect();
     let old = put_processed(&fake, "processed/request/", BASE, "1-2-a-n1");
     let first = freshness::finish_tick(&fake);
-    let marker = || fake.kv.borrow()["retention:last_sweep"].1.clone();
+    let marker = || {
+        fake.kv
+            .borrow()
+            .get(ingest::retention::STATE_KEY)
+            .and_then(|(_, v)| v.get("last_sweep").cloned())
+            .unwrap_or(Value::Null)
+    };
     // Maintenance rotates between stages, and a sweep can exhaust its call budget mid-dataset.
     for _ in 0..SIX_HOURS / MAINT_INTERVAL_S {
         if marker()["complete"] == true {
@@ -2766,8 +2784,8 @@ mod compaction {
         let fake = Fake::new(BASE);
         seed_idle_backlog(&fake);
         fake.kv.borrow_mut().insert(
-            "retention:last_sweep".into(),
-            (1, json!({"at": BASE, "complete": true})),
+            ingest::retention::STATE_KEY.into(),
+            (1, json!({"last_sweep": {"at": BASE, "complete": true}})),
         );
         for _ in 0..16 {
             fake.now.set(fake.now.get() + 120);

@@ -260,7 +260,9 @@ pub fn is_compaction_state(key: &str) -> bool {
 }
 
 pub fn is_direct_rest_cas_key(key: &str) -> bool {
-    is_compaction_state(key) || key == crate::ingest::retention::RECONCILE_KEY
+    is_compaction_state(key)
+        || key == crate::ingest::retention::RECONCILE_KEY
+        || key == crate::ingest::retention::STATE_KEY
 }
 
 pub fn use_direct_rest_cas(
@@ -352,6 +354,9 @@ pub fn allow_stale_pop_overwrite(
     now_ms: u64,
 ) -> bool {
     if dead_generation != Some(tried_gen) || dead_since_ms == 0 {
+        return false;
+    }
+    if key == crate::ingest::retention::STATE_KEY {
         return false;
     }
     if is_compaction_state(key) {
@@ -1588,6 +1593,16 @@ mod tests {
                 90_000,
             ));
         }
+        // `retention:state` holds `purge_pending` and `last_sweep`; never blind-overwrite it.
+        assert!(!super::allow_stale_pop_overwrite(
+            crate::ingest::retention::STATE_KEY,
+            Some(&state_val),
+            &state_val,
+            Some("100"),
+            1_000,
+            "100",
+            120_000,
+        ));
         // Other coordinated keys require local write + >=2s dead gen.
         assert!(!super::allow_stale_pop_overwrite(
             "other",
@@ -2064,6 +2079,7 @@ mod tests {
         for key in [
             crate::ingest::compaction::STATE_KEY,
             crate::ingest::retention::RECONCILE_KEY,
+            crate::ingest::retention::STATE_KEY,
         ]
         .into_iter()
         .chain(crate::ingest::compaction::RUM_STATE_KEYS)
