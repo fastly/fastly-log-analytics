@@ -7,8 +7,9 @@ use super::{
         FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
         LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
         OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE,
-        STATE_KEY, SUB_BUNDLE_MIN, SUB_CHUNK, TABLE, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS,
-        WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY, SUB_BUNDLE_MIN, SUB_CHUNK, TABLE,
+        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
+        WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
@@ -299,9 +300,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         self.store.runtime.admin_remaining_calls() >= self.reserve + need
     }
 
+    /// vCPU spent, with what the execution still needs after this pass.
+    fn vcpu(&self) -> u64 {
+        let kept = if self.reserve >= STAGE_CALL_RESERVE {
+            STAGE_VCPU_RESERVE_MS
+        } else {
+            0
+        };
+        self.store.runtime.vcpu_ms() + kept
+    }
+
     fn stop(&mut self) -> bool {
         let runtime = self.store.runtime;
-        self.vcpu_seen = runtime.vcpu_ms();
+        self.vcpu_seen = self.vcpu();
         let reason = if runtime.admin_elapsed(self.store.started) >= WALL_STOP {
             Some("wall_time")
         } else if self.vcpu_seen >= VCPU_STOP_MS {
@@ -318,7 +329,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     /// [`Ctx::stop`] for a tree-fold node about to spend `fold_ms` more.
     fn node_stop(&mut self, level: u8, fold_ms: u64) -> bool {
         let runtime = self.store.runtime;
-        self.vcpu_seen = runtime.vcpu_ms();
+        self.vcpu_seen = self.vcpu();
         let limit = if level == 0 {
             NODE_VCPU_STOP_MS
         } else {
@@ -342,7 +353,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     fn write_stop(&self) -> bool {
         let runtime = self.store.runtime;
         runtime.admin_elapsed(self.store.started) >= WALL_STOP
-            || runtime.vcpu_ms() >= FINAL_WRITE_VCPU_STOP_MS
+            || self.vcpu() >= FINAL_WRITE_VCPU_STOP_MS
     }
 
     fn memory_stop(&self) -> bool {
@@ -547,6 +558,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let node_calls = if level > 0 { 2 } else { 1 };
             while folded_nodes < tail.len() && folded_nodes < SUB_CHUNK {
                 if folded_nodes > 0 {
+                    self.vcpu_seen = self.vcpu();
                     if let Some(from) = fold_from {
                         fold_ms = self.vcpu_seen.saturating_sub(from);
                     }
@@ -784,7 +796,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let prior_work = self.has_prior_work();
         let pre_fold_defer_on_memory = prior_work || self.memory_stop();
-        if job.unit == Unit::Day && self.store.runtime.vcpu_ms() >= DAY_VCPU_STOP_MS {
+        if job.unit == Unit::Day && self.vcpu() >= DAY_VCPU_STOP_MS {
             if self.report.stopped.is_none() {
                 self.report.stopped = Some("vcpu");
             }
@@ -899,8 +911,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let rows: u64 = sources[..done].iter().map(|k| name_rows(k)).sum();
         let heap_defer = (done > resumed || prior_work) && self.final_memory_stop();
         let wall_stop = self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP;
-        let day_write_stop =
-            job.unit == Unit::Day && self.store.runtime.vcpu_ms() >= DAY_WRITE_VCPU_STOP_MS;
+        let day_write_stop = job.unit == Unit::Day && self.vcpu() >= DAY_WRITE_VCPU_STOP_MS;
         let defer_final = job.final_key.is_some()
             && done == sources.len()
             && (self.write_stop() || day_write_stop || heap_defer);

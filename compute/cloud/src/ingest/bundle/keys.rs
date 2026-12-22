@@ -22,6 +22,9 @@ pub const STAGE_CALL_RESERVE: u32 = 11;
 /// Backend calls kept in reserve by a chained `summary_bundle` worker execution (which starts
 /// with its own fresh 32-call budget and no sibling maintenance stages).
 pub const WORKER_CALL_RESERVE: u32 = 6;
+/// vCPU a `bundle_stage` execution, which keeps [`STAGE_CALL_RESERVE`] calls, also keeps for its own
+/// work around the inline pass: finding the stage, reading worker replies, writing its rows.
+pub(super) const STAGE_VCPU_RESERVE_MS: u64 = 200;
 /// Folds an open-hour turn reserves backend calls for before it starts; it folds on while
 /// calls and vCPU allow.
 pub(super) const OPEN_BATCH_SOURCES: usize = 8;
@@ -66,7 +69,7 @@ pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs
 pub const VCPU_STOP_MS: u64 = 400;
 /// Stop folding windows into a tree node once this much vCPU is spent. A node is a packed partial,
 /// which costs about a third of the Parquet write the other stops leave room for.
-pub(super) const NODE_VCPU_STOP_MS: u64 = 600;
+pub(super) const NODE_VCPU_STOP_MS: u64 = 650;
 /// The same for a node that merges others, which costs two to four times as much to write.
 pub(super) const MERGE_VCPU_STOP_MS: u64 = 500;
 /// Upper bound for predicted fold cost before writing a partial.

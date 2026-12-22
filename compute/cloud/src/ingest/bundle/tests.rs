@@ -4852,6 +4852,8 @@ struct TreeRt {
     remaining: std::cell::Cell<u32>,
     vcpu: std::cell::Cell<u64>,
     read_ms: std::cell::Cell<u64>,
+    /// Calls the execution keeps for after the pass.
+    reserve: std::cell::Cell<u32>,
 }
 
 impl TreeRt {
@@ -4964,6 +4966,7 @@ impl crate::shell::Runtime for TreeRt {
     }
 }
 
+const BUDGET_CALLS: u32 = 32;
 const TREE_FOLDER: &str = "processed/summary/request/hour=1800000000/";
 
 /// One closed hour of `windows`, bundled one execution at a time.
@@ -5028,7 +5031,7 @@ impl TreeHour {
         let mut ctx = Ctx {
             store: &store,
             cdn_key: "cdn",
-            reserve: 0,
+            reserve: self.rt.reserve.get(),
             windows: "processed/summary/request/".into(),
             bundles: "processed/summary_bundles/".into(),
             marker: "summary=",
@@ -5280,6 +5283,22 @@ fn a_tree_fold_advances_when_one_read_spends_the_execution() {
     // execution read only that.
     let last = hour.rt.fetched.borrow().clone();
     assert!(last.len() == 1 && last[0].contains("-s0-c128-"), "{last:?}");
+}
+
+#[test]
+fn a_stage_pass_folds_less_than_a_worker_to_leave_vcpu_for_its_own_work() {
+    let first_node = |reserve: u32| {
+        let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+        hour.rt.read_ms.set(100);
+        hour.rt.reserve.set(reserve);
+        hour.pass(BUDGET_CALLS, &BTreeMap::new());
+        let node = hour.rt.partials().remove(0);
+        parse_sub_name(&node).unwrap().count as u64
+    };
+    // As many 100 ms folds as end before the stop.
+    let fit = |kept: u64| (NODE_VCPU_STOP_MS - kept - 1) / 100;
+    assert_eq!(first_node(WORKER_CALL_RESERVE), fit(0));
+    assert_eq!(first_node(STAGE_CALL_RESERVE), fit(STAGE_VCPU_RESERVE_MS));
 }
 
 #[test]
