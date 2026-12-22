@@ -7742,8 +7742,8 @@ def query_endpoint(
             url = f"{url.rstrip('/')}/{bucket}/archive/{leaf}"
         settings["schema_inference_mode"] = "union"
         archive_url = url
-        if archive_tag := archive_query_tag():
-            settings["log_comment"] = archive_tag
+        archive_tag = archive_query_tag()
+        settings["log_comment"] = archive_tag
 
         timestamp_replace = (
             "ifNull(formatDateTime(_archive_precise_timestamp, '%Y-%m-%dT%H:%i:%s.%fZ', 'UTC'), timestamp) AS timestamp"

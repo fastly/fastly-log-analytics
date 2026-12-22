@@ -649,7 +649,6 @@ def test_storage_breakdown_splits_raw_files_by_whether_they_are_still_stored(mon
 
 @pytest.mark.parametrize("fails", [False, True], ids=["ok", "clickhouse_error"])
 def test_archive_query_records_clickhouse_object_storage_requests(monkeypatch, fails):
-    from backend import config
     from backend.config import ClickHouseConfig
     from backend.core import fos_client
     from backend.core.clickhouse import ClickHouseClient
@@ -657,7 +656,7 @@ def test_archive_query_records_clickhouse_object_storage_requests(monkeypatch, f
     from backend.high_scale import query as hs_query
     from backend.models.analytics import QueryRequest
 
-    monkeypatch.setattr(config, "is_usage_logging_enabled", lambda: True)
+    # Usage logging is off (always, under pytest): S3 requests are metered either way.
     monkeypatch.setattr(
         fos_client,
         "get_source_for_service",

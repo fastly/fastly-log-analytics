@@ -6,7 +6,6 @@ import logging
 from typing import Any
 from uuid import uuid4
 
-from backend import config as svcconfig
 from backend.core import metadata as metadata_db
 from backend.utils.telemetry import get_process_context
 
@@ -24,9 +23,12 @@ _S3_REQUESTS_SQL = (
 _LEDGER_METHODS = (("head_objects", "HEAD_OBJECT"), ("get_objects", "GET_OBJECT"), ("list_objects", "LIST_OBJECTS_V2"))
 
 
-def archive_query_tag() -> str | None:
-    """A ``log_comment`` that ties ClickHouse's S3 requests to one console query; None when usage is not logged."""
-    return f"fla-archive-{uuid4().hex}" if svcconfig.is_usage_logging_enabled() else None
+def archive_query_tag() -> str:
+    """A ``log_comment`` that ties ClickHouse's S3 requests to one console query.
+
+    Not gated on the usage-logging setting: boto3 Object Storage requests are metered either way.
+    """
+    return f"fla-archive-{uuid4().hex}"
 
 
 def record_archive_query_requests(client: Any, service_id: str, tag: str, url: str) -> None:

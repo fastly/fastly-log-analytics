@@ -19,6 +19,12 @@ from backend.models.common.bootstrap_alerts import Alert
 pytestmark = pytest.mark.no_postgres
 
 
+@pytest.fixture(autouse=True)
+def _no_archive_metering(monkeypatch):
+    # Metering runs system.query_log statements on the same fake client; test_high_scale_usage_accounting covers it.
+    monkeypatch.setattr("backend.high_scale.query.record_archive_query_requests", lambda *_: None)
+
+
 def test_slo_burn_mv_sql_schema_conventions():
     sql = (Path(__file__).resolve().parents[2] / "backend/high_scale/sql/slo_burn_mv.sql").read_text("utf-8")
     assert "{schema}." not in sql
