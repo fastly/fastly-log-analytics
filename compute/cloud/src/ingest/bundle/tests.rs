@@ -5280,13 +5280,13 @@ fn appended_shield_joins_settle_what_one_run_would() {
 
 #[test]
 fn a_tree_fold_advances_when_one_read_spends_the_execution() {
-    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK));
     hour.rt.read_ms.set(NODE_VCPU_STOP_MS);
     // One window per node, then halving: a merge that could stop after one node would copy it up
     // a level forever.
     let (bundle, passes) = hour.bundle(32);
     assert_eq!(bundle, hour.one_fold());
-    assert!(passes < 2 * SUB_BUNDLE_MIN + 8, "{passes}");
+    assert!(passes < 2 * (8 * SUB_CHUNK) + 8, "{passes}");
     // The last merge had no vCPU left for the Parquet write, so it saved one node and the final
     // execution read only that.
     let last = hour.rt.fetched.borrow().clone();
@@ -5296,7 +5296,7 @@ fn a_tree_fold_advances_when_one_read_spends_the_execution() {
 #[test]
 fn the_last_merge_writes_the_bundle_while_it_has_vcpu_to_spare() {
     let last_reads = |read_ms: u64| {
-        let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+        let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK));
         hour.fold_level_0();
         hour.rt.read_ms.set(read_ms);
         let (bundle, _) = hour.bundle(BUDGET_CALLS);
@@ -5327,7 +5327,7 @@ fn a_stage_pass_folds_less_than_a_worker_to_leave_vcpu_for_its_own_work() {
 
 #[test]
 fn a_tree_fold_rebuilds_a_node_it_cannot_read() {
-    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK));
     hour.fold_level_0();
     let broken = hour.rt.partials()[3].clone();
     hour.rt
@@ -5369,7 +5369,7 @@ fn closed_hour_switches_from_a_lagging_linear_partial_to_tree_fold_and_deletes_i
 
 #[test]
 fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
-    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN + 16));
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK + 16));
     let head = hour.linear_partial(100);
     let half = TREE_FOLD_SWITCH_PARTIAL_BYTES / 2;
     let sizes = BTreeMap::from([(head.clone(), half), (part_key(&head, 1), half)]);
