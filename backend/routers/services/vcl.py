@@ -266,7 +266,10 @@ def api_service_update_logging_settings(
         or ipw_sampling != old_ipw_sampling
         or (ipw_sampling and sample_rate != old_sample_rate)
     )
-    if cfg.get("storage_mode") == "terraform":
+    is_terraform = (
+        cfg.get("storage_mode") == "terraform" or (cfg.get("provisioning") or {}).get("storage_mode") == "terraform"
+    )
+    if is_terraform:
 
         def tf_stream():
             try:

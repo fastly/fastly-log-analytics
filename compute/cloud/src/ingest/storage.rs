@@ -3,7 +3,7 @@ use crate::{
         transport::{encode, request_timeout, FOS_TIMEOUT},
         FosRequest, Service,
     },
-    shell::{Runtime, PREFETCH_UNREAD},
+    shell::Runtime,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -532,17 +532,20 @@ impl<R: Runtime> Store<'_, R> {
         let retry = (self.within_wall() && self.runtime.admin_remaining_calls() >= 2)
             .then(|| Retry::new(1, WALL_STOP));
         #[cfg(target_arch = "wasm32")]
-        if let Ok(Some(cdn_key)) = self
-            .runtime
-            .secret("cdn_key")
-            .map(|k| k.filter(|s| !s.is_empty()))
         {
+            let cdn_key = self
+                .runtime
+                .secret("cdn_key")
+                .map_err(|_| "cdn_key_unavailable".to_owned())?
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "cdn_key_missing".to_owned())?;
             return match self.get_retrying(&cdn_key, key, limit, retry.as_ref()) {
                 Ok(body) => Ok(body),
                 Err(err) if err == "cdn_body_too_large" => Err("get_body_too_large".into()),
                 Err(err) => Err(err),
             };
         }
+        #[cfg(not(target_arch = "wasm32"))]
         loop {
             let can_retry = retry.as_ref().is_some_and(|r| r.spare.get() > 0);
             let timeout = self.attempt_timeout(can_retry, limit <= RETRYABLE_PAYLOAD_LIMIT);
@@ -584,16 +587,20 @@ impl<R: Runtime> Store<'_, R> {
         requests: &[(String, usize)],
         ceiling: Duration,
     ) -> Vec<Result<Option<Vec<u8>>, String>> {
-        let Some((first, rest)) = requests.split_first() else {
+        if requests.is_empty() {
             return Vec::new();
-        };
-        let abandoned = || Err(PREFETCH_UNREAD.to_owned());
+        }
         #[cfg(target_arch = "wasm32")]
-        if let Ok(Some(cdn_key)) = self
-            .runtime
-            .secret("cdn_key")
-            .map(|k| k.filter(|s| !s.is_empty()))
         {
+            let cdn_key = match self
+                .runtime
+                .secret("cdn_key")
+                .map_err(|_| "cdn_key_unavailable".to_owned())
+                .and_then(|k| k.filter(|s| !s.is_empty()).ok_or_else(|| "cdn_key_missing".to_owned()))
+            {
+                Ok(key) => key,
+                Err(err) => return requests.iter().map(|_| Err(err.clone())).collect(),
+            };
             let timeout = request_timeout(ceiling, self.runtime.admin_elapsed(self.started));
             return self
                 .runtime
@@ -606,27 +613,34 @@ impl<R: Runtime> Store<'_, R> {
                 })
                 .collect();
         }
-        if !self.runtime.admin_fos_concurrent() {
-            return std::iter::once(self.get_direct(&first.0, first.1))
-                .chain(rest.iter().map(|_| abandoned()))
-                .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some((first, rest)) = requests.split_first() else {
+                return Vec::new();
+            };
+            let abandoned = || Err(crate::shell::PREFETCH_UNREAD.to_owned());
+            if !self.runtime.admin_fos_concurrent() {
+                return std::iter::once(self.get_direct(&first.0, first.1))
+                    .chain(rest.iter().map(|_| abandoned()))
+                    .collect();
+            }
+            let timeout = request_timeout(ceiling, self.runtime.admin_elapsed(self.started));
+            self.runtime
+                .admin_fos_many(
+                    requests
+                        .iter()
+                        .map(|(key, limit)| FosRequest {
+                            timeout,
+                            response_limit: *limit,
+                            ..self.request("GET", key)
+                        })
+                        .collect(),
+                )
+                .into_iter()
+                .zip(requests)
+                .map(|(response, (_, limit))| get_answer(response?, *limit))
+                .collect()
         }
-        let timeout = request_timeout(ceiling, self.runtime.admin_elapsed(self.started));
-        self.runtime
-            .admin_fos_many(
-                requests
-                    .iter()
-                    .map(|(key, limit)| FosRequest {
-                        timeout,
-                        response_limit: *limit,
-                        ..self.request("GET", key)
-                    })
-                    .collect(),
-            )
-            .into_iter()
-            .zip(requests)
-            .map(|(response, (_, limit))| get_answer(response?, *limit))
-            .collect()
     }
 
     pub fn exists(&self, key: &str) -> Result<bool, String> {

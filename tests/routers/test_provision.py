@@ -1232,6 +1232,26 @@ def test_provision_execute_rejects_non_opaque_bucket_on_new_service_and_supports
         assert any(e.get("type") == "done" and e.get("terraform_managed") is True for e in vcl_events)
         assert (svcconfig.load_config(sid_tf) or {})["log_period"] == 120
 
+        # Nested provisioning.storage_mode == "terraform" must also skip direct VCL edits.
+        svcconfig.mutate_config(
+            sid_tf,
+            lambda c: (
+                c.pop("storage_mode", None),
+                c.setdefault("provisioning", {}).__setitem__("storage_mode", "terraform"),
+            ),
+        )
+        with patch("backend.provision.update_logging_endpoint") as mock_upd:
+            nested_res = client.post(
+                f"/api/services/{sid_tf}/logging-settings/update",
+                params={"period": 180, "sample_rate": 25},
+            )
+        assert nested_res.status_code == 200
+        mock_upd.assert_not_called()
+        nested_events = _parse_sse_events(nested_res.text)
+        assert any(e.get("type") == "done" and e.get("terraform_managed") is True for e in nested_events)
+        assert (svcconfig.load_config(sid_tf) or {})["log_period"] == 180
+        svcconfig.mutate_config(sid_tf, lambda c: c.__setitem__("storage_mode", "terraform"))
+
         with (
             patch("backend.core.log_fields.fastly", side_effect=_auth_fastly_ok(sid_tf)),
             patch("backend.provision.orchestrator.remove_logging_endpoint") as mock_rm_ep,
