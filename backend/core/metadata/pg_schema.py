@@ -619,9 +619,11 @@ _CLEANUP_TABLES = (
     ("quarantined_files", "quarantine_days", "quarantined_at"),
     ("telemetry_queries", "telemetry_days", "timestamp"),
     ("telemetry_sections", "telemetry_days", "timestamp"),
+    ("usage_log_hourly_summary", "rollups_days", "hour"),
 )
 _SLOW_QUERIES_TABLE = "slow_queries"
 _USAGE_LOG_TABLE = "usage_log"
+_USAGE_HOURLY_SUMMARY_TABLE = "usage_log_hourly_summary"
 _TELEMETRY_TABLES = frozenset({"telemetry_queries", "telemetry_sections"})
 _MAX_TELEMETRY_RETENTION_DAYS = 7
 
@@ -780,6 +782,11 @@ def cleanup_metadata(
             try:
                 if table in _TELEMETRY_TABLES or table == _SLOW_QUERIES_TABLE:
                     counts[table] = int(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] or 0)
+                elif table == _USAGE_HOURLY_SUMMARY_TABLE:
+                    counts[table] = int(
+                        con.execute(f"SELECT count(*) FROM {table} WHERE service_id = ?", (service_id,)).fetchone()[0]
+                        or 0
+                    )
                 elif table == "ingested_files":
                     t_where, t_params = _tenant_where_clause(table, service_id)
                     counts[table] = int(
@@ -844,6 +851,20 @@ def cleanup_metadata(
                         con.commit()
                         if n < _BATCH:
                             break
+            elif table == _USAGE_HOURLY_SUMMARY_TABLE:
+                # Compare UTC hour prefixes directly so Postgres uses the PK index and avoids casting hour to TIMESTAMPTZ.
+                cutoff_hour = (datetime.now(UTC) - timedelta(days=days_int)).strftime("%Y-%m-%dT%H")
+                while True:
+                    cur = con.execute(
+                        f"DELETE FROM {table} WHERE ctid IN "
+                        f"(SELECT ctid FROM {table} WHERE service_id = ? AND {ts_col} < ? LIMIT ?)",
+                        (service_id, cutoff_hour, _BATCH),
+                    )
+                    n = int(cur.rowcount or 0)
+                    total_n += n
+                    con.commit()
+                    if n < _BATCH:
+                        break
             else:
                 while True:
                     if table == _SLOW_QUERIES_TABLE:

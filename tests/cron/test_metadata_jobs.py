@@ -875,10 +875,32 @@ def test_metadata_cleanup_caps_telemetry_and_prunes_stale_slow_queries(monkeypat
         CREATE TABLE quarantined_files (id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT, quarantined_at TEXT);
         CREATE TABLE telemetry_queries (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT);
         CREATE TABLE telemetry_sections (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT);
+        CREATE TABLE usage_log_hourly_summary (
+            service_id TEXT NOT NULL,
+            hour TEXT NOT NULL,
+            operation_class TEXT NOT NULL DEFAULT '',
+            operation_type TEXT NOT NULL DEFAULT '',
+            count BIGINT NOT NULL DEFAULT 0,
+            bytes BIGINT NOT NULL DEFAULT 0,
+            last_updated TEXT NOT NULL DEFAULT ''
+        );
         """
     )
     now_dt = datetime.now(UTC)
     now_ts = time.time()
+    raw_con.executemany(
+        "INSERT INTO usage_log (timestamp, service_id) VALUES (?, ?)",
+        [(iso_z(now_dt - timedelta(days=100)), "svc-unit")],
+    )
+    raw_con.executemany(
+        "INSERT INTO usage_log_hourly_summary (service_id, hour, operation_class, operation_type, count, bytes, last_updated) "
+        "VALUES (?, ?, 'A', 'PUT_OBJECT', 1, 0, ?)",
+        [
+            ("svc-unit", (now_dt - timedelta(days=100)).strftime("%Y-%m-%dT%H"), iso_z(now_dt - timedelta(days=100))),
+            ("svc-unit", (now_dt - timedelta(days=10)).strftime("%Y-%m-%dT%H"), iso_z(now_dt - timedelta(days=10))),
+            ("other-svc", (now_dt - timedelta(days=100)).strftime("%Y-%m-%dT%H"), iso_z(now_dt - timedelta(days=100))),
+        ],
+    )
     raw_con.executemany(
         "INSERT INTO slow_queries (service_id, started_at_utc) VALUES (?, ?)",
         [
@@ -932,3 +954,12 @@ def test_metadata_cleanup_caps_telemetry_and_prunes_stale_slow_queries(monkeypat
     assert res["after"]["telemetry_queries"] == 1
     assert res["deleted"]["telemetry_sections"] == 1
     assert res["after"]["telemetry_sections"] == 1
+
+    assert res["deleted"]["usage_log"] == 0
+    assert raw_con.execute("SELECT count(*) FROM usage_log WHERE service_id = 'svc-unit'").fetchone()[0] == 1
+    assert res["deleted"]["usage_log_hourly_summary"] == 1
+    assert res["after"]["usage_log_hourly_summary"] == 1
+    assert (
+        raw_con.execute("SELECT count(*) FROM usage_log_hourly_summary WHERE service_id = 'other-svc'").fetchone()[0]
+        == 1
+    )

@@ -2084,6 +2084,27 @@ fn manual_run_manifest_records_when_the_run_finished() {
 }
 
 #[test]
+fn manual_run_manifest_is_scoped_by_fos_prefix() {
+    let fake = Fake::new(BASE + 3600);
+    let mut svc = service();
+    svc.fos_prefix = "tenant/own".into();
+    fake.kv.borrow_mut().insert(
+        "admin:install".into(),
+        (1, json!({"service_id": SID, "job_id": null, "fence": 0})),
+    );
+    fake.kv.borrow_mut().insert(
+        format!("svc:{SID}"),
+        (1, serde_json::to_value(svc).unwrap()),
+    );
+    fake.new_request();
+    let reply = fastly_log_analytics::admin::record_tick(&fake, "manual", "admin").unwrap();
+    let keys = fake.keys("tenant/own/meta/cron-runs/dt=");
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!(fake.keys("meta/cron-runs/").is_empty());
+    assert_eq!(reply["run"]["fos_manifest_key"], keys[0]);
+}
+
+#[test]
 fn capacity_telemetry_keeps_maintenance_only_worker_coverage_in_root_stdout() {
     let fake = Fake::new(BASE + 3600);
     tick_runtime(&fake);

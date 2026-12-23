@@ -4629,7 +4629,12 @@ fn dispatch(
     }
     if manual {
         if let Some((ak, sk)) = has_creds {
-            let key = format!("meta/cron-runs/dt={}/{}.json", &started_at[..10], run_id);
+            let key = format!(
+                "{}meta/cron-runs/dt={}/{}.json",
+                crate::ingest::scope(&svc),
+                &started_at[..10],
+                run_id
+            );
             let finished_now = runtime.now();
             let manifest = json!({
                 "id": run_id,
