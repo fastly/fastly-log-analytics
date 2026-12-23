@@ -30,6 +30,8 @@ use std::collections::BTreeSet;
 pub const GC_KEY: &str = "catalog:gc";
 /// Daily cadence so GC never competes with primary ingest or retention.
 pub const GC_INTERVAL_S: u64 = 24 * 3600;
+/// Retry an aborted GC cycle after 1 hour instead of waiting a full day.
+pub const GC_ERROR_RETRY_S: u64 = 3600;
 /// Never delete an object modified within 48 hours of GC start.
 pub const GC_GRACE_S: u64 = 2 * 24 * 3600;
 /// Stop marking/sweeping past this vCPU mark inside one maintenance execution.
@@ -77,6 +79,8 @@ struct GcState {
     day_queue: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     block_queue: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bundle_queue: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     source_queue: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -199,7 +203,7 @@ fn seed_state(
         .chain(head.day_bundles.values())
     {
         if r.key.starts_with(catalog_prefix) && add_keep(&mut state, &r.key)? {
-            state.block_queue.push(r.key.clone());
+            state.bundle_queue.push(r.key.clone());
         }
     }
     if !watermark["raw_sources"].is_null() {
@@ -216,6 +220,7 @@ fn abort_state(mut state: GcState, reason: String, now: u64) -> GcState {
     state.manifest_queue.clear();
     state.day_queue.clear();
     state.block_queue.clear();
+    state.bundle_queue.clear();
     state.source_queue.clear();
     state.visited.clear();
     state.pending.clear();
@@ -274,7 +279,12 @@ pub fn step<R: Runtime>(
                 });
             if matches!(parsed.phase, Phase::Done) {
                 let done_at = parsed.completed_at.unwrap_or(0);
-                if now.saturating_sub(done_at) < GC_INTERVAL_S {
+                let interval = if parsed.last_error.is_some() {
+                    GC_ERROR_RETRY_S
+                } else {
+                    GC_INTERVAL_S
+                };
+                if now.saturating_sub(done_at) < interval {
                     return Ok(None);
                 }
                 let Some(wm_rec) = runtime.admin_get(WATERMARK_KEY)? else {
@@ -331,21 +341,53 @@ pub fn step<R: Runtime>(
                                 state.block_queue.push(r.key.clone());
                             }
                         }
+                    } else if let Some(key) = state.bundle_queue.pop() {
+                        if !state.visited.insert(key.clone()) {
+                            continue;
+                        }
+                        let val =
+                            read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT)?;
+                        fetched = true;
+                        let coverage: catalog::bundles::Coverage = serde_json::from_value(val)
+                            .map_err(|_| format!("catalog_gc_bundle_invalid:{key}"))?;
+                        for r in coverage.hours.values() {
+                            if r.key.starts_with(&catalog_prefix)
+                                && add_keep(&mut state, &r.key)?
+                                && !state.visited.contains(&r.key)
+                            {
+                                state.block_queue.push(r.key.clone());
+                            }
+                        }
                     } else if let Some(key) = state.block_queue.pop() {
                         if !state.visited.insert(key.clone()) {
                             continue;
                         }
-                        let val = read_json_required(store, &key, catalog::MANIFEST_LIMIT)?;
+                        // Pre-fix in-flight KV state queued bundle Coverage keys in block_queue.
+                        let val =
+                            read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT)?;
                         fetched = true;
-                        let block: Block = serde_json::from_value(val)
-                            .map_err(|_| format!("catalog_gc_block_invalid:{key}"))?;
-                        if let Some(prev) = block.previous {
-                            if prev.key.starts_with(&catalog_prefix)
-                                && add_keep(&mut state, &prev.key)?
-                                && !state.visited.contains(&prev.key)
-                            {
-                                state.block_queue.push(prev.key);
+                        if let Ok(block) = serde_json::from_value::<Block>(val.clone()) {
+                            if let Some(prev) = block.previous {
+                                if prev.key.starts_with(&catalog_prefix)
+                                    && add_keep(&mut state, &prev.key)?
+                                    && !state.visited.contains(&prev.key)
+                                {
+                                    state.block_queue.push(prev.key);
+                                }
                             }
+                        } else if let Ok(coverage) =
+                            serde_json::from_value::<catalog::bundles::Coverage>(val)
+                        {
+                            for r in coverage.hours.values() {
+                                if r.key.starts_with(&catalog_prefix)
+                                    && add_keep(&mut state, &r.key)?
+                                    && !state.visited.contains(&r.key)
+                                {
+                                    state.block_queue.push(r.key.clone());
+                                }
+                            }
+                        } else {
+                            return Err(format!("catalog_gc_block_invalid:{key}"));
                         }
                     } else if let Some(key) = state.source_queue.pop() {
                         if !state.visited.insert(key.clone()) {
@@ -779,6 +821,8 @@ mod tests {
         let live_day = "processed/_catalog/day-live.json";
         let live_blk_head = "processed/_catalog/blk-head.json";
         let live_blk_prev = "processed/_catalog/blk-prev.json";
+        let day_bundle = "processed/_catalog/bundle-day.json";
+        let bundle_blk = "processed/_catalog/blk-from-bundle.json";
         let dead_blk = "processed/_catalog/blk-dead.json";
         let recent_dead = "processed/_catalog/blk-within-grace.json";
         let cursor = "processed/_catalog/cursor-leave-alone.json";
@@ -808,6 +852,23 @@ mod tests {
         );
         rt.put_json(live_blk_head, base_block(3600, Some(live_blk_prev)), &old);
         rt.put_json(live_blk_prev, base_block(3600, None), &old);
+        rt.put_json(
+            day_bundle,
+            json!({
+                "file": {
+                    "key": "processed/summary_bundle/year=2026/month=12/day=20/day_bundle=1-2.parquet",
+                    "rows": 10,
+                    "bytes": 100
+                },
+                "start": 0,
+                "end": 86400,
+                "windows": [],
+                "hours": { "7200": { "key": bundle_blk, "generation": 1 } },
+                "built_generation": 10
+            }),
+            &old,
+        );
+        rt.put_json(bundle_blk, base_block(7200, None), &old);
         rt.put_json(dead_blk, base_block(7200, None), &old);
         rt.put_json(recent_dead, base_block(7200, None), &recent);
         rt.put_json(cursor, json!({"c": 1}), &old);
@@ -829,7 +890,8 @@ mod tests {
                             { "cursor": "1", "generation": 9, "committed_at": null, "manifest": recent_manifest },
                             { "cursor": "2", "generation": 10, "committed_at": null, "manifest": live_manifest }
                         ],
-                        "days": { "0": live_day }
+                        "days": { "0": live_day },
+                        "day_bundles": { "0": { "key": day_bundle, "generation": 10 } }
                     },
                     "raw_sources": { "0": src_day }
                 }),
@@ -869,6 +931,8 @@ mod tests {
             live_day,
             live_blk_head,
             live_blk_prev,
+            day_bundle,
+            bundle_blk,
             recent_dead,
             cursor,
             src_day,
