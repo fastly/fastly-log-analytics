@@ -279,10 +279,12 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
             &root,
             &input.plan_id,
             &input.keys,
-            2,
-            Duration::from_millis(input.stop_ms),
-            input.attempt == 1,
-            input.log_retention_days,
+            PrepareOptions {
+                reserve: 2,
+                stop: Duration::from_millis(input.stop_ms),
+                first_attempt: input.attempt == 1,
+                retention_days: input.log_retention_days,
+            },
         )
     })();
     let mut reply = json!({
@@ -793,6 +795,13 @@ pub fn covered<R: Runtime>(
     Ok((known, checked))
 }
 
+struct PrepareOptions {
+    reserve: u32,
+    stop: Duration,
+    first_attempt: bool,
+    retention_days: Option<u32>,
+}
+
 /// Immutable receipts are published by the ingestion watermark CAS, together with the catalog.
 /// A separate checkpoint makes larger batches resumable without holding a maintenance lease.
 fn prepare<R: Runtime>(
@@ -800,11 +809,14 @@ fn prepare<R: Runtime>(
     root: &Value,
     batch: &str,
     keys: &[String],
-    reserve: u32,
-    stop: Duration,
-    first_attempt: bool,
-    retention_days: Option<u32>,
+    options: PrepareOptions,
 ) -> Result<Value, SourceIndexError> {
+    let PrepareOptions {
+        reserve,
+        stop,
+        first_attempt,
+        retention_days,
+    } = options;
     if store.runtime.admin_remaining_calls() <= reserve + 2 {
         return Err(SourceIndexError::Pending);
     }
@@ -1401,15 +1413,18 @@ mod tests {
 
         // 1. first_attempt=true 1-step commit skips PREPARING read/write and keeps active day/hour/leaf inline (0 FOS PUTs).
         let rt = TestRt::default();
+        let opts = |first_attempt, retention_days| super::PrepareOptions {
+            reserve: 2,
+            stop: Duration::from_secs(10),
+            first_attempt,
+            retention_days,
+        };
         let root = super::prepare(
             &make_store(&rt, &service),
             &json!({}),
             "0123456789ab",
             &key_one,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(30),
+            opts(true, Some(30)),
         )
         .unwrap();
         assert!(rt.get_keys.borrow().is_empty());
@@ -1434,10 +1449,7 @@ mod tests {
             &root,
             "0123456789ac",
             &key_h09,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(30),
+            opts(true, Some(30)),
         )
         .unwrap();
         assert_eq!(rt.fos_puts.get(), 1);
@@ -1456,10 +1468,7 @@ mod tests {
             &root_h09,
             "0123456789ad",
             &key_d16,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(30),
+            opts(true, Some(30)),
         )
         .unwrap();
         assert_eq!(rt.fos_puts.get(), 3);
@@ -1488,10 +1497,7 @@ mod tests {
                 &json!({}),
                 "0123456789ab",
                 &many_keys,
-                2,
-                Duration::from_secs(10),
-                true,
-                Some(30),
+                opts(true, Some(30)),
             )
             .err(),
             Some(SourceIndexError::Pending)
@@ -1512,10 +1518,7 @@ mod tests {
             &json!({}),
             "0123456789ab",
             &key_one,
-            2,
-            Duration::from_secs(10),
-            false,
-            Some(30),
+            opts(false, Some(30)),
         )
         .unwrap();
         assert_eq!(
@@ -1536,10 +1539,7 @@ mod tests {
             &json!({}),
             "0123456789ae",
             &big_keys,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(30),
+            opts(true, Some(30)),
         )
         .unwrap();
         let root_sealed = super::prepare(
@@ -1547,10 +1547,7 @@ mod tests {
             &root_big,
             "0123456789af",
             &key_d16,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(30),
+            opts(true, Some(30)),
         )
         .unwrap();
         assert_eq!(rt_spill.fos_puts.get(), 3); // leaf + hour + day
@@ -1700,10 +1697,7 @@ mod tests {
             &seeded,
             "0123456789b0",
             &key_one,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(2),
+            opts(true, Some(2)),
         )
         .unwrap();
         let days = pruned["raw_sources"].as_object().unwrap();
@@ -1718,10 +1712,7 @@ mod tests {
                 &seeded,
                 "0123456789b1",
                 &key_one,
-                2,
-                Duration::from_secs(10),
-                true,
-                keep_all,
+                opts(true, keep_all),
             )
             .unwrap();
             assert!(kept["raw_sources"]
@@ -1737,10 +1728,7 @@ mod tests {
             &seeded,
             "0123456789b2",
             &old_batch_key,
-            2,
-            Duration::from_secs(10),
-            true,
-            Some(2),
+            opts(true, Some(2)),
         )
         .unwrap();
         assert!(kept_batch["raw_sources"]
