@@ -164,6 +164,7 @@ class Scheduler:
     def _sync_jobs(self) -> None:
         from backend import config as svcconfig
         from backend.core.fos_client import get_source_for_service, is_configured
+        from backend.cron.jobs.maintenance import _run_hourly_rollup_seal
         from backend.cron.jobs.metadata import (
             _run_bot_data_refresh,
             _run_dr_state_sync,
@@ -361,6 +362,20 @@ class Scheduler:
                     misfire_grace_time=3600,
                 )
             if not dev_mode_no_crons():
+                seal_job_id = f"hourly_rollup_seal_{service_id}"
+                self._register_reschedulable_job(
+                    seal_job_id,
+                    _run_hourly_rollup_seal,
+                    "interval",
+                    seen_ids,
+                    "[scheduler] Registered hourly rollup seal job %s (every 15m, executor=maintenance).",
+                    seal_job_id,
+                    minutes=15,
+                    jitter=30,
+                    args=[service_id],
+                    misfire_grace_time=300,
+                    executor="maintenance",
+                )
                 snapshot_interval_mins = svcconfig.resolve_snapshot_interval_minutes(cfg)
                 dr_job_id = f"dr_state_sync_{service_id}"
                 self._register_reschedulable_job(

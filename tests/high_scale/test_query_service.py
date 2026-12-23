@@ -1107,6 +1107,20 @@ class PredicateClient:
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.create_function("toStartOfMinute", 1, lambda value: value[:16] + ":00.000000")
+        self.db.create_function("toStartOfHour", 1, lambda value: value[:13] + ":00:00.000000")
+        self.db.create_aggregate(
+            "argMax",
+            2,
+            type(
+                "_ArgMax",
+                (),
+                {
+                    "__init__": lambda s: setattr(s, "_best", None),
+                    "step": lambda s, v, k: setattr(s, "_best", (k, v)) if s._best is None or k >= s._best[0] else None,
+                    "finalize": lambda s: s._best[1] if s._best is not None else None,
+                },
+            ),
+        )
         self.db.executescript(
             "CREATE TABLE request_facts "
             "(event_timestamp TEXT, url TEXT, country TEXT, service_id TEXT, batch_id TEXT, publication_state TEXT);"
@@ -1191,8 +1205,12 @@ def test_dashboard_counts_requests_without_url_capture(event_window, interval: s
     client.enable_hourly_rollups = interval == "1 hour"
     client.db.executescript(
         "CREATE TEMP VIEW request_aggregates AS SELECT * FROM main.request_aggregates WHERE dimension != 'url';"
-        "CREATE VIEW request_aggregates_1h AS SELECT '2026-10-23 12:00:00.000000' AS bucket_start, "
-        "'cache' AS dimension, 'MISS' AS value, 5 AS request_count, 'svc' AS service_id, 'projection' AS batch_id;"
+        "CREATE VIEW request_aggregates_1h_v2 AS SELECT '2026-10-23 12:00:00.000000' AS bucket_start, "
+        "'cache' AS dimension, 'MISS' AS value, 5 AS request_count, 'svc' AS service_id, 1 AS generation;"
+        "CREATE VIEW request_aggregates_1h_v2_marker AS SELECT 'svc' AS service_id, "
+        "'2026-10-23 12:00:00.000000' AS bucket_start, 1 AS generation, 100 AS built_at;"
+        "CREATE VIEW request_aggregates_1h_v2_dirty AS SELECT '' AS service_id, "
+        "'' AS bucket_start, 0 AS dirty_at WHERE 0;"
     )
     result = aggregates(
         service,

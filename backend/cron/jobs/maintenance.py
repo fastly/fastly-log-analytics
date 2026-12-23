@@ -75,6 +75,31 @@ def _run_metadata_cleanup(service_id: str) -> None:
         )
 
 
+@cron_task("hourly_rollup_seal", job_name="hourly_rollup_seal")
+def _run_hourly_rollup_seal(service_id: str) -> None:
+    """Seal settled and dirty hours into ``request_aggregates_1h_v2`` for High-Scale services."""
+    from backend.core.clickhouse import get_clickhouse_client
+    from backend.cron.scheduler import dev_mode_no_crons
+    from backend.high_scale.hourly_rollup import backfill_service
+
+    if dev_mode_no_crons():
+        return
+    client = get_clickhouse_client()
+    if client is None:
+        return
+    report = backfill_service(client, service_id, days=2, apply=True)
+    if report.rebuilt or report.aborted:
+        logger.info(
+            "[hourly_rollup_seal] %s: sealed=%d rebuilt=%d open=%d aborted=%d",
+            service_id,
+            len(report.sealed),
+            len(report.rebuilt),
+            len(report.open_or_unpublished),
+            len(report.aborted),
+        )
+
+
 __all__ = [
+    "_run_hourly_rollup_seal",
     "_run_metadata_cleanup",
 ]

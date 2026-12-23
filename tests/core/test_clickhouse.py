@@ -431,6 +431,8 @@ def test_internal_ddl_and_insert_and_delete(clients, settings):
     def delete_handler(req):
         form = query_form(req)
         assert "system.tables" not in form["query"][0]
+        if "SELECT DISTINCT service_id" in form["query"][0]:
+            return httpx.Response(200, json={"data": []})
         seen.append(form)
         return httpx.Response(200, content=b"")
 
@@ -449,9 +451,7 @@ def test_internal_ddl_and_insert_and_delete(clients, settings):
         "slo_burn_5m",
         "slo_burn_hourly",
     ]
-    assert deleted("request_aggregates") == ["request_aggregates", "request_aggregates_1h", "request_aggregates_1h"]
-    # Parts are rewritten one at a time, so the rows that show readers which hours to filter go last.
-    assert [" AND dimension NOT IN ('cache', 'status')" in form["query"][0] for form in seen] == [False, True, False]
+    assert deleted("request_aggregates") == ["request_aggregates"]
     assert deleted("rum_vitals_facts") == ["rum_vitals_facts"]
     assert all(
         form["query"][0].endswith("DELETE WHERE batch_id={batch_id:UUID} SETTINGS mutations_sync=2") for form in seen

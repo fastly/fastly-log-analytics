@@ -1,12 +1,9 @@
 """Batch-free hourly request rollup (``request_aggregates_1h_v2``) builder and dirty-hour tracker.
 
-Legacy ``request_aggregates_1h`` carries ``batch_id`` in its sort key so batch deletes can target rows
-directly, which prevents merging across batches and requires a duplicate ``proj_hour_totals`` projection.
-``request_aggregates_1h_v2`` drops ``batch_id`` and the projection: each closed hour is rebuilt once from
-visible ``request_aggregates`` rows under a monotonic ``generation`` and published atomically via
-``request_aggregates_1h_v2_marker``. Any late publish or batch delete marks the hour in
-``request_aggregates_1h_v2_dirty`` before mutating visibility, so readers immediately route dirty/open
-hours to ``request_aggregates`` with exact publication fencing until rebuilt.
+Each closed hour is rebuilt once from visible ``request_aggregates`` rows under a monotonic ``generation``
+and published atomically via ``request_aggregates_1h_v2_marker``. Any late publish or batch delete marks
+the hour in ``request_aggregates_1h_v2_dirty`` before mutating visibility, so readers immediately route
+dirty/open hours to ``request_aggregates`` with exact publication fencing until rebuilt.
 
 Dry run by default:
 
@@ -18,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import re
 import sys
 from collections.abc import Iterable, Sequence
@@ -28,7 +24,6 @@ from typing import Any, Protocol
 
 from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
 from backend.high_scale._common import (
-    is_real_clickhouse_client,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
 )
@@ -55,29 +50,12 @@ MAX_BACKFILL_DAYS = 90
 DEFAULT_SETTLE_GRACE_SECONDS = 300
 # Keep superseded generations briefly so a concurrent slower builder cannot have its slice deleted.
 _STALE_GEN_GRACE_MS = 10 * 60 * 1000
-_TRUE_VALUES = frozenset({"1", "true", "yes"})
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 class _RollupClient(Protocol):
     def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]: ...
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> None: ...
-
-
-def _env_flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in _TRUE_VALUES
-
-
-def hourly_rollup_v2_read_enabled(client: Any) -> bool:
-    """True when callers should read clean sealed hours from ``request_aggregates_1h_v2``."""
-    if getattr(client, "enable_hourly_rollups_v2", False):
-        return True
-    return is_real_clickhouse_client(client) and _env_flag("HIGH_SCALE_AGG_1H_V2_READ")
-
-
-def hourly_rollup_v2_write_enabled() -> bool:
-    """True when batch writes and deletes should mark affected hours in ``request_aggregates_1h_v2_dirty``."""
-    return _env_flag("HIGH_SCALE_AGG_1H_V2_WRITE")
 
 
 def _now_utc(now: datetime | None) -> datetime:
@@ -423,59 +401,6 @@ def build_hour(
     return BuildHourResult(h_start, "rebuilt", generation, before.source_rows, before.status_requests)
 
 
-def seed_hour_from_legacy(
-    client: _RollupClient,
-    service_id: str,
-    hour_start: datetime,
-    *,
-    now: datetime | None = None,
-) -> BuildHourResult:
-    """One-time seed of a pre-TTL historical hour from legacy ``request_aggregates_1h``."""
-    current = _now_utc(now)
-    h_start = _hour_utc(hour_start)
-    if _within_source_ttl(h_start, current):
-        return BuildHourResult(h_start, "within_source_ttl")
-    if get_hour_marker(client, service_id, h_start) is not None:
-        return BuildHourResult(h_start, "clean")
-
-    h_end = h_start + timedelta(hours=1)
-    generation = _now_ms(current)
-    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
-    client.execute(
-        f"INSERT INTO {HOURLY_V2_TABLE} "
-        "(service_id, bucket_start, dimension, value, request_count, generation) "
-        "SELECT service_id, bucket_start, dimension, value, "
-        "sum(request_count) AS request_count, {generation:UInt64} AS generation "
-        "FROM request_aggregates_1h "
-        "WHERE service_id={service_id:String} "
-        "AND bucket_start >= {h_start:DateTime64(3)} "
-        "AND bucket_start < {h_end:DateTime64(3)} "
-        f"AND {fence} "
-        "GROUP BY service_id, bucket_start, dimension, value",
-        {"service_id": service_id, "h_start": h_start, "h_end": h_end, "generation": generation},
-    )
-    verify_rows = (
-        client.execute(
-            "SELECT count() AS row_count, sumIf(request_count, dimension = 'status') AS status_requests "
-            f"FROM {HOURLY_V2_TABLE} "
-            "WHERE service_id={service_id:String} "
-            "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
-            "AND generation={generation:UInt64}",
-            {"service_id": service_id, "h_start": h_start, "generation": generation},
-        )
-        or []
-    )
-    source_rows = int(verify_rows[0].get("row_count") or 0) if verify_rows else 0
-    source_requests = int(verify_rows[0].get("status_requests") or 0) if verify_rows else 0
-    digest = f"legacy:{hashlib.sha256(f'{source_rows}:{source_requests}'.encode('ascii')).hexdigest()}"
-    client.insert_rows(
-        HOURLY_V2_MARKER_TABLE,
-        list(HOURLY_V2_MARKER_COLUMNS),
-        [(service_id, h_start, generation, digest, source_rows, source_requests, generation)],
-    )
-    return BuildHourResult(h_start, "seeded_legacy", generation, source_rows, source_requests)
-
-
 def list_candidate_hours(
     client: _RollupClient,
     service_id: str,
@@ -483,22 +408,17 @@ def list_candidate_hours(
     days: int = MAX_BACKFILL_DAYS,
     now: datetime | None = None,
 ) -> list[datetime]:
-    """Distinct UTC hours present in ``request_aggregates`` or legacy ``request_aggregates_1h``."""
+    """Distinct UTC hours present in ``request_aggregates``."""
     current = _now_utc(now)
     clamped_days = max(1, min(int(days), MAX_BACKFILL_DAYS))
     start = _hour_utc(current - timedelta(days=clamped_days))
     end = _hour_utc(current) + timedelta(hours=1)
     rows = (
         client.execute(
-            "SELECT DISTINCT hour FROM ("
-            "SELECT toStartOfHour(bucket_start) AS hour FROM request_aggregates "
+            "SELECT DISTINCT toStartOfHour(bucket_start) AS hour FROM request_aggregates "
             "WHERE service_id={service_id:String} AND dimension='status' "
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-            "UNION ALL "
-            "SELECT bucket_start AS hour FROM request_aggregates_1h "
-            "WHERE service_id={service_id:String} AND dimension='status' "
-            "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
-            ") ORDER BY hour ASC",
+            "ORDER BY hour ASC",
             {"service_id": service_id, "start": start, "end": end},
         )
         or []
@@ -531,10 +451,6 @@ def backfill_service(
             marker = get_hour_marker(client, service_id, hour)
             if marker is not None:
                 report.sealed.append(hour)
-            elif apply:
-                res = seed_hour_from_legacy(client, service_id, hour, now=current)
-                if res.status == "seeded_legacy":
-                    report.seeded_legacy.append(hour)
             else:
                 report.skipped_ttl.append(hour)
             continue

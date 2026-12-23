@@ -65,11 +65,17 @@ def test_wellknown_bots_classifies_the_busiest_user_agents_when_there_are_too_ma
         "INSERT INTO high_scale_batch_publications SELECT "
         f"'{batch}', 'svc-ua', 'request_aggregate', '1', 'd', 1, 1, 1, 'visible', 2, now()"
     )
+    bucket = f"{end - timedelta(hours=3):%Y-%m-%d %H:%M:%S}"
     db.query(
-        "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
-        f"SELECT 'svc-ua', toDateTime('{end - timedelta(hours=3):%Y-%m-%d %H:%M:%S}', 'UTC'), 'ua', "
+        "INSERT INTO request_aggregates_1h_v2 (service_id, bucket_start, dimension, value, request_count, generation) "
+        f"SELECT 'svc-ua', toDateTime('{bucket}', 'UTC'), 'ua', "
         f"if(number = 0, '{crawler}', concat('Mozilla/5.0 visitor ', toString(number))), if(number = 0, 5000, 1), "
-        f"toUUID('{batch}') FROM numbers(50000)"
+        "1 FROM numbers(50000)"
+    )
+    db.query(
+        "INSERT INTO request_aggregates_1h_v2_marker "
+        "(service_id, bucket_start, generation, source_digest, source_rows, source_requests, built_at) "
+        f"VALUES ('svc-ua', toDateTime('{bucket}', 'UTC'), 1, 'd', 50000, 54999, 100)"
     )
 
     class _Client(EmbeddedInsightClient):

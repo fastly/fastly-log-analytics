@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse import ClickHouseError
-from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
 from backend.high_scale._common import (
     is_real_clickhouse_client,
     visible_publication_fence_sql,
@@ -186,8 +185,6 @@ def _hourly_edge_time_clause(start_utc: datetime, end_utc: datetime, h_start: da
 
 
 _ROLLUP_DOMAIN = "request_aggregate"
-# A bundle repeats the clause up to 36 times, and ClickHouse refuses query text over 256 KiB.
-_MAX_UNPUBLISHED_CLAUSE_CHARS = 4000
 
 
 def hourly_rollup_params(h_start: datetime, h_end: datetime) -> dict[str, Any]:
@@ -203,8 +200,8 @@ def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:
     hours = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
     grouping = f" GROUP BY {group_by}" if group_by else ""
     clean_pairs = (
-        "SELECT m.bucket_start, m.generation FROM ("
-        "SELECT bucket_start, max(generation) AS generation, argMax(built_at, generation) AS built_at "
+        "SELECT m.bucket_start, m.max_generation FROM ("
+        "SELECT bucket_start, max(generation) AS max_generation, argMax(built_at, generation) AS built_at "
         "FROM request_aggregates_1h_v2_marker WHERE service_id={service_id:String} AND "
         f"{hours} GROUP BY bucket_start) AS m "
         "LEFT JOIN (SELECT bucket_start, max(dirty_at) AS dirty_at "
@@ -230,32 +227,9 @@ def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:
 
 
 def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, group_by: str = "") -> str:
-    """Published rows of ``request_aggregates_1h`` (or ``_v2`` when enabled), for the caller to sum.
-
-    The legacy table holds a row per batch, so filtering on ``batch_id`` reads every batch of every hour. Its
-    ``proj_hour_totals`` projection has those hours already summed, but only answers queries that don't mention
-    ``batch_id``. So only the hours an unpublished batch touches are read by batch.
-    """
-    from backend.high_scale.hourly_rollup import hourly_rollup_v2_read_enabled
-
-    if hourly_rollup_v2_read_enabled(client):
-        return hourly_rollup_v2_sql(select=select, where=where, group_by=group_by)
-    hours = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
-    rows = f"SELECT {select} FROM request_aggregates_1h WHERE service_id={{service_id:String}} AND {where} AND {hours}"
-    grouping = f" GROUP BY {group_by}" if group_by else ""
-    unpublished = None
-    if is_real_clickhouse_client(client) and callable(getattr(client, "unpublished_batch_clause", None)):
-        unpublished = client.unpublished_batch_clause(service_id, _ROLLUP_DOMAIN, "rollup_domain")
-    if unpublished is None or len(unpublished) > _MAX_UNPUBLISHED_CLAUSE_CHARS:
-        return f"{rows} AND {visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)}{grouping}"
-    open_hours = (
-        "(SELECT groupUniqArray(bucket_start) FROM request_aggregates_1h WHERE service_id={service_id:String} "
-        f"AND dimension IN {ROLLUP_HOUR_DIMENSIONS} AND {hours} AND {unpublished})"
-    )
-    return (
-        f"{rows} AND NOT has({open_hours}, bucket_start){grouping} UNION ALL "
-        f"{rows} AND has({open_hours}, bucket_start) AND NOT ({unpublished}){grouping}"
-    )
+    """Published hourly rollup rows from ``request_aggregates_1h_v2``, falling back to live ``request_aggregates``."""
+    del client, service_id
+    return hourly_rollup_v2_sql(select=select, where=where, group_by=group_by)
 
 
 # Ranked one by one: sorting all their values together with the small fields' makes every card wait.

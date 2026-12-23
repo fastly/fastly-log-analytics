@@ -150,12 +150,12 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
 
         def execute(self, sql: str, params: dict) -> list[dict]:
             calls.append((sql, dict(params)))
-            if "request_aggregates_1h" in sql and "GROUP BY value" in sql:
+            if "request_aggregates_1h_v2" in sql and "GROUP BY value" in sql:
                 return [
                     {"dimension": "url", "value": "/products/1", "aggregate_count": 42, "total_count": 100},
                     {"dimension": "ua", "value": "Mozilla/5.0", "aggregate_count": 30, "total_count": 100},
                 ]
-            if "request_aggregates_1h" in sql:
+            if "request_aggregates_1h_v2" in sql:
                 return [
                     {"dimension": "status", "value": "200", "aggregate_count": 80, "total_count": 100},
                 ]
@@ -183,8 +183,10 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
     assert res_6h["status"].top_values == (("200", 80),)
     assert res_6h["url"].top_values == (("/products/1", 42),)
     assert res_6h["ua"].top_values == (("Mozilla/5.0", 30),)
-    assert any("request_aggregates_1h" in sql and "GROUP BY dimension, value" in sql for sql, _ in calls)
-    assert any("request_aggregates_1h" in sql and "GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
+    assert any("request_aggregates_1h_v2" in sql and "GROUP BY dimension, value" in sql for sql, _ in calls)
+    assert any(
+        "request_aggregates_1h_v2" in sql and "GROUP BY value" in sql and "url" in p.values() for sql, p in calls
+    )
 
     calls.clear()
     st_1h = datetime(2026, 11, 17, 15, 0, 0, tzinfo=UTC)
@@ -225,7 +227,7 @@ def test_near_unique_ja3_is_never_ranked_in_the_same_sort_as_the_small_fields() 
         end=datetime(2026, 11, 17, 16, tzinfo=UTC),
         watermark=_wm(),
     )
-    for table in ("request_aggregates_1h", "FROM request_aggregates "):
+    for table in ("request_aggregates_1h_v2", "FROM request_aggregates "):
         together = [values for sql, values in ranked if table in sql and "PARTITION BY dimension" in sql]
         assert together and all("status" in values and "ja3" not in values for values in together)
         assert any(table in sql and "ja3" in values for sql, values in ranked)
@@ -246,7 +248,7 @@ def _live_client(hidden: str | None) -> SimpleNamespace:
     )
 
 
-def test_hourly_rollup_filters_by_batch_only_in_hours_an_unpublished_batch_touches() -> None:
+def test_hourly_rollup_routes_clean_hours_to_v2_and_dirty_hours_to_source() -> None:
     sql = aq.hourly_rollup_sql(
         _live_client(_HIDDEN),
         "svc-1",
@@ -254,19 +256,11 @@ def test_hourly_rollup_filters_by_batch_only_in_hours_an_unpublished_batch_touch
         where="dimension='pop'",
         group_by="value",
     )
-    settled, unsettled = sql.split(" UNION ALL ")
-    open_hours = settled[settled.index("(SELECT groupUniqArray") : settled.index(", bucket_start) GROUP BY")]
-    assert _HIDDEN in open_hours and "dimension IN ('cache', 'status')" in open_hours
-    assert "batch_id" not in settled.replace(open_hours, "")
-    assert unsettled.endswith(f"AND has({open_hours}, bucket_start) AND NOT ({_HIDDEN}) GROUP BY value")
-    assert settled.count("dimension='pop'") == unsettled.count("dimension='pop'") == 1
-
-
-# The last lists so many batches that repeating it per card would pass ClickHouse's query size limit.
-@pytest.mark.parametrize(
-    "client", [_live_client(None), SimpleNamespace(), object(), _live_client(f"batch_id IN ({'x' * 5000})")]
-)
-def test_hourly_rollup_filters_every_hour_when_unpublished_batches_are_unknown_or_many(client: object) -> None:
-    sql = aq.hourly_rollup_sql(client, "svc-1", select="sum(request_count) AS n", where="dimension='pop'")
-    assert "UNION ALL" not in sql
-    assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL" in sql
+    sealed, live = sql.split(" UNION ALL ")
+    assert "FROM request_aggregates_1h_v2 " in sealed
+    assert "request_aggregates_1h_v2_marker" in sealed
+    assert "request_aggregates_1h_v2_dirty" in sealed
+    assert "FROM request_aggregates " in live
+    assert "toStartOfHour(bucket_start) NOT IN" in live
+    assert sealed.count("dimension='pop'") == live.count("dimension='pop'") == 1
+    assert sealed.endswith("GROUP BY value") and live.endswith("GROUP BY value")

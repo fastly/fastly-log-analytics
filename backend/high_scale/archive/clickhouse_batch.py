@@ -235,7 +235,7 @@ _PUBLICATION_COLUMNS = (
 
 
 _DEFAULT_TABLE_TTL_DAYS = 30
-_TABLE_TTL_DAYS: dict[str, int] = {"request_aggregates_1h": 90}
+_TABLE_TTL_DAYS: dict[str, int] = {"request_aggregates_1h_v2": 90}
 _TTL_BOUNDARY_GRACE = timedelta(minutes=10)
 
 

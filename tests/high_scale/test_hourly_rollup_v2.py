@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -233,79 +232,23 @@ def test_build_hour_publishes_empty_marker_when_all_rows_deleted() -> None:
 
 
 @pytest.mark.no_postgres
-def test_seed_hour_from_legacy_guards_ttl_and_existing_marker() -> None:
-    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
-    recent_client = _FakeClient()
-    assert (
-        hr.seed_hour_from_legacy(recent_client, "svc-1", now - timedelta(days=5), now=now).status == "within_source_ttl"
-    )
-
-    old_hour = now - timedelta(days=40)
-    already_client = _FakeClient(
-        lambda sql, _p: (
-            [
-                {
-                    "latest_generation": 1,
-                    "source_digest": "legacy:x",
-                    "source_rows": 1,
-                    "source_requests": 1,
-                    "built_at": 1,
-                }
-            ]
-            if hr.HOURLY_V2_MARKER_TABLE in sql
-            else []
-        )
-    )
-    assert hr.seed_hour_from_legacy(already_client, "svc-1", old_hour, now=now).status == "clean"
-    assert already_client.inserted == []
-
-    def seed_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if sql.startswith(f"INSERT INTO {hr.HOURLY_V2_TABLE}"):
-            assert "FROM request_aggregates_1h" in sql
-            assert "high_scale_batch_publications FINAL" in sql
-            return []
-        if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
-            return [{"row_count": 3, "status_requests": 12}]
-        return []
-
-    seed_client = _FakeClient(seed_handler)
-    res = hr.seed_hour_from_legacy(seed_client, "svc-1", old_hour, now=now)
-    assert res.status == "seeded_legacy"
-    assert res.source_rows == 3
-    assert res.source_requests == 12
-    assert seed_client.inserted[0][0] == hr.HOURLY_V2_MARKER_TABLE
-
-
-@pytest.mark.no_postgres
-def test_hourly_rollup_sql_dispatches_to_v2_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("HIGH_SCALE_AGG_1H_V2_READ", raising=False)
-    legacy_sql = aq.hourly_rollup_sql(
+def test_hourly_rollup_sql_always_uses_v2() -> None:
+    sql = aq.hourly_rollup_sql(
         object(),
         "svc-1",
         select="bucket_start, sum(request_count) AS n",
         where="dimension='cache'",
         group_by="bucket_start",
     )
-    assert "FROM request_aggregates_1h " in legacy_sql
-    assert "request_aggregates_1h_v2" not in legacy_sql
-
-    v2_client = SimpleNamespace(enable_hourly_rollups_v2=True)
-    v2_sql = aq.hourly_rollup_sql(
-        v2_client,
-        "svc-1",
-        select="bucket_start, sum(request_count) AS n",
-        where="dimension='cache'",
-        group_by="bucket_start",
-    )
-    assert "FROM request_aggregates_1h_v2 " in v2_sql
-    assert "request_aggregates_1h_v2_marker" in v2_sql
-    assert "request_aggregates_1h_v2_dirty" in v2_sql
-    assert "toStartOfHour(bucket_start) AS bucket_start" in v2_sql
-    assert "UNION ALL" in v2_sql
+    assert "FROM request_aggregates_1h_v2 " in sql
+    assert "request_aggregates_1h_v2_marker" in sql
+    assert "request_aggregates_1h_v2_dirty" in sql
+    assert "toStartOfHour(bucket_start) AS bucket_start" in sql
+    assert "UNION ALL" in sql
 
 
 @pytest.mark.no_postgres
-def test_delete_batch_rows_marks_dirty_before_deleting_when_flag_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_delete_batch_rows_always_marks_dirty_before_deleting() -> None:
     seen: list[str] = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -333,21 +276,17 @@ def test_delete_batch_rows_marks_dirty_before_deleting_when_flag_enabled(monkeyp
         database="db",
         secure=False,
     )
-    monkeypatch.setenv("HIGH_SCALE_AGG_1H_V2_WRITE", "1")
     client = ClickHouseClient(settings, transport=httpx.MockTransport(handler))
     try:
         client.delete_batch_rows("request_aggregates", "123e4567-e89b-12d3-a456-426614174000")
     finally:
         client.close()
 
-    assert seen[:3] == ["select_hours", "mark_dirty", "delete:request_aggregates"]
-    assert seen[3:] == ["delete:request_aggregates_1h", "delete:request_aggregates_1h"]
+    assert seen == ["select_hours", "mark_dirty", "delete:request_aggregates"]
 
 
 @pytest.mark.no_postgres
-def test_aggregate_batch_adapter_marks_hours_dirty_before_visible_when_flag_enabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_aggregate_batch_adapter_always_marks_hours_dirty_before_visible() -> None:
     events: list[str] = []
 
     class _AdapterClient(_FakeClient):
@@ -363,7 +302,6 @@ def test_aggregate_batch_adapter_marks_hours_dirty_before_visible_when_flag_enab
                 return [{"row_count": 2}]
             return super().execute(sql, params)
 
-    monkeypatch.setenv("HIGH_SCALE_AGG_1H_V2_WRITE", "1")
     client = _AdapterClient()
     batch = HighScaleBatch(
         batch_id="b-1",
@@ -399,7 +337,7 @@ def test_backfill_service_dry_run_performs_no_writes() -> None:
     open_hour = datetime(2026, 12, 23, 11, 0, tzinfo=UTC)
 
     def handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "SELECT DISTINCT hour" in sql:
+        if "SELECT DISTINCT toStartOfHour(bucket_start) AS hour" in sql:
             return [{"hour": old_hour}, {"hour": stale_hour}, {"hour": open_hour}]
         return []
 

@@ -41,7 +41,6 @@ from backend.core.clickhouse.constants import (
     MAX_BATCH_ROWS,
     PAYLOAD_COLUMNS,
     PUBLICATION_HEARTBEAT_S,
-    ROLLUP_HOUR_DIMENSIONS,
     Artifact,
     ClickHouseError,
     Dataset,
@@ -152,7 +151,6 @@ _BATCH_DERIVED_TABLES: Mapping[str, tuple[str, ...]] = {
         "slo_burn_5m",
         "slo_burn_hourly",
     ),
-    "request_aggregates": ("request_aggregates_1h",),
 }
 _PUB_FENCE_RE = re.compile(
     r"batch_id\s+IN\s*\(\s*SELECT\s+batch_id\s+FROM\s+high_scale_batch_publications\s+FINAL\s+WHERE\s+([^()]+?)\)"
@@ -975,11 +973,7 @@ class ClickHouseClient:
         """Synchronously remove a failed high-scale batch before a retry."""
         if table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
-        if table == "request_aggregates" and os.getenv("HIGH_SCALE_AGG_1H_V2_WRITE", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-        }:
+        if table == "request_aggregates":
             from backend.high_scale.hourly_rollup import mark_batch_hours_dirty
 
             mark_batch_hours_dirty(self, table, batch_id)
@@ -1001,8 +995,6 @@ class ClickHouseClient:
         """
         for target in _BATCH_DERIVED_TABLES.get(table, ()):
             where = "service_id={service_id:String} AND batch_id={batch_id:UUID}"
-            if target == "request_aggregates_1h":
-                where += f" AND dimension IN {ROLLUP_HOUR_DIMENSIONS}"
             if self.execute(
                 f"SELECT 1 AS found FROM `{target}` WHERE {where} LIMIT 1",
                 {"service_id": service_id, "batch_id": batch_id},
@@ -1011,13 +1003,10 @@ class ClickHouseClient:
                 bump_batch_delete_generation()
 
     def _delete_batch_from(self, target: str, batch_id: str) -> None:
-        conditions = ["batch_id={batch_id:UUID}"]
-        if target == "request_aggregates_1h":
-            conditions.insert(0, f"batch_id={{batch_id:UUID}} AND dimension NOT IN {ROLLUP_HOUR_DIMENSIONS}")
-        for condition in conditions:
-            self.execute(
-                f"ALTER TABLE `{target}` DELETE WHERE {condition} SETTINGS mutations_sync=2", {"batch_id": batch_id}
-            )
+        self.execute(
+            f"ALTER TABLE `{target}` DELETE WHERE batch_id={{batch_id:UUID}} SETTINGS mutations_sync=2",
+            {"batch_id": batch_id},
+        )
 
     def health(self) -> dict:
         """Exercise authenticated database access; unavailable is an explicit exception."""

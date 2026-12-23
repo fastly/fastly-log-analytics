@@ -7871,7 +7871,7 @@ def query_endpoint(
     t0 = time.perf_counter()
     explain_plan: str | None = None
     mv_match = re.search(
-        r"\b(slo_burn_5m|slo_burn_hourly|request_aggregates_1h(?:_v2)?|request_insight_hourly_v2[a-zA-Z0-9_]*|[a-zA-Z0-9_]+_mv[a-zA-Z0-9_]*)\b",
+        r"\b(slo_burn_5m|slo_burn_hourly|request_aggregates_1h_v2|request_insight_hourly_v2[a-zA-Z0-9_]*|[a-zA-Z0-9_]+_mv[a-zA-Z0-9_]*)\b",
         code_sql,
         re.IGNORECASE,
     )
@@ -7898,7 +7898,7 @@ def query_endpoint(
                 for row in (explain_rows or [])
             )
             plan_mv = re.search(
-                r"\b([a-zA-Z0-9_]+_mv[a-zA-Z0-9_]*|slo_burn_[a-zA-Z0-9_]*|proj_by_dimension|request_insight_hourly_v2[a-zA-Z0-9_]*|request_aggregates_1h(?:_v2)?)\b",
+                r"\b([a-zA-Z0-9_]+_mv[a-zA-Z0-9_]*|slo_burn_[a-zA-Z0-9_]*|proj_by_dimension|request_insight_hourly_v2[a-zA-Z0-9_]*|request_aggregates_1h_v2)\b",
                 explain_plan,
                 re.IGNORECASE,
             )

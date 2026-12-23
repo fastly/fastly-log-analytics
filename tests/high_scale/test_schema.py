@@ -2715,26 +2715,20 @@ def test_disk_guard_rejects_free_bytes_above_total() -> None:
 
 
 @pytest.mark.no_postgres
-def test_request_schema_defines_dimension_projection_and_hourly_rollup_mv() -> None:
+def test_request_schema_defines_dimension_projection_and_hourly_rollup_v2() -> None:
     request_sql = (SQL_ROOT / "request_schema.sql").read_text()
     assert "\n    PROJECTION proj_by_dimension\n    (\n        SELECT\n" in _create_body(
         request_sql, "request_aggregates"
     )
-    assert "CREATE TABLE IF NOT EXISTS request_aggregates_1h" in request_sql
+    assert "CREATE TABLE IF NOT EXISTS request_aggregates_1h\n" not in request_sql
+    assert "CREATE MATERIALIZED VIEW IF NOT EXISTS request_aggregates_1h_mv" not in request_sql
+    assert "CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2" in request_sql
     assert "ReplicatedSummingMergeTree" in request_sql
-    assert "ORDER BY (service_id, dimension, bucket_start, value, batch_id)" in request_sql
-    hourly = " ".join(_create_body(request_sql, "request_aggregates_1h").split())
-    projection = hourly[hourly.index("PROJECTION proj_hour_totals") :]
-    assert "GROUP BY service_id, dimension, bucket_start, value" in projection and "batch_id" not in projection
-    assert "deduplicate_merge_projection_mode = 'rebuild'" in request_sql
-    assert "CREATE MATERIALIZED VIEW IF NOT EXISTS request_aggregates_1h_mv" in request_sql
     assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair" in request_sql
     assert "ReplicatedReplacingMergeTree(repair_generation)" in request_sql
     assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker" in request_sql
     assert "CREATE VIEW IF NOT EXISTS request_insight_hourly_v2_effective" in request_sql
     assert "r.repair_generation = m.repair_generation" in request_sql
-    assert "batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000'), PROJECTION" in hourly
-    assert "sum(request_count) AS request_count" in request_sql
     assert "\n    `_cf_cache` LowCardinality(String) DEFAULT '',\n" in _create_body(request_sql, "request_facts")
     assert "ALTER TABLE" not in request_sql
     rewritten = _schema()
