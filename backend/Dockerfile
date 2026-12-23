@@ -160,6 +160,9 @@ COPY --chown=app:app catalog_data/ ./catalog_data/
 COPY --chown=app:app frontend/public/geo/asn-names.tsv ./frontend/public/geo/
 COPY --chown=app:app backend/ ./backend/
 
+ARG FLA_BUILD_SHA=""
+ENV FLA_BUILD_SHA="${FLA_BUILD_SHA}"
+
 # Route allocations through jemalloc so freed memory pages are returned to the OS
 # on a short decay rather than held in glibc per-arena free lists.
 # Set LD_PRELOAD here (late) so the build steps above don't run under a

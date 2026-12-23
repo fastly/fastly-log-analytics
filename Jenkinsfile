@@ -37,10 +37,12 @@ fastlyPipeline(script: this) {
     }
     stage('Build Containers') {
       def commitTag = env.GIT_COMMIT ? env.GIT_COMMIT.take(12) : (env.BUILD_NUMBER ?: 'latest')
+      def buildSha = env.GIT_COMMIT ?: ''
       def containers = [
         [
           imageName: backendImage,
           dockerFile: 'backend/Dockerfile',
+          additionalBuildArgs: buildSha ? ["FLA_BUILD_SHA=${buildSha}"] : [],
           cache: cache,
           reproducibleDigest: true,
           tagImage: commitTag,

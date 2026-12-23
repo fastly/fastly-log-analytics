@@ -40,7 +40,11 @@ from backend.provision.rum_orchestrator import (
     upgrade_faro_version,
 )
 from backend.utils.auth import require_service_in_scope
-from backend.utils.http_cache import CATALOG_FALLBACK_CACHE_CONTROL, cached_json_response
+from backend.utils.http_cache import (
+    CATALOG_FALLBACK_CACHE_CONTROL,
+    CATALOG_FALLBACK_SURROGATE_CONTROL,
+    cached_json_response,
+)
 from backend.utils.router_utils import (
     load_service_config,
     make_error,
@@ -277,6 +281,8 @@ async def rum_versions(request: Request, service_id: str = Path(...)) -> Respons
         request,
         payload,
         cache_control=CATALOG_FALLBACK_CACHE_CONTROL,
+        surrogate_control=CATALOG_FALLBACK_SURROGATE_CONTROL,
+        surrogate_key=f"fla-rum-versions-{service_id}",
         exclude_unset=True,
     )
 

@@ -10,7 +10,7 @@ import sys
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sse_starlette.sse import EventSourceResponse
 
 from backend.core import fos_client as _db_mod
@@ -24,7 +24,17 @@ from backend.models.admin import (
 )
 from backend.models.common import DEFAULT_ERROR_RESPONSES
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
-from backend.utils.http_cache import EXTENTS_CACHE_CONTROL, SERVICE_VARY, cached_json_response
+from backend.utils.http_cache import (
+    EXTENTS_CACHE_CONTROL,
+    EXTENTS_SURROGATE_CONTROL,
+    NO_STORE_CACHE_CONTROL,
+    NO_STORE_SURROGATE_CONTROL,
+    SERVICE_VARY,
+    SYNC_STATUS_CACHE_CONTROL,
+    SYNC_STATUS_SURROGATE_CONTROL,
+    cached_json_response,
+    is_fresh_request,
+)
 from backend.utils.router_utils import (
     query_errors,
     raise_internal,
@@ -67,6 +77,8 @@ def sync_status(
     skip_fos: bool = Query(default=False),
     force: bool = Query(default=False),
     _scope: str | None = Depends(require_service_access),
+    request: Request = cast(Request, None),
+    response: Response = cast(Response, None),
 ) -> SyncStatusResponse:
     from backend import config as svcconfig
     from backend.utils.telemetry import clear_queries
@@ -77,8 +89,21 @@ def sync_status(
     if service_id:
         src = _db.get_source_for_service(service_id)
     if not src or not service_id:
+        if response is not None:
+            response.headers["Cache-Control"] = NO_STORE_CACHE_CONTROL
+            response.headers["Surrogate-Control"] = NO_STORE_SURROGATE_CONTROL
         resp_empty: SyncStatusResponse = SyncStatusResponse.with_telemetry(configured=False)
         return resp_empty
+
+    if response is not None:
+        if force or skip_fos or is_fresh_request(request):
+            response.headers["Cache-Control"] = NO_STORE_CACHE_CONTROL
+            response.headers["Surrogate-Control"] = NO_STORE_SURROGATE_CONTROL
+        else:
+            response.headers["Cache-Control"] = SYNC_STATUS_CACHE_CONTROL
+            response.headers["Surrogate-Control"] = SYNC_STATUS_SURROGATE_CONTROL
+            response.headers["Surrogate-Key"] = f"fla-status-{service_id}"
+            response.headers["Vary"] = SERVICE_VARY
 
     try:
         compute_fn = _resolve_compute_sync_status_cached()
@@ -124,6 +149,7 @@ def log_extents(
             request,
             empty1,
             cache_control=EXTENTS_CACHE_CONTROL,
+            surrogate_control=EXTENTS_SURROGATE_CONTROL,
             vary=SERVICE_VARY,
         )
     src = _db.get_source_for_service(service_id)
@@ -133,6 +159,8 @@ def log_extents(
             request,
             empty2,
             cache_control=EXTENTS_CACHE_CONTROL,
+            surrogate_control=EXTENTS_SURROGATE_CONTROL,
+            surrogate_key=f"fla-status-{service_id}",
             vary=SERVICE_VARY,
         )
 
@@ -154,6 +182,8 @@ def log_extents(
         request,
         resp,
         cache_control=EXTENTS_CACHE_CONTROL,
+        surrogate_control=EXTENTS_SURROGATE_CONTROL,
+        surrogate_key=f"fla-status-{service_id}",
         vary=SERVICE_VARY,
     )
 

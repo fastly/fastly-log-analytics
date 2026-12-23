@@ -33,10 +33,12 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.http_cache import (
     BOOTSTRAP_CACHE_CONTROL,
     METADATA_CACHE_CONTROL,
+    METADATA_SURROGATE_CONTROL,
     NO_STORE_CACHE_CONTROL,
     SERVICE_VARY,
     cached_json_response,
     catalog_cache_control,
+    surrogate_control_from_cache_control,
 )
 from backend.utils.remote_access import is_request_remote, validate_analyst_request_binding
 from backend.utils.router_utils import make_error, query_errors
@@ -898,13 +900,19 @@ def log_fields_catalog(
     if service_id is not None:
         require_service_in_scope(request, service_id)
         cache_control = METADATA_CACHE_CONTROL
+        surrogate_control = METADATA_SURROGATE_CONTROL
+        surrogate_key = f"fla-config-{service_id}"
     else:
         cache_control = catalog_cache_control(request.query_params.get("v"))
+        surrogate_control = surrogate_control_from_cache_control(cache_control)
+        surrogate_key = "fla-html"
 
     return cached_json_response(
         request,
         _compute_log_fields_catalog(service_id),
         cache_control=cache_control,
+        surrogate_control=surrogate_control,
+        surrogate_key=surrogate_key,
         vary=SERVICE_VARY,
         exclude_unset=True,
     )

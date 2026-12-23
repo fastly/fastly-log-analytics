@@ -48,7 +48,11 @@ from backend.utils.auth import (
     require_service_in_scope,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
-from backend.utils.http_cache import METADATA_CACHE_CONTROL, cached_json_response
+from backend.utils.http_cache import (
+    METADATA_CACHE_CONTROL,
+    METADATA_SURROGATE_CONTROL,
+    cached_json_response,
+)
 from backend.utils.router_utils import (
     not_found,
     redact_error_text,
@@ -1071,6 +1075,8 @@ def list_views(
         request,
         records,
         cache_control=METADATA_CACHE_CONTROL,
+        surrogate_control=METADATA_SURROGATE_CONTROL,
+        surrogate_key=f"fla-views-{service_id}",
         exclude_unset=True,
     )
 

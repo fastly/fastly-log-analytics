@@ -1783,6 +1783,18 @@ class TestRUMAssetFetchGeneration:
             )
             assert fos.shield == expected
 
+    def test_vcl_recv_disables_swr_on_shield_only_when_cdn_shield_enabled(self):
+        expected_block = (
+            "# Don't do SWR on shield\n"
+            "if (fastly.ff.visits_this_service > 1) {\n"
+            "  set req.max_stale_while_revalidate = 0s;\n"
+            "}"
+        )
+        assert expected_block in generate_consolidated_snippet(_state(cdn_shield="iad-va-us"), "vcl_recv")
+        assert expected_block not in generate_consolidated_snippet(_state(cdn_shield=""), "vcl_recv")
+        assert expected_block not in generate_consolidated_snippet(_state(cdn_shield="none"), "vcl_recv")
+        assert expected_block not in generate_consolidated_snippet(_state(cdn_shield="iad-va-us"), "vcl_fetch")
+
 
 class TestLoggingServiceSnippets:
     def test_logging_service_snippets_creates_capture_snippet(self):

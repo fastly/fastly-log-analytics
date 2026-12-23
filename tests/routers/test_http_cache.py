@@ -11,11 +11,21 @@ from backend.utils import tunnel
 from backend.utils.http_cache import (
     BOOTSTRAP_CACHE_CONTROL,
     CATALOG_FALLBACK_CACHE_CONTROL,
+    CATALOG_FALLBACK_SURROGATE_CONTROL,
     CATALOG_IMMUTABLE_CACHE_CONTROL,
+    CATALOG_IMMUTABLE_SURROGATE_CONTROL,
     EXTENTS_CACHE_CONTROL,
+    EXTENTS_SURROGATE_CONTROL,
     METADATA_CACHE_CONTROL,
+    METADATA_SURROGATE_CONTROL,
     NO_STORE_CACHE_CONTROL,
+    NO_STORE_SURROGATE_CONTROL,
+    PRESETS_CACHE_CONTROL,
+    PRESETS_SURROGATE_CONTROL,
     REALTIME_SEED_CACHE_CONTROL,
+    REALTIME_SEED_SURROGATE_CONTROL,
+    SYNC_STATUS_CACHE_CONTROL,
+    SYNC_STATUS_SURROGATE_CONTROL,
     catalog_cache_control,
     compute_etag,
     if_none_match_matches,
@@ -79,6 +89,8 @@ def test_log_fields_catalog_static_immutable_vs_fallback_and_fresh(client, monke
         r_imm = client.get("/api/log-fields/catalog?v=sha-abc")
         assert r_imm.status_code == 200
         assert r_imm.headers["cache-control"] == CATALOG_IMMUTABLE_CACHE_CONTROL
+        assert r_imm.headers["surrogate-control"] == CATALOG_IMMUTABLE_SURROGATE_CONTROL
+        assert r_imm.headers["surrogate-key"] == "fla-html"
         assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r_imm)
         etag = r_imm.headers["etag"]
         assert etag.startswith('"') and etag.endswith('"')
@@ -88,15 +100,20 @@ def test_log_fields_catalog_static_immutable_vs_fallback_and_fresh(client, monke
         assert r_304.content == b""
         assert r_304.headers["etag"] == etag
         assert r_304.headers["cache-control"] == CATALOG_IMMUTABLE_CACHE_CONTROL
+        assert r_304.headers["surrogate-control"] == CATALOG_IMMUTABLE_SURROGATE_CONTROL
+        assert r_304.headers["surrogate-key"] == "fla-html"
         assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r_304)
 
         r_fallback = client.get("/api/log-fields/catalog?v=wrong-sha")
         assert r_fallback.status_code == 200
         assert r_fallback.headers["cache-control"] == CATALOG_FALLBACK_CACHE_CONTROL
+        assert r_fallback.headers["surrogate-control"] == CATALOG_FALLBACK_SURROGATE_CONTROL
+        assert r_fallback.headers["surrogate-key"] == "fla-html"
 
         r_fresh = client.get("/api/log-fields/catalog?v=sha-abc&fresh=true", headers={"If-None-Match": etag})
         assert r_fresh.status_code == 200
         assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+        assert r_fresh.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
         assert "etag" not in r_fresh.headers
     finally:
         if prev is not None:
@@ -112,6 +129,8 @@ def test_log_fields_catalog_service_scoped_is_never_immutable(client, tmp_path, 
     r1 = client.get(f"/api/log-fields/catalog?v=sha-abc&service_id={MOCK_SERVICE_ID}")
     assert r1.status_code == 200
     assert r1.headers["cache-control"] == METADATA_CACHE_CONTROL
+    assert r1.headers["surrogate-control"] == METADATA_SURROGATE_CONTROL
+    assert r1.headers["surrogate-key"] == f"fla-config-{MOCK_SERVICE_ID}"
     assert "immutable" not in r1.headers["cache-control"]
     etag1 = r1.headers["etag"]
 
@@ -158,6 +177,8 @@ def test_rum_versions_etag_304_never_immutable(client, tmp_path, monkeypatch):
         r1 = client.get(f"/api/services/{MOCK_SERVICE_ID}/rum/versions?v=sha-rum")
         assert r1.status_code == 200
         assert r1.headers["cache-control"] == CATALOG_FALLBACK_CACHE_CONTROL
+        assert r1.headers["surrogate-control"] == CATALOG_FALLBACK_SURROGATE_CONTROL
+        assert r1.headers["surrogate-key"] == f"fla-rum-versions-{MOCK_SERVICE_ID}"
         assert "immutable" not in r1.headers["cache-control"]
         etag = r1.headers["etag"]
 
@@ -261,13 +282,24 @@ def test_metadata_routes_etag_304_and_fresh(client, tmp_path, monkeypatch):
         "backend.services.service_manager.get_enriched_services",
         return_value=[{"service_id": MOCK_SERVICE_ID, "name": "Test Service"}],
     ):
-        r_svc = client.get("/api/services")
+        r_svc = client.get("/api/services", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
         assert r_svc.status_code == 200
         assert r_svc.headers["cache-control"] == METADATA_CACHE_CONTROL
+        assert r_svc.headers["surrogate-control"] == METADATA_SURROGATE_CONTROL
+        assert r_svc.headers["surrogate-key"] == f"fla-config-{MOCK_SERVICE_ID}"
         svc_etag = r_svc.headers["etag"]
-        assert client.get("/api/services", headers={"If-None-Match": svc_etag}).status_code == 304
         assert (
-            client.get("/api/services?fresh=true", headers={"If-None-Match": svc_etag}).headers["cache-control"]
+            client.get(
+                "/api/services",
+                headers={"x-fastly-service-id": MOCK_SERVICE_ID, "If-None-Match": svc_etag},
+            ).status_code
+            == 304
+        )
+        assert (
+            client.get(
+                "/api/services?fresh=true",
+                headers={"x-fastly-service-id": MOCK_SERVICE_ID, "If-None-Match": svc_etag},
+            ).headers["cache-control"]
             == NO_STORE_CACHE_CONTROL
         )
 
@@ -275,6 +307,8 @@ def test_metadata_routes_etag_304_and_fresh(client, tmp_path, monkeypatch):
         r_views = client.get(f"/api/views/{MOCK_SERVICE_ID}")
         assert r_views.status_code == 200
         assert r_views.headers["cache-control"] == METADATA_CACHE_CONTROL
+        assert r_views.headers["surrogate-control"] == METADATA_SURROGATE_CONTROL
+        assert r_views.headers["surrogate-key"] == f"fla-views-{MOCK_SERVICE_ID}"
         views_etag = r_views.headers["etag"]
         assert client.get(f"/api/views/{MOCK_SERVICE_ID}", headers={"If-None-Match": views_etag}).status_code == 304
         assert (
@@ -297,6 +331,8 @@ def test_metadata_routes_etag_304_and_fresh(client, tmp_path, monkeypatch):
         r_ext = client.get("/api/log-extents", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
         assert r_ext.status_code == 200
         assert r_ext.headers["cache-control"] == EXTENTS_CACHE_CONTROL
+        assert r_ext.headers["surrogate-control"] == EXTENTS_SURROGATE_CONTROL
+        assert r_ext.headers["surrogate-key"] == f"fla-status-{MOCK_SERVICE_ID}"
         ext_etag = r_ext.headers["etag"]
         assert (
             client.get(
@@ -326,3 +362,110 @@ def test_realtime_seed_cache_control_and_fresh(client, monkeypatch):
         r_fresh = client.get(f"/api/services/{MOCK_SERVICE_ID}/realtime-seed?fresh=true")
         assert r_fresh.status_code == 200
         assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+
+
+def test_pop_locations_surrogate_headers_etag_304_and_fresh(client):
+    fake_pops = [{"code": "SJC", "name": "San Jose", "lat": 37.3, "lon": -121.9}]
+    with patch("backend.utils.pop_utils.get_pop_locations", return_value=fake_pops):
+        r1 = client.get("/api/admin/pop-locations")
+        assert r1.status_code == 200
+        assert r1.headers["cache-control"] == CATALOG_FALLBACK_CACHE_CONTROL
+        assert r1.headers["surrogate-control"] == CATALOG_FALLBACK_SURROGATE_CONTROL
+        assert r1.headers["surrogate-key"] == "fla-pop-locations"
+        etag = r1.headers["etag"]
+
+        r304 = client.get("/api/admin/pop-locations", headers={"If-None-Match": etag})
+        assert r304.status_code == 304
+        assert r304.headers["etag"] == etag
+        assert r304.headers["surrogate-control"] == CATALOG_FALLBACK_SURROGATE_CONTROL
+        assert r304.headers["surrogate-key"] == "fla-pop-locations"
+
+        r_fresh = client.get("/api/admin/pop-locations?fresh=true", headers={"If-None-Match": etag})
+        assert r_fresh.status_code == 200
+        assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+        assert r_fresh.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
+        assert "etag" not in r_fresh.headers
+
+
+def test_presets_surrogate_headers_etag_304_and_unconfigured_bypass(client):
+    fake_presets = [{"name": "Top 5xx", "description": "Errors", "sql": "SELECT 1"}]
+    with (
+        patch("backend.core.request_context.svcconfig.get_active_service_id", return_value=None),
+        patch("backend.routers.query.get_source_for_service", return_value=None),
+    ):
+        r_no_svc = client.get("/api/presets")
+        assert r_no_svc.status_code == 200 and r_no_svc.json() == []
+        assert r_no_svc.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+        assert r_no_svc.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
+
+    with (
+        patch("backend.routers.query.get_cached_presets", return_value=fake_presets),
+        patch(
+            "backend.routers.query.get_source_for_service",
+            return_value={"name": "test_service", "service_id": MOCK_SERVICE_ID},
+        ),
+    ):
+        r1 = client.get("/api/presets", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+        assert r1.status_code == 200
+        assert r1.headers["cache-control"] == PRESETS_CACHE_CONTROL
+        assert r1.headers["surrogate-control"] == PRESETS_SURROGATE_CONTROL
+        assert r1.headers["surrogate-key"] == f"fla-presets-{MOCK_SERVICE_ID}"
+        assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r1)
+        etag = r1.headers["etag"]
+
+        r304 = client.get(
+            "/api/presets",
+            headers={"x-fastly-service-id": MOCK_SERVICE_ID, "If-None-Match": etag},
+        )
+        assert r304.status_code == 304
+        assert r304.headers["etag"] == etag
+        assert r304.headers["surrogate-key"] == f"fla-presets-{MOCK_SERVICE_ID}"
+
+        r_fresh = client.get(
+            "/api/presets?fresh=true",
+            headers={"x-fastly-service-id": MOCK_SERVICE_ID, "If-None-Match": etag},
+        )
+        assert r_fresh.status_code == 200
+        assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+        assert r_fresh.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
+
+
+def test_sync_status_surrogate_headers_and_force_skip_fos_bypass(client):
+    fake_src = {"name": "test_service", "service_id": MOCK_SERVICE_ID, "bucket": "b"}
+    cached_metrics = {"configured": True, "local_rows": 10, "latest_log_at": "2026-12-01T01:00:00Z"}
+    with (
+        patch("backend.core.fos_client.get_source_for_service", return_value=fake_src),
+        patch("backend.routers.admin.sync_status.compute_sync_status_cached", return_value=cached_metrics),
+    ):
+        r_ok = client.get("/api/sync-status", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+        assert r_ok.status_code == 200
+        assert r_ok.headers["cache-control"] == SYNC_STATUS_CACHE_CONTROL
+        assert r_ok.headers["surrogate-control"] == SYNC_STATUS_SURROGATE_CONTROL
+        assert r_ok.headers["surrogate-key"] == f"fla-status-{MOCK_SERVICE_ID}"
+        assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r_ok)
+
+        for qs in ("force=true", "skip_fos=true", "fresh=true"):
+            r_bypass = client.get(f"/api/sync-status?{qs}", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+            assert r_bypass.status_code == 200
+            assert r_bypass.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+            assert r_bypass.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
+            assert "surrogate-key" not in r_bypass.headers
+
+
+def test_cron_runs_surrogate_headers_and_fresh(client):
+    fake_src = {"name": MOCK_SERVICE_ID, "service_id": MOCK_SERVICE_ID}
+    with (
+        patch("backend.core.fos_client.get_source_for_service", return_value=fake_src),
+        patch("backend.routers.services.views.get_cron_logs", return_value=(0, [])),
+    ):
+        r1 = client.get("/api/cron-runs", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+        assert r1.status_code == 200
+        assert r1.headers["cache-control"] == REALTIME_SEED_CACHE_CONTROL
+        assert r1.headers["surrogate-control"] == REALTIME_SEED_SURROGATE_CONTROL
+        assert r1.headers["surrogate-key"] == f"fla-status-{MOCK_SERVICE_ID}"
+        assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r1)
+
+        r_fresh = client.get("/api/cron-runs?fresh=true", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+        assert r_fresh.status_code == 200
+        assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+        assert r_fresh.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL

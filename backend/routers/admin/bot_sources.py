@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import Depends, HTTPException, Query, Response
+from fastapi import Depends, HTTPException, Query, Request, Response
 
 from backend.core.request_context import get_source
 from backend.models.admin import (
@@ -22,6 +22,11 @@ from backend.models.analytics import (
     RdnsEnrichResponse,
 )
 from backend.routers.admin._router import router
+from backend.utils.http_cache import (
+    CATALOG_FALLBACK_CACHE_CONTROL,
+    CATALOG_FALLBACK_SURROGATE_CONTROL,
+    cached_json_response,
+)
 from backend.utils.router_utils import (
     bad_request,
     load_service_config,
@@ -35,11 +40,17 @@ logger = logging.getLogger(__name__)
 
 
 @router.get("/admin/pop-locations", response_model=PopLocationsResponse)
-def get_pop_locations() -> PopLocationsResponse:
+def get_pop_locations(request: Request) -> Response:
     """Return the cached POP locations (code, name, coordinates)."""
     from backend.utils.pop_utils import get_pop_locations
 
-    return PopLocationsResponse.with_telemetry(pops=get_pop_locations())
+    return cached_json_response(
+        request,
+        PopLocationsResponse.with_telemetry(pops=get_pop_locations()),
+        cache_control=CATALOG_FALLBACK_CACHE_CONTROL,
+        surrogate_control=CATALOG_FALLBACK_SURROGATE_CONTROL,
+        surrogate_key="fla-pop-locations",
+    )
 
 
 @router.post("/admin/pop-locations/refresh", response_model=PopLocationsResponse)

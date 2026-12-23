@@ -270,6 +270,14 @@ def generate_consolidated_snippet(state: FeatureState, subroutine: str) -> str:
         sections.append(generate_rum_asset_fetch_vcl(shield_pop, state.faro_version)[RUM_ASSET_FETCH_NAME])
     if state.scoring.enabled:
         sections.append(_generate_scoring_section_vcl(state, "vcl_recv"))
+    cdn_shield = (getattr(state, "cdn_shield", "") or "").strip()
+    if cdn_shield and cdn_shield.lower() != "none":
+        sections.append(
+            "# Don't do SWR on shield\n"
+            "if (fastly.ff.visits_this_service > 1) {\n"
+            "  set req.max_stale_while_revalidate = 0s;\n"
+            "}"
+        )
     return VclBuilder.join_sections(sections)
 
 

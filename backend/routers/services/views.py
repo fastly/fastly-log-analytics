@@ -6,13 +6,21 @@ import logging
 import os
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from backend.core import metadata as metadata_db
 from backend.core.request_context import get_source, require_admin
 from backend.models.common import DEFAULT_ERROR_RESPONSES, AuditLogsResponse, CronRunsResponse
 from backend.repositories.assets import delete_cron_log, get_cron_logs, purge_cron_logs
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.http_cache import (
+    NO_STORE_CACHE_CONTROL,
+    NO_STORE_SURROGATE_CONTROL,
+    REALTIME_SEED_CACHE_CONTROL,
+    REALTIME_SEED_SURROGATE_CONTROL,
+    SERVICE_VARY,
+    is_fresh_request,
+)
 from backend.utils.router_utils import query_errors
 
 logger = logging.getLogger(__name__)
@@ -76,6 +84,8 @@ def api_audit_logs(
 @cron_router.get("", response_model=CronRunsResponse, response_model_exclude_unset=True)
 @query_errors(500, code="cron_logs_read_failed", logger_obj=logger)
 def api_cron_logs(
+    request: Request,
+    response: Response,
     source: dict = Depends(get_source),
     task: str | None = Query(default=None),
     status: str | None = Query(default=None),
@@ -86,6 +96,16 @@ def api_cron_logs(
     since_id: int | None = Query(default=None, ge=0),
     skip_total: bool = Query(default=False),
 ):
+    if is_fresh_request(request):
+        response.headers["Cache-Control"] = NO_STORE_CACHE_CONTROL
+        response.headers["Surrogate-Control"] = NO_STORE_SURROGATE_CONTROL
+    else:
+        response.headers["Cache-Control"] = REALTIME_SEED_CACHE_CONTROL
+        response.headers["Surrogate-Control"] = REALTIME_SEED_SURROGATE_CONTROL
+        sid = str(source.get("name") or "").strip()
+        if sid:
+            response.headers["Surrogate-Key"] = f"fla-status-{sid}"
+        response.headers["Vary"] = SERVICE_VARY
     cache_key = (source["name"], task, status, page, per_page, sort, dir, since_id, skip_total)
     use_cache = "PYTEST_CURRENT_TEST" not in os.environ
     cached = _CRON_LOGS_CACHE.get(cache_key) if use_cache else None

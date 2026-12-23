@@ -13,12 +13,22 @@ from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
 
 NO_STORE_CACHE_CONTROL = "private, no-store"
+NO_STORE_SURROGATE_CONTROL = "no-store"
 CATALOG_IMMUTABLE_CACHE_CONTROL = "private, max-age=31536000, immutable"
+CATALOG_IMMUTABLE_SURROGATE_CONTROL = "max-age=31536000, immutable"
 CATALOG_FALLBACK_CACHE_CONTROL = "private, max-age=3600, stale-while-revalidate=86400"
+CATALOG_FALLBACK_SURROGATE_CONTROL = "max-age=3600, stale-while-revalidate=86400"
 BOOTSTRAP_CACHE_CONTROL = "private, no-cache"
 METADATA_CACHE_CONTROL = "private, max-age=30, stale-while-revalidate=120"
+METADATA_SURROGATE_CONTROL = "max-age=30, stale-while-revalidate=120"
+PRESETS_CACHE_CONTROL = "private, max-age=300, stale-while-revalidate=600"
+PRESETS_SURROGATE_CONTROL = "max-age=300, stale-while-revalidate=600"
+SYNC_STATUS_CACHE_CONTROL = "private, max-age=30, stale-while-revalidate=15"
+SYNC_STATUS_SURROGATE_CONTROL = "max-age=30, stale-while-revalidate=15"
 EXTENTS_CACHE_CONTROL = "private, max-age=15, stale-while-revalidate=30"
+EXTENTS_SURROGATE_CONTROL = "max-age=15, stale-while-revalidate=30"
 REALTIME_SEED_CACHE_CONTROL = "private, max-age=10"
+REALTIME_SEED_SURROGATE_CONTROL = "max-age=10"
 SERVICE_VARY = "x-fastly-service-id, x-service-id"
 VOLATILE_TELEMETRY_KEYS = frozenset(
     {
@@ -158,11 +168,20 @@ def _header_value(request: Request | None, name: str) -> str | None:
     return str(value) if value is not None else None
 
 
+def surrogate_control_from_cache_control(cache_control: str) -> str:
+    """Strip browser-only private directive for a matching Surrogate-Control value."""
+    parts = [part.strip() for part in cache_control.split(",") if part.strip()]
+    filtered = [part for part in parts if part.lower() != "private"]
+    return ", ".join(filtered) if filtered else NO_STORE_SURROGATE_CONTROL
+
+
 def cached_json_response(
     request: Request | None,
     payload: Any,
     *,
     cache_control: str,
+    surrogate_control: str | None = None,
+    surrogate_key: str | None = None,
     vary: str | None = None,
     by_alias: bool = True,
     exclude_unset: bool = False,
@@ -179,6 +198,7 @@ def cached_json_response(
 
     if is_fresh_request(request):
         headers["Cache-Control"] = NO_STORE_CACHE_CONTROL
+        headers["Surrogate-Control"] = NO_STORE_SURROGATE_CONTROL
         return Response(
             content=body_bytes,
             status_code=status_code,
@@ -194,6 +214,10 @@ def cached_json_response(
 
     headers["ETag"] = etag
     headers["Cache-Control"] = cache_control
+    if surrogate_control is not None:
+        headers["Surrogate-Control"] = surrogate_control
+    if surrogate_key:
+        headers["Surrogate-Key"] = surrogate_key
 
     if if_none_match_matches(_header_value(request, "if-none-match"), etag):
         return Response(status_code=304, headers=headers)

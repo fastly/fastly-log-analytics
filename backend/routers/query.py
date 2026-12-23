@@ -27,6 +27,14 @@ from backend.models.analytics.dashboard import PipeQueryRequest
 from backend.models.common import DEFAULT_ERROR_RESPONSES
 from backend.repositories.query import get_cached_presets, set_cached_presets
 from backend.utils.auth import mask_ips_for
+from backend.utils.http_cache import (
+    NO_STORE_CACHE_CONTROL,
+    NO_STORE_SURROGATE_CONTROL,
+    PRESETS_CACHE_CONTROL,
+    PRESETS_SURROGATE_CONTROL,
+    SERVICE_VARY,
+    cached_json_response,
+)
 from backend.utils.router_utils import make_error, redact_error_text
 from catalog_data import CATALOGS
 
@@ -211,11 +219,25 @@ def presets_endpoint(
     _scope: str | None = Depends(require_service_access),
 ):
     if not service_id:
-        return []
+        return cached_json_response(
+            request,
+            [],
+            cache_control=NO_STORE_CACHE_CONTROL,
+            surrogate_control=NO_STORE_SURROGATE_CONTROL,
+            vary=SERVICE_VARY,
+            exclude_unset=True,
+        )
 
     src = get_source_for_service(service_id)
     if not src:
-        return []
+        return cached_json_response(
+            request,
+            [],
+            cache_control=NO_STORE_CACHE_CONTROL,
+            surrogate_control=NO_STORE_SURROGATE_CONTROL,
+            vary=SERVICE_VARY,
+            exclude_unset=True,
+        )
 
     format_hash = (src.get("log_fields") or {}).get("format_hash")
     result = get_cached_presets(service_id, format_hash)
@@ -230,4 +252,12 @@ def presets_endpoint(
         from backend.high_scale.query import references_archive_table
 
         result = [p for p in result if not references_archive_table(str(p.get("sql") or ""))]
-    return result
+    return cached_json_response(
+        request,
+        result,
+        cache_control=PRESETS_CACHE_CONTROL,
+        surrogate_control=PRESETS_SURROGATE_CONTROL,
+        surrogate_key=f"fla-presets-{service_id}",
+        vary=SERVICE_VARY,
+        exclude_unset=True,
+    )

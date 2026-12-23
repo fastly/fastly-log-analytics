@@ -23,7 +23,12 @@ from backend.models.common import (
 from backend.utils.auth import require_service_in_scope
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
-from backend.utils.http_cache import METADATA_CACHE_CONTROL, SERVICE_VARY, cached_json_response
+from backend.utils.http_cache import (
+    METADATA_CACHE_CONTROL,
+    METADATA_SURROGATE_CONTROL,
+    SERVICE_VARY,
+    cached_json_response,
+)
 from backend.utils.router_utils import (
     load_service_config,
     make_error,
@@ -81,6 +86,8 @@ def api_services_list(request: Request, service_id: str | None = Depends(get_ser
         request,
         payload,
         cache_control=METADATA_CACHE_CONTROL,
+        surrogate_control=METADATA_SURROGATE_CONTROL,
+        surrogate_key=f"fla-config-{service_id}" if service_id else None,
         vary=SERVICE_VARY,
     )
 
