@@ -776,3 +776,33 @@ def test_usage_operations_merges_scorer_kv_store_operations(monkeypatch):
     assert by_date["2026-12-22T10:00"].kv_class_b == 900
     assert "fastly:platform-metrics" in resp.provenance
     assert "kv_store_class_b_operations" in resp.fos_fields_found
+
+
+def test_usage_bandwidth_ignores_cdn_service_matching_logged_service(monkeypatch):
+    from backend.routers import usage as usage_router
+
+    called = False
+
+    def _fail_fastly(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("usage_bandwidth must not query the logged source service as a CDN proxy")
+
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda tok: tok)
+    monkeypatch.setattr(usage_router, "_fastly_api", _fail_fastly)
+
+    resp = usage_router.usage_bandwidth(
+        start="2026-12-22T09:00:00Z",
+        end="2026-12-23T09:00:00Z",
+        by="hour",
+        source={
+            "name": "svc-same",
+            "service_id": "svc-same",
+            "logging_service_id": "svc-same",
+            "cdn_service_id": "svc-same",
+        },
+    )
+    assert called is False
+    assert resp.complete is False
+    assert resp.data == []

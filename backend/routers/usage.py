@@ -1298,7 +1298,14 @@ def usage_bandwidth(
 
     start_str, end_str, from_ts, to_ts = window_to_epoch(start, end)
     service_id = str(src.get("service_id") or src.get("name") or "")
+    logging_svc = str(src.get("logging_service_id") or "").strip()
     cdn_svc = src.get("cdn_service_id", "").strip()
+    if cdn_svc and cdn_svc in {service_id, logging_svc}:
+        logger.warning(
+            "usage_bandwidth: ignoring cdn_service_id %s because it matches the logged service",
+            cdn_svc,
+        )
+        cdn_svc = ""
     token_scope = sha256(str(api_key).encode()).hexdigest()[:16]
 
     bw_digest = digest_cache_key(

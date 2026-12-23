@@ -403,13 +403,10 @@ def _build_fos_clients(source: dict) -> _FosClientShim:
     )
     install_fos_metering(native, service_id=service_id, service="FOS")
 
-    edge_only = (source.get("provisioning") or {}).get("edge_only")
-    if edge_only is None:
-        edge_only = source.get("edge_only")
     cdn_url = (source.get("cdn_url") or "").strip()
     cdn = None
     cdn_endpoint = ""
-    if cdn_url and edge_only is not False:
+    if cdn_url:
         try:
             cdn_endpoint = validate_cdn_url(cdn_url)
         except ValueError:

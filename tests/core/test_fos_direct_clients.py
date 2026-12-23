@@ -127,14 +127,14 @@ def test_reads_go_to_the_cdn_unsigned_with_the_cdn_key_and_everything_else_goes_
 
 
 @pytest.mark.parametrize("edge_only_field", ["provisioning", "top_level"])
-def test_edge_only_false_keeps_reads_native(edge_only_field):
+def test_edge_only_false_still_routes_reads_through_cdn(edge_only_field):
     overrides = {"provisioning": {"edge_only": False}} if edge_only_field == "provisioning" else {"edge_only": False}
     shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.global.ssl.fastly.net", **overrides))
-    assert shim._cdn is None
+    assert shim._cdn is not None
     sent = _capture_requests(shim)
     with pytest.raises(_Sent):
         shim.get_object(Bucket=BUCKET, Key="k")
-    assert sent[0].url.split("/")[2] == "us-east-1.object.fastlystorage.app"
+    assert sent[0].url.split("/")[2] == "logs-cdn.global.ssl.fastly.net"
 
 
 def test_source_without_credentials_is_sent_unsigned_even_with_ambient_aws_credentials(monkeypatch):
