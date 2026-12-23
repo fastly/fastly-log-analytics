@@ -2742,6 +2742,36 @@ def test_request_schema_defines_dimension_projection_and_hourly_rollup_mv() -> N
 
 
 @pytest.mark.no_postgres
+def test_request_schema_defines_batch_free_hourly_rollup_v2_tables() -> None:
+    request_sql = (SQL_ROOT / "request_schema.sql").read_text()
+
+    def _stmt(name: str) -> str:
+        start = request_sql.index(f"CREATE TABLE IF NOT EXISTS {name}\n")
+        return " ".join(request_sql[start : request_sql.index(";", start)].split())
+
+    v2 = _stmt("request_aggregates_1h_v2")
+    assert "batch_id" not in v2
+    assert "PROJECTION" not in v2
+    assert "ORDER BY (service_id, dimension, bucket_start, generation, value)" in v2
+    assert "TTL bucket_start + INTERVAL 90 DAY" in v2
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2', '{replica}')" in v2
+
+    marker = _stmt("request_aggregates_1h_v2_marker")
+    assert "ReplicatedReplacingMergeTree(generation)" in marker
+    assert "ORDER BY (service_id, bucket_start)" in marker
+    assert "TTL bucket_start + INTERVAL 90 DAY" in marker
+
+    dirty = _stmt("request_aggregates_1h_v2_dirty")
+    assert "ReplicatedReplacingMergeTree(dirty_at)" in dirty
+    assert "ORDER BY (service_id, bucket_start)" in dirty
+
+    rewritten = _schema()
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2'" not in rewritten
+    assert "ReplacingMergeTree(generation)" in rewritten
+    assert "ReplacingMergeTree(dirty_at)" in rewritten
+
+
+@pytest.mark.no_postgres
 def test_high_scale_control_schema_has_no_trailing_comma_before_closing_parenthesis() -> None:
     from backend.high_scale.postgres_control import SCHEMA_DDL
 

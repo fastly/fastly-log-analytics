@@ -739,6 +739,21 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 )
                 for row in ordered
             ]
+            if batch.domain == "request_aggregate":
+                from dataclasses import replace
+
+                from backend.high_scale.hourly_rollup import hourly_rollup_v2_write_enabled, mark_hours_dirty
+
+                if hourly_rollup_v2_write_enabled():
+                    touched_hours = [_bucket_start(row["bucket_start"]) for row in ordered]
+                    orig_before_visible = batch.before_visible
+
+                    def _mark_dirty_then_fence() -> None:
+                        mark_hours_dirty(self._client, batch.service_id, touched_hours)
+                        if orig_before_visible is not None:
+                            orig_before_visible()
+
+                    batch = replace(batch, before_visible=_mark_dirty_then_fence)
         return self._publish_table_rows(
             table=table, columns=columns, mapped_rows=mapped_rows, batch=batch, batch_uuid=batch_uuid
         )

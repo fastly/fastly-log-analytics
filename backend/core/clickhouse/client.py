@@ -975,6 +975,14 @@ class ClickHouseClient:
         """Synchronously remove a failed high-scale batch before a retry."""
         if table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
+        if table == "request_aggregates" and os.getenv("HIGH_SCALE_AGG_1H_V2_WRITE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            from backend.high_scale.hourly_rollup import mark_batch_hours_dirty
+
+            mark_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
         for target in (table, *_BATCH_DERIVED_TABLES.get(table, ())):
             try:

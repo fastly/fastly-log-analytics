@@ -200,6 +200,51 @@ GROUP BY
     value,
     batch_id;
 
+-- Batch-free hourly rollup populated by rebuild of sealed hours from visible request_aggregates rows
+-- (and one-time seeding of hours older than the 30-day source TTL from legacy request_aggregates_1h).
+-- No batch_id and no duplicate projection: generation isolates concurrent/repeated rebuilds atomically
+-- via request_aggregates_1h_v2_marker, while request_aggregates_1h_v2_dirty routes modified hours back
+-- to request_aggregates until rebuilt.
+CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    dimension LowCardinality(String),
+    value String CODEC(ZSTD(1)),
+    request_count UInt64,
+    generation UInt64 CODEC(ZSTD(1))
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, dimension, bucket_start, generation, value)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2_marker
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    generation UInt64,
+    source_digest String,
+    source_rows UInt64,
+    source_requests UInt64,
+    built_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(generation)
+('/clickhouse/tables/{shard}/request_aggregates_1h_v2_marker', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2_dirty
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    dirty_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(dirty_at)
+('/clickhouse/tables/{shard}/request_aggregates_1h_v2_dirty', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 35 DAY;
+
 CREATE TABLE IF NOT EXISTS request_insight_hourly_v2
 (
     service_id LowCardinality(String),

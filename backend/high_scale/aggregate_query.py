@@ -194,13 +194,52 @@ def hourly_rollup_params(h_start: datetime, h_end: datetime) -> dict[str, Any]:
     return {"h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN}
 
 
-def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, group_by: str = "") -> str:
-    """Published rows of ``request_aggregates_1h``, for the caller to sum: a group can come back twice.
+def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:
+    """Published rows combining sealed ``request_aggregates_1h_v2`` hours with live ``request_aggregates`` hours.
 
-    The table holds a row per batch, so filtering on ``batch_id`` reads every batch of every hour. Its
+    Clean sealed hours carry no ``batch_id`` and no duplicate projection. Any hour without a marker or with
+    ``dirty_at >= built_at`` falls back to ``request_aggregates`` (floored to UTC hour) under the publication fence.
+    """
+    hours = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
+    grouping = f" GROUP BY {group_by}" if group_by else ""
+    clean_pairs = (
+        "SELECT m.bucket_start, m.generation FROM ("
+        "SELECT bucket_start, max(generation) AS generation, argMax(built_at, generation) AS built_at "
+        "FROM request_aggregates_1h_v2_marker WHERE service_id={service_id:String} AND "
+        f"{hours} GROUP BY bucket_start) AS m "
+        "LEFT JOIN (SELECT bucket_start, max(dirty_at) AS dirty_at "
+        "FROM request_aggregates_1h_v2_dirty WHERE service_id={service_id:String} AND "
+        f"{hours} GROUP BY bucket_start) AS d ON m.bucket_start = d.bucket_start "
+        "WHERE ifNull(d.dirty_at, 0) < m.built_at"
+    )
+    clean_hours = f"SELECT bucket_start FROM ({clean_pairs})"
+    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+    sealed = (
+        f"SELECT {select} FROM request_aggregates_1h_v2 "
+        f"WHERE service_id={{service_id:String}} AND {where} AND {hours} "
+        f"AND (bucket_start, generation) IN ({clean_pairs}){grouping}"
+    )
+    live = (
+        f"SELECT {select} FROM ("
+        "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count "
+        "FROM request_aggregates "
+        f"WHERE service_id={{service_id:String}} AND {where} AND {hours} "
+        f"AND toStartOfHour(bucket_start) NOT IN ({clean_hours}) AND {fence}){grouping}"
+    )
+    return f"{sealed} UNION ALL {live}"
+
+
+def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, group_by: str = "") -> str:
+    """Published rows of ``request_aggregates_1h`` (or ``_v2`` when enabled), for the caller to sum.
+
+    The legacy table holds a row per batch, so filtering on ``batch_id`` reads every batch of every hour. Its
     ``proj_hour_totals`` projection has those hours already summed, but only answers queries that don't mention
     ``batch_id``. So only the hours an unpublished batch touches are read by batch.
     """
+    from backend.high_scale.hourly_rollup import hourly_rollup_v2_read_enabled
+
+    if hourly_rollup_v2_read_enabled(client):
+        return hourly_rollup_v2_sql(select=select, where=where, group_by=group_by)
     hours = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
     rows = f"SELECT {select} FROM request_aggregates_1h WHERE service_id={{service_id:String}} AND {where} AND {hours}"
     grouping = f" GROUP BY {group_by}" if group_by else ""

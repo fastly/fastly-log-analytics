@@ -62,6 +62,9 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "request_facts",
         "request_aggregates",
         "request_aggregates_1h",
+        "request_aggregates_1h_v2",
+        "request_aggregates_1h_v2_marker",
+        "request_aggregates_1h_v2_dirty",
         "request_insight_hourly_v2",
         "request_insight_hourly_v2_repair",
         "request_insight_hourly_v2_repair_marker",
@@ -201,6 +204,11 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "edge_ms",
         "cache",
         "semantic_version",
+        "source_digest",
+        "source_rows",
+        "source_requests",
+        "built_at",
+        "dirty_at",
         *PROMOTED_CF_COLUMNS,
     }
 )
