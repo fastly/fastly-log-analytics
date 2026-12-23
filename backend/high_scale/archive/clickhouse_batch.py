@@ -126,9 +126,42 @@ def _extract_mv_select_sql(mv_name: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
+_PUBLICATION_TTL_DAYS = 120
+_PUBLICATION_TTL_SQL = f"toDateTime(updated_at) + INTERVAL {_PUBLICATION_TTL_DAYS} DAY"
+_PUBLICATION_TTL_PRESENT_RE = re.compile(
+    rf"TTL\s+toDateTime\(updated_at\)\s*\+\s*(?:toIntervalDay\({_PUBLICATION_TTL_DAYS}\)|INTERVAL\s+{_PUBLICATION_TTL_DAYS}\s+DAY)",
+    re.IGNORECASE,
+)
+
+
+def _ensure_publication_table_ttl(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        rows = (
+            client.execute(
+                "SELECT engine_full FROM system.tables "
+                "WHERE database = currentDatabase() AND name = 'high_scale_batch_publications'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect high_scale_batch_publications TTL: %s", exc)
+        return
+    if not rows or not isinstance(rows[0], Mapping):
+        return
+    engine_full = str(rows[0].get("engine_full") or "")
+    if _PUBLICATION_TTL_PRESENT_RE.search(engine_full):
+        return
+    try:
+        client.execute(f"ALTER TABLE high_scale_batch_publications MODIFY TTL {_PUBLICATION_TTL_SQL}")
+        log.info("Applied %d-day TTL to high_scale_batch_publications", _PUBLICATION_TTL_DAYS)
+    except Exception as exc:
+        log.warning("Failed to apply TTL to high_scale_batch_publications: %s", exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
+    _ensure_publication_table_ttl(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (

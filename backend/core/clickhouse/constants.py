@@ -61,6 +61,7 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "high_scale_batch_publications",
         "request_facts",
         "request_aggregates",
+        "request_aggregates_v2",
         "request_aggregates_1h_v2",
         "request_aggregates_1h_v2_marker",
         "request_aggregates_1h_v2_dirty",

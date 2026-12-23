@@ -151,6 +151,25 @@ PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY;
 
+-- Replacement for request_aggregates without the duplicate proj_by_dimension projection.
+-- Leading dimension in ORDER BY serves dimension-scoped reads directly, and idx_batch_id
+-- accelerates per-batch count/delete lookups without storing a second sorted copy.
+CREATE TABLE IF NOT EXISTS request_aggregates_v2
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    dimension LowCardinality(String),
+    value String CODEC(ZSTD(1)),
+    request_count UInt64,
+    batch_id UUID,
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2', '{replica}')
+PARTITION BY toYYYYMMDD(bucket_start)
+ORDER BY (service_id, dimension, bucket_start, value, batch_id)
+TTL bucket_start + INTERVAL 30 DAY;
+
 -- Batch-free hourly rollup populated by rebuilding settled hours from visible request_aggregates rows.
 -- No batch_id and no duplicate projection: generation isolates concurrent/repeated rebuilds atomically
 -- via request_aggregates_1h_v2_marker, while request_aggregates_1h_v2_dirty routes modified hours back

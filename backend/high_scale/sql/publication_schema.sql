@@ -14,8 +14,12 @@ CREATE TABLE IF NOT EXISTS high_scale_batch_publications
 )
 ENGINE = ReplicatedReplacingMergeTree(manifest_version)
 ('/clickhouse/tables/{shard}/high_scale_batch_publications', '{replica}')
-ORDER BY (service_id, domain, generation, batch_id);
+ORDER BY (service_id, domain, generation, batch_id)
+TTL toDateTime(updated_at) + INTERVAL 120 DAY;
 
 -- Fact and aggregate readers must join or filter against the latest
--- publication row and require publication_state = 'visible'. The external
--- manifest store remains authoritative for retries and replay.
+-- publication row and require publication_state = 'visible'. Every table that
+-- references this fence uses a 30-day TTL (and the batch-free hourly rollup
+-- uses 90 days), so retaining rows for 120 days from updated_at stays strictly
+-- past all source TTLs. The external manifest store remains authoritative for
+-- retries and replay.

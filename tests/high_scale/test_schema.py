@@ -2766,6 +2766,72 @@ def test_request_schema_defines_batch_free_hourly_rollup_v2_tables() -> None:
 
 
 @pytest.mark.no_postgres
+def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql, promote_cf_columns_and_mvs
+
+    pub_sql = (SQL_ROOT / "publication_schema.sql").read_text()
+    stmt = " ".join(
+        pub_sql[pub_sql.index("CREATE TABLE IF NOT EXISTS high_scale_batch_publications") : pub_sql.index(";")].split()
+    )
+    assert "updated_at DateTime64(3, 'UTC')" in stmt
+    assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in stmt
+    standalone = prepare_schema_sql(pub_sql, replicated=False)
+    assert "ReplacingMergeTree(manifest_version)" in standalone
+    assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in standalone
+    assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in prepare_schema_sql(pub_sql, replicated=True)
+
+    for engine_full, should_alter in (
+        ("", False),
+        ("ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)", True),
+        (
+            "ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id) "
+            "TTL toDateTime(updated_at) + toIntervalDay(120)",
+            False,
+        ),
+        (
+            "ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id) "
+            "TTL toDateTime(updated_at) + INTERVAL 120 DAY",
+            False,
+        ),
+    ):
+        executed: list[str] = []
+
+        class _FakeClient:
+            def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+                executed.append(sql)
+                if "FROM system.tables" in sql and "high_scale_batch_publications" in sql:
+                    return [{"engine_full": engine_full}] if engine_full else []
+                return []
+
+        promote_cf_columns_and_mvs(_FakeClient())  # type: ignore[arg-type]
+        alters = [s for s in executed if "ALTER TABLE high_scale_batch_publications MODIFY TTL" in s]
+        if should_alter:
+            assert alters == [
+                "ALTER TABLE high_scale_batch_publications MODIFY TTL toDateTime(updated_at) + INTERVAL 120 DAY"
+            ]
+        else:
+            assert alters == []
+
+
+@pytest.mark.no_postgres
+def test_request_schema_defines_request_aggregates_v2_without_projection() -> None:
+    request_sql = (SQL_ROOT / "request_schema.sql").read_text()
+    start = request_sql.index("CREATE TABLE IF NOT EXISTS request_aggregates_v2\n")
+    v2 = " ".join(request_sql[start : request_sql.index(";", start)].split())
+    assert "PROJECTION" not in v2
+    assert "bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1))" in v2
+    assert "value String CODEC(ZSTD(1))" in v2
+    assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1" in v2
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2', '{replica}')" in v2
+    assert "PARTITION BY toYYYYMMDD(bucket_start)" in v2
+    assert "ORDER BY (service_id, dimension, bucket_start, value, batch_id)" in v2
+    assert "TTL bucket_start + INTERVAL 30 DAY" in v2
+
+    rewritten = _schema()
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2'" not in rewritten
+
+
+@pytest.mark.no_postgres
 def test_high_scale_control_schema_has_no_trailing_comma_before_closing_parenthesis() -> None:
     from backend.high_scale.postgres_control import SCHEMA_DDL
 
