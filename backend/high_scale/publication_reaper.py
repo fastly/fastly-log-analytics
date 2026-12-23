@@ -99,13 +99,20 @@ def _fetch_visible_receipt_rows(
     columns: str,
 ) -> list[dict[str, Any]]:
     ordered = [str(uuid.UUID(value)) for value in sorted(batch_uuids)]
+    select_cols = (
+        "batch_id, argMax(visible_rows, manifest_version) AS visible_rows"
+        if columns == "batch_id, visible_rows"
+        else "batch_id"
+    )
     rows: list[dict[str, Any]] = []
     for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
         literals = ",".join(f"'{bid}'" for bid in ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE])
         rows.extend(
             client.execute(
-                f"SELECT {columns} FROM high_scale_batch_publications FINAL "
-                f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals}) AND publication_state='visible'",
+                f"SELECT {select_cols} FROM high_scale_batch_publications "
+                f"PREWHERE batch_id IN ({literals}) "
+                "WHERE service_id={service_id:String} "
+                "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'",
                 {"service_id": service_id},
             )
             or []
