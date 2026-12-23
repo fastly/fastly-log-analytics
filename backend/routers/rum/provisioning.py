@@ -7,7 +7,7 @@ import json
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Request, Response
 from sse_starlette.sse import EventSourceResponse
 
 from backend import config as svcconfig
@@ -40,6 +40,7 @@ from backend.provision.rum_orchestrator import (
     upgrade_faro_version,
 )
 from backend.utils.auth import require_service_in_scope
+from backend.utils.http_cache import CATALOG_FALLBACK_CACHE_CONTROL, cached_json_response
 from backend.utils.router_utils import (
     load_service_config,
     make_error,
@@ -253,7 +254,7 @@ async def rum_status(
     response_model_exclude_unset=True,
     dependencies=[Depends(require_admin)],
 )
-async def rum_versions(request: Request, service_id: str = Path(...)) -> RumVersionsResponse:
+async def rum_versions(request: Request, service_id: str = Path(...)) -> Response:
     """List available Faro Web SDK versions + the pinned/latest state (admin-only)."""
     require_service_in_scope(request, service_id)
     cfg = svcconfig.load_config(service_id) or {}
@@ -265,11 +266,18 @@ async def rum_versions(request: Request, service_id: str = Path(...)) -> RumVers
     latest = available[0] if available else None
     update_available = bool(current and latest and current != latest)
 
-    return RumVersionsResponse(
+    payload = RumVersionsResponse(
         available=available,
         current=current,
         latest=latest,
         update_available=update_available,
+    )
+    # Never immutable: `current` changes on RUM upgrades and `available` tracks npm.
+    return cached_json_response(
+        request,
+        payload,
+        cache_control=CATALOG_FALLBACK_CACHE_CONTROL,
+        exclude_unset=True,
     )
 
 

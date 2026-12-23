@@ -48,6 +48,7 @@ from backend.utils.auth import (
     require_service_in_scope,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.http_cache import METADATA_CACHE_CONTROL, cached_json_response
 from backend.utils.router_utils import (
     not_found,
     redact_error_text,
@@ -1058,7 +1059,7 @@ def list_views(
     service_id: str,
     request: Request,
     limit: int = Query(default=500, ge=1, le=2000, description="Max saved views to return."),
-) -> list[SavedViewRecord]:
+) -> Response:
     """Security: analyst can only list views for services in their scope."""
     require_service_in_scope(request, service_id)
     rows = repo.get_views(service_id)[:limit]
@@ -1066,7 +1067,12 @@ def list_views(
     analyst_session = getattr(getattr(request, "state", None), "analyst_session", None)
     if mask_ips_for(analyst_session):
         records = filter_saved_views_for_pii(records, {"mask_ips": True})
-    return records
+    return cached_json_response(
+        request,
+        records,
+        cache_control=METADATA_CACHE_CONTROL,
+        exclude_unset=True,
+    )
 
 
 @views_router.post("/", status_code=201, response_model=ViewSaveResponse)

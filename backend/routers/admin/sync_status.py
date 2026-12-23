@@ -24,6 +24,7 @@ from backend.models.admin import (
 )
 from backend.models.common import DEFAULT_ERROR_RESPONSES
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.http_cache import EXTENTS_CACHE_CONTROL, SERVICE_VARY, cached_json_response
 from backend.utils.router_utils import (
     query_errors,
     raise_internal,
@@ -110,19 +111,30 @@ for _alias_route in reversed(_sync_alias_router.routes):
 
 @meta_router.get("/log-extents", response_model=LogExtentsResponse)
 def log_extents(
+    request: Request,
     service_id: str | None = Depends(get_service_id),
     _scope: str | None = Depends(require_service_access),
-) -> LogExtentsResponse:
+):
     """Return only the earliest/latest log timestamps for the FilterBar."""
     from backend import config as svcconfig
 
     if not service_id:
         empty1: LogExtentsResponse = LogExtentsResponse.with_telemetry(configured=False)
-        return empty1
+        return cached_json_response(
+            request,
+            empty1,
+            cache_control=EXTENTS_CACHE_CONTROL,
+            vary=SERVICE_VARY,
+        )
     src = _db.get_source_for_service(service_id)
     if not src:
         empty2: LogExtentsResponse = LogExtentsResponse.with_telemetry(configured=False)
-        return empty2
+        return cached_json_response(
+            request,
+            empty2,
+            cache_control=EXTENTS_CACHE_CONTROL,
+            vary=SERVICE_VARY,
+        )
 
     compute_fn = _resolve_compute_sync_status_cached()
     try:
@@ -138,7 +150,12 @@ def log_extents(
         earliest_log_at=cached.get("earliest_log_at"),
         latest_log_at=latest,
     )
-    return resp
+    return cached_json_response(
+        request,
+        resp,
+        cache_control=EXTENTS_CACHE_CONTROL,
+        vary=SERVICE_VARY,
+    )
 
 
 async def _safe_sample_sync_status(service_id: str) -> dict[str, Any] | None:

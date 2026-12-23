@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sse_starlette.sse import EventSourceResponse
 
 from backend.core.fos_client import get_source_for_service
@@ -45,6 +45,7 @@ from backend.repositories.control_room import (
 )
 from backend.utils.auth import mask_ips_for
 from backend.utils.date_utils import parse_iso_utc
+from backend.utils.http_cache import NO_STORE_CACHE_CONTROL, REALTIME_SEED_CACHE_CONTROL, is_fresh_request
 from backend.utils.router_utils import make_error, query_errors
 from backend.utils.sse import sse_response
 
@@ -175,11 +176,15 @@ def _has_contiguous_recent_ticks(ticks: list[dict[str, Any]]) -> bool:
 @query_errors()
 async def realtime_seed(
     request: Request,
+    response: Response,
     service_id: ServiceId,
     _access: str | None = Depends(require_service_access),
 ) -> RealtimeSeedResponse:
     """Return the last 60 metrics ticks for instant chart hydration."""
     _enforce_live_stream_window(request)
+    response.headers["Cache-Control"] = (
+        NO_STORE_CACHE_CONTROL if is_fresh_request(request) else REALTIME_SEED_CACHE_CONTROL
+    )
     from backend.core.realtime import poller
     from backend.core.realtime import publisher as rt_publisher
 

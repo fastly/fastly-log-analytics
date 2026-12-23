@@ -1050,10 +1050,10 @@ def test_high_scale_snapshot_and_log_extents_use_clickhouse_metrics(monkeypatch)
 
     _bind_high_scale_service(monkeypatch, include_rum=False)
     router = importlib.import_module("backend.routers.admin.sync_status")
-    extents = router.log_extents("high-scale-svc")
-    assert extents.configured is True
-    assert extents.earliest_log_at == "2026-09-15T18:00:00+00:00"
-    assert extents.latest_log_at == "2026-09-15T19:00:00+00:00"
+    extents = json.loads(router.log_extents(None, "high-scale-svc").body)
+    assert extents["configured"] is True
+    assert extents["earliest_log_at"] == "2026-09-15T18:00:00+00:00"
+    assert extents["latest_log_at"] == "2026-09-15T19:00:00+00:00"
 
 
 @pytest.mark.parametrize("request_latest", ["2026-09-07T19:31:22Z", "2026-09-04T01:00:00Z", None])
@@ -1066,7 +1066,7 @@ def test_cached_rest_and_extents_use_request_snapshot(snapshot_state, request_la
     payload = router.sync_status("snapshot-svc", skip_fos=True, force=False).model_dump()
     assert payload["latest_log_at"] == payload["request"]["latest_log_at"] == request_latest
     assert payload["local_rows"] == state["local_rows"]
-    assert router.log_extents("snapshot-svc").latest_log_at == request_latest
+    assert json.loads(router.log_extents(None, "snapshot-svc").body)["latest_log_at"] == request_latest
 
 
 @pytest.mark.asyncio
