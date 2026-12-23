@@ -2472,7 +2472,8 @@ impl FastlyRuntime {
             .collect::<Vec<_>>()
             .join("/");
         let mut request = Request::get(format!("https://{host}/fos/{service_id}/{path}"))
-            .with_header("x-fastly-key", cdn_key);
+            .with_header("x-fastly-key", cdn_key)
+            .with_header("accept-encoding", "identity");
         if let Some((start, end)) = range {
             request.set_header("range", format!("bytes={start}-{end}"));
         }

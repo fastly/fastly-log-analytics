@@ -808,7 +808,7 @@ sub fos_streams_binary_and_range_and_compresses_json_and_listing {
   assert.false(beresp.do_stream);
   assert.false(beresp.gzip);
 
-  // Uncompressed FOS JSON compresses without streaming miss and preserves Vary: Accept-Encoding
+  // Internal FOS JSON must stay uncompressed so Compute callers receive raw JSON bytes.
   set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/meta/cron-runs/tick-1.json";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/json";
@@ -816,11 +816,10 @@ sub fos_streams_binary_and_range_and_compresses_json_and_listing {
   set beresp.gzip = false;
   set beresp.do_stream = false;
   testing.call_subroutine("vcl_fetch");
-  assert.true(beresp.gzip);
-  assert.false(beresp.do_stream);
-  assert.equal(beresp.http.Vary, "Accept-Encoding");
+  assert.false(beresp.gzip);
+  assert.true(beresp.do_stream);
 
-  // Already-encoded FOS JSON streams instead of re-compressing
+  // Already-encoded FOS JSON streams without re-compressing.
   set beresp.http.Content-Encoding = "gzip";
   set beresp.gzip = false;
   set beresp.do_stream = false;
@@ -829,13 +828,13 @@ sub fos_streams_binary_and_range_and_compresses_json_and_listing {
   assert.true(beresp.do_stream);
   unset beresp.http.Content-Encoding;
 
-  // Root S3 listing XML compresses dynamically even though uncached (pass)
+  // Root S3 listing XML stays uncompressed and uncached (pass).
   set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/?list-type=2";
   set beresp.http.Content-Type = "application/xml";
   set beresp.gzip = false;
   set beresp.do_stream = false;
   testing.call_subroutine("vcl_fetch");
-  assert.true(beresp.gzip);
+  assert.false(beresp.gzip);
   assert.false(beresp.do_stream);
   assert.false(beresp.cacheable);
   assert.state(pass);
