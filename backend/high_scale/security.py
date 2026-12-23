@@ -1866,22 +1866,44 @@ class _SecurityAccumulator:
     unverified_count: int = 0
 
 
-def build_security_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> SecurityProjection:
-    dimensions: dict[tuple[datetime, str, str], _SecurityAccumulator] = defaultdict(_SecurityAccumulator)
-    for row in rows:
-        if (bucket := _bucket(row.get("timestamp"))) is None or not (ngwaf_bot := _text(row.get("_ngwaf_bot_name"))):
-            continue
-        state = _text(row.get("ngwaf_bot_verification_state", "unverified"))
-        acc = dimensions[(bucket, "ngwaf_bot", ngwaf_bot)]
-        acc.requests += 1
-        acc.verified_count += int(state == "verified")
-        acc.impersonator_count += int(state == "impersonator")
-        acc.unverified_count += int(state not in ("verified", "impersonator"))
-        acc.wellknown_bot_name = acc.wellknown_bot_name or _text(row.get("_ngwaf_wellknown_bot_name"))
-        acc.bot_category = acc.bot_category or _text(row.get("_ngwaf_bot_category"))
+_UNSET: Any = object()
+
+
+def _accumulate_security_row(
+    dimensions: dict[tuple[datetime, str, str], _SecurityAccumulator],
+    row: Mapping[str, Any],
+    bucket: datetime,
+    *,
+    ngwaf_bot: Any = _UNSET,
+) -> None:
+    bot = _text(row.get("_ngwaf_bot_name")) if ngwaf_bot is _UNSET else ngwaf_bot
+    if not bot:
+        return
+    state = _text(row.get("ngwaf_bot_verification_state", "unverified"))
+    acc = dimensions[(bucket, "ngwaf_bot", bot)]
+    acc.requests += 1
+    acc.verified_count += int(state == "verified")
+    acc.impersonator_count += int(state == "impersonator")
+    acc.unverified_count += int(state not in ("verified", "impersonator"))
+    acc.wellknown_bot_name = acc.wellknown_bot_name or _text(row.get("_ngwaf_wellknown_bot_name"))
+    acc.bot_category = acc.bot_category or _text(row.get("_ngwaf_bot_category"))
+
+
+def _finalize_security_projection(
+    dimensions: dict[tuple[datetime, str, str], _SecurityAccumulator],
+) -> SecurityProjection:
     return SecurityProjection(
         dimension_rows=tuple(_security_dimension_row(b, d, v, acc) for (b, d, v), acc in sorted(dimensions.items()))
     )
+
+
+def build_security_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> SecurityProjection:
+    dimensions: dict[tuple[datetime, str, str], _SecurityAccumulator] = defaultdict(_SecurityAccumulator)
+    for row in rows:
+        if (bucket := _bucket(row.get("timestamp"))) is None:
+            continue
+        _accumulate_security_row(dimensions, row, bucket)
+    return _finalize_security_projection(dimensions)
 
 
 def _security_dimension_row(bucket: datetime, dimension: str, value: str, acc: _SecurityAccumulator) -> dict[str, Any]:

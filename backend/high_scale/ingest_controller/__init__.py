@@ -156,6 +156,7 @@ from backend.high_scale.network import build_network_projection_rows  # noqa: E4
 from backend.high_scale.origin import build_origin_projection_rows  # noqa: E402
 from backend.high_scale.performance import build_performance_projection_rows  # noqa: E402
 from backend.high_scale.query_service import DecodeResult, QueryClient, decode_source_object  # noqa: E402
+from backend.high_scale.request_projections import build_request_projections  # noqa: E402
 from backend.high_scale.security import build_security_projection_rows  # noqa: E402
 
 for _k, _v in (
@@ -163,6 +164,7 @@ for _k, _v in (
     ("build_network_projection_rows", build_network_projection_rows),
     ("build_origin_projection_rows", build_origin_projection_rows),
     ("build_performance_projection_rows", build_performance_projection_rows),
+    ("build_request_projections", build_request_projections),
     ("DecodeResult", DecodeResult),
     ("QueryClient", QueryClient),
     ("decode_source_object", decode_source_object),

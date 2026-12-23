@@ -193,11 +193,13 @@ def text(value: object) -> str:
 
 
 def finite_float(value: object) -> float | None:
+    if type(value) is float:
+        return value if math.isfinite(value) else None
     if isinstance(value, bool) or value in (None, ""):
         return None
     try:
-        parsed = float(str(value))
-    except (TypeError, ValueError):
+        parsed = float(value) if type(value) is int else float(str(value))
+    except (OverflowError, TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
 
@@ -538,6 +540,30 @@ def conn_requests_bucket(val: Any) -> str | None:
     return "21+"
 
 
+def is_plain_request_dimension(dimension: str) -> bool:
+    """Return True when ``dimension`` uses plain sentinel-filtering normalization."""
+    return (
+        dimension not in _VIRTUAL_CSV_COLUMNS
+        and dimension != "conn_requests"
+        and dimension not in _BOOLEAN_DIMENSIONS
+        and dimension not in _ROUNDED_INT_DIMENSIONS
+        and dimension not in _VCL_ENUM_DECODE_MAP
+    )
+
+
+def normalize_plain_request_dimension_value(val: Any) -> str | None:
+    """Normalize a non-special request dimension value, returning ``None`` for empty sentinels."""
+    if val is None:
+        return None
+    s = val if type(val) is str else str(val)
+    if s in _SENTINEL_EMPTY_VALUES:
+        return None
+    stripped = s.strip()
+    if stripped is not s and stripped in _SENTINEL_EMPTY_VALUES:
+        return None
+    return s
+
+
 def normalize_request_dimension_values(dimension: str, val: Any) -> tuple[str, ...]:
     """Normalize a raw request log field into zero or more clean dimension strings."""
     if val is None:
@@ -580,10 +606,8 @@ def normalize_request_dimension_values(dimension: str, val: Any) -> tuple[str, .
         if s in _SENTINEL_EMPTY_VALUES:
             return ()
         return (_VCL_ENUM_DECODE_MAP[dimension].get(s, s),)
-    s = val if type(val) is str else str(val)
-    if s in _SENTINEL_EMPTY_VALUES or s.strip() in _SENTINEL_EMPTY_VALUES:
-        return ()
-    return (s,)
+    plain = normalize_plain_request_dimension_value(val)
+    return (plain,) if plain is not None else ()
 
 
 def coerce_dashboard_card_value(field: str, norm_str: str) -> str | int | bool:

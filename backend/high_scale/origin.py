@@ -959,42 +959,76 @@ class _OriginAccumulator:
     byte_values: list[float] = _dc_field(default_factory=list)
 
 
-def build_origin_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> OriginProjection:
-    summaries: dict[datetime, _OriginAccumulator] = defaultdict(_OriginAccumulator)
-    dimensions: dict[tuple[datetime, str, str], _OriginAccumulator] = defaultdict(_OriginAccumulator)
+_UNSET: Any = object()
 
-    for row in rows:
-        bucket = _bucket(row.get("timestamp"))
-        if bucket is None:
-            continue
-        # A minute without any origin readings must still participate in the range proof.
-        summary = summaries[bucket]
-        summary.captured &= captured_sources(row)
-        latency = _origin_latency_us(row)
-        status = _integer(row.get("ost"))
-        origin_bytes = _non_negative_integer(row.get("obytes"))
-        if latency is not None:
-            _add_latency_metrics(summary, row, latency, status, origin_bytes)
 
-        if status is not None:
-            status_value = str(status if 100 <= status <= 599 else -1)
-            status_acc = dimensions[(bucket, "status", status_value)]
-            status_acc.requests += 1
-            status_acc.origin_5xx += int(500 <= status < 600)
+def _accumulate_origin_row(
+    summaries: dict[datetime, _OriginAccumulator],
+    dimensions: dict[tuple[datetime, str, str], _OriginAccumulator],
+    row: Mapping[str, Any],
+    bucket: datetime,
+    *,
+    cache_outcome: Any = _UNSET,
+    no_origin: Any = _UNSET,
+    ttfb: Any = _UNSET,
+    ottfb: Any = _UNSET,
+    ottlb: Any = _UNSET,
+    elapsed: Any = _UNSET,
+    url: Any = _UNSET,
+    pop: Any = _UNSET,
+) -> None:
+    # A minute without any origin readings must still participate in the range proof.
+    summary = summaries[bucket]
+    summary.captured &= captured_sources(row)
+    raw_ottfb = _finite_float(row.get("ottfb")) if ottfb is _UNSET else ottfb
+    if raw_ottfb is not None:
+        latency: float | None = raw_ottfb
+    else:
+        cache_no_origin = (
+            classify_cache_state(_text(row.get("cache"))).origin == "none" if no_origin is _UNSET else no_origin
+        )
+        if cache_no_origin:
+            latency = None
+        else:
+            raw_ttfb = _finite_float(row.get("ttfb")) if ttfb is _UNSET else ttfb
+            latency = raw_ttfb * 1_000_000.0 if raw_ttfb is not None else None
+    status = _integer(row.get("ost"))
+    origin_bytes = _non_negative_integer(row.get("obytes"))
+    if latency is not None:
+        _add_latency_metrics(
+            summary,
+            row,
+            latency,
+            status,
+            origin_bytes,
+            cache_outcome=cache_outcome,
+            ottlb=ottlb,
+            elapsed=elapsed,
+        )
 
-        for dimension, value in _latency_dimensions(row):
-            if latency is None:
-                continue
+    if status is not None:
+        status_value = str(status if 100 <= status <= 599 else -1)
+        status_acc = dimensions[(bucket, "status", status_value)]
+        status_acc.requests += 1
+        status_acc.origin_5xx += int(500 <= status < 600)
+
+    if latency is not None:
+        for dimension, value in _latency_dimensions(row, url=url, pop=pop):
             acc = dimensions[(bucket, dimension, value)]
             acc.requests += 1
             _add_dimension_metrics(acc, latency, status, origin_bytes)
 
-        origin_ip = _text(row.get("oip"))
-        if origin_ip and status is not None:
-            acc = dimensions[(bucket, "oip", origin_ip)]
-            acc.requests += 1
-            _add_dimension_metrics(acc, latency, status, origin_bytes)
+    origin_ip = _text(row.get("oip"))
+    if origin_ip and status is not None:
+        acc = dimensions[(bucket, "oip", origin_ip)]
+        acc.requests += 1
+        _add_dimension_metrics(acc, latency, status, origin_bytes)
 
+
+def _finalize_origin_projection(
+    summaries: dict[datetime, _OriginAccumulator],
+    dimensions: dict[tuple[datetime, str, str], _OriginAccumulator],
+) -> OriginProjection:
     for bucket in summaries:
         dimensions[(bucket, "_capture", "")] = _OriginAccumulator()
     return OriginProjection(
@@ -1006,12 +1040,31 @@ def build_origin_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> OriginP
     )
 
 
+def build_origin_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> OriginProjection:
+    summaries: dict[datetime, _OriginAccumulator] = defaultdict(_OriginAccumulator)
+    dimensions: dict[tuple[datetime, str, str], _OriginAccumulator] = defaultdict(_OriginAccumulator)
+    for row in rows:
+        bucket = _bucket(row.get("timestamp"))
+        if bucket is None:
+            continue
+        _accumulate_origin_row(summaries, dimensions, row, bucket)
+    return _finalize_origin_projection(summaries, dimensions)
+
+
 def _add_latency_metrics(
-    acc: _OriginAccumulator, row: Mapping[str, Any], latency: float, status: int | None, origin_bytes: int | None
+    acc: _OriginAccumulator,
+    row: Mapping[str, Any],
+    latency: float,
+    status: int | None,
+    origin_bytes: int | None,
+    *,
+    cache_outcome: Any = _UNSET,
+    ottlb: Any = _UNSET,
+    elapsed: Any = _UNSET,
 ) -> None:
     acc.requests += 1
     acc.latencies.append(latency)
-    outcome = classify_cache_state(_text(row.get("cache"))).outcome
+    outcome = classify_cache_state(_text(row.get("cache"))).outcome if cache_outcome is _UNSET else cache_outcome
     acc.misses += int(outcome == "miss")
     acc.passes += int(outcome == "pass")
     acc.origin_5xx += int(status is not None and 500 <= status < 600)
@@ -1019,12 +1072,12 @@ def _add_latency_metrics(
     if origin_bytes is not None:
         acc.origin_bytes += origin_bytes
         acc.byte_values.append(float(origin_bytes))
-    ttlb = _finite_float(row.get("ottlb"))
+    ttlb = _finite_float(row.get("ottlb")) if ottlb is _UNSET else ottlb
     if ttlb is not None:
         acc.ttlb_values.append(ttlb)
-        elapsed = _finite_float(row.get("elapsed"))
-        if elapsed is not None:
-            acc.overhead_values.append(elapsed - ttlb)
+        elapsed_val = _finite_float(row.get("elapsed")) if elapsed is _UNSET else elapsed
+        if elapsed_val is not None:
+            acc.overhead_values.append(elapsed_val - ttlb)
 
 
 def _add_dimension_metrics(
@@ -1102,12 +1155,14 @@ def _origin_dimension_row(
     }
 
 
-def _latency_dimensions(row: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+def _latency_dimensions(row: Mapping[str, Any], *, url: Any = _UNSET, pop: Any = _UNSET) -> tuple[tuple[str, str], ...]:
     values: list[tuple[str, str]] = []
-    for dimension, source_field in (("url", "url"), ("pop", "pop")):
-        value = _text(row.get(source_field))
-        if value:
-            values.append((dimension, value))
+    url_val = _text(row.get("url")) if url is _UNSET else url
+    if url_val:
+        values.append(("url", url_val))
+    pop_val = _text(row.get("pop")) if pop is _UNSET else pop
+    if pop_val:
+        values.append(("pop", pop_val))
     edge = row.get("edge")
     if isinstance(edge, bool):
         values.append(("edge", "true" if edge else "false"))

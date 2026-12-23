@@ -2585,29 +2585,53 @@ class _NetworkAccumulator:
     ploss_count: int = 0
 
 
-def build_network_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> NetworkProjection:
-    dimensions: dict[tuple[datetime, str, str, str], _NetworkAccumulator] = defaultdict(_NetworkAccumulator)
-    for row in rows:
-        if (bucket := _bucket(row.get("timestamp"))) is None:
-            continue
-        status = _finite_int(row.get("status"))
-        is_error = status is not None and status >= 500
-        tcp_rtt, ttfb, ploss = (
-            _finite_float(row.get("tcp_rtt")),
-            _finite_float(row.get("ttfb")),
-            _finite_float(row.get("ploss")),
-        )
-        c_speed = _text(row.get("c_speed"))
-        for dim in ("country", "asn", "pop", "region"):
-            if val := (_asn_text(row.get(dim)) if dim == "asn" else _text(row.get(dim))):
-                _network_update(
-                    dimensions[(bucket, dim, val, c_speed if dim == "asn" else "")], is_error, tcp_rtt, ttfb, ploss
-                )
+_UNSET: Any = object()
+
+
+def _accumulate_network_row(
+    dimensions: dict[tuple[datetime, str, str, str], _NetworkAccumulator],
+    row: Mapping[str, Any],
+    bucket: datetime,
+    *,
+    ttfb: Any = _UNSET,
+    asn_text: Any = _UNSET,
+    pop: Any = _UNSET,
+) -> None:
+    status = _finite_int(row.get("status"))
+    is_error = status is not None and status >= 500
+    tcp_rtt = _finite_float(row.get("tcp_rtt"))
+    ttfb_val = _finite_float(row.get("ttfb")) if ttfb is _UNSET else ttfb
+    ploss = _finite_float(row.get("ploss"))
+    c_speed = _text(row.get("c_speed"))
+    if country := _text(row.get("country")):
+        _network_update(dimensions[(bucket, "country", country, "")], is_error, tcp_rtt, ttfb_val, ploss)
+    asn_val = _asn_text(row.get("asn")) if asn_text is _UNSET else asn_text
+    if asn_val:
+        _network_update(dimensions[(bucket, "asn", asn_val, c_speed)], is_error, tcp_rtt, ttfb_val, ploss)
+    pop_val = _text(row.get("pop")) if pop is _UNSET else pop
+    if pop_val:
+        _network_update(dimensions[(bucket, "pop", pop_val, "")], is_error, tcp_rtt, ttfb_val, ploss)
+    if region := _text(row.get("region")):
+        _network_update(dimensions[(bucket, "region", region, "")], is_error, tcp_rtt, ttfb_val, ploss)
+
+
+def _finalize_network_projection(
+    dimensions: dict[tuple[datetime, str, str, str], _NetworkAccumulator],
+) -> NetworkProjection:
     return NetworkProjection(
         dimension_rows=tuple(
             _network_dimension_row(b, d, v, cs, acc) for (b, d, v, cs), acc in sorted(dimensions.items())
         )
     )
+
+
+def build_network_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> NetworkProjection:
+    dimensions: dict[tuple[datetime, str, str, str], _NetworkAccumulator] = defaultdict(_NetworkAccumulator)
+    for row in rows:
+        if (bucket := _bucket(row.get("timestamp"))) is None:
+            continue
+        _accumulate_network_row(dimensions, row, bucket)
+    return _finalize_network_projection(dimensions)
 
 
 def _network_update(

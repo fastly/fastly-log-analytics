@@ -1922,6 +1922,109 @@ def test_unsupported_domain_is_rejected() -> None:
 
 
 @pytest.mark.no_postgres
+def test_build_request_projections_matches_individual_builders() -> None:
+    from decimal import Decimal
+
+    from backend.high_scale.network import build_network_projection_rows
+    from backend.high_scale.origin import build_origin_projection_rows
+    from backend.high_scale.performance import build_performance_projection_rows
+    from backend.high_scale.request_projections import build_request_projections
+    from backend.high_scale.security import build_security_projection_rows
+
+    ts = "2026-09-14T12:00:00Z"
+    edge_rows = (
+        {"timestamp": "invalid", "url": "/bad"},
+        {"url": "/missing-ts"},
+        {
+            "event_id": "e1",
+            "timestamp": ts,
+            "url": "   ",
+            "asn": Decimal("12345"),
+            "cache": "MISS",
+            "ttfb": 0.1,
+            "elapsed": 200000.0,
+            "ottfb": 50000.0,
+            "ottlb": 90000.0,
+            "ost": 200,
+            "obytes": 1024,
+            "oip": "203.0.113.1",
+            "waf_sig": "a, b, null",
+            "edge": True,
+            "status": True,
+            "ttl": True,
+            "conn_requests": True,
+            "c_speed": True,
+        },
+        {
+            "event_id": "e2",
+            "timestamp": ts,
+            "url": "/ok",
+            "asn": True,
+            "cache": "HIT",
+            "ttfb": "0.02",
+            "elapsed": 40000.0,
+            "ost": 503,
+            "obytes": -5,
+            "oip": "203.0.113.2",
+            "status": 1,
+            "edge": 1,
+            "ttl": 1,
+            "conn_requests": 1,
+            "c_speed": 1,
+            "pop": "SJC",
+            "country": "US",
+            "region": "CA",
+            "tcp_rtt": 20000.0,
+            "ploss": 0.01,
+            "_ngwaf_bot_name": "BotX",
+            "ngwaf_bot_verification_state": "verified",
+            "_ngwaf_wellknown_bot_name": "botx",
+            "_ngwaf_bot_category": "good",
+            "host": " null ",
+            "proto": "None",
+        },
+        {
+            "event_id": "e3",
+            "timestamp": "2026-09-14T12:01:00Z",
+            "url": "/synth",
+            "asn": 12345.0,
+            "cache": "SYNTH",
+            "ttfb": 0.01,
+            "elapsed": 15000.0,
+            "ottfb": 0.0,
+            "ottlb": 0.0,
+            "ost": 999,
+            "obytes": 0,
+            "oip": "203.0.113.3",
+            "status": 1.0,
+            "edge": 1.0,
+            "ttl": 1.0,
+            "conn_requests": 1.0,
+            "c_speed": 1.0,
+            "waf_sig": ["x", "y"],
+            "age": float("nan"),
+        },
+    )
+    large_rows = tuple(
+        {
+            **edge_rows[2 + (i % 3)],
+            "event_id": f"e-{i}",
+            "timestamp": f"2026-09-14T12:0{i % 2}:{(i % 60):02d}Z",
+            "url": f"/item/{i % 25}",
+        }
+        for i in range(520)
+    )
+
+    for batch in (edge_rows, large_rows):
+        fused = build_request_projections(batch)
+        assert fused.dimension_counts == compute_dimension_counts("request", batch)
+        assert fused.origin == build_origin_projection_rows(batch)
+        assert fused.performance == build_performance_projection_rows(batch)
+        assert fused.security == build_security_projection_rows(batch)
+        assert fused.network == build_network_projection_rows(batch)
+
+
+@pytest.mark.no_postgres
 def test_cmcd_projection_preserves_request_identity_and_full_session_id() -> None:
     cmcd_sid = "cmcd-session-" + "c" * 40
     request = {

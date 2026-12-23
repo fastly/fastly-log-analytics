@@ -99,34 +99,66 @@ def _asn_text(value: Any) -> str:
     return _text(value)
 
 
-def build_performance_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> PerformanceProjection:
-    dimensions: dict[tuple[datetime, str, str], _Accumulator] = defaultdict(_Accumulator)
-    waterfalls: dict[datetime, _WaterfallSums] = defaultdict(_WaterfallSums)
-    scatter_candidates: list[tuple[int, int, dict[str, Any]]] = []
-    for index, row in enumerate(rows):
-        bucket = _bucket(row.get("timestamp"))
-        if bucket is None:
-            continue
-        elapsed = _finite_float(row.get("elapsed"))
-        _add_waterfall_and_scatter(row, index, bucket, elapsed, waterfalls, scatter_candidates)
-        url = _text(row.get("url"))
-        if url:
-            acc = dimensions[(bucket, "url", url)]
-            acc.requests += 1
-            if elapsed is not None:
-                acc.latencies.append(elapsed)
-        asn = _asn_text(row.get("asn"))
-        if asn:
-            acc = dimensions[(bucket, "asn", asn)]
-            acc.requests += 1
-            if elapsed is not None:
-                acc.latencies.append(elapsed)
-        bot = _text(row.get("_ngwaf_bot_name"))
-        if bot:
-            acc = dimensions[(bucket, "bot", bot)]
-            acc.requests += 1
-            if elapsed is not None:
-                acc.latencies.append(elapsed)
+_UNSET: Any = object()
+
+
+def _accumulate_performance_row(
+    dimensions: dict[tuple[datetime, str, str], _Accumulator],
+    waterfalls: dict[datetime, _WaterfallSums],
+    scatter_candidates: list[tuple[int, int, dict[str, Any]]],
+    row: Mapping[str, Any],
+    index: int,
+    bucket: datetime,
+    *,
+    elapsed: Any = _UNSET,
+    ttfb: Any = _UNSET,
+    ottfb: Any = _UNSET,
+    ottlb: Any = _UNSET,
+    cache_text: Any = _UNSET,
+    no_origin: Any = _UNSET,
+    url: Any = _UNSET,
+    asn_text: Any = _UNSET,
+    ngwaf_bot: Any = _UNSET,
+) -> None:
+    elapsed_val = _finite_float(row.get("elapsed")) if elapsed is _UNSET else elapsed
+    _add_waterfall_and_scatter(
+        row,
+        index,
+        bucket,
+        elapsed_val,
+        waterfalls,
+        scatter_candidates,
+        ttfb=ttfb,
+        ottfb=ottfb,
+        ottlb=ottlb,
+        cache_text=cache_text,
+        no_origin=no_origin,
+    )
+    url_val = _text(row.get("url")) if url is _UNSET else url
+    if url_val:
+        acc = dimensions[(bucket, "url", url_val)]
+        acc.requests += 1
+        if elapsed_val is not None:
+            acc.latencies.append(elapsed_val)
+    asn_val = _asn_text(row.get("asn")) if asn_text is _UNSET else asn_text
+    if asn_val:
+        acc = dimensions[(bucket, "asn", asn_val)]
+        acc.requests += 1
+        if elapsed_val is not None:
+            acc.latencies.append(elapsed_val)
+    bot_val = _text(row.get("_ngwaf_bot_name")) if ngwaf_bot is _UNSET else ngwaf_bot
+    if bot_val:
+        acc = dimensions[(bucket, "bot", bot_val)]
+        acc.requests += 1
+        if elapsed_val is not None:
+            acc.latencies.append(elapsed_val)
+
+
+def _finalize_performance_projection(
+    dimensions: dict[tuple[datetime, str, str], _Accumulator],
+    waterfalls: dict[datetime, _WaterfallSums],
+    scatter_candidates: list[tuple[int, int, dict[str, Any]]],
+) -> PerformanceProjection:
     return PerformanceProjection(
         dimension_rows=tuple(
             _dimension_row(bucket, dimension, value, acc)
@@ -139,6 +171,18 @@ def build_performance_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> Pe
     )
 
 
+def build_performance_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> PerformanceProjection:
+    dimensions: dict[tuple[datetime, str, str], _Accumulator] = defaultdict(_Accumulator)
+    waterfalls: dict[datetime, _WaterfallSums] = defaultdict(_WaterfallSums)
+    scatter_candidates: list[tuple[int, int, dict[str, Any]]] = []
+    for index, row in enumerate(rows):
+        bucket = _bucket(row.get("timestamp"))
+        if bucket is None:
+            continue
+        _accumulate_performance_row(dimensions, waterfalls, scatter_candidates, row, index, bucket)
+    return _finalize_performance_projection(dimensions, waterfalls, scatter_candidates)
+
+
 def _add_waterfall_and_scatter(
     row: Mapping[str, Any],
     index: int,
@@ -146,19 +190,26 @@ def _add_waterfall_and_scatter(
     elapsed_us: float | None,
     waterfalls: dict[datetime, _WaterfallSums],
     scatter_candidates: list[tuple[int, int, dict[str, Any]]],
+    *,
+    ttfb: Any = _UNSET,
+    ottfb: Any = _UNSET,
+    ottlb: Any = _UNSET,
+    cache_text: Any = _UNSET,
+    no_origin: Any = _UNSET,
 ) -> None:
     """Build waterfall components and scatter points using their independent eligibility rules."""
-    ttfb_s = _finite_float(row.get("ttfb"))
+    ttfb_s = _finite_float(row.get("ttfb")) if ttfb is _UNSET else ttfb
     if ttfb_s is None:
         return
     ttfb_ms = ttfb_s * 1000.0
-    raw_ottfb = _finite_float(row.get("ottfb"))
-    no_origin = classify_cache_state(_text(row.get("cache"))).origin == "none"
-    ottfb_ms = raw_ottfb / 1000.0 if raw_ottfb is not None and raw_ottfb >= 0 else (0.0 if no_origin else None)
-    raw_ottlb = _finite_float(row.get("ottlb"))
+    raw_ottfb = _finite_float(row.get("ottfb")) if ottfb is _UNSET else ottfb
+    cache_val = _text(row.get("cache")) if cache_text is _UNSET else cache_text
+    is_no_origin = classify_cache_state(cache_val).origin == "none" if no_origin is _UNSET else no_origin
+    ottfb_ms = raw_ottfb / 1000.0 if raw_ottfb is not None and raw_ottfb >= 0 else (0.0 if is_no_origin else None)
+    raw_ottlb = _finite_float(row.get("ottlb")) if ottlb is _UNSET else ottlb
     ottlb_ms = (
         0.0
-        if no_origin and raw_ottfb is None
+        if is_no_origin and raw_ottfb is None
         else (raw_ottlb / 1000.0 if ottfb_ms is not None and raw_ottlb is not None and raw_ottlb >= 0 else None)
     )
     if elapsed_us is not None:
@@ -191,7 +242,7 @@ def _add_waterfall_and_scatter(
                 "sample_key": sample_key,
                 "origin_ms": origin_ms,
                 "edge_ms": edge_ms,
-                "cache": _text(row.get("cache")),
+                "cache": cache_val,
                 "semantic_version": SCATTER_SEMANTIC_VERSION,
             },
         )

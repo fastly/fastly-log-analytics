@@ -24,6 +24,7 @@ from backend.high_scale._common import (  # noqa: F401
     _DOMAIN_IDENT_RE,
     _LOG_GAMMA,
     _ROUNDED,
+    _SENTINEL_EMPTY_VALUES,
     _TIMESERIES_METRICS,
     _UNSUPPORTED,
     GAMMA,
@@ -47,6 +48,7 @@ from backend.high_scale._common import (  # noqa: F401
     format_iso_utc,
     format_iso_utc_or_empty,
     inclusive_minute_end,
+    is_plain_request_dimension,
     is_real_clickhouse_client,
     normalize_request_dimension_values,
     optional_int,
@@ -419,44 +421,103 @@ _SOURCE_FIELD_OVERRIDES: dict[str, str] = {
 }
 
 
+_REQUEST_DIMENSION_SPECS: tuple[tuple[str, str, bool], ...] = tuple(
+    (dim, _SOURCE_FIELD_OVERRIDES.get(dim, dim), is_plain_request_dimension(dim))
+    for dim in DIMENSIONS_BY_DOMAIN["request"]
+)
+
+
+@dataclass
+class _RequestDimensionState:
+    by_bkt: dict[datetime, list[Mapping[str, Any]]] | None
+    counts: Counter[tuple[str, str, datetime]] | None
+
+
+def _init_request_dimension_state(row_count: int) -> _RequestDimensionState:
+    if row_count >= 500:
+        return _RequestDimensionState(by_bkt={}, counts=None)
+    return _RequestDimensionState(by_bkt=None, counts=Counter())
+
+
+def _accumulate_request_dimension_row(state: _RequestDimensionState, row: Mapping[str, Any], bkt: datetime) -> None:
+    by_bkt = state.by_bkt
+    if by_bkt is not None:
+        bkt_rows = by_bkt.get(bkt)
+        if bkt_rows is None:
+            by_bkt[bkt] = [row]
+        else:
+            bkt_rows.append(row)
+        return
+    counts = state.counts
+    assert counts is not None
+    sent = _SENTINEL_EMPTY_VALUES
+    for dimension, src_key, is_plain in _REQUEST_DIMENSION_SPECS:
+        val = row.get(src_key)
+        if val is None:
+            continue
+        if is_plain:
+            s = val if type(val) is str else str(val)
+            if s in sent:
+                continue
+            stripped = s.strip()
+            if stripped is not s and stripped in sent:
+                continue
+            counts[(dimension, s, bkt)] += 1
+        else:
+            for norm_val in normalize_request_dimension_values(dimension, val):
+                counts[(dimension, norm_val, bkt)] += 1
+
+
+def _finalize_request_dimension_counts(state: _RequestDimensionState) -> tuple[dict[str, Any], ...]:
+    by_bkt = state.by_bkt
+    if by_bkt is not None:
+        out: list[dict[str, Any]] = []
+        sent = _SENTINEL_EMPTY_VALUES
+        for bkt, bkt_rows in by_bkt.items():
+            bkt_iso = bkt.isoformat()
+            for dimension, src_key, is_plain in _REQUEST_DIMENSION_SPECS:
+                # Group raw strings in C first so normalization runs once per unique value per bucket.
+                raw = Counter(map(str, (r.get(src_key) for r in bkt_rows)))
+                if is_plain:
+                    for val, cnt in raw.items():
+                        if val in sent:
+                            continue
+                        stripped = val.strip()
+                        if stripped is not val and stripped in sent:
+                            continue
+                        out.append({"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt})
+                else:
+                    col_counts: Counter[str] = Counter()
+                    for val, cnt in raw.items():
+                        if val in sent:
+                            continue
+                        for norm_val in normalize_request_dimension_values(dimension, val):
+                            col_counts[norm_val] += cnt
+                    if col_counts:
+                        out.extend(
+                            {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
+                            for val, cnt in col_counts.items()
+                        )
+        return tuple(out)
+    assert state.counts is not None
+    return tuple(
+        {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
+        for (dimension, value, bkt), count in state.counts.items()
+    )
+
+
 def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -> tuple[dict[str, Any], ...]:
     """Count occurrences of each configured dimension's value, per minute bucket."""
     if domain not in DIMENSIONS_BY_DOMAIN:
         raise ValueError(f"unsupported aggregate write domain: {domain}")
     dimensions = DIMENSIONS_BY_DOMAIN[domain]
     if domain == "request":
-        dim_pairs = tuple((dim, _SOURCE_FIELD_OVERRIDES.get(dim, dim)) for dim in dimensions)
-        if len(rows) >= 500:
-            rows_by_bkt: dict[datetime, list[Mapping[str, Any]]] = defaultdict(list)
-            for row in rows:
-                bkt = _bucket(row.get("timestamp"))
-                if bkt is not None:
-                    rows_by_bkt[bkt].append(row)
-            out: list[dict[str, Any]] = []
-            for bkt, bkt_rows in rows_by_bkt.items():
-                bkt_iso = bkt.isoformat()
-                for dimension, src_key in dim_pairs:
-                    col_counts: Counter[str] = Counter()
-                    for r in bkt_rows:
-                        for norm_val in normalize_request_dimension_values(dimension, r.get(src_key)):
-                            col_counts[norm_val] += 1
-                    out.extend(
-                        {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
-                        for val, cnt in col_counts.items()
-                    )
-            return tuple(out)
-        counts: Counter[tuple[str, str, datetime]] = Counter()
+        state = _init_request_dimension_state(len(rows))
         for row in rows:
             bkt = _bucket(row.get("timestamp"))
-            if bkt is None:
-                continue
-            for dimension, src_key in dim_pairs:
-                for norm_val in normalize_request_dimension_values(dimension, row.get(src_key)):
-                    counts[(dimension, norm_val, bkt)] += 1
-        return tuple(
-            {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
-            for (dimension, value, bkt), count in counts.items()
-        )
+            if bkt is not None:
+                _accumulate_request_dimension_row(state, row, bkt)
+        return _finalize_request_dimension_counts(state)
     if len(rows) >= 500:
         rows_by_bkt = defaultdict(list)
         for row in rows:
@@ -464,7 +525,7 @@ def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -
             if bkt is not None:
                 rows_by_bkt[bkt].append(row)
         dim_pairs = tuple((dim, _SOURCE_FIELD_OVERRIDES.get(dim, dim)) for dim in dimensions)
-        out = []
+        out: list[dict[str, Any]] = []
         for bkt, bkt_rows in rows_by_bkt.items():
             bkt_iso = bkt.isoformat()
             for dimension, src_key in dim_pairs:
@@ -478,7 +539,7 @@ def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -
                     for val, cnt in col_counts.items()
                 )
         return tuple(out)
-    counts = Counter()
+    counts: Counter[tuple[str, str, datetime]] = Counter()
     for row in rows:
         bkt = _bucket(row.get("timestamp"))
         if bkt is None:

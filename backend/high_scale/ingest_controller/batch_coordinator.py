@@ -17,11 +17,8 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from backend.high_scale.cmcd import project_cmcd
-    from backend.high_scale.network import build_network_projection_rows
-    from backend.high_scale.origin import build_origin_projection_rows
-    from backend.high_scale.performance import build_performance_projection_rows
     from backend.high_scale.query_service import DecodeResult
-    from backend.high_scale.security import build_security_projection_rows
+    from backend.high_scale.request_projections import build_request_projections
 
 from backend.high_scale.archive import (
     ArchiveManifest,
@@ -1025,19 +1022,9 @@ class HighScaleIngestController:
             event_tuple: tuple[dict[str, Any], ...] = tuple(events)
             batches_to_publish: list[HighScaleBatch] = []
             epoch_str = str(owner_epoch)
-            if domain == "request" and len(event_tuple) >= 2000:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_counts = pool.submit(compute_dimension_counts, domain, event_tuple)
-                    fut_origin = pool.submit(build_origin_projection_rows, event_tuple)
-                    fut_perf = pool.submit(build_performance_projection_rows, event_tuple)
-                    fut_sec = pool.submit(build_security_projection_rows, event_tuple)
-                    fut_net = pool.submit(build_network_projection_rows, event_tuple)
-                    counts = fut_counts.result()
-                    origin_proj = fut_origin.result()
-                    perf_proj = fut_perf.result()
-                    security_proj = fut_sec.result()
-                    network_proj = fut_net.result()
-                if counts:
+            if domain == "request":
+                projections = build_request_projections(event_tuple)
+                if projections.dimension_counts:
                     agg_id = build_batch_id_from_manifest_id(f"{manifest_id}:{domain}_aggregate")
                     batches_to_publish.append(
                         HighScaleBatch(
@@ -1045,18 +1032,18 @@ class HighScaleIngestController:
                             service_id,
                             f"{domain}_aggregate",
                             epoch_str,
-                            counts,
+                            projections.dimension_counts,
                             source_keys=normalized_keys,
                         )
                     )
                 for sub_domain, rows in (
-                    ("origin_summary", origin_proj.summary_rows),
-                    ("origin_dimensions", origin_proj.dimension_rows),
-                    ("performance_dimensions", perf_proj.dimension_rows),
-                    ("performance_summary", perf_proj.summary_rows),
-                    ("performance_scatter", perf_proj.scatter_rows),
-                    ("security_dimensions", security_proj.dimension_rows),
-                    ("network_dimensions", network_proj.dimension_rows),
+                    ("origin_summary", projections.origin.summary_rows),
+                    ("origin_dimensions", projections.origin.dimension_rows),
+                    ("performance_dimensions", projections.performance.dimension_rows),
+                    ("performance_summary", projections.performance.summary_rows),
+                    ("performance_scatter", projections.performance.scatter_rows),
+                    ("security_dimensions", projections.security.dimension_rows),
+                    ("network_dimensions", projections.network.dimension_rows),
                 ):
                     if rows:
                         sub_id = build_batch_id_from_manifest_id(f"{manifest_id}:{sub_domain}")
@@ -1070,7 +1057,7 @@ class HighScaleIngestController:
                                 source_keys=normalized_keys,
                             )
                         )
-                del origin_proj, perf_proj, security_proj, network_proj
+                del projections
             else:
                 counts = compute_dimension_counts(domain, event_tuple)
                 if counts:
@@ -1085,75 +1072,6 @@ class HighScaleIngestController:
                             source_keys=normalized_keys,
                         )
                     )
-                if domain == "request":
-                    origin_proj = build_origin_projection_rows(event_tuple)
-                    for sub_domain, rows in (
-                        ("origin_summary", origin_proj.summary_rows),
-                        ("origin_dimensions", origin_proj.dimension_rows),
-                    ):
-                        if rows:
-                            sub_id = build_batch_id_from_manifest_id(f"{manifest_id}:{sub_domain}")
-                            batches_to_publish.append(
-                                HighScaleBatch(
-                                    sub_id,
-                                    service_id,
-                                    sub_domain,
-                                    epoch_str,
-                                    rows,
-                                    source_keys=normalized_keys,
-                                )
-                            )
-                    del origin_proj
-
-                    perf_proj = build_performance_projection_rows(event_tuple)
-                    for sub_domain, rows in (
-                        ("performance_dimensions", perf_proj.dimension_rows),
-                        ("performance_summary", perf_proj.summary_rows),
-                        ("performance_scatter", perf_proj.scatter_rows),
-                    ):
-                        if rows:
-                            sub_id = build_batch_id_from_manifest_id(f"{manifest_id}:{sub_domain}")
-                            batches_to_publish.append(
-                                HighScaleBatch(
-                                    sub_id,
-                                    service_id,
-                                    sub_domain,
-                                    epoch_str,
-                                    rows,
-                                    source_keys=normalized_keys,
-                                )
-                            )
-                    del perf_proj
-
-                    security_proj = build_security_projection_rows(event_tuple)
-                    if security_proj.dimension_rows:
-                        sub_id = build_batch_id_from_manifest_id(f"{manifest_id}:security_dimensions")
-                        batches_to_publish.append(
-                            HighScaleBatch(
-                                sub_id,
-                                service_id,
-                                "security_dimensions",
-                                epoch_str,
-                                security_proj.dimension_rows,
-                                source_keys=normalized_keys,
-                            )
-                        )
-                    del security_proj
-
-                    network_proj = build_network_projection_rows(event_tuple)
-                    if network_proj.dimension_rows:
-                        sub_id = build_batch_id_from_manifest_id(f"{manifest_id}:network_dimensions")
-                        batches_to_publish.append(
-                            HighScaleBatch(
-                                sub_id,
-                                service_id,
-                                "network_dimensions",
-                                epoch_str,
-                                network_proj.dimension_rows,
-                                source_keys=normalized_keys,
-                            )
-                        )
-                    del network_proj
             can_parallel_publish = (
                 len(batches_to_publish) > 1
                 and len(event_tuple) >= 2000
