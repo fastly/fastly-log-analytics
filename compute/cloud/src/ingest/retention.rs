@@ -156,7 +156,8 @@ pub(crate) fn safe_key(key: &str, prefix: &str) -> bool {
     key.len() <= 1024
         && key.starts_with(prefix)
         && (key[prefix.len()..].starts_with("processed/")
-            || key[prefix.len()..].starts_with("raw/"))
+            || key[prefix.len()..].starts_with("raw/")
+            || key[prefix.len()..].starts_with("meta/cron-runs/"))
         && !key.contains("//")
         && !key.chars().any(char::is_control)
         && key.split('/').all(|part| part != ".." && part != ".")
@@ -723,6 +724,22 @@ pub fn datasets(
             1,
         ));
     }
+    // Appended so persisted resume indexes keep naming the same earlier datasets.
+    out.push((
+        "ngwaf_bots".to_owned(),
+        format!("{scope}processed/ngwaf_bots/"),
+        service.log_retention_days,
+    ));
+    let cron_days = settings
+        .retention_days_by_kind
+        .get(LogKind::CronRuns.as_str())
+        .copied()
+        .unwrap_or_else(|| LogKind::CronRuns.default_retention_days());
+    out.push((
+        "meta:cron_runs".to_owned(),
+        format!("{scope}meta/cron-runs/"),
+        cron_days,
+    ));
     out
 }
 
@@ -730,11 +747,35 @@ fn is_catalog_cursor_dataset(name: &str) -> bool {
     matches!(name, "catalog_cursor" | "catalog_forks" | "catalog_delta")
 }
 
+fn iso_day_end(day: &str) -> Option<i64> {
+    let bytes = day.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = day[0..4].parse().ok()?;
+    let month: u8 = day[5..7].parse().ok()?;
+    let day_num: u8 = day[8..10].parse().ok()?;
+    let date =
+        time::Date::from_calendar_date(year, time::Month::try_from(month).ok()?, day_num).ok()?;
+    Some(date.with_hms(0, 0, 0).ok()?.assume_utc().unix_timestamp() + DAY_S)
+}
+
 /// End of the folder a key lives in, or `None` if the key is not under a `year=/month=/day=`
-/// (and optionally `hour=`) layout. Day-level `compact=`, `day_bundle=` and `partial=` files end
-/// with their day; `hour_bundle=HH-` files end with their hour.
+/// (and optionally `hour=`), `day=YYYY-MM-DD.json`, or `dt=YYYY-MM-DD/<file>.json` layout.
+/// Day-level `compact=`, `day_bundle=` and `partial=` files end with their day;
+/// `hour_bundle=HH-` files end with their hour.
 fn folder_end(key: &str, prefix: &str) -> Option<i64> {
     let relative = key.strip_prefix(prefix)?;
+    if prefix.ends_with("processed/ngwaf_bots/") {
+        return iso_day_end(relative.strip_prefix("day=")?.strip_suffix(".json")?);
+    }
+    if prefix.ends_with("meta/cron-runs/") {
+        let (dir, file) = relative.split_once('/')?;
+        if file.is_empty() || file.contains('/') || !file.ends_with(".json") {
+            return None;
+        }
+        return iso_day_end(dir.strip_prefix("dt=")?);
+    }
     let relative = if prefix.ends_with("processed/bloom/request/") {
         relative.strip_suffix(".bf")?
     } else if prefix.ends_with("processed/bloom/rum/") {
@@ -2596,6 +2637,11 @@ mod tests {
                 (
                     "processed/_catalog/manifest-keep.json".into(),
                     40,
+                    Some(old.clone()),
+                ),
+                (
+                    "processed/_catalog/gc-keep-1799827200.txt".into(),
+                    50,
                     Some(old),
                 ),
             ]),
@@ -2627,5 +2673,64 @@ mod tests {
         );
         let state = &rt.kv.borrow()[super::STATE_KEY].value;
         assert!(state.get("purge_pending").is_none() || state["purge_pending"].is_null());
+    }
+
+    #[test]
+    fn ngwaf_bots_and_meta_cron_runs_have_retention_and_folder_end() {
+        let mut service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "pq/").unwrap();
+        service.log_retention_days = 12;
+        let mut settings = crate::telemetry::OperationalLogSettings::default();
+        settings
+            .retention_days_by_kind
+            .insert("cron_runs".into(), 45);
+        let datasets = super::datasets(&service, &settings);
+
+        let ngwaf = datasets
+            .iter()
+            .find(|(name, ..)| name == "ngwaf_bots")
+            .expect("ngwaf_bots dataset");
+        assert_eq!(ngwaf.1, "pq/processed/ngwaf_bots/");
+        assert_eq!(ngwaf.2, 12);
+        assert_eq!(
+            super::folder_end("pq/processed/ngwaf_bots/day=1970-01-01.json", &ngwaf.1),
+            Some(86_400)
+        );
+        assert_eq!(
+            super::folder_end("pq/processed/ngwaf_bots/day=1970-1-1.json", &ngwaf.1),
+            None
+        );
+        assert_eq!(
+            super::folder_end("pq/processed/ngwaf_bots/day=1970-01-01.txt", &ngwaf.1),
+            None
+        );
+
+        let cron = datasets
+            .iter()
+            .find(|(name, ..)| name == "meta:cron_runs")
+            .expect("meta:cron_runs dataset");
+        assert_eq!(cron.1, "pq/meta/cron-runs/");
+        assert_eq!(cron.2, 45);
+        assert_eq!(
+            super::folder_end("pq/meta/cron-runs/dt=1970-01-02/run1.json", &cron.1),
+            Some(2 * 86_400)
+        );
+        assert_eq!(
+            super::folder_end("pq/meta/cron-runs/dt=1970-01-02/sub/run1.json", &cron.1),
+            None
+        );
+        assert_eq!(
+            super::folder_end("pq/meta/cron-runs/dt=1970-01-02/run1.txt", &cron.1),
+            None
+        );
+        assert!(super::safe_key(
+            "pq/meta/cron-runs/dt=1970-01-02/run1.json",
+            "pq/"
+        ));
+        assert!(!super::safe_key("pq/meta/cloud_dr_state.json", "pq/"));
+        assert!(!super::safe_key(
+            "pq/meta/cron-runs/../cloud_dr_state.json",
+            "pq/"
+        ));
     }
 }

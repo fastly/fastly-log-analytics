@@ -456,7 +456,12 @@ class ArchivePublication:
         ]
         delete_many = getattr(self._store, "delete_many", None)
         if callable(delete_many):
-            delete_many(tail)
+            deleted = set(delete_many(tail))
+            missing = [key for key in tail if key not in deleted]
+            if missing:
+                raise RuntimeError(
+                    f"archive expiry failed to delete {len(missing)} object(s) for manifest {manifest.manifest_id}"
+                )
         else:
             for key in tail:
                 self._store.delete(key)

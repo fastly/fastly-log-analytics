@@ -3691,6 +3691,52 @@ def test_archive_publication_expire_removes_commit_manifest_and_artifact_and_is_
     publication.expire(manifest)
 
 
+def test_archive_publication_expire_raises_when_delete_many_misses_objects() -> None:
+    class _PartialDeleteStore(InMemoryObjectStore):
+        def delete_many(self, keys: list[str]) -> list[str]:
+            kept = keys[1:]
+            for key in kept:
+                self.delete(key)
+            return kept
+
+    store = _PartialDeleteStore()
+    publication = ArchivePublication(store)
+    manifest = _manifest_for("partial-expire", now=datetime(2026, 9, 4, tzinfo=UTC))
+    publication.publish(manifest, b"data")
+    with pytest.raises(RuntimeError, match="1 object\\(s\\)"):
+        publication.expire(manifest)
+    control = _ExpiryControl([manifest])
+    expirer = access.HighScaleArchiveExpirer(
+        control=control, archive=publication, retention_loader=lambda _s: {"request": 7}
+    )
+    assert expirer.expire("svc") == 0
+    assert control.marked == []
+
+
+def test_archive_publication_expire_accepts_missing_keys_from_s3_delete_many() -> None:
+    from backend.high_scale.archive.manifests import S3ObjectStore
+
+    class _FakeS3Client:
+        def __init__(self) -> None:
+            self.deleted_single: list[str] = []
+
+        def delete_object(self, *, Bucket: str, Key: str) -> None:
+            self.deleted_single.append(Key)
+
+        def delete_objects(self, *, Bucket: str, Delete: dict) -> dict:
+            keys = [obj["Key"] for obj in Delete["Objects"]]
+            return {
+                "Deleted": [{"Key": keys[0]}],
+                "Errors": [{"Key": keys[1], "Code": "NoSuchKey"}],
+            }
+
+    client = _FakeS3Client()
+    publication = ArchivePublication(S3ObjectStore(client, bucket="bkt"))
+    manifest = _manifest_for("already-gone", now=datetime(2026, 9, 4, tzinfo=UTC))
+    publication.expire(manifest)
+    assert client.deleted_single == ["archive/manifests/already-gone.commit"]
+
+
 class _ExpiryControl:
     def __init__(self, manifests) -> None:
         self.manifests, self.windows, self.marked = manifests, None, []

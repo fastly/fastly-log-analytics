@@ -34,6 +34,9 @@ pub const GC_INTERVAL_S: u64 = 24 * 3600;
 pub const GC_ERROR_RETRY_S: u64 = 3600;
 /// Never delete an object modified within 48 hours of GC start.
 pub const GC_GRACE_S: u64 = 2 * 24 * 3600;
+/// Retain orphaned `gc-keep-*` lists for 7 days so a slow cycle cannot lose its own keep list
+/// while still reclaiming leftovers from aborted or crashed runs.
+const GC_KEEP_MAX_AGE_S: u64 = 7 * 24 * 3600;
 /// Stop marking/sweeping past this vCPU mark inside one maintenance execution.
 pub const GC_VCPU_STOP_MS: u64 = 500;
 /// Fail closed if the live reachable set exceeds this cap rather than truncating it.
@@ -133,6 +136,11 @@ fn is_ephemeral_cursor(key: &str, catalog_prefix: &str) -> bool {
     key.strip_prefix(catalog_prefix).is_some_and(|rel| {
         rel.starts_with("cursor-") || rel.starts_with("forks-") || rel.starts_with("delta-")
     })
+}
+
+fn is_gc_keep(key: &str, catalog_prefix: &str) -> bool {
+    key.strip_prefix(catalog_prefix)
+        .is_some_and(|rel| rel.starts_with("gc-keep-"))
 }
 
 fn add_keep(state: &mut GcState, key: &str) -> Result<bool, String> {
@@ -479,8 +487,9 @@ pub fn step<R: Runtime>(
                         save_state(runtime, expected_gen.as_deref(), &state)?;
                         return Ok(Some(report));
                     }
-                    // Write keep list as a `cursor-gc-*` object so cursor retention auto-cleans
-                    // it if a subsequent tick fails; our own sweep skips `keep_key`.
+                    // Write keep list outside `cursor-*` so 1-day cursor retention cannot delete
+                    // an active cycle's keep list; our own sweep skips `keep_key` and reclaims
+                    // stale `gc-keep-*` leftovers after `GC_KEEP_MAX_AGE_S`.
                     let mut body = Vec::new();
                     for k in &state.keep {
                         body.extend_from_slice(k.as_bytes());
@@ -494,7 +503,7 @@ pub fn step<R: Runtime>(
                         save_state(runtime, expected_gen.as_deref(), &aborted)?;
                         return Ok(Some(report));
                     }
-                    let keep_key = format!("{catalog_prefix}cursor-gc-{}.txt", state.started_at);
+                    let keep_key = format!("{catalog_prefix}gc-keep-{}.txt", state.started_at);
                     store.put_verified(&keep_key, body)?;
                     state.keep.clear();
                     state.visited.clear();
@@ -532,6 +541,9 @@ pub fn step<R: Runtime>(
                     .map(str::to_owned)
                     .collect(),
                 Err(_) => {
+                    if room(2) {
+                        let _ = store.delete(&keep_key);
+                    }
                     let aborted = abort_state(state, "catalog_gc_keep_invalid".into(), now);
                     save_state(runtime, expected_gen.as_deref(), &aborted)?;
                     report.phase = "aborted".into();
@@ -539,6 +551,7 @@ pub fn step<R: Runtime>(
                     return Ok(Some(report));
                 }
             };
+            let keep_cutoff = state.started_at.saturating_sub(GC_KEEP_MAX_AGE_S) as i64;
 
             let mut done = false;
             loop {
@@ -602,8 +615,13 @@ pub fn step<R: Runtime>(
                     {
                         continue;
                     }
+                    let obj_cutoff = if is_gc_keep(&obj.key, &catalog_prefix) {
+                        keep_cutoff
+                    } else {
+                        state.cutoff
+                    };
                     if let Some(at) = mtime(obj) {
-                        if (at as i64) <= state.cutoff {
+                        if (at as i64) <= obj_cutoff {
                             dead.push(obj.key.clone());
                             dead_sizes.push(obj.size);
                         }
@@ -862,6 +880,7 @@ mod tests {
     fn mark_and_sweep_deletes_only_old_unreachable_catalog_and_source_nodes() {
         let now = 1_800_000_000u64;
         let old = super::super::rfc3339((now - 5 * 86_400) as i64);
+        let stale_keep = super::super::rfc3339((now - 8 * 86_400) as i64);
         let recent = super::super::rfc3339((now - 3600) as i64);
         let rt = GcRt {
             now,
@@ -881,6 +900,8 @@ mod tests {
         let dead_blk = "processed/_catalog/blk-dead.json";
         let recent_dead = "processed/_catalog/blk-within-grace.json";
         let cursor = "processed/_catalog/cursor-leave-alone.json";
+        let young_keep = "processed/_catalog/gc-keep-1799568000.txt";
+        let old_keep = "processed/_catalog/gc-keep-1799308800.txt";
         let src_day = "processed/_sources/day-live.json";
         let src_leaf = "processed/_sources/leaf-live.json";
         let src_manifest = "processed/_sources/leaf-manifest.json";
@@ -927,6 +948,8 @@ mod tests {
         rt.put_json(dead_blk, base_block(7200, None), &old);
         rt.put_json(recent_dead, base_block(7200, None), &recent);
         rt.put_json(cursor, json!({"c": 1}), &old);
+        rt.put_json(young_keep, json!({"k": 1}), &old);
+        rt.put_json(old_keep, json!({"k": 2}), &stale_keep);
         rt.put_json(src_day, json!({"0": src_leaf}), &old);
         rt.put_json(src_leaf, json!({"through": "raw/request/a", "keys": []}), &old);
         rt.put_json(src_manifest, json!({"through": "raw/request/b", "keys": []}), &old);
@@ -963,11 +986,11 @@ mod tests {
         };
         let (deleted, bytes, err) = rt.run_until_done(&store);
         assert_eq!(err, None);
-        assert_eq!(deleted, 3);
+        assert_eq!(deleted, 4);
         assert!(bytes > 0);
         let summary = status_summary(&rt.kv.borrow()[GC_KEY].value);
         assert_eq!(summary["phase"], "done");
-        assert_eq!(summary["deleted"], 3);
+        assert_eq!(summary["deleted"], 4);
         assert_eq!(summary["bytes"], bytes);
         assert_eq!(summary["visited_count"], 0);
         assert_eq!(summary["keep_count"], 0);
@@ -986,15 +1009,16 @@ mod tests {
         assert_eq!(mark_summary["keep_count"], 3);
         assert_eq!(mark_summary["queue_len"], 3);
         assert!(mark_summary.get("keep").is_none());
+        let active_keep = format!("processed/_catalog/gc-keep-{now}.txt");
         let mut gone: Vec<String> = rt
             .deleted
             .borrow()
             .iter()
-            .filter(|k| !k.contains("cursor-gc-"))
+            .filter(|k| k.as_str() != active_keep)
             .cloned()
             .collect();
         gone.sort();
-        assert_eq!(gone, vec![dead_blk, dead_manifest, src_dead]);
+        assert_eq!(gone, vec![dead_blk, old_keep, dead_manifest, src_dead]);
         for kept in [
             live_manifest,
             recent_manifest,
@@ -1005,12 +1029,17 @@ mod tests {
             bundle_blk,
             recent_dead,
             cursor,
+            young_keep,
             src_day,
             src_leaf,
             src_manifest,
         ] {
             assert!(rt.objects.borrow().contains_key(kept), "expected {kept} kept");
         }
+        assert!(
+            !rt.objects.borrow().contains_key(&active_keep),
+            "expected finished active keep list deleted"
+        );
     }
 
     #[test]

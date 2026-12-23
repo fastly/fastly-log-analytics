@@ -67,6 +67,8 @@ struct Request {
     root: Value,
     keys: Vec<String>,
     stop_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log_retention_days: Option<u32>,
 }
 
 struct HashWriter(Sha256);
@@ -122,6 +124,7 @@ pub(super) fn prepare_remote<R: Runtime>(
         root: Value::Null,
         keys: plan.raw_keys.clone(),
         stop_ms: remaining.saturating_sub(Duration::from_secs(1)).as_millis() as u64,
+        log_retention_days: Some(store.service.log_retention_days),
     };
     let body = serde_json::to_value(&request).map_err(|e| e.to_string())?;
     if super::coordinator::json_len_bytes(&body) > REQUEST_LIMIT {
@@ -201,6 +204,7 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
         || input.keys.windows(2).any(|pair| pair[0] >= pair[1])
         || input.stop_ms == 0
         || input.stop_ms > super::coordinator::DRAIN_AT.as_millis() as u64
+        || input.log_retention_days.is_some_and(|days| days > 3_650)
         || (!input.root.is_null()
             && root_identity(&input.root).ok().as_deref() != Some(input.base_identity.as_str()))
     {
@@ -278,6 +282,7 @@ pub(crate) fn handle_authorized_worker<R: Runtime>(
             2,
             Duration::from_millis(input.stop_ms),
             input.attempt == 1,
+            input.log_retention_days,
         )
     })();
     let mut reply = json!({
@@ -798,6 +803,7 @@ fn prepare<R: Runtime>(
     reserve: u32,
     stop: Duration,
     first_attempt: bool,
+    retention_days: Option<u32>,
 ) -> Result<Value, SourceIndexError> {
     if store.runtime.admin_remaining_calls() <= reserve + 2 {
         return Err(SourceIndexError::Pending);
@@ -1021,6 +1027,17 @@ fn prepare<R: Runtime>(
     }
     if work.done < keys.len() {
         return Err(SourceIndexError::Pending);
+    }
+    if let Some(retention_days) = retention_days.filter(|&d| d > 0) {
+        let now = store.runtime.now() as i64;
+        let retain_s = (i64::from(retention_days.max(1)) + 2) * 86_400;
+        let cutoff_day = (now - retain_s).div_euclid(86_400) * 86_400;
+        let batch_days: BTreeSet<i64> = keys
+            .iter()
+            .filter_map(|k| partition(k, &prefix).map(|(day, _, _)| day))
+            .collect();
+        work.days
+            .retain(|day, _| *day >= cutoff_day || batch_days.contains(day));
     }
     let mut value = root.clone();
     value[FIELD] = serde_json::to_value(work.days).map_err(|e| e.to_string())?;
@@ -1392,6 +1409,7 @@ mod tests {
             2,
             Duration::from_secs(10),
             true,
+            Some(30),
         )
         .unwrap();
         assert!(rt.get_keys.borrow().is_empty());
@@ -1419,6 +1437,7 @@ mod tests {
             2,
             Duration::from_secs(10),
             true,
+            Some(30),
         )
         .unwrap();
         assert_eq!(rt.fos_puts.get(), 1);
@@ -1440,6 +1459,7 @@ mod tests {
             2,
             Duration::from_secs(10),
             true,
+            Some(30),
         )
         .unwrap();
         assert_eq!(rt.fos_puts.get(), 3);
@@ -1471,6 +1491,7 @@ mod tests {
                 2,
                 Duration::from_secs(10),
                 true,
+                Some(30),
             )
             .err(),
             Some(SourceIndexError::Pending)
@@ -1494,6 +1515,7 @@ mod tests {
             2,
             Duration::from_secs(10),
             false,
+            Some(30),
         )
         .unwrap();
         assert_eq!(
@@ -1517,6 +1539,7 @@ mod tests {
             2,
             Duration::from_secs(10),
             true,
+            Some(30),
         )
         .unwrap();
         let root_sealed = super::prepare(
@@ -1527,6 +1550,7 @@ mod tests {
             2,
             Duration::from_secs(10),
             true,
+            Some(30),
         )
         .unwrap();
         assert_eq!(rt_spill.fos_puts.get(), 3); // leaf + hour + day
@@ -1652,5 +1676,76 @@ mod tests {
             safe
         )
         .is_err());
+
+        // 6. Expired days prune strictly past `max(retention_days, 1) + 2` days; recent,
+        // batch-touched, retention=0, and None keep all days intact.
+        let rt_prune = TestRt::default();
+        rt_prune
+            .objects
+            .borrow_mut()
+            .insert("processed/_sources/expired.json".into(), b"{}".to_vec());
+        let today = (rt_prune.now() as i64).div_euclid(86_400) * 86_400;
+        let expired_day = today - 5 * 86_400;
+        let boundary_day = today - 4 * 86_400;
+        let recent_day = today - 86_400;
+        let seeded = json!({
+            "raw_sources": {
+                expired_day.to_string(): "processed/_sources/expired.json",
+                boundary_day.to_string(): "processed/_sources/boundary.json",
+                recent_day.to_string(): "processed/_sources/recent.json",
+            }
+        });
+        let pruned = super::prepare(
+            &make_store(&rt_prune, &service),
+            &seeded,
+            "0123456789b0",
+            &key_one,
+            2,
+            Duration::from_secs(10),
+            true,
+            Some(2),
+        )
+        .unwrap();
+        let days = pruned["raw_sources"].as_object().unwrap();
+        assert!(!days.contains_key(&expired_day.to_string()));
+        assert!(days.contains_key(&boundary_day.to_string()));
+        assert!(days.contains_key(&recent_day.to_string()));
+        assert!(days.contains_key(&today.to_string()));
+
+        for keep_all in [Some(0), None] {
+            let kept = super::prepare(
+                &make_store(&rt_prune, &service),
+                &seeded,
+                "0123456789b1",
+                &key_one,
+                2,
+                Duration::from_secs(10),
+                true,
+                keep_all,
+            )
+            .unwrap();
+            assert!(kept["raw_sources"]
+                .as_object()
+                .unwrap()
+                .contains_key(&expired_day.to_string()));
+        }
+
+        let old_batch_key =
+            vec!["raw/request/year=2027/month=01/day=10/hour=00/minute=00/late.zst".to_owned()];
+        let kept_batch = super::prepare(
+            &make_store(&rt_prune, &service),
+            &seeded,
+            "0123456789b2",
+            &old_batch_key,
+            2,
+            Duration::from_secs(10),
+            true,
+            Some(2),
+        )
+        .unwrap();
+        assert!(kept_batch["raw_sources"]
+            .as_object()
+            .unwrap()
+            .contains_key(&expired_day.to_string()));
     }
 }
