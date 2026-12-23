@@ -260,6 +260,7 @@ def share_logout(request: Request, response: Response):
         get_tunnel_manager().boot_session(sid, reason="analyst logout")
     response.delete_cookie(COOKIE_NAME, path="/")
     response.delete_cookie(PENDING_COOKIE_NAME, path="/")
+    response.headers["Clear-Site-Data"] = '"cache"'
     return ShareLogoutResponse(ok=True)
 
 

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import Request
+from fastapi import Request, Response
 from sse_starlette.sse import ensure_bytes
 
 from backend.repositories.control_room import RECENT_HIGH_SCALE_ERRORS
@@ -182,7 +182,9 @@ async def test_realtime_seed_ignores_gapped_replay_ticks(monkeypatch: pytest.Mon
     monkeypatch.setattr(cr_mod, "_fetch_seed_ticks", lambda sid: fresh_seed)
     monkeypatch.setattr(poller_mod.poller, "ensure_polling", lambda sid: None)
 
-    resp = await cr_mod.realtime_seed(_fake_request("/api/services/svc-test/realtime-seed"), "svc-test", _access=None)
+    resp = await cr_mod.realtime_seed(
+        _fake_request("/api/services/svc-test/realtime-seed"), Response(), "svc-test", _access=None
+    )
     assert len(resp.ticks) == 60
     assert resp.ticks[0]["data"]["requests_per_second"] == 2.0
 

@@ -9,6 +9,7 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
 from backend.core.capabilities import capability_profile
 from backend.core.fos_client import _safe_table_name, get_source_for_service
@@ -29,6 +30,14 @@ from backend.utils import telemetry as statement_profiler
 from backend.utils.auth import mask_ips_for, require_service_in_scope
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.http_cache import (
+    BOOTSTRAP_CACHE_CONTROL,
+    METADATA_CACHE_CONTROL,
+    NO_STORE_CACHE_CONTROL,
+    SERVICE_VARY,
+    cached_json_response,
+    catalog_cache_control,
+)
 from backend.utils.remote_access import is_request_remote, validate_analyst_request_binding
 from backend.utils.router_utils import make_error, query_errors
 
@@ -106,16 +115,25 @@ async def bootstrap(
         startup_complete = True
 
     if not startup_complete:
-        return _startup_stub_response(request)
+        return JSONResponse(
+            content=_startup_stub_response(request).model_dump(mode="json", by_alias=True),
+            headers={"Cache-Control": NO_STORE_CACHE_CONTROL},
+        )
     # NB: kept docstring-free on purpose — FastAPI publishes a route
     # docstring as the OpenAPI `description`, and this handler had none.
     # Coalesce + short-TTL cache the loopback admin bootstrap; run the
     # analyst/anonymous path fresh. The heavy work lives in _bootstrap_sync
     # (a sync def run in the threadpool).
     is_remote = bool(getattr(request.state, "is_remote", False) or is_request_remote(request))
-    # Analyst / anonymous: per-session, cheap — never cached.
+    # Analyst / anonymous: per-session, cheap — never cached server-side.
     if is_remote or bool(request.cookies.get("analyst_session_id")):
-        return await run_in_threadpool(_bootstrap_sync, request, service_id)
+        result = await run_in_threadpool(_bootstrap_sync, request, service_id)
+        return cached_json_response(
+            request,
+            result,
+            cache_control=BOOTSTRAP_CACHE_CONTROL,
+            vary=SERVICE_VARY,
+        )
 
     # Loopback admin: the check-cache / check-inflight / create-future
     # critical section below contains NO await, so it runs atomically on the
@@ -123,14 +141,26 @@ async def bootstrap(
     key = service_id or ""
     cached = _bootstrap_cache.get(key)
     if cached is not None:
-        return cached[1] if isinstance(cached, tuple) else cached
+        result = cached[1] if isinstance(cached, tuple) else cached
+        return cached_json_response(
+            request,
+            result,
+            cache_control=BOOTSTRAP_CACHE_CONTROL,
+            vary=SERVICE_VARY,
+        )
     loop = asyncio.get_running_loop()
     inflight = _bootstrap_inflight.get(key)
     if inflight is None or inflight.done() or inflight.get_loop() is not loop:
         inflight = asyncio.ensure_future(_bootstrap_compute_and_cache(request, service_id, key))
         inflight.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
         _bootstrap_inflight[key] = inflight
-    return await asyncio.shield(inflight)
+    result = await asyncio.shield(inflight)
+    return cached_json_response(
+        request,
+        result,
+        cache_control=BOOTSTRAP_CACHE_CONTROL,
+        vary=SERVICE_VARY,
+    )
 
 
 async def _bootstrap_compute_and_cache(request: Request, service_id: str | None, key: str) -> BootstrapResponse:
@@ -867,8 +897,17 @@ def log_fields_catalog(
     # falls through to the default/admin catalog as before.
     if service_id is not None:
         require_service_in_scope(request, service_id)
+        cache_control = METADATA_CACHE_CONTROL
+    else:
+        cache_control = catalog_cache_control(request.query_params.get("v"))
 
-    return _compute_log_fields_catalog(service_id)
+    return cached_json_response(
+        request,
+        _compute_log_fields_catalog(service_id),
+        cache_control=cache_control,
+        vary=SERVICE_VARY,
+        exclude_unset=True,
+    )
 
 
 @bootstrap_router.get("/insight-availability", response_model=InsightsAvailabilityResponse)

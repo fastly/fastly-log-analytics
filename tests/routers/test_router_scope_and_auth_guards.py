@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.testclient import TestClient
 
 import backend.config as svcconfig
@@ -262,7 +263,11 @@ def test_control_room_live_endpoints_reject_historical_and_future_analyst_window
     import asyncio
 
     with pytest.raises(HTTPException) as exc_seed:
-        asyncio.run(control_room_mod.realtime_seed(request=_req(historical_sess), service_id="svc-a", _access="svc-a"))
+        asyncio.run(
+            control_room_mod.realtime_seed(
+                request=_req(historical_sess), response=Response(), service_id="svc-a", _access="svc-a"
+            )
+        )
     assert exc_seed.value.status_code == 403
     assert exc_seed.value.detail["error"] == "time_window_expired"
 
@@ -417,11 +422,11 @@ def test_views_router_filters_for_masked_analyst_and_blocks_analyst_mutations(mo
         headers={},
     )
     out = alerts_mod.list_views("svc-a", analyst_req, limit=100)
-    assert [v.id for v in out] == ["v-ok"]
+    assert [v["id"] for v in json.loads(out.body)] == ["v-ok"]
 
     admin_req = SimpleNamespace(state=SimpleNamespace(analyst_session=None, is_remote=False), headers={})
     out_admin = alerts_mod.list_views("svc-a", admin_req, limit=100)
-    assert [v.id for v in out_admin] == ["v-ip", "v-ok"]
+    assert [v["id"] for v in json.loads(out_admin.body)] == ["v-ip", "v-ok"]
 
     assert "oip" not in remote_access._EXTRA_FORBIDDEN_FILTER_COLS
     assert "c_ip" in remote_access._EXTRA_FORBIDDEN_FILTER_COLS
@@ -503,7 +508,9 @@ def test_control_room_seed_sse_tick_expiry_and_error_scrubbing(monkeypatch: pyte
     monkeypatch.setattr(rt_publisher, "get_recent_ticks", lambda sid, n=60: [dict(raw_tick)] * 60)
     monkeypatch.setattr(rt_poller, "ensure_polling", lambda sid: None)
 
-    seed_res = asyncio.run(control_room_mod.realtime_seed(request=req, service_id="svc-a", _access="svc-a"))
+    seed_res = asyncio.run(
+        control_room_mod.realtime_seed(request=req, response=Response(), service_id="svc-a", _access="svc-a")
+    )
     assert seed_res.ticks[0]["top_ips"] == []
     assert seed_res.ticks[0]["oip"] == "198.51.100.xxx"
     assert seed_res.ticks[0]["edge_sid"] == "[redacted]"
