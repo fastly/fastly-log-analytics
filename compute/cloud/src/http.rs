@@ -14,6 +14,53 @@ pub fn query_value(query: &str, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
+pub fn sha256_etag(bytes: &[u8]) -> String {
+    format!("\"{}\"", compute_common::crypto::sha256_hex(bytes))
+}
+
+pub fn if_none_match(request: &Request, etag: &str) -> bool {
+    let Some(header) = request.header("if-none-match") else {
+        return false;
+    };
+    let target = etag.trim().strip_prefix("W/").unwrap_or(etag.trim());
+    header.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let normalized = candidate.strip_prefix("W/").unwrap_or(candidate);
+        normalized == target
+    })
+}
+
+/// Attaches a SHA-256 `ETag` to `200` non-streamed responses and answers matching
+/// `If-None-Match` requests with `304 Not Modified` (no body) preserving cache and cookie headers.
+pub fn with_etag(request: &Request, response: Response) -> Response {
+    if response.status != 200 || response.upstream.is_some() {
+        return response;
+    }
+    let etag = sha256_etag(response.body_bytes());
+    if if_none_match(request, &etag) {
+        let mut not_modified = Response::new(304, Vec::new()).header("etag", etag);
+        for key in [
+            "cache-control",
+            "vary",
+            "surrogate-key",
+            "surrogate-control",
+            "server-timing",
+        ] {
+            if let Some(value) = response.headers.get(key) {
+                not_modified = not_modified.header(key, value.clone());
+            }
+        }
+        for cookie in response.cookies() {
+            not_modified = not_modified.cookie(cookie.clone());
+        }
+        return not_modified;
+    }
+    response.header("etag", etag)
+}
+
 pub fn is_internal_body_route(request: &Request) -> bool {
     request.method == "POST"
         && [
@@ -441,5 +488,71 @@ mod tests {
             .compress_hint();
         assert!(!encoded.headers.contains_key("x-compress-hint"));
         assert!(!encoded.headers.contains_key("x-uncompressed-length"));
+    }
+
+    #[test]
+    fn with_etag_returns_304_preserving_cache_and_cookie_headers() {
+        let base = Response::json(200, &serde_json::json!({"ok": true}))
+            .header(
+                "cache-control",
+                "private, max-age=15, stale-while-revalidate=30",
+            )
+            .header("surrogate-key", "fla-status-svc1")
+            .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
+            .cookie("fla_cdn=val; Path=/; HttpOnly; Secure; SameSite=Lax");
+        let expected_etag = sha256_etag(base.body_bytes());
+
+        let miss = with_etag(&Request::default(), base);
+        assert_eq!(miss.status, 200);
+        assert_eq!(miss.headers["etag"], expected_etag);
+        assert!(!miss.body.is_empty());
+
+        let hit_req = Request {
+            headers: BTreeMap::from([(
+                "if-none-match".into(),
+                format!("\"other\", W/{expected_etag}"),
+            )]),
+            ..Default::default()
+        };
+        let fresh_base = Response::json(200, &serde_json::json!({"ok": true}))
+            .header(
+                "cache-control",
+                "private, max-age=15, stale-while-revalidate=30",
+            )
+            .header("surrogate-key", "fla-status-svc1")
+            .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
+            .cookie("fla_cdn=val; Path=/; HttpOnly; Secure; SameSite=Lax");
+        let hit = with_etag(&hit_req, fresh_base);
+        assert_eq!(hit.status, 304);
+        assert!(hit.body.is_empty());
+        assert_eq!(hit.headers["etag"], expected_etag);
+        assert_eq!(
+            hit.headers["cache-control"],
+            "private, max-age=15, stale-while-revalidate=30"
+        );
+        assert_eq!(hit.headers["vary"], "Cookie");
+        assert_eq!(hit.headers["surrogate-key"], "fla-status-svc1");
+        assert_eq!(
+            hit.headers["surrogate-control"],
+            "max-age=30, stale-while-revalidate=15"
+        );
+        assert_eq!(hit.cookies().len(), 1);
+
+        let wildcard_req = Request {
+            headers: BTreeMap::from([("if-none-match".into(), "*".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_etag(
+                &wildcard_req,
+                Response::json(200, &serde_json::json!({"ok": true}))
+            )
+            .status,
+            304
+        );
+
+        let err_res = with_etag(&wildcard_req, Response::json_error(404, "missing"));
+        assert_eq!(err_res.status, 404);
+        assert!(!err_res.headers.contains_key("etag"));
     }
 }

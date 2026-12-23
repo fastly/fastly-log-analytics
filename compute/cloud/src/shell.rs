@@ -1137,14 +1137,24 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             ) && request.method == "GET"
             {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
-                let mut response = crate::admin::handle(self.runtime, &user.id, request);
-                if path == "/api/services" && user.role != Role::Admin {
-                    return Ok(redact_services(response));
+                let response = crate::admin::handle(self.runtime, &user.id, request);
+                if path == "/api/services" {
+                    let response = if user.role != Role::Admin {
+                        redact_services(response)
+                    } else {
+                        response
+                    };
+                    return Ok(crate::http::with_etag(request, response));
                 }
-                if response.status == 200
-                    && matches!(path, "/api/log-fields/catalog" | "/api/rum/versions")
-                {
-                    response = response.header("cache-control", "private, max-age=3600");
+                if response.status == 200 {
+                    let response = response
+                        .header("cache-control", catalog_cache_control(request))
+                        .header(
+                            "surrogate-control",
+                            "max-age=3600, stale-while-revalidate=300, stale-if-error=3600",
+                        )
+                        .header("surrogate-key", "fla-html");
+                    return Ok(response);
                 }
                 return Ok(response);
             }
@@ -1154,7 +1164,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     match crate::admin::bot_sources::handle(self.runtime, request) {
                         Ok(response) => {
                             if response.status == 200 {
-                                response.header("cache-control", "private, max-age=300")
+                                let response =
+                                    response.header("cache-control", "private, max-age=300");
+                                crate::http::with_etag(request, response)
                             } else {
                                 response
                             }
@@ -1191,6 +1203,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         .map(str::to_owned)
                 });
                 let active = crate::admin::active_service(self.runtime).map_err(storage)?;
+                let active_sid = active.as_ref().map(|service| service.service_id.clone());
                 let payload = match (active, path) {
                     (None, _) if requested_sid.is_some() => {
                         return Ok(error(404, "Service not found."));
@@ -1214,7 +1227,16 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         crate::realtime::tick_response(self.runtime, &service, cursor, now)
                     }
                 };
-                return Ok(json_response(payload));
+                let mut response = json_response(payload);
+                if path == "/api/realtime/seed" && !is_fresh_query(request) {
+                    if let Some(sid) = active_sid {
+                        response = response
+                            .header("cache-control", "private, max-age=15")
+                            .header("surrogate-control", "max-age=15")
+                            .header("surrogate-key", crate::admin::status_surrogate(&sid));
+                    }
+                }
+                return Ok(response);
             }
             if path == "/api/mcp" {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
@@ -1248,6 +1270,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     && (200..300).contains(&response.status)
                 {
                     crate::admin::dr::sync_best_effort(self.runtime, &service);
+                }
+                if request.method == "GET" && path.starts_with("/api/views/") {
+                    return Ok(crate::http::with_etag(request, response));
                 }
                 return Ok(response);
             }
@@ -1346,9 +1371,18 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 let service = crate::admin::active_service(self.runtime).map_err(storage)?;
                 let Some(service) = service else {
                     return Ok(if path == "/api/log-extents" {
-                        json_response(
+                        let response = json_response(
                             json!({"configured":false,"earliest":null,"latest":null,"earliest_log_at":null,"latest_log_at":null}),
-                        )
+                        );
+                        let response = if is_fresh_query(request) {
+                            response.header("cache-control", "private, no-store")
+                        } else {
+                            response.header(
+                                "cache-control",
+                                "private, max-age=15, stale-while-revalidate=30",
+                            )
+                        };
+                        crate::http::with_etag(request, response)
                     } else {
                         error(409, "No active service is provisioned.")
                     });
@@ -1437,7 +1471,30 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         };
                         api_json(result)
                     }
-                    _ => api_json(api::extents(self.runtime, &service, started)),
+                    _ => {
+                        let response = api_json(api::extents(self.runtime, &service, started));
+                        if response.status == 200 {
+                            if is_fresh_query(request) {
+                                response.header("cache-control", "private, no-store")
+                            } else {
+                                response
+                                    .header(
+                                        "cache-control",
+                                        "private, max-age=15, stale-while-revalidate=30",
+                                    )
+                                    .header(
+                                        "surrogate-control",
+                                        "max-age=30, stale-while-revalidate=15",
+                                    )
+                                    .header(
+                                        "surrogate-key",
+                                        crate::admin::status_surrogate(&service.service_id),
+                                    )
+                            }
+                        } else {
+                            response
+                        }
+                    }
                 };
                 if response.status < 400 && response.cookies().is_empty() {
                     for cookie in
@@ -1445,6 +1502,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     {
                         response = response.cookie(cookie);
                     }
+                }
+                if path == "/api/log-extents" {
+                    response = crate::http::with_etag(request, response);
                 }
                 return Ok(response);
             }
@@ -1460,15 +1520,33 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     authorize_admin(user.role)?;
                 }
                 if path == "/api/header-badge" {
-                    let (body, from_cache) = self.cached_header_badge();
-                    let response = Response::new(200, body)
+                    let fresh = is_fresh_query(request);
+                    let (body, from_cache) = self.cached_header_badge_with_fresh(fresh);
+                    let mut response = Response::new(200, body)
                         .header("content-type", "application/json")
                         .private();
-                    return Ok(if from_cache {
+                    if fresh {
+                        response = response.header("cache-control", "private, no-store");
+                    } else {
+                        response = response.header(
+                            "cache-control",
+                            "private, max-age=15, stale-while-revalidate=30",
+                        );
+                        if let Some(sid) = crate::admin::installed_service_id(self.runtime) {
+                            response = response
+                                .header(
+                                    "surrogate-control",
+                                    "max-age=30, stale-while-revalidate=15",
+                                )
+                                .header("surrogate-key", crate::admin::status_surrogate(&sid));
+                        }
+                    }
+                    let response = if from_cache {
                         response
                     } else {
                         response.compress_hint()
-                    });
+                    };
+                    return Ok(crate::http::with_etag(request, response));
                 }
                 let fresh = if path == "/api/sync-status" {
                     let query = crate::http::query_of(&request.path);
@@ -1593,6 +1671,18 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let Some(session) = request.cookie("fla_session") else {
             return Vec::new();
         };
+        self.cdn_cookies_for_session(request, &session, service, role, auth_epoch, now)
+    }
+
+    fn cdn_cookies_for_session(
+        &self,
+        request: &Request,
+        session: &str,
+        service: &crate::admin::Service,
+        role: Role,
+        auth_epoch: u64,
+        now: u64,
+    ) -> Vec<String> {
         if role == Role::AnalystNoPii {
             let has_cdn = request
                 .cookie(auth::HOST_CDN_COOKIE_NAME)
@@ -1624,7 +1714,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 &service.service_id,
                 &scope,
                 role,
-                &session,
+                session,
                 auth_epoch,
                 now,
                 &cdn_key,
@@ -1642,7 +1732,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             &service.service_id,
             &scope,
             role,
-            &session,
+            session,
             auth_epoch,
             now,
             &cdn_key,
@@ -1707,13 +1797,19 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
     }
 
     fn cached_header_badge(&self) -> (Vec<u8>, bool) {
+        self.cached_header_badge_with_fresh(false)
+    }
+
+    fn cached_header_badge_with_fresh(&self, fresh: bool) -> (Vec<u8>, bool) {
         let sid = crate::admin::installed_service_id(self.runtime);
         let cache_key = sid
             .as_deref()
             .map(|sid| crate::admin::status_cache_key("header-badge", sid));
-        if let Some(key) = &cache_key {
-            if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(key) {
-                return (body, true);
+        if !fresh {
+            if let Some(key) = &cache_key {
+                if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(key) {
+                    return (body, true);
+                }
             }
         }
         let status = self.sync_status();
@@ -1939,11 +2035,11 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             None => (None, None, false),
         };
         let Some((user, settings)) = user.zip(settings) else {
-            let mut response = anonymous();
+            let mut response = anonymous().header("cache-control", "private, no-cache");
             if stale_session {
                 response = clear_session_and_cdn_cookies(response);
             }
-            return Ok(response);
+            return Ok(crate::http::with_etag(request, response));
         };
 
         let requested = request
@@ -1960,7 +2056,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             } else {
                 None
             };
-            json_response(json!({
+            let mut response = json_response(json!({
                 "runtime_mode": "cloud",
                 "user": user_json(&user),
                 "services": shared["services"],
@@ -1986,6 +2082,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 },
                 "capabilities": capability_json(CLOUD_CAPABILITIES)
             }))
+            .header("cache-control", "private, no-cache");
+            if let Ok(Some(service)) = crate::admin::active_service(self.runtime) {
+                let auth_epoch = auth.auth_epoch().unwrap_or(0);
+                for cookie in self.cdn_cookies_for(request, &service, user.role, auth_epoch, now) {
+                    response = response.cookie(cookie);
+                }
+            }
+            crate::http::with_etag(request, response)
         };
         let installed_sid = crate::admin::installed_service_id(self.runtime);
         let cache_target = installed_sid
@@ -2234,7 +2338,22 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 } else {
                     auth.finish_login(&body.challenge_id, &body.credential, ip, now)?
                 };
+                let role = signed.user.role;
+                let session_cookie = signed.cookie.clone();
                 let mut resp = signed_in_response(signed);
+                if let Ok(Some(service)) = crate::admin::active_service(self.runtime) {
+                    let auth_epoch = auth.auth_epoch().unwrap_or(0);
+                    for cookie in self.cdn_cookies_for_session(
+                        request,
+                        &session_cookie,
+                        &service,
+                        role,
+                        auth_epoch,
+                        now,
+                    ) {
+                        resp = resp.cookie(cookie);
+                    }
+                }
                 if path == "/api/auth/register/verify" && request.cookie("fla_setup").is_some() {
                     resp = resp.cookie(auth::clear_setup_cookie());
                 }
@@ -2255,9 +2374,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         self.sync_front_auth_epoch(epoch);
                     }
                 }
-                Ok(clear_session_and_cdn_cookies(json_response(
-                    json!({"ok":true}),
-                )))
+                Ok(clear_session_and_cdn_cookies(
+                    json_response(json!({"ok":true})).header("clear-site-data", "\"cache\""),
+                ))
             }
             _ => Err(AuthError::NotFound),
         })())
@@ -2529,6 +2648,24 @@ fn authorize_admin(role: Role) -> Result<(), AuthError> {
 
 fn json_response(value: Value) -> Response {
     Response::json(200, &value)
+}
+
+fn catalog_cache_control_for(query_v: Option<&str>, build_sha: &str) -> &'static str {
+    if !build_sha.is_empty() && build_sha != "uncommitted" && query_v == Some(build_sha) {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, max-age=3600, stale-while-revalidate=86400"
+    }
+}
+
+fn catalog_cache_control(request: &Request) -> &'static str {
+    catalog_cache_control_for(request.query_param("v").as_deref(), env!("FLA_BUILD_SHA"))
+}
+
+fn is_fresh_query(request: &Request) -> bool {
+    request
+        .query_param("fresh")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
 }
 
 fn api_json(result: crate::ingest::api::Api) -> Response {
@@ -5839,9 +5976,14 @@ mod tests {
         assert!(rt.put_calls.borrow().is_empty());
 
         // First valid logout increments auth_epoch and syncs front dictionary
+        let valid_logout = shell.handle(&logout_req(Some(valid_tok.clone())));
+        assert_eq!(valid_logout.status, 200);
         assert_eq!(
-            shell.handle(&logout_req(Some(valid_tok.clone()))).status,
-            200
+            valid_logout
+                .headers
+                .get("clear-site-data")
+                .map(String::as_str),
+            Some("\"cache\"")
         );
         assert_eq!(state.load().unwrap().state.auth_epoch, 1);
         assert_eq!(rt.put_calls.borrow().len(), 1);
@@ -5917,9 +6059,36 @@ mod tests {
         let shell = Shell::new(&platform, &state, &[]);
         let cookie_header = format!("fla_session={cookie}");
 
+        assert_eq!(
+            catalog_cache_control_for(Some("abc123def"), "abc123def"),
+            "private, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            catalog_cache_control_for(Some("wrong"), "abc123def"),
+            "private, max-age=3600, stale-while-revalidate=86400"
+        );
+        assert_eq!(
+            catalog_cache_control_for(None, "abc123def"),
+            "private, max-age=3600, stale-while-revalidate=86400"
+        );
+        assert_eq!(
+            catalog_cache_control_for(Some("uncommitted"), "uncommitted"),
+            "private, max-age=3600, stale-while-revalidate=86400"
+        );
+
         for (path, expected_cc) in [
-            ("/api/log-fields/catalog", "private, max-age=3600"),
-            ("/api/rum/versions", "private, max-age=3600"),
+            (
+                "/api/log-fields/catalog",
+                "private, max-age=3600, stale-while-revalidate=86400",
+            ),
+            (
+                "/api/log-fields/catalog?v=mismatch",
+                "private, max-age=3600, stale-while-revalidate=86400",
+            ),
+            (
+                "/api/rum/versions",
+                "private, max-age=3600, stale-while-revalidate=86400",
+            ),
             ("/api/bot-sources/classifier", "private, max-age=300"),
         ] {
             let ok = shell.handle(&bootstrap_request(path, Some(&cookie_header)));
@@ -5934,6 +6103,19 @@ mod tests {
                 Some("Cookie"),
                 "{path}"
             );
+            if path.starts_with("/api/log-fields/catalog") || path.starts_with("/api/rum/versions")
+            {
+                assert_eq!(
+                    ok.headers.get("surrogate-control").map(String::as_str),
+                    Some("max-age=3600, stale-while-revalidate=300, stale-if-error=3600"),
+                    "{path}"
+                );
+                assert_eq!(
+                    ok.headers.get("surrogate-key").map(String::as_str),
+                    Some("fla-html"),
+                    "{path}"
+                );
+            }
 
             let unauth = shell.handle(&bootstrap_request(path, None));
             assert_eq!(unauth.status, 401, "unauth {path}");
@@ -5943,6 +6125,128 @@ mod tests {
                 "unauth {path}"
             );
         }
+    }
+
+    #[test]
+    fn bootstrap_and_status_routes_emit_etag_surrogate_headers_and_cdn_cookies() {
+        let mut platform = platform(true);
+        platform.secrets.insert("cdn_key".into(), "c".repeat(48));
+        seed_bootstrap_service(&platform);
+        {
+            let mut records = platform.records.borrow_mut();
+            let sid = "fixtureService12345678";
+            let mut svc = records.remove("svc:fixtureService").expect("svc record");
+            svc.value["service_id"] = json!(sid);
+            records.insert(format!("svc:{sid}"), svc);
+            let install = records.get_mut("admin:install").expect("install record");
+            install.value["service_id"] = json!(sid);
+        }
+
+        let (admin_state, admin_cookie) = signed_bootstrap_state(Role::Admin);
+        let admin_shell = Shell::new(&platform, &admin_state, &[]);
+        let cookie_hdr = format!("fla_session={admin_cookie}");
+
+        let boot = admin_shell.handle(&bootstrap_request("/api/bootstrap", Some(&cookie_hdr)));
+        assert_eq!(boot.status, 200);
+        assert_eq!(
+            boot.headers.get("cache-control").map(String::as_str),
+            Some("private, no-cache")
+        );
+        let boot_etag = boot.headers.get("etag").cloned().expect("bootstrap etag");
+        assert!(boot
+            .cookies()
+            .iter()
+            .any(|c| c.starts_with("fla_cdn=") && !c.starts_with("fla_cdn=;")));
+
+        let mut boot_304_req = bootstrap_request("/api/bootstrap", Some(&cookie_hdr));
+        boot_304_req
+            .headers
+            .insert("if-none-match".into(), boot_etag.clone());
+        let boot_304 = admin_shell.handle(&boot_304_req);
+        assert_eq!(boot_304.status, 304);
+        assert!(boot_304.body.is_empty());
+        assert_eq!(
+            boot_304.headers.get("etag").map(String::as_str),
+            Some(boot_etag.as_str())
+        );
+
+        let (masked_state, masked_cookie) = signed_bootstrap_state(Role::AnalystNoPii);
+        let masked_shell = Shell::new(&platform, &masked_state, &[]);
+        let masked_boot = masked_shell.handle(&bootstrap_request(
+            "/api/bootstrap",
+            Some(&format!("fla_session={masked_cookie}")),
+        ));
+        assert_eq!(masked_boot.status, 200);
+        assert!(masked_boot.cookies().is_empty());
+
+        let badge = admin_shell.handle(&bootstrap_request("/api/header-badge", Some(&cookie_hdr)));
+        assert_eq!(badge.status, 200);
+        assert_eq!(
+            badge.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=15, stale-while-revalidate=30")
+        );
+        assert_eq!(
+            badge.headers.get("surrogate-control").map(String::as_str),
+            Some("max-age=30, stale-while-revalidate=15")
+        );
+        assert_eq!(
+            badge.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-status-fixtureService12345678")
+        );
+        let badge_fresh = admin_shell.handle(&bootstrap_request(
+            "/api/header-badge?fresh=true",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(badge_fresh.status, 200);
+        assert_eq!(
+            badge_fresh.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!badge_fresh.headers.contains_key("surrogate-control"));
+        assert!(!badge_fresh.headers.contains_key("surrogate-key"));
+
+        let services = admin_shell.handle(&bootstrap_request("/api/services", Some(&cookie_hdr)));
+        assert_eq!(services.status, 200);
+        let services_etag = services
+            .headers
+            .get("etag")
+            .cloned()
+            .expect("services etag");
+        let mut services_304_req = bootstrap_request("/api/services", Some(&cookie_hdr));
+        services_304_req
+            .headers
+            .insert("if-none-match".into(), services_etag);
+        assert_eq!(admin_shell.handle(&services_304_req).status, 304);
+
+        let views = admin_shell.handle(&bootstrap_request(
+            "/api/views/fixtureService12345678",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(views.status, 200);
+        let views_etag = views.headers.get("etag").cloned().expect("views etag");
+        let mut views_304_req =
+            bootstrap_request("/api/views/fixtureService12345678", Some(&cookie_hdr));
+        views_304_req
+            .headers
+            .insert("if-none-match".into(), views_etag);
+        assert_eq!(admin_shell.handle(&views_304_req).status, 304);
+
+        let classifier = admin_shell.handle(&bootstrap_request(
+            "/api/bot-sources/classifier",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(classifier.status, 200);
+        let classifier_etag = classifier
+            .headers
+            .get("etag")
+            .cloned()
+            .expect("classifier etag");
+        let mut classifier_304_req =
+            bootstrap_request("/api/bot-sources/classifier", Some(&cookie_hdr));
+        classifier_304_req
+            .headers
+            .insert("if-none-match".into(), classifier_etag);
+        assert_eq!(admin_shell.handle(&classifier_304_req).status, 304);
     }
 
     #[test]

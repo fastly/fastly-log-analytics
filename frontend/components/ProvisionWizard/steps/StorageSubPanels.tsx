@@ -12,6 +12,7 @@ import {
   type SnapshotIntervalMinutes,
 } from '@/lib/serviceDefaults'
 import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { versionedCloudStaticUrl } from '@/lib/cloud-engine/metadata-cache'
 import { useCapabilities } from '@/hooks/useBootstrap'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -62,7 +63,7 @@ export function RumVersionPicker({
       })
       if (!res.error && res.data) return res.data
       if (isCloudMode() && res.response.status === 404) {
-        const globalRes = await fetch("/api/rum/versions", { signal })
+        const globalRes = await fetch(versionedCloudStaticUrl("/api/rum/versions"), { signal })
         if (globalRes.ok) {
           const payload = await globalRes.json() as CloudRumVersions
           return {
