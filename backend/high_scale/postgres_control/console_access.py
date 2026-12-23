@@ -117,9 +117,10 @@ def console_tables(service_id: str, masked: bool) -> dict[str, str]:
     }
 
 
-def _redaction(name: str, type_: str, keys: str) -> str | None:
+def _redaction(name: str, type_: str, keys: str, *, expr: str | None = None) -> str | None:
     """The expression that redacts column ``name`` for a masked identity, or None to pass it through unchanged."""
     redacted = _literal(REDACTED)
+    target = expr if expr is not None else f"`{name}`"
     if type_.startswith("Map("):
         match = re.fullmatch(r"Map\((.+?),\s*(.+)\)", type_)
         if not match or "String" not in match.group(1) or "String" not in match.group(2):
@@ -206,27 +207,50 @@ def _redaction(name: str, type_: str, keys: str) -> str | None:
             f"), [{seg_canon}, {seg_ipv}, {seg_affix}, {seg_no_suf}, {seg_stripped}, "
             f"{seg_nw_affix}, {seg_nw_stripped}])"
             f"), {candidates_expr}){cmcd_extra}) "
-            f"AND NOT (isNull(v) OR v = ''), {redacted}, v)), `{name}`) AS `{name}`"
+            f"AND NOT (isNull(v) OR v = ''), {redacted}, v)), {target}) AS `{name}`"
         )
     if _is_console_pii_identifier(name):
         if "String" not in type_:
             raise RuntimeError(f"cannot redact column {name} of type {type_}")
-        return f"if(isNull(`{name}`) OR `{name}` = '', `{name}`, {redacted}) AS `{name}`"
+        return f"if(isNull({target}) OR {target} = '', {target}, {redacted}) AS `{name}`"
     return None
 
 
-def _view_select(database: str, table: str, columns: list[tuple[str, str]], service_id: str, masked: bool) -> str:
+def _merged_custom_fields_expr(promoted_cf_cols: list[tuple[str, str]]) -> str:
+    pairs = ", ".join(f"{_literal(key)}, toString(`{col}`)" for col, key in promoted_cf_cols)
+    # Right operand wins in ClickHouse mapUpdate, preserving explicit entries (including '' null markers).
+    return f"mapUpdate(mapFilter((_cf_k, _cf_v) -> _cf_v != '', map({pairs})), `custom_fields`)"
+
+
+def _view_select(
+    database: str,
+    table: str,
+    columns: list[tuple[str, str]],
+    service_id: str,
+    masked: bool,
+    *,
+    promoted_cf_cols: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+) -> str:
     sid = _literal(service_id)
     fence = (
         f"batch_id IN (SELECT batch_id FROM `{database}`.`{PUBLICATIONS_TABLE}` FINAL "
         f"WHERE service_id = {sid} AND domain = '{FACT_DOMAINS[table]}' AND publication_state = 'visible')"
     )
     source = f"FROM `{database}`.`{table}` WHERE service_id = {sid} AND publication_state = 'visible' AND {fence}"
+    cf_expr = (
+        _merged_custom_fields_expr(list(promoted_cf_cols)) if table == "request_facts" and promoted_cf_cols else None
+    )
     if not masked:
-        projection = ", ".join(f"`{name}`" for name, _ in columns)
+        projection = ", ".join(
+            f"{cf_expr} AS `custom_fields`" if name == "custom_fields" and cf_expr is not None else f"`{name}`"
+            for name, _ in columns
+        )
         return f"SELECT {projection} {source}"
     keys = ", ".join(_literal(key) for key in _MAP_MASKED_KEYS)
-    projection = ", ".join(_redaction(name, type_, keys) or f"`{name}`" for name, type_ in columns)
+    projection = ", ".join(
+        _redaction(name, type_, keys, expr=cf_expr if name == "custom_fields" else None) or f"`{name}`"
+        for name, type_ in columns
+    )
     return f"SELECT {projection} {source}"
 
 
@@ -245,15 +269,23 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
     if not _DATABASE.fullmatch(database):
         raise ValueError("ClickHouse database must be a simple identifier")
     db = f"`{database}`"
+    raw_descriptions = {table: list(admin.execute(f"DESCRIBE TABLE {db}.`{table}`")) for table in FACT_DOMAINS}
     schemas = {
         table: [
             (str(row["name"]), str(row["type"]))
-            for row in admin.execute(f"DESCRIBE TABLE {db}.`{table}`")
+            for row in rows
             if str(row.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")
             and not (table == "request_facts" and str(row["name"]).lower().startswith("_cf_"))
         ]
-        for table in FACT_DOMAINS
+        for table, rows in raw_descriptions.items()
     }
+    promoted_cf_cols = [
+        (str(row["name"]), str(row["name"])[4:])
+        for row in raw_descriptions.get("request_facts", ())
+        if str(row.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")
+        and str(row["name"]).startswith("_cf_")
+        and len(str(row["name"])) > 4
+    ]
     for table, columns in schemas.items():
         if not columns:
             raise RuntimeError(f"{table} has no columns; refusing to provision console access")
@@ -275,7 +307,14 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
             admin.execute(
                 f"CREATE VIEW {db}.`{view}` DEFINER = CURRENT_USER SQL SECURITY DEFINER AS "
                 + (
-                    _view_select(database, table, schemas[table], service_id, masked)
+                    _view_select(
+                        database,
+                        table,
+                        schemas[table],
+                        service_id,
+                        masked,
+                        promoted_cf_cols=promoted_cf_cols if table == "request_facts" else (),
+                    )
                     if table in FACT_DOMAINS
                     else _slo_view_select(database, table, service_id)
                 )
