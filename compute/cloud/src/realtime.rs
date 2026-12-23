@@ -18,7 +18,7 @@ const STATUS_BREAKDOWN_KEYS: &[&str] = &[
     "status_5xx",
 ];
 
-const SEED_CACHE_TTL: Duration = Duration::from_secs(2);
+const SEED_CACHE_TTL: Duration = Duration::from_secs(15);
 const TICK_CACHE_TTL: Duration = Duration::from_secs(1);
 const LAST_GOOD_TTL: Duration = Duration::from_secs(300);
 const SEED_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1313,5 +1313,99 @@ mod tests {
         assert_eq!(recovered["tick"]["status"], "ok");
         assert_eq!(recovered["tick"]["data"]["requests_per_second"], 7.0);
         assert_eq!(rt.calls.borrow().len(), 4);
+    }
+
+    #[test]
+    fn seed_response_caches_for_15s_ttl() {
+        struct TtlRt {
+            inner: MockRtRuntime,
+            ttls: RefCell<BTreeMap<String, Duration>>,
+        }
+        impl SetupStores for TtlRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for TtlRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.inner.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn realtime_api(
+                &self,
+                path: &str,
+                token: &str,
+                timeout: Duration,
+            ) -> Result<(u16, Value), String> {
+                self.inner.realtime_api(path, token, timeout)
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                self.inner.core_cache_lookup(key)
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                surrogate_keys: &[&str],
+                ttl: Duration,
+                update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.ttls.borrow_mut().insert(key.to_owned(), ttl);
+                self.inner
+                    .core_cache_replace(key, surrogate_keys, ttl, update)
+            }
+        }
+
+        let mut inner = MockRtRuntime::default();
+        inner.secrets.insert("svc_token_1".into(), "tok".into());
+        inner.responses.borrow_mut().push_back(Ok((
+            200,
+            json!({
+                "Timestamp": 1_700_000_600,
+                "Data": [{"aggregated": {"requests": 12, "hits": 10, "miss": 2}}]
+            }),
+        )));
+        let rt = TtlRt {
+            inner,
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        let service = fixture_service();
+        let first = seed_response(&rt, &service, 1_700_000_600);
+        assert_eq!(first["cursor"], 1_700_000_600);
+        assert_eq!(
+            rt.ttls.borrow().get(&seed_cache_key(&service.service_id)),
+            Some(&Duration::from_secs(15))
+        );
+        let second = seed_response(&rt, &service, 1_700_000_610);
+        assert_eq!(second, first);
+        assert_eq!(rt.inner.calls.borrow().len(), 1);
     }
 }

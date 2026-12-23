@@ -3599,7 +3599,10 @@ impl StageRow {
 }
 
 /// Short fallback so a skipped or failed purge can only leave status stale briefly.
-pub const STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+pub const STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Short fallback for per-role `/api/bootstrap` entries; KV writes purge them via `fla-kv-*`.
+pub const BOOTSTRAP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn status_surrogate(service_id: &str) -> String {
     format!("fla-status-{service_id}")
@@ -3607,6 +3610,14 @@ pub fn status_surrogate(service_id: &str) -> String {
 
 pub fn status_cache_key(name: &str, service_id: &str) -> String {
     format!("fla-status-{service_id}-{name}")
+}
+
+pub fn bootstrap_surrogate(service_id: &str) -> String {
+    format!("fla-bootstrap-{service_id}")
+}
+
+pub fn bootstrap_cache_key(service_id: &str, role: &str) -> String {
+    format!("fla-bootstrap-v1:{service_id}:{role}")
 }
 
 pub fn installed_service_id(runtime: &impl Runtime) -> Option<String> {

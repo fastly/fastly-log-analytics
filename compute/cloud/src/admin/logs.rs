@@ -485,6 +485,7 @@ const BILLING_MAX_SPAN_S: u64 = 31 * 86_400;
 
 /// Fastly's billed Compute usage for `from`..`to` (epoch ms), to reconcile the logged counts.
 const COMPUTE_BILLING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const COMPUTE_BILLING_PARTIAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     let param = |name: &str| {
@@ -508,14 +509,17 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     }
     match runtime.compute_billing(from, to) {
         Ok(billing) => {
-            if billing.get("scorer_unavailable").is_none()
-                && crate::shell::cache_ops_remaining(runtime) > 2
-            {
+            if crate::shell::cache_ops_remaining(runtime) > 2 {
+                let ttl = if billing.get("scorer_unavailable").is_some() {
+                    COMPUTE_BILLING_PARTIAL_CACHE_TTL
+                } else {
+                    COMPUTE_BILLING_CACHE_TTL
+                };
                 if let Ok(bytes) = serde_json::to_vec(&billing) {
                     let _ = runtime.core_cache_put(
                         &cache_key,
                         &["fla-compute-billing"],
-                        COMPUTE_BILLING_CACHE_TTL,
+                        ttl,
                         bytes,
                         Vec::new(),
                     );
@@ -5709,5 +5713,130 @@ mod tests {
         assert_eq!(post_reset.response.status, 200);
         assert_eq!(rt.wm_gets.get(), 0);
         assert_eq!(rt.fos_lists.get(), 3);
+    }
+
+    #[test]
+    fn compute_billing_caches_partial_for_30s_and_full_for_120s() {
+        struct BillingRt {
+            base: TestRt,
+            reply: RefCell<Result<Value, String>>,
+            calls: std::cell::Cell<u32>,
+            cache: RefCell<BTreeMap<String, crate::shell::CoreCacheEntry>>,
+            ttls: RefCell<BTreeMap<String, std::time::Duration>>,
+        }
+        impl crate::setup::SetupStores for BillingRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.base.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.base.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for BillingRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                self.base.config(key)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.base.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                Some("svc-bill".into())
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                Some("1".into())
+            }
+            fn compute_billing(&self, _from: u64, _to: u64) -> Result<Value, String> {
+                self.calls.set(self.calls.get() + 1);
+                self.reply.borrow().clone()
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError>
+            {
+                Ok(self.cache.borrow().get(key).cloned())
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                ttl: std::time::Duration,
+                update: &dyn Fn(
+                    Option<crate::shell::CoreCacheEntry>,
+                ) -> crate::shell::CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                self.ttls.borrow_mut().insert(key.to_owned(), ttl);
+                let prev = self.cache.borrow().get(key).cloned();
+                self.cache.borrow_mut().insert(key.to_owned(), update(prev));
+                Ok(())
+            }
+        }
+
+        let query = "from=1700000000000&to=1700003600000";
+        let partial_rt = BillingRt {
+            base: TestRt::default(),
+            reply: RefCell::new(Ok(json!({
+                "available": true,
+                "scorer_unavailable": true,
+                "services": []
+            }))),
+            calls: std::cell::Cell::new(0),
+            cache: RefCell::new(BTreeMap::new()),
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        let first = compute_billing(&partial_rt, query);
+        assert_eq!(first.response.status, 200);
+        let second = compute_billing(&partial_rt, query);
+        assert_eq!(second.response.status, 200);
+        assert_eq!(partial_rt.calls.get(), 1);
+        assert_eq!(
+            partial_rt
+                .ttls
+                .borrow()
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![COMPUTE_BILLING_PARTIAL_CACHE_TTL]
+        );
+
+        let full_rt = BillingRt {
+            base: TestRt::default(),
+            reply: RefCell::new(Ok(json!({"available": true, "services": []}))),
+            calls: std::cell::Cell::new(0),
+            cache: RefCell::new(BTreeMap::new()),
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        assert_eq!(compute_billing(&full_rt, query).response.status, 200);
+        assert_eq!(compute_billing(&full_rt, query).response.status, 200);
+        assert_eq!(full_rt.calls.get(), 1);
+        assert_eq!(
+            full_rt.ttls.borrow().values().copied().collect::<Vec<_>>(),
+            vec![COMPUTE_BILLING_CACHE_TTL]
+        );
+
+        let err_rt = BillingRt {
+            base: TestRt::default(),
+            reply: RefCell::new(Err("upstream_down".into())),
+            calls: std::cell::Cell::new(0),
+            cache: RefCell::new(BTreeMap::new()),
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        assert_eq!(compute_billing(&err_rt, query).response.status, 200);
+        assert!(err_rt.cache.borrow().is_empty());
     }
 }

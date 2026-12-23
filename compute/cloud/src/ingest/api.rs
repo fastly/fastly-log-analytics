@@ -1926,7 +1926,15 @@ pub fn file<R: Runtime>(
 }
 
 /// Extents and row totals belong to the same committed epoch as file discovery.
-pub fn extents<R: Runtime>(runtime: &R, _service: &Service, _started: Instant) -> Api {
+pub fn extents<R: Runtime>(runtime: &R, service: &Service, _started: Instant) -> Api {
+    let cache_key = crate::admin::status_cache_key("log-extents", &service.service_id);
+    if cache_ops_remaining(runtime) > 2 {
+        if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
+            if let Ok(cached) = serde_json::from_slice::<Value>(&body) {
+                return Ok(cached);
+            }
+        }
+    }
     let watermark = runtime.admin_get(super::WATERMARK_KEY).map_err(failure)?;
     let catalog =
         super::catalog::head(watermark.as_ref().map(|r| &r.value).unwrap_or(&Value::Null))
@@ -1959,7 +1967,7 @@ pub fn extents<R: Runtime>(runtime: &R, _service: &Service, _started: Instant) -
     let earliest_log_at = earliest_log_ts.map(rfc3339);
     let latest_log_at = latest_log_ts.map(rfc3339);
     let rows = earliest_ts.is_some().then_some(total_rows);
-    Ok(json!({
+    let payload = json!({
         "configured": true,
         "earliest": earliest,
         "latest": latest,
@@ -1968,7 +1976,20 @@ pub fn extents<R: Runtime>(runtime: &R, _service: &Service, _started: Instant) -
         "total_rows": rows,
         "total_rows_partial": false,
         "catalog_generation": catalog.generation,
-    }))
+    });
+    if cache_ops_remaining(runtime) > 2 {
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let surrogate = crate::admin::status_surrogate(&service.service_id);
+            let _ = runtime.core_cache_put(
+                &cache_key,
+                &[surrogate.as_str()],
+                crate::admin::STATUS_CACHE_TTL,
+                bytes,
+                Vec::new(),
+            );
+        }
+    }
+    Ok(payload)
 }
 
 const QUARANTINE_PAGE: u32 = 1000;
@@ -3154,5 +3175,65 @@ mod tests {
         let third = files(&rt, &reset_svc, &query, Instant::now()).expect("reset ops list");
         assert_eq!(third["files"].as_array().unwrap().len(), 1);
         assert_eq!(rt.list_prefixes.borrow().len(), 2);
+    }
+
+    #[test]
+    fn extents_caches_behind_status_surrogate_and_skips_errors() {
+        let svc = test_service();
+        let rt = MockRt::new(1_700_003_600);
+        rt.kv.borrow_mut().insert(
+            super::super::WATERMARK_KEY.into(),
+            (
+                1,
+                json!({
+                    "catalog": {
+                        "version": super::super::catalog::VERSION,
+                        "generation": 7,
+                        "recent": [{"cursor": "svc1:7", "generation": 7}],
+                        "statistics": {
+                            "1700000000": {
+                                "earliest": 1_700_000_000,
+                                "latest": 1_700_000_120,
+                                "rows": 42
+                            }
+                        }
+                    }
+                }),
+            ),
+        );
+
+        let first = extents(&rt, &svc, Instant::now()).expect("first extents");
+        assert_eq!(first["total_rows"], 42);
+        assert_eq!(first["catalog_generation"], 7);
+        assert_eq!(rt.kv_gets.borrow().len(), 1);
+        assert_eq!(rt.cache_puts.get(), 1);
+
+        let cache_key = crate::admin::status_cache_key("log-extents", &svc.service_id);
+        let surrogate = crate::admin::status_surrogate(&svc.service_id);
+        assert_eq!(
+            rt.cache_tags.borrow().get(&cache_key),
+            Some(&vec![surrogate])
+        );
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&cache_key).copied(),
+            Some(crate::admin::STATUS_CACHE_TTL)
+        );
+
+        let second = extents(&rt, &svc, Instant::now()).expect("cached extents");
+        assert_eq!(second, first);
+        assert_eq!(rt.kv_gets.borrow().len(), 1);
+
+        rt.cache.borrow_mut().remove(&cache_key);
+        let third = extents(&rt, &svc, Instant::now()).expect("refreshed extents");
+        assert_eq!(third, first);
+        assert_eq!(rt.kv_gets.borrow().len(), 2);
+
+        let err_rt = MockRt::new(1_700_003_600);
+        err_rt.kv.borrow_mut().insert(
+            super::super::WATERMARK_KEY.into(),
+            (1, json!({"catalog": {"version": 999}})),
+        );
+        assert!(extents(&err_rt, &svc, Instant::now()).is_err());
+        assert_eq!(err_rt.cache_puts.get(), 0);
     }
 }

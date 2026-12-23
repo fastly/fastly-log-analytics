@@ -1946,6 +1946,67 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             return Ok(response);
         };
 
+        let requested = request
+            .query_param("service_id")
+            .or_else(|| request.header("x-service-id").map(str::to_owned));
+        let assemble = |shared: &Value| -> Response {
+            let header_badge = if matches!(user.role, Role::Analyst | Role::AnalystNoPii) {
+                let (body, _) = self.cached_header_badge();
+                let badge: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                Some(json!({
+                    "request": badge["request"],
+                    "rum": badge["rum"],
+                }))
+            } else {
+                None
+            };
+            json_response(json!({
+                "runtime_mode": "cloud",
+                "user": user_json(&user),
+                "services": shared["services"],
+                "active_service_id": shared["active_service_id"],
+                "active_log_field_ids": shared["active_log_field_ids"],
+                "log_fields_catalog": shared["log_fields_catalog"],
+                "views": shared["views"],
+                "header_badge": header_badge,
+                "build_sha": env!("FLA_BUILD_SHA"),
+                "ngwaf_configured": shared["ngwaf_configured"],
+                "fastly_bots_available": true,
+                "settings": {
+                    "needs_login": false,
+                    "is_remote_analyst": matches!(user.role, Role::Analyst | Role::AnalystNoPii),
+                    "analyst_name": if matches!(user.role, Role::Analyst | Role::AnalystNoPii) { Some(&user.display_name) } else { None },
+                    "mask_ips": user.role == Role::AnalystNoPii,
+                    "initializing": false
+                },
+                "debug_state": {
+                    "debug_responses_enabled": true,
+                    "query_debug_visibility": settings.query_debug_visibility,
+                    "api_call_debug_visibility": settings.api_call_debug_visibility
+                },
+                "capabilities": capability_json(CLOUD_CAPABILITIES)
+            }))
+        };
+        let installed_sid = crate::admin::installed_service_id(self.runtime);
+        let cache_target = installed_sid
+            .as_deref()
+            .filter(|sid| requested.is_none() || requested.as_deref() == Some(*sid))
+            .map(|sid| {
+                (
+                    sid,
+                    crate::admin::bootstrap_cache_key(sid, user.role.variant()),
+                )
+            });
+        if let Some((_, cache_key)) = &cache_target {
+            if cache_ops_remaining(self.runtime) > 2 {
+                if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(cache_key) {
+                    if let Ok(shared) = serde_json::from_slice::<Value>(&body) {
+                        return Ok(assemble(&shared));
+                    }
+                }
+            }
+        }
+
         let mut base_headers = request.headers.clone();
         base_headers.insert("content-type".into(), "application/json".into());
         let service_request = Request {
@@ -1979,9 +2040,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 object.insert("cmcd_enabled".into(), json!(cmcd_enabled));
             }
         }
-        let requested = request
-            .query_param("service_id")
-            .or_else(|| request.header("x-service-id").map(str::to_owned));
         let active = services
             .iter()
             .find(|service| requested.as_deref() == service["service_id"].as_str())
@@ -2026,16 +2084,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             })
             .transpose()?
             .unwrap_or_default();
-        let header_badge = if matches!(user.role, Role::Analyst | Role::AnalystNoPii) {
-            let (body, _) = self.cached_header_badge();
-            let badge: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            Some(json!({
-                "request": badge["request"],
-                "rum": badge["rum"],
-            }))
-        } else {
-            None
-        };
 
         let ngwaf_configured = active
             .and_then(|service| {
@@ -2046,32 +2094,42 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             })
             .unwrap_or(false);
 
-        Ok(json_response(json!({
-            "runtime_mode": "cloud",
-            "user": user_json(&user),
+        let shared = json!({
             "services": services,
             "active_service_id": active_id,
             "active_log_field_ids": active_fields,
             "log_fields_catalog": catalog,
             "views": views,
-            "header_badge": header_badge,
-            "build_sha": env!("FLA_BUILD_SHA"),
             "ngwaf_configured": ngwaf_configured,
-            "fastly_bots_available": true,
-            "settings": {
-                "needs_login": false,
-                "is_remote_analyst": matches!(user.role, Role::Analyst | Role::AnalystNoPii),
-                "analyst_name": if matches!(user.role, Role::Analyst | Role::AnalystNoPii) { Some(&user.display_name) } else { None },
-                "mask_ips": user.role == Role::AnalystNoPii,
-                "initializing": false
-            },
-            "debug_state": {
-                "debug_responses_enabled": true,
-                "query_debug_visibility": settings.query_debug_visibility,
-                "api_call_debug_visibility": settings.api_call_debug_visibility
-            },
-            "capabilities": capability_json(CLOUD_CAPABILITIES)
-        })))
+        });
+        if let Some((sid, cache_key)) = cache_target {
+            if cache_ops_remaining(self.runtime) > 2 {
+                if let Ok(bytes) = serde_json::to_vec(&shared) {
+                    let boot_tag = crate::admin::bootstrap_surrogate(sid);
+                    let install_tag = kv_core_cache_purge_tag("admin:install");
+                    let svc_tag = kv_core_cache_purge_tag(&format!("svc:{sid}"));
+                    let views_tag = kv_core_cache_purge_tag(&format!("views:{sid}"));
+                    let mut tags = vec![boot_tag.as_str()];
+                    if let Some(tag) = install_tag.as_deref() {
+                        tags.push(tag);
+                    }
+                    if let Some(tag) = svc_tag.as_deref() {
+                        tags.push(tag);
+                    }
+                    if let Some(tag) = views_tag.as_deref() {
+                        tags.push(tag);
+                    }
+                    let _ = self.runtime.core_cache_put(
+                        &cache_key,
+                        &tags,
+                        crate::admin::BOOTSTRAP_CACHE_TTL,
+                        bytes,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        Ok(assemble(&shared))
     }
 
     fn auth_route(
@@ -3891,7 +3949,7 @@ mod tests {
             );
             if expect_miss {
                 first_gets = gets.len();
-                assert_eq!(platform.cache_puts.get(), 1);
+                assert_eq!(platform.cache_puts.get(), 3);
                 for key in [
                     crate::ingest::WATERMARK_KEY,
                     "cron:state",
@@ -3907,8 +3965,23 @@ mod tests {
                 );
                 let cached_json: Value = serde_json::from_slice(cached_body).unwrap();
                 assert_eq!(cached_json["configured"], true);
+                let extents_key = crate::admin::status_cache_key("log-extents", "fixtureService");
+                assert_eq!(
+                    cache.get(&extents_key).unwrap().1,
+                    vec![crate::admin::status_surrogate("fixtureService")]
+                );
+                let boot_key = crate::admin::bootstrap_cache_key("fixtureService", role.variant());
+                assert_eq!(
+                    cache.get(&boot_key).unwrap().1,
+                    vec![
+                        crate::admin::bootstrap_surrogate("fixtureService"),
+                        "fla-kv-admin:install".to_owned(),
+                        "fla-kv-svc:fixtureService".to_owned(),
+                        "fla-kv-views:fixtureService".to_owned(),
+                    ]
+                );
             } else {
-                assert_eq!(platform.cache_puts.get(), 0);
+                assert_eq!(platform.cache_puts.get(), 1);
                 for key in [
                     crate::ingest::WATERMARK_KEY,
                     "cron:state",
@@ -3923,6 +3996,213 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bootstrap_caches_per_role_and_isolates_user_fields() {
+        struct CacheRt {
+            inner: Platform,
+            cache: RefCell<BTreeMap<String, (CoreCacheEntry, Vec<String>)>>,
+            get_keys: RefCell<Vec<String>>,
+            cache_puts: std::cell::Cell<u32>,
+        }
+        impl crate::setup::SetupStores for CacheRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CacheRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.inner)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(&self.inner)
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.inner.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.get_keys.borrow_mut().push(key.into());
+                Runtime::admin_get(&self.inner, key)
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                let mut cache = self.cache.borrow_mut();
+                let existing = cache.get(key).map(|(entry, _)| entry.clone());
+                let tags = surrogate_keys.iter().map(|k| k.to_string()).collect();
+                cache.insert(key.into(), (update(existing), tags));
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self.cache.borrow().get(key).map(|(entry, _)| entry.clone()))
+            }
+        }
+
+        let inner = platform(true);
+        seed_bootstrap_service(&inner);
+        seed_bootstrap_views(&inner);
+        let rt = CacheRt {
+            inner,
+            cache: RefCell::new(BTreeMap::new()),
+            get_keys: RefCell::new(Vec::new()),
+            cache_puts: std::cell::Cell::new(0),
+        };
+
+        let (state_a, cookie_a) = signed_bootstrap_state(Role::Admin);
+        let shell_a = Shell::new(&rt, &state_a, &[]);
+        let res_a = shell_a.handle(&bootstrap_request(
+            "/api/bootstrap",
+            Some(&format!("fla_session={cookie_a}")),
+        ));
+        assert_eq!(res_a.status, 200);
+        assert_eq!(rt.cache_puts.get(), 1);
+        let body_a: Value = serde_json::from_slice(&res_a.body).unwrap();
+        assert_eq!(body_a["user"]["display_name"], "Bootstrap User");
+        let admin_key = crate::admin::bootstrap_cache_key("fixtureService", Role::Admin.variant());
+        {
+            let cache = rt.cache.borrow();
+            let ((bytes, _), tags) = cache.get(&admin_key).unwrap();
+            let cached: Value = serde_json::from_slice(bytes).unwrap();
+            assert!(cached.get("user").is_none());
+            assert!(cached.get("debug_state").is_none());
+            assert!(cached.get("settings").is_none());
+            assert_eq!(
+                tags,
+                &vec![
+                    crate::admin::bootstrap_surrogate("fixtureService"),
+                    "fla-kv-admin:install".to_owned(),
+                    "fla-kv-svc:fixtureService".to_owned(),
+                    "fla-kv-views:fixtureService".to_owned(),
+                ]
+            );
+        }
+
+        rt.get_keys.borrow_mut().clear();
+        rt.cache_puts.set(0);
+        let user_b = User {
+            id: "other-admin".into(),
+            display_name: "Second Admin".into(),
+            role: Role::Admin,
+            credentials: vec![crate::auth::Credential {
+                id: "cred-b".into(),
+                public_key: vec![2],
+                sign_count: 0,
+                revoked: false,
+            }],
+            revoked: false,
+            created_by: "setup".into(),
+            created_at: 2,
+            last_login_at: None,
+        };
+        let state_b = MemoryStore::default();
+        state_b
+            .compare_and_swap(
+                None,
+                &crate::auth::AuthState {
+                    users: BTreeMap::from([(user_b.id.clone(), user_b.clone())]),
+                    usage_logging: crate::auth::settings::UsageLogging {
+                        query_debug_visibility: "enabled".into(),
+                        api_call_debug_visibility: "admins".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("seed second admin");
+        let cookie_b = compute_common::crypto::seal_json(
+            b"ssssssssssssssssssssssssssssssssssssssssssssssss",
+            &json!({
+                "sub": user_b.id,
+                "role": Role::Admin,
+                "policy_version": 0,
+                "exp": 100 + crate::auth::SESSION_TTL,
+                "iat": 100,
+                "jti": "bootstrap-test-b"
+            }),
+        )
+        .expect("second session cookie");
+        let shell_b = Shell::new(&rt, &state_b, &[]);
+        let res_b = shell_b.handle(&bootstrap_request(
+            "/api/bootstrap",
+            Some(&format!("fla_session={cookie_b}")),
+        ));
+        assert_eq!(res_b.status, 200);
+        assert_eq!(rt.cache_puts.get(), 0);
+        assert!(rt
+            .get_keys
+            .borrow()
+            .iter()
+            .all(|k| k != "views:fixtureService"));
+        assert!(
+            rt.get_keys
+                .borrow()
+                .iter()
+                .filter(|k| *k == "svc:fixtureService")
+                .count()
+                <= 1
+        );
+        let body_b: Value = serde_json::from_slice(&res_b.body).unwrap();
+        assert_eq!(body_b["user"]["id"], "other-admin");
+        assert_eq!(body_b["user"]["display_name"], "Second Admin");
+        assert_eq!(body_b["debug_state"]["query_debug_visibility"], "enabled");
+        assert_eq!(body_b["active_service_id"], "fixtureService");
+
+        rt.cache_puts.set(0);
+        let res_unknown = shell_b.handle(&bootstrap_request(
+            "/api/bootstrap?service_id=unknownService",
+            Some(&format!("fla_session={cookie_b}")),
+        ));
+        assert_eq!(res_unknown.status, 200);
+        assert_eq!(rt.cache_puts.get(), 0);
+        assert!(rt
+            .cache
+            .borrow()
+            .keys()
+            .all(|k| !k.contains("unknownService")));
+
+        rt.cache_puts.set(0);
+        let (state_c, cookie_c) = signed_bootstrap_state(Role::Analyst);
+        let shell_c = Shell::new(&rt, &state_c, &[]);
+        let res_c = shell_c.handle(&bootstrap_request(
+            "/api/bootstrap",
+            Some(&format!("fla_session={cookie_c}")),
+        ));
+        assert_eq!(res_c.status, 200);
+        let body_c: Value = serde_json::from_slice(&res_c.body).unwrap();
+        assert!(body_c["services"][0].get("fastly_token_ref").is_none());
+        let analyst_key =
+            crate::admin::bootstrap_cache_key("fixtureService", Role::Analyst.variant());
+        assert!(rt.cache.borrow().contains_key(&analyst_key));
     }
 
     #[test]
