@@ -261,8 +261,8 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
     for column in (
         "latency_min_us Nullable(Float64)",
         "latency_max_us Nullable(Float64)",
-        "latency_sk_v Array(Float64)",
-        "latency_sk_w Array(UInt32)",
+        "latency_sk_v Array(Float64) CODEC(ZSTD(1))",
+        "latency_sk_w Array(UInt32) CODEC(ZSTD(1))",
         "semantic_version UInt8 DEFAULT 1",
     ):
         assert f"\n    {column},\n" in dimensions

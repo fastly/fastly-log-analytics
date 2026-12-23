@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS network_minute_dimensions
     service_id LowCardinality(String),
     bucket_start DateTime('UTC'),
     dimension LowCardinality(String),
-    value String,
+    value String CODEC(ZSTD(1)),
     c_speed LowCardinality(String),
     requests UInt64,
     errors UInt64,

@@ -610,15 +610,21 @@ fn convert_shard<R: Runtime>(
     // `window_room` counts two PUTs per window; a RUM window writes data files plus one summary,
     // and a CMCD-bearing request window adds a third PUT for `cmcd_summary`.
     let mut rum_window_rows: BTreeMap<i64, u64> = BTreeMap::new();
+    let mut cmcd_windows: std::collections::BTreeSet<(usize, i64)> =
+        std::collections::BTreeSet::new();
     let mut total_puts: usize = 0;
-    for (&(_, start), batches) in &by_window {
+    for (&(table, start), batches) in &by_window {
         if rum {
             let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
             *rum_window_rows.entry(start).or_default() += rows;
             total_puts += 1;
         } else {
             let refs: Vec<&RecordBatch> = batches.iter().collect();
-            total_puts += 2 + usize::from(cmcd_summary::batches_have_cmcd(&refs));
+            let has_cmcd = cmcd_summary::batches_have_cmcd(&refs);
+            if has_cmcd {
+                cmcd_windows.insert((table, start));
+            }
+            total_puts += 2 + usize::from(has_cmcd);
         }
     }
     if rum {
@@ -645,8 +651,7 @@ fn convert_shard<R: Runtime>(
         let end = start + shard.window_s;
         let key = super::processed_key(&tables[table], start, end, &token, rows);
         let summary = (!rum).then(|| summary::summary_key(&summaries, start, end, &token, rows));
-        let refs: Vec<&RecordBatch> = batches.iter().collect();
-        let cmcd = (!rum && cmcd_summary::batches_have_cmcd(&refs))
+        let cmcd = (!rum && cmcd_windows.contains(&(table, start)))
             .then(|| cmcd_summary::cmcd_summary_key(&cmcd_summaries, start, end, &token, rows));
         keys.insert((table, start), (key, summary, cmcd, rows));
     }

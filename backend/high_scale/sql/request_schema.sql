@@ -2,9 +2,9 @@ CREATE TABLE IF NOT EXISTS request_facts
 (
     service_id LowCardinality(String),
     event_id UUID,
-    event_timestamp DateTime64(3, 'UTC'),
-    ingest_timestamp DateTime64(3, 'UTC'),
-    source_object_key String,
+    event_timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    ingest_timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    source_object_key String CODEC(ZSTD(1)),
     source_object_version String,
     line_ordinal UInt64,
     transform_version LowCardinality(String),
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS request_facts
     publication_state Enum8('pending' = 1, 'visible' = 2),
     country LowCardinality(String),
     client_ip String,
-    url String,
+    url String CODEC(ZSTD(1)),
     custom_fields Map(String, String),
     cmcd Map(String, String),
     capture_v1 UInt32 DEFAULT 0,
@@ -121,9 +121,9 @@ SETTINGS index_granularity = 8192,
 CREATE TABLE IF NOT EXISTS request_aggregates
 (
     service_id LowCardinality(String),
-    bucket_start DateTime('UTC'),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
     dimension LowCardinality(String),
-    value String,
+    value String CODEC(ZSTD(1)),
     request_count UInt64,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
@@ -154,9 +154,9 @@ TTL bucket_start + INTERVAL 30 DAY;
 CREATE TABLE IF NOT EXISTS request_aggregates_1h
 (
     service_id LowCardinality(String),
-    bucket_start DateTime('UTC'),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
     dimension LowCardinality(String),
-    value String,
+    value String CODEC(ZSTD(1)),
     request_count UInt64,
     batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000'),
     PROJECTION proj_hour_totals
@@ -203,11 +203,11 @@ GROUP BY
 CREATE TABLE IF NOT EXISTS request_insight_hourly_v2
 (
     service_id LowCardinality(String),
-    bucket_start DateTime('UTC'),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
     shape LowCardinality(String),
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
-    url String,
+    url String CODEC(ZSTD(1)),
     country LowCardinality(String),
     cf_status LowCardinality(String),
     cf_cache LowCardinality(String),
