@@ -1577,9 +1577,13 @@ describe("queryRollup", () => {
     expect(wholeFetches).toBe(HOURS.length);
   });
 
-  it("lowers effective wholeBelowBytes to 256 KiB when planning > 8 unbundled summary files without explicit wholeBelowBytes", async () => {
+  it("lowers effective wholeBelowBytes to 512 KiB only when > 8 unbundled (non-hour/day bundle) summary files are planned", async () => {
     const rollupMod = await import("./rollup-query");
-    const { clearRollupQueryCache } = rollupMod as { clearRollupQueryCache: () => void };
+    const { clearRollupQueryCache, writeWhenIdle, flushIdleWrites } = rollupMod as {
+      clearRollupQueryCache: () => void;
+      writeWhenIdle: (write: () => Promise<void>) => void;
+      flushIdleWrites: () => Promise<void>;
+    };
     const { LAYOUT_B, withSummaryLayout } = await import("./summary-layout-fixture");
     clearRollupQueryCache();
 
@@ -1594,40 +1598,47 @@ describe("queryRollup", () => {
       rest.slice(mid * 3),
     ];
     const mediumBuf = await withSummaryLayout(
-      WINDOWS.map((f) => BUFFERS[f.key]),
-      compactLayout,
-    );
-    expect(mediumBuf.byteLength).toBeGreaterThan(64 * 1024);
-    expect(mediumBuf.byteLength).toBeLessThan(256 * 1024);
-
-    const largeBuf = await withSummaryLayout(
       Array.from({ length: 4 }, () => WINDOWS.map((f) => BUFFERS[f.key])).flat(),
       compactLayout,
     );
-    expect(largeBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(mediumBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(mediumBuf.byteLength).toBeLessThan(512 * 1024);
+
+    const largeBuf = await withSummaryLayout(
+      Array.from({ length: 14 }, () => WINDOWS.map((f) => BUFFERS[f.key])).flat(),
+      compactLayout,
+    );
+    expect(largeBuf.byteLength).toBeGreaterThan(512 * 1024);
     expect(largeBuf.byteLength).toBeLessThan(1024 * 1024);
 
     const rows = WINDOWS[0].rows ?? 1;
-    const makeSeries = (count: number, buf: ArrayBuffer, prefix: string) => {
+    const makeSeries = (count: number, buf: ArrayBuffer, prefix: string, bundleKind?: "hour") => {
+      const stepMs = bundleKind === "hour" ? HOUR : 900_000;
+      const stepSec = stepMs / 1000;
       const rawList: ManifestFile[] = Array.from({ length: count }, (_, i) => {
-        const sSec = FIXTURE_START + i * 900;
-        const eSec = FIXTURE_START + (i + 1) * 900;
+        const sSec = FIXTURE_START + i * stepSec;
+        const eSec = FIXTURE_START + (i + 1) * stepSec;
+        const rawHour = bundleKind === "hour" ? String(8 + i).padStart(2, "0") : "08";
         return {
           ...RAW[0],
-          key: `processed/request/year=2027/month=01/day=15/hour=08/window=${sSec}-${eSec}-${prefix}${i}-n${rows}.parquet`,
-          start: new Date(T0 + i * 900_000).toISOString(),
-          end: new Date(T0 + (i + 1) * 900_000).toISOString(),
+          key: `processed/request/year=2027/month=01/day=15/hour=${rawHour}/window=${sSec}-${eSec}-${prefix}${i}-n${rows}.parquet`,
+          start: new Date(T0 + i * stepMs).toISOString(),
+          end: new Date(T0 + (i + 1) * stepMs).toISOString(),
           rows,
         };
       });
       const sumList: ManifestFile[] = Array.from({ length: count }, (_, i) => {
-        const sSec = FIXTURE_START + i * 900;
-        const eSec = FIXTURE_START + (i + 1) * 900;
+        const sSec = FIXTURE_START + i * stepSec;
+        const eSec = FIXTURE_START + (i + 1) * stepSec;
+        const key = bundleKind === "hour"
+          ? `processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=${String(8 + i).padStart(2, "0")}-c1-n${rows}-h${String(i).padStart(16, "0")}.parquet`
+          : `processed/summary/request/year=2027/month=01/day=15/hour=08/summary=${sSec}-${eSec}-${prefix}${i}-n${rows}.parquet`;
         return {
           ...WINDOWS[0],
-          key: `processed/summary/request/year=2027/month=01/day=15/hour=08/summary=${sSec}-${eSec}-${prefix}${i}-n${rows}.parquet`,
-          start: new Date(T0 + i * 900_000).toISOString(),
-          end: new Date(T0 + (i + 1) * 900_000).toISOString(),
+          key,
+          ...(bundleKind === "hour" ? { kind: "hour" as const, sources: 1 } : {}),
+          start: new Date(T0 + i * stepMs).toISOString(),
+          end: new Date(T0 + (i + 1) * stepMs).toISOString(),
           size: buf.byteLength,
           rows,
         };
@@ -1654,6 +1665,25 @@ describe("queryRollup", () => {
     expect(s9.ranges.length).toBeGreaterThan(0);
     expect(s9.log.files).toEqual([]);
 
+    // 9 hour_bundle files (> 8) are bundled and must NOT trigger the unbundled 512 KiB cliff.
+    clearRollupQueryCache();
+    const hourBundles9 = makeSeries(9, largeBuf, "p0hb", "hour");
+    const sh9 = projectingSource(fixtureSource([], hourBundles9.buffers), hourBundles9.buffers);
+    sh9.cacheScope = "many-hour-bundles-9:svc-1";
+    await queryRollup(sh9, {
+      fromMs: T0,
+      toMs: T0 + 9 * HOUR,
+      spec,
+      manifest: {
+        raw: { files: [], complete: true },
+        summaries: { files: hourBundles9.sumList, complete: true },
+        summaryFirst: true,
+      },
+    });
+    expect(sh9.log.files).toHaveLength(9);
+    expect(sh9.ranges).toEqual([]);
+
+    // 9 unbundled files between 256 KiB and 512 KiB stay whole (1 GET each).
     clearRollupQueryCache();
     const med9 = makeSeries(9, mediumBuf, "p0m");
     const sm9 = projectingSource(fixtureSource([], med9.buffers), med9.buffers);
@@ -1684,6 +1714,18 @@ describe("queryRollup", () => {
     });
     expect(s8.log.files).toHaveLength(8);
     expect(s8.ranges).toEqual([]);
+
+    // Overflow beyond the idle write queue flushes instead of silently dropping writes.
+    clearRollupQueryCache();
+    let executed = 0;
+    for (let i = 0; i < 8200; i++) {
+      writeWhenIdle(async () => {
+        executed += 1;
+      });
+    }
+    await flushIdleWrites();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(executed).toBe(8200);
   }, 60_000);
 
   it("prunes bridging day compacts via row_group_spans and prevents double-counting without whole-file reads", async () => {

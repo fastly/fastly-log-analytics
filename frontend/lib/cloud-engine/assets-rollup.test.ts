@@ -362,6 +362,39 @@ describe("assetsFromRollup", () => {
     })).toBe(true);
   });
 
+  it("skips redundant assets-v3:strict-src retry when all slices carry !capture:bounded_v1", async () => {
+    const rollupQuery = await import("./dashboard/rollup-query");
+    const spy = vi.spyOn(rollupQuery, "queryRollup");
+    try {
+      const net = FIXTURES.origin;
+      const allWindows = net.files("window");
+      const buffers = { ...net.buffers };
+      const boundedWindows = await Promise.all(allWindows.map(async (file, idx) => {
+        // Leave one slice missing ins_source/ttl so missingRanges is non-empty, while carrying !capture:bounded_v1.
+        buffers[file.key] = await withSummaryLayout(await editSummaryRows(
+          buffers[file.key],
+          (rows) => [
+            ...rows.filter((row) => !(idx === 0 && row.bundle === "dim_totals" && row.value === "ins_source" && row.field === "ttl")),
+            { ...rows[0], bundle: "dim_totals", field: "!capture:bounded_v1", value: "ins_source", requests: BigInt(0), truncated: false },
+          ],
+        ));
+        return { ...file, size: buffers[file.key].byteLength };
+      }));
+      const boundedSource = fixtureSource(
+        [fixturePage(net.files("raw"))],
+        buffers,
+        { json: [], files: [] },
+        [fixturePage(boundedWindows)],
+      );
+      const served = await assetsFromRollup("/api/assets/aggregates", body(), boundedSource);
+      expect(served).not.toBeNull();
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][1].acceptPartId).toBe("assets-v3");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("answers uniform pre-capture summaries without raw scans when active_log_field_ids is omitted", async () => {
     const dash = FIXTURES.dashboard;
     const summaryOnlyDashboardSource = fixtureSource(

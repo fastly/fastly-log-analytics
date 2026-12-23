@@ -378,7 +378,7 @@ it("projects the origin timing needed for performance scatter", async () => {
   });
   const decoded = await decodeRollup(buf, 300_000, PERFORMANCE_SUMMARY_SPEC);
   expect(decoded?.present?.has("sample/ottfb_us")).toBe(true);
-  expect(NETWORK_SUMMARY_SPEC.wholeBelowBytes).toBe(64 * 1024);
+  expect(NETWORK_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
   expect([...(NETWORK_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(
     ["asn", "city", "country", "metro", "pop", "proto"],
   );

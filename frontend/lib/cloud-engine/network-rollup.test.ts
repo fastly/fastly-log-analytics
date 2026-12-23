@@ -505,6 +505,22 @@ describe("networkFromRollup", () => {
     expect(s.log.files.filter(key => key !== day.key).sort()).toEqual(HOURS.map(hour => hour.key).sort());
   });
 
+  it("fetches a full manifest in standaloneShielding when prefetched is summaryFirst", async () => {
+    const win = WINDOWS[0];
+    const s = source([win], { [win.key]: routes(win) });
+    const summaryFirstManifest = { raw: fixturePage([]), summaries: fixturePage([win]), summaryFirst: true };
+    const served = await networkFromRollup(
+      "/api/network-health",
+      { ...shielding, end_time: win.end },
+      s,
+      undefined,
+      undefined,
+      { rollupManifest: summaryFirstManifest },
+    );
+    expect(served).toMatchObject({ shielding_analysis: { rows: [{ requests: 3 }] } });
+    expect(s.log.json.some((u) => u.startsWith("/api/files"))).toBe(true);
+  });
+
   it("does not trust old shielding proofs that predate the stricter join", async () => {
     const win = WINDOWS[0];
     const legacy = await editSummaryRows(routes(win), rows => rows.map(row =>
@@ -544,7 +560,7 @@ describe("networkFromRollup", () => {
     const buffers: Record<string, ArrayBuffer> = {};
     const span = await Promise.all(WINDOWS.slice(0, 2).map(async win => {
       const buf = await withSummaryLayout(await editSummaryRows(routes(win), rows => [
-        ...rows, { bundle: "origin", field: "overall", overhead_hist: randomBytes(256 * 1024) },
+        ...rows, { bundle: "origin", field: "overall", overhead_hist: randomBytes(544 * 1024) },
       ]));
       buffers[win.key] = buf;
       return { ...win, size: buf.byteLength };
@@ -1164,6 +1180,8 @@ describe("networkFromRollup", () => {
     // While pop_health replanned cleanly from the raw files for that hour via POP_HEALTH_RESIDUAL.
     expect(bundle!.pop_health.length).toBeGreaterThan(0);
     expect(bundle!.pop_health.reduce((sum, r) => sum + r.requests, 0)).toBeGreaterThan(10);
+    // Reusing NETWORK_SUMMARY_SPEC keeps the decoded summary warm instead of fetching hourFile twice.
+    expect(s.log.files.filter((k) => k === hourFile.key)).toHaveLength(1);
   });
 
   it("uses SHIELDING_PREFLIGHT_SUMMARY_SPEC and SHIELDING_PREFLIGHT_RESIDUAL for standalone shielding preflight", async () => {
