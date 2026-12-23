@@ -883,6 +883,7 @@ def test_deploy_and_delete_remote_frontend_variants():
         {"name": "test-domain.global.ssl.fastly.net"},
         {"name": "gce_vm_origin"},
         {"id": "snippet1"},
+        {"id": "snippet2"},
         {"number": 1, "active": True},
     ]
     calls: list[tuple] = []
@@ -902,9 +903,9 @@ def test_deploy_and_delete_remote_frontend_variants():
         "domain_name": "test-domain.global.ssl.fastly.net",
         "origin_host": "1.2.3.4",
     }
-    assert len(calls) == 6
+    assert len(calls) == 7
 
-    responses_ssl = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {"active": True}]
+    responses_ssl = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]
     calls_ssl: list[tuple] = []
 
     def _record_ssl_call(method, path, body=None, **kw):
@@ -992,11 +993,16 @@ def test_deploy_and_delete_remote_frontend_variants():
             "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
             "Attach Security Snippet",
         ),
-        (5, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
+        (
+            5,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Performance Snippet",
+        ),
+        (6, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
     ],
 )
 def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
-    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {"active": True}]
+    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]
     state = {"i": 0}
 
     def fake_fastly(method, path, body=None, *, token, **kwargs):
@@ -1013,6 +1019,152 @@ def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
             )
     assert f"Fastly API error during {expected_step}:" in str(exc_info.value)
     assert client_err in str(exc_info.value)
+
+
+@pytest.mark.skipif(not FALCO_INSTALLED, reason="falco not installed")
+def test_self_provisioned_vcl_streaming_miss_and_compression_with_falco() -> None:
+    from backend.core.fastly.client import load_vcl
+    from backend.provision.fastly_api import _REMOTE_FRONTEND_FETCH_SNIPPET
+
+    preamble = """
+backend F_fos_origin { .host = "us-east-1.object.fastlystorage.app"; .port = "443"; }
+table fos_credentials {
+  "access_key": "AKIA_CDN",
+  "secret_key": "SECRET_CDN",
+  "bucket": "cdn-bucket",
+  "region": "us-east-1",
+}
+table cdn_auth {
+  "secret_key": "valid-cdn-secret-key",
+}
+"""
+    cdn_test = r"""
+// @scope: recv
+sub test_cdn_recv_disables_segmented_caching_for_json_and_listings {
+  testing.inject_variable("client.ip", "198.51.100.10");
+  set req.method = "GET";
+  set req.http.x-fastly-key = "valid-cdn-secret-key";
+
+  set req.url = "/processed/request/a.parquet";
+  testing.call_subroutine("vcl_recv");
+  assert.true(req.enable_segmented_caching);
+
+  set req.http.x-fastly-key = "valid-cdn-secret-key";
+  set req.url = "/meta/status.json";
+  testing.call_subroutine("vcl_recv");
+  assert.false(req.enable_segmented_caching);
+
+  set req.http.x-fastly-key = "valid-cdn-secret-key";
+  set req.url = "/?list-type=2&prefix=raw%2F";
+  testing.call_subroutine("vcl_recv");
+  assert.false(req.enable_segmented_caching);
+}
+
+// @scope: fetch
+sub test_cdn_fetch_streams_binary_and_compresses_json_safely {
+  set req.url = "/processed/request/a.parquet";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/vnd.apache.parquet";
+  set beresp.do_esi = false;
+  set beresp.gzip = false;
+  set beresp.brotli = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.do_stream);
+  assert.false(beresp.gzip);
+
+  set beresp.status = 206;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.do_stream);
+  assert.false(beresp.gzip);
+
+  set beresp.status = 200;
+  set beresp.do_esi = true;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.do_stream);
+  set beresp.do_esi = false;
+
+  set req.url = "/meta/status.json";
+  set beresp.http.Content-Type = "application/json";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.gzip);
+  assert.false(beresp.do_stream);
+  assert.equal(beresp.http.Vary, "Accept-Encoding");
+
+  set beresp.http.Content-Encoding = "gzip";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.true(beresp.do_stream);
+  unset beresp.http.Content-Encoding;
+
+  set req.url = "/meta/missing.json";
+  set beresp.status = 404;
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.false(beresp.do_stream);
+}
+"""
+    cdn_res = _run_raw_falco_test(preamble + "\n" + load_vcl(rate_limiting=True), cdn_test)
+    assert cdn_res.returncode == 0, f"load_vcl falco test failed:\n{cdn_res.stdout}\n{cdn_res.stderr}"
+
+    remote_main = (
+        'backend F_origin { .host = "origin.example.com"; .port = "443"; }\n'
+        "sub vcl_fetch {\n#FASTLY fetch\n"
+        f"{_REMOTE_FRONTEND_FETCH_SNIPPET}\n"
+        "  return(deliver);\n}\n"
+    )
+    remote_test = r"""
+// @scope: fetch
+sub test_remote_frontend_fetch_streams_and_compresses {
+  set req.url = "/app";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "text/html; charset=utf-8";
+  set beresp.do_esi = false;
+  set beresp.gzip = false;
+  set beresp.brotli = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.gzip);
+  assert.false(beresp.do_stream);
+  assert.equal(beresp.http.Vary, "Accept-Encoding");
+
+  set req.url = "/api/stream";
+  set beresp.http.Content-Type = "text/event-stream";
+  set beresp.gzip = true;
+  set beresp.brotli = true;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.do_stream);
+  assert.false(beresp.gzip);
+  assert.false(beresp.brotli);
+
+  set req.url = "/data.parquet";
+  set beresp.http.Content-Type = "application/octet-stream";
+  set beresp.status = 206;
+  set beresp.gzip = false;
+  set beresp.brotli = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.do_stream);
+  assert.false(beresp.gzip);
+
+  set beresp.status = 502;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.do_stream);
+  assert.false(beresp.gzip);
+}
+"""
+    remote_res = _run_raw_falco_test(remote_main, remote_test)
+    assert remote_res.returncode == 0, f"remote frontend falco test failed:\n{remote_res.stdout}\n{remote_res.stderr}"
 
 
 import os  # noqa: E402

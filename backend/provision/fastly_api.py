@@ -1100,6 +1100,32 @@ unset resp.http.Server;
 unset resp.http.X-Powered-By;
 """
 
+_REMOTE_FRONTEND_FETCH_SNIPPET_NAME = "fla_remote_frontend_stream_and_compress"
+_REMOTE_FRONTEND_FETCH_SNIPPET = """\
+if (beresp.http.Content-Type ~ "^(?i)text/event-stream") {
+  set beresp.do_stream = true;
+  set beresp.gzip = false;
+  set beresp.brotli = false;
+} else if (beresp.status == 200 || beresp.status == 206) {
+  if (
+    !beresp.http.Content-Encoding &&
+    req.url.ext !~ "(?i)^(parquet|gz|zst|br|bf|zip|wasm|woff2?|png|jpe?g|gif|webp|avif|ico|mp4|m4s|ts|cmfv)$" &&
+    beresp.http.Content-Type ~ "^(?i)(text/(html|css|plain|javascript|xml|csv|tab-separated-values)|application/(json|javascript|x-javascript|xml)|image/svg\\+xml)(;|$)"
+  ) {
+    set beresp.gzip = true;
+    if (beresp.http.Vary) {
+      if (beresp.http.Vary !~ "(?i)\\bAccept-Encoding\\b") {
+        set beresp.http.Vary = beresp.http.Vary ", Accept-Encoding";
+      }
+    } else {
+      set beresp.http.Vary = "Accept-Encoding";
+    }
+  } else if (!beresp.do_esi && !beresp.gzip && !beresp.brotli) {
+    set beresp.do_stream = true;
+  }
+}
+"""
+
 
 def probe_origin_tls(address: str, cert_host: str, *, port: int = 443, timeout: float = 5.0) -> tuple[bool, str]:
     """Whether ``address:port`` completes a TLS handshake with a certificate valid for ``cert_host``."""
@@ -1197,6 +1223,19 @@ def deploy_remote_frontend(
             "content": _REMOTE_FRONTEND_DELIVER_SNIPPET,
         },
         step="Attach Security Snippet",
+    )
+    _fastly_api_request(
+        "POST",
+        f"/service/{service_id}/version/{version}/snippet",
+        token=token,
+        json_data={
+            "name": _REMOTE_FRONTEND_FETCH_SNIPPET_NAME,
+            "type": "fetch",
+            "dynamic": 0,
+            "priority": 100,
+            "content": _REMOTE_FRONTEND_FETCH_SNIPPET,
+        },
+        step="Attach Performance Snippet",
     )
     _fastly_api_request(
         "PUT", f"/service/{service_id}/version/{version}/activate", token=token, step="Activate Version"

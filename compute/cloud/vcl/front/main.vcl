@@ -295,6 +295,9 @@ sub vcl_recv {
     } else {
       set req.enable_segmented_caching = false;
     }
+    if (req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$") {
+      set req.enable_segmented_caching = false;
+    }
     if (fastly.ff.visits_this_service > 1) {
       set req.max_stale_while_revalidate = 0s;
     }
@@ -444,6 +447,15 @@ sub vcl_fetch {
       }
     }
     if (
+      (beresp.status == 200 || beresp.status == 206) &&
+      (req.restarts > 0 || req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$") &&
+      !beresp.http.Content-Encoding &&
+      req.url.ext !~ "(?i)^(parquet|gz|zst|br|bf|zip|wasm|png|jpe?g|gif|webp|avif|mp4|m4s|ts|cmfv)$" &&
+      beresp.http.Content-Type ~ "^(?i)(application/(json|xml)|text/(xml|plain|csv|tab-separated-values))(;|$)"
+    ) {
+      set beresp.gzip = true;
+    }
+    if (
       (beresp.status != 200 && beresp.status != 206) || beresp.http.Set-Cookie ||
       (beresp.http.Cache-Control ~ "(?i)(private|no-store)" && req.http.x-fla-api-file != "1") ||
       req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" ||
@@ -453,6 +465,11 @@ sub vcl_fetch {
       return(pass);
     }
     unset beresp.http.Vary;
+    if (beresp.gzip) {
+      set beresp.http.Vary = "Accept-Encoding";
+    } else if (!beresp.do_esi && !beresp.brotli) {
+      set beresp.do_stream = true;
+    }
     set beresp.cacheable = true;
     declare local var.sid STRING;
     set var.sid = req.http.x-fla-fos-service;
@@ -532,6 +549,7 @@ sub vcl_fetch {
     set beresp.stale_if_error = 3600s;
     set beresp.http.Vary = "Accept-Encoding";
     set beresp.http.Surrogate-Key = "fla-html";
+    call fla_stream_or_compress;
     return(deliver);
   }
   if (
@@ -549,6 +567,7 @@ sub vcl_fetch {
     set beresp.ttl = 31536000s;
     set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
     set beresp.http.Surrogate-Key = "fla-static";
+    call fla_stream_or_compress;
     return(deliver);
   }
   # DuckDB's worker and wasm live under the npm package version, so their bytes never change.
@@ -558,6 +577,7 @@ sub vcl_fetch {
     set beresp.ttl = 31536000s;
     set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
     set beresp.http.Surrogate-Key = "fla-static";
+    call fla_stream_or_compress;
     return(deliver);
   }
   if ((req.url.path ~ "^/(duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") && beresp.status == 200) {
@@ -566,6 +586,7 @@ sub vcl_fetch {
     set beresp.ttl = 86400s;
     set beresp.http.Cache-Control = "public, max-age=86400, must-revalidate";
     set beresp.http.Surrogate-Key = "fla-static";
+    call fla_stream_or_compress;
     return(deliver);
   }
   if (req.url.path ~ "^/_next/static/" || req.url.path ~ "^/(duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") {
@@ -583,6 +604,7 @@ sub vcl_fetch {
     set beresp.stale_if_error = 3600s;
     set beresp.http.Cache-Control = "public, max-age=60, stale-while-revalidate=300";
     set beresp.http.Surrogate-Key = "fla-html";
+    call fla_stream_or_compress;
     return(deliver);
   }
   # Compute marks every shared static-export file (RSC .txt, icons, the 404 page) public.
@@ -595,6 +617,7 @@ sub vcl_fetch {
     if (!beresp.http.Surrogate-Key) {
       set beresp.http.Surrogate-Key = "fla-html";
     }
+    call fla_stream_or_compress;
     return(deliver);
   }
 #FASTLY fetch
@@ -825,6 +848,31 @@ sub vcl_error {
 
 sub vcl_log {
 #FASTLY log
+}
+
+// @scope: fetch
+// Compress uncompressed compressible assets when segmented caching is off; otherwise stream 200/206 misses.
+// Streaming Miss is disabled by Fastly when on-the-fly compression or ESI is active.
+sub fla_stream_or_compress {
+  if (beresp.status == 200 || beresp.status == 206) {
+    if (
+      req.http.x-fla-gzip == "1" &&
+      !beresp.http.Content-Encoding &&
+      req.url.ext !~ "(?i)^(parquet|gz|zst|br|bf|zip|wasm|woff2?|png|jpe?g|gif|webp|avif|ico|mp4|m4s|ts|cmfv)$" &&
+      beresp.http.Content-Type ~ "^(?i)(text/(html|css|plain|javascript|xml|csv|tab-separated-values)|application/(javascript|x-javascript|xml)|image/svg\+xml)(;|$)"
+    ) {
+      set beresp.gzip = true;
+      if (beresp.http.Vary) {
+        if (beresp.http.Vary !~ "(?i)\bAccept-Encoding\b") {
+          set beresp.http.Vary = beresp.http.Vary ", Accept-Encoding";
+        }
+      } else {
+        set beresp.http.Vary = "Accept-Encoding";
+      }
+    } else if (!beresp.do_esi && !beresp.gzip && !beresp.brotli) {
+      set beresp.do_stream = true;
+    }
+  }
 }
 
 // @scope: miss, pass

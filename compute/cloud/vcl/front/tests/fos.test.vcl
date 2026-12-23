@@ -761,3 +761,92 @@ sub api_file_rejects_a_key_longer_than_1024_bytes() {
   testing.call_subroutine("vcl_recv");
   assert.error(626);
 }
+
+// @scope: recv
+sub fos_disables_segmented_caching_for_json_and_root_listing {
+  testing.inject_variable("req.is_ssl", true);
+  set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/meta/cron-runs/tick-1.json";
+  testing.call_subroutine("vcl_recv");
+  assert.false(req.enable_segmented_caching);
+  assert.state(lookup);
+
+  set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/?list-type=2";
+  testing.call_subroutine("vcl_recv");
+  assert.false(req.enable_segmented_caching);
+  assert.state(pass);
+}
+
+// @scope: fetch
+sub fos_streams_binary_and_range_and_compresses_json_and_listing {
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+
+  // Binary parquet 200 and 206 Range stream without compression
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/request/a.parquet";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/vnd.apache.parquet";
+  set beresp.do_esi = false;
+  set beresp.gzip = false;
+  set beresp.brotli = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.do_stream);
+  assert.false(beresp.gzip);
+
+  set beresp.status = 206;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.do_stream);
+  assert.false(beresp.gzip);
+
+  // ESI disables streaming miss
+  set beresp.status = 200;
+  set beresp.do_esi = true;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.do_stream);
+  assert.false(beresp.gzip);
+
+  // Uncompressed FOS JSON compresses without streaming miss and preserves Vary: Accept-Encoding
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/meta/cron-runs/tick-1.json";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/json";
+  set beresp.do_esi = false;
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.gzip);
+  assert.false(beresp.do_stream);
+  assert.equal(beresp.http.Vary, "Accept-Encoding");
+
+  // Already-encoded FOS JSON streams instead of re-compressing
+  set beresp.http.Content-Encoding = "gzip";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.true(beresp.do_stream);
+  unset beresp.http.Content-Encoding;
+
+  // Root S3 listing XML compresses dynamically even though uncached (pass)
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/?list-type=2";
+  set beresp.http.Content-Type = "application/xml";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.gzip);
+  assert.false(beresp.do_stream);
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+
+  // 404/500 neither stream nor compress
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/meta/missing.json";
+  set beresp.status = 404;
+  set beresp.http.Content-Type = "application/json";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.false(beresp.do_stream);
+}

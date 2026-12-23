@@ -333,6 +333,10 @@
         # Enable segmented caching for potentially large log or parquet files
         set req.enable_segmented_caching = true;
         set segmented_caching.block_size = 20971520; # 20 MB, the maximum
+        # Compression is incompatible with Segmented Caching; disable it for small metadata JSON and listings.
+        if (req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/?$" || req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)=") {
+          set req.enable_segmented_caching = false;
+        }
       
         set req.url = querystring.filter_except(
           req.url,
@@ -416,6 +420,29 @@
         if (req.restarts > 0) {
           set beresp.http.Fastly-Restarts = req.restarts;
         }
+        # Compress uncompressed compressible responses when segmented caching is off; otherwise stream 200/206 misses.
+        # Fastly disables Streaming Miss when on-the-fly compression or ESI is active.
+        if (beresp.status == 200 || beresp.status == 206) {
+          if (
+            (req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/?$" || req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)=") &&
+            !beresp.http.Content-Encoding &&
+            beresp.http.Content-Type !~ "^(?i)text/event-stream" &&
+            req.url !~ "stream" &&
+            req.url.ext !~ "(?i)^(parquet|gz|zst|br|bf|zip|wasm|woff2?|png|jpe?g|gif|webp|avif|ico|mp4|m4s|ts|cmfv)$" &&
+            beresp.http.Content-Type ~ "^(?i)(text/(html|css|plain|javascript|xml|csv|tab-separated-values)|application/(json|javascript|x-javascript|xml)|image/svg\+xml)(;|$)"
+          ) {
+            set beresp.gzip = true;
+            if (beresp.http.Vary) {
+              if (beresp.http.Vary !~ "(?i)\bAccept-Encoding\b") {
+                set beresp.http.Vary = beresp.http.Vary ", Accept-Encoding";
+              }
+            } else {
+              set beresp.http.Vary = "Accept-Encoding";
+            }
+          } else if (!beresp.do_esi && !beresp.gzip && !beresp.brotli) {
+            set beresp.do_stream = true;
+          }
+        }
         # If the response is setting a cookie, make sure it is not cached
         if (beresp.http.Set-Cookie) {
           return(pass);
@@ -426,7 +453,7 @@
           return(pass);
         }
         # If no TTL has been provided in the response headers, set a default
-        if (!beresp.http.Expires && !beresp.http.Surrogate-Control ~ "max-age" && !beresp.http.Cache-Control ~ "(?:s-maxage|max-age)") {
+        if (!beresp.http.Expires && beresp.http.Surrogate-Control !~ "max-age" && beresp.http.Cache-Control !~ "(?:s-maxage|max-age)") {
           set beresp.ttl = 3600s;
           # Apply a longer default TTL for images processed using Image Optimizer
           if (req.http.X-Fastly-Imageopto-Api) {

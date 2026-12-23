@@ -1460,6 +1460,7 @@ def test_deploy_and_delete_remote_frontend_flows():
         {"name": domain_name},
         {"name": "gce_vm_origin"},
         {"id": "snippet1"},
+        {"id": "snippet2"},
         {"number": 1, "active": True},
     ]
     calls: list[tuple] = []
@@ -1476,7 +1477,7 @@ def test_deploy_and_delete_remote_frontend_flows():
             token="fake-token",
         )
     assert res == {"service_id": "service123", "version": 1, "domain_name": domain_name, "origin_host": origin_host}
-    assert len(calls) == 6 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
+    assert len(calls) == 7 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
 
     resp_ssl = [
         {"id": "service123"},
@@ -1484,6 +1485,7 @@ def test_deploy_and_delete_remote_frontend_flows():
         {"name": domain_name},
         {"name": "gce_vm_origin"},
         {"id": "snippet1"},
+        {"id": "snippet2"},
         {"active": True},
     ]
     calls_ssl: list[tuple] = []
@@ -1559,11 +1561,16 @@ def test_deploy_and_delete_remote_frontend_flows():
             "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
             "Attach Security Snippet",
         ),
-        (5, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
+        (
+            5,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Performance Snippet",
+        ),
+        (6, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
     ],
 )
 def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
-    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {"active": True}]
+    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]
     state = {"i": 0}
 
     def fake_fastly(method, path, body=None, *, token, **kwargs):

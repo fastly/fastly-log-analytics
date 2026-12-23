@@ -680,7 +680,7 @@ def test_deploy_remote_frontend_defaults_opaque_domain_retries_409_and_strips_he
     assert _DNS_LABEL_RE.match(label) and label.startswith("fla-")
     assert len(set(domain_attempts)) == 3
 
-    assert len(snippet_payloads) == 1
+    assert len(snippet_payloads) == 2
     assert snippet_payloads[0]["type"] == "deliver"
     content = str(snippet_payloads[0]["content"])
     for hdr in (
@@ -694,6 +694,10 @@ def test_deploy_remote_frontend_defaults_opaque_domain_retries_409_and_strips_he
         "resp.http.X-Powered-By",
     ):
         assert f"unset {hdr};" in content
+    assert snippet_payloads[1]["type"] == "fetch"
+    fetch_content = str(snippet_payloads[1]["content"])
+    assert "set beresp.do_stream = true;" in fetch_content
+    assert "set beresp.gzip = true;" in fetch_content
 
 
 def test_rotate_fos_credentials_uses_opaque_key_description():

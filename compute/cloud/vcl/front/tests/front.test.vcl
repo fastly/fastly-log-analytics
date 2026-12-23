@@ -1236,3 +1236,58 @@ sub static_asset_non_200_responses_are_not_cached {
   assert.false(beresp.cacheable);
   assert.state(pass);
 }
+
+
+// @scope: fetch
+sub static_and_html_stream_or_compress_safely {
+  // Uncompressed HTML compresses when client supports gzip (and does not set do_stream)
+  set req.url = "/sign-in";
+  set req.http.x-fla-gzip = "1";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "text/html; charset=utf-8";
+  set beresp.do_esi = false;
+  set beresp.gzip = false;
+  set beresp.brotli = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.gzip);
+  assert.false(beresp.do_stream);
+  assert.equal(beresp.http.Vary, "Accept-Encoding");
+
+  // Pre-compressed HTML streams instead of re-compressing
+  set beresp.http.Content-Encoding = "br";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.true(beresp.do_stream);
+  unset beresp.http.Content-Encoding;
+
+  // Binary WASM streams without compression
+  set req.url = "/duckdb/1.33.1/duckdb-eh.wasm";
+  set beresp.http.Content-Type = "application/wasm";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.true(beresp.do_stream);
+
+  // ESI disables streaming miss
+  set beresp.do_esi = true;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.do_stream);
+  set beresp.do_esi = false;
+
+  // Public cached 404 static export neither streams nor compresses
+  set req.url = "/no-such-page";
+  set beresp.status = 404;
+  set beresp.http.Content-Type = "text/html";
+  set beresp.http.Cache-Control = "public, max-age=60";
+  set beresp.gzip = false;
+  set beresp.do_stream = false;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.gzip);
+  assert.false(beresp.do_stream);
+  assert.true(beresp.cacheable);
+}
