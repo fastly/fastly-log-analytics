@@ -1995,4 +1995,98 @@ describe("queryRollup", () => {
     expect(rollupGroup(mixedMerged, "ins_lat", "server_region")).toBeNull();
     expect(mixedMerged.present?.has("ins_lat/pop")).toBe(true);
   });
+
+  it("checks acceptPart before reading residual raw files and reuses base merged cache when all summaries pass", async () => {
+    const H0 = Date.UTC(2026, 11, 20, 14, 0, 0);
+    const H1 = H0 + HOUR;
+    const H2 = H1 + HOUR;
+    const sumBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["dims", "dim_totals"] },
+        { name: "bucket", type: "INT64", data: [BigInt(H0), null] },
+        { name: "field", type: "STRING", data: ["proto", "proto"] },
+        { name: "value", type: "STRING", data: ["HTTP/2", "dims"] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(10)] },
+      ],
+    });
+    const rawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 4 }, (_, i) => new Date(H1 + i * 1000)) },
+        { name: "proto", type: "STRING", data: Array(4).fill("HTTP/2") },
+        { name: "status", type: "INT32", data: Array(4).fill(200) },
+      ],
+    });
+    const h0File: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=14-c1-n10-h1.parquet",
+      start: new Date(H0).toISOString(),
+      end: new Date(H1).toISOString(),
+      size: sumBuf.byteLength,
+      rows: 10,
+      etag: `"h-14"`,
+      kind: "hour",
+      sources: 1,
+    };
+    const r1File: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=20/hour=15/part-0.parquet",
+      start: new Date(H1).toISOString(),
+      end: new Date(H2).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 4,
+      etag: `"r-15"`,
+    };
+    const manifest = {
+      raw: { files: [r1File], complete: true },
+      summaries: { files: [h0File], complete: true },
+      summaryFirst: true,
+    };
+    const bufs: Record<string, ArrayBuffer> = { [h0File.key]: sumBuf, [r1File.key]: rawBuf };
+    const fetched: string[] = [];
+    const src = {
+      cacheScope: `accept-part-residual-${Math.random().toString(36).slice(2)}`,
+      async fetchJson() {
+        throw new Error("should not list manifests");
+      },
+      async fetchFile(key: string) {
+        fetched.push(key);
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    // Rejecting via acceptPart must never read the residual raw file.
+    const rejected = await queryRollup(src, {
+      fromMs: H0,
+      toMs: H2,
+      residual: INSIGHTS_RESIDUAL,
+      manifest,
+      acceptPart: () => false,
+      acceptPartId: "reject-all",
+    });
+    expect(rejected).toBeNull();
+    expect(fetched).toEqual([h0File.key]);
+
+    // First unfiltered call reads the residual once; a follow-up acceptPart that accepts all
+    // summaries must hit baseMergedKey with zero extra residual reads.
+    fetched.length = 0;
+    const initial = await queryRollup(src, {
+      fromMs: H0,
+      toMs: H2,
+      residual: INSIGHTS_RESIDUAL,
+      manifest,
+    });
+    expect(initial?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(14);
+    expect(fetched).toEqual([r1File.key]);
+
+    fetched.length = 0;
+    const accepted = await queryRollup(src, {
+      fromMs: H0,
+      toMs: H2,
+      residual: INSIGHTS_RESIDUAL,
+      manifest,
+      acceptPart: () => true,
+      acceptPartId: "accept-all",
+    });
+    expect(accepted?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(14);
+    expect(fetched).toEqual([]);
+  });
 });

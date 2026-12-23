@@ -5387,6 +5387,94 @@ fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
 }
 
 #[test]
+fn closed_hour_switches_from_multipart_linear_partial_even_with_few_remaining_windows() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 24));
+    let head = hour.linear_partial(20);
+    let part = part_key(&head, 1);
+    hour.rt.objects.borrow_mut().insert(head.clone(), vec![0]);
+    hour.rt.objects.borrow_mut().insert(part, vec![0]);
+    let (step, _) = hour.pass(32, &BTreeMap::new());
+    assert!(matches!(step, Step::Pending));
+    assert!(!hour.rt.fetched.borrow().contains(&head));
+    assert!(hour
+        .rt
+        .partials()
+        .iter()
+        .any(|k| k.contains("partial=sub-L0-")));
+}
+
+#[test]
+fn open_hour_stops_growing_multipart_linear_partial() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 24));
+    let head = hour.linear_partial(12);
+    let part = part_key(&head, 1);
+    hour.rt.objects.borrow_mut().insert(head.clone(), vec![0]);
+    hour.rt.objects.borrow_mut().insert(part.clone(), vec![0]);
+    let service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    hour.rt.remaining.set(32);
+    hour.rt.vcpu.set(0);
+    hour.rt.fetched.borrow_mut().clear();
+    let store = Store {
+        runtime: &hour.rt,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: std::time::Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx = Ctx {
+        store: &store,
+        cdn_key: "cdn",
+        reserve: hour.rt.reserve.get(),
+        windows: "processed/summary/request/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_004_000,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: crate::ingest::catalog::Head::default(),
+        catalog_day_cache: HashMap::new(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let mut state = State::default();
+    let step = ctx
+        .build_with_sizes::<Acc>(
+            Job {
+                sources: hour.sources.clone(),
+                partials: vec![head.clone(), part],
+                final_key: None,
+                folder: TREE_FOLDER.into(),
+                start: TreeHour::START,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            Some(Open {
+                state: &mut state,
+                covered: 0,
+                settled: TreeHour::START + 24 * 60,
+                cached_partials: true,
+            }),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    assert!(matches!(step, Step::Done));
+    assert!(!hour.rt.fetched.borrow().contains(&head));
+}
+
+#[test]
 fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited() {
     use crate::{
         admin::{FosRequest, FosResponse, Record, Service},

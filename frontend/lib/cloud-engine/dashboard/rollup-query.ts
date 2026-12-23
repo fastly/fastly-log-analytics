@@ -2665,12 +2665,20 @@ async function runRollup(
           .map(([k, ivs]) => `${k}@${ivs.map((iv) => `${iv.startMs}-${iv.endMs}`).join("+")}`)
           .join(";")
       : "";
-    const mergedKey = JSON.stringify([
-      source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", acceptPartId ?? "",
+    const baseMergedKey = JSON.stringify([
+      source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "",
       plan.dataFromMs, plan.dataThroughMs,
       plan.files.map((use) => summaryFileIdentity(use.file)),
       (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
     ]);
+    const mergedKey = acceptPartId
+      ? JSON.stringify([
+          source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", acceptPartId,
+          plan.dataFromMs, plan.dataThroughMs,
+          plan.files.map((use) => summaryFileIdentity(use.file)),
+          (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
+        ])
+      : baseMergedKey;
     const cachedMerged = mergedResults.get(mergedKey);
     if (cachedMerged) {
       mergedResults.delete(mergedKey);
@@ -2708,21 +2716,19 @@ async function runRollup(
     const rejectedInPass: string[] = [];
     const summaryFirstRejected: string[] = [];
     const execute = async (): Promise<RollupResult | null> => {
-      const residualPromise =
+      const readResidualSafe = () =>
         residual && plan.residual?.length
           ? readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive, plan.residualWindows).then(
               (value) => ({ ok: true as const, value }),
               (error: unknown) => ({ ok: false as const, error }),
             )
           : Promise.resolve({ ok: true as const, value: null });
-      const [settledParts, settledResidual] = await Promise.all([
-        Promise.allSettled(
-          plan.files.map((use) =>
-            decodeCached(source, use.file, effectiveSpec, sharedSignal, callRollupEpoch),
-          ),
+      const residualPromise = acceptPart ? null : readResidualSafe();
+      const settledParts = await Promise.allSettled(
+        plan.files.map((use) =>
+          decodeCached(source, use.file, effectiveSpec, sharedSignal, callRollupEpoch),
         ),
-        residualPromise,
-      ]);
+      );
       assertSharedActive();
       const plannedKeys = new Set(plan.files.map((use) => use.file.key));
       for (const entry of settledParts) {
@@ -2746,11 +2752,7 @@ async function runRollup(
         shouldReplan = true;
         return null;
       }
-      if (!settledResidual.ok) {
-        throw settledResidual.error;
-      }
       const decodedParts = settledParts.map((entry) => (entry as PromiseFulfilledResult<Rollup | null>).value);
-      const residualPart = settledResidual.value;
       assertSharedActive();
       if (decodedParts.some((part) => part === null)) {
         if (manifest?.summaryFirst) {
@@ -2775,7 +2777,20 @@ async function runRollup(
           shouldReplan = true;
           return null;
         }
+        const cachedBase = mergedResults.get(baseMergedKey);
+        if (cachedBase) {
+          mergedResults.delete(baseMergedKey);
+          mergedResults.set(baseMergedKey, cachedBase);
+          mergedResults.set(mergedKey, cachedBase);
+          return cachedBase;
+        }
       }
+      const settledResidual = await (residualPromise ?? readResidualSafe());
+      if (!settledResidual.ok) {
+        throw settledResidual.error;
+      }
+      const residualPart = settledResidual.value;
+      assertSharedActive();
       const parts = [...(decodedParts as Rollup[]), ...(residualPart ? [residualPart] : [])];
       const spans = [
         ...plan.files.map((use) => (use.covers.length ? use.covers : [use.file])),
@@ -2810,7 +2825,8 @@ async function runRollup(
         missingRanges,
       };
       if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
-        mergedResults.set(mergedKey, result);
+        mergedResults.set(baseMergedKey, result);
+        if (mergedKey !== baseMergedKey) mergedResults.set(mergedKey, result);
         while (mergedResults.size > MERGED_LIMIT) {
           mergedResults.delete(mergedResults.keys().next().value!);
         }

@@ -5142,4 +5142,108 @@ describe("P2-5 summary-backed Insights detectors", () => {
     expect(fetchedFiles).toContain(r1.file.key);
     expect(fetchedFiles).not.toContain(r0.file.key);
   });
+
+  it("does not re-list already-fetched uncovered raw intervals during certification recovery", async () => {
+    const H0 = Date.UTC(2026, 11, 20, 14, 0, 0);
+    const H1 = H0 + 3_600_000;
+    const H2 = H1 + 3_600_000;
+    const H3 = H2 + 3_600_000;
+    const makeHour = (startMs: number, hourStr: string, reqs: number, certified: boolean) => {
+      const fields = ["proto", "proto", ...(certified ? ["!sampling:unsampled_v2"] : [])];
+      const buf = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: fields.map((_, i) => (i === 0 ? "dims" : "dim_totals")) },
+          { name: "bucket", type: "INT64", data: fields.map((_, i) => (i === 0 ? BigInt(startMs) : null)) },
+          { name: "field", type: "STRING", data: fields },
+          { name: "value", type: "STRING", data: ["HTTP/2", "dims", ...(certified ? ["ins_source"] : [])] },
+          { name: "truncated", type: "BOOLEAN", data: fields.map(() => false) },
+          { name: "requests", type: "INT64", data: [BigInt(reqs), BigInt(reqs), ...(certified ? [BigInt(0)] : [])] },
+        ],
+      });
+      const file = {
+        key: `processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=${hourStr}-c1-n${reqs}-h1.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: reqs,
+        etag: `"hc-${hourStr}"`,
+        kind: "hour" as const,
+        sources: 1,
+      };
+      return { file, buf };
+    };
+    const makeRaw = (startMs: number, hourStr: string, count: number) => {
+      const buf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: count }, (_, i) => new Date(startMs + i * 1000)) },
+          { name: "proto", type: "STRING", data: Array(count).fill("HTTP/2") },
+          { name: "status", type: "INT32", data: Array(count).fill(200) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: Array(count).fill(sourceMarker(["timestamp", "proto", "status"])) },
+        ],
+      });
+      const file = {
+        key: `processed/request/year=2026/month=12/day=20/hour=${hourStr}/part-0.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: count,
+        etag: `"rc-${hourStr}"`,
+      };
+      return { file, buf };
+    };
+
+    // Baseline is [H0, H3): H0 is certified, H1 is uncertified, and H2 is uncovered (no hour_bundle).
+    const b0 = makeHour(H0, "14", 10, true);
+    const b1 = makeHour(H1, "15", 20, false);
+    const w0 = makeHour(H3, "17", 15, true);
+    const r1 = makeRaw(H1, "15", 6);
+    const r2 = makeRaw(H2, "16", 8);
+    const rawListings: string[] = [];
+    const bufs: Record<string, ArrayBuffer> = {
+      [b0.file.key]: b0.buf,
+      [b1.file.key]: b1.buf,
+      [w0.file.key]: w0.buf,
+      [r1.file.key]: r1.buf,
+      [r2.file.key]: r2.buf,
+    };
+    const src = {
+      cacheScope: `insights-no-relist-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const from = parsed.searchParams.get("from") ?? "";
+        const to = parsed.searchParams.get("to") ?? "";
+        const fromMs = Date.parse(from);
+        const toMs = Date.parse(to);
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        if (!isSummary) rawListings.push(`${from}|${to}`);
+        const pool = isSummary ? [b0.file, b1.file, w0.file] : [r1.file, r2.file];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    const res = await insightsFromRollup(
+      withSettings({
+        service_id: "svc-no-relist",
+        window_size_hrs: 1,
+        baseline_hours: 3,
+        clamp_end: new Date(H3 + 3_600_000).toISOString(),
+        earliest_log_at: new Date(H0).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(res).not.toBeNull();
+    // H2 raw range was fetched once during initial discovery and must NOT be re-listed when H1 recovers.
+    const h2Listing = `${new Date(H2).toISOString()}|${new Date(H3).toISOString()}`;
+    expect(rawListings.filter((entry) => entry === h2Listing)).toHaveLength(1);
+    expect(rawListings).toContain(`${new Date(H1).toISOString()}|${new Date(H2).toISOString()}`);
+  });
 });

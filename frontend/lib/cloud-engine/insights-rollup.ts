@@ -689,6 +689,30 @@ async function buildSummaryFirstManifest(
   };
 }
 
+function subtractTimeIntervals(
+  intervals: readonly TimeInterval[],
+  covered: readonly TimeInterval[],
+): TimeInterval[] {
+  const mergedNeeded = mergeTimeIntervals(intervals);
+  const mergedCovered = mergeTimeIntervals(covered);
+  if (!mergedNeeded.length || !mergedCovered.length) return mergedNeeded;
+  const out: TimeInterval[] = [];
+  let ci = 0;
+  for (const iv of mergedNeeded) {
+    let cursor = iv.startMs;
+    while (ci < mergedCovered.length && mergedCovered[ci].endMs <= cursor) ci++;
+    for (let j = ci; j < mergedCovered.length && mergedCovered[j].startMs < iv.endMs; j++) {
+      if (mergedCovered[j].startMs > cursor) {
+        out.push({ startMs: cursor, endMs: mergedCovered[j].startMs });
+      }
+      cursor = Math.max(cursor, mergedCovered[j].endMs);
+      if (cursor >= iv.endMs) break;
+    }
+    if (cursor < iv.endMs) out.push({ startMs: cursor, endMs: iv.endMs });
+  }
+  return out;
+}
+
 async function querySummaryFirstWithRecovery(
   source: Parameters<typeof queryRollup>[0],
   fromMs: number,
@@ -700,11 +724,13 @@ async function querySummaryFirstWithRecovery(
     clipIntervals?: (intervals: readonly TimeInterval[]) => TimeInterval[];
     acceptPart?: (part: Rollup) => boolean;
     acceptPartId?: string;
+    initialFetchedIntervals?: readonly TimeInterval[];
   },
 ): Promise<{ result: RollupResult | null; manifest: PrefetchedRollupManifest }> {
   const excluded = new Set<string>();
   const rawByKey = new Map(manifest.raw.files.map((f) => [f.key, f]));
   const summaryByKey = new Map(manifest.summaries.files.map((f) => [f.key, f]));
+  let fetchedIntervals = mergeTimeIntervals(options?.initialFetchedIntervals ?? []);
   let curManifest = manifest;
 
   for (;;) {
@@ -743,10 +769,14 @@ async function querySummaryFirstWithRecovery(
       const endMs = Math.min(toMs, e);
       if (endMs > startMs) needed.push({ startMs, endMs });
     }
-    const toFetch = options?.clipIntervals ? options.clipIntervals(needed) : needed;
-    const fetchedRaw = await fetchUncoveredRawFiles(source, toFetch, signal);
-    if (!fetchedRaw) return { result: null, manifest: curManifest };
-    for (const f of fetchedRaw) rawByKey.set(f.key, f);
+    const clipped = options?.clipIntervals ? options.clipIntervals(needed) : needed;
+    const toFetch = subtractTimeIntervals(clipped, fetchedIntervals);
+    if (toFetch.length) {
+      const fetchedRaw = await fetchUncoveredRawFiles(source, toFetch, signal);
+      if (!fetchedRaw) return { result: null, manifest: curManifest };
+      for (const f of fetchedRaw) rawByKey.set(f.key, f);
+      fetchedIntervals = mergeTimeIntervals([...fetchedIntervals, ...toFetch]);
+    }
     curManifest = {
       raw: { files: filesOverlapping([...rawByKey.values()], fromMs, toMs), complete: true },
       summaries: { files: remainingSummaries, complete: true },
@@ -1868,9 +1898,11 @@ export async function insightsFromRollup(
       qTo: number,
       qSpec: SummarySpec | null,
       qManifest: PrefetchedRollupManifest,
+      initialFetched: readonly TimeInterval[],
     ): Promise<{ result: RollupResult | null; manifest: PrefetchedRollupManifest }> => {
       const initial = await querySummaryFirstWithRecovery(source, qFrom, qTo, qSpec, qManifest, signal, {
         clipIntervals: clipPreHistory,
+        initialFetchedIntervals: initialFetched,
       });
       if (!initial.result || initial.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE)
         || !initial.result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
@@ -1880,11 +1912,12 @@ export async function insightsFromRollup(
         clipIntervals: clipPreHistory,
         acceptPart: (part) => part.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true,
         acceptPartId: "ins-unsampled-v2",
+        initialFetchedIntervals: initialFetched,
       });
       return certified.result ? certified : initial;
     };
     const [wOutcome, bOutcome] = await Promise.all([
-      queryWithCertification(fromWindow, toEnd, spec, windowManifest),
+      queryWithCertification(fromWindow, toEnd, spec, windowManifest, clipPreHistory(wCoverage.uncovered)),
       persistedBaseline
         ? Promise.resolve({ result: persistedBaseline, manifest: baselineManifest })
         : emptyBaseline
@@ -1903,7 +1936,7 @@ export async function insightsFromRollup(
               } as RollupResult,
               manifest: baselineManifest,
             })
-          : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest),
+          : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest, clipPreHistory(bCoverage.uncovered)),
     ]);
     const wRes = wOutcome.result;
     const computedBaseline = bOutcome.result;

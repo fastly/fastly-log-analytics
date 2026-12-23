@@ -277,21 +277,37 @@ fn linear_partial_bytes(best_key: &str, partial_sizes: &BTreeMap<String, u64>) -
         .sum()
 }
 
+fn has_multipart_partial(best_key: &str, partials: &[String]) -> bool {
+    let Some(stem) = best_key.strip_suffix(".parquet") else {
+        return false;
+    };
+    let part_prefix = format!("{stem}-p");
+    partials.iter().any(|k| k.starts_with(&part_prefix))
+}
+
 fn should_switch_to_tree(
     sources_len: usize,
     covered: usize,
     best_partial_key: Option<&str>,
+    partials: &[String],
     partial_sizes: &BTreeMap<String, u64>,
 ) -> bool {
+    let Some(best_key) = best_partial_key else {
+        return sources_len >= SUB_BUNDLE_MIN;
+    };
+    let uncovered = sources_len.saturating_sub(covered);
+    let partial_bytes = linear_partial_bytes(best_key, partial_sizes);
+    // Avoid repeatedly re-encoding a multi-part linear partial (>= PARTIAL_PART_LIMIT) even when
+    // few windows remain or the hour has fewer than SUB_BUNDLE_MIN windows.
+    if uncovered >= 2
+        && (partial_bytes >= PARTIAL_PART_LIMIT as u64 || has_multipart_partial(best_key, partials))
+    {
+        return true;
+    }
     if sources_len < SUB_BUNDLE_MIN {
         return false;
     }
-    let Some(best_key) = best_partial_key else {
-        return true;
-    };
-    let uncovered = sources_len.saturating_sub(covered);
-    (uncovered > SUB_CHUNK
-        && linear_partial_bytes(best_key, partial_sizes) >= TREE_FOLD_SWITCH_PARTIAL_BYTES)
+    (uncovered > SUB_CHUNK && partial_bytes >= TREE_FOLD_SWITCH_PARTIAL_BYTES)
         || (uncovered >= SUB_BUNDLE_MIN && covered * 2 < sources_len)
 }
 
@@ -884,7 +900,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         // partial is heavily behind, or when it has grown past `TREE_FOLD_SWITCH_PARTIAL_BYTES`.
         if A::supports_tree_fold()
             && matches!(job.unit, Unit::Hour)
-            && should_switch_to_tree(sources.len(), covered, best_partial_key, partial_sizes)
+            && should_switch_to_tree(
+                sources.len(),
+                covered,
+                best_partial_key,
+                &job.partials,
+                partial_sizes,
+            )
         {
             if let Some(final_key) = job.final_key {
                 return self.build_tree::<A>(
@@ -898,6 +920,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &layout,
                 );
             }
+        }
+        // Stop growing a linear open-hour partial once it splits across multiple objects
+        // (>= PARTIAL_PART_LIMIT); readers fall back to window summaries after the last
+        // open_bundle snapshot, and closing the hour switches directly to tree-fold.
+        if A::supports_tree_fold()
+            && job.final_key.is_none()
+            && open.is_some()
+            && best_partial_key.is_some_and(|key| {
+                has_multipart_partial(key, &job.partials)
+                    || linear_partial_bytes(key, partial_sizes) >= PARTIAL_PART_LIMIT as u64
+            })
+        {
+            return Ok(Step::Done);
         }
         // An open hour grows incrementally: the partial and the snapshot both cover the settled
         // prefix, so each turn folds only the windows settled since, and a window still being
