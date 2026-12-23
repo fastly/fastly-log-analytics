@@ -1416,7 +1416,9 @@ sub api_cache_catalog_versioned_hashes_v_param {
   assert.equal(
     req.hash,
     digest.hash_sha256(
-      digest.hash_sha256(digest.hash_sha256("/api/log-fields/catalog") req.http.host) "v:sha1"
+      digest.hash_sha256(
+        digest.hash_sha256(digest.hash_sha256("/api/log-fields/catalog") req.http.host) "v:"
+      ) "sha1"
     )
   );
 }

@@ -463,7 +463,8 @@ sub vcl_hash {
     set req.hash += req.url.path;
     set req.hash += req.http.host;
     if (req.url.qs ~ "(^|&)v=") {
-      set req.hash += "v:" + subfield(req.url.qs, "v", "&");
+      set req.hash += "v:";
+      set req.hash += subfield(req.url.qs, "v", "&");
     }
     call fla_build_hash;
     return(hash);
