@@ -13,6 +13,7 @@ vi.mock("./active-log-fields", async () => {
   return { cloudActiveLogFieldIds: async () => new Set([...every, ...settings.extra].filter((field) => !settings.off.has(field))) };
 });
 import { DuckDBAnalyticalEngine as ParquetEngine, type DuckDBReadContext } from "./dashboard/duckdb";
+import { MissingCloudFileError } from "./dashboard/file-errors";
 import { BOUNDS, Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { clearRollupQueryCache, flushIdleWrites, decodeRollup, deserializeDecodedRollup, emptyAgg, mergeRollups, serializeDecodedRollup, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
@@ -4923,5 +4924,222 @@ describe("P2-5 summary-backed Insights detectors", () => {
     expect(errorSpikes?.placeholder).not.toBe(true);
     expect(errorSpikes?.summary).toContain("Requires at least 1h of baseline history");
     expect(res!.deferred_detectors).not.toContain("error_spikes");
+  });
+
+  it("recovers a missing summary-first baseline hour_bundle by fetching raw only for that hour", async () => {
+    const H0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const H1 = H0 + 3_600_000;
+    const H2 = H1 + 3_600_000;
+    const H3 = H2 + 3_600_000;
+    const makeHour = (startMs: number, hourStr: string, reqs: number, certified = true) => {
+      const fields = ["proto", "proto", ...(certified ? ["!sampling:unsampled_v2"] : [])];
+      const buf = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: fields.map((_, i) => (i === 0 ? "dims" : "dim_totals")) },
+          { name: "bucket", type: "INT64", data: fields.map((_, i) => (i === 0 ? BigInt(startMs) : null)) },
+          { name: "field", type: "STRING", data: fields },
+          { name: "value", type: "STRING", data: ["HTTP/2", "dims", ...(certified ? ["ins_source"] : [])] },
+          { name: "truncated", type: "BOOLEAN", data: fields.map(() => false) },
+          { name: "requests", type: "INT64", data: [BigInt(reqs), BigInt(reqs), ...(certified ? [BigInt(0)] : [])] },
+        ],
+      });
+      const file = {
+        key: `processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=${hourStr}-c1-n${reqs}-h1.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: reqs,
+        etag: `"h-${hourStr}"`,
+        kind: "hour" as const,
+        sources: 1,
+      };
+      return { file, buf };
+    };
+    const makeRaw = (startMs: number, hourStr: string, count: number) => {
+      const buf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: count }, (_, i) => new Date(startMs + i * 1000)) },
+          { name: "proto", type: "STRING", data: Array(count).fill("HTTP/2") },
+          { name: "status", type: "INT32", data: Array(count).fill(200) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: Array(count).fill(sourceMarker(["timestamp", "proto", "status"])) },
+        ],
+      });
+      const file = {
+        key: `processed/request/year=2026/month=12/day=20/hour=${hourStr}/part-0.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: count,
+        etag: `"raw-${hourStr}"`,
+      };
+      return { file, buf };
+    };
+
+    const b0 = makeHour(H0, "10", 10, true);
+    const b1 = makeHour(H1, "11", 20, true);
+    const w0 = makeHour(H2, "12", 5, true);
+    const r0 = makeRaw(H0, "10", 10);
+    const r1 = makeRaw(H1, "11", 7);
+
+    const rawListings: Array<{ from: string; to: string }> = [];
+    const fetchedFiles: string[] = [];
+    const bufs: Record<string, ArrayBuffer> = {
+      [b0.file.key]: b0.buf,
+      [w0.file.key]: w0.buf,
+      [r0.file.key]: r0.buf,
+      [r1.file.key]: r1.buf,
+    };
+    const src = {
+      cacheScope: `insights-recovery-missing-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const from = parsed.searchParams.get("from") ?? "";
+        const to = parsed.searchParams.get("to") ?? "";
+        const fromMs = Date.parse(from);
+        const toMs = Date.parse(to);
+        if (parsed.searchParams.get("view") === "summary") {
+          const all = [b0.file, b1.file, w0.file];
+          return {
+            files: all.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+            complete: true,
+            next_cursor: null,
+          };
+        }
+        rawListings.push({ from, to });
+        const allRaw = [r0.file, r1.file];
+        return {
+          files: allRaw.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetchedFiles.push(key);
+        if (key === b1.file.key) throw new MissingCloudFileError(key);
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    const res = await insightsFromRollup(
+      {
+        service_id: "svc-rec",
+        window_size_hrs: 1,
+        baseline_hours: 2,
+        clamp_end: new Date(H3).toISOString(),
+        enabled_log_fields: ["timestamp", "status", "proto"],
+      },
+      [],
+      src,
+      signal,
+    );
+    expect(res).not.toBeNull();
+    expect(res!.window_total_requests).toBe(5);
+    expect(rawListings).toEqual([{ from: new Date(H1).toISOString(), to: new Date(H2).toISOString() }]);
+    expect(fetchedFiles).toContain(r1.file.key);
+    expect(fetchedFiles).not.toContain(r0.file.key);
+    const recoveredBaseline = await insightsBaselineFromRollup(
+      {
+        service_id: "svc-rec",
+        window_size_hrs: 1,
+        baseline_hours: 2,
+        clamp_end: new Date(H3).toISOString(),
+      },
+      [],
+      src,
+      signal,
+    );
+    // 10 requests from healthy b0 + 7 from raw r1 covering only the missing b1 hour.
+    expect(recoveredBaseline?.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(17);
+  });
+
+  it("replans only the uncertified baseline hour when UNSAMPLED_INSIGHT_COVERAGE is mixed", async () => {
+    const H0 = Date.UTC(2026, 11, 20, 14, 0, 0);
+    const H1 = H0 + 3_600_000;
+    const H2 = H1 + 3_600_000;
+    const makeHour = (startMs: number, hourStr: string, reqs: number, certified: boolean) => {
+      const fields = ["proto", "proto", ...(certified ? ["!sampling:unsampled_v2"] : [])];
+      const buf = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: fields.map((_, i) => (i === 0 ? "dims" : "dim_totals")) },
+          { name: "bucket", type: "INT64", data: fields.map((_, i) => (i === 0 ? BigInt(startMs) : null)) },
+          { name: "field", type: "STRING", data: fields },
+          { name: "value", type: "STRING", data: ["HTTP/2", "dims", ...(certified ? ["ins_source"] : [])] },
+          { name: "truncated", type: "BOOLEAN", data: fields.map(() => false) },
+          { name: "requests", type: "INT64", data: [BigInt(reqs), BigInt(reqs), ...(certified ? [BigInt(0)] : [])] },
+        ],
+      });
+      const file = {
+        key: `processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=${hourStr}-c1-n${reqs}-h1.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: reqs,
+        etag: `"h-${hourStr}"`,
+        kind: "hour" as const,
+        sources: 1,
+      };
+      return { file, buf };
+    };
+    const makeRaw = (startMs: number, hourStr: string, count: number) => {
+      const buf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: count }, (_, i) => new Date(startMs + i * 1000)) },
+          { name: "proto", type: "STRING", data: Array(count).fill("HTTP/2") },
+          { name: "status", type: "INT32", data: Array(count).fill(200) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: Array(count).fill(sourceMarker(["timestamp", "proto", "status"])) },
+        ],
+      });
+      const file = {
+        key: `processed/request/year=2026/month=12/day=20/hour=${hourStr}/part-0.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: count,
+        etag: `"raw-${hourStr}"`,
+      };
+      return { file, buf };
+    };
+
+    const b0 = makeHour(H0, "14", 10, true);
+    const b1 = makeHour(H1, "15", 20, false);
+    const r0 = makeRaw(H0, "14", 10);
+    const r1 = makeRaw(H1, "15", 6);
+    const fetchedFiles: string[] = [];
+    const bufs: Record<string, ArrayBuffer> = {
+      [b0.file.key]: b0.buf,
+      [b1.file.key]: b1.buf,
+      [r0.file.key]: r0.buf,
+      [r1.file.key]: r1.buf,
+    };
+    const src = {
+      cacheScope: `insights-recovery-unsampled-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const pool = parsed.searchParams.get("view") === "summary" ? [b0.file, b1.file] : [r0.file, r1.file];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetchedFiles.push(key);
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    const baseline = await insightsBaselineFromRollup(
+      { service_id: "svc-unsampled", window_size_hrs: 1, baseline_hours: 2, clamp_end: new Date(H2 + 3_600_000).toISOString() },
+      [],
+      src,
+      signal,
+    );
+    expect(baseline).not.toBeNull();
+    expect(baseline!.rollup.present?.has("ins_source/!sampling:unsampled_v2")).toBe(true);
+    expect(baseline!.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(16);
+    expect(fetchedFiles).toContain(r1.file.key);
+    expect(fetchedFiles).not.toContain(r0.file.key);
   });
 });

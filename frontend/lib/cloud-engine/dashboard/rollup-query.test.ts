@@ -1313,6 +1313,7 @@ describe("queryRollup", () => {
   });
 
   it("returns null instead of fabricating zero traffic if a summary-first bundle is missing (404)", async () => {
+    const rejected: string[] = [];
     const s = {
       cacheScope: "summary-first-missing-bundle",
       fetchJson: async () => {
@@ -1331,8 +1332,37 @@ describe("queryRollup", () => {
         raw: { files: [], complete: true },
         summaryFirst: true,
       },
+      onSummaryRejected: (keys) => rejected.push(...keys),
     });
     expect(result).toBeNull();
+    expect(rejected).toEqual([HOURS[0].key]);
+  });
+
+  it("reports non-v3 summary-first bundles via onSummaryRejected", async () => {
+    const rejected: string[] = [];
+    const stale = BUFFERS[RAW[0].key];
+    const s = {
+      cacheScope: "summary-first-bad-bundle",
+      fetchJson: async () => {
+        throw new Error("should not call fetchJson");
+      },
+      fetchFile: async (key: string) => ({
+        bytes: key === HOURS[1].key ? stale : BUFFERS[key],
+        cached: false,
+      }),
+    };
+    const result = await queryRollup(s, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      manifest: {
+        summaries: { files: HOURS, complete: true },
+        raw: { files: [], complete: true },
+        summaryFirst: true,
+      },
+      onSummaryRejected: (keys) => rejected.push(...keys),
+    });
+    expect(result).toBeNull();
+    expect(rejected).toEqual([HOURS[1].key]);
   });
 
   it("collects all simultaneous MissingCloudFileError keys in one pass and replans once", async () => {

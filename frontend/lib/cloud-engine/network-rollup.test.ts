@@ -1202,4 +1202,45 @@ describe("networkFromRollup", () => {
       ),
     ).toBeNull();
   });
+
+  it("replans only the legacy hour missing series5/metro_city or transport in a mixed 2-hour bundle", async () => {
+    const h0Start = Date.parse(HOURS[0].start);
+    const h0End = Date.parse(HOURS[0].end);
+    const h1Start = Date.parse(HOURS[1].start);
+    const h1End = Date.parse(HOURS[1].end);
+    const legacyH0Buf = await editSummaryRows(BUFFERS[HOURS[0].key], (rows) =>
+      rows.filter((row) => {
+        if (row.bundle === "transport") return false;
+        if (row.bundle === "dim_totals" && row.value === "transport") return false;
+        if (row.bundle === "series5" && row.field === "metro_city") return false;
+        if (row.bundle === "dim_totals" && row.value === "series5" && row.field === "metro_city") return false;
+        return true;
+      }),
+    );
+    const h0Raw = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= h0End);
+    const h1Raw = RAW.filter((f) => Date.parse(f.start) >= h1Start && Date.parse(f.end) <= h1End);
+    expect(h0Raw.length).toBeGreaterThan(0);
+    expect(h1Raw.length).toBeGreaterThan(0);
+
+    const s = source(HOURS, { ...BUFFERS, [HOURS[0].key]: legacyH0Buf });
+    const bundle = await networkFromRollup(
+      "/api/network/bundle",
+      {
+        start_time: HOURS[0].start,
+        end_time: HOURS[1].end,
+        bucket_seconds: 300,
+        sections: [...SECTIONS, "cities", "map_buckets", "transport"],
+      },
+      s,
+    ) as {
+      health: { summary: { total_requests: number }; metro_leaderboard: unknown[] };
+      transport: { total_requests: number };
+    } | null;
+
+    expect(bundle).not.toBeNull();
+    expect(bundle!.health.summary.total_requests).toBe(bundle!.transport.total_requests);
+    expect(bundle!.transport.total_requests).toBeGreaterThan(0);
+    for (const f of h0Raw) expect(s.log.files).toContain(f.key);
+    for (const f of h1Raw) expect(s.log.files).not.toContain(f.key);
+  });
 });

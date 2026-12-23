@@ -1669,11 +1669,12 @@ let rollupEpoch = 0;
 export function rollupCacheEpoch(): number {
   return rollupEpoch;
 }
-type SharedRollup = SharedWork<RollupResult | null>;
+type SharedRollup = SharedWork<RollupResult | null> & { rejected?: string[] };
 const decoded = new Map<string, SharedWork<Rollup | null>>();
 const mergedResults = new Map<string, RollupResult>();
 const inflight = new Map<string, SharedRollup>();
 const inflightMerged = new Map<string, Promise<RollupResult | null>>();
+const rejectedByMerged = new WeakMap<Promise<RollupResult | null>, readonly string[]>();
 const activeRollupControllers = new Set<AbortController>();
 
 const IDLE_WRITE_DELAY_MS = 250;
@@ -2535,9 +2536,11 @@ export function queryRollup(
     manifest?: PrefetchedRollupManifest;
     acceptPart?: (part: Rollup) => boolean;
     acceptPartId?: string;
+    /** Receives summary keys that caused a summary-first query to return null. */
+    onSummaryRejected?: (keys: readonly string[]) => void;
   },
 ): Promise<RollupResult | null> {
-  const { signal } = range;
+  const { signal, onSummaryRejected } = range;
   const manifest = range.manifest && {
     ...range.manifest,
     raw: { ...range.manifest.raw, files: range.manifest.raw.files.map((file) => ({ ...file })) },
@@ -2565,6 +2568,8 @@ export function queryRollup(
       settled: false,
       promise: undefined as unknown as Promise<RollupResult | null>,
     };
+    const rejected: string[] = [];
+    created.rejected = rejected;
     created.promise = runRollup(
       source,
       range.fromMs,
@@ -2576,6 +2581,7 @@ export function queryRollup(
       callRollupEpoch,
       range.acceptPart,
       range.acceptPartId,
+      (keys) => rejected.push(...keys),
     ).finally(() => {
       created.settled = true;
       activeRollupControllers.delete(controller);
@@ -2584,7 +2590,15 @@ export function queryRollup(
     inflight.set(key, created);
     shared = created;
   }
-  return joinSharedWork(shared, signal, { abortedSignal: "leave", settleWithoutSignal: true });
+  const resultPromise = joinSharedWork(shared, signal, { abortedSignal: "leave", settleWithoutSignal: true });
+  if (!onSummaryRejected) return resultPromise;
+  const sharedRef = shared;
+  return resultPromise.then((result) => {
+    if (result === null && sharedRef.rejected?.length) {
+      onSummaryRejected(sharedRef.rejected);
+    }
+    return result;
+  });
 }
 
 async function runRollup(
@@ -2598,6 +2612,7 @@ async function runRollup(
   callRollupEpoch: number,
   acceptPart?: (part: Rollup) => boolean,
   acceptPartId?: string,
+  onRejected?: (keys: readonly string[]) => void,
 ): Promise<RollupResult | null> {
   const assertRollupActive = () => {
     signal.throwIfAborted();
@@ -2665,7 +2680,12 @@ async function runRollup(
     const inflightKey = `${callRollupEpoch}|${mergedKey}`;
     const existingMerged = inflightMerged.get(inflightKey);
     if (existingMerged) {
-      return raceAbort(existingMerged);
+      const merged = await raceAbort(existingMerged);
+      if (merged === null) {
+        const rej = rejectedByMerged.get(existingMerged);
+        if (rej?.length) onRejected?.(rej);
+      }
+      return merged;
     }
     const unbundledCount = plan.files.filter(
       (use) => !use.file.key.includes("/day_bundle="),
@@ -2686,6 +2706,7 @@ async function runRollup(
     let shouldReplan = false;
     const missingInPass: string[] = [];
     const rejectedInPass: string[] = [];
+    const summaryFirstRejected: string[] = [];
     const execute = async (): Promise<RollupResult | null> => {
       const residualPromise =
         residual && plan.residual?.length
@@ -2719,6 +2740,7 @@ async function runRollup(
       if (missingInPass.length > 0) {
         if (manifest?.summaryFirst) {
           console.warn(`fla: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
+          summaryFirstRejected.push(...missingInPass);
           return null;
         }
         shouldReplan = true;
@@ -2730,7 +2752,14 @@ async function runRollup(
       const decodedParts = settledParts.map((entry) => (entry as PromiseFulfilledResult<Rollup | null>).value);
       const residualPart = settledResidual.value;
       assertSharedActive();
-      if (decodedParts.some((part) => part === null)) return null;
+      if (decodedParts.some((part) => part === null)) {
+        if (manifest?.summaryFirst) {
+          for (let i = 0; i < decodedParts.length; i++) {
+            if (decodedParts[i] === null) summaryFirstRejected.push(plan.files[i].file.key);
+          }
+        }
+        return null;
+      }
       if (acceptPart) {
         for (let i = 0; i < decodedParts.length; i++) {
           if (!acceptPart(decodedParts[i]!)) {
@@ -2739,7 +2768,10 @@ async function runRollup(
           }
         }
         if (rejectedInPass.length > 0) {
-          if (manifest?.summaryFirst) return null;
+          if (manifest?.summaryFirst) {
+            summaryFirstRejected.push(...rejectedInPass);
+            return null;
+          }
           shouldReplan = true;
           return null;
         }
@@ -2791,6 +2823,7 @@ async function runRollup(
         inflightMerged.delete(inflightKey);
       }
     });
+    rejectedByMerged.set(pending, summaryFirstRejected);
     if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
       inflightMerged.set(inflightKey, pending);
     }
@@ -2804,6 +2837,9 @@ async function runRollup(
         missing.add(key);
       }
       continue;
+    }
+    if (result === null && summaryFirstRejected.length > 0) {
+      onRejected?.(summaryFirstRejected);
     }
     return result;
   }

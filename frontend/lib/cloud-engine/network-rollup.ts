@@ -347,14 +347,51 @@ export function mapFromRollup(result: RollupResult, params: Pick<NetworkQueryPar
   };
 }
 
-function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
+function metroNeedsRawFallback(rollup: RollupResult["rollup"]): boolean {
+  if (rollup.present?.has("series5/metro_city")) return false;
+  if (!rollup.present?.has("series5/city") || rollup.truncated.has("series5/city")) return true;
+  for (const buckets of rollup.series.get("city")?.values() ?? []) {
+    for (const cell of buckets.values()) if (parseMetroCode(cell.label) != null) return true;
+  }
+  return false;
+}
+
+function missingMixedNetworkKeys(
+  result: RollupResult,
+  path: string,
+  params: NetworkQueryParams,
+): string[] {
+  const missing = result.missingRanges;
+  if (!missing?.size) return [];
+  const present = result.rollup.present;
   const sections = params.sections ?? [];
-  if (sections.includes("metro_leaderboard") && !result.rollup.present?.has("series5/metro_city")) {
-    if (!result.rollup.present?.has("series5/city") || result.rollup.truncated.has("series5/city")) return null;
-    for (const buckets of result.rollup.series.get("city")?.values() ?? []) {
-      for (const cell of buckets.values()) if (parseMetroCode(cell.label) != null) return null;
+  const needed = new Set<string>();
+  const addIfMixed = (key: string) => {
+    if (!present?.has(key) && missing.has(key)) needed.add(key);
+  };
+  if (sections.includes("metro_leaderboard") && metroNeedsRawFallback(result.rollup)) {
+    addIfMixed("series5/metro_city");
+  }
+  if (sections.some((section) => MAP_SECTIONS.has(section))) {
+    addIfMixed("series5/city");
+  }
+  if (path === "/api/network/bundle") {
+    if (sections.includes("transport")) {
+      addIfMixed("transport/overall");
+      addIfMixed("transport/proto");
+    }
+    if (sections.includes("quality")) {
+      addIfMixed("quality/overall");
+      addIfMixed("quality/region");
+      addIfMixed("quality/asn");
     }
   }
+  return [...needed].sort();
+}
+
+function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
+  const sections = params.sections ?? [];
+  if (sections.includes("metro_leaderboard") && metroNeedsRawFallback(result.rollup)) return null;
   const wantsMap = sections.some((section) => MAP_SECTIONS.has(section));
   const wantsCore = sections.some((section) => HEALTH_SECTIONS.has(section) && section !== "buckets");
   const wantsShielding = sections.includes("shielding_analysis");
@@ -980,7 +1017,7 @@ export async function networkFromRollup(
   if (shieldingPreflight) {
     return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
   }
-  const [result] = await Promise.all([
+  let [result] = await Promise.all([
     queryRollup(source, {
       fromMs,
       toMs,
@@ -992,6 +1029,20 @@ export async function networkFromRollup(
     loadAsnNames(),
   ]);
   if (!result) return null;
+  const mixedKeys = missingMixedNetworkKeys(result, path, params);
+  if (mixedKeys.length > 0) {
+    const replanned = await queryRollup(source, {
+      fromMs,
+      toMs,
+      signal,
+      spec: effectiveSpec ?? undefined,
+      residual: NETWORK_RESIDUAL,
+      ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
+      acceptPart: (part: RollupResult["rollup"]) => mixedKeys.every((key) => part.present?.has(key) === true),
+      acceptPartId: `net-req:${mixedKeys.join(",")}`,
+    });
+    if (replanned) result = replanned;
+  }
   if (path === "/api/network/bundle") {
     const sections = params.sections!;
     const wantsCoreHealth = sections.some((section) => HEALTH_SECTIONS.has(section));
