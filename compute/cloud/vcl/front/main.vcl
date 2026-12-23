@@ -446,6 +446,16 @@ sub vcl_fetch {
         error 628 "Bad Gateway";
       }
     }
+    set beresp.gzip = false;
+    if (
+      beresp.status == 200 &&
+      (req.restarts > 0 || req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$") &&
+      !beresp.http.Content-Encoding &&
+      req.url.ext !~ "(?i)^(parquet|gz|zst|br|bf|zip|wasm|png|jpe?g|gif|webp|avif|mp4|m4s|ts|cmfv)$" &&
+      beresp.http.Content-Type ~ "^(?i)(application/(json|xml)|text/(xml|plain|csv|tab-separated-values))(;|$)"
+    ) {
+      set beresp.gzip = true;
+    }
     if (
       (beresp.status != 200 && beresp.status != 206) || beresp.http.Set-Cookie ||
       (beresp.http.Cache-Control ~ "(?i)(private|no-store)" && req.http.x-fla-api-file != "1") ||
@@ -456,8 +466,9 @@ sub vcl_fetch {
       return(pass);
     }
     unset beresp.http.Vary;
-    set beresp.gzip = false;
-    if (!beresp.do_esi && !beresp.brotli) {
+    if (beresp.gzip) {
+      set beresp.http.Vary = "Accept-Encoding";
+    } else if (!beresp.do_esi && !beresp.brotli) {
       set beresp.do_stream = true;
     }
     set beresp.cacheable = true;
