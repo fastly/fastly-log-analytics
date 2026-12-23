@@ -747,6 +747,12 @@ fn col_index() -> &'static FastMap<&'static str, usize> {
     })
 }
 
+#[derive(Default)]
+struct MergeScratch {
+    hist: Vec<crate::ingest::hist::Bucket>,
+    hll: Vec<u32>,
+}
+
 /// A source's columns, pre-downcast once per `RecordBatch` by `C` index.
 pub(super) struct Cols<'a>(pub(super) [TypedCol<'a>; COLS.len()]);
 
@@ -847,7 +853,14 @@ impl<'a> Cols<'a> {
         cols.iter().map(|(c, op)| self.cell(*c, *op, i)).collect()
     }
 
-    fn merge_into(&self, into: &mut [Cell], cols: &[(C, Op)], i: usize, repack_merged: bool) {
+    fn merge_into(
+        &self,
+        into: &mut [Cell],
+        cols: &[(C, Op)],
+        i: usize,
+        repack_merged: bool,
+        scratch: &mut MergeScratch,
+    ) {
         for (cell, (c, op)) in into.iter_mut().zip(cols) {
             match COLS[*c as usize].1 {
                 Ty::I64 | Ty::Ts => {
@@ -882,7 +895,7 @@ impl<'a> Cols<'a> {
                             continue;
                         };
                         if let Some(mut hist) = Hist::from_bytes(bytes) {
-                            hist.merge_bytes(blob);
+                            hist.merge_bytes_with(blob, &mut scratch.hist);
                             *cell = if repack_merged {
                                 hist.to_bytes()
                                     .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()))
@@ -893,7 +906,7 @@ impl<'a> Cols<'a> {
                     }
                     (Cell::H(a), Merge) => {
                         if let Some(blob) = self.bin(*c, i) {
-                            a.merge_bytes(blob);
+                            a.merge_bytes_with(blob, &mut scratch.hist);
                             if repack_merged {
                                 *cell = a
                                     .to_bytes()
@@ -903,12 +916,12 @@ impl<'a> Cols<'a> {
                     }
                     (Cell::H(a), _) => {
                         if let Some(blob) = self.bin(*c, i) {
-                            a.merge_bytes(blob);
+                            a.merge_bytes_with(blob, &mut scratch.hist);
                         }
                     }
                     (Cell::Sketch(a), MergeHll) => {
                         if let Some(blob) = self.bin(*c, i) {
-                            a.merge_bytes(blob);
+                            a.merge_bytes_with(blob, &mut scratch.hll);
                         }
                     }
                     (cell, MergeHll) => {
@@ -1707,6 +1720,7 @@ impl Acc {
         let mut seen_pivots = BTreeSet::new();
         let mut saw_overview = false;
         let mut empty_overview = true;
+        let mut scratch = MergeScratch::default();
         for rg_idx in 0..metadata.metadata().num_row_groups() {
             let rg_meta = metadata.metadata().row_group(rg_idx);
             let num_rows = rg_meta.num_rows();
@@ -1835,7 +1849,7 @@ impl Acc {
                         }
                         _ => {}
                     }
-                    self.fold_row(&cols, i, bundle);
+                    self.fold_row_with(&cols, i, bundle, &mut scratch);
                 }
             }
         }
@@ -1953,7 +1967,19 @@ impl Acc {
         rows.end
     }
 
+    #[cfg(test)]
     pub(super) fn fold_row(&mut self, cols: &Cols<'_>, i: usize, bundle: &str) {
+        let mut scratch = MergeScratch::default();
+        self.fold_row_with(cols, i, bundle, &mut scratch);
+    }
+
+    fn fold_row_with(
+        &mut self,
+        cols: &Cols<'_>,
+        i: usize,
+        bundle: &str,
+        scratch: &mut MergeScratch,
+    ) {
         let repack_merged = self.step == HOUR_S * 1000;
         let f_str = cols.s(C::FieldName, i).unwrap_or_default();
         let v_str = cols.s(C::Value, i).unwrap_or_default();
@@ -1969,9 +1995,9 @@ impl Acc {
                     .overview
                     .entry(hour)
                     .or_insert_with(|| (vec![Cell::Null; OV_COLS.len()], Hll::default(), false));
-                cols.merge_into(&mut entry.0, OV_COLS, i, repack_merged);
+                cols.merge_into(&mut entry.0, OV_COLS, i, repack_merged, scratch);
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
-                    entry.1.merge_bytes(blob);
+                    entry.1.merge_bytes_with(blob, &mut scratch.hll);
                 }
                 entry.2 |= cols.b(C::SampleCapped, i);
             }
@@ -1981,7 +2007,7 @@ impl Acc {
                     .minutes
                     .entry(minute)
                     .or_insert_with(|| vec![Cell::Null; TS_COLS.len()]);
-                cols.merge_into(entry, TS_COLS, i, repack_merged);
+                cols.merge_into(entry, TS_COLS, i, repack_merged, scratch);
             }
             "field_totals" => {
                 let acc = self.field_acc(f_str);
@@ -2011,7 +2037,7 @@ impl Acc {
                     .saturating_add(cols.i(C::Count, i).unwrap_or_default());
                 let sketch = v.sketch.get_or_insert_with(Box::default);
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
-                    sketch.merge_bytes(blob);
+                    sketch.merge_bytes_with(blob, &mut scratch.hll);
                 }
                 v.capped |= cols.b(C::SampleCapped, i);
             }
@@ -2019,7 +2045,7 @@ impl Acc {
                 let Some(ip) = cols.s(C::Ip, i) else { return };
                 let key = (ip.to_owned(), cols.s(C::Ja4, i).map(str::to_owned));
                 match self.sessions.get_mut(&key) {
-                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i, repack_merged),
+                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i, repack_merged, scratch),
                     None => {
                         self.sessions.insert(key, cols.cells(SESSION_COLS, i));
                     }
@@ -2056,7 +2082,7 @@ impl Acc {
                     .requests
                     .saturating_add(cols.i(C::Requests, i).unwrap_or_default());
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
-                    slice.ips.merge_bytes(blob);
+                    slice.ips.merge_bytes_with(blob, &mut scratch.hll);
                 }
             }
             "slice_ts" => {
@@ -2065,7 +2091,7 @@ impl Acc {
                     return;
                 };
                 match slice.minutes.get_mut(&minute) {
-                    Some(cells) => cols.merge_into(cells, TS_COLS, i, repack_merged),
+                    Some(cells) => cols.merge_into(cells, TS_COLS, i, repack_merged, scratch),
                     None => {
                         slice.minutes.insert(minute, cols.cells(TS_COLS, i));
                     }
@@ -2112,7 +2138,7 @@ impl Acc {
                     None => acc.values.entry(v_str.to_owned()).or_default(),
                 };
                 match rows.get_mut(&bucket) {
-                    Some(cells) => cols.merge_into(cells, group.cols, i, repack_merged),
+                    Some(cells) => cols.merge_into(cells, group.cols, i, repack_merged, scratch),
                     None => {
                         rows.insert(bucket, cols.cells(group.cols, i));
                     }

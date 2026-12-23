@@ -97,6 +97,15 @@ pub fn collect<R: Runtime>(
     collect_counting(store, inventory, reserve).map(|(done, _)| done)
 }
 
+#[inline]
+fn json_str_len(s: &str) -> usize {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        s.len() + 2
+    } else {
+        crate::ingest::coordinator::json_len_bytes(s)
+    }
+}
+
 /// Walks pending catalog blocks into `inventory` until `current` hits `None` or an already-synced
 /// block, returning `(complete, blocks_read)`.
 pub fn collect_counting<R: Runtime>(
@@ -105,6 +114,7 @@ pub fn collect_counting<R: Runtime>(
     reserve: u32,
 ) -> Result<(bool, u32), String> {
     let mut read_count = 0u32;
+    let mut size_bound: Option<(usize, usize)> = None;
     while let Some(reference) = inventory.current.clone() {
         if inventory.synced_blocks.contains(&reference.key) {
             inventory.current = None;
@@ -125,7 +135,16 @@ pub fn collect_counting<R: Runtime>(
         {
             return Err("catalog_manifest_invalid".into());
         }
-        inventory.visited_blocks.insert(reference.key.clone());
+        let (mut upper_bytes, prev_current_len) = match size_bound {
+            Some(state) => state,
+            None => (
+                crate::ingest::coordinator::json_len_bytes(inventory),
+                crate::ingest::coordinator::json_len_bytes(&inventory.current),
+            ),
+        };
+        if inventory.visited_blocks.insert(reference.key.clone()) {
+            upper_bytes = upper_bytes.saturating_add(json_str_len(&reference.key) + 1);
+        }
         if inventory.visited_blocks.len() + inventory.synced_blocks.len() > MAX_SOURCES {
             return Err("catalog_identity_admission".into());
         }
@@ -136,17 +155,29 @@ pub fn collect_counting<R: Runtime>(
         }) {
             return Err("catalog_parent_invalid".into());
         }
-        inventory
-            .pending_windows
-            .extend(block.summaries.into_iter().map(|file| file.key));
-        if inventory.windows.len() + inventory.pending_windows.len() > MAX_SOURCES
-            || serde_json::to_vec(inventory)
-                .map_err(|e| e.to_string())?
-                .len()
-                > COVERAGE_LIMIT
-        {
+        let was_empty = inventory.pending_windows.is_empty();
+        for file in block.summaries {
+            let key_len = json_str_len(&file.key);
+            if inventory.pending_windows.insert(file.key) {
+                upper_bytes = upper_bytes.saturating_add(key_len + 1);
+            }
+        }
+        if was_empty && !inventory.pending_windows.is_empty() {
+            // Account for the newly emitted `,"pending_windows":[]` wrapper.
+            upper_bytes = upper_bytes.saturating_add(21);
+        }
+        if inventory.windows.len() + inventory.pending_windows.len() > MAX_SOURCES {
             return Err("catalog_bundle_admission".into());
         }
+        if upper_bytes > COVERAGE_LIMIT {
+            upper_bytes = crate::ingest::coordinator::json_len_bytes(inventory);
+            if upper_bytes > COVERAGE_LIMIT {
+                return Err("catalog_bundle_admission".into());
+            }
+        }
+        let next_current_len = crate::ingest::coordinator::json_len_bytes(&block.previous);
+        upper_bytes = upper_bytes.saturating_add(next_current_len.saturating_sub(prev_current_len));
+        size_bound = Some((upper_bytes, next_current_len));
         read_count += 1;
         inventory.current = block.previous;
     }
@@ -158,10 +189,7 @@ pub fn collect_counting<R: Runtime>(
         inventory.synced_head = Some(head);
     }
     if inventory.windows.len() > MAX_SOURCES
-        || serde_json::to_vec(inventory)
-            .map_err(|e| e.to_string())?
-            .len()
-            > COVERAGE_LIMIT
+        || crate::ingest::coordinator::json_len_bytes(inventory) > COVERAGE_LIMIT
     {
         return Err("catalog_bundle_admission".into());
     }

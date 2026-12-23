@@ -1577,7 +1577,27 @@ fn take(
         DataType::Utf8 => {
             let arrays: Vec<&StringArray> =
                 batches.iter().map(|b| b.column(c).as_string()).collect();
-            Arc::new(pick(&arrays, order, StringArray::value).collect::<StringArray>())
+            let data_bytes: usize = arrays
+                .iter()
+                .map(|a| {
+                    let offsets = a.value_offsets();
+                    offsets
+                        .last()
+                        .zip(offsets.first())
+                        .map_or(0, |(&end, &start)| {
+                            end.saturating_sub(start).max(0) as usize
+                        })
+                })
+                .sum();
+            let mut builder = StringBuilder::with_capacity(order.len(), data_bytes);
+            for &(b, i) in order {
+                if arrays[b].is_valid(i) {
+                    builder.append_value(arrays[b].value(i));
+                } else {
+                    builder.append_null();
+                }
+            }
+            Arc::new(builder.finish())
         }
         DataType::Int64 => {
             let arrays: Vec<&Int64Array> = batches
@@ -1680,8 +1700,9 @@ pub(crate) fn write_with_metadata(
 pub(crate) struct SummaryBatchWriter {
     file: SerializedFileWriter<Vec<u8>>,
     schema: SchemaRef,
-    /// Per column, its writer when it has values and when it is all null.
-    columns: Vec<[ArrowRowGroupWriterFactory; 2]>,
+    codecs: [Arc<WriterProperties>; 2],
+    /// Lazily created per column: index 0 when valued, index 1 when all null.
+    columns: Vec<[Option<ArrowRowGroupWriterFactory>; 2]>,
 }
 
 impl SummaryBatchWriter {
@@ -1691,30 +1712,25 @@ impl SummaryBatchWriter {
         null_counts: bool,
     ) -> Result<Self, String> {
         let mut properties = writer_properties(&schema, metadata, None, true)?;
-        let mut null = properties
+        let valued = properties
+            .clone()
+            .into_builder()
+            .set_key_value_metadata(None)
+            .build();
+        let mut null = valued
             .clone()
             .into_builder()
             .set_compression(Compression::UNCOMPRESSED);
         if null_counts {
             null = null.set_statistics_enabled(EnabledStatistics::Chunk);
         }
-        let codecs = [properties.clone(), null.build()].map(Arc::new);
-        let columns = schema
-            .fields()
-            .iter()
-            .map(|field| {
-                let column = Arc::new(Schema::new(vec![field.clone()]));
-                let [valued, null] = &codecs;
-                Ok([
-                    column_writers(&column, valued)?,
-                    column_writers(&column, null)?,
-                ])
-            })
-            .collect::<Result<_, String>>()?;
+        let codecs = [valued, null.build()].map(Arc::new);
+        let columns = (0..schema.fields().len()).map(|_| [None, None]).collect();
         add_encoded_arrow_schema_to_metadata(&schema, &mut properties);
         Ok(Self {
             file: file_writer(Vec::new(), &schema, Arc::new(properties))?,
             schema,
+            codecs,
             columns,
         })
     }
@@ -1724,17 +1740,20 @@ impl SummaryBatchWriter {
             return Ok(());
         }
         let mut row_group = self.file.next_row_group().map_err(|_| "parquet_write")?;
-        for ((field, values), [valued, null]) in self
+        for ((field, values), slots) in self
             .schema
             .fields()
             .iter()
             .zip(batch.columns())
-            .zip(&self.columns)
+            .zip(&mut self.columns)
         {
-            let factory = if values.null_count() == values.len() {
-                null
-            } else {
-                valued
+            let codec_idx = usize::from(values.null_count() == values.len());
+            let factory = match &mut slots[codec_idx] {
+                Some(factory) => factory,
+                slot @ None => {
+                    let column = Arc::new(Schema::new(vec![field.clone()]));
+                    slot.insert(column_writers(&column, &self.codecs[codec_idx])?)
+                }
             };
             let mut writer = factory
                 .create_column_writers(0)

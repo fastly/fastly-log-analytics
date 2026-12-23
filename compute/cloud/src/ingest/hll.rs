@@ -82,6 +82,30 @@ fn canonical(entries: &mut Vec<u32>) {
     });
 }
 
+fn parse_sparse_into(blob: &[u8], entries: &mut Vec<u32>) -> Option<()> {
+    let mut at = 3;
+    let n = usize::try_from(varint::get(blob, &mut at, false)?).ok()?;
+    if n > SPARSE_MAX {
+        return None;
+    }
+    entries.clear();
+    entries.reserve(n);
+    let mut prev = 0u64;
+    for j in 0..n {
+        let delta = varint::get(blob, &mut at, false)?;
+        if j > 0 && delta == 0 {
+            return None;
+        }
+        prev = prev.checked_add(delta)?;
+        let e = u32::try_from(prev).ok().filter(|&e| idx25(e) < 1 << SP)?;
+        if e & 63 == 0 || e & 63 > LOW || entries.last().is_some_and(|&l| idx25(l) == idx25(e)) {
+            return None;
+        }
+        entries.push(e);
+    }
+    (at == blob.len()).then_some(())
+}
+
 impl Hll {
     /// A sketch of `entries` (any order, duplicates allowed).
     pub fn from_entries(mut entries: Vec<u32>) -> Self {
@@ -216,9 +240,13 @@ impl Hll {
     }
 
     pub fn merge_bytes(&mut self, blob: &[u8]) -> bool {
-        let ver = if let Some(&v) = blob.first() {
-            v
-        } else {
+        let mut scratch = Vec::new();
+        self.merge_bytes_with(blob, &mut scratch)
+    }
+
+    /// Like [`Hll::merge_bytes`], reusing `scratch` to avoid allocating per sparse merge.
+    pub fn merge_bytes_with(&mut self, blob: &[u8], scratch: &mut Vec<u32>) -> bool {
+        let Some(&ver) = blob.first() else {
             return false;
         };
         if ver != VERSION && ver != VERSION_ULL {
@@ -227,21 +255,21 @@ impl Hll {
         if blob.len() < 3 || blob[1] != P {
             return false;
         }
-        let kind = blob[2];
-        match kind {
-            KIND_DENSE if blob.len() == 3 + M => {
-                let mut regs = [0u8; M];
-                regs.copy_from_slice(&blob[3..]);
-                self.merge_registers(ver, &regs);
+        match blob[2] {
+            KIND_DENSE => {
+                let Ok(regs) = <&[u8; M]>::try_from(&blob[3..]) else {
+                    return false;
+                };
+                self.merge_registers(ver, regs);
                 true
             }
-            KIND_SPARSE => match Self::from_bytes(blob) {
-                Some(Self::Sparse(otherver, entries)) => {
-                    self.merge_entries(otherver, &entries);
-                    true
+            KIND_SPARSE => {
+                if parse_sparse_into(blob, scratch).is_none() {
+                    return false;
                 }
-                _ => false,
-            },
+                self.merge_entries(ver, scratch);
+                true
+            }
             _ => false,
         }
     }
@@ -293,29 +321,9 @@ impl Hll {
                 Some(Self::Dense(ver, regs))
             }
             KIND_SPARSE => {
-                let mut at = 3;
-                let n = usize::try_from(varint::get(blob, &mut at, false)?).ok()?;
-                if n > SPARSE_MAX {
-                    return None;
-                }
-                let mut entries = Vec::with_capacity(n);
-                let mut prev = 0u64;
-                for j in 0..n {
-                    let delta = varint::get(blob, &mut at, false)?;
-                    if j > 0 && delta == 0 {
-                        return None;
-                    }
-                    prev = prev.checked_add(delta)?;
-                    let e = u32::try_from(prev).ok().filter(|&e| idx25(e) < 1 << SP)?;
-                    if e & 63 == 0
-                        || e & 63 > LOW
-                        || entries.last().is_some_and(|&l| idx25(l) == idx25(e))
-                    {
-                        return None;
-                    }
-                    entries.push(e);
-                }
-                (at == blob.len()).then_some(Self::Sparse(ver, entries))
+                let mut entries = Vec::new();
+                parse_sparse_into(blob, &mut entries)?;
+                Some(Self::Sparse(ver, entries))
             }
             _ => None,
         }

@@ -361,10 +361,16 @@ impl Hist {
     pub fn merge_bytes(&mut self, blob: &[u8]) -> bool {
         // A bucket is at least two bytes.
         let mut buckets = Vec::with_capacity(blob.len() / 2);
-        let Some((counts, range, n)) = parse(blob, Some(&mut buckets)) else {
+        self.merge_bytes_with(blob, &mut buckets)
+    }
+
+    /// Like [`Hist::merge_bytes`], reusing `scratch` to avoid allocating per call.
+    pub fn merge_bytes_with(&mut self, blob: &[u8], scratch: &mut Vec<Bucket>) -> bool {
+        scratch.clear();
+        let Some((counts, range, n)) = parse(blob, Some(scratch)) else {
             return false;
         };
-        self.merge_parts(counts, range, &buckets[..n]);
+        self.merge_parts(counts, range, &scratch[..n]);
         true
     }
 
