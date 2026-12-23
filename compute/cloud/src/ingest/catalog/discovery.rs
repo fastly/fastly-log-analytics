@@ -1,7 +1,8 @@
 use super::{
     admitted, already_sent,
     bundles::{self, COVERAGE_LIMIT},
-    day_start, decode_i64_le_hex, file_bounds, file_hour, head, is_day_compact, validate_day,
+    day_start, decode_i64_le_hex, decode_object, file_bounds, file_hour, head, is_day_compact,
+    validate_day,
     Block, Day, Head, Prefetched, Reference, MANIFEST_LIMIT, VERSION,
 };
 use crate::{
@@ -892,8 +893,7 @@ fn walk<R: Runtime>(
                     .map(|(_, k)| (k.clone(), MANIFEST_LIMIT))
                     .collect()
             })?;
-            let index: Day =
-                serde_json::from_slice(&bytes).map_err(|_| "catalog_object_invalid")?;
+            let index: Day = decode_object(store, &key, &bytes)?;
             validate_day(&index, &store.service.service_id)?;
             enter_day(&mut state, day, index, include_summaries, summary_bounds);
             day_keys.insert(day, key.clone());
@@ -1041,8 +1041,7 @@ fn walk<R: Runtime>(
             reserve,
             || upcoming(&state, include_summaries, summary_bounds),
         )?;
-        let manifest: Block =
-            serde_json::from_slice(&bytes).map_err(|_| "catalog_object_invalid")?;
+        let manifest: Block = decode_object(store, &reference.key, &bytes)?;
         if manifest.version != VERSION
             || manifest.service_id != state.service
             || manifest.generation != reference.generation
@@ -1322,8 +1321,7 @@ fn forked_page_with_mode<R: Runtime>(
             let bytes = fetch(store, &mut prefetched, key, MANIFEST_LIMIT, 3, || {
                 keys[n + 1..].to_vec()
             })?;
-            let index: Day =
-                serde_json::from_slice(&bytes).map_err(|_| "catalog_object_invalid")?;
+            let index: Day = decode_object(store, key, &bytes)?;
             validate_day(&index, &store.service.service_id)?;
             let mut state = base.clone();
             state.days = Vec::new();

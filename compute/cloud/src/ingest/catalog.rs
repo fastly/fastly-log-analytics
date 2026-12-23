@@ -255,14 +255,31 @@ fn file_log_bounds(file: &Output, start: i64, end: i64, now_s: i64) -> (i64, i64
     (start, clamped_end)
 }
 
-pub fn read<T: serde::de::DeserializeOwned, R: Runtime>(
+pub(crate) fn decode_object<T: serde::de::DeserializeOwned, R: Runtime>(
+    store: &Store<'_, R>,
+    key: &str,
+    bytes: &[u8],
+) -> Result<T, String> {
+    serde_json::from_slice(bytes).map_err(|err| {
+        store.runtime.admin_event(serde_json::json!({
+            "event": "catalog.decode_error",
+            "key": key,
+            "bytes": bytes.len(),
+            "is_gzip": bytes.starts_with(&[0x1f, 0x8b]),
+            "error": err.to_string(),
+        }));
+        "catalog_object_invalid".into()
+    })
+}
+
+fn read<T: serde::de::DeserializeOwned, R: Runtime>(
     store: &Store<'_, R>,
     key: &str,
 ) -> Result<T, String> {
     let bytes = store
         .get_direct(key, MANIFEST_LIMIT)?
         .ok_or("catalog_object_not_visible")?;
-    serde_json::from_slice(&bytes).map_err(|_| "catalog_object_invalid".into())
+    decode_object(store, key, &bytes)
 }
 
 pub(crate) fn validate_day(day: &Day, service_id: &str) -> Result<(), &'static str> {
