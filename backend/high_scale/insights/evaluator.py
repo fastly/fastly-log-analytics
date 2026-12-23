@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
@@ -860,6 +860,15 @@ def _evaluate(
                 "new_probe_urls",
                 "origin_ip_failure",
             }
+            if definition.id == "orphaned_deep_crawl" and "referer" in captured:
+                # Every row in window+baseline has capture_v1 referer bit set; skip eager custom_fields map read.
+                detection = replace(
+                    detection,
+                    row_filter=(
+                        "url LIKE '/%/%/%' AND url NOT LIKE '%.%' "
+                        "AND ((referer = '' AND bitAnd(capture_v1, 32768) != 0) OR referer = '-')"
+                    ),
+                )
             sql = _base_sql(
                 detection,
                 definition.id,
