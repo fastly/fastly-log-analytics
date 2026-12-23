@@ -456,7 +456,8 @@ sub vcl_fetch {
       return(pass);
     }
     unset beresp.http.Vary;
-    if (!beresp.do_esi && !beresp.gzip && !beresp.brotli) {
+    set beresp.gzip = false;
+    if (!beresp.do_esi && !beresp.brotli) {
       set beresp.do_stream = true;
     }
     set beresp.cacheable = true;
