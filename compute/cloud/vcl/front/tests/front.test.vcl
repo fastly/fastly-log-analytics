@@ -1448,6 +1448,7 @@ sub api_cache_realtime_hashes_url_host_and_sid_without_build {
 sub api_cache_honors_surrogate_control_and_strips_vary_cookie {
   set req.url = "/api/log-extents";
   set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-role = "analyst";
   set req.http.x-fla-api-cache = "status";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/json";
@@ -1523,4 +1524,381 @@ sub api_cache_deliver_strips_surrogate_and_internal_headers_keeping_private {
   assert.is_notset(resp.http.x-fla-api-role);
   assert.is_notset(resp.http.x-fla-api-cache);
   assert.is_notset(resp.http.Vary);
+}
+
+
+// @scope: recv
+sub edge_keeps_swr_for_non_fos_requests {
+  testing.inject_variable("req.is_ssl", true);
+  testing.inject_variable("fastly.ff.visits_this_service", 0);
+  unset req.http.x-fla-fos-service;
+  set req.url = "/dashboard";
+  set req.max_stale_while_revalidate = 120s;
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.max_stale_while_revalidate, 120s);
+}
+
+
+// @scope: recv
+sub api_cache_expanded_routes_gate_admin_and_skip_cursors_and_fresh {
+  testing.inject_variable("req.is_ssl", true);
+  testing.fixed_time("2026-10-29 12:34:56");
+  declare local var.shash STRING;
+  declare local var.analyst_payload STRING;
+  declare local var.analyst_sig STRING;
+  declare local var.admin_payload STRING;
+  declare local var.admin_sig STRING;
+  declare local var.nopii_payload STRING;
+  declare local var.nopii_sig STRING;
+  set var.shash = substr(digest.hash_sha256("s1"), 0, 16);
+  set var.analyst_payload = "AAAAAAAAAAAAAAAAAAAAAA~analyst~1893456000~" + var.shash + "~logs/";
+  set var.analyst_sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.analyst_payload), 2, 64);
+  set var.admin_payload = "AAAAAAAAAAAAAAAAAAAAAA~admin~1893456000~" + var.shash + "~logs/";
+  set var.admin_sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.admin_payload), 2, 64);
+  set var.nopii_payload = "AAAAAAAAAAAAAAAAAAAAAA~analyst-no-pii~1893456000~" + var.shash + "~logs/";
+  set var.nopii_sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.nopii_payload), 2, 64);
+
+  # Analyst gets lookup on shared/role-scoped non-admin routes.
+  set req.http.Cookie = "fla_session=s1; fla_cdn=" + var.analyst_payload + "~" + var.analyst_sig;
+  set req.url = "/api/bot-sources/classifier";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "classifier");
+  assert.equal(req.http.x-fla-api-role, "analyst");
+  assert.state(lookup);
+
+  set req.url = "/api/bot-sources/classifier?fresh=1";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/services";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "config");
+  assert.equal(req.http.x-fla-api-role, "analyst");
+  assert.state(lookup);
+
+  set req.url = "/api/services?fresh=true";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/views/AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "views");
+  assert.equal(req.http.x-fla-api-role, "analyst");
+  assert.state(lookup);
+
+  set req.url = "/api/security/ngwaf-bots?from=1700000000&to=1700003600";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "ngwaf-bots");
+  assert.state(lookup);
+
+  # Analyst MUST pass on every admin-only route.
+  set req.url = "/api/sync-status";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/cron-runs";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/usage/compute-billing?from=1&to=2";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/usage/logged-traffic";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/usage/service-stats?from=1&to=2";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  # AnalystNoPii stays pass even on /api/services and /api/views/{sid}.
+  set req.http.Cookie = "fla_session=s1; fla_cdn=" + var.nopii_payload + "~" + var.nopii_sig;
+  set req.url = "/api/services";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/views/AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  # Admin gets lookup on admin-only routes and ops:* without cursor/since_generation/fork.
+  set req.http.Cookie = "fla_session=s1; fla_cdn=" + var.admin_payload + "~" + var.admin_sig;
+  set req.url = "/api/sync-status";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "admin-status");
+  assert.equal(req.http.x-fla-api-role, "admin");
+  assert.state(lookup);
+
+  set req.url = "/api/sync-status?fresh=1";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/cron-runs";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "admin-status");
+  assert.state(lookup);
+
+  set req.url = "/api/admin/usage/compute-billing?from=1&to=2";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "admin-billing");
+  assert.state(lookup);
+
+  set req.url = "/api/admin/usage/logged-traffic";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "admin-traffic");
+  assert.state(lookup);
+
+  set req.url = "/api/admin/usage/service-stats?from=1&to=2";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "admin-stats");
+  assert.state(lookup);
+
+  set req.url = "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "ops-files");
+  assert.state(lookup);
+
+  set req.url = "/api/files?dataset=ops%3Aapi_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "ops-files");
+  assert.state(lookup);
+
+  # ops:* with cursor, since_generation, or fork and non-ops datasets MUST pass.
+  set req.url = "/api/files?dataset=ops:api_telemetry&cursor=abc";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/files?dataset=ops:api_telemetry&since_generation=1";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/files?dataset=ops:api_telemetry&fork=1";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  # Always-pass admin endpoints and mutations stay pass for admin.
+  set req.url = "/api/admin/users";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/invites";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/audit-logs";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/system-checks";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/versions";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/admin/jobs/abc";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/ingest/events";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/health";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+}
+
+
+// @scope: hash
+sub api_cache_services_admin_hash_includes_role {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/api/services";
+  set req.http.x-fla-api-cache = "config";
+  set req.http.x-fla-api-role = "admin";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(
+          digest.hash_sha256(
+            digest.hash_sha256(digest.hash_sha256(req.url) req.http.host) "api-sid:"
+          ) "AAAAAAAAAAAAAAAAAAAAAA"
+        ) "api-role:"
+      ) "admin"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_services_analyst_hash_differs_from_admin {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/api/services";
+  set req.http.x-fla-api-cache = "config";
+  set req.http.x-fla-api-role = "analyst";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(
+          digest.hash_sha256(
+            digest.hash_sha256(digest.hash_sha256(req.url) req.http.host) "api-sid:"
+          ) "AAAAAAAAAAAAAAAAAAAAAA"
+        ) "api-role:"
+      ) "analyst"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_views_hash_includes_role {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/api/views/AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-cache = "views";
+  set req.http.x-fla-api-role = "admin";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(
+          digest.hash_sha256(
+            digest.hash_sha256(digest.hash_sha256(req.url) req.http.host) "api-sid:"
+          ) "AAAAAAAAAAAAAAAAAAAAAA"
+        ) "api-role:"
+      ) "admin"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_classifier_hashes_path_host_and_build_only {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.http.host = "fla.example";
+  set req.http.Cookie = "fla_session=user-a";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/api/bot-sources/classifier?ignored=1";
+  set req.http.x-fla-api-cache = "classifier";
+  set req.http.x-fla-api-role = "analyst";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(digest.hash_sha256("/api/bot-sources/classifier") req.http.host)
+  );
+}
+
+
+// @scope: fetch
+sub api_cache_fetch_enforces_no_store_admin_role_and_ops_cursor {
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/json";
+
+  # available: false / private, no-store is never cached even with HTTP 200.
+  set req.url = "/api/admin/usage/compute-billing?from=1&to=2";
+  set req.http.x-fla-api-cache = "admin-billing";
+  set req.http.x-fla-api-role = "admin";
+  set beresp.http.Cache-Control = "private, no-store";
+  unset beresp.http.Surrogate-Control;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+
+  # Valid admin billing caches for 120s.
+  set beresp.http.Cache-Control = "private, max-age=120";
+  set beresp.http.Surrogate-Control = "max-age=120";
+  set beresp.http.Surrogate-Key = "fla-compute-billing";
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.equal(beresp.ttl, 120s);
+  assert.equal(beresp.stale_while_revalidate, 0s);
+  assert.state(deliver);
+
+  # Spoofed/mismatched analyst role on admin route must pass in vcl_fetch.
+  set req.http.x-fla-api-role = "analyst";
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+
+  # ops:* with cursor must pass in vcl_fetch even with Surrogate-Control.
+  set req.http.x-fla-api-role = "admin";
+  set req.http.x-fla-api-cache = "ops-files";
+  set req.url = "/api/files?dataset=ops:api_telemetry&cursor=xyz";
+  set beresp.http.Cache-Control = "private, max-age=60";
+  set beresp.http.Surrogate-Control = "max-age=60";
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+
+  # ops:* without cursor caches when Compute emits Surrogate-Control.
+  set req.url = "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z";
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.equal(beresp.ttl, 60s);
+  assert.state(deliver);
+
+  # First NGWAF bot request with Set-Cookie is skipped; subsequent request is cached.
+  set req.http.x-fla-api-role = "analyst";
+  set req.http.x-fla-api-cache = "ngwaf-bots";
+  set req.url = "/api/security/ngwaf-bots?from=1700000000&to=1700003600";
+  set beresp.http.Cache-Control = "private, max-age=300";
+  set beresp.http.Surrogate-Control = "max-age=3600";
+  set beresp.http.Set-Cookie = "fla_cdn=new";
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+
+  unset beresp.http.Set-Cookie;
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.equal(beresp.ttl, 3600s);
+  assert.state(deliver);
 }
