@@ -180,7 +180,7 @@ describe('Cloud cost calculator', () => {
     expect(screen.getByRole('spinbutton', { name: 'Total requests per day' })).toHaveValue(250_000)
     expect(screen.getByText(/Pre-filled with this service's live request volume/)).toBeInTheDocument()
     const delivery = screen.getByText('CDN delivery').closest('[data-estimate-line]') as HTMLElement
-    expect(delivery).not.toHaveTextContent(/15,0\d\d GB/)
+    expect(delivery).toHaveTextContent(/15,0\d\d GB/)
     const secretsRow = screen.getByText('Secret Store').closest('[data-estimate-line]') as HTMLElement
     expect(secretsRow).toHaveTextContent('1 secrets')
     expect(secretsRow).not.toHaveTextContent('$7.00')

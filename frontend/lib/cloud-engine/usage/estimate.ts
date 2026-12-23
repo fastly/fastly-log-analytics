@@ -1330,6 +1330,31 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
       setUnit("frontRequestsPerFile", fileFrontReqs / F);
     }
   }
+  // When Fastly Platform Metrics reports the front VCL service, use its real billed totals
+  // (including dashboard reads, sweeps, headers, and probes) instead of only Compute/fos_usage.
+  // Subtract the modeled raw-ingest and clock-probe terms so sliders still scale them without
+  // double-counting at the current measured settings.
+  if (b && b.cdnRequests !== null && b.cdnBandwidthBytes != null) {
+    const measuredProbesPerDay = clockProbesPerDay(inputs, units);
+    const measuredProbesGbPerDay = (measuredProbesPerDay * units.clockProbeBytes) / 1e9;
+    const measuredRawGbPerDay =
+      ((inputs.edgeOnly ? inputs.edgeRequestsPerDay : inputs.requestsPerDay) *
+        (inputs.samplePct / 100) *
+        inputs.gzBytesPerLine) /
+      1e9;
+    const frontGbPerDay = b.cdnBandwidthBytes / 1e9 / W;
+    const frontReqsPerDay = b.cdnRequests / W;
+    const modeledFilesPerDay = rawFilesPerDay(inputs);
+    setUnit(
+      "deliveryGbPerDay",
+      computeBandwidthBytes / 1e9 / W +
+        Math.max(0, frontGbPerDay - measuredRawGbPerDay - measuredProbesGbPerDay),
+    );
+    setUnit(
+      "frontRequestsPerDay",
+      Math.max(0, frontReqsPerDay - units.frontRequestsPerFile * modeledFilesPerDay - measuredProbesPerDay),
+    );
+  }
   if (m.fixedStoredBytes !== null) {
     setUnit("fixedStoredGb", m.fixedStoredBytes / 1e9);
   }

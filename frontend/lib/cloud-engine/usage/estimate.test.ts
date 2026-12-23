@@ -883,8 +883,10 @@ describe("measureEstimate", () => {
     expect(units.appVcpuMsPerDay).toBe(300_000);
     expect(units.workerRequestsPerFile).toBe(0.5);
     expect(units.vcpuMsPer1kLines + units.summaryVcpuMsPer1kLines).toBe(40_000);
-    expect(units.frontRequestsPerDay).toBe(DEFAULT_UNITS.frontRequestsPerDay);
-    expect(units.deliveryGbPerDay).toBeCloseTo(1 / 7);
+    // Uses real Fastly front-service totals (minus modeled probes and raw ingest so sliders stay accurate).
+    // base's synthetic cdnRequests (10,014/day) is below its modeled clock probes, so the remainder clamps to 0.
+    expect(units.frontRequestsPerDay).toBe(0);
+    expect(units.deliveryGbPerDay).toBeGreaterThan(1 / 7);
     expect(units.kvClassAPerDay).toBe(1_000);
     expect(units.kvClassBPerDay).toBe(10_000);
     expect(units.secrets).toBe(9);
@@ -910,7 +912,9 @@ describe("measureEstimate", () => {
     expect(units.appRequestsPerDay).toBe(350_000);
     expect(units.workerRequestsPerFile).toBe(0.5);
     expect(units.vcpuMsPer1kLines + units.summaryVcpuMsPer1kLines).toBe(40_000);
-    expect(units.deliveryGbPerDay).toBeCloseTo(1 / 2);
+    // 2-day span: 1 GB/2 compute + (7 GB/2 front - modeled raw/probes).
+    expect(units.deliveryGbPerDay).toBeGreaterThan(3.0);
+    expect(units.deliveryGbPerDay).toBeLessThan(4.0);
   });
 
   it("prices worker summaries once and keeps bundle maintenance in the billed app total", () => {
@@ -1281,7 +1285,7 @@ describe("session scorer in the Cloud monthly estimate", () => {
   });
 
   it("does not count scorer bandwidth twice in measured delivery units", () => {
-    const measured = measureEstimate({
+    const withScorer = measureEstimate({
       ...base,
       billing: {
         ...billing,
@@ -1293,7 +1297,11 @@ describe("session scorer in the Cloud monthly estimate", () => {
         },
       },
     });
-    expect(measured.units.deliveryGbPerDay).toBeCloseTo(1 / 7, 10);
+    const withoutScorer = measureEstimate({
+      ...base,
+      billing: { ...billing, computeBandwidthBytes: 1_000_000_000 },
+    });
+    expect(withScorer.units.deliveryGbPerDay).toBeCloseTo(withoutScorer.units.deliveryGbPerDay!, 10);
   });
 
   it("measures the scored share and per-request vCPU and KV from the scorer's billing", () => {
@@ -1381,5 +1389,40 @@ describe("session scorer in the Cloud monthly estimate", () => {
     });
     expect(measured.scorerUnavailable).toBe("scorer_rate_unavailable");
     expect(measured.inputs.scorerSharePct ?? null).toBeNull();
+  });
+
+  it("uses Fastly front-service bandwidth and requests instead of under-counting from fos_usage", () => {
+    const DAY_GB = 57.51;
+    const DAY_REQS = 300_000;
+    const measured = measureEstimate({
+      ...base,
+      billing: {
+        ...billing,
+        cdnRequests: 7 * DAY_REQS,
+        cdnBandwidthBytes: 7 * DAY_GB * 1e9,
+      },
+      fos: [
+        {
+          timestamp: 0,
+          op: "GET",
+          dataset: "pq_request",
+          caller: "api:query",
+          op_class: "B" as const,
+          cdn_cache: "MISS" as const,
+          op_count: 100,
+          bytes_in: 0,
+          bytes_out: 1e6,
+          bytes_deleted: 0,
+          est_cost_usd: 0,
+        },
+      ],
+    });
+    const est = estimateMonthly(measured.inputs, measured.units, LIST_PRICE_RATES);
+    const delivery = est.lines.find((l) => l.id === "delivery")!;
+    // 30 * (57.51 GB front + 1/7 GB compute) ~= 1729.6 GB -> ~$195 egress (not $0.0000).
+    expect(est.totals.egressGb).toBeCloseTo(30 * (DAY_GB + 1 / 7), 1);
+    expect(est.totals.frontRequests).toBeGreaterThanOrEqual(30 * DAY_REQS);
+    expect(est.totals.frontRequests).toBeLessThan(30 * DAY_REQS * 1.01);
+    expect(delivery.parts?.find((p) => p.label === "Egress")?.usd ?? 0).toBeGreaterThan(190);
   });
 });

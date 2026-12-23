@@ -157,10 +157,16 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
     const value = prefillData?.rates?.[key] ?? configuredRates?.[key]
     if (value != null) rates[key] = value
   }
-  // Install costs stay canonical, but the scorer's per-request figures follow its measured traffic.
+  // Keep canonical ingest/model defaults unless a unit was actually measured from this install.
   const prefillUnits = prefillData?.units
+  const measuredUnits = prefillData?.measuredUnits ?? {}
   const units = {
     ...DEFAULT_UNITS,
+    ...(measuredUnits.deliveryGbPerDay && prefillUnits?.deliveryGbPerDay != null && { deliveryGbPerDay: prefillUnits.deliveryGbPerDay }),
+    ...(measuredUnits.frontRequestsPerDay && prefillUnits?.frontRequestsPerDay != null && { frontRequestsPerDay: prefillUnits.frontRequestsPerDay }),
+    ...(measuredUnits.frontRequestsPerFile && prefillUnits?.frontRequestsPerFile != null && { frontRequestsPerFile: prefillUnits.frontRequestsPerFile }),
+    ...(measuredUnits.fixedStoredGb && prefillUnits?.fixedStoredGb != null && { fixedStoredGb: prefillUnits.fixedStoredGb }),
+    ...(measuredUnits.secrets && prefillUnits?.secrets != null && { secrets: prefillUnits.secrets }),
     ...(prefillUnits?.scorerVcpuMsPerRequest != null && { scorerVcpuMsPerRequest: prefillUnits.scorerVcpuMsPerRequest }),
     ...(prefillUnits?.scorerBandwidthBytesPerRequest != null && { scorerBandwidthBytesPerRequest: prefillUnits.scorerBandwidthBytesPerRequest }),
     ...(prefillUnits?.scorerKvBPerRequest != null && { scorerKvBPerRequest: prefillUnits.scorerKvBPerRequest }),
