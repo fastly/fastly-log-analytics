@@ -52,10 +52,11 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
                 {"is_probe": 0, "bucket_ts": bucket_epoch, "events": 100, "concurrent_sessions": 5},
                 {"is_probe": 1, "bucket_ts": 0, "events": 100, "concurrent_sessions": 8},
             ]
-        if "/* cmcd:sessions */" in sql:
-            return [{"kind": "new_sessions", "k": str(bucket_epoch), "session_count": 4}]
-        if "/* cmcd:session_breakdowns */" in sql:
-            return [{"kind": "content", "k": "c1", "session_count": 3}]
+        if "/* cmcd:sessions_and_breakdowns */" in sql:
+            return [
+                {"kind": "new_sessions", "k": str(bucket_epoch), "session_count": 4},
+                {"kind": "content", "k": "c1", "session_count": 3},
+            ]
         if "/* cmcd:breakdowns */" in sql:
             return [{"kind": "ot", "k": "v", "session_count": 10, "request_count": 10}]
         return []
@@ -76,7 +77,7 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
         False,
     )
     assert res["has_data"] is True
-    assert len(client.calls) == 8
+    assert len(client.calls) == 6
     ts_sqls = [sql for sql, _ in client.calls if "/* cmcd:timeseries */" in sql]
     assert len(ts_sqls) == 2
     assert ts_sqls[0].startswith("/* cmcd:timeseries */ WITH _ts_events AS (")

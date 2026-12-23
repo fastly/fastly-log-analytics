@@ -555,3 +555,14 @@ def test_network_health_uses_whole_window_asn_percentiles_and_score() -> None:
     assert resp.leaderboard[0].p95_rtt_us == 23270.0
     assert resp.leaderboard[0].p99_rtt_us == 24200.0
     assert resp.leaderboard[0].health_score_now == hs_network._health_score(12000.0, 10000.0, 0.12, 0.0)
+
+
+def test_scoring_source_uses_publication_fence_and_inner_event_timestamp_bound() -> None:
+    from backend.high_scale._common import visible_fact_clauses
+    from backend.routers.session_scoring.scoring_analytics import _scoring_source
+
+    ts_pred = "timestamp >= parseDateTime64BestEffort('2026-11-24T00:00:00Z', 3, 'UTC')"
+    sql = _scoring_source("ignored", ts_predicate=ts_pred)
+    for clause in visible_fact_clauses("request"):
+        assert clause in sql
+    assert "event_timestamp >= parseDateTime64BestEffort('2026-11-24T00:00:00Z', 3, 'UTC')" in sql

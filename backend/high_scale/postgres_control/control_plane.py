@@ -2898,24 +2898,32 @@ class PostgresControlPlane:
         _require_text(service_id, "service_id")
         if width not in (10, 13):
             raise ValueError("width must be 10 (day) or 13 (hour)")
+        start_utc = start.astimezone(UTC)
+        end_utc = end.astimezone(UTC)
+        low_suffix = minute_list_prefix(start_utc - _FLUSH_PARTITION_PAD)
+        high_suffix = minute_list_prefix(end_utc + _FLUSH_PARTITION_PAD)
+        low_bucket = start_utc.strftime("%Y-%m-%dT%H")[:width]
+        high_bucket = end_utc.strftime("%Y-%m-%dT%H")[:width]
         with self.transaction(read_only=True) as connection:
+            anchor = connection.execute(
+                "SELECT left(object_key, strpos(object_key, 'raw/request/') - 1) "
+                "FROM high_scale_source_objects WHERE service_id=%s AND domain='request' "
+                "AND strpos(object_key, 'raw/request/') > 0 LIMIT 1",
+                (service_id,),
+            ).fetchone()
+            if anchor is None:
+                return {}
+            base = str(anchor[0] or "")
+            # Concrete bounds let the planner use the (service_id, object_key) B-tree index directly.
             rows = connection.execute(
-                f"WITH {_REQUEST_KEY_BASE_CTE}, "
-                f"files AS (SELECT left(substring(object_key from '{_FLUSH_TIMESTAMP_RE}'), %s) AS bucket, "
+                f"SELECT bucket, sum(accepted_rows), count(*) FROM ("
+                f"SELECT left(substring(object_key from '{_FLUSH_TIMESTAMP_RE}'), %s) AS bucket, "
                 "accepted_rows FROM high_scale_source_objects "
                 f"WHERE service_id=%s AND domain='request' AND {_INGESTED} "
-                "AND object_key >= (SELECT base || %s FROM anchor) AND object_key < (SELECT base || %s FROM anchor)) "
-                "SELECT bucket, sum(accepted_rows), count(*) FROM files WHERE bucket >= %s AND bucket <= %s "
+                "AND object_key >= %s AND object_key < %s) AS files "
+                "WHERE bucket >= %s AND bucket <= %s "
                 "GROUP BY bucket",
-                (
-                    service_id,
-                    width,
-                    service_id,
-                    minute_list_prefix(start.astimezone(UTC) - _FLUSH_PARTITION_PAD),
-                    minute_list_prefix(end.astimezone(UTC) + _FLUSH_PARTITION_PAD),
-                    start.astimezone(UTC).strftime("%Y-%m-%dT%H")[:width],
-                    end.astimezone(UTC).strftime("%Y-%m-%dT%H")[:width],
-                ),
+                (width, service_id, base + low_suffix, base + high_suffix, low_bucket, high_bucket),
             ).fetchall()
         return {str(bucket): (int(rows_sum or 0), int(files)) for bucket, rows_sum, files in rows}
 

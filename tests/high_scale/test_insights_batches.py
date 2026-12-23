@@ -1299,7 +1299,7 @@ def test_impossible_distance_and_repeated_patterns_prewhere_chdb_parity() -> Non
     from tests.high_scale.test_schema import SERVICE, _Fixture
 
     rp_sql = _base_sql(DETECTIONS["repeated_patterns"], "repeated_patterns")
-    rp_base = rp_sql.split(", meta AS", 1)[0]
+    rp_base = rp_sql.split(", cand AS", 1)[0]
     rp_pre, rp_where = rp_base.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
     assert "client_ip != ''" in rp_pre
     assert "event_timestamp >=" in rp_pre
@@ -3152,3 +3152,53 @@ def test_final_insights_row_count_sampling_chdb_equivalence() -> None:
         assert float(oip_samp["requests"]) == pytest.approx(200.0)
         assert float(oip_samp["error_pct"]) == pytest.approx(float(oip_exact["error_pct"]))
         assert float(oip_samp["median_rate"]) == pytest.approx(float(oip_exact["median_rate"]))
+
+
+def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_limit() -> None:
+    from backend.high_scale.insights.batches import (
+        _IP_OUTLIER_CANDIDATE_LIMIT,
+        DETECTION_BATCHES,
+        _build_beaconing,
+        _build_ip_outlier,
+        _build_ip_outlier_candidates,
+    )
+
+    for stride in (1, 4):
+        b_sql, _ = _build_beaconing(
+            {"repeated_patterns", "repeated_patterns_fp"},
+            present={"ja4"},
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=stride,
+        )
+        assert "cand AS (" in b_sql
+        cand_part, meta_part = b_sql.split("meta AS (", 1)
+        assert "groupUniqArray" not in cand_part
+        assert "count() >= 13 AND (max(sec) - min(sec)) >= 12" in cand_part
+        assert "SELECT entity FROM cand" in meta_part or "SELECT g_ip, entity FROM cand" in meta_part
+
+    assert _IP_OUTLIER_CANDIDATE_LIMIT == 2000
+    cand_sql = _build_ip_outlier_candidates(
+        {"request_size_anomaly", "connection_abuse"},
+        present={"ip", "req_header_bytes", "conn_requests"},
+        rollup_span=None,
+        filter_clause="",
+    )
+    assert "LIMIT 2001" in cand_sql
+    ip_batch = next(b for b in DETECTION_BATCHES if b.name == "ip_outlier")
+    assert ip_batch.parse_candidates is not None
+    at_limit = [{"k": f"198.51.100.{i}"} for i in range(2000)]
+    above_limit = [{"k": f"198.51.100.{i}"} for i in range(2001)]
+    assert len(ip_batch.parse_candidates({"request_size_anomaly"}, at_limit)["ip"]) == 2000  # type: ignore[index,arg-type]
+    assert ip_batch.parse_candidates({"request_size_anomaly"}, above_limit) == {"ip": None}
+
+    empty_sql, _ = _build_ip_outlier(
+        {"request_size_anomaly", "connection_abuse"},
+        present={"ip", "req_header_bytes", "conn_requests"},
+        rollup_span=None,
+        filter_clause="",
+        candidates={"ip": []},
+        candidate_params={},
+    )
+    assert "0 = 1" in empty_sql
+    assert "win_ips" not in empty_sql

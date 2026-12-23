@@ -64,15 +64,14 @@ def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyP
     end = datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
     start_24h = end - timedelta(hours=24)
     bucket_epoch = int((end - timedelta(hours=1)).timestamp())
-    barrier = threading.Barrier(4, timeout=1.5)
+    barrier = threading.Barrier(3, timeout=1.5)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if any(
             m in sql
             for m in (
                 "/* cmcd:timeseries */",
-                "/* cmcd:sessions */",
-                "/* cmcd:session_breakdowns */",
+                "/* cmcd:sessions_and_breakdowns */",
                 "/* cmcd:breakdowns */",
             )
         ):
@@ -293,7 +292,7 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
                     "startup_ratio": 2.5,
                 },
             ]
-        if "/* cmcd:sessions */" in sql:
+        if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [
                 {
                     "kind": "new_sessions",
@@ -309,9 +308,6 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
                     "positive_duration_sum": 450.0,
                     "positive_duration_count": 6,
                 },
-            ]
-        if "/* cmcd:session_breakdowns */" in sql:
-            return [
                 {
                     "kind": "content",
                     "k": "c1",
@@ -377,9 +373,9 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     )
     res = hs_cmcd.cmcd_aggregates(svc, req, "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z", None, False)
 
-    assert len(client.calls) == 4
+    assert len(client.calls) == 3
     markers = {re.search(r"/\* (cmcd:\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
-    assert markers == {"cmcd:timeseries", "cmcd:sessions", "cmcd:session_breakdowns", "cmcd:breakdowns"}
+    assert markers == {"cmcd:timeseries", "cmcd:sessions_and_breakdowns", "cmcd:breakdowns"}
     assert "cmcd:probe" not in markers
 
     # Every query puts service_id, publication_state, timestamps, country filter, and cmcd['sid'] != '' in PREWHERE.
@@ -395,10 +391,8 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     assert "GROUP BY GROUPING SETS ((bucket_ts), ())" in ts_sql
     assert "cityHash64(cmcd['sid']) AS sid_h" in ts_sql
 
-    sess_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:sessions */" in sql)
-    assert "GROUP BY sid_h" in sess_sql
-
-    sb_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:session_breakdowns */" in sql)
+    sb_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:sessions_and_breakdowns */" in sql)
+    assert "GROUP BY GROUPING SETS ((sid_h)," in sb_sql
     assert "sumIf(br," in sb_sql and "avgIf(br," not in sb_sql
 
     bd_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:breakdowns */" in sql)
@@ -445,7 +439,7 @@ def test_cmcd_mixed_sid_coverage_retains_only_measured_request_metrics(
                     "avg_bitrate_all": 1750,
                 }
             ]
-        if "/* cmcd:session_breakdowns */" in sql:
+        if "/* cmcd:sessions_and_breakdowns */" in sql or "/* cmcd:session_breakdowns */" in sql:
             return [
                 {"kind": kind, "k": key, "session_count": 1, "rebuffer_rate": 100, "avg_br_all": 1750}
                 for kind, key in (("country", "US"), ("asn", "7922"), ("content", "show"))
@@ -551,7 +545,7 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
                     "p50_throughput_all": 8000.0,
                 },
             ]
-        if "/* cmcd:sessions */" in sql:
+        if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [
                 {"kind": "new_sessions", "k": str(bucket_epoch), "session_count": 4},
                 {
@@ -561,9 +555,6 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
                     "positive_duration_sum": 1800.0,
                     "positive_duration_count": 12,
                 },
-            ]
-        if "/* cmcd:session_breakdowns */" in sql:
-            return [
                 {
                     "kind": "content",
                     "k": "c1",
@@ -816,9 +807,10 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             },
         )
 
-    assert len(client.calls) == 5
+    assert len(client.calls) == 6
     markers = {re.search(r"/\* (\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
     assert markers == {
+        "rum_analytics_sample_rate_probe",
         "rum_analytics_counts_trends_pages",
         "rum_analytics_vitals",
         "rum_analytics_environments",
@@ -839,10 +831,13 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
         if "rum_analytics_slowest" in sql:
             assert "metric_name = 'ttlb'" in sql
             assert "ARRAY JOIN [('url'," in sql
-        elif "rum_analytics_exceptions" not in sql:
+        elif "rum_analytics_exceptions" not in sql and "rum_analytics_sample_rate_probe" not in sql:
             assert "metric_name != 'ttlb'" in sql
 
     ctp_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_counts_trends_pages" in sql)
+    assert "uniqCombined64(" in ctp_sql and "maxMapIf(" not in ctp_sql
+    env_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_environments" in sql)
+    assert "uniqCombined64(" in env_sql and "maxMapIf(" not in env_sql
     assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
     assert "cityHash64(" in ctp_sql
     assert "WHERE kind != 'page' OR page_rn <= 5" in ctp_sql
@@ -856,6 +851,133 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
     assert model.worst_pages[0].error_rate == 16.67
     assert model.trends is not None and model.trends.lcp == [2.2, None]
     assert model.environments is not None and model.environments.browsers == {"Chrome": 10}
+
+
+def test_assets_and_cmcd_folded_queries_execute_in_chdb() -> None:
+    chdb = pytest.importorskip("chdb")
+    import json
+
+    from backend.high_scale import ingest_controller as hs_svc
+    from backend.high_scale.capture import capture_mask
+
+    sess = chdb.session.Session()
+    try:
+        sess.query(
+            """
+            CREATE TABLE high_scale_batch_publications (
+                batch_id UUID,
+                service_id LowCardinality(String),
+                domain LowCardinality(String),
+                publication_state Enum8('pending' = 1, 'visible' = 2),
+                manifest_version UInt64
+            ) ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, batch_id)
+            """
+        )
+        sess.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            "('00000000-0000-0000-0000-000000000001', 'svc', 'request', 'visible', 1), "
+            "('00000000-0000-0000-0000-000000000001', 'svc', 'cmcd', 'visible', 1)"
+        )
+        sess.query(
+            """
+            CREATE TABLE request_facts (
+                service_id LowCardinality(String),
+                batch_id UUID,
+                publication_state Enum8('pending' = 1, 'visible' = 2),
+                event_timestamp DateTime64(3, 'UTC'),
+                url String,
+                country LowCardinality(String),
+                capture_v1 UInt32,
+                custom_fields Map(String, String)
+            ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+            """
+        )
+        ttl_bit = capture_mask("ttl")
+        sess.query(
+            f"""
+            INSERT INTO request_facts VALUES
+                ('svc', '00000000-0000-0000-0000-000000000001', 'visible', '2026-11-25 10:05:00', '/app.js', 'US', {ttl_bit},
+                 map('cache', 'MISS', 'status', '200', 'resp_bytes', '20480', 'ttl', '120',
+                     'resp_header_content_encoding', '', '_fla_encoding_captured_v1', '1')),
+                ('svc', '00000000-0000-0000-0000-000000000001', 'visible', '2026-11-25 10:06:00', '/style.css', 'US', {ttl_bit},
+                 map('cache', 'HIT', 'status', '200', 'resp_bytes', '1024', 'ttl', '7200',
+                     'resp_header_content_encoding', 'gzip', '_fla_encoding_captured_v1', '1'))
+            """
+        )
+        sess.query(
+            """
+            CREATE TABLE cmcd_projection_facts (
+                service_id LowCardinality(String),
+                batch_id UUID,
+                publication_state Enum8('pending' = 1, 'visible' = 2),
+                event_timestamp DateTime64(3, 'UTC'),
+                cmcd Map(String, String),
+                country LowCardinality(String),
+                asn Nullable(UInt32)
+            ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+            """
+        )
+        sess.query(
+            """
+            INSERT INTO cmcd_projection_facts VALUES
+                ('svc', '00000000-0000-0000-0000-000000000001', 'visible', '2026-11-25 10:05:00',
+                 map('sid', 's1', 'cid', 'c1', 'ot', 'v', 'br', '3000', 'bl', '10', 'mtp', '8000', 'bs', '1'),
+                 'US', 7922),
+                ('svc', '00000000-0000-0000-0000-000000000001', 'visible', '2026-11-25 10:06:00',
+                 map('sid', 's1', 'cid', 'c1', 'ot', 'v', 'br', '3200', 'bl', '12', 'mtp', '8500', 'bs', '0'),
+                 'US', 7922)
+            """
+        )
+
+        def _exec_chdb(sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            rendered = sql
+            for k, v in (params or {}).items():
+                if isinstance(v, datetime):
+                    rep = f"'{v.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S')}'"
+                elif isinstance(v, int):
+                    rep = str(v)
+                else:
+                    rep = "'" + str(v).replace("'", "\\'") + "'"
+                rendered = re.sub(rf"\{{{re.escape(k)}:[^}}]+\}}", rep, rendered)
+            raw = str(sess.query(rendered, "JSONEachRow")).strip()
+            return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        class _ChdbRealClient:
+            def __init__(self) -> None:
+                self._http = type("_H", (), {"_transport": object()})()
+
+            def execute(self, sql: str, params: dict[str, Any] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+                return _exec_chdb(sql, params)
+
+        ch_client = _ChdbRealClient()
+        assets_res = hs_svc.assets_aggregates(
+            _service(ch_client, "svc"),
+            hs_svc.AssetsRequest(filters={}, start_time="2026-11-25T10:00:00Z", end_time="2026-11-25T11:00:00Z"),
+            "2026-11-25T10:00:00Z",
+            "2026-11-25T11:00:00Z",
+        )
+        assert len(assets_res.large_uncompressed_assets) == 1
+        assert assets_res.large_uncompressed_assets[0].url == "/app.js"
+        assert len(assets_res.low_ttl_assets) == 1
+        assert assets_res.low_ttl_assets[0].url == "/app.js"
+
+        cmcd_res = hs_cmcd.cmcd_aggregates(
+            _service(ch_client, "svc"),
+            CmcdRequest(bucket_seconds=300, top_n=10),
+            "2026-11-25T10:00:00Z",
+            "2026-11-25T10:20:00Z",
+            None,
+            False,
+        )
+        cmcd_model = CmcdAggregatesResponse.model_validate(cmcd_res)
+        assert cmcd_model.overview is not None
+        assert cmcd_model.overview.active_sessions == 1
+        assert cmcd_model.overview.avg_session_duration == 60
+        assert cmcd_model.top_content[0].session_count == 1
+        assert cmcd_model.rebuffer_by_country[0].country == "US"
+        assert cmcd_model.rebuffer_by_asn[0].asn == 7922
+    finally:
+        sess.close()
 
 
 @_skip_unless_real_ch

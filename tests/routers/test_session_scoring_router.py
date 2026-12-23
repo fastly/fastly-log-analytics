@@ -1207,7 +1207,7 @@ def test_scoring_time_window_and_endpoint_clamping(monkeypatch):
 def test_scoring_source_and_pre_enablement_degradation(monkeypatch):
     src = _ss._scoring_source("logs_x", {"edge", "timestamp", "ip"})
     assert src.startswith("(SELECT ") and src.endswith(")")
-    assert "FROM request_facts" in src and "publication_state = 'visible'" in src
+    assert "FROM request_facts" in src and "publication_state='visible'" in src
     for col in _SCORING_COLUMNS:
         assert f"AS {col}" in src
 
