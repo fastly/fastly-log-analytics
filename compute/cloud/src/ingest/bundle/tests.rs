@@ -1451,7 +1451,7 @@ fn ttl_bucket_survives_high_cardinality_across_window_hour_and_day_bundles() {
         .unwrap();
     let mut buckets: HashMap<String, i64> = HashMap::new();
     let mut ttl_bucket_total: Option<(i64, bool)> = None;
-    let mut all_fields_ttl_truncated = false;
+    let mut all_fields_ttl_present = false;
     for batch in reader {
         let batch = batch.unwrap();
         let bundle = batch
@@ -1492,8 +1492,8 @@ fn ttl_bucket_survives_high_cardinality_across_window_hour_and_day_bundles() {
                 ("dim_totals", "ttl_bucket") if value.value(i) == "urls" => {
                     ttl_bucket_total = Some((requests.value(i), truncated.value(i)));
                 }
-                ("field_totals", "ttl") => {
-                    all_fields_ttl_truncated = truncated.value(i);
+                ("field_totals", "ttl") | ("all_fields", "ttl") => {
+                    all_fields_ttl_present = true;
                 }
                 _ => {}
             }
@@ -1501,8 +1501,8 @@ fn ttl_bucket_survives_high_cardinality_across_window_hour_and_day_bundles() {
     }
 
     assert!(
-        all_fields_ttl_truncated,
-        "all_fields/ttl should be top-K truncated past DAY_TOP_K"
+        !all_fields_ttl_present,
+        "ttl should not be emitted in all_fields or field_totals"
     );
     assert_eq!(ttl_bucket_total, Some((720, false)));
     assert_eq!(buckets.get("< 60s"), Some(&120));
@@ -5161,7 +5161,7 @@ impl TreeHour {
 
 #[test]
 fn a_tree_folded_hour_is_the_bundle_one_fold_writes() {
-    // Every field and slice stays under its candidate limit, but `age` has twice the values a
+    // Every field and slice stays under its candidate limit, but `digest` has twice the values a
     // bundle writes, spread so that no window or node holds a value's whole count.
     let wide_window = |w: i64| {
         let mut plain = Vec::new();
@@ -5173,7 +5173,7 @@ fn a_tree_folded_hour_is_the_bundle_one_fold_writes() {
                     .format(&time::format_description::well_known::Rfc3339)
                     .unwrap(),
                 "status": 200,
-                "age": n,
+                "digest": format!("d{n}"),
                 "elapsed": 1_000 * (1 + i),
                 "url": format!("/{}", i % 7),
                 "ip": format!("10.0.0.{}", (w + i) % 200),
@@ -5191,7 +5191,7 @@ fn a_tree_folded_hour_is_the_bundle_one_fold_writes() {
     let hour = TreeHour::new((0..SUB_BUNDLE_MIN as i64 + 12).map(wide_window));
     let mut exact = Acc::new(Unit::Hour);
     exact.fold(hour.one_fold(), 1).unwrap();
-    assert!(exact.fields["age"].truncated && exact.fields["age"].values.len() == HOUR_TOP_K);
+    assert!(exact.fields["digest"].truncated && exact.fields["digest"].values.len() == HOUR_TOP_K);
 
     // Enough calls for one full node, then for several.
     let (step, _) = hour.pass(SUB_CHUNK as u32 + 4, &BTreeMap::new());

@@ -331,7 +331,7 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 9;
+pub(super) const PARTIAL_VERSION: u32 = 10;
 
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {

@@ -45,6 +45,17 @@ fn header_bin(bytes: f64) -> &'static str {
     }
 }
 
+/// `security.ts` `SECURITY_CONN_REUSE_BUCKETS`.
+fn conn_reuse_bin(requests: f64) -> &'static str {
+    match requests {
+        n if n <= 1.0 => "1 (New)",
+        n if n <= 5.0 => "2-5",
+        n if n <= 20.0 => "6-20",
+        n if n <= 100.0 => "21-100",
+        _ => ">100",
+    }
+}
+
 /// `assets.ts` classifies the path only, not extensions in a query or fragment.
 pub(super) fn asset_path(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or_default()
@@ -467,6 +478,7 @@ fn write_v3<'a>(
     let mut by_asn: FastMap<(i64, Cow<str>), Series> = FastMap::default();
     let mut header_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
     let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
+    let mut conn_reuse_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
     // `[asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
     let mut assets: FastMap<(&str, Cow<str>, &str, bool, bool), Asset> = FastMap::default();
     // `[status, asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
@@ -632,6 +644,11 @@ fn write_v3<'a>(
             if let Some(h) = c.header.get(i) {
                 *header_bins
                     .entry((step, Cow::Borrowed(header_bin(h))))
+                    .or_default() += 1;
+            }
+            if let Some(cr) = c.conn_requests.get(i).filter(|&v| v.is_finite() && v > 0.0) {
+                *conn_reuse_bins
+                    .entry((step, Cow::Borrowed(conn_reuse_bin(cr))))
                     .or_default() += 1;
             }
             if let Some(sig) = cell(c.waf_sig, i) {
@@ -913,7 +930,11 @@ fn write_v3<'a>(
         }
     }
 
-    for (field, bins) in [("req_header_size", header_bins), ("verified_bot", bot_bins)] {
+    for (field, bins) in [
+        ("req_header_size", header_bins),
+        ("verified_bot", bot_bins),
+        ("conn_reuse", conn_reuse_bins),
+    ] {
         let (kept, total, truncated) = top_timed(bins, |n| *n, DIM_K);
         push_total(out, bucket, "bins", field, total, truncated);
         for (step, value, n) in &kept {

@@ -11,6 +11,8 @@ import type { TimeInterval } from "./dashboard/rollup-query";
 import type { SummaryProjectionSource, SummarySpec } from "./dashboard/summary-projection";
 import type { CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
+  SECURITY_CONN_REUSE_BUCKETS,
+  SECURITY_CONN_REUSE_LAST,
   SECURITY_DIMENSION_BREAKDOWNS,
   bucketOf,
   SECURITY_REQ_HEADER_BUCKETS,
@@ -198,7 +200,7 @@ function createHourAcc(): HourAcc {
       hasFieldIpTotals: true,
       ipTotals: new Map(),
       ipCoverage: new Map(),
-      groups: new Set(["header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
+      groups: new Set(["bins/conn_reuse", "header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
       groupsCut: new Set(),
       bandwidth: 0,
       headerIp: new Map(),
@@ -501,8 +503,11 @@ async function executeReadSecurityResidual(
           }
         }
       }
-      const conn = toStr(connCol?.[i]);
-      if (conn !== null) incField(s, "conn_requests", conn);
+      const bucket5m = Math.floor(ts / FIVE_MINUTES_MS) * FIVE_MINUTES_MS;
+      const conn = toNum(connCol?.[i]);
+      if (conn !== null && conn > 0) {
+        incBin(s, "conn_reuse", bucketOf(conn, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST), bucket5m);
+      }
       const pType = toStr(pTypeCol?.[i]);
       if (pType !== null) incField(s, "p_type", pType);
       const isIpv6 = toStr(ipv6Col?.[i]);
@@ -525,7 +530,6 @@ async function executeReadSecurityResidual(
         addIpSketch(s, "_ref_stem", stem, ip);
       }
 
-      const bucket5m = Math.floor(ts / FIVE_MINUTES_MS) * FIVE_MINUTES_MS;
       const reqHdr = toNum(reqHdrCol?.[i]);
       if (reqHdr !== null && reqHdr > 0) {
         incBin(s, "req_header_size", bucketOf(reqHdr, SECURITY_REQ_HEADER_BUCKETS, SECURITY_REQ_HEADER_LAST), bucket5m);

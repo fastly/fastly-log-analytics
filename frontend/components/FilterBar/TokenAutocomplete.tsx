@@ -20,12 +20,14 @@ import {
 } from '@/components/ui/select'
 import {
   GENERATED_COMMON_FILTER_FIELD_IDS,
+  GENERATED_EXCLUDED_FILTER_PICKER_FIELD_IDS,
   GENERATED_RUM_FILTER_COLUMNS,
   GENERATED_VIRTUAL_FIELD_PREREQS,
 } from '@/lib/generated/catalogMeta.generated'
 import { customFieldPickerLabel, NON_BUILTIN_LOGGABLE_GROUPS } from '@/lib/apiLogFields'
 
 export const COMMON_FIELD_IDS = GENERATED_COMMON_FILTER_FIELD_IDS
+const EXCLUDED_FILTER_PICKER_IDS = new Set<string>(GENERATED_EXCLUDED_FILTER_PICKER_FIELD_IDS)
 
 export const RUM_SUPPORTED_FILTER_COLUMNS = new Set<string>(GENERATED_RUM_FILTER_COLUMNS)
 
@@ -51,6 +53,7 @@ export function useCommonFilterFields() {
     const addField = (id: string, label: string) => {
       if (
         seen.has(id) ||
+        EXCLUDED_FILTER_PICKER_IDS.has(id) ||
         !isVirtualOrCatalogFieldActive(id, {
           activeFieldsReady,
           isFieldActive,

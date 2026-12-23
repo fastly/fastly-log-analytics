@@ -167,7 +167,11 @@ const SECTION_READS: Record<SecuritySectionName, SectionReadDef> = {
   ...BREAKDOWN_SECTION_READS,
   fingerprint_coverage: { groups: ["overview", "all_fields", "field_totals"], columns: ["requests", "count"], allFields: [TLS] },
   req_size_dist: { groups: ["bins", "dim_totals"], columns: ["requests"] },
-  conn_reuse_dist: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["conn_requests"] },
+  conn_reuse_dist: {
+    groups: ["bins", "all_fields", "field_totals", "dim_totals"],
+    columns: ["requests", "count"],
+    allFields: ["conn_requests"],
+  },
   ipv6_adoption: { groups: ["overview", "time_series", "all_fields", "field_totals"], columns: ["requests", "count"], allFields: ["is_ipv6"] },
   proxy_dist: { groups: ["all_fields", "field_totals"], columns: ["count"], allFields: ["p_type"] },
   verified_bots_ts: { groups: ["bins", "dim_totals"], columns: ["requests"] },
@@ -933,21 +937,36 @@ function binTotals(rollup: SecurityRollup, field: string): Map<string, number> {
 }
 
 /**
- * `buildSecurityConnReuseDistSql` over the `all_fields` connection counts:
- * `TRY_CAST(... AS BIGINT) > 0`. Null for a value other than a plain integer
- * or '', whose cast (rounding, whitespace, overflow) is left to DuckDB.
+ * `buildSecurityConnReuseDistSql` over the `bins/conn_reuse` buckets (or, for
+ * legacy summaries written before `conn_reuse` bins existed, `all_fields`
+ * `conn_requests`: `TRY_CAST(... AS BIGINT) > 0`). Null for a legacy value
+ * other than a plain integer or '', whose cast is left to DuckDB.
  */
-function connReuseDist(rollup: SecurityRollup): SecurityBucketItem[] | null {
+function connReuseDist(rollup: SecurityRollup): { items: SecurityBucketItem[]; lowerBound: boolean } | null {
   const totals = new Map<string, number>();
-  for (const [value, count] of sumFields(rollup, "conn_requests")) {
-    if (value === "") continue;
-    if (!/^-?\d{1,15}$/.test(value)) return null;
-    const c = Number(value);
-    if (c <= 0) continue;
-    const label = bucketOf(c, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST);
-    totals.set(label, (totals.get(label) ?? 0) + count);
+  let lowerBound = false;
+  for (const { summary } of rollup.files) {
+    if (summary.groups.has("bins/conn_reuse")) {
+      for (const [label, byBucket] of summary.bins.get("conn_reuse") ?? []) {
+        for (const n of byBucket.values()) totals.set(label, (totals.get(label) ?? 0) + n);
+      }
+      if (summary.binsCut.has("conn_reuse")) lowerBound = true;
+      continue;
+    }
+    for (const [value, count] of summary.fields.get("conn_requests") ?? []) {
+      if (value === "") continue;
+      if (!/^-?\d{1,15}$/.test(value)) return null;
+      const c = Number(value);
+      if (c <= 0) continue;
+      const label = bucketOf(c, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST);
+      totals.set(label, (totals.get(label) ?? 0) + count);
+    }
+    if (summary.totals.get("conn_requests")?.truncated === true) lowerBound = true;
   }
-  return orderedBuckets(totals, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST);
+  return {
+    items: orderedBuckets(totals, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST),
+    lowerBound,
+  };
 }
 
 /**
@@ -1173,8 +1192,8 @@ export async function securityAggregatesFromRollup(
   if (sections.has("conn_reuse_dist")) {
     const dist = connReuseDist(rollup);
     if (!dist) return null;
-    out.conn_reuse_dist = dist;
-    if (fieldCut(rollup, "conn_requests")) lowerBound.push("conn_reuse_dist");
+    out.conn_reuse_dist = dist.items;
+    if (dist.lowerBound) lowerBound.push("conn_reuse_dist");
   }
 
   if (sections.has("ipv6_adoption")) {

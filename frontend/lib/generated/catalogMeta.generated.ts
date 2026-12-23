@@ -654,9 +654,6 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
     "id": "cache",
     "label": "Cache",
     "cardIds": [
-      "ttl",
-      "age",
-      "hits",
       "digest"
     ],
     "tint": {
@@ -710,8 +707,7 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "edge",
       "server_region",
       "tls",
-      "is_ipv6",
-      "conn_requests"
+      "is_ipv6"
     ],
     "tint": {
       "bg": "bg-violet-50/60 dark:bg-violet-950/40",
@@ -729,7 +725,6 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "edge_score_reason_ind",
       "waf",
       "waf_resp",
-      "waf_ms",
       "p_type",
       "p_desc",
       "ja3",
@@ -820,9 +815,6 @@ export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
     "id": "cache",
     "label": "Cache",
     "cardIds": [
-      "ttl",
-      "age",
-      "hits",
       "digest"
     ],
     "tint": {
@@ -869,8 +861,7 @@ export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "edge",
       "server_region",
       "tls",
-      "is_ipv6",
-      "conn_requests"
+      "is_ipv6"
     ],
     "tint": {
       "bg": "bg-violet-50/60 dark:bg-violet-950/40",
@@ -886,7 +877,6 @@ export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "edge_score_reason_ind",
       "waf",
       "waf_resp",
-      "waf_ms",
       "p_type",
       "p_desc",
       "ja3",
@@ -927,9 +917,6 @@ export const GENERATED_CARD_LABELS: Record<string, string> = {
   "ua": "User-Agent",
   "referer": "Referer",
   "resp_header_content_encoding": "Response Content-Encoding",
-  "ttl": "Object TTL",
-  "age": "Object Age",
-  "hits": "Object Hit Count",
   "digest": "Content Digest",
   "city": "City",
   "region": "Region",
@@ -944,12 +931,10 @@ export const GENERATED_CARD_LABELS: Record<string, string> = {
   "server_region": "Server Region",
   "tls": "TLS Version",
   "is_ipv6": "IPv6",
-  "conn_requests": "Conn. Request Count",
   "waf_sig_ind": "NGWAF Signals",
   "edge_score_reason_ind": "Score Reasons",
   "waf": "WAF Executed",
   "waf_resp": "WAF Agent Response",
-  "waf_ms": "WAF Latency (ms)",
   "p_type": "Proxy Type",
   "p_desc": "Proxy Description",
   "ja3": "JA3 Fingerprint",
@@ -972,9 +957,6 @@ export const GENERATED_CARD_FIELDS: string[] = [
   "ua",
   "referer",
   "resp_header_content_encoding",
-  "ttl",
-  "age",
-  "hits",
   "digest",
   "city",
   "region",
@@ -989,12 +971,10 @@ export const GENERATED_CARD_FIELDS: string[] = [
   "server_region",
   "tls",
   "is_ipv6",
-  "conn_requests",
   "waf_sig_ind",
   "edge_score_reason_ind",
   "waf",
   "waf_resp",
-  "waf_ms",
   "p_type",
   "p_desc",
   "ja3",
@@ -1032,6 +1012,14 @@ export const GENERATED_COMMON_FILTER_FIELD_IDS: string[] = [
   "tls_ciphers_sha"
 ];
 
+export const GENERATED_EXCLUDED_FILTER_PICKER_FIELD_IDS: string[] = [
+  "age",
+  "conn_requests",
+  "hits",
+  "ttl",
+  "waf_ms"
+];
+
 export const GENERATED_BOOLEAN_CARD_FIELDS: string[] = [
   "edge",
   "is_ipv6",
@@ -1041,13 +1029,8 @@ export const GENERATED_BOOLEAN_CARD_FIELDS: string[] = [
 export const GENERATED_NUMBER_CARD_FIELDS: string[] = [
   "asn",
   "status",
-  "ttl",
-  "age",
-  "hits",
   "metro",
-  "conn_requests",
-  "waf_resp",
-  "waf_ms"
+  "waf_resp"
 ];
 
 export const GENERATED_CATALOG_DUCKDB_TYPES: Record<string, GeneratedDuckDBColumnType> = {
@@ -1314,9 +1297,6 @@ export const GENERATED_CLOUD_SUMMARY_FIELDS: string[] = [
   "ua",
   "referer",
   "resp_header_content_encoding",
-  "ttl",
-  "age",
-  "hits",
   "digest",
   "city",
   "region",
@@ -1331,12 +1311,10 @@ export const GENERATED_CLOUD_SUMMARY_FIELDS: string[] = [
   "server_region",
   "tls",
   "is_ipv6",
-  "conn_requests",
   "waf_sig_ind",
   "edge_score_reason_ind",
   "waf",
   "waf_resp",
-  "waf_ms",
   "p_type",
   "p_desc",
   "ja3",
@@ -1651,9 +1629,6 @@ export const GENERATED_TOP_N_CARD_IDS: string[] = [
   "ua",
   "referer",
   "resp_header_content_encoding",
-  "ttl",
-  "age",
-  "hits",
   "digest",
   "city",
   "region",
@@ -1668,12 +1643,10 @@ export const GENERATED_TOP_N_CARD_IDS: string[] = [
   "server_region",
   "tls",
   "is_ipv6",
-  "conn_requests",
   "waf_sig_ind",
   "edge_score_reason_ind",
   "waf",
   "waf_resp",
-  "waf_ms",
   "p_type",
   "p_desc",
   "ja3",

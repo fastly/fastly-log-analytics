@@ -185,6 +185,7 @@ def _render_ts() -> str:
     boolean_cards = [fid for fid in cloud_ids if cloud_duckdb_types.get(fid) == "BOOLEAN"]
     number_cards = [fid for fid in cloud_ids if cloud_duckdb_types.get(fid) in ("BIGINT", "DOUBLE")]
     common_filter_ids = catalog.get_common_filter_field_ids()
+    excluded_filter_picker_ids = catalog.get_excluded_filter_picker_field_ids()
     loggable_group_ids = [
         gid for gid in catalog.GROUP_INFO if isinstance(gid, str) and gid not in ("METRICS", "VIRTUAL", "INTERNAL")
     ]
@@ -283,6 +284,8 @@ def _render_ts() -> str:
         f"export const GENERATED_CARD_FIELDS: string[] = {json.dumps(cloud_ids, indent=2)};",
         "",
         f"export const GENERATED_COMMON_FILTER_FIELD_IDS: string[] = {json.dumps(common_filter_ids, indent=2)};",
+        "",
+        f"export const GENERATED_EXCLUDED_FILTER_PICKER_FIELD_IDS: string[] = {json.dumps(excluded_filter_picker_ids, indent=2)};",
         "",
         f"export const GENERATED_BOOLEAN_CARD_FIELDS: string[] = {json.dumps(boolean_cards, indent=2)};",
         "",

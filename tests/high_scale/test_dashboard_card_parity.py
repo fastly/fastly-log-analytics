@@ -47,7 +47,9 @@ def test_compute_dimension_counts_normalizes_values_and_splits_waf_sig_ind() -> 
             "status": 200,
             "ttl": 120.077,
             "age": 0.4,
+            "hits": 7,
             "conn_requests": 3,
+            "waf_ms": 12,
             "edge": True,
             "is_ipv6": False,
             "waf": None,
@@ -81,10 +83,8 @@ def test_compute_dimension_counts_normalizes_values_and_splits_waf_sig_ind() -> 
         key = (item["dimension"], item["value"])
         by_dim_val[key] = by_dim_val.get(key, 0) + item["count"]
 
-    assert by_dim_val[("ttl", "120")] == 1
-    assert by_dim_val[("age", "0")] == 1
-    assert by_dim_val[("conn_requests", "2\u20135")] == 1
-    assert by_dim_val[("conn_requests", "21+")] == 1
+    for excluded in ("ttl", "age", "hits", "conn_requests", "waf_ms"):
+        assert not any(dim == excluded for dim, _ in by_dim_val), f"{excluded} must not be rolled up"
     assert by_dim_val[("edge", "true")] == 1 and by_dim_val[("edge", "false")] == 1
     assert by_dim_val[("waf", "true")] == 1
     assert by_dim_val[("c_speed", "broadband")] == 2
@@ -146,15 +146,9 @@ def test_unfiltered_dashboard_aggregates_normalizes_legacy_rows_enriches_asn_and
         _START,
         _END,
     )
-    assert resp.data["ttl"].total == 6
-    assert [(e.value, e.count) for e in resp.data["ttl"].top] == [(120, 6)]
-    assert resp.data["age"].total == 5
-    assert [(e.value, e.count) for e in resp.data["age"].top] == [(0, 5)]
-    assert [(e.value, e.count) for e in resp.data["conn_requests"].top] == [
-        ("1", 5),
-        ("2\u20135", 5),
-        ("6\u201320", 2),
-    ]
+    assert resp.data["ttl"].total == 0 and resp.data["ttl"].top == []
+    assert resp.data["age"].total == 0 and resp.data["age"].top == []
+    assert resp.data["conn_requests"].total == 0 and resp.data["conn_requests"].top == []
     assert resp.data["c_speed"].total == 8
     assert [(e.value, e.count) for e in resp.data["c_speed"].top] == [("broadband", 8)]
     assert resp.data["p_type"].total == 4
@@ -165,7 +159,8 @@ def test_unfiltered_dashboard_aggregates_normalizes_legacy_rows_enriches_asn_and
     assert resp.data["asn"].total == 7
     assert [(e.value, e.count, e.label) for e in resp.data["asn"].top] == [(15169, 7, "Google LLC (15169)")]
     assert Counter((e.value, e.count) for e in resp.data["waf_sig_ind"].top) == Counter({("SQLI", 4), ("XSS", 4)})
-    assert captured_limits and "ttl" in (captured_limits[0] or {})
+    assert captured_limits and "ttl" not in (captured_limits[0] or {})
+    assert "age" not in (captured_limits[0] or {}) and "conn_requests" not in (captured_limits[0] or {})
 
 
 def test_filtered_dashboard_aggregates_and_field_values_waf_sig_ind_and_ttl_null_guard() -> None:
@@ -202,7 +197,7 @@ def test_filtered_dashboard_aggregates_and_field_values_waf_sig_ind_and_ttl_null
     ttl_sql = next(s for s in calls if "custom_fields['ttl']" in s and "AS v" in s)
     assert "toFloat64OrNull" in ttl_sql and "toFloat64OrZero" not in ttl_sql
     assert resp.data["ttl"].total == 3
-    assert [(e.value, e.count) for e in resp.data["ttl"].top] == [(120, 3)]
+    assert [(e.value, e.count) for e in resp.data["ttl"].top] == [("120", 3)]
     assert resp.data["waf_sig_ind"].total == 8
     assert [(e.value, e.count) for e in resp.data["waf_sig_ind"].top] == [("SQLI", 4), ("XSS", 4)]
     fv = field_values(

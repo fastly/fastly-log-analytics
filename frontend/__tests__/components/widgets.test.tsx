@@ -1819,6 +1819,23 @@ describe('FilterBar, ActiveFiltersBanner, AddFilterDialogContent & FilterValueCe
       expect(useFilterStore.getState().filters[0]).toMatchObject({ column: 'url', value: '/x' })
     })
 
+    it('excludes non-dashboard cache, connection, and WAF latency fields from the filter picker', async () => {
+      const user = userEvent.setup()
+      const excluded = ['age', 'ttl', 'hits', 'conn_requests', 'waf_ms']
+      const fields = [
+        { id: 'status', label: 'Response Status', group: null },
+        ...excluded.map(id => ({ id, label: id, group: 'B' })),
+      ]
+      fields.forEach(field => mocks.activeFields.add(field.id))
+      mocks.logFieldsCatalog.mockReturnValue({ data: { fields } })
+      renderDialogContent()
+      await user.click(screen.getByRole('combobox', { name: 'Field' }))
+      expect(await screen.findByRole('option', { name: 'Response Status' })).toBeInTheDocument()
+      for (const id of excluded) {
+        expect(screen.queryByRole('option', { name: id })).not.toBeInTheDocument()
+      }
+    })
+
     it('fills the value from a suggestion without submitting', async () => {
       mocks.fieldValues = { values: [{ value: 'US', label: 'United States', count: 1200 }] }
       const user = userEvent.setup()
