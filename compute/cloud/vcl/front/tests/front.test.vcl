@@ -1291,3 +1291,207 @@ sub static_and_html_stream_or_compress_safely {
   assert.false(beresp.do_stream);
   assert.true(beresp.cacheable);
 }
+
+
+// @scope: recv
+sub api_cache_strips_spoofed_headers_and_passes_unauth_or_bootstrap {
+  testing.inject_variable("req.is_ssl", true);
+  testing.fixed_time("2026-10-29 12:34:56");
+  set req.http.x-fla-api-sid = "BBBBBBBBBBBBBBBBBBBBBB";
+  set req.http.x-fla-api-role = "admin";
+  set req.http.x-fla-api-cache = "status";
+  set req.url = "/api/log-extents";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-sid);
+  assert.is_notset(req.http.x-fla-api-role);
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/header-badge";
+  set req.http.Cookie = "fla_session=s1; fla_cdn=forged";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-sid);
+  assert.state(pass);
+
+  set req.url = "/api/realtime/seed";
+  set req.http.Cookie = "fla_session=s1; fla_cdn=forged";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-sid);
+  assert.state(pass);
+
+  declare local var.payload STRING;
+  declare local var.sig STRING;
+  set var.payload = "AAAAAAAAAAAAAAAAAAAAAA~analyst~1893456000~" + substr(digest.hash_sha256("s1"), 0, 16) + "~logs/";
+  set var.sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.payload), 2, 64);
+  set req.http.Cookie = "fla_session=s1; fla_cdn=" + var.payload + "~" + var.sig;
+  set req.url = "/api/bootstrap";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-sid);
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/log-extents?fresh=true";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/log-extents";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-sid, "AAAAAAAAAAAAAAAAAAAAAA");
+  assert.equal(req.http.x-fla-api-role, "analyst");
+  assert.equal(req.http.x-fla-api-cache, "status");
+  assert.state(lookup);
+
+  set req.url = "/api/log-fields/catalog?v=abc123";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "catalog");
+  assert.state(lookup);
+
+  set req.url = "/api/realtime/seed";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "realtime");
+  assert.state(lookup);
+
+  set req.url = "/api/log-extents";
+  set req.method = "POST";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+}
+
+
+// @scope: hash
+sub mock_api_cache_build_hash {
+  set req.http.x-test-build-hash = "called";
+}
+
+
+// @scope: hash
+sub api_cache_status_hashes_url_host_sid_and_build {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.url = "/api/log-extents";
+  set req.http.host = "fla.example";
+  set req.http.Cookie = "fla_session=user-a";
+  set req.http.x-fla-api-cache = "status";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(digest.hash_sha256(req.url) req.http.host) "api-sid:"
+      ) "AAAAAAAAAAAAAAAAAAAAAA"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_catalog_hashes_path_host_optional_v_and_build {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.url = "/api/log-fields/catalog?service_id=ignored";
+  set req.http.host = "fla.example";
+  set req.http.Cookie = "fla_session=user-a";
+  set req.http.x-fla-api-cache = "catalog";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(digest.hash_sha256("/api/log-fields/catalog") req.http.host)
+  );
+}
+
+
+// @scope: hash
+sub api_cache_catalog_versioned_hashes_v_param {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.url = "/api/log-fields/catalog?v=sha1";
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-cache = "catalog";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(digest.hash_sha256("/api/log-fields/catalog") req.http.host) "v:sha1"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_realtime_hashes_url_host_and_sid_without_build {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.url = "/api/realtime/seed";
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-cache = "realtime";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_hash");
+  assert.is_notset(req.http.x-test-build-hash);
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(digest.hash_sha256(req.url) req.http.host) "api-sid:"
+      ) "AAAAAAAAAAAAAAAAAAAAAA"
+    )
+  );
+}
+
+
+// @scope: fetch
+sub api_cache_honors_surrogate_control_and_strips_vary_cookie {
+  set req.url = "/api/log-extents";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-cache = "status";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/json";
+  set beresp.http.Cache-Control = "private, max-age=15, stale-while-revalidate=30";
+  set beresp.http.Surrogate-Control = "max-age=30, stale-while-revalidate=15";
+  set beresp.http.Surrogate-Key = "fla-status-AAAAAAAAAAAAAAAAAAAAAA";
+  set beresp.http.Vary = "Cookie";
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.equal(beresp.ttl, 30s);
+  assert.equal(beresp.stale_while_revalidate, 15s);
+  assert.equal(beresp.http.Cache-Control, "private, max-age=15, stale-while-revalidate=30");
+  assert.is_notset(beresp.http.Vary);
+  assert.state(deliver);
+
+  set beresp.http.Set-Cookie = "fla_cdn=rotate";
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+  unset beresp.http.Set-Cookie;
+
+  set beresp.http.Cache-Control = "private, no-store";
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+}
+
+
+// @scope: deliver
+sub api_cache_deliver_strips_surrogate_and_internal_headers_keeping_private {
+  testing.inject_variable("fastly.ff.visits_this_service", 0);
+  set req.url = "/api/log-extents";
+  set req.http.x-fla-api-cache = "status";
+  set resp.status = 200;
+  set resp.http.Cache-Control = "private, max-age=15, stale-while-revalidate=30";
+  set resp.http.Surrogate-Key = "fla-status-AAAAAAAAAAAAAAAAAAAAAA";
+  set resp.http.Surrogate-Control = "max-age=30, stale-while-revalidate=15";
+  set resp.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set resp.http.x-fla-api-role = "analyst";
+  set resp.http.x-fla-api-cache = "status";
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.http.Cache-Control, "private, max-age=15, stale-while-revalidate=30");
+  assert.is_notset(resp.http.Surrogate-Key);
+  assert.is_notset(resp.http.Surrogate-Control);
+  assert.is_notset(resp.http.x-fla-api-sid);
+  assert.is_notset(resp.http.x-fla-api-role);
+  assert.is_notset(resp.http.x-fla-api-cache);
+  assert.is_notset(resp.http.Vary);
+}

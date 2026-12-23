@@ -4,6 +4,7 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleCloudAnalyticalRequest, resetCloudMetadataCache } from "./adapter";
+import { setCloudBuildSha, versionedCloudStaticUrl } from "./metadata-cache";
 import { useBootstrap } from "@/hooks/useBootstrap";
 import { queryKeys } from "@/lib/api";
 import { setCloudModeRuntime } from "./mode";
@@ -78,6 +79,17 @@ describe("Cloud scan metadata", () => {
     expect((await handleCloudAnalyticalRequest(scan()))?.ok).toBe(true);
     expect((await handleCloudAnalyticalRequest(scan()))?.ok).toBe(true);
     expect(calls(fetcher)).toEqual(["/api/log-extents", "/api/log-fields/catalog", "/api/services"]);
+  });
+
+  it("appends ?v=<build_sha> only to versioned Cloud static metadata URLs", () => {
+    expect(versionedCloudStaticUrl("/api/log-fields/catalog")).toBe("/api/log-fields/catalog");
+    setCloudBuildSha("uncommitted");
+    expect(versionedCloudStaticUrl("/api/rum/versions")).toBe("/api/rum/versions");
+    setCloudBuildSha("abc123def");
+    expect(versionedCloudStaticUrl("/api/log-fields/catalog")).toBe("/api/log-fields/catalog?v=abc123def");
+    expect(versionedCloudStaticUrl("/api/rum/versions")).toBe("/api/rum/versions?v=abc123def");
+    expect(versionedCloudStaticUrl("/api/log-fields/catalog?v=custom")).toBe("/api/log-fields/catalog?v=custom");
+    expect(versionedCloudStaticUrl("/api/services")).toBe("/api/services");
   });
 
   it("refetches after the short reuse window and after any write", async () => {

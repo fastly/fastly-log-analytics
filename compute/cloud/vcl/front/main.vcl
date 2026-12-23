@@ -26,6 +26,9 @@ sub vcl_recv {
   if (!req.is_ssl && req.url.path !~ "^/_tick$|^/_flush$") {
     unset req.http.x-fla-fos-service;
     unset req.http.x-fla-api-file;
+    unset req.http.x-fla-api-sid;
+    unset req.http.x-fla-api-role;
+    unset req.http.x-fla-api-cache;
     error 801 "Force TLS";
   }
   if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {
@@ -42,6 +45,9 @@ sub vcl_recv {
     unset req.http.x-fla-tick-pass;
     unset req.http.x-fla-auth-fail;
     unset req.http.x-fla-api-file;
+    unset req.http.x-fla-api-sid;
+    unset req.http.x-fla-api-role;
+    unset req.http.x-fla-api-cache;
     unset req.http.x-fla-fos-service;
     unset req.http.x-fla-fos-bucket;
     unset req.http.x-fla-fos-region;
@@ -100,45 +106,89 @@ sub vcl_recv {
     } else {
       set var.cdn_cookie = "";
     }
-    # Admin page shells hold no data; a verified admin CDN credential may read them from cache.
-    # Any failed check falls back to Compute, which owns the redirect, 403 and cookie clearing.
+    # Non-throwing fla_cdn verification shared by admin shells and cacheable API reads.
+    # Any failed check falls back to Compute, which owns auth denials and cookie clearing.
+    declare local var.cdn_verified_sid STRING;
+    declare local var.cdn_verified_role STRING;
+    set var.cdn_verified_sid = "";
+    set var.cdn_verified_role = "";
+    declare local var.api_cache_kind STRING;
+    set var.api_cache_kind = "";
+    if (
+      (req.method == "GET" || req.method == "HEAD") &&
+      req.url.qs !~ "(?i)(^|&)fresh=(true|1)(&|$)"
+    ) {
+      if (req.url.path ~ "^/api/(log-fields/catalog|rum/versions)$") {
+        set var.api_cache_kind = "catalog";
+      } else if (req.url.path ~ "^/api/(log-extents|header-badge)$") {
+        set var.api_cache_kind = "status";
+      } else if (req.url.path == "/api/realtime/seed") {
+        set var.api_cache_kind = "realtime";
+      }
+    }
+    declare local var.is_admin_shell BOOL;
+    set var.is_admin_shell = false;
     if (
       (req.method == "GET" || req.method == "HEAD") &&
       #ROUTES_ADMIN_1_BEGIN
       req.url.path ~ "^/(logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" &&
       #ROUTES_ADMIN_1_END
+      var.cdn_cookie != ""
+    ) {
+      set var.is_admin_shell = true;
+    }
+    if (
+      (req.method == "GET" || req.method == "HEAD") &&
+      (var.is_admin_shell || var.api_cache_kind != "") &&
       var.cdn_cookie != "" &&
       req.http.Cookie:fla_session &&
-      var.cdn_cookie ~ "^(([A-Za-z0-9]{22})~admin~([0-9]{10})~([0-9a-f]{16})(?:~([0-9]{1,20}))?~([A-Za-z0-9._/-]*))~([0-9a-f]{64})$"
+      var.cdn_cookie ~ "^(([A-Za-z0-9]{22})~(admin|analyst|analyst_masked|analyst-no-pii|no_pii)~([0-9]{10})~([0-9a-f]{16})(?:~([0-9]{1,20}))?~([A-Za-z0-9._/-]*))~([0-9a-f]{64})$"
     ) {
-      declare local var.shell_payload STRING;
-      declare local var.shell_exp STRING;
-      declare local var.shell_shash STRING;
-      declare local var.shell_epoch STRING;
-      declare local var.shell_msg STRING;
-      declare local var.shell_sig STRING;
-      declare local var.shell_secret STRING;
-      declare local var.shell_auth_epoch STRING;
-      set var.shell_payload = re.group.1;
-      set var.shell_exp = re.group.3;
-      set var.shell_shash = re.group.4;
-      set var.shell_epoch = if(re.group.5 && re.group.5 != "", re.group.5, "0");
-      set var.shell_msg = if(re.group.5 && re.group.5 != "", "fla-cdn-v2~" + var.shell_payload, "fla-cdn-v1~" + var.shell_payload);
-      set var.shell_sig = re.group.7;
-      set var.shell_secret = table.lookup(fla_front_auth, "cdn_key", "");
-      set var.shell_auth_epoch = table.lookup(fla_front_auth, "auth_epoch", "0");
-      if (var.shell_auth_epoch == "" || var.shell_auth_epoch !~ "^[0-9]{1,20}$") {
-        set var.shell_auth_epoch = "0";
+      declare local var.v_payload STRING;
+      declare local var.v_sid STRING;
+      declare local var.v_role STRING;
+      declare local var.v_exp STRING;
+      declare local var.v_shash STRING;
+      declare local var.v_epoch STRING;
+      declare local var.v_msg STRING;
+      declare local var.v_sig STRING;
+      declare local var.v_secret STRING;
+      declare local var.v_auth_epoch STRING;
+      set var.v_payload = re.group.1;
+      set var.v_sid = re.group.2;
+      set var.v_role = re.group.3;
+      set var.v_exp = re.group.4;
+      set var.v_shash = re.group.5;
+      set var.v_epoch = if(re.group.6 && re.group.6 != "", re.group.6, "0");
+      set var.v_msg = if(re.group.6 && re.group.6 != "", "fla-cdn-v2~" + var.v_payload, "fla-cdn-v1~" + var.v_payload);
+      set var.v_sig = re.group.8;
+      set var.v_secret = table.lookup(fla_front_auth, "cdn_key", "");
+      set var.v_auth_epoch = table.lookup(fla_front_auth, "auth_epoch", "0");
+      if (var.v_auth_epoch == "" || var.v_auth_epoch !~ "^[0-9]{1,20}$") {
+        set var.v_auth_epoch = "0";
       }
       if (
-        var.shell_secret != "" &&
-        digest.secure_is_equal(digest.hmac_sha256(var.shell_secret, var.shell_msg), "0x" + var.shell_sig) &&
-        var.shell_shash == substr(digest.hash_sha256(req.http.Cookie:fla_session), 0, 16) &&
-        var.shell_epoch == var.shell_auth_epoch &&
-        std.atoi(var.shell_exp) > std.atoi(strftime({"%s"}, now))
+        var.v_secret != "" &&
+        digest.secure_is_equal(digest.hmac_sha256(var.v_secret, var.v_msg), "0x" + var.v_sig) &&
+        var.v_shash == substr(digest.hash_sha256(req.http.Cookie:fla_session), 0, 16) &&
+        var.v_epoch == var.v_auth_epoch &&
+        std.atoi(var.v_exp) > std.atoi(strftime({"%s"}, now))
       ) {
-        set req.http.x-fla-shell = "admin";
+        set var.cdn_verified_sid = var.v_sid;
+        set var.cdn_verified_role = var.v_role;
       }
+    }
+    if (var.is_admin_shell && var.cdn_verified_role == "admin") {
+      set req.http.x-fla-shell = "admin";
+    }
+    if (
+      var.api_cache_kind != "" &&
+      var.cdn_verified_sid != "" &&
+      (var.cdn_verified_role == "admin" || var.cdn_verified_role == "analyst")
+    ) {
+      set req.http.x-fla-api-sid = var.cdn_verified_sid;
+      set req.http.x-fla-api-role = var.cdn_verified_role;
+      set req.http.x-fla-api-cache = var.api_cache_kind;
     }
     declare local var.browser_file_key STRING;
     set var.browser_file_key = "";
@@ -371,6 +421,19 @@ sub vcl_recv {
   if (req.method != "GET" && req.method != "HEAD") {
     return(pass);
   }
+  if (
+    req.restarts == 0 &&
+    req.http.x-fla-api-sid &&
+    (req.http.x-fla-api-cache == "catalog" || req.http.x-fla-api-cache == "status" || req.http.x-fla-api-cache == "realtime") &&
+    req.url.qs !~ "(?i)(^|&)fresh=(true|1)(&|$)" &&
+    (
+      (req.http.x-fla-api-cache == "catalog" && req.url.path ~ "^/api/(log-fields/catalog|rum/versions)$") ||
+      (req.http.x-fla-api-cache == "status" && req.url.path ~ "^/api/(log-extents|header-badge)$") ||
+      (req.http.x-fla-api-cache == "realtime" && req.url.path == "/api/realtime/seed")
+    )
+  ) {
+    return(lookup);
+  }
   #ROUTES_BEGIN
   if (req.url.path ~ "^/(api|auth|share-login|setup)(\.(html|txt)|/|$)") {
     return(pass);
@@ -396,6 +459,15 @@ sub vcl_recv {
 
 sub vcl_hash {
 #FASTLY hash
+  if (req.http.x-fla-api-cache == "catalog" && req.http.x-fla-api-sid) {
+    set req.hash += req.url.path;
+    set req.hash += req.http.host;
+    if (req.url.qs ~ "(^|&)v=") {
+      set req.hash += "v:" + subfield(req.url.qs, "v", "&");
+    }
+    call fla_build_hash;
+    return(hash);
+  }
   set req.hash += req.url;
   set req.hash += req.http.host;
   if (req.http.x-fla-fos-service) {
@@ -409,6 +481,14 @@ sub vcl_hash {
     if (req.http.x-fla-shell) {
       set req.hash += "shell:";
       set req.hash += req.http.x-fla-shell;
+    }
+    if (req.http.x-fla-api-cache == "status" && req.http.x-fla-api-sid) {
+      set req.hash += "api-sid:";
+      set req.hash += req.http.x-fla-api-sid;
+    } else if (req.http.x-fla-api-cache == "realtime" && req.http.x-fla-api-sid) {
+      set req.hash += "api-sid:";
+      set req.hash += req.http.x-fla-api-sid;
+      return(hash);
     }
     call fla_build_hash;
   }
@@ -553,6 +633,53 @@ sub vcl_fetch {
     call fla_stream_or_compress;
     return(deliver);
   }
+  # Verified API reads let Compute emit Surrogate-Control/Surrogate-Key while keeping Cache-Control private.
+  if (
+    req.http.x-fla-api-sid &&
+    req.http.x-fla-api-cache &&
+    beresp.status == 200 &&
+    !beresp.http.Set-Cookie &&
+    beresp.http.Cache-Control !~ "(?i)no-store" &&
+    beresp.http.Content-Type ~ "^application/json" &&
+    req.url.qs !~ "(?i)(^|&)fresh=(true|1)(&|$)" &&
+    (
+      (req.http.x-fla-api-cache == "catalog" && req.url.path ~ "^/api/(log-fields/catalog|rum/versions)$") ||
+      (req.http.x-fla-api-cache == "status" && req.url.path ~ "^/api/(log-extents|header-badge)$") ||
+      (req.http.x-fla-api-cache == "realtime" && req.url.path == "/api/realtime/seed")
+    )
+  ) {
+    if (beresp.http.Surrogate-Control ~ "(?i)\bmax-age=([0-9]+)") {
+      declare local var.api_ttl INTEGER;
+      set var.api_ttl = std.atoi(re.group.1);
+      if (beresp.http.Age) {
+        set var.api_ttl -= std.atoi(beresp.http.Age);
+      }
+      if (var.api_ttl > 0) {
+        set beresp.cacheable = true;
+        set beresp.ttl = 1s;
+        set beresp.ttl *= var.api_ttl;
+        set beresp.stale_while_revalidate = 0s;
+        if (beresp.http.Surrogate-Control ~ "(?i)\bstale-while-revalidate=([0-9]+)") {
+          if (std.atoi(re.group.1) > 0) {
+            set beresp.stale_while_revalidate = 1s;
+            set beresp.stale_while_revalidate *= std.atoi(re.group.1);
+          }
+        }
+        set beresp.stale_if_error = 0s;
+        if (beresp.http.Surrogate-Control ~ "(?i)\bstale-if-error=([0-9]+)") {
+          if (std.atoi(re.group.1) > 0) {
+            set beresp.stale_if_error = 1s;
+            set beresp.stale_if_error *= std.atoi(re.group.1);
+          }
+        }
+        unset beresp.http.Vary;
+        if (beresp.gzip) {
+          set beresp.http.Vary = "Accept-Encoding";
+        }
+        return(deliver);
+      }
+    }
+  }
   if (
     #ROUTES_FETCH_PASS_BEGIN
     req.url.path ~ "^/(api|auth|share-login|setup|logs|admin|provision|log-fields|services)(\.(html|txt)|/|$)" ||
@@ -648,6 +775,10 @@ sub vcl_deliver {
   if (fastly.ff.visits_this_service == 0) {
     unset resp.http.x-fla-auth-fail;
     unset resp.http.Surrogate-Key;
+    unset resp.http.Surrogate-Control;
+    unset resp.http.x-fla-api-sid;
+    unset resp.http.x-fla-api-role;
+    unset resp.http.x-fla-api-cache;
     unset resp.http.x-fla-fos-bucket;
     unset resp.http.x-fla-fos-region;
     unset resp.http.x-fla-fos-service;
@@ -744,6 +875,9 @@ sub vcl_error {
   if (obj.status == 801) {
     unset req.http.x-fla-fos-service;
     unset req.http.x-fla-api-file;
+    unset req.http.x-fla-api-sid;
+    unset req.http.x-fla-api-role;
+    unset req.http.x-fla-api-cache;
     if (!req.http.Host || req.http.Host !~ "^[A-Za-z0-9.-]+(:[0-9]{1,5})?$" || req.url !~ "^/") {
       set obj.status = 400;
       set obj.response = "Bad Request";

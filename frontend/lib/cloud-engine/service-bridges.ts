@@ -1,5 +1,5 @@
 import type { components } from "./cloud-api.generated";
-import { fetchCloudMetadata } from "./metadata-cache";
+import { fetchCloudMetadata, versionedCloudStaticUrl } from "./metadata-cache";
 import type { ProductRole } from "@/types/product-role";
 
 export interface CloudServiceStatusOptions {
@@ -39,7 +39,7 @@ export async function cloudServiceStatus(
   const service = payload.services?.find((item) => item.service_id === targetServiceId);
   if (!service) return Response.json({ detail: { error: "service_not_found" } }, { status: 404 });
   if (match[2] === "versions") {
-    const versions = await fetch("/api/rum/versions", { signal: request.signal });
+    const versions = await fetch(versionedCloudStaticUrl("/api/rum/versions"), { signal: request.signal });
     if (!versions.ok) return versions;
     const available = await versions.json() as components["schemas"]["RumVersionsResponse"];
     const current = service.rum?.faro_version ?? service.faro_version ?? null;

@@ -126,6 +126,7 @@ import {
   invalidateCloudMetadataCache,
   resetCloudMetadataCache,
   seedCloudMetadata,
+  setCloudBuildSha,
 } from "./metadata-cache";
 import { cloudRumMutation } from "./rum-management";
 import { cloudLoggingSettings } from "./logging-settings";
@@ -472,6 +473,7 @@ async function processNativeCloudBootstrap(
     return response;
   }
   acceptCurrent();
+  setCloudBuildSha(payload.build_sha);
   const userObj =
     user && typeof user === "object"
       ? (user as { id?: string | null; role?: string | null })

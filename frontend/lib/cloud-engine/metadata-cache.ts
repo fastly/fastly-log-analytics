@@ -18,9 +18,28 @@ type MetadataEntry = {
 };
 let metadataEpoch = 0;
 let metadataAbortEpoch = 0;
+let cloudBuildSha: string | null = null;
 const activeMetadataControllers = new Set<AbortController>();
 const metadataCache = new Map<string, MetadataEntry>();
 const metadataInvalidationListeners = new Set<() => void>();
+
+export function setCloudBuildSha(sha: string | null): void {
+  const trimmed = sha?.trim() ?? "";
+  cloudBuildSha = trimmed && trimmed !== "uncommitted" ? trimmed : null;
+}
+
+export function versionedCloudStaticUrl(path: string): string {
+  if (!cloudBuildSha) return path;
+  const parsed = new URL(path, "http://localhost");
+  if (
+    (parsed.pathname !== "/api/log-fields/catalog" && parsed.pathname !== "/api/rum/versions") ||
+    parsed.searchParams.has("v")
+  ) {
+    return path;
+  }
+  parsed.searchParams.set("v", cloudBuildSha);
+  return `${parsed.pathname}${parsed.search}`;
+}
 
 export function currentCloudMetadataEpoch(): number {
   return metadataEpoch;
@@ -31,6 +50,7 @@ export function resetCloudMetadataCache(
 ): void {
   const abortActive = options.abortActive ?? true;
   metadataEpoch += 1;
+  cloudBuildSha = null;
   if (abortActive) {
     metadataAbortEpoch += 1;
     for (const controller of activeMetadataControllers) {
@@ -106,7 +126,8 @@ export async function fetchCloudMetadata(path: string, signal: AbortSignal): Pro
     const evict = () => {
       if (metadataCache.get(path) === created) metadataCache.delete(path);
     };
-    const value = fetchRetrying(path, { signal: controller.signal })
+    const requestPath = versionedCloudStaticUrl(path);
+    const value = fetchRetrying(requestPath, { signal: controller.signal })
       .then(async (response) => ({
         status: response.status,
         contentType: response.headers.get("content-type"),
