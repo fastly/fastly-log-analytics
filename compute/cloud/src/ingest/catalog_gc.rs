@@ -102,6 +102,21 @@ pub fn completed_at(value: &Value) -> Option<u64> {
     value.get("completed_at").and_then(Value::as_u64)
 }
 
+/// Compact operational status without dumping mark-phase `keep`/`visited` key lists.
+pub fn status_summary(value: &Value) -> Value {
+    let pending_count = value["pending"].as_array().map_or(0, Vec::len);
+    serde_json::json!({
+        "phase": value["phase"],
+        "started_at": value["started_at"],
+        "completed_at": value["completed_at"],
+        "deleted": value["deleted"].as_u64().unwrap_or(0),
+        "bytes": value["bytes"].as_u64().unwrap_or(0),
+        "last_error": value["last_error"],
+        "prefix_idx": value["prefix_idx"].as_u64().unwrap_or(0),
+        "pending_count": pending_count,
+    })
+}
+
 fn is_ephemeral_cursor(key: &str, catalog_prefix: &str) -> bool {
     key.strip_prefix(catalog_prefix).is_some_and(|rel| {
         rel.starts_with("cursor-") || rel.starts_with("forks-") || rel.starts_with("delta-")
@@ -833,6 +848,12 @@ mod tests {
         assert_eq!(err, None);
         assert_eq!(deleted, 3);
         assert!(bytes > 0);
+        let summary = status_summary(&rt.kv.borrow()[GC_KEY].value);
+        assert_eq!(summary["phase"], "done");
+        assert_eq!(summary["deleted"], 3);
+        assert_eq!(summary["bytes"], bytes);
+        assert!(summary.get("keep").is_none());
+        assert!(summary.get("visited").is_none());
         let mut gone: Vec<String> = rt
             .deleted
             .borrow()

@@ -193,6 +193,9 @@ fn status(runtime: &impl Runtime) -> Outcome {
             "last_sweep": get(retention::STATE_KEY)
                 .as_ref()
                 .and_then(retention::last_sweep_of),
+            "catalog_gc": get(crate::ingest::catalog_gc::GC_KEY)
+                .as_ref()
+                .map(crate::ingest::catalog_gc::status_summary),
             "backfill": get(crate::ingest::BACKFILL_KEY),
         }),
         None,
