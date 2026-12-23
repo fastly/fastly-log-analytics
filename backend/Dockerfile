@@ -83,6 +83,7 @@ COPY compute/Cargo.toml compute/Cargo.lock ./
 COPY compute/cloud/Cargo.toml ./cloud/Cargo.toml
 RUN mkdir -p cloud/src && touch cloud/src/lib.rs && printf 'fn main() {}\n' > cloud/src/main.rs && printf 'fn main() {}\n' > cloud/src/test_server.rs
 COPY compute/common ./common
+COPY compute/hs-fast ./hs-fast
 COPY compute/scorer/Cargo.toml compute/scorer/fastly.toml ./scorer/
 COPY compute/scorer/src ./scorer/src
 COPY compute/scorer/fixtures ./scorer/fixtures
@@ -93,7 +94,9 @@ WORKDIR /src/compute/scorer
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/compute/target \
     fastly compute build --auto-yes \
-    && cp pkg/session-scorer.tar.gz /session-scorer.tar.gz
+    && cp pkg/session-scorer.tar.gz /session-scorer.tar.gz \
+    && cargo build --release --manifest-path /src/compute/Cargo.toml -p fastly-hs-fast \
+    && cp /src/compute/target/release/libhs_fast.so /libhs_fast.so
 
 FROM python:3.13-slim-bookworm@sha256:281d39ff02e3b389401586134ff9e6572954687822a58055ec07a60ded4e0b7f AS runner
 
@@ -150,6 +153,7 @@ COPY --chown=app:app scripts/generate_openapi.py scripts/clickhouse_replay.py sc
 COPY --chown=app:app scripts/dev/verify_observability.py scripts/dev/
 COPY --chown=app:app compute/scorer/matrix.default.json ./compute/scorer/matrix.default.json
 COPY --from=scorer-builder --chown=app:app /session-scorer.tar.gz ./compute/scorer/pkg/session-scorer.tar.gz
+COPY --from=scorer-builder /libhs_fast.so /usr/local/lib/libhs_fast.so
 
 COPY --chown=app:app catalog_data/ ./catalog_data/
 # backend/core/fos_client.py resolves bundled ASN org names from this frontend asset.

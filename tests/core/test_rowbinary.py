@@ -1,0 +1,113 @@
+"""Unit tests for ClickHouse RowBinary encoding."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+
+from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+from backend.core.clickhouse.rowbinary import can_encode_rowbinary, encode_rowbinary
+
+pytestmark = pytest.mark.no_postgres
+
+
+def _read_varuint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if b < 0x80:
+            return val, pos
+        shift += 7
+
+
+def test_uuid_uses_clickhouse_little_endian_halves() -> None:
+    u = uuid.UUID("01020304-0506-0708-090a-0b0c0d0e0f10")
+    cols = ["service_id", "bucket_start", "dimension", "value", "request_count", "batch_id", "publication_state"]
+    assert can_encode_rowbinary("request_aggregates", cols)
+    body = encode_rowbinary(
+        "request_aggregates",
+        cols,
+        [("svc", datetime(2026, 12, 22, 12, 0, tzinfo=UTC), "status", "200", 42, str(u), "visible")],
+    )
+    pos = 0
+    svc_len, pos = _read_varuint(body, pos)
+    assert body[pos : pos + svc_len] == b"svc"
+    pos += svc_len + 4  # bucket_start UInt32
+    dim_len, pos = _read_varuint(body, pos)
+    pos += dim_len
+    val_len, pos = _read_varuint(body, pos)
+    pos += val_len + 8  # request_count UInt64
+    raw_uuid = body[pos : pos + 16]
+    assert raw_uuid == bytes.fromhex("0807060504030201100f0e0d0c0b0a09")
+    assert body[pos + 16 : pos + 17] == b"\x02"
+
+
+def test_request_facts_direct_cf_and_invalid_values_rejected() -> None:
+    cols = [
+        "service_id",
+        "event_id",
+        "event_timestamp",
+        "ingest_timestamp",
+        "source_object_key",
+        "source_object_version",
+        "line_ordinal",
+        "transform_version",
+        "batch_id",
+        "publication_state",
+        "capture_v1",
+        "country",
+        "client_ip",
+        "url",
+        "custom_fields",
+        "cmcd",
+        *PROMOTED_CF_COLUMNS,
+    ]
+    assert can_encode_rowbinary("request_facts", cols)
+    now = datetime(2026, 12, 22, 12, 0, 1, 234000, tzinfo=UTC)
+    row = (
+        "svc",
+        str(uuid.uuid4()),
+        now,
+        now,
+        "raw/k.gz",
+        "v1",
+        7,
+        "t1",
+        str(uuid.uuid4()),
+        "visible",
+        123,
+        "US",
+        "198.51.100.1",
+        "/ok",
+        {"custom": "val"},
+        {"sid": "s1"},
+        *("" for _ in PROMOTED_CF_COLUMNS),
+    )
+    body = encode_rowbinary("request_facts", cols, [row])
+    assert len(body) > 100
+
+    with pytest.raises(ValueError):
+        encode_rowbinary("request_facts", cols, [row[:-1]])
+    with pytest.raises(ValueError):
+        encode_rowbinary(
+            "performance_minute_summary",
+            ["edge_processing_sum_ms"],
+            [(float("nan"),)],
+        )
+    with pytest.raises(ValueError):
+        encode_rowbinary(
+            "request_aggregates",
+            ["request_count"],
+            [(-1,)],
+        )
+    with pytest.raises(ValueError):
+        encode_rowbinary(
+            "request_aggregates",
+            ["publication_state"],
+            [("invalid",)],
+        )

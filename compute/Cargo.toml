@@ -1,5 +1,5 @@
 [workspace]
-members = ["cloud", "scorer", "common"]
+members = ["cloud", "scorer", "common", "hs-fast"]
 resolver = "2"
 
 [workspace.package]

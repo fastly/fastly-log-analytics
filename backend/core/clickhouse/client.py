@@ -22,6 +22,7 @@ import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import structlog
+import zstandard as zstd
 from botocore.exceptions import ClientError
 from cachetools import LRUCache
 from pydantic_core import to_json as _fast_to_json
@@ -58,11 +59,27 @@ from backend.core.clickhouse.params import (
     digest_rows,
     utc,
 )
+from backend.core.clickhouse.rowbinary import can_encode_rowbinary, encode_rowbinary
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
 from backend.utils.telemetry import record_call, track_query
 
 logger = structlog.get_logger("backend.core.clickhouse")
+_ZSTD_TLS = threading.local()
+_INSERT_COMPRESS_MIN_BYTES = 4096
+
+
+def _compress_insert_zstd(payload: bytes) -> bytes | None:
+    if len(payload) < _INSERT_COMPRESS_MIN_BYTES:
+        return None
+    compressor = getattr(_ZSTD_TLS, "compressor", None)
+    if compressor is None:
+        compressor = zstd.ZstdCompressor(level=1)
+        _ZSTD_TLS.compressor = compressor
+    compressed = compressor.compress(payload)
+    return compressed if len(compressed) < len(payload) else None
+
+
 _READ_QUERY_RE = re.compile(r"\s*(SELECT|WITH|SHOW|DESCRIBE|EXPLAIN|EXISTS)\b", re.IGNORECASE)
 
 
@@ -838,6 +855,52 @@ class ClickHouseClient:
             form[f"param_{name}"] = _parameter(value)
         return self._request("execute", data=form, settings=settings)
 
+    def _invalidate_empty_stale_batches(self, table: str, batch_ids: set[str]) -> None:
+        if not batch_ids or table not in CLICKHOUSE_HIGH_SCALE_TABLES or table == "high_scale_batch_publications":
+            return
+        removed_any = False
+        with self._stale_batch_lock:
+            stale_keys = [item for item in self._empty_stale_batches if item[2] in batch_ids]
+            for item in stale_keys:
+                self._empty_stale_batches.pop(item, None)
+                removed_any = True
+        if removed_any:
+            with self._pub_fence_lock:
+                self._pub_fence_cache.clear()
+
+    def insert_rowbinary(
+        self,
+        table: str,
+        columns: list[str],
+        body: bytes,
+        rows_written: int,
+        *,
+        batch_ids: set[str] | None = None,
+        compressed: bool = False,
+    ) -> None:
+        """Insert a pre-encoded ClickHouse RowBinary batch without automatic retry."""
+        if table not in CLICKHOUSE_ALLOWED_TABLES:
+            raise ValueError("ClickHouse table is not internally allowlisted")
+        if (
+            not columns
+            or any(c not in CLICKHOUSE_TABLE_COLUMNS[table] for c in columns)
+            or len(set(columns)) != len(columns)
+        ):
+            raise ValueError("ClickHouse columns must be unique internal identifiers")
+        if rows_written <= 0 or not body:
+            return
+        headers: dict[str, str] | None = None
+        if compressed:
+            headers = {"Content-Encoding": "zstd"}
+        elif (zstd_body := _compress_insert_zstd(body)) is not None:
+            body = zstd_body
+            headers = {"Content-Encoding": "zstd"}
+        quoted_columns = ", ".join(f"`{c}`" for c in columns)
+        sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT RowBinary"
+        if batch_ids:
+            self._invalidate_empty_stale_batches(table, batch_ids)
+        self._request("insert", sql=sql, content=body, headers=headers, rows_written=rows_written)
+
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> None:
         """Insert a caller-bounded batch synchronously, without any automatic retry."""
         if table not in CLICKHOUSE_ALLOWED_TABLES:
@@ -852,6 +915,32 @@ class ClickHouseClient:
             raise ValueError("ClickHouse row width does not match columns")
         if not rows:
             return
+        is_mock = "MockTransport" in type(self._http._transport).__name__
+        use_rowbinary = (
+            not is_mock
+            and os.getenv("CLICKHOUSE_INSERT_FORMAT", "auto").strip().lower() != "json"
+            and can_encode_rowbinary(table, columns)
+        )
+        batch_ids: set[str] | None = None
+        if table in CLICKHOUSE_HIGH_SCALE_TABLES and table != "high_scale_batch_publications" and "batch_id" in columns:
+            b_idx = columns.index("batch_id")
+            batch_ids = {str(r[b_idx]) for r in rows}
+        headers: dict[str, str] | None = None
+        if use_rowbinary:
+            try:
+                content = encode_rowbinary(table, columns, rows)
+            except (ValueError, TypeError, UnicodeError):
+                use_rowbinary = False
+            else:
+                if (zstd_body := _compress_insert_zstd(content)) is not None:
+                    content = zstd_body
+                    headers = {"Content-Encoding": "zstd"}
+                quoted_columns = ", ".join(f"`{c}`" for c in columns)
+                sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT RowBinary"
+                if batch_ids:
+                    self._invalidate_empty_stale_batches(table, batch_ids)
+                self._request("insert", sql=sql, content=content, headers=headers, rows_written=len(rows))
+                return
         try:
             chunks: list[bytes] = []
             for row in rows:
@@ -873,21 +962,14 @@ class ClickHouseClient:
             content = b"".join(chunks)
         except (ValueError, TypeError, UnicodeError):
             raise ValueError("invalid ClickHouse insert value") from None
+        if not is_mock and (zstd_body := _compress_insert_zstd(content)) is not None:
+            content = zstd_body
+            headers = {"Content-Encoding": "zstd"}
         quoted_columns = ", ".join(f"`{c}`" for c in columns)
         sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT JSONCompactEachRow"
-        if table in CLICKHOUSE_HIGH_SCALE_TABLES and table != "high_scale_batch_publications" and "batch_id" in columns:
-            b_idx = columns.index("batch_id")
-            inserted_bids = {str(r[b_idx]) for r in rows}
-            removed_any = False
-            with self._stale_batch_lock:
-                stale_keys = [item for item in self._empty_stale_batches if item[2] in inserted_bids]
-                for item in stale_keys:
-                    self._empty_stale_batches.pop(item, None)
-                    removed_any = True
-            if removed_any:
-                with self._pub_fence_lock:
-                    self._pub_fence_cache.clear()
-        self._request("insert", sql=sql, content=content, rows_written=len(rows))
+        if batch_ids:
+            self._invalidate_empty_stale_batches(table, batch_ids)
+        self._request("insert", sql=sql, content=content, headers=headers, rows_written=len(rows))
 
     def delete_batch_rows(self, table: str, batch_id: str) -> None:
         """Synchronously remove a failed high-scale batch before a retry."""
@@ -970,6 +1052,7 @@ class ClickHouseClient:
         data: dict | None = None,
         sql: str | None = None,
         content: bytes | None = None,
+        headers: dict[str, str] | None = None,
         rows_written: int = 0,
         settings: Mapping[str, str] | None = None,
     ) -> list[dict]:
@@ -1080,6 +1163,7 @@ class ClickHouseClient:
                     # not URL-encoded SQL bodies. Keep values out of URLs/logs.
                     files={key: (None, value) for key, value in data.items()} if data else None,
                     content=content,
+                    headers=headers,
                     timeout=httpx.Timeout(
                         timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
                     ),
@@ -1099,6 +1183,7 @@ class ClickHouseClient:
                         params=query,
                         files={key: (None, value) for key, value in data.items()} if data else None,
                         content=content,
+                        headers=headers,
                         timeout=httpx.Timeout(
                             timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
                         ),

@@ -710,6 +710,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastly-hs-fast"
+version = "3.0.0-rc2"
+dependencies = [
+ "ahash",
+ "serde",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
 name = "fastly-log-analytics-cloud"
 version = "3.0.0-rc2"
 dependencies = [

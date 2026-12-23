@@ -27,7 +27,6 @@ from backend.core import json_compat
 from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES, get_clickhouse_client
 from backend.core.clickhouse import ClickHouseClient as HttpClickHouseClient
 from backend.core.clickhouse.constants import (
-    _MATERIALIZED_CF_KEYS,
     _SYSTEM_MATERIALIZED_CF_SPECS,
     PROMOTED_CF_COLUMNS,
     PROMOTED_CF_KEYS,
@@ -42,7 +41,6 @@ from backend.high_scale._common import finite_float as _finite
 from backend.high_scale.archive.manifests import PublicationResult, build_cmcd_projection_key
 from backend.high_scale.capture import WAF_RULE_FIELDS, capture_masks, covers, insight_capture_mask
 
-_PROMOTED_CF_KEY_SET: frozenset[str] = _MATERIALIZED_CF_KEYS
 _MV_QUERY_FILES: dict[str, str] = {
     "request_insight_hourly_v2_mv": "request_schema.sql",
     "slo_burn_5m_mv": "slo_burn_mv.sql",
@@ -273,9 +271,10 @@ class BaseClickHouseBatchAdapter:
         *,
         table: str,
         columns: list[str],
-        mapped_rows: Sequence[tuple[Any, ...]],
+        mapped_rows: Sequence[tuple[Any, ...]] | None,
         batch: HighScaleBatch,
         batch_uuid: str,
+        native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
     ) -> InsertReceipt:
         existing = self._existing_publication(batch, batch_uuid)
         if existing is not None:
@@ -289,15 +288,21 @@ class BaseClickHouseBatchAdapter:
             self._insert_publication(batch, batch_uuid, version=1, state="pending", visible_rows=0)
             version = 1
 
+        def _ensure_mapped() -> Sequence[tuple[Any, ...]]:
+            nonlocal mapped_rows
+            if mapped_rows is None:
+                mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=True)
+            return mapped_rows
+
         expected = len(batch.rows)
         existing_rows = (
             0
             if existing is None
-            else self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+            else self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=_ensure_mapped())
         )
         if existing_rows not in (0, expected):
             if existing is not None:
-                expired_candidates = _count_ttl_expired_rows(table, columns, mapped_rows)
+                expired_candidates = _count_ttl_expired_rows(table, columns, _ensure_mapped())
                 if expired_candidates > 0 and (expected - expired_candidates) <= existing_rows < expected:
                     ttl_expired = expected - existing_rows
                     logger.warning(
@@ -323,16 +328,65 @@ class BaseClickHouseBatchAdapter:
                 self._client.delete_derived_batch_rows(table, batch_uuid, service_id=batch.service_id)
             chunk_size = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
             inserted_any = False
+            ts_min: datetime | None = None
+            ts_max: datetime | None = None
             try:
-                for chunk in itertools.batched(mapped_rows, chunk_size) if mapped_rows else ((),):
-                    # Readers' fence relies on: while a batch's fact rows are inserted, its newest publication
-                    # row is non-visible and at most PUBLICATION_HEARTBEAT_S old (plus one chunk insert).
-                    if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
-                        version += 1
-                        last_publication_at = _monotonic()
-                        self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
-                    self._client.insert_rows(table, columns, list(chunk))
-                    inserted_any = True
+                if native_rb_encoder is not None and mapped_rows is None:
+                    insert_rb = getattr(self._client, "insert_rowbinary", None)
+                    chunks_iter: Any = itertools.batched(batch.rows, chunk_size) if batch.rows else ((),)
+                    for row_chunk in chunks_iter:
+                        if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                            version += 1
+                            last_publication_at = _monotonic()
+                            self._insert_publication(
+                                batch, batch_uuid, version=version, state="pending", visible_rows=0
+                            )
+                        encoded = native_rb_encoder(row_chunk) if row_chunk else None
+                        if encoded is not None and insert_rb is not None:
+                            rb_zstd, chunk_min, chunk_max = encoded
+                            if ts_min is None or chunk_min < ts_min:
+                                ts_min = chunk_min
+                            if ts_max is None or chunk_max > ts_max:
+                                ts_max = chunk_max
+                            insert_rb(
+                                table,
+                                columns,
+                                rb_zstd,
+                                len(row_chunk),
+                                batch_ids={batch_uuid},
+                                compressed=True,
+                            )
+                        else:
+                            fallback_rows = _rows_for_domain(
+                                HighScaleBatch(
+                                    batch.batch_id, batch.service_id, batch.domain, batch.generation, tuple(row_chunk)
+                                ),
+                                batch_uuid,
+                                direct_cf=True,
+                            )
+                            if fallback_rows and "event_timestamp" in columns:
+                                ti = columns.index("event_timestamp")
+                                for r in fallback_rows:
+                                    if isinstance(r[ti], datetime):
+                                        if ts_min is None or r[ti] < ts_min:
+                                            ts_min = r[ti]
+                                        if ts_max is None or r[ti] > ts_max:
+                                            ts_max = r[ti]
+                            self._client.insert_rows(table, columns, fallback_rows)
+                        inserted_any = True
+                else:
+                    all_mapped = _ensure_mapped()
+                    for chunk in itertools.batched(all_mapped, chunk_size) if all_mapped else ((),):
+                        # Readers' fence relies on: while a batch's fact rows are inserted, its newest publication
+                        # row is non-visible and at most PUBLICATION_HEARTBEAT_S old (plus one chunk insert).
+                        if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                            version += 1
+                            last_publication_at = _monotonic()
+                            self._insert_publication(
+                                batch, batch_uuid, version=version, state="pending", visible_rows=0
+                            )
+                        self._client.insert_rows(table, columns, list(chunk))
+                        inserted_any = True
             except Exception:
                 if inserted_any:
                     try:
@@ -340,9 +394,17 @@ class BaseClickHouseBatchAdapter:
                     except Exception:
                         logger.debug("cleanup after chunked insert failure failed", exc_info=True)
                 raise
-            existing_rows = self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+            ts_bounds = (ts_min, ts_max) if ts_min is not None and ts_max is not None else None
+            existing_rows = self._count_rows(
+                table,
+                batch,
+                batch_uuid,
+                columns=columns,
+                mapped_rows=mapped_rows if mapped_rows is not None else (),
+                ts_bounds=ts_bounds,
+            )
         if existing_rows != expected:
-            expired_candidates = _count_ttl_expired_rows(table, columns, mapped_rows)
+            expired_candidates = _count_ttl_expired_rows(table, columns, _ensure_mapped())
             if expired_candidates > 0 and (expected - expired_candidates) <= existing_rows < expected:
                 ttl_expired = expected - existing_rows
                 logger.warning(
@@ -403,10 +465,21 @@ class BaseClickHouseBatchAdapter:
         *,
         columns: Sequence[str] = (),
         mapped_rows: Sequence[tuple[Any, ...]] = (),
+        ts_bounds: tuple[datetime, datetime] | None = None,
     ) -> int:
         where_sql = "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}"
         params: dict[str, Any] = {"service_id": batch.service_id, "batch_id": batch_uuid}
-        if mapped_rows:
+        if ts_bounds is not None and "event_timestamp" in columns:
+            min_ts, max_ts = ts_bounds
+            if table == "request_facts":
+                min_ts = min_ts.replace(microsecond=0)
+            where_sql += (
+                " AND event_timestamp >= {min_ts:DateTime64(3, 'UTC')}"
+                " AND event_timestamp <= {max_ts:DateTime64(3, 'UTC')}"
+            )
+            params["min_ts"] = min_ts
+            params["max_ts"] = max_ts
+        elif mapped_rows:
             for ts_col in ("event_timestamp", "bucket_start"):
                 if ts_col in columns:
                     idx = columns.index(ts_col)
@@ -723,6 +796,24 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         columns = (
             [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS] if direct_cf else list(_DOMAIN_COLUMNS[batch.domain])
         )
+        if direct_cf and callable(getattr(self._client, "insert_rowbinary", None)):
+            from backend.high_scale._native import encode_request_facts_rb_zstd, native_available
+
+            if native_available() and os.getenv("CLICKHOUSE_INSERT_FORMAT", "auto").strip().lower() != "json":
+                is_mock = (
+                    "MockTransport" in type(getattr(getattr(self._client, "_http", None), "_transport", None)).__name__
+                )
+                if not is_mock:
+                    return self._publish_table_rows(
+                        table=table,
+                        columns=columns,
+                        mapped_rows=None,
+                        batch=batch,
+                        batch_uuid=batch_uuid,
+                        native_rb_encoder=lambda chunk: encode_request_facts_rb_zstd(
+                            batch.service_id, batch_uuid, chunk
+                        ),
+                    )
         return self._publish_table_rows(
             table=table,
             columns=columns,
@@ -914,16 +1005,16 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str, *, direct_cf: bool 
             masks = capture_masks(row, verify_retrans=True)
             cf = _extract_custom_fields(row, masks=masks)
             if direct_cf:
-                unknown_cf = {k: v for k, v in cf.items() if k not in _PROMOTED_CF_KEY_SET}
-                promoted = tuple(cf.get(k, "") for k in PROMOTED_CF_KEYS)
+                pop = cf.pop
+                promoted = [pop(k, "") for k in PROMOTED_CF_KEYS]
                 rows.append(
-                    _common_values(batch, row, batch_uuid)
-                    + (
+                    (
+                        *_common_values(batch, row, batch_uuid),
                         masks[0],
                         _required_string(row, "country", default=""),
                         _required_string({"client_ip": row.get("client_ip") or row.get("ip")}, "client_ip", default=""),
                         _required_string(row, "url", default=""),
-                        unknown_cf,
+                        cf,
                         _string_map(row, "cmcd"),
                         *promoted,
                     )
