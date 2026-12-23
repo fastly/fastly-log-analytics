@@ -52,6 +52,8 @@ pub const REVISIT_INTERVAL_S: i64 = 6 * 3600;
 pub const RETIRE_GRACE_S: i64 = 600;
 /// Catalog bundles are checked for a missing file at most this often (one listing).
 pub const HEAL_INTERVAL_S: i64 = 21_600;
+/// Closed hours may lag this far behind wall-clock before `bundle_health` reports delayed.
+pub const BUNDLE_HEALTH_GRACE_S: i64 = 7200;
 pub const STATE_KEY: &str = "summary:bundle_state";
 /// The CMCD bundler's state.
 pub const CMCD_STATE_KEY: &str = "summary:cmcd_bundle_state";

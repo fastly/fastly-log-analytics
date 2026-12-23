@@ -750,6 +750,25 @@ pub fn task_schedules(
         Some(crate::ingest::catalog_gc::GC_INTERVAL_S),
         "maintenance_turn",
     ));
+    for row in &mut schedules {
+        let Some(task) = row["task"].as_str() else {
+            continue;
+        };
+        if let Some(health) = state.stage_health.get(task) {
+            let existing = row["last_run_time"].as_str().and_then(|s| {
+                // Compare RFC3339 strings directly (UTC Z format from rfc3339_from_secs).
+                let candidate = super::rfc3339_from_secs(health.last_run);
+                (s >= candidate.as_str()).then_some(())
+            });
+            if existing.is_none() {
+                row["last_run_time"] = json!(super::rfc3339_from_secs(health.last_run));
+            }
+            row["last_outcome"] = json!(health.outcome);
+            if let Some(code) = &health.last_error_code {
+                row["last_error_code"] = json!(code);
+            }
+        }
+    }
     schedules
 }
 

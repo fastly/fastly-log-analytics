@@ -166,4 +166,36 @@ describe('SystemHealthCard in Cloud mode', () => {
     expect(screen.queryByText('DEGRADED')).not.toBeInTheDocument()
     expect(screen.getByText(`20 / ${TICK_BACKEND_CALL_CEILING}`)).toBeInTheDocument()
   })
+
+  it('surfaces Summary Bundles lag, stuck partials, and safe error code', async () => {
+    setCloudModeRuntime(true)
+    const now = Date.now()
+    server.use(
+      http.get('*/api/sync-status', () =>
+        HttpResponse.json({
+          configured: true,
+          last_tick_at: new Date(now - 10_000).toISOString(),
+          clock_interval_s: 60,
+          cron_runs: [{ started_at: new Date(now - 10_000).toISOString(), backend_calls: 4, outcome: 'done' }],
+          bundle_health: {
+            status: 'error',
+            behind_hours: 4,
+            stuck_partials: 1,
+            last_error_code: 'partial_unreadable_loop:shield_edges_max',
+            failing_stages: ['summary_bundle', 'rum_compact'],
+          },
+        }),
+      ),
+    )
+
+    renderCloudHealthCard()
+    await waitFor(() => {
+      expect(screen.getByTestId('summary-bundle-health')).toBeInTheDocument()
+    })
+    expect(screen.getByText('ERROR')).toBeInTheDocument()
+    expect(screen.getByText(/4h behind/)).toBeInTheDocument()
+    expect(screen.getByText(/1 stuck partial/)).toBeInTheDocument()
+    expect(screen.getByText(/partial_unreadable_loop:shield_edges_max/)).toBeInTheDocument()
+    expect(screen.getByText(/summary_bundle, rum_compact/)).toBeInTheDocument()
+  })
 })

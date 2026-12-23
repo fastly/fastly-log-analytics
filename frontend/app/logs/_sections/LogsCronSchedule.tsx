@@ -88,6 +88,11 @@ export const CRON_GROUPS = [
 export type CronScheduleEntry = components['schemas']['CronScheduleEntry']
 export type CronSchedule = Pick<WithRequired<CronScheduleEntry, 'task'>, 'task' | 'disabled_reason' | 'last_run_time' | 'next_run_time'> & {
   schedule_basis?: string
+  last_outcome?: string | null
+  last_error_code?: string | null
+  behind_hours?: number | null
+  stuck_partials?: number | null
+  next_hour?: number | null
 }
 export type ActiveCronJob = { id: number | string; started_at?: string | null }
 
@@ -148,16 +153,43 @@ export function CronScheduleBox({
   }
 
   const isRunning = !!activeJob
+  const hasError = Boolean(schedule.last_error_code) || schedule.last_outcome === 'error'
+  const behindHours = schedule.behind_hours ?? 0
+  const stuckPartials = schedule.stuck_partials ?? 0
+  const isDelayed = !hasError && (behindHours > 0 || stuckPartials > 0)
   const borderColor = isRunning
     ? 'border-blue-500/60 shadow-[0_0_8px_rgba(59,130,246,0.15)] bg-blue-500/5'
-    : 'border-muted bg-muted/20'
+    : hasError
+      ? 'border-red-500/50 bg-red-500/5'
+      : isDelayed
+        ? 'border-amber-500/50 bg-amber-500/5'
+        : 'border-muted bg-muted/20'
+  const rightLabel = hasError
+    ? (schedule.last_error_code || 'error')
+    : stuckPartials > 0
+      ? `${stuckPartials} stuck`
+      : behindHours > 0
+        ? `${behindHours}h behind`
+        : null
+  const rightTip = hasError
+    ? `Latest error: ${schedule.last_error_code || 'error'}${schedule.last_run_time ? ` (${full(schedule.last_run_time)} ${abbr()})` : ''}`
+    : isDelayed
+      ? [
+          behindHours > 0 ? `${behindHours}h behind closed-hour grace window` : null,
+          stuckPartials > 0 ? `${stuckPartials} stuck partial${stuckPartials === 1 ? '' : 's'}` : null,
+        ].filter(Boolean).join(' · ')
+      : schedule.next_run_time
+        ? `${full(schedule.next_run_time)} ${abbr()}`
+        : schedule.schedule_basis
+          ? 'Runs when eligible work is available; no fixed next execution time'
+          : 'Disabled'
 
   return (
     <div className={`relative flex flex-col justify-center border rounded-md px-2.5 h-8 shrink-0 transition-all ${borderColor} min-w-[130px] flex-1`}>
       {isRunning && <div className="absolute inset-0 rounded-md border border-blue-500/50 animate-pulse pointer-events-none" />}
       <div className="flex items-center gap-2 w-full">
         <CronTip
-          className={`text-[9px] font-bold uppercase tracking-wider shrink-0 ${isRunning ? 'text-blue-700 dark:text-blue-300' : 'text-muted-foreground'}`}
+          className={`text-[9px] font-bold uppercase tracking-wider shrink-0 ${isRunning ? 'text-blue-700 dark:text-blue-300' : hasError ? 'text-red-600 dark:text-red-500' : isDelayed ? 'text-amber-700 dark:text-amber-500' : 'text-muted-foreground'}`}
           side="top"
           contentClass="max-w-[250px] text-xs"
           tip={CRON_EXPLANATIONS[schedule.task] || 'Background job.'}
@@ -187,8 +219,13 @@ export function CronScheduleBox({
             <CronTip className="truncate pr-1 flex-1 min-w-0 tabular-nums" tip={schedule.last_run_time ? `${full(schedule.last_run_time)} ${abbr()}` : schedule.schedule_basis ? 'No execution recorded in available history' : 'Never'}>
               Last: {schedule.last_run_time ? <TimeAgo timestamp={schedule.last_run_time} /> : schedule.schedule_basis ? 'No record' : 'Never'}
             </CronTip>
-            <CronTip className="truncate w-[62px] text-right shrink-0 tabular-nums" tip={schedule.next_run_time ? `${full(schedule.next_run_time)} ${abbr()}` : schedule.schedule_basis ? 'Runs when eligible work is available; no fixed next execution time' : 'Disabled'}>
-              Next: {!schedule.next_run_time && schedule.schedule_basis ? 'Waiting' : <NextRunCountdown when={schedule.next_run_time} />}
+            <CronTip
+              className={`truncate ${rightLabel ? 'max-w-[96px] font-mono font-medium' : 'w-[62px]'} text-right shrink-0 tabular-nums ${hasError ? 'text-red-600 dark:text-red-500' : isDelayed ? 'text-amber-700 dark:text-amber-500' : ''}`}
+              tip={rightTip}
+            >
+              {rightLabel ?? (
+                <>Next: {!schedule.next_run_time && schedule.schedule_basis ? 'Waiting' : <NextRunCountdown when={schedule.next_run_time} />}</>
+              )}
             </CronTip>
           </div>
         )}

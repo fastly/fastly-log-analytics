@@ -57,12 +57,14 @@ export const adminStreamHooks = {
   makeCronRunsApplier,
 }
 
-type BootstrapHeaderBadge = Schema<'ShareHeaderBadgeResponse'>
+type BootstrapHeaderBadge = Schema<'ShareHeaderBadgeResponse'> & {
+  bundle_health?: { status?: 'ok' | 'delayed' | 'error' } | null
+}
 interface BootstrapShape {
   header_badge?: BootstrapHeaderBadge | null
   [key: string]: unknown
 }
-type BadgeStreamEvent = Schema<'ShareHeaderBadgeResponse'>
+type BadgeStreamEvent = BootstrapHeaderBadge
 
 interface IngestEventFrame {
   id?: string
@@ -183,6 +185,9 @@ export function useHeaderBadgeStream(enabled: boolean) {
                     : payload.request === null
                       ? null
                       : { ...prev.header_badge?.request, ...payload.request },
+                ...(payload.bundle_health !== undefined
+                  ? { bundle_health: payload.bundle_health }
+                  : {}),
               },
             }
           })
@@ -300,6 +305,9 @@ export function useHeaderBadgeStream(enabled: boolean) {
             latest_log_at:
               payload.latest_log_at !== undefined ? payload.latest_log_at : prev.header_badge?.latest_log_at ?? null,
             local_rows: payload.local_rows !== undefined ? payload.local_rows : prev.header_badge?.local_rows ?? null,
+            ...(payload.bundle_health !== undefined
+              ? { bundle_health: payload.bundle_health }
+              : {}),
           },
         }
       })

@@ -146,4 +146,37 @@ describe('Cloud cron schedule evidence', () => {
     rerender(tab(null))
     expect(screen.queryByTestId('cron-clock')).not.toBeInTheDocument()
   })
+
+  it('highlights lagging and erroring maintenance stages with safe codes', () => {
+    const { rerender } = render(
+      <CronScheduleBox
+        schedule={{
+          task: 'summary_bundle',
+          last_run_time: '2025-12-31T23:55:00Z',
+          next_run_time: null,
+          schedule_basis: 'maintenance_turn',
+          behind_hours: 4,
+          stuck_partials: 0,
+        }}
+      />,
+    )
+    expect(screen.getByText('4h behind')).toBeInTheDocument()
+    expect(screen.queryByText('Next: Waiting')).not.toBeInTheDocument()
+
+    rerender(
+      <CronScheduleBox
+        schedule={{
+          task: 'summary_bundle',
+          last_run_time: '2025-12-31T23:55:00Z',
+          next_run_time: null,
+          schedule_basis: 'maintenance_turn',
+          last_outcome: 'error',
+          last_error_code: 'partial_unreadable_loop:shield_edges_max',
+          behind_hours: 4,
+          stuck_partials: 1,
+        }}
+      />,
+    )
+    expect(screen.getByText('partial_unreadable_loop:shield_edges_max')).toBeInTheDocument()
+  })
 })

@@ -4936,6 +4936,7 @@ fn dispatch(
             state.runs.insert(0, run.clone());
             state.runs.truncate(MAX_HISTORY_ENTRIES);
             state.jobs.merge(&jobs);
+            record_stage_health(state, &rows, now);
             if converted_raw_files > 0 || svc.data_reset.is_some() {
                 state.jobs.maint.next_check_at = None;
                 state.jobs.compact.next_check_at = None;
@@ -4991,6 +4992,93 @@ fn dispatch(
     })
 }
 
+const TRACKED_HEALTH_STAGES: &[&str] = &[
+    "summary_bundle",
+    "request_compact",
+    "rum_compact",
+    "retention_sweep",
+    "catalog_gc",
+    "log_compact",
+    "delete_history",
+    "storage_reconcile",
+    "delete_data",
+    "ngwaf_bots",
+];
+const CRITICAL_HEALTH_STAGES: &[&str] = &["summary_bundle", "request_compact", "rum_compact"];
+
+/// Reduces a stage error string to an allowlisted safe code without object keys, URLs, or secrets.
+pub fn safe_stage_error_code(raw: &str) -> String {
+    let is_token = |s: &str, max: usize| {
+        !s.is_empty()
+            && s.len() <= max
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    let mut parts = raw.trim().split(':');
+    let Some(first) = parts.next() else {
+        return "stage_error".into();
+    };
+    if matches!(first, "partial_unreadable" | "partial_unreadable_loop") {
+        if let Some(reason) = parts.next().filter(|s| is_token(s, 40)) {
+            return format!("{first}:{reason}");
+        }
+        return first.into();
+    }
+    if is_token(first, 64) {
+        first.into()
+    } else {
+        "stage_error".into()
+    }
+}
+
+fn record_stage_health(state: &mut CronState, rows: &[(WritableLogKind, Value)], now: u64) {
+    for (kind, row) in rows {
+        if *kind != WritableLogKind::CronRuns {
+            continue;
+        }
+        let Some(stage) = row["cron_kind"].as_str() else {
+            continue;
+        };
+        if !TRACKED_HEALTH_STAGES.contains(&stage) {
+            continue;
+        }
+        let outcome = row["outcome"].as_str().unwrap_or("unknown");
+        if outcome == "idle" {
+            continue;
+        }
+        let raw_started = row["started_at"].as_u64().unwrap_or(0);
+        let last_run = if raw_started > 1_000_000_000_000 {
+            raw_started / 1000
+        } else if raw_started > 0 {
+            raw_started
+        } else {
+            now
+        };
+        if state
+            .stage_health
+            .get(stage)
+            .is_some_and(|existing| existing.last_run > last_run)
+        {
+            continue;
+        }
+        let err = row["error"].as_str().filter(|s| !s.trim().is_empty());
+        let (last_error_code, last_error_at) = match (err, outcome) {
+            (Some(raw), _) => (Some(safe_stage_error_code(raw)), Some(last_run)),
+            (None, "error") => (Some("stage_error".into()), Some(last_run)),
+            _ => (None, None),
+        };
+        state.stage_health.insert(
+            stage.to_owned(),
+            StageHealth {
+                outcome: outcome.to_owned(),
+                last_run,
+                last_error_code,
+                last_error_at,
+            },
+        );
+    }
+}
+
 pub struct CronAuditSnapshot {
     pub service_id: Option<String>,
     pub last_tick: Option<u64>,
@@ -5002,6 +5090,7 @@ pub struct CronAuditSnapshot {
     /// The front clock: its probe interval (what reconcile sets from these log periods) and the
     /// log periods behind it; null without an installed service.
     pub clock: Value,
+    pub bundle_health: Option<crate::ingest::bundle::BundleHealth>,
 }
 
 impl CronAuditSnapshot {
@@ -5024,7 +5113,7 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
     let (svc_rec, active_service) = load_installed_service(runtime)
         .map(|(rec, svc, _)| (rec, svc))
         .unwrap_or((None, None));
-    let schedules = schedule::task_schedules(runtime, &cron_state, active_service.as_ref());
+    let mut schedules = schedule::task_schedules(runtime, &cron_state, active_service.as_ref());
     let clock = active_service.as_ref().map_or(Value::Null, |svc| {
         json!({
             "probe_interval_s": reconcile::clock_interval_ms(svc) as f64 / 1000.0,
@@ -5071,6 +5160,52 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
     } else {
         Vec::new()
     };
+    let bundle_health = active_service_id.as_ref().map(|_| {
+        let state_val = runtime
+            .admin_get(crate::ingest::bundle::STATE_KEY)
+            .ok()
+            .flatten()
+            .map(|r| r.value);
+        let mut health = crate::ingest::bundle::state_health(
+            state_val.as_ref(),
+            runtime.now() as i64,
+            crate::ingest::bundle::BUNDLE_HEALTH_GRACE_S,
+        );
+        if let Some(sb) = cron_state.stage_health.get("summary_bundle") {
+            health.last_run_at = Some(sb.last_run);
+            health.last_outcome = Some(sb.outcome.clone());
+            health.last_error_code = sb.last_error_code.clone();
+            health.last_error_at = sb.last_error_at;
+        }
+        health.failing_stages = CRITICAL_HEALTH_STAGES
+            .iter()
+            .filter(|stage| {
+                cron_state
+                    .stage_health
+                    .get(**stage)
+                    .is_some_and(|h| h.last_error_code.is_some())
+            })
+            .map(|s| (*s).to_owned())
+            .collect();
+        health.status = if health.stuck_partials > 0 || !health.failing_stages.is_empty() {
+            "error"
+        } else if health.behind_hours > 0 {
+            "delayed"
+        } else {
+            "ok"
+        }
+        .to_owned();
+        for row in &mut schedules {
+            if row["task"].as_str() == Some("summary_bundle") {
+                row["behind_hours"] = json!(health.behind_hours);
+                row["stuck_partials"] = json!(health.stuck_partials);
+                if let Some(nh) = health.next_hour {
+                    row["next_hour"] = json!(nh);
+                }
+            }
+        }
+        health
+    });
     CronAuditSnapshot {
         service_id: active_service_id,
         last_tick: cached_sched
@@ -5083,6 +5218,7 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
         last_rum_sync_at,
         schedules,
         clock,
+        bundle_health,
     }
 }
 
@@ -5663,6 +5799,89 @@ mod audit_outbox_tests {
         assert_eq!(rstate.reconcile_hold_until, 0);
         apply_observed_reconcile_next_at(&mut rstate, Some(0), now, true);
         assert_eq!(rstate.reconcile_next_at, 0);
+    }
+
+    #[test]
+    fn stage_health_sanitizes_errors_and_clears_on_recovery() {
+        assert_eq!(
+            safe_stage_error_code(
+                "partial_unreadable_loop:shield_edges_max:partial=sub-L4-s0-c204-n320729-h6bc6707d75e2f627.parquet"
+            ),
+            "partial_unreadable_loop:shield_edges_max"
+        );
+        assert_eq!(
+            safe_stage_error_code("partial_unreadable:overview:https://secret.example/foo"),
+            "partial_unreadable:overview"
+        );
+        assert_eq!(
+            safe_stage_error_code("partial_unreadable:BAD/KEY=123:obj"),
+            "partial_unreadable"
+        );
+        assert_eq!(
+            safe_stage_error_code("backend_deadline"),
+            "backend_deadline"
+        );
+        assert_eq!(
+            safe_stage_error_code("GET https://bucket.example/token=secret"),
+            "stage_error"
+        );
+
+        let mut state = CronState::default();
+        record_stage_health(
+            &mut state,
+            &[(
+                WritableLogKind::CronRuns,
+                json!({
+                    "cron_kind": "summary_bundle",
+                    "outcome": "partial",
+                    "started_at": 1_766_533_200_000u64,
+                    "error": "partial_unreadable_loop:shield_edges_max:partial=sub-L4.parquet"
+                }),
+            )],
+            1_766_533_200,
+        );
+        let entry = &state.stage_health["summary_bundle"];
+        assert_eq!(
+            entry.last_error_code.as_deref(),
+            Some("partial_unreadable_loop:shield_edges_max")
+        );
+        assert_eq!(entry.last_run, 1_766_533_200);
+
+        // Older row must not overwrite newer failure.
+        record_stage_health(
+            &mut state,
+            &[(
+                WritableLogKind::CronRuns,
+                json!({
+                    "cron_kind": "summary_bundle",
+                    "outcome": "done",
+                    "started_at": 1_766_533_100_000u64,
+                }),
+            )],
+            1_766_533_100,
+        );
+        assert_eq!(
+            state.stage_health["summary_bundle"]
+                .last_error_code
+                .as_deref(),
+            Some("partial_unreadable_loop:shield_edges_max")
+        );
+
+        // Newer clean run clears the error code.
+        record_stage_health(
+            &mut state,
+            &[(
+                WritableLogKind::CronRuns,
+                json!({
+                    "cron_kind": "summary_bundle",
+                    "outcome": "done",
+                    "started_at": 1_766_533_260_000u64,
+                }),
+            )],
+            1_766_533_260,
+        );
+        assert_eq!(state.stage_health["summary_bundle"].last_error_code, None);
+        assert_eq!(state.stage_health["summary_bundle"].outcome, "done");
     }
 
     #[test]

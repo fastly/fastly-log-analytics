@@ -144,12 +144,35 @@ export function SystemHealthCard() {
         next_tick_at?: string | null
         clock_interval_s?: number
         cron_runs?: CloudCronRunSummary[]
+        bundle_health?: {
+          status?: 'ok' | 'delayed' | 'error'
+          next_hour?: number | null
+          behind_hours?: number
+          stuck_partials?: number
+          last_error_code?: string | null
+          failing_stages?: string[]
+        } | null
       }
     | null
     | undefined
 
   if (cloud) {
     const runs = cloudSync?.cron_runs ?? []
+    const bundleHealth = cloudSync?.bundle_health ?? null
+    const bundleTone: Tone =
+      bundleHealth?.status === 'error' ? 'crit' :
+      bundleHealth?.status === 'delayed' ? 'warn' :
+      bundleHealth ? 'default' : 'unknown'
+    const bundleLabel =
+      bundleHealth?.status === 'error' ? 'ERROR' :
+      bundleHealth?.status === 'delayed' ? 'DELAYED' :
+      bundleHealth ? 'HEALTHY' : 'WAITING'
+    const bundleDetails = bundleHealth ? [
+      bundleHealth.behind_hours ? `${bundleHealth.behind_hours}h behind` : 'caught up',
+      bundleHealth.stuck_partials ? `${bundleHealth.stuck_partials} stuck partial${bundleHealth.stuck_partials === 1 ? '' : 's'}` : null,
+      bundleHealth.last_error_code ? `error: ${bundleHealth.last_error_code}` : null,
+      bundleHealth.failing_stages?.length ? `stages: ${bundleHealth.failing_stages.join(', ')}` : null,
+    ].filter(Boolean).join(' · ') : 'No summary bundle state yet'
     const clockInterval = cloudSync?.clock_interval_s ?? DEFAULT_CLOCK_INTERVAL_S
     const nowRef = cloudSyncUpdatedAt > 0 ? cloudSyncUpdatedAt : undefined
     const tick = summarizeTickHealth(runs, nowRef, clockInterval, cloudSync?.next_tick_at)
@@ -179,52 +202,74 @@ export function SystemHealthCard() {
         description="Serverless Fastly Compute ingestion clock, resource ceilings, and browser query engine status."
         helpContent={<SystemHealthHelp isCloud={true} />}
       >
-        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-          <Stat
-            label="Edge Clock (/_tick)"
-            value={edgeClockStatus}
-            sub={`Cadence: ${clockInterval}s IAD shield probe`}
-            tone={edgeClockTone}
-          />
-          <Stat
-            label="Last Ingest Tick"
-            value={tickAgeSec == null ? '–' : `${formatElapsed(tickAgeSec, ELAPSED_AGE_COMPACT)} ago`}
-            sub={lastTickAt ?? 'awaiting first tick'}
-            tone={tickAgeSec == null ? 'unknown' : tickAgeSec > maxHealthyAgeSec ? 'warn' : 'default'}
-          />
-          {tick.hasVcpu ? (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
             <Stat
-              label="Peak Tick vCPU"
-              value={`${tick.maxVcpuMs} ms`}
-              sub={`Budget ceiling: ${TICK_VCPU_BUDGET_MS} ms / execution`}
-              tone={tick.maxVcpuMs > TICK_VCPU_BUDGET_MS ? 'crit' : tick.maxVcpuMs > 800 ? 'warn' : 'default'}
+              label="Edge Clock (/_tick)"
+              value={edgeClockStatus}
+              sub={`Cadence: ${clockInterval}s IAD shield probe`}
+              tone={edgeClockTone}
             />
-          ) : (
             <Stat
-              label="Peak Tick Duration"
-              value={runs.length === 0 ? '–' : `${formatCount(tick.maxDurationMs)} ms`}
-              sub="Wall-clock tick runtime (includes FOS I/O)"
-              tone={runs.length === 0 ? 'unknown' : 'default'}
+              label="Last Ingest Tick"
+              value={tickAgeSec == null ? '–' : `${formatElapsed(tickAgeSec, ELAPSED_AGE_COMPACT)} ago`}
+              sub={lastTickAt ?? 'awaiting first tick'}
+              tone={tickAgeSec == null ? 'unknown' : tickAgeSec > maxHealthyAgeSec ? 'warn' : 'default'}
             />
+            {tick.hasVcpu ? (
+              <Stat
+                label="Peak Tick vCPU"
+                value={`${tick.maxVcpuMs} ms`}
+                sub={`Budget ceiling: ${TICK_VCPU_BUDGET_MS} ms / execution`}
+                tone={tick.maxVcpuMs > TICK_VCPU_BUDGET_MS ? 'crit' : tick.maxVcpuMs > 800 ? 'warn' : 'default'}
+              />
+            ) : (
+              <Stat
+                label="Peak Tick Duration"
+                value={runs.length === 0 ? '–' : `${formatCount(tick.maxDurationMs)} ms`}
+                sub="Wall-clock tick runtime (includes FOS I/O)"
+                tone={runs.length === 0 ? 'unknown' : 'default'}
+              />
+            )}
+            <Stat
+              label="Peak Backend Calls"
+              value={`${tick.maxBackendCalls} / ${TICK_BACKEND_CALL_CEILING}`}
+              sub="Subrequests per tick execution"
+              tone={tick.maxBackendCalls > TICK_BACKEND_CALL_CEILING ? 'crit' : tick.maxBackendCalls > 28 ? 'warn' : 'default'}
+            />
+            <Stat
+              label="Query Engine"
+              value="DuckDB-Wasm"
+              sub="In-browser Parquet + Rollup execution"
+              tone="default"
+            />
+            <Stat
+              label="Object Storage"
+              value="FOS Parquet"
+              sub="Fastly Object Storage + VCL CDN cache"
+              tone="default"
+            />
+          </div>
+          {bundleHealth && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border rounded-lg" data-testid="summary-bundle-health">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] sm:text-[10px] uppercase tracking-wider text-muted-foreground">Summary Bundles</span>
+                <Badge
+                  variant={bundleTone === 'crit' ? 'destructive' : 'outline'}
+                  className={
+                    bundleTone === 'warn'
+                      ? 'border-amber-500/50 text-amber-700 dark:text-amber-500'
+                      : undefined
+                  }
+                >
+                  {bundleLabel}
+                </Badge>
+              </div>
+              <span className="text-[11px] sm:text-[10px] text-muted-foreground font-mono">
+                {bundleDetails}
+              </span>
+            </div>
           )}
-          <Stat
-            label="Peak Backend Calls"
-            value={`${tick.maxBackendCalls} / ${TICK_BACKEND_CALL_CEILING}`}
-            sub="Subrequests per tick execution"
-            tone={tick.maxBackendCalls > TICK_BACKEND_CALL_CEILING ? 'crit' : tick.maxBackendCalls > 28 ? 'warn' : 'default'}
-          />
-          <Stat
-            label="Query Engine"
-            value="DuckDB-Wasm"
-            sub="In-browser Parquet + Rollup execution"
-            tone="default"
-          />
-          <Stat
-            label="Object Storage"
-            value="FOS Parquet"
-            sub="Fastly Object Storage + VCL CDN cache"
-            tone="default"
-          />
         </div>
       </AnalyticsCard>
     )

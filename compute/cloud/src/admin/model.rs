@@ -395,6 +395,16 @@ pub struct CronRun {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageHealth {
+    pub outcome: String,
+    pub last_run: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CronState {
     pub last_tick: Option<u64>,
@@ -440,6 +450,10 @@ pub struct CronState {
     /// Unix seconds until which idle maintenance ticks may not raise `reconcile_next_at`.
     #[serde(default)]
     pub reconcile_hold_until: u64,
+    /// Latest observed outcome per background maintenance/compaction stage so failures stay
+    /// visible even after `cron_runs` fills with tick/ingest rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_health: BTreeMap<String, StageHealth>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

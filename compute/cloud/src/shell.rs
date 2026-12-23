@@ -1913,10 +1913,15 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             }
         }
         let status = self.sync_status();
+        let bundle_health = status["bundle_health"]["status"]
+            .as_str()
+            .map(|s| json!({ "status": s }))
+            .unwrap_or(Value::Null);
         let payload = json!({
             "configured": status["configured"],
             "request": status["request"],
             "rum": status["rum"],
+            "bundle_health": bundle_health,
         });
         let body = payload.to_string().into_bytes();
         if let (Some(key), Some(sid)) = (&cache_key, &sid) {
@@ -2008,7 +2013,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             "latest_ingested_file_at":snapshot.last_ingest_at,"latest_available_file_at":null,
             "duckdb_size_bytes":null,"duckdb_exists":null,"active_run":null,
             "last_tick_at":last_tick_at,"next_tick_at":next_tick_at,"clock_interval_s":clock_interval_s,
-            "cron_runs":cron_runs,"audit_logs":audit_logs,
+            "cron_runs":cron_runs,"audit_logs":audit_logs,"bundle_health":snapshot.bundle_health,
         })
     }
 
@@ -2028,6 +2033,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             "last_ingest_at": snapshot.last_ingest_at,
             "runs": snapshot.runs,
             "schedules": snapshot.schedules,
+            "bundle_health": snapshot.bundle_health,
         })
     }
 

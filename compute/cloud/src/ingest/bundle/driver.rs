@@ -223,6 +223,65 @@ pub(super) struct State {
     pub(super) failed_partials: BTreeMap<String, u8>,
 }
 
+/// Summary of the bundler's cursor lag and loop-breaker state derived from one KV GET.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleHealth {
+    pub status: String,
+    pub next_hour: Option<i64>,
+    pub behind_hours: u64,
+    pub stuck_partials: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing_stages: Vec<String>,
+}
+
+/// Computes bundler lag and stuck-partial counts from stored `summary:bundle_state` JSON.
+pub fn state_health(value: Option<&serde_json::Value>, now: i64, grace_s: i64) -> BundleHealth {
+    #[derive(Deserialize, Default)]
+    struct StateHealthView {
+        #[serde(default)]
+        next_hour: Option<i64>,
+        #[serde(default)]
+        failed_partials: BTreeMap<String, u8>,
+    }
+    let state: StateHealthView = value
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let cutoff = now.saturating_sub(grace_s).div_euclid(HOUR_S) * HOUR_S;
+    let behind_hours = match state.next_hour {
+        Some(nh) if nh < cutoff => (cutoff.saturating_sub(nh) as u64).div_ceil(HOUR_S as u64),
+        _ => 0,
+    };
+    let stuck_partials = state
+        .failed_partials
+        .values()
+        .filter(|&&count| count >= 2)
+        .count() as u32;
+    let status = if stuck_partials > 0 {
+        "error"
+    } else if behind_hours > 0 {
+        "delayed"
+    } else {
+        "ok"
+    }
+    .to_owned();
+    BundleHealth {
+        status,
+        next_hour: state.next_hour,
+        behind_hours,
+        stuck_partials,
+        ..Default::default()
+    }
+}
+
 pub(super) enum Step {
     Done,
     Pending,
@@ -5806,5 +5865,43 @@ mod tests {
         let mut wm = None;
         let _ = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
         assert_eq!(rt.inner.folder_lists.get(), 3);
+    }
+
+    #[test]
+    fn state_health_reports_lag_and_stuck_partials() {
+        let now = 1_766_533_200; // 2025-12-23T23:40:00Z (hour_floor = 23:00Z; grace cutoff = 21:00Z)
+        let cutoff = (now - 7200) / HOUR_S * HOUR_S;
+        assert_eq!(
+            state_health(None, now, 7200),
+            BundleHealth {
+                status: "ok".into(),
+                ..Default::default()
+            }
+        );
+        let caught_up = serde_json::json!({
+            "next_hour": cutoff,
+            "failed_partials": { "p1": 1 }
+        });
+        let health = state_health(Some(&caught_up), now, 7200);
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.behind_hours, 0);
+        assert_eq!(health.stuck_partials, 0);
+
+        let lagging = serde_json::json!({
+            "next_hour": cutoff - 4 * HOUR_S,
+            "failed_partials": { "p1": 1 }
+        });
+        let health = state_health(Some(&lagging), now, 7200);
+        assert_eq!(health.status, "delayed");
+        assert_eq!(health.behind_hours, 4);
+        assert_eq!(health.stuck_partials, 0);
+
+        let stuck = serde_json::json!({
+            "next_hour": cutoff,
+            "failed_partials": { "p1": 2, "p2": 3, "p3": 1 }
+        });
+        let health = state_health(Some(&stuck), now, 7200);
+        assert_eq!(health.status, "error");
+        assert_eq!(health.stuck_partials, 2);
     }
 }

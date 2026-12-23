@@ -825,6 +825,56 @@ describe('request header timestamp', () => {
     await waitFor(() => expect(screen.getByText(requestTimestamp)).toBeInTheDocument())
     for (const txt of [rumTimestamp, 'total: 2,700', 'total: 4,430']) expect(screen.getByText(txt)).toBeInTheDocument()
   })
+
+  it('surfaces Rollups error link for admins and generic Rollups delayed label for analysts', async () => {
+    mocks.status.mockReturnValue({
+      data: {
+        request: { latest_log_at: requestTimestamp },
+        bundle_health: {
+          status: 'error',
+          behind_hours: 3,
+          stuck_partials: 1,
+          last_error_code: 'partial_unreadable_loop:shield_edges_max',
+        },
+      },
+    })
+    const { unmount } = mountBadge()
+    const adminBadge = await screen.findByTestId('bundle-health-badge')
+    expect(adminBadge.tagName).toBe('A')
+    expect(adminBadge).toHaveAttribute('href', '/logs?tab=cron')
+    expect(adminBadge).toHaveTextContent('Rollups error')
+    expect(adminBadge.getAttribute('title')).toContain('partial_unreadable_loop:shield_edges_max')
+    unmount()
+
+    mocks.analyst.mockReturnValue(true)
+    mocks.status.mockReturnValue({ data: undefined })
+    mocks.bootstrap.mockReturnValue({
+      data: {
+        services: [{ service_id: 'test-service', rum_enabled: false }],
+        header_badge: {
+          request: { latest_log_at: requestTimestamp },
+          bundle_health: { status: 'error' },
+        },
+      },
+    })
+    const { unmount: unmountAnalyst } = mountBadge()
+    const analystBadge = await screen.findByTestId('bundle-health-badge')
+    expect(analystBadge.tagName).toBe('SPAN')
+    expect(analystBadge).toHaveTextContent('Rollups delayed')
+    expect(analystBadge.getAttribute('title')).toBeNull()
+    unmountAnalyst()
+
+    mocks.analyst.mockReturnValue(false)
+    mocks.status.mockReturnValue({
+      data: {
+        request: { latest_log_at: requestTimestamp },
+        bundle_health: { status: 'ok', behind_hours: 0, stuck_partials: 0 },
+      },
+    })
+    mountBadge()
+    await waitFor(() => expect(screen.getByText(requestTimestamp)).toBeInTheDocument())
+    expect(screen.queryByTestId('bundle-health-badge')).not.toBeInTheDocument()
+  })
 })
 
 const API_BASE = 'http://127.0.0.1:8000'

@@ -418,7 +418,12 @@ async function cron(
         };
       });
       if (widest || schedules.every((schedule) => Boolean(schedule.disabled_reason) || typeof schedule.last_run_time === "string")) {
-        return Response.json({ schedules, ...history, clock: page.clock ?? null });
+        return Response.json({
+          schedules,
+          ...history,
+          clock: page.clock ?? null,
+          bundle_health: page.bundle_health ?? null,
+        });
       }
       continue;
     }

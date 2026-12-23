@@ -65,18 +65,18 @@ mod tests;
 pub(super) use driver::handle_authorized_worker;
 pub use driver::{
     bundle_datasets, bundle_datasets_with_checks, bundle_datasets_with_pass_cache,
-    cmcd_summary_bundle, rum_summary_bundle, summary_bundle, BundleReport, DatasetReports,
-    OpenCheck, PassCache, WorkerBundleReport, WorkerDatasetReports,
+    cmcd_summary_bundle, rum_summary_bundle, state_health, summary_bundle, BundleHealth,
+    BundleReport, DatasetReports, OpenCheck, PassCache, WorkerBundleReport, WorkerDatasetReports,
 };
 pub use keys::{
     bundle_prefix, current_hours, day_bundle_key, day_dir, day_view, fingerprint, hour_bundle_key,
     hour_view, hour_view_marked, open_bundle_key, open_view_marked, parse_name,
-    partial_fingerprint, BundleName, HourView, NameKind, Unit, CLOSE_SLACK_S, CMCD_STATE_KEY,
-    DAY_TOP_K, DAY_URL_K, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
-    HEAL_INTERVAL_S, HOUR_TOP_K, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES,
-    RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, SERIES_ASN_TOP_K,
-    SERIES_CITY_TOP_K, STAGE_CALL_RESERVE, STATE_KEY, VCPU_STOP_MS, WORKER_CALL_RESERVE,
-    WRITE_VCPU_STOP_MS,
+    partial_fingerprint, BundleName, HourView, NameKind, Unit, BUNDLE_HEALTH_GRACE_S,
+    CLOSE_SLACK_S, CMCD_STATE_KEY, DAY_TOP_K, DAY_URL_K, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS,
+    FINAL_LINEAR_MEMORY_STOP_BYTES, HEAL_INTERVAL_S, HOUR_TOP_K, LINEAR_MEMORY_STOP_BYTES,
+    LOOKBACK_DAYS, MAX_SOURCES, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY,
+    SERIES_ASN_TOP_K, SERIES_CITY_TOP_K, STAGE_CALL_RESERVE, STATE_KEY, VCPU_STOP_MS,
+    WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
 };
 pub use merge::merge;
 pub(super) use merge::{EDGE_SEGMENTS, EDGE_SEGMENT_CAP, MAX_EDGE_PREFIXES, SHIELD_ROUTE_PROOF};

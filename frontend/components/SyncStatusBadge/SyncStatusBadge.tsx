@@ -1,7 +1,8 @@
 'use client'
 
 import React, { useMemo, useState, type ReactNode } from 'react'
-import { Check, ChevronsUpDown, CloudDownload, Loader2, Pin, PinOff } from 'lucide-react'
+import { AlertTriangle, Check, ChevronsUpDown, CloudDownload, Loader2, Pin, PinOff } from 'lucide-react'
+import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -494,6 +495,29 @@ function SyncStatusBadgeInner() {
 
   const lastTickAt = (snapshot as { last_tick_at?: string | null } | undefined)?.last_tick_at ?? null
   const clockIntervalS = (snapshot as { clock_interval_s?: number | null } | undefined)?.clock_interval_s ?? null
+  const bundleHealth = (snapshot as {
+    bundle_health?: {
+      status?: 'ok' | 'delayed' | 'error'
+      behind_hours?: number
+      stuck_partials?: number
+      last_error_code?: string | null
+      failing_stages?: string[]
+    } | null
+  } | undefined)?.bundle_health ?? null
+  const bundleStatus = bundleHealth?.status === 'error' || bundleHealth?.status === 'delayed'
+    ? bundleHealth.status
+    : null
+  const bundleTone = bundleStatus === 'error'
+    ? 'text-red-600 dark:text-red-500'
+    : 'text-amber-700 dark:text-amber-500'
+  const bundleTitle = bundleStatus && !isAnalyst
+    ? [
+        bundleHealth?.behind_hours ? `${bundleHealth.behind_hours}h behind` : null,
+        bundleHealth?.stuck_partials ? `${bundleHealth.stuck_partials} stuck partial${bundleHealth.stuck_partials === 1 ? '' : 's'}` : null,
+        bundleHealth?.last_error_code ? `error: ${bundleHealth.last_error_code}` : null,
+        bundleHealth?.failing_stages?.length ? `failing: ${bundleHealth.failing_stages.join(', ')}` : null,
+      ].filter(Boolean).join(' · ') || 'Summary rollups need attention'
+    : undefined
 
   return (
     <div className="hidden md:flex flex-col gap-0.5 min-w-[409px] mr-2 animate-in fade-in zoom-in-95">
@@ -512,6 +536,27 @@ function SyncStatusBadgeInner() {
           rumMetrics?.latest_log_at,
           rumMetrics?.total_rows,
           rumMetrics?.last_sync_at ?? lastTickAt,
+        )}
+        {bundleStatus && (
+          isAnalyst ? (
+            <span
+              className={cn('inline-flex items-center gap-1 text-[10px] font-medium whitespace-nowrap', bundleTone)}
+              data-testid="bundle-health-badge"
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              Rollups delayed
+            </span>
+          ) : (
+            <Link
+              href="/logs?tab=cron"
+              title={bundleTitle}
+              className={cn('inline-flex items-center gap-1 text-[10px] font-medium whitespace-nowrap hover:underline w-fit', bundleTone)}
+              data-testid="bundle-health-badge"
+            >
+              <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+              {bundleStatus === 'error' ? 'Rollups error' : 'Rollups delayed'}
+            </Link>
+          )
         )}
       </div>
       {clockIntervalS != null && (
