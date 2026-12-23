@@ -241,6 +241,57 @@ fn shield_partial_supports_a_full_hour_at_100_rps_within_retry_limit() {
 }
 
 #[test]
+fn shield_partial_multipart_roundtrips_under_partial_part_limit() {
+    let mut join = ShieldJoin::default();
+    let mut routes = GroupAcc::default();
+    let mut legs = Vec::new();
+    for minute in 0..60_i64 {
+        legs.clear();
+        for i in 0..6_000_i64 {
+            let edge = i != 5_999;
+            let id = minute * 6_000 + i.min(5_998);
+            legs.extend_from_slice(&Sha256::digest(id.to_le_bytes())[..16]);
+            legs.extend_from_slice(if edge { b"CHI" } else { b"IAD" });
+            legs.push(u8::from(edge));
+            legs.extend_from_slice(&u32::from(edge).to_le_bytes());
+        }
+        join.push(minute * 60_000, &legs, &mut routes).unwrap();
+    }
+    let mut acc = Acc::new(Unit::Hour);
+    for i in 0..12 {
+        acc.fold(live_window(i * 300, 400), 1).unwrap();
+        acc.prune();
+    }
+    // Add extra high-cardinality url rows so the compressed partial spans > 1 object at 4 MiB
+    // (or verify exact multi-part split at 512 KiB).
+    let urls_idx = GROUPS.iter().position(|g| g.name == "urls").unwrap();
+    let url_acc = acc.group_acc(urls_idx, "url");
+    for i in 0..45_000_i64 {
+        let a = hex::encode(Sha256::digest(i.to_le_bytes()));
+        let b = hex::encode(Sha256::digest((i + 1_000_000).to_le_bytes()));
+        url_acc.values.insert(
+            format!("/edge/shield/{a}/{b}"),
+            BTreeMap::from([(0, vec![Cell::I(1), Cell::I(2), Cell::I(3), Cell::I(4)])]),
+        );
+    }
+    acc.shield_join = Some(join);
+    let group = group_index("shield_routes").unwrap();
+    acc.groups[group].insert("!pending".into(), routes);
+    let expected_edges = acc.shield_join.as_ref().unwrap().edges.count;
+    let packed = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    assert!(
+        packed.len() >= 2,
+        "expected multi-part packed partial, got {}",
+        packed.len()
+    );
+    let resumed = Acc::decode_packed_partial(packed, Unit::Hour).unwrap();
+    assert_eq!(
+        resumed.shield_join.as_ref().unwrap().edges.count,
+        expected_edges
+    );
+}
+
+#[test]
 fn resumed_shield_edge_index_overflow_only_drops_proof() {
     let mut acc = Acc::new(Unit::Hour);
     let mut legs = Vec::new();

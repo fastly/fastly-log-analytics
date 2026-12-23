@@ -345,7 +345,7 @@ sub vcl_recv {
     } else {
       set req.enable_segmented_caching = false;
     }
-    if (req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$") {
+    if (req.url.path ~ "(?i)\.json$" || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" || req.url.path ~ "(?i)/partial(=|%3d)") {
       set req.enable_segmented_caching = false;
     }
     if (fastly.ff.visits_this_service > 1) {
@@ -412,8 +412,8 @@ sub vcl_recv {
     return(pass);
   }
   if (req.http.x-fla-fos-service) {
-    # Every FOS object key is written once; only bucket listings and 5xx retries bypass cache.
-    if (req.restarts > 0 || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" || req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)=") {
+    # Most FOS keys are written once; listings, 5xx retries, and mutable partial= objects bypass cache.
+    if (req.restarts > 0 || req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" || req.url.path ~ "(?i)/partial(=|%3d)" || req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)=") {
       return(pass);
     }
     return(lookup);
@@ -541,6 +541,7 @@ sub vcl_fetch {
       (beresp.status != 200 && beresp.status != 206) || beresp.http.Set-Cookie ||
       (beresp.http.Cache-Control ~ "(?i)(private|no-store)" && req.http.x-fla-api-file != "1") ||
       req.url.path ~ "^/fos/[A-Za-z0-9]{22}/?$" ||
+      req.url.path ~ "(?i)/partial(=|%3d)" ||
       req.url.qs ~ "(^|&)(list-type|prefix|delimiter|continuation-token|start-after|marker|max-keys|encoding-type|fetch-owner)="
     ) {
       set beresp.cacheable = false;

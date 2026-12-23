@@ -1476,6 +1476,33 @@ sub api_cache_honors_surrogate_control_and_strips_vary_cookie {
 }
 
 
+// @scope: recv
+sub fos_partial_objects_bypass_cache_and_segmented_caching {
+  testing.inject_variable("req.is_ssl", true);
+  testing.inject_variable("fastly.ff.visits_this_service", 0);
+  set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/summary/request/year=2026/month=12/day=23/hour=00/partial%3Dsub-L4-s0-c204-n320729-h6bc6707d75e2f627-p1.parquet";
+  set req.method = "GET";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.state(pass);
+  assert.false(req.enable_segmented_caching);
+}
+
+// @scope: fetch
+sub fos_partial_objects_are_not_stored_on_fetch {
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-fos-bucket = "fos-bucket";
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/summary/request/year=2026/month=12/day=23/hour=00/partial%3Dsub-L4-s0-c204-n320729-h6bc6707d75e2f627.parquet";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/octet-stream";
+  unset beresp.http.Set-Cookie;
+  unset beresp.http.Cache-Control;
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+}
+
 // @scope: deliver
 sub api_cache_deliver_strips_surrogate_and_internal_headers_keeping_private {
   testing.inject_variable("fastly.ff.visits_this_service", 0);

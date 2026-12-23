@@ -331,7 +331,7 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 8;
+pub(super) const PARTIAL_VERSION: u32 = 9;
 
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {
@@ -1093,15 +1093,21 @@ impl Acc {
                     ..Default::default()
                 };
                 let count = cur.u32()? as usize;
-                if count > MAX_EDGE_PREFIXES || count > cur.remaining / 5 {
-                    return Err("partial_unreadable:shield_edges".to_string());
+                if count > MAX_EDGE_PREFIXES {
+                    return Err("partial_unreadable:shield_edges_max".to_string());
+                }
+                if count > cur.remaining / 5 {
+                    return Err("partial_unreadable:shield_edges_remaining".to_string());
                 }
                 if count > 0 {
                     join.edges.segments.resize_with(EDGE_SEGMENTS, Vec::new);
                     for entries in &mut join.edges.segments {
                         let len = usize::from(cur.u8()?);
-                        if len > EDGE_SEGMENT_CAP || join.edges.count + len > count {
-                            return Err("partial_unreadable:shield_edges".to_string());
+                        if len > EDGE_SEGMENT_CAP {
+                            return Err("partial_unreadable:shield_edges_seg_cap".to_string());
+                        }
+                        if join.edges.count + len > count {
+                            return Err("partial_unreadable:shield_edges_overflow".to_string());
                         }
                         if len == 0 {
                             continue;
@@ -1112,7 +1118,7 @@ impl Acc {
                         join.edges.count += len;
                     }
                     if join.edges.count != count {
-                        return Err("partial_unreadable:shield_edges".to_string());
+                        return Err("partial_unreadable:shield_edges_mismatch".to_string());
                     }
                 }
                 join.windows = cur.legs()?;

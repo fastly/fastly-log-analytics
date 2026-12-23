@@ -2451,7 +2451,7 @@ impl FastlyRuntime {
         } else {
             request.set_auto_decompress_gzip(true);
         }
-        Ok(request.with_pass(false))
+        Ok(request.with_pass(key.contains("/partial=")))
     }
 
     /// Sends speculative CDN reads of `keys` not already sent and leaves their answers unread,
