@@ -22,14 +22,16 @@ export const BILLING_ZONE_RATES: Record<BillingZone, number> = {
   Global: 0.18,
 }
 
-// Measured on a High-Scale deployment (2026-10-27, 165k request and 90k RUM archive artifacts, R^2
-// 0.92-0.97): a request artifact is about 32.8 KB fixed plus 419 bytes per row, a RUM artifact about 22.5 KB fixed
-// plus 350 bytes per row. The worker deletes artifacts one day after the service's retention window (data retention
-// for requests, RUM retention for RUM), so they are billed for that window plus the margin.
+// Measured live on two High-Scale deployments (2026-12-23): after subtracting 32.8 KB fixed per
+// manifest, request archive artifacts average 734.1 B/row (fla-elevation, 157.5M rows) and 708.4 B/row
+// (fla-se-demo, 10.7M rows) -> 720 B/row. RUM artifacts average 185.5 B/row (fla-elevation, 2.6M rows)
+// and 88 B/row (fla-se-demo, 2.9M rows) -> 185 B/row. The worker deletes artifacts one day after the
+// service's retention window (data retention for requests, RUM retention for RUM), so they are billed
+// for that window plus the margin.
 const ARCHIVE_FIXED_BYTES = 32_766
-const ARCHIVE_BYTES_PER_ROW = 419
+const ARCHIVE_BYTES_PER_ROW = 720
 const RUM_ARCHIVE_FIXED_BYTES = 22_500
-const RUM_ARCHIVE_BYTES_PER_ROW = 350
+const RUM_ARCHIVE_BYTES_PER_ROW = 185
 const ARCHIVE_RETENTION_MARGIN_DAYS = 1
 const ARCHIVE_DELETION_GRACE_MINUTES = 15
 // Measured live on Fastly NDJSON edge log batches (`ops:ingest_files` raw_bytes / raw_size = 5.42×
