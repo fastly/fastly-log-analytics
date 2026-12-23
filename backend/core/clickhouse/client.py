@@ -869,8 +869,10 @@ class ClickHouseClient:
                         if encoded_row is None:
                             encoded_row = list(row)
                         encoded_row[i] = _json_value(v)
-                    elif (isinstance(v, float) and not math.isfinite(v)) or (
-                        isinstance(v, int) and not -(2**63) <= v < 2**64
+                    elif (
+                        isinstance(v, (bytes, bytearray, memoryview, set, frozenset))
+                        or (isinstance(v, float) and not math.isfinite(v))
+                        or (isinstance(v, int) and not -(2**63) <= v < 2**64)
                     ):
                         raise ValueError("invalid ClickHouse insert value")
                 chunks.append(
