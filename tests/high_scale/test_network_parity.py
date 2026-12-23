@@ -532,7 +532,8 @@ def test_network_health_map_and_metro_scores_use_rtt_and_baseline(monkeypatch: p
     resp = network_health(svc, req, start_s, end_s)
 
     ((map_sql, _),) = client.matching("AS lat")
-    assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql
+    assert "quantilesTDigestState(0.1, 0.5)(_rtt) AS rtt_st" in map_sql
+    assert "quantilesTDigestMerge(0.1, 0.5)(rtt_st) AS rtt_quants" in map_sql
     assert "GROUP BY GROUPING SETS" in map_sql
     assert "HAVING is_metro = 0 OR" in map_sql
     assert "PARTITION BY is_metro, bucket_ts" in map_sql
@@ -756,7 +757,8 @@ def test_network_health_no_periodic_minute_sampling_and_no_trailing_bucket(monke
     ((hm_sql, _),) = client.matching("AS throughput_bps")
     assert "toMinute" not in hm_sql
     assert "toSecond" not in hm_sql
-    assert "quantilesTDigest(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_quants" in hm_sql
+    assert "quantilesTDigestState(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_st" in hm_sql
+    assert "quantilesTDigestMerge(0.1, 0.5, 0.95, 0.99)(rtt_st) AS rtt_quants" in hm_sql
     assert resp.heatmap[0].buckets[0].health_score == 68.0
     assert resp.summary is not None and resp.summary.worst_country is not None
     assert resp.summary.worst_country.label == "United States"
@@ -859,7 +861,8 @@ def test_get_transport_metrics_retrans_pct_and_no_minute_stride(monkeypatch: pyt
     resp = get_transport_metrics(svc, start_s, end_s)
     ((tr_sql, _),) = client.matching("FROM request_facts")
     assert "toMinute" not in tr_sql
-    assert "nullIf(countIf(custom_fields['transport'] = 'tcp'), 0)" in tr_sql
+    assert "countIf(custom_fields['transport'] = 'tcp') AS tcp_n" in tr_sql
+    assert "nullIf(sum(tcp_n), 0)" in tr_sql
     assert resp.retrans_rate_pct == 0.4
 
 
@@ -1042,7 +1045,8 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
     tr_svc = HighScaleService(service_id="svc-tr-ch", client=tr_client, cursor_secret=b"secret", request_watermark=None)
     get_transport_metrics(tr_svc, start_s, end_s)
     ((tr_sql, _),) = tr_client.matching("rtt_quants")
-    assert "quantilesTDigest(0.50, 0.90, 0.95, 0.99)" in tr_sql
+    assert "quantilesTDigestState(0.50, 0.90, 0.95, 0.99)(_rtt) AS rtt_st" in tr_sql
+    assert "quantilesTDigestMerge(0.50, 0.90, 0.95, 0.99)(rtt_st) AS rtt_quants" in tr_sql
 
 
 @pytest.mark.no_postgres
@@ -1183,3 +1187,47 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     ]
     assert region_present_followups == []
     assert [(r.value, r.reqs) for r in resp_present.by_region] == [("TX", 300)]
+
+
+@pytest.mark.no_postgres
+def test_shielding_analysis_pushes_prid_filter_only_when_exact_and_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.network import _shielding_analysis
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start = datetime(2026, 9, 14, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
+
+    def _run(probe_row: dict[str, Any], service_id: str) -> tuple[str, dict[str, Any]]:
+        _clear_network_caches()
+
+        def responder(sql: str, params: dict[str, Any]):
+            if "SELECT count() AS n" in sql:
+                return [probe_row]
+            return [
+                {"edge_pop": "SJC", "shield_pop": "IAD", "requests": 1, "p50_ms": 2.0, "p95_ms": 3.0, "p99_ms": 4.0}
+            ]
+
+        client = _RecordingClient(responder)
+        svc = HighScaleService(service_id=service_id, client=client, cursor_secret=b"secret", request_watermark=None)
+        resp = _shielding_analysis(svc, start, end, None)
+        assert resp.has_data is True
+        ((join_sql, join_params),) = client.matching("INNER JOIN")
+        return join_sql, join_params
+
+    # Small exact shield set pushes typed scalar IN parameters into edge_sub.
+    join_sql, join_params = _run({"n": 1, "prids": ["req-1"]}, "svc-shield-small")
+    assert "custom_fields['rid'] IN ({shield_prid_0:String})" in join_sql
+    assert join_params["shield_prid_0"] == "req-1"
+
+    # Truncated probe count (n == probe_limit) must not filter edge_sub by a partial prid set.
+    trunc_sql, trunc_params = _run({"n": 10_001, "prids": ["req-1"]}, "svc-shield-trunc")
+    assert "shield_prid_0" not in trunc_sql
+    assert "shield_prid_0" not in trunc_params
+    assert "custom_fields['rid'] != ''" in trunc_sql
+
+    # >500 distinct prids must not push an oversized IN list.
+    wide_sql, wide_params = _run({"n": 501, "prids": [f"r-{i}" for i in range(501)]}, "svc-shield-wide")
+    assert "shield_prid_0" not in wide_sql
+    assert "shield_prid_0" not in wide_params
+    assert "custom_fields['rid'] != ''" in wide_sql
