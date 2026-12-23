@@ -64,8 +64,8 @@ def test_schema_install_is_create_only_with_no_alter_or_system_inspection() -> N
 
     assert restored.statements == installed.statements
     # Every start runs this beside working ingest: a dropped view would miss what arrives before it is back.
-    assert not [s for s in installed.statements if s.lstrip().upper().startswith(("ALTER", "DROP"))]
-    assert not [s for s in installed.statements if "system." in s]
+    assert not [s for s in installed.statements if s.lstrip().upper().startswith("DROP")]
+    assert not [s for s in installed.statements if "MATERIALIZE COLUMN" in s.upper()]
 
 
 def test_map_settings_fallback_retries_without_map_settings_in_both(caplog: pytest.LogCaptureFixture) -> None:

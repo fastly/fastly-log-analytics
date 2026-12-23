@@ -142,23 +142,24 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
         active_log.warning("Failed to inspect request_facts _cf_* columns: %s", exc)
         return
     alters: list[str] = []
-    existing_cf_names = {
-        str(row.get("name") or "")
-        for row in rows
-        if isinstance(row, Mapping) and str(row.get("name") or "").startswith("_cf_")
-    }
-    for key, col_type in sorted(cf_specs.items()):
-        col_name = f"_cf_{key}"
-        if col_name not in existing_cf_names:
-            alters.append(f"ADD COLUMN IF NOT EXISTS `{col_name}` {col_type} DEFAULT ''")
-    for row in rows:
-        if not isinstance(row, Mapping) or row.get("default_kind") != "MATERIALIZED":
-            continue
-        col_name = str(row.get("name") or "")
-        key = col_name.removeprefix("_cf_")
-        spec_type = cf_specs.get(key)
-        if col_name.startswith("_cf_") and spec_type:
-            alters.append(f"MODIFY COLUMN `{col_name}` {spec_type} DEFAULT ''")
+    if rows:
+        existing_cf_names = {
+            str(row.get("name") or "")
+            for row in rows
+            if isinstance(row, Mapping) and str(row.get("name") or "").startswith("_cf_")
+        }
+        for key, col_type in sorted(cf_specs.items()):
+            col_name = f"_cf_{key}"
+            if col_name not in existing_cf_names:
+                alters.append(f"ADD COLUMN IF NOT EXISTS `{col_name}` {col_type} DEFAULT ''")
+        for row in rows:
+            if not isinstance(row, Mapping) or row.get("default_kind") != "MATERIALIZED":
+                continue
+            col_name = str(row.get("name") or "")
+            key = col_name.removeprefix("_cf_")
+            spec_type = cf_specs.get(key)
+            if col_name.startswith("_cf_") and spec_type:
+                alters.append(f"MODIFY COLUMN `{col_name}` {spec_type} DEFAULT ''")
     if alters:
         try:
             client.execute(f"ALTER TABLE request_facts {', '.join(alters)}")
@@ -166,6 +167,16 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
         except Exception as exc:
             active_log.warning("Failed to promote request_facts _cf_* columns: %s", exc)
             return
+    if rows:
+        for map_table in ("request_facts", "cmcd_projection_facts"):
+            try:
+                client.execute(
+                    f"ALTER TABLE {map_table} MODIFY SETTING "
+                    "map_serialization_version = 'basic', "
+                    "map_serialization_version_for_zero_level_parts = 'basic'"
+                )
+            except Exception as exc:
+                active_log.debug("Skipping map_serialization_version update on %s: %s", map_table, exc)
     try:
         mv_rows = (
             client.execute(

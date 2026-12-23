@@ -51,7 +51,7 @@ from backend.high_scale.archive import (
     S3ObjectStore,
     install_clickhouse_schema,
 )
-from backend.high_scale.archive.clickhouse_batch import apply_schema_files
+from backend.high_scale.archive.clickhouse_batch import apply_schema_files, promote_cf_columns_and_mvs
 from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
 from backend.high_scale.postgres_control import (
     ArchiveState,
@@ -663,6 +663,7 @@ def _ensure_clickhouse_schema(clickhouse_client: Any | None) -> None:
     if not callable(execute_fn):
         return
     apply_schema_files(execute_fn, logger, "Failed to install ClickHouse schema %s: %s")
+    promote_cf_columns_and_mvs(clickhouse_client, logger)
 
 
 def _compute_warm_window(

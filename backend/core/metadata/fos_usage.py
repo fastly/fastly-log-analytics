@@ -76,9 +76,8 @@ _SCHEMA = [
     )""",
     "CREATE INDEX IF NOT EXISTS idx_usage_timestamp ON usage_log(timestamp)",
     "CREATE INDEX IF NOT EXISTS idx_usage_dedup ON usage_log(service_id, function_name, url)",
-    "CREATE INDEX IF NOT EXISTS idx_usage_reconcile ON usage_log(service_id, operation_class, timestamp, function_name, count)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_reconcile ON usage_log(service_id, operation_class, timestamp, function_name, count) WHERE function_name = 'fastly.reconciliation'",
     "CREATE INDEX IF NOT EXISTS idx_usage_process_context_ts ON usage_log(process_context, timestamp)",
-    "CREATE INDEX IF NOT EXISTS idx_usage_service_ts ON usage_log(service_id, timestamp, operation_class, count, bytes)",
     "CREATE INDEX IF NOT EXISTS idx_usage_service_ts_agg ON usage_log(service_id, timestamp, operation_class, operation_type, count, bytes)",
     """CREATE TABLE IF NOT EXISTS usage_log_hourly_summary (
         service_id TEXT NOT NULL,
@@ -90,7 +89,6 @@ _SCHEMA = [
         last_updated TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (service_id, hour, operation_class, operation_type)
     )""",
-    "CREATE INDEX IF NOT EXISTS idx_usage_hourly_svc_hour ON usage_log_hourly_summary(service_id, hour)",
     """CREATE TABLE IF NOT EXISTS telemetry_queries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp TEXT NOT NULL,

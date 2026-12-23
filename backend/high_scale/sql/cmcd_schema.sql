@@ -28,8 +28,5 @@ PARTITION BY toYYYYMMDD(event_timestamp)
 ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp, projection_key)
 TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192,
-         map_serialization_version = 'with_buckets',
-         map_serialization_version_for_zero_level_parts = 'with_buckets',
-         map_buckets_strategy = 'constant',
-         max_buckets_in_map = 32,
-         map_buckets_min_avg_size = 0;
+         map_serialization_version = 'basic',
+         map_serialization_version_for_zero_level_parts = 'basic';
