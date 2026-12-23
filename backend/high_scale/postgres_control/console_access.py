@@ -117,10 +117,9 @@ def console_tables(service_id: str, masked: bool) -> dict[str, str]:
     }
 
 
-def _redaction(name: str, type_: str, keys: str, *, expr: str | None = None) -> str | None:
+def _redaction(name: str, type_: str, keys: str) -> str | None:
     """The expression that redacts column ``name`` for a masked identity, or None to pass it through unchanged."""
     redacted = _literal(REDACTED)
-    target = expr if expr is not None else f"`{name}`"
     if type_.startswith("Map("):
         match = re.fullmatch(r"Map\((.+?),\s*(.+)\)", type_)
         if not match or "String" not in match.group(1) or "String" not in match.group(2):
@@ -207,19 +206,32 @@ def _redaction(name: str, type_: str, keys: str, *, expr: str | None = None) -> 
             f"), [{seg_canon}, {seg_ipv}, {seg_affix}, {seg_no_suf}, {seg_stripped}, "
             f"{seg_nw_affix}, {seg_nw_stripped}])"
             f"), {candidates_expr}){cmcd_extra}) "
-            f"AND NOT (isNull(v) OR v = ''), {redacted}, v)), {target}) AS `{name}`"
+            f"AND NOT (isNull(v) OR v = ''), {redacted}, v)), `{name}`) AS `{name}`"
         )
     if _is_console_pii_identifier(name):
         if "String" not in type_:
             raise RuntimeError(f"cannot redact column {name} of type {type_}")
-        return f"if(isNull({target}) OR {target} = '', {target}, {redacted}) AS `{name}`"
+        return f"if(isNull(`{name}`) OR `{name}` = '', `{name}`, {redacted}) AS `{name}`"
     return None
 
 
-def _merged_custom_fields_expr(promoted_cf_cols: list[tuple[str, str]]) -> str:
-    pairs = ", ".join(f"{_literal(key)}, toString(`{col}`)" for col, key in promoted_cf_cols)
+def _merged_custom_fields_expr(
+    promoted_cf_cols: list[tuple[str, str]],
+    *,
+    masked: bool = False,
+    raw_cf_expr: str = "`custom_fields`",
+) -> str:
+    redacted = _literal(REDACTED)
+    entries: list[str] = []
+    for col, key in promoted_cf_cols:
+        val_expr = f"toString(`{col}`)"
+        if masked and _is_console_pii_identifier(key):
+            # Classify promoted keys in Python at view-creation time so ClickHouse only regex-scans raw custom_fields.
+            val_expr = f"if({val_expr} = '', '', {redacted})"
+        entries.append(f"{_literal(key)}, {val_expr}")
+    pairs = ", ".join(entries)
     # Right operand wins in ClickHouse mapUpdate, preserving explicit entries (including '' null markers).
-    return f"mapUpdate(mapFilter((_cf_k, _cf_v) -> _cf_v != '', map({pairs})), `custom_fields`)"
+    return f"mapUpdate(mapFilter((_cf_k, _cf_v) -> _cf_v != '', map({pairs})), {raw_cf_expr})"
 
 
 def _view_select(
@@ -237,21 +249,25 @@ def _view_select(
         f"WHERE service_id = {sid} AND domain = '{FACT_DOMAINS[table]}' AND publication_state = 'visible')"
     )
     source = f"FROM `{database}`.`{table}` WHERE service_id = {sid} AND publication_state = 'visible' AND {fence}"
-    cf_expr = (
-        _merged_custom_fields_expr(list(promoted_cf_cols)) if table == "request_facts" and promoted_cf_cols else None
-    )
+    promoted = list(promoted_cf_cols) if table == "request_facts" and promoted_cf_cols else []
     if not masked:
+        cf_expr = _merged_custom_fields_expr(promoted) if promoted else None
         projection = ", ".join(
             f"{cf_expr} AS `custom_fields`" if name == "custom_fields" and cf_expr is not None else f"`{name}`"
             for name, _ in columns
         )
         return f"SELECT {projection} {source}"
     keys = ", ".join(_literal(key) for key in _MAP_MASKED_KEYS)
-    projection = ", ".join(
-        _redaction(name, type_, keys, expr=cf_expr if name == "custom_fields" else None) or f"`{name}`"
-        for name, type_ in columns
-    )
-    return f"SELECT {projection} {source}"
+    parts: list[str] = []
+    for name, type_ in columns:
+        if name == "custom_fields" and promoted:
+            raw_redacted = _redaction(name, type_, keys)
+            assert raw_redacted is not None
+            raw_cf_expr = raw_redacted.removesuffix(f" AS `{name}`")
+            parts.append(f"{_merged_custom_fields_expr(promoted, masked=True, raw_cf_expr=raw_cf_expr)} AS `{name}`")
+        else:
+            parts.append(_redaction(name, type_, keys) or f"`{name}`")
+    return f"SELECT {', '.join(parts)} {source}"
 
 
 def _slo_view_select(database: str, table: str, service_id: str) -> str:
