@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -561,6 +562,26 @@ def _record_schema(identity: str) -> None:
         )
 
 
+_SYSTEM_LOG_TTL_TABLES = (
+    "asynchronous_metric_log",
+    "text_log",
+    "query_log",
+    "part_log",
+    "error_log",
+    "trace_log",
+    "metric_log",
+    "processors_profile_log",
+    "query_views_log",
+    "query_metric_log",
+    "background_schedule_pool_log",
+)
+_ORPHAN_SYSTEM_LOG_PATTERN = (
+    r"^(query|trace|metric|part|text|query_views|query_metric|asynchronous_metric"
+    r"|processors_profile|background_schedule_pool)_log_[0-9]+$"
+)
+_ORPHAN_SYSTEM_LOG_RE = re.compile(_ORPHAN_SYSTEM_LOG_PATTERN)
+
+
 def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bool = True) -> None:
     """Ensure internal system tables do not accumulate unbounded parts and trigger merge OOMs."""
     log = logging.getLogger("backend.core.clickhouse")
@@ -573,11 +594,25 @@ def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bo
     if not apply_ttl:
         return
 
-    for tbl in ("asynchronous_metric_log", "text_log", "query_log", "part_log", "error_log", "trace_log"):
+    for tbl in _SYSTEM_LOG_TTL_TABLES:
         try:
             client.execute(f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY")
         except Exception as e:
             log.debug("Failed to alter TTL on system.%s: %s", tbl, e)
+
+    try:
+        rows = client.execute(
+            f"SELECT name FROM system.tables WHERE database = 'system' AND match(name, '{_ORPHAN_SYSTEM_LOG_PATTERN}')"
+        )
+        for row in rows or ():
+            name = row.get("name") if isinstance(row, dict) else None
+            if isinstance(name, str) and _ORPHAN_SYSTEM_LOG_RE.fullmatch(name):
+                try:
+                    client.execute(f"DROP TABLE IF EXISTS system.{name}")
+                except Exception as e:
+                    log.debug("Failed to drop orphan system.%s: %s", name, e)
+    except Exception as e:
+        log.debug("Failed to list orphan rotated system log tables: %s", e)
 
 
 def create_clickhouse_schema(client: ClickHouseClient) -> None:

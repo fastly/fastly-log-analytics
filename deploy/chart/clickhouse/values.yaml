@@ -52,6 +52,9 @@ config:
     - trace_log
     - processors_profile_log
     - text_log
+    - query_views_log
+    - query_metric_log
+    - background_schedule_pool_log
   systemLogsTtl: "event_date + INTERVAL 1 DAY"
   logger:
     level: information

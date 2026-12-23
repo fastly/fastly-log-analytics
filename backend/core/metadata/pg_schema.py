@@ -586,6 +586,7 @@ DEFAULT_METADATA_RETENTION = {
     "cron_runs_days": 7,
     "rollups_days": 90,
     "slow_queries_days": 7,
+    "telemetry_days": 7,
 }
 
 
@@ -616,9 +617,13 @@ _CLEANUP_TABLES = (
     ("cron_runs", "cron_runs_days", "started_at"),
     ("slow_queries", "slow_queries_days", "started_at_utc"),
     ("quarantined_files", "quarantine_days", "quarantined_at"),
+    ("telemetry_queries", "telemetry_days", "timestamp"),
+    ("telemetry_sections", "telemetry_days", "timestamp"),
 )
 _SLOW_QUERIES_TABLE = "slow_queries"
 _USAGE_LOG_TABLE = "usage_log"
+_TELEMETRY_TABLES = frozenset({"telemetry_queries", "telemetry_sections"})
+_MAX_TELEMETRY_RETENTION_DAYS = 7
 
 
 def _retention_timestamp_expr(ts_col: str) -> str:
@@ -773,7 +778,9 @@ def cleanup_metadata(
         counts: dict[str, int] = {}
         for table, _, _ in _CLEANUP_TABLES:
             try:
-                if table == "ingested_files":
+                if table in _TELEMETRY_TABLES or table == _SLOW_QUERIES_TABLE:
+                    counts[table] = int(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] or 0)
+                elif table == "ingested_files":
                     t_where, t_params = _tenant_where_clause(table, service_id)
                     counts[table] = int(
                         con.execute(f"SELECT count(*) FROM {table} WHERE {t_where}", t_params).fetchone()[0] or 0
@@ -801,6 +808,8 @@ def cleanup_metadata(
             days_int = int(days) if days is not None else 0
         except (TypeError, ValueError):
             days_int = 0
+        if table in _TELEMETRY_TABLES and days_int > 0:
+            days_int = min(days_int, _MAX_TELEMETRY_RETENTION_DAYS)
         if days_int <= 0:
             deleted[table] = 0
             _emit(
@@ -838,11 +847,17 @@ def cleanup_metadata(
             else:
                 while True:
                     if table == _SLOW_QUERIES_TABLE:
+                        # Prune across all service_ids so expired rows from deleted services cannot accumulate.
                         cutoff_epoch = _t.time() - days_int * 86400
                         cur = con.execute(
-                            f"DELETE FROM {table} WHERE ctid IN "
-                            f"(SELECT ctid FROM {table} WHERE {t_where} AND {ts_col} < ? LIMIT ?)",
-                            (*t_params, cutoff_epoch, _BATCH),
+                            f"DELETE FROM {table} WHERE ctid IN (SELECT ctid FROM {table} WHERE {ts_col} < ? LIMIT ?)",
+                            (cutoff_epoch, _BATCH),
+                        )
+                    elif table in _TELEMETRY_TABLES:
+                        cutoff_iso = iso_z(datetime.now(UTC) - timedelta(days=days_int))
+                        cur = con.execute(
+                            f"DELETE FROM {table} WHERE ctid IN (SELECT ctid FROM {table} WHERE {ts_col} < ? LIMIT ?)",
+                            (cutoff_iso, _BATCH),
                         )
                     elif table == "ingested_files":
                         from backend import config as svcconfig

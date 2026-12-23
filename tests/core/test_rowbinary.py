@@ -111,3 +111,29 @@ def test_request_facts_direct_cf_and_invalid_values_rejected() -> None:
             ["publication_state"],
             [("invalid",)],
         )
+    with pytest.raises(ValueError, match="invalid datetime string"):
+        encode_rowbinary(
+            "request_aggregates",
+            ["bucket_start"],
+            [("not-a-timestamp",)],
+        )
+
+
+def test_datetime_encoding_uses_utc_helpers_for_strings_naive_and_dates() -> None:
+    from datetime import date, timedelta, timezone
+
+    expected = encode_rowbinary("request_aggregates", ["bucket_start"], [(datetime(2026, 12, 22, 12, 0, tzinfo=UTC),)])
+    assert encode_rowbinary("request_aggregates", ["bucket_start"], [("2026-12-22T12:00:00Z",)]) == expected
+    assert encode_rowbinary("request_aggregates", ["bucket_start"], [(datetime(2026, 12, 22, 12, 0),)]) == expected
+    assert (
+        encode_rowbinary(
+            "request_aggregates",
+            ["bucket_start"],
+            [(datetime(2026, 12, 22, 14, 0, tzinfo=timezone(timedelta(hours=2))),)],
+        )
+        == expected
+    )
+    expected_date = encode_rowbinary(
+        "request_aggregates", ["bucket_start"], [(datetime(2026, 12, 22, 0, 0, tzinfo=UTC),)]
+    )
+    assert encode_rowbinary("request_aggregates", ["bucket_start"], [(date(2026, 12, 22),)]) == expected_date

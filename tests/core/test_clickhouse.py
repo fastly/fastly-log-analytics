@@ -1394,7 +1394,7 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
     monkeypatch.setenv("METADATA_DSN", "postgresql://placeholder")
     cl2 = MagicMock()
     schema.maintain_clickhouse_system_tables(cl2)
-    assert cl2.execute.call_count == 9
+    assert cl2.execute.call_count == 15  # 3 truncates + 11 TTL alters + 1 orphan table listing
     cl_trunc_only = MagicMock()
     schema.maintain_clickhouse_system_tables(cl_trunc_only, apply_ttl=False)
     assert cl_trunc_only.execute.call_count == 3
@@ -1450,6 +1450,46 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
     schema.main()
     cl4.close.assert_called_once()
     pool2.close.assert_called_once()
+
+
+@pytest.mark.no_postgres
+def test_maintain_clickhouse_system_tables_ttls_and_orphans():
+    cl = MagicMock()
+    cl.execute.side_effect = lambda sql: (
+        [
+            {"name": "query_log_0"},
+            {"name": "background_schedule_pool_log_2"},
+            {"name": "query_log"},
+            {"name": "users_0"},
+            {"name": "query_log_0; DROP TABLE users"},
+        ]
+        if sql.startswith("SELECT name FROM system.tables")
+        else []
+    )
+    schema.maintain_clickhouse_system_tables(cl)
+    executed = [call.args[0] for call in cl.execute.call_args_list]
+    for tbl in (
+        "asynchronous_metric_log",
+        "text_log",
+        "query_log",
+        "part_log",
+        "error_log",
+        "trace_log",
+        "metric_log",
+        "processors_profile_log",
+        "query_views_log",
+        "query_metric_log",
+        "background_schedule_pool_log",
+    ):
+        assert f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY" in executed
+    dropped = [sql for sql in executed if sql.startswith("DROP TABLE")]
+    assert dropped == [
+        "DROP TABLE IF EXISTS system.query_log_0",
+        "DROP TABLE IF EXISTS system.background_schedule_pool_log_2",
+    ]
+    cl_trunc_only = MagicMock()
+    schema.maintain_clickhouse_system_tables(cl_trunc_only, apply_ttl=False)
+    assert cl_trunc_only.execute.call_count == 3
 
 
 def _fake_store() -> tuple[PostgresControlPlane, MagicMock, MagicMock]:

@@ -523,7 +523,14 @@ def test_compose_clickhouse_system_logs_match_the_helm_chart_policy():
     compose_policy = _system_log_policy(open("clickhouse/config.d/system_logs.xml", encoding="utf-8").read())
 
     removed, ttls, has_merge_tree = helm_policy
-    assert removed == {"trace_log", "processors_profile_log", "text_log"}
+    assert removed == {
+        "trace_log",
+        "processors_profile_log",
+        "text_log",
+        "query_views_log",
+        "query_metric_log",
+        "background_schedule_pool_log",
+    }
     assert ttls == dict.fromkeys(("query_log", "metric_log", "asynchronous_metric_log"), "event_date + INTERVAL 1 DAY")
     assert not has_merge_tree
     assert compose_policy == helm_policy

@@ -856,3 +856,79 @@ def test_metadata_cleanup_usage_log_unit_uses_index_predicates_and_skips_unchang
 
     cron_count_sql = [sql for sql in recorded_sql if "count(*)" in sql and "cron_runs" in sql]
     assert len(cron_count_sql) == 1
+
+
+@pytest.mark.no_postgres
+def test_metadata_cleanup_caps_telemetry_and_prunes_stale_slow_queries(monkeypatch):
+    import sqlite3
+    import time
+
+    import backend.core.metadata.pg_schema as pg_schema
+
+    raw_con = sqlite3.connect(":memory:")
+    raw_con.executescript(
+        """
+        CREATE TABLE usage_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, service_id TEXT);
+        CREATE TABLE ingested_files (file_name TEXT, source_name TEXT, ingested_at TEXT, table_name TEXT);
+        CREATE TABLE cron_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT, started_at TEXT);
+        CREATE TABLE slow_queries (id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT, started_at_utc REAL);
+        CREATE TABLE quarantined_files (id INTEGER PRIMARY KEY AUTOINCREMENT, service_id TEXT, quarantined_at TEXT);
+        CREATE TABLE telemetry_queries (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT);
+        CREATE TABLE telemetry_sections (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT);
+        """
+    )
+    now_dt = datetime.now(UTC)
+    now_ts = time.time()
+    raw_con.executemany(
+        "INSERT INTO slow_queries (service_id, started_at_utc) VALUES (?, ?)",
+        [
+            ("svc-unit", now_ts - 10 * 86400),
+            ("deleted-svc", now_ts - 10 * 86400),
+            (None, now_ts - 10 * 86400),
+            ("deleted-svc", now_ts - 2 * 86400),
+            ("svc-unit", now_ts - 1 * 86400),
+        ],
+    )
+    ten_days_ago = iso_z(now_dt - timedelta(days=10))
+    five_days_ago = iso_z(now_dt - timedelta(days=5))
+    raw_con.executemany(
+        "INSERT INTO telemetry_queries (timestamp) VALUES (?)",
+        [(ten_days_ago,), (five_days_ago,)],
+    )
+    raw_con.executemany(
+        "INSERT INTO telemetry_sections (timestamp) VALUES (?)",
+        [(ten_days_ago,), (five_days_ago,)],
+    )
+    raw_con.commit()
+
+    class _SqlitePgAdapter:
+        def execute(self, sql: str, params: tuple = ()):
+            return raw_con.execute(sql.replace("WHERE ctid IN (SELECT ctid", "WHERE rowid IN (SELECT rowid"), params)
+
+        def commit(self) -> None:
+            raw_con.commit()
+
+    adapter = _SqlitePgAdapter()
+    monkeypatch.setattr(pg_schema, "get_con", lambda _sid: adapter)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+
+    res = pg_schema.cleanup_metadata(
+        "svc-unit",
+        retention={
+            "usage_log_days": 0,
+            "ingested_files_days": 0,
+            "cron_runs_days": 0,
+            "slow_queries_days": 7,
+            "quarantine_days": 0,
+            "telemetry_days": 30,
+        },
+    )
+
+    assert res["deleted"]["slow_queries"] == 3
+    assert res["after"]["slow_queries"] == 2
+    assert raw_con.execute("SELECT count(*) FROM slow_queries WHERE service_id = 'deleted-svc'").fetchone()[0] == 1
+
+    assert res["deleted"]["telemetry_queries"] == 1
+    assert res["after"]["telemetry_queries"] == 1
+    assert res["deleted"]["telemetry_sections"] == 1
+    assert res["after"]["telemetry_sections"] == 1

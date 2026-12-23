@@ -535,9 +535,10 @@ def purge_usage_log(service_id: str, retention_days: int) -> None:
     flush_telemetry_buffer(only_service=service_id)
     con = _ul(service_id)
     cutoff = iso_z(datetime.now(UTC) - timedelta(days=retention_days))
+    telemetry_cutoff = iso_z(datetime.now(UTC) - timedelta(days=min(retention_days, 7)))
     con.execute("DELETE FROM usage_log WHERE service_id = ? AND timestamp < ?", (service_id, cutoff))
-    con.execute("DELETE FROM telemetry_queries WHERE timestamp < ?", (cutoff,))
-    con.execute("DELETE FROM telemetry_sections WHERE timestamp < ?", (cutoff,))
+    con.execute("DELETE FROM telemetry_queries WHERE timestamp < ?", (telemetry_cutoff,))
+    con.execute("DELETE FROM telemetry_sections WHERE timestamp < ?", (telemetry_cutoff,))
     con.commit()
     _invalidate_usage_agg_cache(service_id)
 

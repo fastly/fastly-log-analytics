@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PUB_STATE = {"pending": 1, "visible": 2}
@@ -58,37 +59,28 @@ def _enc_uuid(out: bytearray, value: Any) -> None:
     out.extend(b[15:7:-1])
 
 
-def _enc_dt64_ms(out: bytearray, value: Any) -> None:
+def _coerce_utc_datetime(value: Any, col_type: str) -> datetime:
     if type(value) is _DATETIME_TYPE:
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    elif isinstance(value, str):
-        s = value.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    elif isinstance(value, date):
-        dt = datetime(value.year, value.month, value.day, tzinfo=UTC)
-    else:
-        raise ValueError("expected datetime for RowBinary DateTime64(3) column")
+        return value if value.tzinfo is UTC else ensure_utc(value)
+    if isinstance(value, str):
+        dt = parse_iso_utc(value.strip())
+        if dt is None:
+            raise ValueError(f"invalid datetime string for RowBinary {col_type} column")
+        return dt
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=UTC)
+    raise ValueError(f"expected datetime for RowBinary {col_type} column")
+
+
+def _enc_dt64_ms(out: bytearray, value: Any) -> None:
+    dt = _coerce_utc_datetime(value, "DateTime64(3)")
     delta = dt - _EPOCH
     ms = (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
     out.extend(_PACK_q(ms))
 
 
 def _enc_dt_s(out: bytearray, value: Any) -> None:
-    if type(value) is _DATETIME_TYPE:
-        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    elif isinstance(value, str):
-        s = value.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        dt = datetime.fromisoformat(s)
-        dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    elif isinstance(value, date):
-        dt = datetime(value.year, value.month, value.day, tzinfo=UTC)
-    else:
-        raise ValueError("expected datetime for RowBinary DateTime column")
+    dt = _coerce_utc_datetime(value, "DateTime")
     delta = dt - _EPOCH
     sec = delta.days * 86400 + delta.seconds
     if sec < 0 or sec > 0xFFFFFFFF:

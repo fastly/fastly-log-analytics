@@ -3,6 +3,9 @@
     <trace_log remove="1"/>
     <processors_profile_log remove="1"/>
     <text_log remove="1"/>
+    <query_views_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <background_schedule_pool_log remove="1"/>
     <query_log>
         <ttl>event_date + INTERVAL 1 DAY</ttl>
     </query_log>
