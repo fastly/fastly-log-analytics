@@ -702,7 +702,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     self.report.more_pending = true;
                     return Ok(Step::Pending);
                 }
-                fold_from = Some(self.vcpu_seen);
+                fold_from = Some(self.vcpu());
                 let (_, c, rows, ref key) = tail[folded_nodes];
                 let source = file_name(key);
                 if level == 0 {

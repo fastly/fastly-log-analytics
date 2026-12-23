@@ -16,7 +16,7 @@ use parquet::{
     },
     basic::{Compression, Encoding, ZstdLevel},
     file::{
-        metadata::{KeyValue, SortingColumn},
+        metadata::{KeyValue, ParquetMetaData, SortingColumn},
         properties::{EnabledStatistics, WriterProperties},
         writer::SerializedFileWriter,
     },
@@ -1400,12 +1400,35 @@ pub fn write_parquet(batches: &[&RecordBatch]) -> Result<Vec<u8>, String> {
     )
 }
 
+/// [`write_parquet`] returning the indexed [`super::file_metadata::Metadata`] directly from the
+/// writer without re-parsing the Parquet footer.
+pub(crate) fn write_parquet_with_metadata(
+    batches: &[&RecordBatch],
+) -> Result<(Vec<u8>, Option<super::file_metadata::Metadata>), String> {
+    let (bytes, parquet_meta) = write_sorted_with_metadata(
+        batches,
+        vec![KeyValue::new(
+            "flp_schema".into(),
+            SCHEMA_VERSION.to_string(),
+        )],
+    )?;
+    let metadata = super::file_metadata::from_metadata(&parquet_meta);
+    Ok((bytes, metadata))
+}
+
 /// [`write_parquet`] with the caller's key-value metadata, so rows merged from window files keep
 /// the schema version those files were written with.
 pub(crate) fn write_sorted(
     batches: &[&RecordBatch],
     metadata: Vec<KeyValue>,
 ) -> Result<Vec<u8>, String> {
+    write_sorted_with_metadata(batches, metadata).map(|(bytes, _)| bytes)
+}
+
+fn write_sorted_with_metadata(
+    batches: &[&RecordBatch],
+    metadata: Vec<KeyValue>,
+) -> Result<(Vec<u8>, ParquetMetaData), String> {
     let schema = batches.first().map_or_else(schema, |b| b.schema());
     let cols: &[&str] =
         if schema.index_of("metric_name").is_ok() || schema.index_of("error_message").is_ok() {
@@ -1644,7 +1667,7 @@ pub(crate) fn write_with_metadata(
     batches: &[&RecordBatch],
     metadata: Vec<KeyValue>,
 ) -> Result<Vec<u8>, String> {
-    write_with(schema, batches, metadata, None, false)
+    write_with(schema, batches, metadata, None, false).map(|(bytes, _)| bytes)
 }
 
 /// Streaming Parquet writer for summary bundles: writes and flushes one row group at a time
@@ -1815,10 +1838,11 @@ fn write_with(
     metadata: Vec<KeyValue>,
     sorting: Option<Vec<SortingColumn>>,
     lean_summary_stats: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, ParquetMetaData), String> {
     let properties = writer_properties(&schema, metadata, sorting, lean_summary_stats)?;
+    let mut bytes = Vec::new();
     let mut writer =
-        ArrowWriter::try_new(Vec::new(), schema, Some(properties)).map_err(|_| "parquet_writer")?;
+        ArrowWriter::try_new(&mut bytes, schema, Some(properties)).map_err(|_| "parquet_writer")?;
     for batch in batches {
         if lean_summary_stats && batch.num_rows() == 0 {
             continue;
@@ -1828,7 +1852,9 @@ fn write_with(
             writer.flush().map_err(|_| "parquet_flush")?;
         }
     }
-    writer.into_inner().map_err(|_| "parquet_finish".into())
+    let parquet_meta = writer.finish().map_err(|_| "parquet_finish")?;
+    drop(writer);
+    Ok((bytes, parquet_meta))
 }
 
 #[cfg(test)]
@@ -2710,5 +2736,58 @@ mod tests {
 
         let status_stats = rg.column(0).statistics().unwrap();
         assert!(status_stats.min_bytes_opt().is_some());
+    }
+
+    #[test]
+    fn write_parquet_with_metadata_matches_footer_parse() {
+        use arrow_array::builder::{Int64Builder, StringBuilder, TimestampMillisecondBuilder};
+        use arrow_array::RecordBatch;
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
+        use std::sync::Arc;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("status", DataType::Int64, true),
+            Field::new("cache", DataType::Utf8, true),
+            Field::new("pop", DataType::Utf8, true),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let mut status = Int64Builder::new();
+        let mut cache = StringBuilder::new();
+        let mut pop = StringBuilder::new();
+        let mut ts = TimestampMillisecondBuilder::new();
+        for (s, c, p, t) in [(200, "HIT", "LHR", 100), (500, "MISS", "SJC", 200)] {
+            status.append_value(s);
+            cache.append_value(c);
+            pop.append_value(p);
+            ts.append_value(t);
+        }
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(status.finish()),
+                Arc::new(cache.finish()),
+                Arc::new(pop.finish()),
+                Arc::new(ts.finish().with_timezone("UTC")),
+            ],
+        )
+        .unwrap();
+
+        let expected_bytes = super::write_parquet(&[&batch]).unwrap();
+        let expected_meta = crate::ingest::file_metadata::from_parquet(&expected_bytes).unwrap();
+        let (bytes, meta) = super::write_parquet_with_metadata(&[&batch]).unwrap();
+        assert_eq!(bytes, expected_bytes);
+        assert_eq!(meta, expected_meta);
+        assert!(meta.is_some());
+
+        let (empty_bytes, empty_meta) = super::write_parquet_with_metadata(&[]).unwrap();
+        assert_eq!(empty_bytes, super::write_parquet(&[]).unwrap());
+        assert_eq!(
+            empty_meta,
+            crate::ingest::file_metadata::from_parquet(&empty_bytes).unwrap()
+        );
     }
 }

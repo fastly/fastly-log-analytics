@@ -693,8 +693,7 @@ fn convert_shard<R: Runtime>(
             let batch_refs: Vec<&RecordBatch> = batches.iter().collect();
             may_put()?;
             let (key, summary_key, cmcd_key, rows) = &keys[&(table, window_start)];
-            let bytes = convert::write_parquet(&batch_refs)?;
-            let metadata = super::file_metadata::from_parquet(&bytes)?;
+            let (bytes, metadata) = convert::write_parquet_with_metadata(&batch_refs)?;
             let size = bytes.len() as u64;
             let parts = bytes.len().div_ceil(PART_BYTES);
             remaining_puts = remaining_puts.saturating_sub(1);

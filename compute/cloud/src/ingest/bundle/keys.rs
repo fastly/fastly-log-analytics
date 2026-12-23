@@ -69,12 +69,12 @@ pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs
 pub const VCPU_STOP_MS: u64 = 400;
 /// Stop folding windows into a tree node once this much vCPU is spent. A node is a packed partial,
 /// which costs about a third of the Parquet write the other stops leave room for.
-pub(super) const NODE_VCPU_STOP_MS: u64 = 650;
+pub(super) const NODE_VCPU_STOP_MS: u64 = 500;
 /// The same for a node that merges others, which costs two to four times as much to write.
-pub(super) const MERGE_VCPU_STOP_MS: u64 = 500;
+pub(super) const MERGE_VCPU_STOP_MS: u64 = 400;
 /// The last merge of a tree writes the bundle itself unless it spent this much. Saving the merged
 /// node for another execution to read back costs more than the write it postpones.
-pub(super) const TREE_FINISH_VCPU_STOP_MS: u64 = 600;
+pub(super) const TREE_FINISH_VCPU_STOP_MS: u64 = 400;
 /// Upper bound for predicted fold cost before writing a partial.
 pub const WRITE_VCPU_STOP_MS: u64 = 420;
 /// Reserve 250 ms for the Parquet finish and 15 ms for the state and response tail.
