@@ -17,12 +17,14 @@ export const CRON_EXPLANATIONS: Record<string, string> = {
   log_flush: 'Flushes operational telemetry in a separate execution. Wakes periodically or sooner while work remains.',
   maintenance: 'Dispatches due maintenance work. Individual stages rotate when eligible; they do not have independent fixed timers.',
   retention_sweep: 'Resumes or starts a due operational-log retention sweep on a maintenance turn.',
+  catalog_gc: 'Daily fail-closed mark-and-sweep GC for superseded processed/_catalog/ and processed/_sources/ nodes older than 48h.',
   log_compact: 'Compacts operational-log files when enabled and eligible on a maintenance turn.',
   delete_history: 'Processes a manually queued operational-log history deletion on a maintenance turn.',
   storage_reconcile: 'Reconciles stored object metadata in bounded maintenance work.',
   summary_bundle: 'Bundles eligible request summaries on a maintenance turn.',
   request_compact: 'Merges small request Parquet files into larger compacts on its own schedule: every 60 s once caught up, every 2 s while a backlog remains. Disabled when request compaction is off.',
   delete_data: 'Resumes an explicitly queued manual data reset. This page never starts a reset.',
+  ngwaf_bots: 'Refreshes verified bot records from Fastly NGWAF on a maintenance turn.',
   log_discovery:
     'Lists recent raw/ minute prefixes in Fastly Object Storage to discover new files and registers them in the ingest ledger so stateless workers download, archive to Parquet, and publish batches into ClickHouse.',
   rum_sync:
@@ -41,6 +43,8 @@ export const CRON_EXPLANATIONS: Record<string, string> = {
     'Every 4 min. Pre-runs the default-selection insights query against ClickHouse and warms the response cache.',
   ledger_sweep:
     'Every 15 min. Crash net for the ingest ledger: reclaims stale worker claims, re-dispatches stuck files, and diffs a 4h lookback LIST against the ledger.',
+  ledger_rum_sweep:
+    'Every 15 min. Crash net for the RUM ingest ledger: reclaims stale worker claims, re-dispatches stuck RUM files, and reconciles a 4h lookback LIST.',
 }
 
 export const CRON_DISPLAY_NAMES: Record<string, string> = {
@@ -51,16 +55,19 @@ export const CRON_DISPLAY_NAMES: Record<string, string> = {
   log_flush: 'Telemetry Flush',
   maintenance: 'Maintenance Dispatcher',
   retention_sweep: 'Retention Sweep',
+  catalog_gc: 'Catalog GC',
   log_compact: 'Telemetry Compaction',
   delete_history: 'History Cleanup',
   storage_reconcile: 'Storage Reconciliation',
   summary_bundle: 'Summary Bundles',
   request_compact: 'Request Compaction',
   delete_data: 'Queued Data Reset',
+  ngwaf_bots: 'NGWAF Bot Refresh',
   log_discovery: 'Log Discovery',
   full_sync: 'Full Discovery Sweep',
   gap_heal: 'Gap Heal',
   ledger_sweep: 'Ledger Sweep',
+  ledger_rum_sweep: 'RUM Ledger Sweep',
   insights_prewarmer: 'Insights Prewarmer',
   metadata_cleanup: 'Metadata Cleanup',
   ngwaf_sync: 'NGWAF Sync',
@@ -72,9 +79,9 @@ export const CRON_DISPLAY_NAMES: Record<string, string> = {
 export const CRON_GROUPS = [
   { title: 'Ingestion Pipeline', tasks: ['log_discovery', 'full_sync', 'gap_heal', 'ledger_sweep'] },
   { title: 'Metadata & Enrichments', tasks: ['metadata_cleanup', 'ngwaf_sync', 'alerts', 'insights_prewarmer'] },
-  { title: 'Real User Monitoring', tasks: ['rum_sync', 'rum_discovery'] },
+  { title: 'Real User Monitoring', tasks: ['rum_sync', 'rum_discovery', 'ledger_rum_sweep'] },
   { title: 'Cloud Ingestion & Telemetry', tasks: ['request_ingest', 'rum_ingest', 'raw_delete', 'request_compact', 'log_flush'] },
-  { title: 'Cloud Maintenance', tasks: ['retention_sweep', 'log_compact', 'delete_history', 'storage_reconcile', 'summary_bundle', 'delete_data'] },
+  { title: 'Cloud Maintenance', tasks: ['retention_sweep', 'catalog_gc', 'log_compact', 'delete_history', 'storage_reconcile', 'summary_bundle', 'delete_data', 'ngwaf_bots'] },
   { title: 'Cloud Coordination', tasks: ['cloud_ingest_clock', 'maintenance'] },
 ]
 

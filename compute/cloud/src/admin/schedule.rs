@@ -743,6 +743,13 @@ pub fn task_schedules(
         }
         schedules.push(row);
     }
+    schedules.push(entry(
+        "catalog_gc",
+        None,
+        None,
+        Some(crate::ingest::catalog_gc::GC_INTERVAL_S),
+        "maintenance_turn",
+    ));
     schedules
 }
 

@@ -108,7 +108,12 @@ pub fn completed_at(value: &Value) -> Option<u64> {
 
 /// Compact operational status without dumping mark-phase `keep`/`visited` key lists.
 pub fn status_summary(value: &Value) -> Value {
-    let pending_count = value["pending"].as_array().map_or(0, Vec::len);
+    let arr_len = |key: &str| value[key].as_array().map_or(0, Vec::len);
+    let queue_len = arr_len("manifest_queue")
+        + arr_len("day_queue")
+        + arr_len("bundle_queue")
+        + arr_len("block_queue")
+        + arr_len("source_queue");
     serde_json::json!({
         "phase": value["phase"],
         "started_at": value["started_at"],
@@ -117,7 +122,10 @@ pub fn status_summary(value: &Value) -> Value {
         "bytes": value["bytes"].as_u64().unwrap_or(0),
         "last_error": value["last_error"],
         "prefix_idx": value["prefix_idx"].as_u64().unwrap_or(0),
-        "pending_count": pending_count,
+        "pending_count": arr_len("pending"),
+        "visited_count": arr_len("visited"),
+        "keep_count": arr_len("keep"),
+        "queue_len": queue_len,
     })
 }
 
@@ -961,8 +969,23 @@ mod tests {
         assert_eq!(summary["phase"], "done");
         assert_eq!(summary["deleted"], 3);
         assert_eq!(summary["bytes"], bytes);
+        assert_eq!(summary["visited_count"], 0);
+        assert_eq!(summary["keep_count"], 0);
+        assert_eq!(summary["queue_len"], 0);
         assert!(summary.get("keep").is_none());
         assert!(summary.get("visited").is_none());
+        // Mark-phase counters reflect live queue and visited counts without exposing raw keys.
+        let mark_summary = status_summary(&json!({
+            "phase": "mark",
+            "visited": ["a", "b"],
+            "keep": ["a", "b", "c"],
+            "day_queue": ["d"],
+            "block_queue": ["e", "f"],
+        }));
+        assert_eq!(mark_summary["visited_count"], 2);
+        assert_eq!(mark_summary["keep_count"], 3);
+        assert_eq!(mark_summary["queue_len"], 3);
+        assert!(mark_summary.get("keep").is_none());
         let mut gone: Vec<String> = rt
             .deleted
             .borrow()
