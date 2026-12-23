@@ -74,6 +74,11 @@ USAGE_BILLING_LOOKBACK_DAYS = 30
 BILLING_LEDGER_RETENTION_DAYS = FOS_MINIMUM_BILLING_DAYS + USAGE_BILLING_LOOKBACK_DAYS
 # A pruned ledger row stopped being billed at least this long before it was pruned.
 PRUNED_BILLING_AGE_DAYS = FOS_MINIMUM_BILLING_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
+CONSUMED_AUTHORIZATION_RETENTION_DAYS = 1
+ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS = 1
+SETTLED_PUBLICATION_RETENTION_DAYS = 7
+# Matches the 7-day lookback used by request accounting and size sampling queries.
+SOURCE_DELETED_ROLLUP_MIN_AGE_DAYS = 7
 _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
     "request": "request",
     "request_aggregate": "request",
@@ -156,6 +161,17 @@ CREATE TABLE IF NOT EXISTS high_scale_source_activity_hours (
     service_id TEXT NOT NULL, hour TIMESTAMPTZ NOT NULL, objects BIGINT NOT NULL,
     accepted_rows BIGINT NOT NULL, size_bytes BIGINT NOT NULL, log_lines BIGINT,
     PRIMARY KEY (service_id, hour)
+);
+-- Minute-bucketed billing rollup for source_deleted rows; offsets stay in [0, 60) to avoid float8 epoch loss.
+CREATE TABLE IF NOT EXISTS high_scale_source_deleted_rollups (
+    service_id TEXT NOT NULL, domain TEXT NOT NULL,
+    discovered_minute TIMESTAMPTZ NOT NULL, deleted_minute TIMESTAMPTZ NOT NULL,
+    object_count BIGINT NOT NULL CHECK (object_count >= 0),
+    size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+    discovered_offset_sum DOUBLE PRECISION NOT NULL,
+    deleted_offset_sum DOUBLE PRECISION NOT NULL,
+    log_lines BIGINT NOT NULL DEFAULT 0 CHECK (log_lines >= 0),
+    PRIMARY KEY (service_id, domain, discovered_minute, deleted_minute)
 );
 -- Catalog-guarded like high_scale_archive_manifests below: unguarded ALTER/CREATE INDEX locks the table even as a no-op and deadlocks against _CONCURRENT_BILLING_INDEXES builds.
 DO $$
@@ -523,6 +539,28 @@ _PUBLICATION_MANIFESTS_PRUNE_INDEX_DDL = (
     "INCLUDE (domain) "
     "WHERE status IN ('visible', 'superseded', 'abandoned')"
 )
+DELETION_AUTHORIZATIONS_CONSUMED_INDEX = "high_scale_deletion_authorizations_consumed_idx"
+_DELETION_AUTHORIZATIONS_CONSUMED_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {DELETION_AUTHORIZATIONS_CONSUMED_INDEX} "
+    "ON high_scale_deletion_authorizations (consumed_at, object_id, manifest_id) "
+    "WHERE consumed_at IS NOT NULL"
+)
+ARCHIVE_MANIFESTS_SOURCE_DELETED_INDEX = "high_scale_archive_manifests_source_deleted_idx"
+_ARCHIVE_MANIFESTS_SOURCE_DELETED_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {ARCHIVE_MANIFESTS_SOURCE_DELETED_INDEX} "
+    "ON high_scale_archive_manifests (service_id, updated_at, manifest_id) "
+    "WHERE state = 'source_deleted' AND sources_json IS NOT NULL"
+)
+SOURCE_DELETED_ROLLUPS_DISCOVERED_INDEX = "high_scale_source_deleted_rollups_discovered_idx"
+_SOURCE_DELETED_ROLLUPS_DISCOVERED_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_DELETED_ROLLUPS_DISCOVERED_INDEX} "
+    "ON high_scale_source_deleted_rollups (service_id, discovered_minute)"
+)
+SOURCE_DELETED_ROLLUPS_DELETED_INDEX = "high_scale_source_deleted_rollups_deleted_idx"
+_SOURCE_DELETED_ROLLUPS_DELETED_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_DELETED_ROLLUPS_DELETED_INDEX} "
+    "ON high_scale_source_deleted_rollups (service_id, deleted_minute)"
+)
 _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
     (SOURCE_OBJECTS_BILLING_INDEX, _SOURCE_OBJECTS_BILLING_INDEX_DDL),
     (SOURCE_OBJECTS_UPDATED_BILLING_INDEX, _SOURCE_OBJECTS_UPDATED_BILLING_INDEX_DDL),
@@ -537,6 +575,10 @@ _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
     (ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX, _ARCHIVE_MANIFESTS_CREATED_EXPIRED_BILLING_INDEX_DDL),
     (DELETION_AUTHORIZATIONS_MANIFEST_INDEX, _DELETION_AUTHORIZATIONS_MANIFEST_INDEX_DDL),
     (PUBLICATION_MANIFESTS_PRUNE_INDEX, _PUBLICATION_MANIFESTS_PRUNE_INDEX_DDL),
+    (DELETION_AUTHORIZATIONS_CONSUMED_INDEX, _DELETION_AUTHORIZATIONS_CONSUMED_INDEX_DDL),
+    (ARCHIVE_MANIFESTS_SOURCE_DELETED_INDEX, _ARCHIVE_MANIFESTS_SOURCE_DELETED_INDEX_DDL),
+    (SOURCE_DELETED_ROLLUPS_DISCOVERED_INDEX, _SOURCE_DELETED_ROLLUPS_DISCOVERED_INDEX_DDL),
+    (SOURCE_DELETED_ROLLUPS_DELETED_INDEX, _SOURCE_DELETED_ROLLUPS_DELETED_INDEX_DDL),
 )
 # Dropped once their replacement is built.
 _SUPERSEDED_INDEXES: dict[str, str] = {SOURCE_OBJECTS_ACTIVITY_INDEX: "high_scale_source_objects_activity_idx"}
@@ -2196,7 +2238,25 @@ class PostgresControlPlane:
                     "FROM high_scale_source_objects "
                     "WHERE service_id = %s "
                     "AND status IN ('source_deleted', 'source_missing') "
-                    "AND discovered_at IS NULL AND updated_at > %s"
+                    "AND discovered_at IS NULL AND updated_at > %s "
+                    "UNION ALL "
+                    f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
+                    f"COALESCE(SUM({min_expr}), 0.0), 0 "
+                    "FROM high_scale_source_deleted_rollups "
+                    "CROSS JOIN LATERAL (SELECT "
+                    "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
+                    "deleted_minute + make_interval(secs => COALESCE(deleted_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS updated_at"
+                    ") AS rt "
+                    "WHERE service_id = %s AND discovered_minute > %s AND discovered_minute < %s "
+                    "UNION ALL "
+                    f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
+                    f"COALESCE(SUM({min_expr}), 0.0), 0 "
+                    "FROM high_scale_source_deleted_rollups "
+                    "CROSS JOIN LATERAL (SELECT "
+                    "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
+                    "deleted_minute + make_interval(secs => COALESCE(deleted_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS updated_at"
+                    ") AS rt "
+                    "WHERE service_id = %s AND deleted_minute > %s AND discovered_minute <= %s"
                     ") AS src_billing",
                     (
                         service_id,
@@ -2217,6 +2277,14 @@ class PostgresControlPlane:
                         *del_params,
                         service_id,
                         min_cutoff,
+                        *del_params,
+                        service_id,
+                        min_cutoff - timedelta(minutes=1),
+                        end_utc,
+                        *del_params,
+                        service_id,
+                        start_utc - timedelta(minutes=1),
+                        min_cutoff - timedelta(minutes=1),
                     ),
                 ).fetchone()
 
@@ -2427,7 +2495,21 @@ class PostgresControlPlane:
                 "COUNT(*) FILTER (WHERE discovered_at IS NULL OR (status IN ('source_deleted', 'source_missing') "
                 "AND (status = 'source_missing' OR updated_at IS NULL))) AS unknown "
                 "FROM src_rows GROUP BY 1, date_trunc('minute', discovered_at), "
-                "CASE WHEN status IN ('source_deleted', 'source_missing') THEN date_trunc('minute', updated_at) END"
+                "CASE WHEN status IN ('source_deleted', 'source_missing') THEN date_trunc('minute', updated_at) END "
+                "UNION ALL "
+                "SELECT TRUE AS gone, size_bytes, "
+                "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
+                "deleted_minute + make_interval(secs => COALESCE(deleted_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS updated_at, "
+                "0::bigint AS unknown "
+                "FROM high_scale_source_deleted_rollups "
+                "WHERE service_id = %s AND discovered_minute > %s AND discovered_minute < %s "
+                "UNION ALL "
+                "SELECT TRUE AS gone, size_bytes, "
+                "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
+                "deleted_minute + make_interval(secs => COALESCE(deleted_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS updated_at, "
+                "0::bigint AS unknown "
+                "FROM high_scale_source_deleted_rollups "
+                "WHERE service_id = %s AND deleted_minute > %s AND discovered_minute <= %s"
                 ") "
                 "SELECT w.idx, "
                 f"COALESCE(SUM(CASE WHEN NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e) THEN {live_expr} ELSE 0.0 END), 0.0), "
@@ -2452,6 +2534,12 @@ class PostgresControlPlane:
                 min_cutoff_all,
                 service_id,
                 min_cutoff_all,
+                service_id,
+                min_cutoff_all - timedelta(minutes=1),
+                max_end,
+                service_id,
+                min_start - timedelta(minutes=1),
+                min_cutoff_all - timedelta(minutes=1),
                 gb_hour_denom,
                 gb_hour_denom,
                 gb_hour_denom,
@@ -2589,12 +2677,30 @@ class PostgresControlPlane:
             return self._source_activity_by_hours(service_id, start, end, _ACTIVITY_HOUR_LABELS[by])
         with self.transaction(read_only=True) as connection:
             rows = connection.execute(
+                "SELECT bucket, coalesce(sum(lines), 0), coalesce(sum(size_bytes), 0) FROM ("
                 "SELECT to_char(date_trunc(%s, discovered_at AT TIME ZONE 'UTC'), %s) AS bucket, "
-                f"coalesce(sum({_LOG_LINES}), 0), coalesce(sum(size_bytes), 0) "
+                f"coalesce(sum({_LOG_LINES}), 0) AS lines, coalesce(sum(size_bytes), 0) AS size_bytes "
                 "FROM high_scale_source_objects "
                 "WHERE service_id=%s AND status NOT IN ('discovered', 'claimed') "
-                "AND discovered_at >= %s AND discovered_at <= %s GROUP BY bucket ORDER BY bucket",
-                (by, _ACTIVITY_BUCKET_FORMATS[by], service_id, start, end),
+                "AND discovered_at >= %s AND discovered_at <= %s GROUP BY bucket "
+                "UNION ALL "
+                "SELECT to_char(date_trunc(%s, discovered_minute AT TIME ZONE 'UTC'), %s) AS bucket, "
+                "coalesce(sum(log_lines), 0) AS lines, coalesce(sum(size_bytes), 0) AS size_bytes "
+                "FROM high_scale_source_deleted_rollups "
+                "WHERE service_id=%s AND discovered_minute >= %s AND discovered_minute <= %s GROUP BY bucket"
+                ") AS combined GROUP BY bucket ORDER BY bucket",
+                (
+                    by,
+                    _ACTIVITY_BUCKET_FORMATS[by],
+                    service_id,
+                    start,
+                    end,
+                    by,
+                    _ACTIVITY_BUCKET_FORMATS[by],
+                    service_id,
+                    start,
+                    end,
+                ),
             ).fetchall()
         return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
 
@@ -2656,10 +2762,18 @@ class PostgresControlPlane:
         connection: Any, service_id: str, start: datetime, end: datetime, until: str
     ) -> dict[datetime, tuple[int, int, int]]:
         rows = connection.execute(
-            f"SELECT date_trunc('hour', discovered_at, 'UTC'), count(*), sum({_LOG_LINES}), sum(size_bytes) "
+            "SELECT hour, sum(objects), sum(lines), sum(size_bytes) FROM ("
+            f"SELECT date_trunc('hour', discovered_at, 'UTC') AS hour, count(*) AS objects, "
+            f"sum({_LOG_LINES}) AS lines, sum(size_bytes) AS size_bytes "
             f"FROM high_scale_source_objects WHERE service_id=%s AND {_INGESTED} "
-            f"AND discovered_at >= %s AND discovered_at {until} %s GROUP BY 1",
-            (service_id, start, end),
+            f"AND discovered_at >= %s AND discovered_at {until} %s GROUP BY 1 "
+            "UNION ALL "
+            "SELECT date_trunc('hour', discovered_minute, 'UTC') AS hour, sum(object_count) AS objects, "
+            "sum(log_lines) AS lines, sum(size_bytes) AS size_bytes "
+            "FROM high_scale_source_deleted_rollups WHERE service_id=%s "
+            f"AND discovered_minute >= %s AND discovered_minute {until} %s GROUP BY 1"
+            ") AS combined GROUP BY hour",
+            (service_id, start, end, service_id, start, end),
         ).fetchall()
         return {row[0].astimezone(UTC): (int(row[1]), int(row[2]), int(row[3])) for row in rows}
 
@@ -2703,19 +2817,26 @@ class PostgresControlPlane:
         rum = sorted(RUM_SOURCE_DOMAINS)
         with self.transaction(read_only=True) as connection:
             row = connection.execute(
-                "SELECT count(*), coalesce(sum(size_bytes), 0), "
+                "SELECT coalesce(sum(file_count), 0), coalesce(sum(size_bytes), 0), "
                 "coalesce(sum(size_bytes) FILTER (WHERE domain = ANY(%s)), 0), "
-                "count(*) FILTER (WHERE stored), coalesce(sum(size_bytes) FILTER (WHERE stored), 0), "
+                "coalesce(sum(file_count) FILTER (WHERE stored), 0), "
+                "coalesce(sum(size_bytes) FILTER (WHERE stored), 0), "
                 "coalesce(sum(size_bytes) FILTER (WHERE stored AND domain = ANY(%s)), 0) FROM ("
-                "SELECT domain, size_bytes, TRUE AS stored FROM high_scale_source_objects "
+                "SELECT domain, size_bytes, TRUE AS stored, 1::bigint AS file_count FROM high_scale_source_objects "
                 "WHERE service_id=%s "
                 "AND status = ANY(ARRAY['discovered', 'claimed', 'appended', 'archived', 'acknowledged']) "
                 "UNION ALL "
-                "SELECT domain, size_bytes, FALSE FROM high_scale_source_objects "
+                "SELECT domain, size_bytes, FALSE, 1::bigint FROM high_scale_source_objects "
                 "WHERE service_id=%s AND status IN ('source_deleted', 'source_missing') "
-                "AND discovered_at >= %s AND discovered_at <= %s"
+                "AND discovered_at >= %s AND discovered_at <= %s "
+                "UNION ALL "
+                "SELECT domain, size_bytes, FALSE, object_count FROM high_scale_source_deleted_rollups "
+                "WHERE service_id=%s AND discovered_minute >= date_trunc('minute', %s::timestamptz) "
+                "AND discovered_minute <= %s::timestamptz "
+                "AND discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) >= %s "
+                "AND discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) <= %s"
                 ") AS raw_objects",
-                (rum, rum, service_id, service_id, start, end),
+                (rum, rum, service_id, service_id, start, end, service_id, start, end, start, end),
             ).fetchone()
         return {
             "files": int(row[0]),
@@ -2836,6 +2957,8 @@ class PostgresControlPlane:
             "deletion_authorizations": 0,
             "archive_manifests": 0,
             "source_objects": 0,
+            "source_deleted_rolled_up": 0,
+            "source_deleted_rollups": 0,
             "publication_manifests": 0,
         }
         retention_by_domain = {str(d): int(days) for d, days in domain_retention_days.items()}
@@ -2858,45 +2981,120 @@ class PostgresControlPlane:
         with self.transaction() as connection:
             connection.execute("SET LOCAL lock_timeout = '5s'")
             connection.execute("SET LOCAL statement_timeout = '30s'")
+            # Fail closed: a stale pending publication keeps its parent domain's ledger rows
+            # until the reaper resolves it (RUM publication domains share both RUM source domains).
+            stale_pending_days = min(
+                ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS,
+                SETTLED_PUBLICATION_RETENTION_DAYS,
+                SOURCE_DELETED_ROLLUP_MIN_AGE_DAYS,
+            )
+            stale_rows = connection.execute(
+                "SELECT DISTINCT domain FROM high_scale_publication_manifests "
+                "WHERE service_id = %s AND status = 'pending' "
+                "AND updated_at < statement_timestamp() - make_interval(days => %s)",
+                (service_id, stale_pending_days),
+            ).fetchall()
+            stale_pending_parents: set[str] = set()
+            for row in stale_rows:
+                parent = _PUBLICATION_PARENT_DOMAINS.get(str(row[0]), str(row[0]))
+                stale_pending_parents.add(parent)
+                if parent in RUM_SOURCE_DOMAINS:
+                    stale_pending_parents.update(RUM_SOURCE_DOMAINS)
+
             if prunable_base:
                 base_domains = sorted(prunable_base)
+                early_base_domains = [d for d in base_domains if d not in stale_pending_parents]
                 archive_expired_cutoff_days = PRUNED_BILLING_AGE_DAYS
                 archive_created_cutoff_days = BILLING_LEDGER_RETENTION_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS + 1
-                # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
-                # cascades are bounded explicitly instead of deleting unbounded children in one statement.
-                cur = connection.execute(
-                    "WITH doomed AS MATERIALIZED ("
-                    "SELECT ms.ctid FROM high_scale_archive_manifest_sources ms "
-                    "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
-                    "WHERE am.service_id = %s AND am.domain = ANY(%s) "
-                    "AND am.archive_expired_at IS NOT NULL "
-                    "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
-                    "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
-                    "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s "
-                    "FOR UPDATE OF ms SKIP LOCKED"
-                    ") "
-                    "DELETE FROM high_scale_archive_manifest_sources target "
-                    "USING doomed WHERE target.ctid = doomed.ctid",
-                    (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
-                )
-                counts["archive_manifest_sources"] = int(cur.rowcount or 0)
 
+                # Consumed authorizations are never read once their source reaches source_deleted.
                 cur = connection.execute(
                     "WITH doomed AS MATERIALIZED ("
                     "SELECT da.ctid FROM high_scale_deletion_authorizations da "
-                    "JOIN high_scale_archive_manifests am ON am.manifest_id = da.manifest_id "
-                    "WHERE am.service_id = %s AND am.domain = ANY(%s) "
-                    "AND am.archive_expired_at IS NOT NULL "
-                    "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
-                    "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
-                    "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s "
+                    "JOIN high_scale_source_objects so ON so.object_id = da.object_id "
+                    "WHERE so.service_id = %s AND so.domain = ANY(%s) "
+                    "AND so.status = 'source_deleted' "
+                    "AND da.consumed_at IS NOT NULL "
+                    "AND da.consumed_at < statement_timestamp() - make_interval(days => %s) "
+                    "ORDER BY da.consumed_at, da.object_id, da.manifest_id LIMIT %s "
                     "FOR UPDATE OF da SKIP LOCKED"
                     ") "
                     "DELETE FROM high_scale_deletion_authorizations target "
                     "USING doomed WHERE target.ctid = doomed.ctid",
-                    (service_id, base_domains, archive_expired_cutoff_days, archive_created_cutoff_days, row_limit),
+                    (service_id, base_domains, CONSUMED_AUTHORIZATION_RETENTION_DAYS, row_limit),
                 )
                 counts["deletion_authorizations"] = int(cur.rowcount or 0)
+
+                # Once sources are deleted and sources_json holds the manifest copy, only pending
+                # publications (guarded above) read high_scale_archive_manifest_sources.
+                if early_base_domains:
+                    cur = connection.execute(
+                        "WITH doomed AS MATERIALIZED ("
+                        "SELECT ms.ctid FROM high_scale_archive_manifest_sources ms "
+                        "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
+                        "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                        "AND am.state = 'source_deleted' AND am.sources_json IS NOT NULL "
+                        "AND am.updated_at < statement_timestamp() - make_interval(days => %s) "
+                        "ORDER BY am.updated_at, ms.manifest_id, ms.source_key LIMIT %s "
+                        "FOR UPDATE OF ms SKIP LOCKED"
+                        ") "
+                        "DELETE FROM high_scale_archive_manifest_sources target "
+                        "USING doomed WHERE target.ctid = doomed.ctid",
+                        (service_id, early_base_domains, ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS, row_limit),
+                    )
+                    counts["archive_manifest_sources"] = int(cur.rowcount or 0)
+
+                # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
+                # cascades are bounded explicitly instead of deleting unbounded children in one statement.
+                ms_remaining = row_limit - counts["archive_manifest_sources"]
+                if ms_remaining > 0:
+                    cur = connection.execute(
+                        "WITH doomed AS MATERIALIZED ("
+                        "SELECT ms.ctid FROM high_scale_archive_manifest_sources ms "
+                        "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
+                        "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                        "AND am.archive_expired_at IS NOT NULL "
+                        "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
+                        "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
+                        "ORDER BY am.archive_expired_at, ms.manifest_id, ms.source_key LIMIT %s "
+                        "FOR UPDATE OF ms SKIP LOCKED"
+                        ") "
+                        "DELETE FROM high_scale_archive_manifest_sources target "
+                        "USING doomed WHERE target.ctid = doomed.ctid",
+                        (
+                            service_id,
+                            base_domains,
+                            archive_expired_cutoff_days,
+                            archive_created_cutoff_days,
+                            ms_remaining,
+                        ),
+                    )
+                    counts["archive_manifest_sources"] += int(cur.rowcount or 0)
+
+                da_remaining = row_limit - counts["deletion_authorizations"]
+                if da_remaining > 0:
+                    cur = connection.execute(
+                        "WITH doomed AS MATERIALIZED ("
+                        "SELECT da.ctid FROM high_scale_deletion_authorizations da "
+                        "JOIN high_scale_archive_manifests am ON am.manifest_id = da.manifest_id "
+                        "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                        "AND am.archive_expired_at IS NOT NULL "
+                        "AND am.archive_expired_at < statement_timestamp() - make_interval(days => %s) "
+                        "AND COALESCE(am.created_at, am.archive_expired_at) < statement_timestamp() - make_interval(days => %s) "
+                        "ORDER BY am.archive_expired_at, da.manifest_id, da.object_id LIMIT %s "
+                        "FOR UPDATE OF da SKIP LOCKED"
+                        ") "
+                        "DELETE FROM high_scale_deletion_authorizations target "
+                        "USING doomed WHERE target.ctid = doomed.ctid",
+                        (
+                            service_id,
+                            base_domains,
+                            archive_expired_cutoff_days,
+                            archive_created_cutoff_days,
+                            da_remaining,
+                        ),
+                    )
+                    counts["deletion_authorizations"] += int(cur.rowcount or 0)
 
                 cur = connection.execute(
                     "WITH doomed AS MATERIALIZED ("
@@ -2968,6 +3166,106 @@ class PostgresControlPlane:
                     counts["source_objects"] += deleted
                     if deleted:
                         billed_ends.extend(row[0] for row in cur.fetchall())
+
+                for (updated_cutoff_days, discovered_cutoff_days), doms in source_cutoffs.items():
+                    remaining = row_limit - counts["source_deleted_rollups"]
+                    if remaining <= 0:
+                        break
+                    cur = connection.execute(
+                        "WITH doomed AS MATERIALIZED ("
+                        "SELECT sr.ctid FROM high_scale_source_deleted_rollups sr "
+                        "WHERE sr.service_id = %s AND sr.domain = ANY(%s) "
+                        "AND sr.deleted_minute < statement_timestamp() - make_interval(days => %s) "
+                        "AND sr.discovered_minute < statement_timestamp() - make_interval(days => %s) "
+                        "ORDER BY sr.deleted_minute, sr.discovered_minute, sr.domain LIMIT %s "
+                        "FOR UPDATE OF sr SKIP LOCKED"
+                        ") "
+                        "DELETE FROM high_scale_source_deleted_rollups target "
+                        "USING doomed WHERE target.ctid = doomed.ctid "
+                        "RETURNING GREATEST("
+                        "target.deleted_minute + interval '1 minute', "
+                        "target.discovered_minute + interval '1 minute' + make_interval(days => %s)"
+                        ")",
+                        (
+                            service_id,
+                            doms,
+                            updated_cutoff_days,
+                            discovered_cutoff_days,
+                            remaining,
+                            FOS_MINIMUM_BILLING_DAYS,
+                        ),
+                    )
+                    deleted = int(cur.rowcount or 0)
+                    counts["source_deleted_rollups"] += deleted
+                    if deleted:
+                        billed_ends.extend(row[0] for row in cur.fetchall())
+
+                # Roll up remaining source_deleted rows atomically after full-retention pruning so
+                # billing and activity queries remain exact without advancing the prune horizon.
+                rollup_remaining = row_limit - counts["source_objects"]
+                if early_base_domains and rollup_remaining > 0:
+                    cur = connection.execute(
+                        "WITH doomed AS MATERIALIZED ("
+                        "SELECT so.ctid FROM high_scale_source_objects so "
+                        "WHERE so.service_id = %s AND so.domain = ANY(%s) "
+                        "AND so.status = 'source_deleted' "
+                        "AND so.discovered_at IS NOT NULL AND so.updated_at IS NOT NULL "
+                        "AND so.updated_at >= so.discovered_at "
+                        "AND so.updated_at < statement_timestamp() - make_interval(days => %s) "
+                        "AND (so.archive_manifest_id IS NULL OR NOT EXISTS ("
+                        "SELECT 1 FROM high_scale_archive_manifests am "
+                        "WHERE am.manifest_id = so.archive_manifest_id AND am.state <> 'source_deleted'"
+                        ")) "
+                        "AND NOT EXISTS ("
+                        "SELECT 1 FROM high_scale_deletion_authorizations da WHERE da.object_id = so.object_id"
+                        ") "
+                        "ORDER BY so.updated_at, so.object_id LIMIT %s "
+                        "FOR UPDATE OF so SKIP LOCKED"
+                        "), deleted AS ("
+                        "DELETE FROM high_scale_source_objects target "
+                        "USING doomed WHERE target.ctid = doomed.ctid "
+                        "RETURNING target.domain, "
+                        "date_trunc('minute', target.discovered_at, 'UTC') AS discovered_minute, "
+                        "date_trunc('minute', target.updated_at, 'UTC') AS deleted_minute, "
+                        "GREATEST(target.size_bytes, 0) AS size_bytes, "
+                        "GREATEST(target.size_bytes, 0)::double precision "
+                        "* EXTRACT(EPOCH FROM (target.discovered_at - date_trunc('minute', target.discovered_at, 'UTC'))) AS disc_off, "
+                        "GREATEST(target.size_bytes, 0)::double precision "
+                        "* EXTRACT(EPOCH FROM (target.updated_at - date_trunc('minute', target.updated_at, 'UTC'))) AS del_off, "
+                        "COALESCE(target.log_lines, target.accepted_rows + target.malformed_rows) AS log_lines"
+                        "), rolled AS ("
+                        "SELECT domain, discovered_minute, deleted_minute, "
+                        "COUNT(*) AS object_count, SUM(size_bytes) AS size_bytes, "
+                        "SUM(disc_off) AS discovered_offset_sum, SUM(del_off) AS deleted_offset_sum, "
+                        "SUM(log_lines) AS log_lines "
+                        "FROM deleted GROUP BY domain, discovered_minute, deleted_minute"
+                        "), upserted AS ("
+                        "INSERT INTO high_scale_source_deleted_rollups ("
+                        "service_id, domain, discovered_minute, deleted_minute, "
+                        "object_count, size_bytes, discovered_offset_sum, deleted_offset_sum, log_lines"
+                        ") "
+                        "SELECT %s, domain, discovered_minute, deleted_minute, "
+                        "object_count, size_bytes, discovered_offset_sum, deleted_offset_sum, log_lines "
+                        "FROM rolled ORDER BY domain, discovered_minute, deleted_minute "
+                        "ON CONFLICT (service_id, domain, discovered_minute, deleted_minute) DO UPDATE SET "
+                        "object_count = high_scale_source_deleted_rollups.object_count + EXCLUDED.object_count, "
+                        "size_bytes = high_scale_source_deleted_rollups.size_bytes + EXCLUDED.size_bytes, "
+                        "discovered_offset_sum = high_scale_source_deleted_rollups.discovered_offset_sum + EXCLUDED.discovered_offset_sum, "
+                        "deleted_offset_sum = high_scale_source_deleted_rollups.deleted_offset_sum + EXCLUDED.deleted_offset_sum, "
+                        "log_lines = high_scale_source_deleted_rollups.log_lines + EXCLUDED.log_lines"
+                        ") "
+                        "SELECT COUNT(*) FROM deleted",
+                        (
+                            service_id,
+                            early_base_domains,
+                            SOURCE_DELETED_ROLLUP_MIN_AGE_DAYS,
+                            rollup_remaining,
+                            service_id,
+                        ),
+                    )
+                    rolled_row = cur.fetchone()
+                    counts["source_deleted_rolled_up"] = int(rolled_row[0]) if rolled_row else 0
+
                 connection.execute(
                     "DELETE FROM high_scale_source_activity_hours WHERE service_id = %s "
                     "AND hour < statement_timestamp() - make_interval(days => %s)",
@@ -2981,6 +3279,33 @@ class PostgresControlPlane:
                     "GREATEST(high_scale_billing_prune_horizons.billed_through, EXCLUDED.billed_through)",
                     (service_id, max(billed_ends)),
                 )
+
+            early_pub_domains = sorted(
+                dom
+                for dom, days in prunable_pub.items()
+                if days > SETTLED_PUBLICATION_RETENTION_DAYS
+                and _PUBLICATION_PARENT_DOMAINS.get(dom, dom) not in stale_pending_parents
+            )
+            if early_pub_domains:
+                cur = connection.execute(
+                    "WITH doomed AS MATERIALIZED ("
+                    "SELECT pm.ctid FROM high_scale_publication_manifests pm "
+                    "WHERE pm.service_id = %s AND pm.domain = ANY(%s) "
+                    "AND pm.status = 'visible' "
+                    "AND pm.updated_at < statement_timestamp() - make_interval(days => %s) "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM high_scale_publication_manifests p "
+                    "WHERE p.service_id = %s AND p.domain = pm.domain AND p.status = 'pending' "
+                    "AND p.updated_at <= pm.updated_at"
+                    ") "
+                    "ORDER BY pm.updated_at, pm.batch_id LIMIT %s "
+                    "FOR UPDATE OF pm SKIP LOCKED"
+                    ") "
+                    "DELETE FROM high_scale_publication_manifests target "
+                    "USING doomed WHERE target.ctid = doomed.ctid",
+                    (service_id, early_pub_domains, SETTLED_PUBLICATION_RETENTION_DAYS, service_id, row_limit),
+                )
+                counts["publication_manifests"] = int(cur.rowcount or 0)
 
             pub_cutoffs: dict[int, list[str]] = {}
             for dom, days in sorted(prunable_pub.items()):

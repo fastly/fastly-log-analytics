@@ -377,9 +377,13 @@ def test_storage_billing_summary_splits_updated_branch_to_bound_to_start_utc():
     src_sql, src_params = next((s, p) for s, p in executed if "FROM high_scale_source_objects" in s)
     arc_sql, arc_params = next((s, p) for s, p in executed if "FROM high_scale_archive_manifests" in s)
 
-    assert src_sql.count("UNION ALL") == 3
+    assert src_sql.count("UNION ALL") == 5
     assert "AND updated_at > %s AND discovered_at <= %s" in src_sql
     assert "AND discovered_at IS NULL AND updated_at > %s" in src_sql
+    assert src_sql.count("FROM high_scale_source_deleted_rollups") == 2
+    assert "AND discovered_minute > %s AND discovered_minute < %s" in src_sql
+    assert "AND deleted_minute > %s AND discovered_minute <= %s" in src_sql
+    assert src_sql.count("%s") == len(src_params)
     assert arc_sql.count("UNION ALL") == 3
     assert "AND archive_expired_at > %s AND created_at <= %s" in arc_sql
     assert "AND created_at IS NULL AND archive_expired_at > %s" in arc_sql

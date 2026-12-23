@@ -332,6 +332,8 @@ class HighScaleArchiveExpirer:
     """
 
     MARGIN_DAYS = ARCHIVE_EXPIRY_MARGIN_DAYS
+    PRUNE_BUDGET_SECONDS = 5.0
+    PRUNE_MAX_BATCHES = 10
 
     def __init__(
         self,
@@ -372,14 +374,23 @@ class HighScaleArchiveExpirer:
             expired += 1
         prune = getattr(self._control, "prune_expired_ledger_rows", None)
         if callable(prune):
-            try:
-                prune(service_id, domain_retention, limit=limit)
-            except Exception:
-                logger.warning(
-                    "high-scale ledger retention prune failed for %s; retrying next sweep",
-                    service_id,
-                    exc_info=True,
-                )
+            deadline = time.monotonic() + self.PRUNE_BUDGET_SECONDS
+            for _ in range(self.PRUNE_MAX_BATCHES):
+                try:
+                    pruned = prune(service_id, domain_retention, limit=limit)
+                except Exception:
+                    logger.warning(
+                        "high-scale ledger retention prune failed for %s; retrying next sweep",
+                        service_id,
+                        exc_info=True,
+                    )
+                    break
+                if (
+                    not isinstance(pruned, Mapping)
+                    or not any(int(v or 0) >= limit for v in pruned.values())
+                    or time.monotonic() >= deadline
+                ):
+                    break
         return expired
 
 

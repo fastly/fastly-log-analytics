@@ -86,11 +86,49 @@ def test_concurrent_prune_indexes_registered_outside_schema_ddl() -> None:
         assert fragments[0] not in cp_mod.SCHEMA_DDL
 
 
+def test_concurrent_rollup_and_early_prune_indexes_registered_outside_schema_ddl() -> None:
+    idx_map = dict(cp_mod._CONCURRENT_BILLING_INDEXES)
+    expected = {
+        cp_mod.DELETION_AUTHORIZATIONS_CONSUMED_INDEX: (
+            "high_scale_deletion_authorizations_consumed_idx",
+            "ON high_scale_deletion_authorizations (consumed_at, object_id, manifest_id)",
+            "WHERE consumed_at IS NOT NULL",
+        ),
+        cp_mod.ARCHIVE_MANIFESTS_SOURCE_DELETED_INDEX: (
+            "high_scale_archive_manifests_source_deleted_idx",
+            "ON high_scale_archive_manifests (service_id, updated_at, manifest_id)",
+            "WHERE state = 'source_deleted' AND sources_json IS NOT NULL",
+        ),
+        cp_mod.SOURCE_DELETED_ROLLUPS_DISCOVERED_INDEX: (
+            "high_scale_source_deleted_rollups_discovered_idx",
+            "ON high_scale_source_deleted_rollups (service_id, discovered_minute)",
+        ),
+        cp_mod.SOURCE_DELETED_ROLLUPS_DELETED_INDEX: (
+            "high_scale_source_deleted_rollups_deleted_idx",
+            "ON high_scale_source_deleted_rollups (service_id, deleted_minute)",
+        ),
+    }
+    for const_name, fragments in expected.items():
+        assert const_name == fragments[0]
+        assert const_name in idx_map
+        ddl = idx_map[const_name]
+        assert ddl.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+        for frag in fragments[1:]:
+            assert frag in ddl
+        assert fragments[0] not in cp_mod.SCHEMA_DDL
+
+
 def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
     executed: list[str] = []
 
     class _FakeCur:
         rowcount = 0
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+        def fetchone(self) -> tuple[int]:
+            return (0,)
 
     class _FakeConn:
         def execute(self, sql: str, params: Any = None) -> _FakeCur:
@@ -104,19 +142,163 @@ def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
 
         prune_expired_ledger_rows = cp_mod.PostgresControlPlane.prune_expired_ledger_rows
 
-    _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 10}, limit=50)
+    counts = _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 10}, limit=50)
+    assert set(counts) == {
+        "archive_manifest_sources",
+        "deletion_authorizations",
+        "archive_manifests",
+        "source_objects",
+        "source_deleted_rolled_up",
+        "source_deleted_rollups",
+        "publication_manifests",
+    }
     assert any("SET LOCAL lock_timeout" in s for s in executed)
     assert any("SET LOCAL statement_timeout" in s for s in executed)
-    # One row an hour, so expiring it never needs a batch.
+    # One row an hour, so expiring activity hours never needs a batch.
     deletes = [s for s in executed if "DELETE FROM " in s and "high_scale_source_activity_hours" not in s]
-    assert len(deletes) == 5
-    for alias in ("ms", "da", "am", "so", "pm"):
+    assert len(deletes) == 10
+    for alias in ("ms", "da", "am", "so", "sr", "pm"):
         assert any(
             "WITH doomed AS MATERIALIZED (" in s
             and "USING doomed WHERE target.ctid = doomed.ctid" in s
             and f"FOR UPDATE OF {alias} SKIP LOCKED" in s
             for s in deletes
         )
+    assert any("INSERT INTO high_scale_source_deleted_rollups" in s and "ON CONFLICT" in s for s in deletes)
+
+
+def test_prune_expired_ledger_rows_fails_closed_for_stale_pending_domains() -> None:
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCur:
+        rowcount = 0
+
+        def __init__(self, rows: list[Any] | None = None) -> None:
+            self._rows = rows or []
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+        def fetchone(self) -> tuple[int]:
+            return (0,)
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeCur:
+            executed.append((sql, params))
+            if sql.startswith("SELECT DISTINCT domain FROM high_scale_publication_manifests"):
+                return _FakeCur([("performance_scatter",), ("rum_vitals_aggregate",)])
+            return _FakeCur()
+
+    class _FakeControl:
+        @contextmanager
+        def transaction(self):
+            yield _FakeConn()
+
+        prune_expired_ledger_rows = cp_mod.PostgresControlPlane.prune_expired_ledger_rows
+
+    _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 30, "rum_vitals": 30, "rum_errors": 30}, limit=50)
+    # Both request and both RUM source domains are protected by stale pending publications;
+    # consumed deletion authorizations still prune because they do not depend on publications.
+    assert any("da.consumed_at IS NOT NULL" in sql for sql, _ in executed)
+    assert not any("am.state = 'source_deleted' AND am.sources_json IS NOT NULL" in sql for sql, _ in executed)
+    assert not any("INSERT INTO high_scale_source_deleted_rollups" in sql for sql, _ in executed)
+    assert not any("AND pm.status = 'visible'" in sql for sql, _ in executed)
+
+
+def test_archive_expirer_drains_multiple_prune_batches_only_when_hitting_limit() -> None:
+    from backend.high_scale.postgres_control.deletion import HighScaleArchiveExpirer
+
+    control = MagicMock()
+    control.expirable_archive_manifests.return_value = ()
+    control.prune_expired_ledger_rows.side_effect = [
+        {"deletion_authorizations": 50},
+        {"source_deleted_rolled_up": 50},
+        {"source_deleted_rolled_up": 12},
+    ]
+    expirer = HighScaleArchiveExpirer(
+        control=control,
+        archive=MagicMock(),
+        retention_loader=lambda _s: {"request": 30},
+    )
+    assert expirer.expire("svc", limit=50) == 0
+    assert control.prune_expired_ledger_rows.call_count == 3
+
+
+def test_rollup_table_wired_into_billing_storage_window_and_activity_queries() -> None:
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeCur:
+        def fetchone(self) -> tuple[Any, ...]:
+            return (0, 0, 0, 0, 0, 0)
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeCur:
+            executed.append((sql, tuple(params or ())))
+            return _FakeCur()
+
+    class _FakeControl:
+        @contextmanager
+        def transaction(self, read_only: bool = False):
+            assert read_only is True
+            yield _FakeConn()
+
+        source_storage_window = cp_mod.PostgresControlPlane.source_storage_window
+        source_activity = cp_mod.PostgresControlPlane.source_activity
+        _ledger_activity_hours = staticmethod(cp_mod.PostgresControlPlane._ledger_activity_hours)
+
+    ctrl = _FakeControl()
+    start = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
+    ctrl.source_storage_window("svc-1", start, end)
+    ctrl.source_activity("svc-1", start, end, "minute")
+    ctrl._ledger_activity_hours(_FakeConn(), "svc-1", start, end, "<")
+
+    assert len(executed) == 3
+    for sql, _params in executed:
+        assert "high_scale_source_deleted_rollups" in sql
+        assert sql.count("%s") == len(_params)
+
+    multi_executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeMultiCur:
+        def __init__(self, is_src: bool) -> None:
+            self._is_src = is_src
+
+        def fetchone(self) -> tuple[Any, ...]:
+            return (1.0, 2.0, 3.0, 0, None) if self._is_src else (1.0, 2.0, 3.0, 0)
+
+        def fetchall(self) -> list[Any]:
+            return [(0, 1.0, 2.0, 3.0, 0, None)] if self._is_src else [(0, 1.0, 2.0, 3.0, 0)]
+
+    class _FakeMultiConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeMultiCur:
+            multi_executed.append((sql, tuple(params or ())))
+            return _FakeMultiCur("high_scale_source_objects" in sql)
+
+    class _FakeMultiControl:
+        @contextmanager
+        def transaction(self, read_only: bool = False):
+            assert read_only is True
+            yield _FakeMultiConn()
+
+        storage_billing_summary = cp_mod.PostgresControlPlane.storage_billing_summary
+        storage_billing_summaries_multi = cp_mod.PostgresControlPlane.storage_billing_summaries_multi
+
+    mctrl = _FakeMultiControl()
+    mctrl.storage_billing_summary("svc-1", start, end)
+    mctrl.storage_billing_summaries_multi("svc-1", [(start, end)])
+    select_queries = [(s, p) for s, p in multi_executed if "SELECT " in s]
+    assert len(select_queries) == 4
+    src_queries = [(s, p) for s, p in select_queries if "high_scale_source_deleted_rollups" in s]
+    assert len(src_queries) == 2
+    for sql, params in src_queries:
+        assert sql.count("FROM high_scale_source_deleted_rollups") == 2
+        assert sql.count("%s") == len(params)
+    for sql, params in select_queries:
+        assert sql.count("%s") == len(params)
 
 
 def test_usage_swr_caches_use_24h_stale_ttl_and_prewarm_covers_7d_and_30d(
