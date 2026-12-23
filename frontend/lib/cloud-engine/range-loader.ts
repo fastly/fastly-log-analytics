@@ -11,9 +11,9 @@ import {
   type DerivedFile,
 } from "./dashboard/sources";
 import {
-  assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, planParquetProjection, readParquetFooter,
-  readsWholeFirst, readWholeParquetFooter, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, timestampRowGroupFilter,
-  type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
+  assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, parquetFooterIdentity, planParquetProjection,
+  readParquetFooter, readsWholeFirst, readWholeParquetFooter, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole,
+  timestampRowGroupFilter, type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
 import {
   effectiveProjectedColumnCount,
@@ -444,7 +444,7 @@ export async function ensureCloudRange(
         const columns = datasets[index] === "request" ? (isWider ? widerColumns : projectedColumns) : null;
         return { ...file, dataset: datasets[index], identity, isWider, columns,
           wholeKey: wholeFileIdentity(wholeScope, file, datasets[index]),
-          footerKey: JSON.stringify([...identity, "footer"]),
+          footerKey: parquetFooterIdentity(wholeScope, file),
           scopedKey: JSON.stringify([...identity,
             ...columns ? ["projection", ...[...columns].sort()] : []]),
         };

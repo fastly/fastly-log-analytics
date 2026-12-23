@@ -9,6 +9,7 @@ import {
   defineSummarySpec, hasSummaryProjection, readSummaryColumns, readSummaryProjection, summaryLayout,
   summaryProjectionLimits, type SummarySpec,
 } from "./summary-projection";
+import { projectedReader } from "./projected-read";
 
 const DASH = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
 const SOURCES = [...DASH.files("hour"), ...DASH.files("day")].map((file) => DASH.buffers[file.key]);
@@ -464,5 +465,22 @@ describe("summaryLayout", () => {
       JSON.stringify({ v: 1, rg: [["a"]] }), JSON.stringify({ v: 1, rg: [["a"], [1]] })]) {
       expect(summaryLayout(meta(bad))).toBeNull();
     }
+  });
+});
+
+describe("shared Parquet footer cache", () => {
+  it("reuses a footer persisted by readSummaryProjection inside projectedReader without another tail fetch", async () => {
+    anySize();
+    const source = fakeSource(layoutBytes);
+    const file = manifestFile(layoutBytes);
+    await readSummaryProjection(source, file, HEAD);
+    const footerStart = layoutBytes.byteLength - metaOf(layoutBytes).metadata_length - 8;
+    const before = source.net.ranges.filter(([, end]) => end === layoutBytes.byteLength && end > footerStart).length;
+    expect(before).toBe(1);
+
+    const project = projectedReader(source, ["bundle", "requests"]);
+    await project(file);
+    const after = source.net.ranges.filter(([, end]) => end === layoutBytes.byteLength && end > footerStart).length;
+    expect(after).toBe(1);
   });
 });

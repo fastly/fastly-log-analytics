@@ -230,6 +230,12 @@ const SHIELDING_PHASE1_COLUMNS = [
 const SHIELDING_PHASE2_BASE_COLUMNS = [
   "timestamp", "ts_ms", "service_id", "edge", "rid", "pop", "fastly_pop", "ottfb", "ttfb",
 ] as const;
+// Unfiltered shielding scans share 8/9 columns across both phases; including `rid` in Phase 1
+// (still gated by `requireAnyColumns: ["prid"]`) lets Phase 2 reuse the persisted projection
+// instead of re-fetching those 8 columns across the whole window after memoryRanges eviction.
+const SHIELDING_UNIFIED_COLUMNS = [
+  "timestamp", "ts_ms", "service_id", "edge", "prid", "rid", "pop", "fastly_pop", "ottfb", "ttfb",
+] as const;
 const SHIELDING_EXACT_LIMIT = 20_000;
 
 function linearPercentile(sorted: readonly number[], q: number): number | null {
@@ -244,9 +250,11 @@ function linearPercentile(sorted: readonly number[], q: number): number | null {
 }
 
 /**
- * Two-phase raw `shielding_analysis` join: Phase 1 reads only shield rows
- * (`requireAnyColumns: ["prid"]`, omitting `rid`), and Phase 2 reads `rid`
- * only across the narrowed `[minShieldTs - 600s, maxShieldTs + 600s]` window.
+ * Two-phase raw `shielding_analysis` join: Phase 1 reads only row groups with
+ * non-null `prid` (`requireAnyColumns: ["prid"]`), and Phase 2 reads `rid`
+ * across the narrowed `[minShieldTs - 600s, maxShieldTs + 600s]` window.
+ * Unfiltered scans use `SHIELDING_UNIFIED_COLUMNS` in both phases so Phase 2
+ * hits the persisted Phase 1 projections instead of re-downloading the 8 shared columns.
  */
 export async function cloudNetworkShielding(
   request: Request,
@@ -324,7 +332,8 @@ export async function cloudNetworkShielding(
     }));
   }
 
-  let activeCols: readonly string[] | null = [...SHIELDING_PHASE1_COLUMNS];
+  const phase1Cols: readonly string[] = isUnfiltered ? SHIELDING_UNIFIED_COLUMNS : SHIELDING_PHASE1_COLUMNS;
+  let activeCols: readonly string[] | null = [...phase1Cols];
   return deps.withAnalyticalQueue(async () => {
     try {
       deps.assertAdapterEpoch(request, entryMetaEpoch);
@@ -381,7 +390,7 @@ export async function cloudNetworkShielding(
           ["request"],
           {
             serviceId, customFields,
-            projection: { columns: [...SHIELDING_PHASE1_COLUMNS], requireAnyColumns: ["prid"] },
+            projection: { columns: [...phase1Cols], requireAnyColumns: ["prid"] },
           },
           collectShields,
         );
@@ -419,9 +428,11 @@ export async function cloudNetworkShielding(
           if (params.filter_asn !== undefined && params.filter_asn !== "" && Number.isFinite(Number(params.filter_asn))) {
             whereCols.push("asn", "client_asn");
           }
-          const phase2Cols = filterCols === null
-            ? null
-            : [...new Set([...SHIELDING_PHASE2_BASE_COLUMNS, ...whereCols, ...filterCols])];
+          const phase2Cols = isUnfiltered
+            ? [...SHIELDING_UNIFIED_COLUMNS]
+            : filterCols === null
+              ? null
+              : [...new Set([...SHIELDING_PHASE2_BASE_COLUMNS, ...whereCols, ...filterCols])];
           activeCols = phase2Cols;
           const rowGroupFilters = deps.extractRowGroupFilters(params);
           const ridFilterSql = shieldByPrid.size <= 5000

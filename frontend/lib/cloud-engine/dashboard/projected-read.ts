@@ -6,8 +6,8 @@ import { assertStrongFileRevision } from "./file-errors";
 import type { DashboardFilter } from "./filters";
 import type { ManifestFile } from "./manifest";
 import {
-  assembleProjectedParquet, fetchProjectedRanges, parquetQuerySchema, planParquetProjection, projectedSchema,
-  readParquetFooter, readsWholeFirst, readWholeParquetFooter, shouldFallbackToWhole,
+  assembleProjectedParquet, fetchProjectedRanges, parquetFooterIdentity, parquetQuerySchema, planParquetProjection,
+  projectedSchema, readParquetFooter, readsWholeFirst, readWholeParquetFooter, shouldFallbackToWhole,
   timestampIntervalsRowGroupFilter, timestampRowGroupFilter, wholeReadLimits,
   type ParquetFooter, type ParquetProjection, type ParquetQuerySchema,
 } from "./parquet-projection";
@@ -211,7 +211,7 @@ export function projectedReader(
       throw new Error(`Cloud file listing has no size to project ${file.key}`);
     }
     const identity = ["dashboard-projection-v2", source.cacheScope ?? "", file.key, file.etag ?? "", file.size, file.schema_version ?? ""];
-    const footerKey = JSON.stringify([...identity, "footer"]);
+    const footerKey = parquetFooterIdentity(source.cacheScope, file);
     const projectionKey = (rowGroups?: number[]) =>
       JSON.stringify([...identity, "projection", ...columnsKey, ...(rowGroups ? [{ rowGroups }] : [])]);
     // Without a window the projection's identity needs no footer.

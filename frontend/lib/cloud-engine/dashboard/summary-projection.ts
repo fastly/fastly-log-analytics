@@ -7,7 +7,7 @@ import { currentStoreMetaEpoch } from "./file-store";
 import type { ManifestFile } from "./manifest";
 import { readColumns, type DecodedColumns } from "./parquet";
 import {
-  assembleProjectedParquet, fetchCoalescedProjectedRanges, planCoalescedProjectedRanges,
+  assembleProjectedParquet, fetchCoalescedProjectedRanges, parquetFooterIdentity, planCoalescedProjectedRanges,
   planParquetProjection, readParquetFooter, SOFT_MERGE_MAX_FILE_RATIO,
   type CoalesceOptions, type ParquetFooter,
 } from "./parquet-projection";
@@ -248,9 +248,8 @@ export async function readSummaryProjection(
     return whole();
   }
   assertProjectionActive();
-  const identity = [source.cacheScope ?? "default", ...summaryFileIdentity(file)];
   const partsId = partsIdentity(source, file, spec);
-  const footerId = JSON.stringify([...identity, "summary-footer"]);
+  const footerId = parquetFooterIdentity(source.cacheScope, file);
   const wholeDerivedId = wholeIdentity(source, file);
   const [hasWhole, stored, cachedFooter, derivedWhole] = await Promise.all([
     source.hasFile ? source.hasFile(file.key, {

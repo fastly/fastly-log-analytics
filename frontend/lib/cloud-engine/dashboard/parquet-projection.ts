@@ -115,6 +115,23 @@ export function shouldFallbackToWhole(
       || fileSize <= WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES);
 }
 
+/** Canonical derived-footer cache identity shared across projectedReader, readSummaryProjection, and range-loader. */
+export function parquetFooterIdentity(
+  cacheScope: string | undefined,
+  file: { key: string; etag?: string; size: number; schema_version?: string | number },
+): string {
+  const scope = (cacheScope ?? "").replace(/:$/, "");
+  return JSON.stringify([
+    "parquet-footer-v1",
+    scope,
+    file.key,
+    file.etag ?? "",
+    file.size,
+    file.schema_version ?? "",
+    ...(file.etag ? ["strong-etag-v1"] : []),
+  ]);
+}
+
 /** The footer of a Parquet file held whole. */
 export function readWholeParquetFooter(bytes: ArrayBuffer): Promise<ParquetFooter> {
   return readParquetFooter(bytes.byteLength, async (start, end) => bytes.slice(start, end));

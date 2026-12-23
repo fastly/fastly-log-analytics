@@ -2175,9 +2175,9 @@ describe("adapter.ts domain route dispatching", () => {
     expect(ensureCloudRange).toHaveBeenCalledTimes(1);
     const phase1Opts = vi.mocked(ensureCloudRange).mock.calls[0]?.[4];
     expect(phase1Opts?.projection?.requireAnyColumns).toEqual(["prid"]);
-    expect(phase1Opts?.projection?.columns).not.toContain("rid");
+    expect(phase1Opts?.projection?.columns).toContain("rid");
 
-    // Non-empty Phase 1 triggers narrowed Phase 2 ("rid" loaded over [minTs - 600s, maxTs + 600s]) and caches unfiltered responses.
+    // Non-empty Phase 1 triggers narrowed Phase 2 with identical unified projection columns on unfiltered scans.
     vi.mocked(ensureCloudRange).mockReset();
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge", "rid", "prid", "pop", "ottfb"]));
     const phase2From = "2026-11-05T10:00:00.000Z";
@@ -2191,9 +2191,9 @@ describe("adapter.ts domain route dispatching", () => {
         getPresentColumns: async () => new Set(cols),
         getCustomColumnTypes: () => new Map(),
         forEachRow: async (sql: string, visit: (row: Record<string, unknown>) => void) => {
-          if (sql.includes("prid") && !cols.includes("rid")) {
+          if (sql.includes('"edge" = false')) {
             visit({ prid: "r-1", pop: "LHR", ottfb_us: 40_000, ts_ms: tShield });
-          } else if (sql.includes("rid")) {
+          } else if (sql.includes('"edge" = true')) {
             visit({ rid: "r-1", pop: "IAD", ottfb_us: 100_000 });
           }
         },
@@ -2227,6 +2227,8 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls[1]?.[0]).toBe(new Date(tShield - 600_000).toISOString());
     expect(vi.mocked(ensureCloudRange).mock.calls[1]?.[1]).toBe(new Date(tShield + 600_000).toISOString());
     expect(vi.mocked(ensureCloudRange).mock.calls[1]?.[4]?.projection?.columns).toContain("rid");
+    expect([...(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection?.columns ?? [])].sort())
+      .toEqual([...(vi.mocked(ensureCloudRange).mock.calls[1]?.[4]?.projection?.columns ?? [])].sort());
 
     // Second identical unfiltered call hits the generation-keyed shielding cache without touching ensureCloudRange.
     const cachedRes = await joinReq();
@@ -2254,7 +2256,7 @@ describe("adapter.ts domain route dispatching", () => {
     const scans: [string, string, string][] = [];
     vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _datasets, opts) => {
       const cols = opts?.projection?.columns ?? [];
-      const shield = cols.includes("prid");
+      const shield = Boolean(opts?.projection?.requireAnyColumns?.includes("prid"));
       const first = Date.parse(from) < start + 3_600_000;
       const ts = first ? start + 59_000 : end - 59_000;
       const id = first ? "a" : "b";
@@ -2314,11 +2316,11 @@ describe("adapter.ts domain route dispatching", () => {
       return {
         assertCurrent: () => {}, release: vi.fn(), getPresentColumns: async () => new Set(cols),
         getCustomColumnTypes: () => new Map(),
-        forEachRow: async (_sql: string, visit: (row: Record<string, unknown>) => void) => {
+        forEachRow: async (sql: string, visit: (row: Record<string, unknown>) => void) => {
           for (const [i, id] of ["a", "b", "c"].entries()) {
             const ts = start + i * 60_000;
             if (ts >= Date.parse(to)) break;
-            if (cols.includes("prid")) visit({ prid: id, pop: "LHR", ottfb_us: 1_100_000, ts_ms: ts });
+            if (sql.includes('"edge" = false')) visit({ prid: id, pop: "LHR", ottfb_us: 1_100_000, ts_ms: ts });
             else visit({ rid: id, pop: "IAD", ottfb_us: i === 0 ? 100_000 : 1_100_000 });
           }
         },

@@ -7,9 +7,9 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend } from "./duckdb";
 import {
   assembleProjectedParquet, defaultFooterProbeBytes, fetchProjectedRanges, filterRowGroupFilter, FOOTER_PROBE_BYTES,
-  LARGE_FOOTER_PROBE_BYTES, MAX_RANGES_PER_FILE, parquetQuerySchema, planParquetProjection, readParquetFooter,
-  readsWholeFirst, RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole,
-  SMALL_FOOTER_PROBE_BYTES, TARGET_RANGES_PER_FILE, wholeReadLimits,
+  LARGE_FOOTER_PROBE_BYTES, MAX_RANGES_PER_FILE, parquetFooterIdentity, parquetQuerySchema, planParquetProjection,
+  readParquetFooter, readsWholeFirst, RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES, requireAnyColumnsRowGroupFilter,
+  shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES, TARGET_RANGES_PER_FILE, wholeReadLimits,
 } from "./parquet-projection";
 import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader } from "./projected-read";
 import { ASSETS_SCAN_COLUMNS, assetsScanColumns } from "../assets";
@@ -1362,5 +1362,22 @@ describe("query schemas from footers", () => {
     expect(readsWholeFirst(closedCompact4MiB, nowMs, ["timestamp", "rid", "prid", "edge", "pop", "ottfb"])).toBe(false);
     expect(readsWholeFirst(tiny200KiB, nowMs, ["timestamp", "rid", "prid"])).toBe(true);
     expect(readsWholeFirst(closedCompact4MiB, nowMs, ["timestamp", "status"])).toBe(true);
+  });
+
+  it("shares parquetFooterIdentity across empty service suffixes and isolates revisions/services", () => {
+    const file = { key: "processed/request/a.parquet", etag: '"e1"', size: 1024, schema_version: "1" };
+    const bare = parquetFooterIdentity('["s","id"]', file);
+    const trailing = parquetFooterIdentity('["s","id"]:', file);
+    expect(bare).toBe(trailing);
+    expect(parquetFooterIdentity('["s","id"]:svcA', file)).not.toBe(parquetFooterIdentity('["s","id"]:svcB', file));
+    expect(parquetFooterIdentity('["s","id"]:svcA', file)).not.toBe(
+      parquetFooterIdentity('["s","id"]:svcA', { ...file, etag: '"e2"' }),
+    );
+    expect(parquetFooterIdentity('["s","id"]:svcA', file)).not.toBe(
+      parquetFooterIdentity('["s","id"]:svcA', { ...file, size: 2048 }),
+    );
+    expect(parquetFooterIdentity('["s","id"]:svcA', file)).not.toBe(
+      parquetFooterIdentity('["s","id"]:svcA', { ...file, schema_version: "2" }),
+    );
   });
 });
