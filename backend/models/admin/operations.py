@@ -299,6 +299,8 @@ class UsageOperationsPoint(BaseModel):
     date: str
     class_a: int
     class_b: int
+    kv_class_a: int | None = None
+    kv_class_b: int | None = None
 
 
 class UsageOperationsResponse(BaseResponse):

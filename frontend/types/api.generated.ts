@@ -17955,6 +17955,10 @@ export interface components {
             class_a: number;
             /** Class B */
             class_b: number;
+            /** Kv Class A */
+            kv_class_a?: number | null;
+            /** Kv Class B */
+            kv_class_b?: number | null;
         };
         /** UsageOperationsResponse */
         UsageOperationsResponse: {

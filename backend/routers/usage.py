@@ -1131,6 +1131,52 @@ def usage_current_storage(
         raise_internal(logger, e, code="usage_storage_failed")
 
 
+def _scorer_kv_operation_buckets(
+    service_id: str,
+    source: dict[str, Any],
+    start_str: str,
+    end_str: str,
+    granularity: str,
+) -> dict[str, dict[str, int]] | None:
+    """Fetch hourly/daily KV Store Class A/B ops for the session-scoring Compute service, if enabled."""
+    from datetime import UTC, datetime
+
+    from backend import config as svcconfig
+
+    cfg = svcconfig.load_config(service_id) or {}
+    scorer_id = str((cfg.get("scoring") or {}).get("scoring_service_id") or "")
+    if not scorer_id:
+        return None
+    token = api_key_or_mock(get_fastly_api_key(str(source.get("logging_service_id") or service_id)))
+    if not token:
+        return None
+    _, _, from_epoch, to_epoch = window_to_epoch(start_str, end_str)
+    try:
+        rows = _fastly_api(
+            scorer_id,
+            "hour",
+            from_epoch,
+            to_epoch,
+            ("kv_store_class_a_operations", "kv_store_class_b_operations"),
+            token,
+        ).get("data", [])
+    except Exception:
+        logger.debug("usage_operations: scorer KV metrics request failed for %s", scorer_id, exc_info=True)
+        return None
+    if not rows:
+        return None
+    fmt = "%Y-%m-%dT%H:00" if granularity == "hour" else "%Y-%m-%d"
+    buckets: dict[str, dict[str, int]] = {}
+    for row in rows:
+        if row.get("start_time") is None:
+            continue
+        key = datetime.fromtimestamp(int(row["start_time"]), UTC).strftime(fmt)
+        entry = buckets.setdefault(key, {"kv_class_a": 0, "kv_class_b": 0})
+        entry["kv_class_a"] += int(float(row.get("kv_store_class_a_operations") or 0))
+        entry["kv_class_b"] += int(float(row.get("kv_store_class_b_operations") or 0))
+    return buckets or None
+
+
 @usage_router.get(
     "/operations",
     response_model=UsageOperationsResponse,
@@ -1193,19 +1239,33 @@ def usage_operations(
                 "fos_fields_found": [],
             }
 
+        data_points = list(local["data"])
+        provenance = ["high-scale:usage_log"]
+        fos_fields_found = ["usage_log.class_a", "usage_log.class_b"]
         note = "Measured from this service's local Object Storage operation ledger."
+        kv_buckets = _scorer_kv_operation_buckets(service_id, src, start_str, end_str, granularity)
+        if kv_buckets is not None:
+            by_date: dict[str, dict[str, Any]] = {str(p["date"]): dict(p) for p in data_points}
+            for date_key, kv in kv_buckets.items():
+                entry = by_date.setdefault(date_key, {"date": date_key, "class_a": 0, "class_b": 0})
+                entry["kv_class_a"] = kv["kv_class_a"]
+                entry["kv_class_b"] = kv["kv_class_b"]
+            data_points = [by_date[k] for k in sorted(by_date)]
+            provenance.append("fastly:platform-metrics")
+            fos_fields_found.extend(["kv_store_class_a_operations", "kv_store_class_b_operations"])
+            note += " Includes session-scoring Compute KV Store operations from Fastly Platform Metrics."
         if clamped_from_sub_hour:
             note += f" Granularity '{requested_by}' normalized to '{granularity}'."
         payload = {
-            "data": local["data"],
+            "data": data_points,
             "total_class_a": local["total_class_a"],
             "total_class_b": local["total_class_b"],
             "granularity": granularity,
             "source": "local",
             "complete": True,
-            "provenance": ["high-scale:usage_log"],
+            "provenance": provenance,
             "note": note,
-            "fos_fields_found": ["usage_log.class_a", "usage_log.class_b"],
+            "fos_fields_found": fos_fields_found,
         }
         if payload.get("complete") is not False and (payload["total_class_a"] != 0 or payload["total_class_b"] != 0):
             _USAGE_RESPONSE_MEMO.put(ops_memo_key, payload)

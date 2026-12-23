@@ -81768,6 +81768,28 @@
           "class_b": {
             "type": "integer",
             "title": "Class B"
+          },
+          "kv_class_a": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Class A"
+          },
+          "kv_class_b": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Class B"
           }
         },
         "type": "object",

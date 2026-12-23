@@ -722,3 +722,57 @@ def test_clickhouse_row_counts_per_bucket_uses_prewhere(monkeypatch):
     counts = _la._clickhouse_row_counts_per_bucket({"name": "svc-prewhere"}, start, end, "hour")
     assert counts == {"2026-12-11T10": 42}
     assert any("FROM request_facts PREWHERE " in sql for sql in captured)
+
+
+@pytest.mark.no_postgres
+def test_usage_operations_merges_scorer_kv_store_operations(monkeypatch):
+    from backend.core.metadata import fos_usage
+    from backend.routers import usage as usage_router
+
+    monkeypatch.setattr(
+        fos_usage,
+        "get_usage_operation_buckets",
+        lambda *_a, **_kw: {
+            "data": [{"date": "2026-12-23T10:00", "class_a": 12, "class_b": 34}],
+            "total_class_a": 12,
+            "total_class_b": 34,
+        },
+    )
+    monkeypatch.setattr(
+        "backend.config.load_config",
+        lambda _sid: {"scoring": {"scoring_service_id": "scorer-svc-1"}},
+    )
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda t: t)
+    monkeypatch.setattr(
+        usage_router,
+        "_fastly_api",
+        lambda *_a, **_kw: {
+            "data": [
+                {
+                    "start_time": 1_797_933_600,  # 2026-12-22T10:00:00Z
+                    "kv_store_class_a_operations": 7,
+                    "kv_store_class_b_operations": 900,
+                },
+                {
+                    "start_time": 1_798_020_000,  # 2026-12-23T10:00:00Z
+                    "kv_store_class_a_operations": 3,
+                    "kv_store_class_b_operations": 120,
+                },
+            ]
+        },
+    )
+    resp = usage_router.usage_operations(
+        start="2026-12-22T09:00:00Z",
+        end="2026-12-23T11:00:00Z",
+        by="hour",
+        source={"name": "svc-kv-ops", "service_id": "svc-kv-ops"},
+    )
+    by_date = {p.date: p for p in resp.data}
+    assert by_date["2026-12-23T10:00"].class_a == 12
+    assert by_date["2026-12-23T10:00"].kv_class_a == 3
+    assert by_date["2026-12-23T10:00"].kv_class_b == 120
+    assert by_date["2026-12-22T10:00"].class_a == 0
+    assert by_date["2026-12-22T10:00"].kv_class_b == 900
+    assert "fastly:platform-metrics" in resp.provenance
+    assert "kv_store_class_b_operations" in resp.fos_fields_found
