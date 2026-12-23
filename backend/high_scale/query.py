@@ -327,12 +327,14 @@ def _normalize_serving_fields(event: dict[str, Any], domain: str) -> None:
                 if val in (None, ""):
                     continue
                 s_val = str(val)
-                cmcd[k] = s_val
                 short_k = k[5:]
                 if short_k:
                     cmcd[short_k] = s_val
-                    if short_k.lower() != short_k:
-                        cmcd[short_k.lower()] = s_val
+                    lower_k = short_k.lower()
+                    if lower_k != short_k:
+                        cmcd[lower_k] = s_val
+                else:
+                    cmcd[k] = s_val
             elif val is None and k in WAF_RULE_FIELDS:
                 custom_fields.pop(k, None)
             else:

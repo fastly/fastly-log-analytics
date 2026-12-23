@@ -142,14 +142,23 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
         active_log.warning("Failed to inspect request_facts _cf_* columns: %s", exc)
         return
     alters: list[str] = []
+    existing_cf_names = {
+        str(row.get("name") or "")
+        for row in rows
+        if isinstance(row, Mapping) and str(row.get("name") or "").startswith("_cf_")
+    }
+    for key, col_type in sorted(cf_specs.items()):
+        col_name = f"_cf_{key}"
+        if col_name not in existing_cf_names:
+            alters.append(f"ADD COLUMN IF NOT EXISTS `{col_name}` {col_type} DEFAULT ''")
     for row in rows:
         if not isinstance(row, Mapping) or row.get("default_kind") != "MATERIALIZED":
             continue
         col_name = str(row.get("name") or "")
         key = col_name.removeprefix("_cf_")
-        col_type = cf_specs.get(key)
-        if col_name.startswith("_cf_") and col_type:
-            alters.append(f"MODIFY COLUMN `{col_name}` {col_type} DEFAULT ''")
+        spec_type = cf_specs.get(key)
+        if col_name.startswith("_cf_") and spec_type:
+            alters.append(f"MODIFY COLUMN `{col_name}` {spec_type} DEFAULT ''")
     if alters:
         try:
             client.execute(f"ALTER TABLE request_facts {', '.join(alters)}")
@@ -1007,6 +1016,10 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str, *, direct_cf: bool 
             if direct_cf:
                 pop = cf.pop
                 promoted = [pop(k, "") for k in PROMOTED_CF_KEYS]
+                # CMCD fields live in the dedicated `cmcd` Map; drop redundant cmcd_* copies from custom_fields.
+                if cf:
+                    for ck in [k for k in cf if k.lower().startswith(("cmcd_", "cmcd.", "cmcd-"))]:
+                        del cf[ck]
                 rows.append(
                     (
                         *_common_values(batch, row, batch_uuid),

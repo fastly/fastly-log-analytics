@@ -121,7 +121,7 @@ def test_rum_request_queries_enforce_precise_boundaries_and_order(tmp_path):
         )
         db.query(
             "CREATE TABLE request_facts (service_id String, publication_state String, batch_id UUID, "
-            "event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String), "
+            "event_timestamp DateTime64(3, 'UTC'), custom_fields Map(String, String), cmcd Map(String, String), "
             "url String, country String, client_ip String, "
             + ", ".join(f"{name} String" for name in columns.split())
             + ") ENGINE=MergeTree ORDER BY (service_id, event_timestamp)"

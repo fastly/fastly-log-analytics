@@ -442,7 +442,13 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
         write_str(&mut rb, &meta.8);
         write_str(&mut rb, &meta.9);
 
-        // custom_fields Map(String, String) — sort only when >1 entry for better zstd ratio
+        // custom_fields Map(String, String) — drop redundant cmcd_* copies (stored in dedicated `cmcd` Map)
+        unknown_map.retain(|k, _| {
+            let b = k.as_bytes();
+            !(b.len() >= 5
+                && b[..4].eq_ignore_ascii_case(b"cmcd")
+                && matches!(b[4], b'_' | b'.' | b'-'))
+        });
         write_varuint(&mut rb, unknown_map.len());
         if unknown_map.len() > 1 {
             let mut pairs: Vec<(&str, &str)> =

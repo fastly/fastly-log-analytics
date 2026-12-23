@@ -1544,8 +1544,8 @@ def hs_rum_waterfall(
         "toFloat64OrNull(nullIf(_cf_ttfb, '')) * 1000.0 AS ttfb_ms, "
         "toFloat64OrNull(nullIf(custom_fields['ottfb'], '')) / 1000.0 AS origin_ttfb_ms, "
         "toFloat64OrNull(nullIf(custom_fields['ottlb'], '')) / 1000.0 AS origin_ttlb_ms, "
-        "client_ip, custom_fields['cmcd_bl'] AS cmcd_bl, custom_fields['cmcd_br'] AS cmcd_br, "
-        "custom_fields['cmcd_ot'] AS cmcd_ot, custom_fields['cmcd_sf'] AS cmcd_sf "
+        "client_ip, cmcd['bl'] AS cmcd_bl, cmcd['br'] AS cmcd_br, "
+        "cmcd['ot'] AS cmcd_ot, cmcd['sf'] AS cmcd_sf "
         f"FROM request_facts PREWHERE {' AND '.join(req_filters)} "
         "ORDER BY timestamp ASC LIMIT 10"
     )

@@ -17,6 +17,7 @@ _SYSTEM_MATERIALIZED_CF_SPECS: dict[str, str] = {
     "_fla_insight_capture_v1": "LowCardinality(String)",
     "bytes": "String",
     "cid": "LowCardinality(String)",
+    "data_segs_out": "String",
     "edge_score_reason": "LowCardinality(String)",
     "edge_sid": "LowCardinality(String)",
     "ipv6": "LowCardinality(String)",
@@ -27,8 +28,11 @@ _SYSTEM_MATERIALIZED_CF_SPECS: dict[str, str] = {
     "ngwaf_bot_category": "LowCardinality(String)",
     "ngwaf_wellknown_bot": "LowCardinality(String)",
     "protocol": "LowCardinality(String)",
+    "req_bytes": "String",
+    "ts_ms": "String",
     "waf_blocked_rules": "LowCardinality(String)",
     "waf_logged_rules": "LowCardinality(String)",
+    "waf_req_id": "String",
 }
 _SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(_SYSTEM_MATERIALIZED_CF_SPECS)
 _MATERIALIZED_CF_KEYS: frozenset[str] = get_materialized_catalog_cf_keys() | _SYSTEM_MATERIALIZED_CF_KEYS
