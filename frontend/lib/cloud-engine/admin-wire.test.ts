@@ -318,6 +318,29 @@ describe("Cloud administrative wire parity", () => {
     expect(body.history_from).toBe(range.from);
   });
 
+  it("defaults per_page=200 cron-runs reads to a 24h lookback without widening to 7d", async () => {
+    const now = Date.now();
+    vi.mocked(adminRequest).mockResolvedValue({
+      configured: true, service_id: "fixture-service",
+      schedules: [],
+      runs: [],
+    });
+    vi.mocked(queryOpsLogs).mockResolvedValue({
+      kind: "cron_runs", from: "", to: "",
+      rows: [
+        { timestamp: now - 20_000, event_id: "recent", run_id: "r1", cron_kind: "request_ingest",
+          service_id: "fixture-service", started_at: now - 20_000, duration_ms: 100, outcome: "done" },
+      ],
+      oldestLiveMs: null, status: null,
+      stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+    });
+    const res = await (await cloudAdminWire(request("/api/cron-runs?page=1&per_page=200")))!.json();
+    expect(res.entries).toHaveLength(1);
+    expect(queryOpsLogs).toHaveBeenCalledTimes(1);
+    const [, range] = vi.mocked(queryOpsLogs).mock.calls[0];
+    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(86400_000);
+  });
+
   it("widens the default lookback only until the requested page is full", async () => {
     cronEvidence();
     const now = Date.now();

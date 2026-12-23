@@ -244,6 +244,24 @@ describe("Cloud endpoint bridges", () => {
       .toEqual({ "u-guest": "2026-01-05T09:30:00Z", "u-new": "2026-01-04T00:00:00Z" });
   });
 
+  it("reuses bootstrap-seeded /api/services metadata in /api/admin/share/status", async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith("/api/bootstrap")) return Response.json(nativeBootstrap);
+      if (url === "/api/admin/invites") return Response.json({ invites: [] });
+      if (url === "/api/admin/users") return Response.json({ users: [] });
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const bootstrapRes = await handleCloudAnalyticalRequest(request("/api/bootstrap"));
+    expect(bootstrapRes?.status).toBe(200);
+
+    const statusRes = await handleCloudAnalyticalRequest(request("/api/admin/share/status"));
+    expect(statusRes?.status).toBe(200);
+    expect(fetcher.mock.calls.some(([input]) => String(input).includes("/api/services"))).toBe(false);
+  });
+
   it("keeps complete days after a sampling change without comparing earlier unproven days", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({
       from: 0, to: 3 * 86400, days: [

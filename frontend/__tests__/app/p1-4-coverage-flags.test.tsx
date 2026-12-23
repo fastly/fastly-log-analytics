@@ -175,6 +175,8 @@ describe('P1-4 UI coverage flags', () => {
 
     await waitFor(() => expect(screen.getByText('Worst Performing Pages')).toBeInTheDocument())
     act(() => observer.fire(true))
+    const loadResourcesButton = await screen.findByRole('button', { name: 'Load resource timings' })
+    act(() => { loadResourcesButton.click() })
     expect(await screen.findByText('/capped.js')).toBeInTheDocument()
     expect(screen.getByTestId('rum-resources-capped-notice')).toHaveTextContent(
       'Results capped at 10,000 request IDs; choose a shorter range or add a filter for exact coverage.',

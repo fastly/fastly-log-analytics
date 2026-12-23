@@ -56,6 +56,8 @@ export function CronTab({
   cronLogs,
   isLoadingCron,
   isFetchingCron,
+  canLoadOlder = false,
+  onLoadOlder,
   orderedSchedules,
   isLoadingSchedule = false,
   taskFilter,
@@ -75,6 +77,8 @@ export function CronTab({
   cronLogs: components['schemas']['CronRunsResponse'] | undefined
   isLoadingCron: boolean
   isFetchingCron: boolean
+  canLoadOlder?: boolean
+  onLoadOlder?: () => void
   orderedSchedules: Array<{ task: string; activeJob: CronRun | undefined; schedule: CronScheduleEntry }>
   isLoadingSchedule?: boolean
   taskFilter: string
@@ -251,6 +255,17 @@ export function CronTab({
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                {canLoadOlder && onLoadOlder && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-8 text-xs"
+                    disabled={isFetchingCron}
+                    onClick={onLoadOlder}
+                  >
+                    Load older
+                  </Button>
+                )}
                 <ColumnVisibilityDropdown table={table} />
                 <Button
                   variant="outline"

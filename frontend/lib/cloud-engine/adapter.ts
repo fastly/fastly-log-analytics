@@ -1279,41 +1279,45 @@ async function cloudSectionRollup(
     request.signal,
   );
   try {
-    // Share the main-thread catalog-manifest + fetchJson cache with concurrent
-    // rum/live-events scans so the rollup worker does not issue a duplicate
-    // GET /api/files?dataset=rum&view=raw request across threads.
     let rawManifest: Manifest | undefined;
     let rawPrefetched: { dataset: string; from: string; to: string; manifest: Manifest } | undefined;
     let rollupManifest: PrefetchedRollupManifest | undefined;
-    if (path === "/api/rum/analytics") {
+    const ensureRumRawManifest = async (): Promise<Manifest | undefined> => {
+      if (rawManifest) return rawManifest;
       const startMs = Date.parse(start);
       const endMs = Date.parse(end);
-      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
-        const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
-        const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
-        rawManifest = await fetchManifest(
-          cloudFileSource(serviceId).fetchJson,
-          listFrom,
-          listTo,
-          request.signal,
-          "rum",
-          "raw",
-        );
-        assertAdapterEpoch(request, entryMetaEpoch);
-        rawPrefetched = { dataset: "rum", from: listFrom, to: listTo, manifest: rawManifest };
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        return undefined;
       }
-    } else if (route.prefetchRollupManifest !== false) {
+      const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
+      const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
+      rawManifest = await fetchManifest(
+        cloudFileSource(serviceId).fetchJson,
+        listFrom,
+        listTo,
+        request.signal,
+        "rum",
+        "raw",
+      );
+      assertAdapterEpoch(request, entryMetaEpoch);
+      rawPrefetched = { dataset: "rum", from: listFrom, to: listTo, manifest: rawManifest };
+      return rawManifest;
+    };
+    const manifestHasVitalsFiles = (manifest: Manifest | undefined) =>
+      manifest
+        ? manifest.files.some(
+            (file) =>
+              file.key.includes("/client_vitals/") &&
+              (file.rows === undefined || file.rows > 0),
+          )
+        : true;
+    if (path === "/api/rum/analytics" && resourcesOnly) {
+      await ensureRumRawManifest();
+    } else if (path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false) {
       rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
     }
-    const hasVitalsFiles = rawManifest
-      ? rawManifest.files.some(
-          (file) =>
-            file.key.includes("/client_vitals/") &&
-            (file.rows === undefined || file.rows > 0),
-        )
-      : true;
     if (resourcesOnly) {
-      if (!hasVitalsFiles) {
+      if (!manifestHasVitalsFiles(rawManifest)) {
         return jsonResponse({ slowest_urls: [], slowest_networks: [] }, request);
       }
       try {
@@ -1379,7 +1383,8 @@ async function cloudSectionRollup(
       typeof answer === "object" &&
       !(answer as { no_data?: boolean }).no_data
     ) {
-      if (hasVitalsFiles) {
+      const manifestForResources = await ensureRumRawManifest();
+      if (manifestHasVitalsFiles(manifestForResources)) {
         const timings = await enrichRumRollupResourceTimings(
           start,
           end,
@@ -2636,10 +2641,7 @@ async function dispatchCloudRequest(
         credentials: "include",
         signal: request.signal,
       }).catch(() => null),
-      fetch("/api/services", {
-        credentials: "include",
-        signal: request.signal,
-      }).catch(() => null),
+      fetchCloudMetadata("/api/services", request.signal).catch(() => null),
     ]);
     const invitesJson = invitesRes?.ok
       ? ((await invitesRes.json().catch(() => ({ invites: [] }))) as Parameters<
