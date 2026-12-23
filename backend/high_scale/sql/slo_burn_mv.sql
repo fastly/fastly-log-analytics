@@ -18,7 +18,7 @@ AS SELECT
     toStartOfFiveMinutes(event_timestamp) AS window_start,
     batch_id,
     toUInt64(count()) AS total_requests,
-    toUInt64(countIf(toInt32OrZero(custom_fields['status']) >= 500)) AS error_requests
+    toUInt64(countIf(toInt32OrZero(`_cf_status`) >= 500)) AS error_requests
 FROM request_facts
 WHERE publication_state = 'visible'
 GROUP BY service_id, window_start, batch_id;
@@ -43,7 +43,7 @@ AS SELECT
     toStartOfHour(event_timestamp) AS window_start,
     batch_id,
     toUInt64(count()) AS total_requests,
-    toUInt64(countIf(toInt32OrZero(custom_fields['status']) >= 500)) AS error_requests
+    toUInt64(countIf(toInt32OrZero(`_cf_status`) >= 500)) AS error_requests
 FROM request_facts
 WHERE publication_state = 'visible'
 GROUP BY service_id, window_start, batch_id;

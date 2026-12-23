@@ -145,10 +145,7 @@ def test_schema_and_cf_specs_include_encoding_captured() -> None:
 
     schema_path = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql" / "request_schema.sql"
     schema_sql = schema_path.read_text("utf-8")
-    assert (
-        "\n    `_cf__fla_encoding_captured_v1` LowCardinality(String) "
-        "MATERIALIZED custom_fields['_fla_encoding_captured_v1'],\n"
-    ) in schema_sql
+    assert "\n    `_cf__fla_encoding_captured_v1` LowCardinality(String) DEFAULT '',\n" in schema_sql
 
 
 @pytest.mark.no_postgres

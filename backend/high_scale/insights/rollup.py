@@ -103,7 +103,7 @@ def _source_expr(field: str) -> str:
         return "url"
     if field == "country":
         return "CAST(country AS String)"
-    return f"custom_fields['{field}']"
+    return f"`_cf_{field}`"
 
 
 def rollup_select_sql(where: str = "") -> str:
@@ -120,7 +120,7 @@ def rollup_select_sql(where: str = "") -> str:
         f"SELECT service_id, bucket_start, k.1 AS shape, batch_id, publication_state, {keys}, "
         f"sum(sample_weight) AS request_count, count() AS row_count "
         "FROM (SELECT service_id, toStartOfHour(event_timestamp) AS bucket_start, batch_id, publication_state, "
-        f"custom_fields['sample_prob'] AS sample_prob, {sample_weight} AS sample_weight, "
+        f"`_cf_sample_prob` AS sample_prob, {sample_weight} AS sample_weight, "
         f"[{tuples}] AS keys FROM request_facts{where_clause}) "
         f"ARRAY JOIN keys AS k GROUP BY service_id, bucket_start, shape, batch_id, publication_state, {group}"
     )

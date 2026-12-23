@@ -9,7 +9,31 @@ from typing import Any
 
 import pyarrow as pa
 
+from backend.core.catalog import get_materialized_catalog_cf_keys
 from backend.core.sql_validator import SAFE_IDENT_RE as _PARAM_NAME
+
+_SYSTEM_MATERIALIZED_CF_SPECS: dict[str, str] = {
+    "_fla_encoding_captured_v1": "LowCardinality(String)",
+    "_fla_insight_capture_v1": "LowCardinality(String)",
+    "bytes": "String",
+    "cid": "LowCardinality(String)",
+    "edge_score_reason": "LowCardinality(String)",
+    "edge_sid": "LowCardinality(String)",
+    "ipv6": "LowCardinality(String)",
+    "is_bot": "LowCardinality(String)",
+    "is_shield": "LowCardinality(String)",
+    "is_ssl": "LowCardinality(String)",
+    "ngwaf_bot": "LowCardinality(String)",
+    "ngwaf_bot_category": "LowCardinality(String)",
+    "ngwaf_wellknown_bot": "LowCardinality(String)",
+    "protocol": "LowCardinality(String)",
+    "waf_blocked_rules": "LowCardinality(String)",
+    "waf_logged_rules": "LowCardinality(String)",
+}
+_SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(_SYSTEM_MATERIALIZED_CF_SPECS)
+_MATERIALIZED_CF_KEYS: frozenset[str] = get_materialized_catalog_cf_keys() | _SYSTEM_MATERIALIZED_CF_KEYS
+PROMOTED_CF_KEYS: tuple[str, ...] = tuple(sorted(_MATERIALIZED_CF_KEYS))
+PROMOTED_CF_COLUMNS: tuple[str, ...] = tuple(f"_cf_{key}" for key in PROMOTED_CF_KEYS)
 
 CLICKHOUSE_FACT_TABLE = "log_facts"
 CLICKHOUSE_FACT_COLUMNS = (
@@ -173,6 +197,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "edge_ms",
         "cache",
         "semantic_version",
+        *PROMOTED_CF_COLUMNS,
     }
 )
 CLICKHOUSE_ALLOWED_TABLES = frozenset({CLICKHOUSE_FACT_TABLE}) | CLICKHOUSE_HIGH_SCALE_TABLES

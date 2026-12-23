@@ -1099,6 +1099,17 @@ class _Fixture:
     def insert(self, table: str, domain: str, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
+        if table == "request_facts":
+            from backend.core.clickhouse.constants import PROMOTED_CF_KEYS
+
+            promoted = set(PROMOTED_CF_KEYS)
+            rows = [
+                {
+                    **r,
+                    **{f"_cf_{k}": str(v) for k, v in (r.get("custom_fields") or {}).items() if k in promoted},
+                }
+                for r in rows
+            ]
         self.seed += f"\nINSERT INTO {table} FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in rows) + "\n;\n"
         publications = [
             {
@@ -2724,9 +2735,7 @@ def test_request_schema_defines_dimension_projection_and_hourly_rollup_mv() -> N
     assert "r.repair_generation = m.repair_generation" in request_sql
     assert "batch_id UUID DEFAULT toUUID('00000000-0000-0000-0000-000000000000'), PROJECTION" in hourly
     assert "sum(request_count) AS request_count" in request_sql
-    assert "\n    `_cf_cache` LowCardinality(String) MATERIALIZED custom_fields['cache'],\n" in _create_body(
-        request_sql, "request_facts"
-    )
+    assert "\n    `_cf_cache` LowCardinality(String) DEFAULT '',\n" in _create_body(request_sql, "request_facts")
     assert "ALTER TABLE" not in request_sql
     rewritten = _schema()
     assert "SummingMergeTree()" in rewritten and "ReplicatedSummingMergeTree" not in rewritten

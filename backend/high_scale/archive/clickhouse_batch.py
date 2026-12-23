@@ -26,14 +26,28 @@ from cachetools import LRUCache
 from backend.core import json_compat
 from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES, get_clickhouse_client
 from backend.core.clickhouse import ClickHouseClient as HttpClickHouseClient
-from backend.core.clickhouse.constants import PUBLICATION_HEARTBEAT_S
+from backend.core.clickhouse.constants import (
+    _MATERIALIZED_CF_KEYS,
+    _SYSTEM_MATERIALIZED_CF_SPECS,
+    PROMOTED_CF_COLUMNS,
+    PROMOTED_CF_KEYS,
+    PUBLICATION_HEARTBEAT_S,
+)
 
 logger = structlog.get_logger("backend.high_scale.archive")
 
+from backend.core.catalog import get_materialized_cf_specs
 from backend.high_scale._common import _parse_iso_utc_cached, recover_request_timestamp
 from backend.high_scale._common import finite_float as _finite
 from backend.high_scale.archive.manifests import PublicationResult, build_cmcd_projection_key
 from backend.high_scale.capture import WAF_RULE_FIELDS, capture_masks, covers, insight_capture_mask
+
+_PROMOTED_CF_KEY_SET: frozenset[str] = _MATERIALIZED_CF_KEYS
+_MV_QUERY_FILES: dict[str, str] = {
+    "request_insight_hourly_v2_mv": "request_schema.sql",
+    "slo_burn_5m_mv": "slo_burn_mv.sql",
+    "slo_burn_hourly_mv": "slo_burn_mv.sql",
+}
 
 _SCHEMA_FILES = [
     "publication_schema.sql",
@@ -98,12 +112,90 @@ def apply_schema_files(execute: Callable[[str], object], log: logging.Logger, me
                     log.warning(message, filename, e)
 
 
+def _extract_mv_select_sql(mv_name: str) -> str | None:
+    filename = _MV_QUERY_FILES.get(mv_name)
+    if not filename:
+        return None
+    path = Path(__file__).resolve().parent.parent / "sql" / filename
+    if not path.exists():
+        return None
+    content = path.read_text("utf-8")
+    pattern = re.compile(
+        rf"CREATE\s+MATERIALIZED\s+VIEW\s+IF\s+NOT\s+EXISTS\s+{re.escape(mv_name)}\b.*?\bAS\s+(SELECT\b.*?);",
+        re.DOTALL | re.IGNORECASE,
+    )
+    match = pattern.search(content)
+    return match.group(1).strip() if match else None
+
+
+def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
+    """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
+    active_log = log or logging.getLogger(__name__)
+    cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
+    try:
+        rows = (
+            client.execute(
+                "SELECT name, default_kind FROM system.columns "
+                "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%'"
+            )
+            or []
+        )
+    except Exception as exc:
+        active_log.warning("Failed to inspect request_facts _cf_* columns: %s", exc)
+        return
+    alters: list[str] = []
+    for row in rows:
+        if not isinstance(row, Mapping) or row.get("default_kind") != "MATERIALIZED":
+            continue
+        col_name = str(row.get("name") or "")
+        key = col_name.removeprefix("_cf_")
+        col_type = cf_specs.get(key)
+        if col_name.startswith("_cf_") and col_type:
+            alters.append(f"MODIFY COLUMN `{col_name}` {col_type} DEFAULT ''")
+    if alters:
+        try:
+            client.execute(f"ALTER TABLE request_facts {', '.join(alters)}")
+            active_log.info("Promoted %d request_facts _cf_* columns to direct DEFAULT ''", len(alters))
+        except Exception as exc:
+            active_log.warning("Failed to promote request_facts _cf_* columns: %s", exc)
+            return
+    try:
+        mv_rows = (
+            client.execute(
+                "SELECT name, as_select FROM system.tables "
+                "WHERE database = currentDatabase() AND engine = 'MaterializedView' "
+                "AND name IN ('request_insight_hourly_v2_mv', 'slo_burn_5m_mv', 'slo_burn_hourly_mv')"
+            )
+            or []
+        )
+    except Exception as exc:
+        active_log.warning("Failed to inspect materialized views for _cf_* upgrade: %s", exc)
+        return
+    for row in mv_rows:
+        if not isinstance(row, Mapping):
+            continue
+        mv_name = str(row.get("name") or "")
+        as_select = str(row.get("as_select") or "")
+        if "custom_fields[" not in as_select:
+            continue
+        new_select = _extract_mv_select_sql(mv_name)
+        if not new_select:
+            continue
+        try:
+            client.execute(f"ALTER TABLE {mv_name} MODIFY QUERY {new_select}")
+            active_log.info("Updated materialized view %s to read direct _cf_* columns", mv_name)
+        except Exception as exc:
+            active_log.warning("Failed to update materialized view %s: %s", mv_name, exc)
+
+
 def install_clickhouse_schema(client: HttpClickHouseClient | None = None) -> None:
     """Install the idempotent ClickHouse schema required by high-scale workers."""
     client = client or get_clickhouse_client()
     if not client:
         return
-    apply_schema_files(client.execute, logging.getLogger(__name__), "Failed to install schema %s: %s")
+    log = logging.getLogger(__name__)
+    apply_schema_files(client.execute, log, "Failed to install schema %s: %s")
+    promote_cf_columns_and_mvs(client, log)
 
 
 _MAX_CACHED_BATCH_LOCKS = 1024
@@ -581,6 +673,41 @@ class ClickHouseClient(Protocol):
 class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
     """Adapt high-scale batches to the allowlisted ClickHouse HTTP client."""
 
+    def __init__(self, client: HttpClickHouseClient) -> None:
+        super().__init__(client)
+        self._direct_cf_lock = threading.Lock()
+        self._direct_cf_state: tuple[float, bool] | None = None
+
+    def _direct_cf_columns_ready(self) -> bool:
+        with self._direct_cf_lock:
+            if self._direct_cf_state is not None:
+                checked_at, ready = self._direct_cf_state
+                if ready or (_monotonic() - checked_at) < 30.0:
+                    return ready
+        execute = getattr(self._client, "execute", None)
+        if execute is None:
+            return False
+        ready = False
+        try:
+            rows = (
+                execute(
+                    "SELECT name, default_kind FROM system.columns "
+                    "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%'"
+                )
+                or []
+            )
+            by_name = {
+                str(r["name"]): str(r.get("default_kind") or "")
+                for r in rows
+                if isinstance(r, Mapping) and str(r.get("name") or "").startswith("_cf_")
+            }
+            ready = all(col in by_name and by_name[col] != "MATERIALIZED" for col in PROMOTED_CF_COLUMNS)
+        except Exception:
+            ready = False
+        with self._direct_cf_lock:
+            self._direct_cf_state = (_monotonic(), ready)
+        return ready
+
     def insert(self, batch: HighScaleBatch) -> InsertReceipt:
         batch_uuid = _batch_uuid(batch)
         with self._batch_lock(batch_uuid):
@@ -592,10 +719,14 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             raise ValueError(f"unsupported high-scale domain: {batch.domain}")
         if not batch.rows:
             raise ValueError("high-scale batch must contain at least one row")
+        direct_cf = batch.domain == "request" and self._direct_cf_columns_ready()
+        columns = (
+            [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS] if direct_cf else list(_DOMAIN_COLUMNS[batch.domain])
+        )
         return self._publish_table_rows(
             table=table,
-            columns=list(_DOMAIN_COLUMNS[batch.domain]),
-            mapped_rows=_rows_for_domain(batch, batch_uuid),
+            columns=columns,
+            mapped_rows=_rows_for_domain(batch, batch_uuid, direct_cf=direct_cf),
             batch=batch,
             batch_uuid=batch_uuid,
         )
@@ -774,24 +905,41 @@ def _extract_custom_fields(row: Mapping[str, Any], *, masks: tuple[int, int] | N
     return base
 
 
-def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str) -> list[tuple[Any, ...]]:
+def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str, *, direct_cf: bool = False) -> list[tuple[Any, ...]]:
     rows: list[tuple[Any, ...]] = []
     for row in batch.rows:
         if not isinstance(row, Mapping):
             raise ValueError("high-scale batch rows must be mappings")
         if batch.domain == "request":
             masks = capture_masks(row, verify_retrans=True)
-            rows.append(
-                _common_values(batch, row, batch_uuid)
-                + (
-                    masks[0],
-                    _required_string(row, "country", default=""),
-                    _required_string({"client_ip": row.get("client_ip") or row.get("ip")}, "client_ip", default=""),
-                    _required_string(row, "url", default=""),
-                    _extract_custom_fields(row, masks=masks),
-                    _string_map(row, "cmcd"),
+            cf = _extract_custom_fields(row, masks=masks)
+            if direct_cf:
+                unknown_cf = {k: v for k, v in cf.items() if k not in _PROMOTED_CF_KEY_SET}
+                promoted = tuple(cf.get(k, "") for k in PROMOTED_CF_KEYS)
+                rows.append(
+                    _common_values(batch, row, batch_uuid)
+                    + (
+                        masks[0],
+                        _required_string(row, "country", default=""),
+                        _required_string({"client_ip": row.get("client_ip") or row.get("ip")}, "client_ip", default=""),
+                        _required_string(row, "url", default=""),
+                        unknown_cf,
+                        _string_map(row, "cmcd"),
+                        *promoted,
+                    )
                 )
-            )
+            else:
+                rows.append(
+                    _common_values(batch, row, batch_uuid)
+                    + (
+                        masks[0],
+                        _required_string(row, "country", default=""),
+                        _required_string({"client_ip": row.get("client_ip") or row.get("ip")}, "client_ip", default=""),
+                        _required_string(row, "url", default=""),
+                        cf,
+                        _string_map(row, "cmcd"),
+                    )
+                )
         elif batch.domain in {"rum_vitals", "rum_errors"}:
             common = _common_values(batch, row, batch_uuid)
             req_id = row.get("request_event_id")

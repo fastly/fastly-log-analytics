@@ -62,7 +62,7 @@ def test_materialized_cf_keys_match_clickhouse_schema() -> None:
     schema_types = {
         name: col_type.strip()
         for name, col_type in re.findall(
-            r"(?m)^\s+`_cf_([A-Za-z0-9_]+)`\s+(.+?)\s+MATERIALIZED\s+custom_fields\['\1'\],$",
+            r"(?m)^\s+`_cf_([A-Za-z0-9_]+)`\s+(.+?)\s+DEFAULT\s+'',$",
             sql_text,
         )
     }

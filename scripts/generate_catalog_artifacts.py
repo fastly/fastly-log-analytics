@@ -625,9 +625,7 @@ def _render_cf_materialized_block() -> str:
     from backend.core.clickhouse import client as ch_client
 
     cf_specs = {**ch_client._SYSTEM_MATERIALIZED_CF_SPECS, **catalog.get_materialized_cf_specs()}
-    cols = [
-        f"    `_cf_{key}` {col_type} MATERIALIZED custom_fields['{key}']," for key, col_type in sorted(cf_specs.items())
-    ]
+    cols = [f"    `_cf_{key}` {col_type} DEFAULT ''," for key, col_type in sorted(cf_specs.items())]
     return "\n".join(["-- CF_MATERIALIZED_BEGIN", *cols, "-- CF_MATERIALIZED_END"])
 
 

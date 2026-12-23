@@ -223,7 +223,8 @@ def _view_select(database: str, table: str, columns: list[tuple[str, str]], serv
     )
     source = f"FROM `{database}`.`{table}` WHERE service_id = {sid} AND publication_state = 'visible' AND {fence}"
     if not masked:
-        return f"SELECT * {source}"
+        projection = ", ".join(f"`{name}`" for name, _ in columns)
+        return f"SELECT {projection} {source}"
     keys = ", ".join(_literal(key) for key in _MAP_MASKED_KEYS)
     projection = ", ".join(_redaction(name, type_, keys) or f"`{name}`" for name, type_ in columns)
     return f"SELECT {projection} {source}"
@@ -249,6 +250,7 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
             (str(row["name"]), str(row["type"]))
             for row in admin.execute(f"DESCRIBE TABLE {db}.`{table}`")
             if str(row.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")
+            and not (table == "request_facts" and str(row["name"]).lower().startswith("_cf_"))
         ]
         for table in FACT_DOMAINS
     }

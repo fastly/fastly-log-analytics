@@ -28,8 +28,8 @@ from pydantic_core import to_json as _fast_to_json
 
 from backend import config
 from backend.core import json_compat
-from backend.core.catalog import get_materialized_catalog_cf_keys
 from backend.core.clickhouse.constants import (
+    _MATERIALIZED_CF_KEYS,
     _PARAM_NAME,
     _QUERY_SETTINGS,
     ARTIFACT_SCHEMA,
@@ -45,6 +45,9 @@ from backend.core.clickhouse.constants import (
     ClickHouseError,
     Dataset,
     DurableBatch,
+)
+from backend.core.clickhouse.constants import (
+    _SYSTEM_MATERIALIZED_CF_SPECS as _SYSTEM_MATERIALIZED_CF_SPECS,
 )
 from backend.core.clickhouse.params import (
     _json_value,
@@ -102,26 +105,6 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "rum": ("rum_vitals_facts",),
 }
 
-_SYSTEM_MATERIALIZED_CF_SPECS: Mapping[str, str] = {
-    "_fla_encoding_captured_v1": "LowCardinality(String)",
-    "_fla_insight_capture_v1": "LowCardinality(String)",
-    "bytes": "String",
-    "cid": "LowCardinality(String)",
-    "edge_score_reason": "LowCardinality(String)",
-    "edge_sid": "LowCardinality(String)",
-    "ipv6": "LowCardinality(String)",
-    "is_bot": "LowCardinality(String)",
-    "is_shield": "LowCardinality(String)",
-    "is_ssl": "LowCardinality(String)",
-    "ngwaf_bot": "LowCardinality(String)",
-    "ngwaf_bot_category": "LowCardinality(String)",
-    "ngwaf_wellknown_bot": "LowCardinality(String)",
-    "protocol": "LowCardinality(String)",
-    "waf_blocked_rules": "LowCardinality(String)",
-    "waf_logged_rules": "LowCardinality(String)",
-}
-_SYSTEM_MATERIALIZED_CF_KEYS: frozenset[str] = frozenset(_SYSTEM_MATERIALIZED_CF_SPECS)
-_MATERIALIZED_CF_KEYS: frozenset[str] = get_materialized_catalog_cf_keys() | _SYSTEM_MATERIALIZED_CF_KEYS
 MATERIALIZED_CMCD_COLS: frozenset[str] = frozenset(
     {
         "_cmcd_sid",
@@ -594,7 +577,16 @@ class ClickHouseClient:
                     for r in col_rows
                 ):
                     part_ready.add("_fla_insight_capture_v1")
-                candidate = present_cols & part_ready
+                # Direct DEFAULT '' columns are filled lazily on older parts with zero map lookup.
+                direct_default_ready = {
+                    str(r["name"]).removeprefix("_cf_")
+                    for r in col_rows
+                    if isinstance(r, Mapping)
+                    and str(r.get("name") or "").startswith("_cf_")
+                    and r.get("default_kind") == "DEFAULT"
+                    and r.get("default_expression") == "''"
+                }
+                candidate = present_cols & (part_ready | direct_default_ready)
             else:
                 candidate = present_cols
             return frozenset((candidate - mutating_cols) & _MATERIALIZED_CF_KEYS)
