@@ -228,6 +228,15 @@ fn abort_state(mut state: GcState, reason: String, now: u64) -> GcState {
     state
 }
 
+fn is_transient_fos_error(err: &str) -> bool {
+    matches!(err, "backend_deadline" | "backend_send_failed" | "timeout")
+        || err.ends_with("_http_429")
+        || err.ends_with("_http_500")
+        || err.ends_with("_http_502")
+        || err.ends_with("_http_503")
+        || err.ends_with("_http_504")
+}
+
 fn read_json_required<R: Runtime>(
     store: &Store<'_, R>,
     key: &str,
@@ -316,20 +325,36 @@ pub fn step<R: Runtime>(
                 let mut fetched = false;
                 while room(2) && (!fetched || store.vcpu_ms() < GC_VCPU_STOP_MS) {
                     if let Some(key) = state.manifest_queue.pop() {
-                        if !state.visited.insert(key.clone()) {
+                        if state.visited.contains(&key) {
                             continue;
                         }
-                        let val = read_json_required(store, &key, catalog::INGEST_MANIFEST_LIMIT)?;
+                        let val = match read_json_required(store, &key, catalog::INGEST_MANIFEST_LIMIT) {
+                            Ok(val) => val,
+                            Err(err) if is_transient_fos_error(&err) => {
+                                state.manifest_queue.push(key);
+                                return Ok(false);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        state.visited.insert(key);
                         fetched = true;
                         let rs = &val["request_watermark"]["raw_sources"];
                         if !rs.is_null() {
                             queue_source_keys(&mut state, rs, &source_prefix)?;
                         }
                     } else if let Some(key) = state.day_queue.pop() {
-                        if !state.visited.insert(key.clone()) {
+                        if state.visited.contains(&key) {
                             continue;
                         }
-                        let val = read_json_required(store, &key, catalog::MANIFEST_LIMIT)?;
+                        let val = match read_json_required(store, &key, catalog::MANIFEST_LIMIT) {
+                            Ok(val) => val,
+                            Err(err) if is_transient_fos_error(&err) => {
+                                state.day_queue.push(key);
+                                return Ok(false);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        state.visited.insert(key.clone());
                         fetched = true;
                         let day: Day = serde_json::from_value(val)
                             .map_err(|_| format!("catalog_gc_day_invalid:{key}"))?;
@@ -342,11 +367,18 @@ pub fn step<R: Runtime>(
                             }
                         }
                     } else if let Some(key) = state.bundle_queue.pop() {
-                        if !state.visited.insert(key.clone()) {
+                        if state.visited.contains(&key) {
                             continue;
                         }
-                        let val =
-                            read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT)?;
+                        let val = match read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT) {
+                            Ok(val) => val,
+                            Err(err) if is_transient_fos_error(&err) => {
+                                state.bundle_queue.push(key);
+                                return Ok(false);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        state.visited.insert(key.clone());
                         fetched = true;
                         let coverage: catalog::bundles::Coverage = serde_json::from_value(val)
                             .map_err(|_| format!("catalog_gc_bundle_invalid:{key}"))?;
@@ -359,12 +391,19 @@ pub fn step<R: Runtime>(
                             }
                         }
                     } else if let Some(key) = state.block_queue.pop() {
-                        if !state.visited.insert(key.clone()) {
+                        if state.visited.contains(&key) {
                             continue;
                         }
                         // Pre-fix in-flight KV state queued bundle Coverage keys in block_queue.
-                        let val =
-                            read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT)?;
+                        let val = match read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT) {
+                            Ok(val) => val,
+                            Err(err) if is_transient_fos_error(&err) => {
+                                state.block_queue.push(key);
+                                return Ok(false);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        state.visited.insert(key.clone());
                         fetched = true;
                         if let Ok(block) = serde_json::from_value::<Block>(val.clone()) {
                             if let Some(prev) = block.previous {
@@ -390,10 +429,18 @@ pub fn step<R: Runtime>(
                             return Err(format!("catalog_gc_block_invalid:{key}"));
                         }
                     } else if let Some(key) = state.source_queue.pop() {
-                        if !state.visited.insert(key.clone()) {
+                        if state.visited.contains(&key) {
                             continue;
                         }
-                        let val = read_json_required(store, &key, super::source_index::LIMIT)?;
+                        let val = match read_json_required(store, &key, super::source_index::LIMIT) {
+                            Ok(val) => val,
+                            Err(err) if is_transient_fos_error(&err) => {
+                                state.source_queue.push(key);
+                                return Ok(false);
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        state.visited.insert(key);
                         fetched = true;
                         queue_source_keys(&mut state, &val, &source_prefix)?;
                     } else {
@@ -941,6 +988,17 @@ mod tests {
         ] {
             assert!(rt.objects.borrow().contains_key(kept), "expected {kept} kept");
         }
+    }
+
+    #[test]
+    fn transient_error_check_distinguishes_retryable_from_fatal() {
+        assert!(is_transient_fos_error("backend_deadline"));
+        assert!(is_transient_fos_error("backend_send_failed"));
+        assert!(is_transient_fos_error("fos_get_http_503"));
+        assert!(is_transient_fos_error("fos_get_http_429"));
+        assert!(!is_transient_fos_error("catalog_gc_missing:x"));
+        assert!(!is_transient_fos_error("catalog_gc_block_invalid:x"));
+        assert!(!is_transient_fos_error("catalog_gc_keep_limit"));
     }
 
     #[test]
