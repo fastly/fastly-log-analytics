@@ -41,9 +41,9 @@ impl std::fmt::Display for SourceIndexError {
 impl std::error::Error for SourceIndexError {}
 
 pub(crate) const LIMIT: usize = 512 * 1024;
-const INLINE_LEAF_MAX_BYTES: usize = 4_096;
-const INLINE_HOUR_MAX_BYTES: usize = 16_384;
-const INLINE_DAY_MAX_BYTES: usize = 20_480;
+const INLINE_LEAF_MAX_BYTES: usize = 8_192;
+const INLINE_HOUR_MAX_BYTES: usize = 32_768;
+const INLINE_DAY_MAX_BYTES: usize = 36_864;
 const PREPARING: &str = "ingest:source_index_preparing";
 const GROUPS_PER_STEP: usize = 24;
 const FIELD: &str = "raw_sources";
@@ -1504,7 +1504,7 @@ mod tests {
         // 4. Oversized minute leaf + sealed day/hour spill to FOS; covered caches immutable objects,
         // recovers from corrupt entries, and respects reset/budget guards.
         let rt_spill = TestRt::default();
-        let big_keys: Vec<String> = (0..80)
+        let big_keys: Vec<String> = (0..130)
             .map(|i| {
                 format!("raw/request/year=2027/month=01/day=15/hour=08/minute=00/obj-{i:03}.zst")
             })
