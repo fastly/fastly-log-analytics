@@ -102,6 +102,11 @@ export function getApiBase() {
 export const client = createClient<paths>({
   baseUrl: getApiBase(),
   fetch: async (req) => {
+    const reqPriority = (req as Request & { priority?: RequestPriority }).priority;
+    const sendFetch = () =>
+      reqPriority
+        ? globalThis.fetch(req, { priority: reqPriority } as RequestInit)
+        : globalThis.fetch(req);
     if (IS_CLOUD_MODE || isCloudMode()) {
       const { handleCloudAnalyticalRequest } = await getCloudAdapter();
       const intercepted = await handleCloudAnalyticalRequest(req);
@@ -112,7 +117,7 @@ export const client = createClient<paths>({
       const serviceId = req.headers.get("x-service-id");
       const response = await measureCloudQuery(
         `api.${url.pathname}`,
-        () => globalThis.fetch(req),
+        sendFetch,
         undefined,
         serviceId,
       );
@@ -133,7 +138,7 @@ export const client = createClient<paths>({
       }
       return response;
     }
-    return globalThis.fetch(req);
+    return sendFetch();
   },
 });
 
