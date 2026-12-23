@@ -389,7 +389,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
-  wholeBelowBytes: 256 * 1024,
+  wholeBelowBytes: 512 * 1024,
 });
 
 /** Narrower summary projection for /insights baseline (omits window-only oip and ip_win counters). */
@@ -438,7 +438,7 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
-  wholeBelowBytes: 256 * 1024,
+  wholeBelowBytes: 512 * 1024,
 });
 
 function sumTotalRequests(rollup: Rollup): number {

@@ -216,6 +216,14 @@ export async function assetsFromRollup(
     : strictFirstPass
       ? "assets-v3:strict-src"
       : "assets-v3";
+  let sawFirstPassPart = false;
+  let firstPassLackedSourceCoverage = false;
+  const acceptFirstPass = (part: RollupResult["rollup"]) => {
+    sawFirstPassPart = true;
+    const recipeOk = currentAssetRecipe(part);
+    if (recipeOk && !hasSourceCoverage(part)) firstPassLackedSourceCoverage = true;
+    return recipeOk;
+  };
   let result = await queryRollup(source, {
     fromMs,
     toMs,
@@ -223,13 +231,17 @@ export async function assetsFromRollup(
     spec: spec ?? undefined,
     residual: ASSETS_RESIDUAL,
     acceptPartId,
-    acceptPart: strictFirstPass ? acceptCapturedSource : currentAssetRecipe,
+    acceptPart: strictFirstPass ? acceptCapturedSource : acceptFirstPass,
     ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
   });
+  const hasFullSourceProof =
+    result?.rollup.present?.has(`ins_source/${COMPLETE_SOURCE_PROOF}`) === true ||
+    result?.rollup.present?.has(`ins_source/${BOUNDED_CAPTURE_PROOF}`) === true;
   if (
     !strictFirstPass &&
     result &&
-    !result.rollup.present?.has(`ins_source/${COMPLETE_SOURCE_PROOF}`) &&
+    !hasFullSourceProof &&
+    (!sawFirstPassPart || firstPassLackedSourceCoverage) &&
     ASSET_SOURCES.some((field) => result?.missingRanges?.has(`ins_source/${field}`) === true)
   ) {
     result = await queryRollup(source, {

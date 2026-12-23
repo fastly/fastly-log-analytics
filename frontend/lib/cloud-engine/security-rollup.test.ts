@@ -1404,4 +1404,55 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     expect(s.log.files).toContain(bridgeRawKey);
     expect(s.log.files).not.toContain(h10RawKey);
   });
+
+  it("excludes hour_bundle files from the unbundled 512 KiB projection cliff", async () => {
+    const prevLimits = { ...summaryProjectionLimits };
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 1024 * 1024, wholeAboveShare: 0.6 });
+    try {
+      const day0 = Date.UTC(2027, 0, 16, 0, 0, 0);
+      const summaryFiles: ManifestFile[] = [];
+      const buffers: Record<string, ArrayBuffer> = {};
+      for (let h = 0; h < 9; h++) {
+        const hStart = day0 + h * HOUR;
+        const hh = String(h).padStart(2, "0");
+        const key = `processed/summary_bundle/request/year=2027/month=01/day=16/hour_bundle=${hh}-c4-n1-h0000000000000001.parquet`;
+        const buf = summaryParquet([{
+          ts: hStart + 60_000, ip: `10.2.0.${h + 1}`, tls: `fp-h-${hh}`, cipher: "TLS_AES_128_GCM_SHA256",
+          hdr: 256, conn: 1, v6: false, ptype: "public", waf: null,
+        }]);
+        buffers[key] = buf;
+        summaryFiles.push({
+          key,
+          start: new Date(hStart).toISOString(),
+          end: new Date(hStart + HOUR).toISOString(),
+          size: 700 * 1024,
+          rows: 1,
+          kind: "hour",
+          sources: 4,
+        });
+      }
+      const base = fixtureSource([fixturePage([])], buffers, { json: [], files: [] }, [fixturePage(summaryFiles)]);
+      const rangeCalls: string[] = [];
+      const src = {
+        ...base,
+        cacheScope: "sec-hour-bundle-no-cliff",
+        fetchRange: async (file: ManifestFile, start: number, end: number) => {
+          rangeCalls.push(file.key);
+          return buffers[file.key].slice(start, end);
+        },
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      const res = await querySecurityRollup(src, {
+        fromMs: day0,
+        toMs: day0 + 9 * HOUR,
+        spec: securitySummarySpec(["tls_fingerprints"]),
+      });
+      expect(res).not.toBeNull();
+      expect(rangeCalls).toEqual([]);
+      expect(base.log.files).toHaveLength(9);
+    } finally {
+      Object.assign(summaryProjectionLimits, prevLimits);
+    }
+  });
 });

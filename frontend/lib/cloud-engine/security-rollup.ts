@@ -412,7 +412,8 @@ export async function decodeSecuritySummary(
   return out;
 }
 
-const DECODED_LIMIT = 256;
+const DECODED_LIMIT = 2048;
+const RAW_SUMMARY_LIMIT = 256;
 let securityRollupEpoch = 0;
 const activeSecurityRollupControllers = new Set<AbortController>();
 const decoded = new Map<string, SecuritySummary | null>();
@@ -595,9 +596,9 @@ export function getOrLaunchSharedWork<T>(
   return joinSharedWork(shared, signal);
 }
 
-function setLruEntry<T>(cache: Map<string, T>, key: string, value: T): void {
+function setLruEntry<T>(cache: Map<string, T>, key: string, value: T, limit = DECODED_LIMIT): void {
   cache.set(key, value);
-  while (cache.size > DECODED_LIMIT) cache.delete(cache.keys().next().value!);
+  while (cache.size > limit) cache.delete(cache.keys().next().value!);
 }
 
 function fetchSecurityManifestShared(
@@ -640,7 +641,7 @@ function fetchWholeSummaryBytes(
       .then(({ bytes }) => {
         sharedSignal.throwIfAborted();
         if (callEpoch !== securityRollupEpoch) throw abortError();
-        setLruEntry(rawSummaryFiles, rawKey, bytes);
+        setLruEntry(rawSummaryFiles, rawKey, bytes, RAW_SUMMARY_LIMIT);
         return bytes;
       }),
   );
@@ -703,6 +704,7 @@ export type SecurityRollup = {
 };
 
 const isDayBundle = (key: string) => key.includes("/day_bundle=");
+const isHourBundle = (key: string) => key.includes("/hour_bundle=") && !key.includes("/open_bundle=");
 
 /**
  * The v3 summaries that answer [fromMs, toMs) (see `planRollup`), decoded for
@@ -743,11 +745,11 @@ async function executeSecurityRollupQuery(
       const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
       if (!plan || plan.files.length === 0) return null;
       const unbundledCount = plan.files.filter(
-        (use) => !use.file.key.includes("/day_bundle="),
+        (use) => !isDayBundle(use.file.key) && !isHourBundle(use.file.key),
       ).length;
       const effectiveSpec =
         spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
-          ? { ...spec, wholeBelowBytes: 256 * 1024 }
+          ? { ...spec, wholeBelowBytes: 512 * 1024 }
           : spec;
       let parts: (SecuritySummary | null)[];
       let residualParts: { key: string; summary: SecuritySummary }[];

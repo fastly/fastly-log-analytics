@@ -834,7 +834,7 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
     quality: ["overall", "region", "asn"],
     transport: ["overall", "proto", "connection"],
   },
-  wholeBelowBytes: 64 * 1024,
+  wholeBelowBytes: 512 * 1024,
 });
 
 export const POP_HEALTH_SUMMARY_SPEC = defineSummarySpec({
@@ -854,7 +854,7 @@ export const POP_HEALTH_SUMMARY_SPEC = defineSummarySpec({
   fields: {
     dims: ["pop"],
   },
-  wholeBelowBytes: 64 * 1024,
+  wholeBelowBytes: 512 * 1024,
 });
 
 export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
@@ -873,7 +873,7 @@ export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
     dims: ["country"],
     shield_routes: ["route", "!complete_v2"],
   },
-  wholeBelowBytes: 64 * 1024,
+  wholeBelowBytes: 512 * 1024,
 });
 
 /** Worker-safe route counts and histograms, before any percentile or top-N selection. */
@@ -899,11 +899,13 @@ async function standaloneShielding(
   const unavailable = unavailableShielding(params);
   if (unavailable) return { available: true, shielding_analysis: unavailable };
   const epoch = rollupCacheEpoch();
-  const manifest = prefetched ?? await fetchManifestWithSummaries(
-    source.fetchJson, new Date(Math.floor(fromMs / 1000) * 1000).toISOString(),
-    new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
-  );
-  if (!manifest.raw.complete || !manifest.summaries.complete || prefetched?.summaryFirst) return null;
+  const manifest = prefetched && !prefetched.summaryFirst
+    ? prefetched
+    : await fetchManifestWithSummaries(
+        source.fetchJson, new Date(Math.floor(fromMs / 1000) * 1000).toISOString(),
+        new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
+      );
+  if (!manifest.raw.complete || !manifest.summaries.complete) return null;
   const read = async (plan: ReturnType<typeof planRollupParts>) => {
     const parts = await Promise.all(plan.summaries.map(async ({ file }) => {
       const part = await decodeCached(source, file, spec, signal, epoch).catch((error: unknown) => {
@@ -1067,12 +1069,13 @@ export async function networkFromRollup(
     if (sections.includes("transport") && transport === null) return null;
     let pops = sections.includes("pop_health") ? popHealthFromRollup(result) : null;
     if (sections.includes("pop_health") && pops === null) {
-      const popSpec = spec === undefined ? POP_HEALTH_SUMMARY_SPEC : (spec ?? undefined);
+      // Reuse Pass 1's spec (NETWORK_SUMMARY_SPEC is a strict superset of POP_HEALTH_SUMMARY_SPEC)
+      // so decoded summary rollups and projections stay warm instead of re-fetching under a second spec id.
       const popsResult = await queryRollup(source, {
         fromMs,
         toMs,
         signal,
-        spec: popSpec,
+        spec: effectiveSpec ?? undefined,
         residual: POP_HEALTH_RESIDUAL,
         ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
         acceptPart: (part: RollupResult["rollup"]) => allCacheOutcomesKnown(part.dims.get("pop")?.values()),

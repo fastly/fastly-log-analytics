@@ -1661,7 +1661,8 @@ export type RollupResidual = {
   };
 };
 
-const DECODED_LIMIT = 1024;
+const DECODED_LIMIT = 4096;
+const IDLE_WRITE_LIMIT = 8192;
 const MERGED_LIMIT = 32;
 const RESIDUAL_READ_CONCURRENCY = 4;
 let rollupEpoch = 0;
@@ -1686,8 +1687,14 @@ let idleWriteTimer: ReturnType<typeof setTimeout> | null = null;
  * as long as decoding it and only helps a later visit, so it must not hold up this one's answer.
  */
 export function writeWhenIdle(write: () => Promise<void>): void {
-  idleWrites.push(write);
-  if (idleWrites.length > DECODED_LIMIT) idleWrites.shift();
+  const epoch = rollupEpoch;
+  const run = () => (epoch === rollupEpoch ? write() : Promise.resolve());
+  idleWrites.push(run);
+  if (idleWrites.length > IDLE_WRITE_LIMIT) {
+    // Flush overflow instead of silently dropping derived cache writes on large warm sweeps.
+    const overflow = idleWrites.shift()!;
+    void overflow().catch(() => {});
+  }
   idleWriteTimer ??= setTimeout(drainIdleWrites, IDLE_WRITE_DELAY_MS);
 }
 
@@ -2696,11 +2703,11 @@ async function runRollup(
       return merged;
     }
     const unbundledCount = plan.files.filter(
-      (use) => !use.file.key.includes("/day_bundle="),
+      (use) => !isDayBundle(use.file) && !isHourBundle(use.file),
     ).length;
     const effectiveSpec =
       spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
-        ? { ...spec, wholeBelowBytes: 256 * 1024 }
+        ? { ...spec, wholeBelowBytes: 512 * 1024 }
         : spec;
     const sharedController = new AbortController();
     activeRollupControllers.add(sharedController);
