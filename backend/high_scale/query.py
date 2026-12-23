@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import gzip
 import inspect
 import io
 import json
@@ -11,6 +10,7 @@ import math
 import os
 import re
 import time
+import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -192,16 +192,50 @@ def _read_bounded_stream(stream: Any, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+def _decompress_gzip_bounded(payload: bytes, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    offset = 0
+    payload_len = len(payload)
+    view: memoryview | None = None
+    try:
+        while offset < payload_len:
+            if payload[offset : offset + 2] != b"\x1f\x8b":
+                if not payload[offset:].strip(b"\x00"):
+                    break
+                raise ValueError("source gzip payload is invalid")
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            if offset == 0:
+                data: bytes | memoryview = payload
+            else:
+                if view is None:
+                    view = memoryview(payload)
+                data = view[offset:]
+            while data:
+                remaining = max_bytes - total
+                chunk = decomp.decompress(data, max_length=remaining + 1)
+                if chunk:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("Decompressed payload exceeds maximum allowed size")
+                    chunks.append(chunk)
+                if decomp.eof:
+                    break
+                data = decomp.unconsumed_tail
+            if not decomp.eof:
+                raise ValueError("source gzip payload is invalid")
+            offset = payload_len - len(decomp.unused_data)
+    except zlib.error as exc:
+        raise ValueError("source gzip payload is invalid") from exc
+    return b"".join(chunks)
+
+
 def _decode_payload(payload: bytes, *, max_decompressed_bytes: int | None = None) -> bytes:
     limit = MAX_DECOMPRESSED_OBJECT_BYTES if max_decompressed_bytes is None else max_decompressed_bytes
     if limit <= 0:
         raise ValueError("max_decompressed_bytes must be positive")
     if payload[:2] == b"\x1f\x8b":
-        try:
-            with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as reader:
-                return _read_bounded_stream(reader, limit)
-        except (OSError, EOFError) as exc:
-            raise ValueError("source gzip payload is invalid") from exc
+        return _decompress_gzip_bounded(payload, limit)
     if payload[:4] == b"\x28\xb5\x2f\xfd":
         try:
             with zstd.ZstdDecompressor().stream_reader(io.BytesIO(payload)) as reader:

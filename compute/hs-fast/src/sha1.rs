@@ -1,23 +1,32 @@
 //! Minimal RFC 6234 SHA-1 and RFC 4122 UUID v5 for high-scale event IDs.
 
-pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
+struct Sha1 {
+    state: [u32; 5],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
 
-    let bit_len = (data.len() as u64) * 8;
-    let mut buf = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    buf.extend_from_slice(data);
-    buf.push(0x80);
-    while (buf.len() % 64) != 56 {
-        buf.push(0);
+impl Sha1 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
     }
-    buf.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 80];
-    for chunk in buf.chunks_exact(64) {
+    #[inline]
+    fn compress_block(state: &mut [u32; 5], chunk: &[u8; 64]) {
+        let mut w = [0u32; 80];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             *word = u32::from_be_bytes([
                 chunk[i * 4],
@@ -30,7 +39,8 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
 
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        let (mut a, mut b, mut c, mut d, mut e) =
+            (state[0], state[1], state[2], state[3], state[4]);
         for (i, &wi) in w.iter().enumerate() {
             let (f, k) = match i {
                 0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
@@ -50,30 +60,79 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
             b = a;
             a = temp;
         }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
     }
 
-    let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
-    out
+    #[inline]
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.block_len > 0 {
+            let need = 64 - self.block_len;
+            if data.len() < need {
+                self.block[self.block_len..self.block_len + data.len()].copy_from_slice(data);
+                self.block_len += data.len();
+                return;
+            }
+            self.block[self.block_len..64].copy_from_slice(&data[..need]);
+            Self::compress_block(&mut self.state, &self.block);
+            self.block_len = 0;
+            data = &data[need..];
+        }
+        while data.len() >= 64 {
+            let chunk: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress_block(&mut self.state, chunk);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    #[inline]
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len * 8;
+        self.block[self.block_len] = 0x80;
+        self.block_len += 1;
+        if self.block_len > 56 {
+            self.block[self.block_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.block);
+            self.block_len = 0;
+        }
+        self.block[self.block_len..56].fill(0);
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.block);
+
+        let mut out = [0u8; 20];
+        out[0..4].copy_from_slice(&self.state[0].to_be_bytes());
+        out[4..8].copy_from_slice(&self.state[1].to_be_bytes());
+        out[8..12].copy_from_slice(&self.state[2].to_be_bytes());
+        out[12..16].copy_from_slice(&self.state[3].to_be_bytes());
+        out[16..20].copy_from_slice(&self.state[4].to_be_bytes());
+        out
+    }
+}
+
+#[cfg(test)]
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h = Sha1::new();
+    h.update(data);
+    h.finalize()
 }
 
 /// Computes RFC 4122 UUID v5 encoded directly in ClickHouse RowBinary byte order
 /// (two little-endian 64-bit halves).
+#[inline]
 pub fn uuid5_rowbinary(namespace: &[u8; 16], prefix: &[u8], value: &[u8]) -> [u8; 16] {
-    let mut input = Vec::with_capacity(16 + prefix.len() + value.len());
-    input.extend_from_slice(namespace);
-    input.extend_from_slice(prefix);
-    input.extend_from_slice(value);
-    let digest = sha1(&input);
+    let mut h = Sha1::new();
+    h.update(namespace);
+    h.update(prefix);
+    h.update(value);
+    let digest = h.finalize();
     let mut b = [0u8; 16];
     b.copy_from_slice(&digest[..16]);
     b[6] = (b[6] & 0x0F) | 0x50;

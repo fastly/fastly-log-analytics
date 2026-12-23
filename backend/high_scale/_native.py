@@ -20,6 +20,8 @@ from backend.high_scale.capture import (
     _BITS,
     _INSIGHT_BITS,
     _PRESENCE_BITS,
+    _RAW_RETRANS_VAL,
+    _WIRE_COUNTERS,
     PROXY_TYPE_OBSERVED,
     WAF_RULE_FIELDS,
     _retrans_counter,
@@ -46,6 +48,21 @@ _CORE_FACT_KEYS = (
     "service_id",
     "domain",
     "raw_json",
+    "ngwaf_bot_verification_state",
+)
+# Core keys that are also absent from capture/insight/WAF masks, safe to strip before sending to Rust.
+_DROP_SAFE_CORE_KEYS = (
+    "raw_json",
+    "cmcd",
+    "event_id",
+    "timestamp",
+    "ingest_timestamp",
+    "source_object_key",
+    "source_object_version",
+    "line_ordinal",
+    "transform_version",
+    "service_id",
+    "domain",
     "ngwaf_bot_verification_state",
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -150,6 +167,20 @@ def _ts_dt_to_ms(dt: datetime) -> int:
     return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
 
 
+def _verify_retrans_against_raw(raw_json: str, counter: int) -> bool:
+    if raw_json.count("retrans") == 1:
+        idx = raw_json.find('"retrans"')
+        if idx > 0 and raw_json[idx - 1] != "\\" and (match := _RAW_RETRANS_VAL.match(raw_json, idx + 9)):
+            val = int(match[1])
+            if val < 2**63 and val == counter:
+                return True
+    try:
+        source = _WIRE_COUNTERS.decode(raw_json)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(source, dict) and _retrans_counter(source) == counter
+
+
 def encode_request_facts_rb_zstd(
     service_id: str,
     batch_uuid: str,
@@ -163,7 +194,7 @@ def encode_request_facts_rb_zstd(
     lib = _load_library()
     if lib is None or not rows:
         return None
-    raw_lines: list[bytes] = []
+    drop_keys = _DROP_SAFE_CORE_KEYS
     meta: list[Any] = []
     min_dt: datetime | None = None
     max_dt: datetime | None = None
@@ -243,10 +274,10 @@ def encode_request_facts_rb_zstd(
                     return None
                 cmcd_pairs.append((k, v))
         counter = _retrans_counter(row)
-        has_retrans = counter is not None
-        retrans_str = str(counter) if has_retrans else None
-        extra_overrides = {k: v for k, v in row.items() if k != "raw_json" and k != "cmcd"}
-        raw_lines.append(raw_json.encode("utf-8"))
+        retrans_verified = counter is not None and _verify_retrans_against_raw(raw_json, counter)
+        payload_row = row.copy()
+        for dk in drop_keys:
+            payload_row.pop(dk, None)
         meta.append(
             [
                 event_id,
@@ -259,10 +290,10 @@ def encode_request_facts_rb_zstd(
                 country,
                 client_ip,
                 url,
-                extra_overrides,
+                payload_row,
                 cmcd_pairs,
-                has_retrans,
-                retrans_str,
+                retrans_verified,
+                None,
             ]
         )
 
@@ -279,7 +310,6 @@ def encode_request_facts_rb_zstd(
             "batch_uuid_hex": uuid.UUID(batch_uuid).hex,
         }
     )
-    raw_blob = b"\n".join(raw_lines)
     try:
         meta_bytes = _fast_to_json(meta)
     except (TypeError, ValueError):
@@ -290,8 +320,8 @@ def encode_request_facts_rb_zstd(
     rc = lib.hs_fast_encode_request_facts_rb_zstd(
         cfg_bytes,
         len(cfg_bytes),
-        raw_blob,
-        len(raw_blob),
+        b"",
+        0,
         meta_bytes,
         len(meta_bytes),
         ctypes.byref(out_ptr),

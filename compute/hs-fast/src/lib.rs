@@ -2,7 +2,7 @@
 
 mod sha1;
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -182,6 +182,204 @@ fn verify_retrans_raw(raw_line: &str, obj: &Map<String, Value>, expected: i64) -
     }
 }
 
+const NO_PROMOTED: u32 = u32::MAX;
+const FLAG_CORE: u8 = 1 << 0;
+const FLAG_WAF: u8 = 1 << 1;
+const FLAG_IGNORE_NESTED: u8 = 1 << 2;
+const FLAG_IS_PTYPE: u8 = 1 << 3;
+const FLAG_IS_CLIENT_IP: u8 = 1 << 4;
+const FLAG_IS_CONTENT_ENCODING: u8 = 1 << 5;
+
+#[derive(Clone, Copy)]
+struct KeyMeta {
+    presence_bit: u32,
+    insight_bit: u32,
+    promoted_idx: u32,
+    waf_idx: u8,
+    flags: u8,
+}
+
+impl Default for KeyMeta {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            presence_bit: 0,
+            insight_bit: 0,
+            promoted_idx: NO_PROMOTED,
+            waf_idx: 0,
+            flags: 0,
+        }
+    }
+}
+
+#[inline]
+fn is_cmcd_key(k: &str) -> bool {
+    let b = k.as_bytes();
+    b.len() >= 5 && b[..4].eq_ignore_ascii_case(b"cmcd") && matches!(b[4], b'_' | b'.' | b'-')
+}
+
+fn build_key_meta_table(cfg: &Config) -> AHashMap<&str, KeyMeta> {
+    let mut table: AHashMap<&str, KeyMeta> = AHashMap::with_capacity(
+        cfg.promoted_keys.len() + cfg.presence_bits.len() + cfg.insight_bits.len() + cfg.core_keys.len() + 8,
+    );
+    for (i, k) in cfg.promoted_keys.iter().enumerate() {
+        table.entry(k.as_str()).or_default().promoted_idx = i as u32;
+    }
+    for (k, bit) in &cfg.presence_bits {
+        table.entry(k.as_str()).or_default().presence_bit |= *bit;
+    }
+    for (k, bit) in &cfg.insight_bits {
+        table.entry(k.as_str()).or_default().insight_bit |= *bit;
+    }
+    for k in &cfg.core_keys {
+        table.entry(k.as_str()).or_default().flags |= FLAG_CORE;
+    }
+    for (idx, (k, _)) in cfg.waf_rule_fields.iter().enumerate() {
+        let entry = table.entry(k.as_str()).or_default();
+        entry.flags |= FLAG_WAF;
+        entry.waf_idx = idx as u8;
+    }
+    for ignored in [
+        "_fla_capture_v1",
+        "_fla_encoding_captured_v1",
+        "_fla_insight_capture_v1",
+    ] {
+        table.entry(ignored).or_default().flags |= FLAG_IGNORE_NESTED;
+    }
+    table.entry("p_type").or_default().flags |= FLAG_IS_PTYPE;
+    table.entry("client_ip").or_default().flags |= FLAG_IS_CLIENT_IP;
+    table.entry("content_encoding").or_default().flags |= FLAG_IS_CONTENT_ENCODING;
+    table
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_request_row<'a>(
+    rb: &mut Vec<u8>,
+    cfg: &Config,
+    batch_uuid_rb: &[u8; 16],
+    event_ns: &[u8; 16],
+    meta: &RowMeta,
+    mask: u32,
+    insight_mask: u32,
+    promoted_vals: &mut [Option<Cow<'a, str>>],
+    unknown_map: &mut AHashMap<&'a str, Cow<'a, str>>,
+    keys_buf: &mut Vec<&'a str>,
+    insight_slots: &[(&str, Option<usize>, u32)],
+    enc_idx: Option<usize>,
+    ce_idx: Option<usize>,
+    enc_captured_idx: Option<usize>,
+    insight_captured_idx: Option<usize>,
+    ptype_idx: Option<usize>,
+) {
+    let need_alias = match enc_idx {
+        Some(i) => promoted_vals[i].as_ref().is_none_or(|s| s.is_empty()),
+        None => unknown_map
+            .get("resp_header_content_encoding")
+            .is_none_or(|s| s.is_empty()),
+    };
+    if need_alias {
+        let alias = match ce_idx {
+            Some(i) => promoted_vals[i].clone(),
+            None => unknown_map.get("content_encoding").cloned(),
+        };
+        if let Some(a) = alias {
+            if !a.is_empty() {
+                if let Some(i) = enc_idx {
+                    promoted_vals[i] = Some(a);
+                } else {
+                    unknown_map.insert("resp_header_content_encoding", a);
+                }
+            }
+        }
+    }
+    if (mask & cfg.encoding_bit) != 0 {
+        if let Some(i) = enc_captured_idx {
+            promoted_vals[i] = Some(Cow::Borrowed("1"));
+        } else {
+            unknown_map.insert("_fla_encoding_captured_v1", Cow::Borrowed("1"));
+        }
+    }
+    if insight_mask != 0 {
+        let mut present_insight: u32 = 0;
+        for &(name, slot_idx, bit) in insight_slots {
+            let present = match slot_idx {
+                Some(i) => promoted_vals[i].is_some(),
+                None => unknown_map.contains_key(name),
+            };
+            if present {
+                present_insight |= bit;
+            }
+        }
+        let has_ptype = match ptype_idx {
+            Some(i) => promoted_vals[i].is_some(),
+            None => unknown_map.contains_key("p_type"),
+        };
+        if has_ptype {
+            present_insight |= cfg.proxy_type_bit;
+        }
+        let stored = insight_mask & present_insight;
+        if stored != 0 {
+            let s = Cow::Owned(stored.to_string());
+            if let Some(i) = insight_captured_idx {
+                promoted_vals[i] = Some(s);
+            } else {
+                unknown_map.insert("_fla_insight_capture_v1", s);
+            }
+        }
+    }
+
+    write_str(rb, &cfg.service_id);
+    let event_uuid = sha1::uuid5_rowbinary(event_ns, b"event_id:", meta.0.as_bytes());
+    rb.extend_from_slice(&event_uuid);
+    rb.extend_from_slice(&meta.1.to_le_bytes());
+    rb.extend_from_slice(&meta.2.to_le_bytes());
+    write_str(rb, &meta.3);
+    write_str(rb, &meta.4);
+    rb.extend_from_slice(&meta.5.to_le_bytes());
+    write_str(rb, &meta.6);
+    rb.extend_from_slice(batch_uuid_rb);
+    rb.push(2u8); // publication_state = 'visible'
+    rb.extend_from_slice(&mask.to_le_bytes());
+    write_str(rb, &meta.7);
+    write_str(rb, &meta.8);
+    write_str(rb, &meta.9);
+
+    write_varuint(rb, unknown_map.len());
+    if unknown_map.len() > 1 {
+        keys_buf.clear();
+        keys_buf.extend(unknown_map.keys().copied());
+        keys_buf.sort_unstable();
+        for &k in keys_buf.iter() {
+            write_str(rb, k);
+            write_str(rb, unknown_map[k].as_ref());
+        }
+    } else {
+        for (&k, v) in unknown_map.iter() {
+            write_str(rb, k);
+            write_str(rb, v.as_ref());
+        }
+    }
+
+    if let Some(ref cmcd) = meta.11 {
+        write_varuint(rb, cmcd.len());
+        for (k, v) in cmcd {
+            write_str(rb, k);
+            write_str(rb, v);
+        }
+    } else {
+        rb.push(0u8);
+    }
+
+    for slot in promoted_vals.iter() {
+        if let Some(s) = slot {
+            write_str(rb, s.as_ref());
+        } else {
+            rb.push(0u8);
+        }
+    }
+}
+
 fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     let cfg: Config = serde_json::from_slice(cfg_bytes).map_err(|_| "bad_config")?;
     let metas: Vec<RowMeta> = serde_json::from_slice(meta_bytes).map_err(|_| "bad_meta")?;
@@ -189,300 +387,346 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
     let batch_uuid_rb = sha1::uuid_bytes_to_rowbinary(&batch_uuid_raw);
     let event_ns = sha1::hex_to_16(&cfg.event_ns_hex).ok_or("bad_event_ns")?;
 
-    let promoted_idx: AHashMap<&str, usize> = cfg
-        .promoted_keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (k.as_str(), i))
-        .collect();
-    let core_set: AHashSet<&str> = cfg.core_keys.iter().map(String::as_str).collect();
-    let waf_set: AHashSet<&str> = cfg.waf_rule_fields.iter().map(|(k, _)| k.as_str()).collect();
-    let insight_bit_map: AHashMap<&str, u32> = cfg
+    let key_meta = build_key_meta_table(&cfg);
+    let lookup_promoted = |k: &str| -> Option<usize> {
+        let idx = key_meta.get(k)?.promoted_idx;
+        (idx != NO_PROMOTED).then_some(idx as usize)
+    };
+    let enc_idx = lookup_promoted("resp_header_content_encoding");
+    let ce_idx = lookup_promoted("content_encoding");
+    let enc_captured_idx = lookup_promoted("_fla_encoding_captured_v1");
+    let insight_captured_idx = lookup_promoted("_fla_insight_capture_v1");
+    let ptype_idx = lookup_promoted("p_type");
+    let insight_slots: Vec<(&str, Option<usize>, u32)> = cfg
         .insight_bits
         .iter()
-        .map(|(k, b)| (k.as_str(), *b))
+        .map(|(name, bit)| (name.as_str(), lookup_promoted(name.as_str()), *bit))
         .collect();
-
     let n_promoted = cfg.promoted_keys.len();
-    let mut rb = Vec::with_capacity(metas.len() * 512);
-    let mut lines_iter = raw_lines.split(|&b| b == b'\n');
+
+    let mut rb = Vec::with_capacity(metas.len() * 640);
     let mut compressor = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
     let mut zstd_out = Vec::with_capacity(metas.len() * 64 + 1024);
 
-    for meta in &metas {
-        let raw_line_bytes = lines_iter.next().ok_or("line_count_mismatch")?;
-        let raw_line = std::str::from_utf8(raw_line_bytes).map_err(|_| "bad_utf8")?;
-        let parsed: Value = serde_json::from_slice(raw_line_bytes).map_err(|_| "bad_json")?;
-        let raw_obj = parsed.as_object().ok_or("row_not_object")?;
-
-        if meta.0.is_empty() {
-            return Err("empty_event_id");
-        }
-
-        let extra_obj = meta.10.as_ref();
-        // Match Python's row.get("custom_fields"): extra overrides nested custom_fields if present.
-        let cf_top = extra_obj
-            .and_then(|eo| eo.get("custom_fields"))
-            .or_else(|| raw_obj.get("custom_fields"));
-        let nested_obj = match cf_top {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(m)) => Some(m),
-            _ => return Err("bad_custom_fields"),
-        };
-
-        // Compute capture_masks matching backend/high_scale/capture.py exactly.
-        let mut mask: u32 = 0;
-        let has_key = |k: &str| -> bool {
-            if let Some(eo) = extra_obj {
-                if eo.contains_key(k) {
-                    return true;
-                }
-            }
-            if raw_obj.contains_key(k) {
-                return true;
-            }
-            if let Some(no) = nested_obj {
-                if no.contains_key(k) {
-                    return true;
-                }
-            }
-            false
-        };
-        for (name, bit) in &cfg.presence_bits {
-            if has_key(name) {
-                mask |= *bit;
-            }
-        }
-        let mut insight_mask: u32 = 0;
-        for (name, bit) in &cfg.insight_bits {
-            if has_key(name) {
-                insight_mask |= *bit;
-            }
-        }
-        let p_type_val = match extra_obj.and_then(|eo| eo.get("p_type")) {
-            Some(v) => Some(v),
-            None => match raw_obj.get("p_type") {
-                Some(v) => Some(v),
-                None => nested_obj.and_then(|no| no.get("p_type")),
-            },
-        };
-        if matches!(p_type_val, Some(Value::String(_))) {
-            insight_mask |= cfg.proxy_type_bit;
-        }
-        if insight_mask != 0 {
-            mask |= cfg.map_verified_bit;
-        }
-        for (name, bit) in &cfg.waf_rule_fields {
-            let v = match extra_obj.and_then(|eo| eo.get(name)) {
-                Some(v) => Some(v),
-                None => match raw_obj.get(name) {
-                    Some(v) => Some(v),
-                    None => nested_obj.and_then(|no| no.get(name)),
-                },
-            };
-            if let Some(val) = v {
-                if !val.is_null() {
-                    mask |= *bit;
-                }
-            }
-        }
-        if extra_obj.is_some_and(|eo| eo.contains_key("client_ip"))
-            || raw_obj.contains_key("client_ip")
-        {
-            mask |= cfg.ip_bit;
-        }
-        if has_key("content_encoding") {
-            mask |= cfg.encoding_bit;
-        }
-        if meta.12 {
-            if let Some(ref rs) = meta.13 {
-                if let Some(expected) = parse_retrans_counter_str(rs) {
-                    if verify_retrans_raw(raw_line, raw_obj, expected) {
-                        mask |= cfg.retrans_bit;
-                    }
-                }
-            }
-        }
-
-        // Borrow keys/values with Cow to avoid per-field heap cloning.
+    if raw_lines.is_empty() {
+        // Single-parse fast path: Python verified `retrans` and sent the row once in meta.10.
         let mut promoted_vals: Vec<Option<Cow<'_, str>>> = vec![None; n_promoted];
-        let mut unknown_map: AHashMap<&str, Cow<'_, str>> = AHashMap::new();
-        macro_rules! put_field {
-            ($k:expr, $v:expr) => {
-                if let Some(&idx) = promoted_idx.get($k) {
-                    promoted_vals[idx] = Some($v);
-                } else {
-                    unknown_map.insert($k, $v);
-                }
-            };
-        }
-        if let Some(no) = nested_obj {
-            for (k, v) in no {
-                let ks = k.as_str();
-                if ks == "_fla_capture_v1"
-                    || ks == "_fla_encoding_captured_v1"
-                    || ks == "_fla_insight_capture_v1"
-                {
-                    continue;
-                }
-                match value_to_py_str(v)? {
-                    None => {
-                        if !waf_set.contains(ks) {
-                            put_field!(ks, Cow::Borrowed(""));
-                        }
-                    }
-                    Some(s) => {
-                        put_field!(ks, s);
-                    }
-                }
+        let mut unknown_map: AHashMap<&str, Cow<'_, str>> = AHashMap::with_capacity(16);
+        let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
+        for meta in &metas {
+            if meta.0.is_empty() {
+                return Err("empty_event_id");
             }
-        }
-        macro_rules! apply_top {
-            ($map:expr) => {
-                for (k, v) in $map {
+            let row_obj = meta.10.as_ref().ok_or("missing_row")?;
+            let nested_obj = match row_obj.get("custom_fields") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(m)) => Some(m),
+                _ => return Err("bad_custom_fields"),
+            };
+
+            promoted_vals.fill(None);
+            unknown_map.clear();
+            let mut mask: u32 = 0;
+            let mut insight_mask: u32 = 0;
+            let mut nested_ptype_str = false;
+            let mut top_has_ptype = false;
+            let mut top_ptype_str = false;
+            let mut waf_nested_nonnull: u32 = 0;
+            let mut waf_top_seen: u32 = 0;
+            let mut waf_top_nonnull: u32 = 0;
+
+            if let Some(no) = nested_obj {
+                for (k, v) in no {
                     let ks = k.as_str();
-                    if core_set.contains(ks) || ks.starts_with('_') {
+                    let km = key_meta.get(ks).copied().unwrap_or_default();
+                    mask |= km.presence_bit;
+                    insight_mask |= km.insight_bit;
+                    if km.flags & FLAG_IS_PTYPE != 0 && matches!(v, Value::String(_)) {
+                        nested_ptype_str = true;
+                    }
+                    if km.flags & FLAG_WAF != 0 && !v.is_null() {
+                        waf_nested_nonnull |= 1u32 << km.waf_idx;
+                    }
+                    if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
+                        mask |= cfg.encoding_bit;
+                    }
+                    if km.flags & FLAG_IGNORE_NESTED != 0 {
                         continue;
                     }
                     match value_to_py_str(v)? {
                         None => {
-                            if !waf_set.contains(ks) {
-                                if let Some(&ib) = insight_bit_map.get(ks) {
-                                    if (insight_mask & ib) != 0 {
-                                        put_field!(ks, Cow::Borrowed(""));
-                                    }
+                            if km.flags & FLAG_WAF == 0 {
+                                if km.promoted_idx != NO_PROMOTED {
+                                    promoted_vals[km.promoted_idx as usize] = Some(Cow::Borrowed(""));
+                                } else if !is_cmcd_key(ks) {
+                                    unknown_map.insert(ks, Cow::Borrowed(""));
                                 }
                             }
                         }
                         Some(s) => {
-                            put_field!(ks, s);
+                            if km.promoted_idx != NO_PROMOTED {
+                                promoted_vals[km.promoted_idx as usize] = Some(s);
+                            } else if !is_cmcd_key(ks) {
+                                unknown_map.insert(ks, s);
+                            }
                         }
                     }
                 }
-            };
-        }
-        apply_top!(raw_obj);
-        if let Some(eo) = extra_obj {
-            apply_top!(eo);
-        }
+            }
 
-        let enc_idx = promoted_idx.get("resp_header_content_encoding").copied();
-        let ce_idx = promoted_idx.get("content_encoding").copied();
-        let need_alias = match enc_idx {
-            Some(i) => promoted_vals[i].as_ref().is_none_or(|s| s.is_empty()),
-            None => unknown_map
-                .get("resp_header_content_encoding")
-                .is_none_or(|s| s.is_empty()),
-        };
-        if need_alias {
-            let alias = match ce_idx {
-                Some(i) => promoted_vals[i].clone(),
-                None => unknown_map.get("content_encoding").cloned(),
-            };
-            if let Some(a) = alias {
-                if !a.is_empty() {
-                    if let Some(i) = enc_idx {
-                        promoted_vals[i] = Some(a);
-                    } else {
-                        unknown_map.insert("resp_header_content_encoding", a);
+            for (k, v) in row_obj {
+                let ks = k.as_str();
+                let km = key_meta.get(ks).copied().unwrap_or_default();
+                mask |= km.presence_bit;
+                insight_mask |= km.insight_bit;
+                if km.flags & FLAG_IS_PTYPE != 0 {
+                    top_has_ptype = true;
+                    top_ptype_str = matches!(v, Value::String(_));
+                }
+                if km.flags & FLAG_WAF != 0 {
+                    let wf = 1u32 << km.waf_idx;
+                    waf_top_seen |= wf;
+                    if !v.is_null() {
+                        waf_top_nonnull |= wf;
+                    }
+                }
+                if km.flags & FLAG_IS_CLIENT_IP != 0 {
+                    mask |= cfg.ip_bit;
+                }
+                if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
+                    mask |= cfg.encoding_bit;
+                }
+                if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
+                    continue;
+                }
+                match value_to_py_str(v)? {
+                    None => {
+                        if km.flags & FLAG_WAF == 0 && km.insight_bit != 0 {
+                            if km.promoted_idx != NO_PROMOTED {
+                                promoted_vals[km.promoted_idx as usize] = Some(Cow::Borrowed(""));
+                            } else if !is_cmcd_key(ks) {
+                                unknown_map.insert(ks, Cow::Borrowed(""));
+                            }
+                        }
+                    }
+                    Some(s) => {
+                        if km.promoted_idx != NO_PROMOTED {
+                            promoted_vals[km.promoted_idx as usize] = Some(s);
+                        } else if !is_cmcd_key(ks) {
+                            unknown_map.insert(ks, s);
+                        }
                     }
                 }
             }
-        }
-        if (mask & cfg.encoding_bit) != 0 {
-            if let Some(&i) = promoted_idx.get("_fla_encoding_captured_v1") {
-                promoted_vals[i] = Some(Cow::Borrowed("1"));
-            } else {
-                unknown_map.insert("_fla_encoding_captured_v1", Cow::Borrowed("1"));
+
+            if if top_has_ptype { top_ptype_str } else { nested_ptype_str } {
+                insight_mask |= cfg.proxy_type_bit;
             }
-        }
-        if insight_mask != 0 {
-            let mut present_insight: u32 = 0;
-            for (name, bit) in &cfg.insight_bits {
-                let present = match promoted_idx.get(name.as_str()) {
-                    Some(&i) => promoted_vals[i].is_some(),
-                    None => unknown_map.contains_key(name.as_str()),
-                };
-                if present {
-                    present_insight |= *bit;
-                }
+            if insight_mask != 0 {
+                mask |= cfg.map_verified_bit;
             }
-            let has_ptype = match promoted_idx.get("p_type") {
-                Some(&i) => promoted_vals[i].is_some(),
-                None => unknown_map.contains_key("p_type"),
-            };
-            if has_ptype {
-                present_insight |= cfg.proxy_type_bit;
-            }
-            let stored = insight_mask & present_insight;
-            if stored != 0 {
-                let s = Cow::Owned(stored.to_string());
-                if let Some(&i) = promoted_idx.get("_fla_insight_capture_v1") {
-                    promoted_vals[i] = Some(s);
+            for (idx, &(_, bit)) in cfg.waf_rule_fields.iter().enumerate() {
+                let wf = 1u32 << idx;
+                let nonnull = if (waf_top_seen & wf) != 0 {
+                    (waf_top_nonnull & wf) != 0
                 } else {
-                    unknown_map.insert("_fla_insight_capture_v1", s);
+                    (waf_nested_nonnull & wf) != 0
+                };
+                if nonnull {
+                    mask |= bit;
                 }
             }
+            if meta.12 {
+                mask |= cfg.retrans_bit;
+            }
+
+            write_request_row(
+                &mut rb,
+                &cfg,
+                &batch_uuid_rb,
+                &event_ns,
+                meta,
+                mask,
+                insight_mask,
+                &mut promoted_vals,
+                &mut unknown_map,
+                &mut keys_buf,
+                &insight_slots,
+                enc_idx,
+                ce_idx,
+                enc_captured_idx,
+                insight_captured_idx,
+                ptype_idx,
+            );
         }
+    } else {
+        // Legacy path when raw JSON lines are supplied directly alongside optional extra_overrides.
+        let mut lines_iter = raw_lines.split(|&b| b == b'\n');
+        for meta in &metas {
+            let raw_line_bytes = lines_iter.next().ok_or("line_count_mismatch")?;
+            let raw_line = std::str::from_utf8(raw_line_bytes).map_err(|_| "bad_utf8")?;
+            let parsed: Value = serde_json::from_slice(raw_line_bytes).map_err(|_| "bad_json")?;
+            let raw_obj = parsed.as_object().ok_or("row_not_object")?;
+            let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
 
-        // Write ClickHouse RowBinary row (exact column order of request_facts + PROMOTED_CF_COLUMNS).
-        write_str(&mut rb, &cfg.service_id);
-        let event_uuid = sha1::uuid5_rowbinary(&event_ns, b"event_id:", meta.0.as_bytes());
-        rb.extend_from_slice(&event_uuid);
-        rb.extend_from_slice(&meta.1.to_le_bytes());
-        rb.extend_from_slice(&meta.2.to_le_bytes());
-        write_str(&mut rb, &meta.3);
-        write_str(&mut rb, &meta.4);
-        rb.extend_from_slice(&meta.5.to_le_bytes());
-        write_str(&mut rb, &meta.6);
-        rb.extend_from_slice(&batch_uuid_rb);
-        rb.push(2u8); // publication_state = 'visible'
-        rb.extend_from_slice(&mask.to_le_bytes());
-        write_str(&mut rb, &meta.7);
-        write_str(&mut rb, &meta.8);
-        write_str(&mut rb, &meta.9);
+            if meta.0.is_empty() {
+                return Err("empty_event_id");
+            }
 
-        // custom_fields Map(String, String) — drop redundant cmcd_* copies (stored in dedicated `cmcd` Map)
-        unknown_map.retain(|k, _| {
-            let b = k.as_bytes();
-            !(b.len() >= 5
-                && b[..4].eq_ignore_ascii_case(b"cmcd")
-                && matches!(b[4], b'_' | b'.' | b'-'))
-        });
-        write_varuint(&mut rb, unknown_map.len());
-        if unknown_map.len() > 1 {
-            let mut pairs: Vec<(&str, &str)> =
-                unknown_map.iter().map(|(&k, v)| (k, v.as_ref())).collect();
-            pairs.sort_unstable_by_key(|(k, _)| *k);
-            for (k, v) in pairs {
-                write_str(&mut rb, k);
-                write_str(&mut rb, v);
-            }
-        } else {
-            for (k, v) in &unknown_map {
-                write_str(&mut rb, k);
-                write_str(&mut rb, v.as_ref());
-            }
-        }
+            let extra_obj = meta.10.as_ref();
+            let cf_top = extra_obj
+                .and_then(|eo| eo.get("custom_fields"))
+                .or_else(|| raw_obj.get("custom_fields"));
+            let nested_obj = match cf_top {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(m)) => Some(m),
+                _ => return Err("bad_custom_fields"),
+            };
 
-        // cmcd Map(String, String)
-        if let Some(ref cmcd) = meta.11 {
-            write_varuint(&mut rb, cmcd.len());
-            for (k, v) in cmcd {
-                write_str(&mut rb, k);
-                write_str(&mut rb, v);
+            let mut mask: u32 = 0;
+            let has_key = |k: &str| -> bool {
+                extra_obj.is_some_and(|eo| eo.contains_key(k))
+                    || raw_obj.contains_key(k)
+                    || nested_obj.is_some_and(|no| no.contains_key(k))
+            };
+            for (name, bit) in &cfg.presence_bits {
+                if has_key(name) {
+                    mask |= *bit;
+                }
             }
-        } else {
-            rb.push(0u8);
-        }
+            let mut insight_mask: u32 = 0;
+            for (name, bit) in &cfg.insight_bits {
+                if has_key(name) {
+                    insight_mask |= *bit;
+                }
+            }
+            let p_type_val = match extra_obj.and_then(|eo| eo.get("p_type")) {
+                Some(v) => Some(v),
+                None => match raw_obj.get("p_type") {
+                    Some(v) => Some(v),
+                    None => nested_obj.and_then(|no| no.get("p_type")),
+                },
+            };
+            if matches!(p_type_val, Some(Value::String(_))) {
+                insight_mask |= cfg.proxy_type_bit;
+            }
+            if insight_mask != 0 {
+                mask |= cfg.map_verified_bit;
+            }
+            for (name, bit) in &cfg.waf_rule_fields {
+                let v = match extra_obj.and_then(|eo| eo.get(name)) {
+                    Some(v) => Some(v),
+                    None => match raw_obj.get(name) {
+                        Some(v) => Some(v),
+                        None => nested_obj.and_then(|no| no.get(name)),
+                    },
+                };
+                if let Some(val) = v {
+                    if !val.is_null() {
+                        mask |= *bit;
+                    }
+                }
+            }
+            if extra_obj.is_some_and(|eo| eo.contains_key("client_ip"))
+                || raw_obj.contains_key("client_ip")
+            {
+                mask |= cfg.ip_bit;
+            }
+            if has_key("content_encoding") {
+                mask |= cfg.encoding_bit;
+            }
+            if meta.12 {
+                if let Some(ref rs) = meta.13 {
+                    if let Some(expected) = parse_retrans_counter_str(rs) {
+                        if verify_retrans_raw(raw_line, raw_obj, expected) {
+                            mask |= cfg.retrans_bit;
+                        }
+                    }
+                }
+            }
 
-        // 79 promoted _cf_* String/LowCardinality(String) columns
-        for slot in &promoted_vals {
-            if let Some(s) = slot {
-                write_str(&mut rb, s.as_ref());
-            } else {
-                rb.push(0u8);
+            let mut promoted_vals: Vec<Option<Cow<'_, str>>> = vec![None; n_promoted];
+            let mut unknown_map: AHashMap<&str, Cow<'_, str>> = AHashMap::new();
+            if let Some(no) = nested_obj {
+                for (k, v) in no {
+                    let ks = k.as_str();
+                    let km = key_meta.get(ks).copied().unwrap_or_default();
+                    if km.flags & FLAG_IGNORE_NESTED != 0 {
+                        continue;
+                    }
+                    match value_to_py_str(v)? {
+                        None => {
+                            if km.flags & FLAG_WAF == 0 {
+                                if km.promoted_idx != NO_PROMOTED {
+                                    promoted_vals[km.promoted_idx as usize] = Some(Cow::Borrowed(""));
+                                } else if !is_cmcd_key(ks) {
+                                    unknown_map.insert(ks, Cow::Borrowed(""));
+                                }
+                            }
+                        }
+                        Some(s) => {
+                            if km.promoted_idx != NO_PROMOTED {
+                                promoted_vals[km.promoted_idx as usize] = Some(s);
+                            } else if !is_cmcd_key(ks) {
+                                unknown_map.insert(ks, s);
+                            }
+                        }
+                    }
+                }
             }
+            macro_rules! apply_top {
+                ($map:expr) => {
+                    for (k, v) in $map {
+                        let ks = k.as_str();
+                        let km = key_meta.get(ks).copied().unwrap_or_default();
+                        if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
+                            continue;
+                        }
+                        match value_to_py_str(v)? {
+                            None => {
+                                if km.flags & FLAG_WAF == 0 && (insight_mask & km.insight_bit) != 0 {
+                                    if km.promoted_idx != NO_PROMOTED {
+                                        promoted_vals[km.promoted_idx as usize] =
+                                            Some(Cow::Borrowed(""));
+                                    } else if !is_cmcd_key(ks) {
+                                        unknown_map.insert(ks, Cow::Borrowed(""));
+                                    }
+                                }
+                            }
+                            Some(s) => {
+                                if km.promoted_idx != NO_PROMOTED {
+                                    promoted_vals[km.promoted_idx as usize] = Some(s);
+                                } else if !is_cmcd_key(ks) {
+                                    unknown_map.insert(ks, s);
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            apply_top!(raw_obj);
+            if let Some(eo) = extra_obj {
+                apply_top!(eo);
+            }
+
+            write_request_row(
+                &mut rb,
+                &cfg,
+                &batch_uuid_rb,
+                &event_ns,
+                meta,
+                mask,
+                insight_mask,
+                &mut promoted_vals,
+                &mut unknown_map,
+                &mut keys_buf,
+                &insight_slots,
+                enc_idx,
+                ce_idx,
+                enc_captured_idx,
+                insight_captured_idx,
+                ptype_idx,
+            );
         }
     }
 
