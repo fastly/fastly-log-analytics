@@ -592,27 +592,37 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                     max_span_s=31 * 86400.0,
                 )
             ):
-                probe_stride = min(50, _network_sample_stride(sh_span_s))
-                probe_sample = _network_time_sample_clause(probe_stride, start=start, end=end)
-            probe_limit = max(1, _SHIELD_EXACT_MAX_ROWS // probe_stride) + 1
-            shield_prewhere = (
-                f"{_BASE_WHERE}{probe_sample} AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') "
-                "AND custom_fields['prid'] != ''"
-            )
-            shield_rows = service.client.execute(
-                "SELECT count() AS n, groupUniqArray(501)(prid) AS prids FROM "
-                f"(SELECT custom_fields['prid'] AS prid FROM request_facts PREWHERE {shield_prewhere} LIMIT {probe_limit})",
-                {"service_id": service.service_id, "start": start, "end": end},
-            )
-            probed_n = int(shield_rows[0]["n"]) if shield_rows else 0
+                candidate_stride = min(50, _network_sample_stride(sh_span_s))
+                probe_sample = _network_time_sample_clause(candidate_stride, start=start, end=end)
+                if probe_sample:
+                    probe_stride = candidate_stride
+
+            def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any]:
+                limit = max(1, _SHIELD_EXACT_MAX_ROWS // stride) + 1
+                prewhere = (
+                    f"{_BASE_WHERE}{sample} AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') "
+                    "AND custom_fields['prid'] != ''"
+                )
+                rows = service.client.execute(
+                    "SELECT count() AS n, groupUniqArray(501)(prid) AS prids FROM "
+                    f"(SELECT custom_fields['prid'] AS prid FROM request_facts PREWHERE {prewhere} LIMIT {limit})",
+                    {"service_id": service.service_id, "start": start, "end": end},
+                )
+                n = int(rows[0]["n"]) if rows else 0
+                raw = rows[0].get("prids") if rows else None
+                return n, limit, raw
+
+            probed_n, probe_limit, raw_prids = _run_shield_probe(probe_stride, probe_sample)
+            if probed_n <= 0 and probe_stride > 1:
+                probe_stride = 1
+                probed_n, probe_limit, raw_prids = _run_shield_probe(1, "")
             if probed_n <= 0:
-                if use_shield_cache and shield_win_key is not None:
+                if use_shield_cache and probe_stride == 1 and shield_win_key is not None:
                     _SHIELD_ACTIVE_CACHE[shield_win_key] = False
                 return ShieldingAnalysis(
                     **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
                 )
             est_shield_rows = probed_n * probe_stride
-            raw_prids = shield_rows[0].get("prids") if shield_rows else None
             if (
                 probe_stride == 1
                 and probed_n < probe_limit
