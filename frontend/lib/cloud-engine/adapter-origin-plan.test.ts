@@ -593,7 +593,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         expectedRollupCalled: true,
         expectedDatasets: ["rum"],
         expectedProjection: undefined,
-        expectedFetches: ["/api/files"],
+        expectedFetches: [],
       },
       {
         name: "/api/rum/analytics filtered",
