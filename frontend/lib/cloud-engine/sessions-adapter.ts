@@ -1,9 +1,6 @@
 import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
 import type { DuckDBReadContext } from "./dashboard/duckdb";
-import {
-  WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
-  type RowGroupFilterPredicate,
-} from "./dashboard/parquet-projection";
+import { type RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 import type { CustomField } from "./dashboard/summaries";
 import { explicitBodyOrHeaderServiceId, readRequestParams } from "./query-params";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
@@ -101,11 +98,9 @@ export function sessionsInitialFrom(
 }
 
 export function sessionsProjectionExtras(
-  pathname: string,
+  _pathname: string,
 ): { preferWholeUpToBytes?: number } {
-  return pathname === "/api/sessions"
-    ? { preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES }
-    : {};
+  return {};
 }
 
 export interface AttachSessionScanContext {
@@ -140,7 +135,6 @@ export function attachSessionScan(
           ? {
               projection: {
                 columns: [...columns],
-                preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
                 ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
               },
             }
@@ -174,7 +168,6 @@ export function attachSessionScan(
             ? {
                 projection: {
                   columns: [...columns],
-                  preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
                   ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
                 },
               }
@@ -289,7 +282,6 @@ export async function dispatchSessionsRequest(
                 ? {
                     projection: {
                       columns: listCols,
-                      preferWholeUpToBytes: WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES,
                       ...(rgFilters.length ? { filters: rgFilters } : {}),
                     },
                   }

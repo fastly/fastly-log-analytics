@@ -955,6 +955,12 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
           }
         })
         await waitFor(() => expect(liveCalls).toBe(1))
+        expect(analyticsUrls.some((u) => new URL(u).searchParams.get('resources_only') === '1')).toBe(false)
+        const pendingAfterScroll = container.querySelectorAll('[data-lazy-panel="pending"]')
+        expect(pendingAfterScroll.length).toBe(1)
+
+        const loadResourcesButton = screen.getByRole('button', { name: 'Load resource timings' })
+        act(() => { loadResourcesButton.click() })
         await waitFor(() => expect(analyticsUrls.some((u) => new URL(u).searchParams.get('resources_only') === '1')).toBe(true))
         await waitFor(() => expect(container.querySelectorAll('[data-lazy-panel="ready"]').length).toBe(2))
         const readyPanels = container.querySelectorAll('[data-lazy-panel="ready"]')

@@ -305,4 +305,34 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
     await Promise.all([a, b]);
     expect(fetches).toBe(1);
   });
+
+  it("does not eagerly prefetch dataset=rum&view=raw on the main thread before rollupAnswer for defer_resources=1", async () => {
+    const rollupAnswer = await import("./rollup-answer");
+    const rollupSpy = vi.spyOn(rollupAnswer, "answerFromRollup").mockResolvedValue({
+      no_data: false,
+      beacon_count: 5,
+      worst_pages: [],
+      errors: [],
+      slowest_urls: [],
+      slowest_networks: [],
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`Unexpected fetch before rollup worker: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const res = await handleCloudAnalyticalRequest(
+        new Request(
+          "http://localhost/api/services/svc-1/rum/analytics?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z&defer_resources=1",
+        ),
+      );
+      expect(res?.status).toBe(200);
+      expect(rollupSpy).toHaveBeenCalledTimes(1);
+      expect(rollupSpy.mock.calls[0]?.[4]).toBeUndefined();
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      rollupSpy.mockRestore();
+    }
+  });
 });

@@ -137,9 +137,7 @@ export function RumClient({
   const mounted = useMounted()
   const { analytics_rollup_first: cloudMode } = useCapabilities()
   const queriesEnabled = mounted && !!serviceId && status?.enabled !== false
-  const [resourcesNode, setResourcesNode] = useState<HTMLDivElement | null>(null)
-  const resourcesRef = useMemo(() => ({ current: resourcesNode }), [resourcesNode])
-  const resourcesVisible = useInViewOnce(resourcesRef, { rootMargin: '400px', enabled: queriesEnabled })
+  const [expandedResourcesKey, setExpandedResourcesKey] = useState<string | null>(null)
   const [liveNode, setLiveNode] = useState<HTMLDivElement | null>(null)
   const liveRef = useMemo(() => ({ current: liveNode }), [liveNode])
   const liveVisible = useInViewOnce(liveRef, { rootMargin: '400px', enabled: queriesEnabled })
@@ -177,6 +175,8 @@ export function RumClient({
   const analyticsHasResources = Boolean(
     (analytics?.slowest_urls?.length ?? 0) > 0 || (analytics?.slowest_networks?.length ?? 0) > 0,
   )
+  const resourcesGateKey = `${serviceId ?? ''}|${liveRangeKey}|${anchor ?? ''}|${JSON.stringify(filterPayload ?? null)}`
+  const resourcesExpanded = expandedResourcesKey === resourcesGateKey
   const {
     data: resourceTimings,
     isLoading: isResourceTimingsLoading,
@@ -199,7 +199,7 @@ export function RumClient({
       if (!res.ok) throw new Error(res.errorText || `RUM resource timings failed (HTTP ${res.status})`)
       return recordOrNull(res.data) as (Pick<RumAnalytics, 'slowest_urls' | 'slowest_networks'> & { capped?: boolean }) | null
     },
-    enabled: cloudMode && queriesEnabled && analyticsReadyForDetails && !analyticsHasResources && resourcesVisible,
+    enabled: cloudMode && queriesEnabled && analyticsReadyForDetails && !analyticsHasResources && resourcesExpanded,
     refetchInterval: false,
   })
 
@@ -265,11 +265,10 @@ export function RumClient({
       />
 
       <div
-        ref={setResourcesNode}
-        data-lazy-panel={!cloudMode || resourcesVisible ? 'ready' : 'pending'}
+        data-lazy-panel={!cloudMode || analyticsHasResources || resourcesExpanded ? 'ready' : 'pending'}
         className="min-h-[393px]"
       >
-        {!cloudMode || resourcesVisible ? (
+        {!cloudMode || analyticsHasResources || resourcesExpanded ? (
           <RumClientResourceTablesSection
             slowestUrls={resourceTimings?.slowest_urls ?? analytics.slowest_urls ?? []}
             slowestNetworks={resourceTimings?.slowest_networks ?? analytics.slowest_networks ?? []}
@@ -280,9 +279,19 @@ export function RumClient({
             capped={Boolean(resourceTimings?.capped ?? (analytics as { capped?: boolean }).capped)}
           />
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6" aria-busy="true">
-            <Skeleton className="h-[393px] w-full rounded-xl" />
-            <Skeleton className="h-[393px] w-full rounded-xl" />
+          <div className="flex min-h-[393px] flex-col items-center justify-center gap-3 rounded-xl border bg-card p-6 text-center">
+            <p className="text-sm font-medium">Client resource timings (Slowest URLs &amp; Networks)</p>
+            <p className="max-w-md text-xs text-muted-foreground">
+              Loaded on demand to avoid scanning raw client vitals and request logs on initial page load.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setExpandedResourcesKey(resourcesGateKey)}
+            >
+              Load resource timings
+            </Button>
           </div>
         )}
       </div>

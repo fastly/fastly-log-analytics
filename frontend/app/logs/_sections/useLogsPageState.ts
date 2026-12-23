@@ -82,6 +82,7 @@ export function useLogsPageState(initialTab?: string) {
   const [sseDescription, setSseDescription] = useState('')
   const [consoleOpen, setConsoleOpen] = useState(false)
   const [selectedConsoleJobId, setSelectedConsoleJobId] = useState<number | string | null>(null)
+  const [cronExpanded, setCronExpanded] = useState(false)
 
   const notifyCronRun = useCallback((run: CronRun) => {
     const taskName = run.task
@@ -117,9 +118,12 @@ export function useLogsPageState(initialTab?: string) {
 
   const { data: status } = useSyncStatus()
   const shareCronLogsAsRecent = activeTab === 'cron' && taskFilter === 'all' && statusFilter === 'all'
+  const cronPerPage = cronExpanded ? 500 : 200
+  const baseCronLogsKey = queryKeys.admin.cronLogs(activeServiceId, taskFilter, statusFilter)
+  const cronLogsQueryKey = cronExpanded ? [...baseCronLogsKey, cronPerPage] : baseCronLogsKey
 
   const { data: cronLogs, isLoading: isLoadingCron, isFetching: isFetchingCron } = useQuery({
-    queryKey: queryKeys.admin.cronLogs(activeServiceId, taskFilter, statusFilter),
+    queryKey: cronLogsQueryKey,
     queryFn: ({ signal }) =>
       unwrapClient(
         client.GET('/api/cron-runs', {
@@ -127,7 +131,7 @@ export function useLogsPageState(initialTab?: string) {
           params: {
             query: {
               page: 1,
-              per_page: 500,
+              per_page: cronPerPage,
               task: taskFilter === 'all' ? undefined : taskFilter,
               status: statusFilter === 'all' ? undefined : statusFilter,
             },
@@ -329,6 +333,8 @@ export function useLogsPageState(initialTab?: string) {
     [activeServiceId, queryClient, setActiveTab],
   )
 
+  const loadOlderCronRuns = useCallback(() => setCronExpanded(true), [])
+
   return {
     activeServiceId,
     activeTab,
@@ -364,6 +370,8 @@ export function useLogsPageState(initialTab?: string) {
     cronLogs,
     isLoadingCron,
     isFetchingCron,
+    cronExpanded,
+    loadOlderCronRuns,
     recentCrons,
     orderedSchedules,
     isLoadingSchedule,

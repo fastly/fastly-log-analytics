@@ -309,7 +309,8 @@ const TASK_ALIASES: Record<string, readonly string[]> = { log_discovery: ["reque
 // the page it asked for is not yet full: the header's "last sync" badge and
 // the recent-runs strip want one or ten rows, not a week of ten-second ticks.
 const DEFAULT_LOOKBACKS_MS = [3600_000, 86400_000, 7 * 86400_000] as const;
-const WIDE_PAGE_THRESHOLD = 100;
+const INITIAL_TAB_PAGE_THRESHOLD = 100;
+const WIDE_PAGE_THRESHOLD = 500;
 
 function matchesTask(row: Row, task: string | null): boolean {
   if (!task) return true;
@@ -335,7 +336,9 @@ async function cron(
     ? [to - Date.parse(explicitStart)]
     : !isSchedule && perPage >= WIDE_PAGE_THRESHOLD
       ? [7 * 86400_000]
-      : DEFAULT_LOOKBACKS_MS;
+      : !isSchedule && perPage >= INITIAL_TAB_PAGE_THRESHOLD
+        ? [86400_000]
+        : DEFAULT_LOOKBACKS_MS;
   if (!Number.isFinite(to) || lookbacks.some((span) => !Number.isFinite(span) || span < 0)) {
     return Response.json({ detail: { error: "invalid_time_range" } }, { status: 422 });
   }
