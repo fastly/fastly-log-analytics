@@ -1257,7 +1257,7 @@ fn decode_partial_rejects_oversized_element_counts_without_oom_and_preserves_val
         Acc::decode_partial(&invalid_empty_sources, Unit::Hour)
             .err()
             .as_deref(),
-        Some("partial_unreadable")
+        Some("partial_unreadable:sources")
     );
 
     for count in [0x4000_0000u32, u32::MAX] {
@@ -1269,7 +1269,7 @@ fn decode_partial_rejects_oversized_element_counts_without_oom_and_preserves_val
         raw_cells.extend_from_slice(&count.to_le_bytes()); // cells len
         assert_eq!(
             Acc::decode_partial(&raw_cells, Unit::Hour).err().as_deref(),
-            Some("partial_unreadable")
+            Some("partial_unreadable:overview")
         );
 
         let mut raw_val = PARTIAL_MAGIC.to_vec();
@@ -1286,7 +1286,7 @@ fn decode_partial_rejects_oversized_element_counts_without_oom_and_preserves_val
         raw_val.extend_from_slice(&count.to_le_bytes()); // val_len
         assert_eq!(
             Acc::decode_partial(&raw_val, Unit::Hour).err().as_deref(),
-            Some("partial_unreadable")
+            Some("partial_unreadable:field_values")
         );
 
         let mut raw_ses = PARTIAL_MAGIC.to_vec();
@@ -1298,7 +1298,7 @@ fn decode_partial_rejects_oversized_element_counts_without_oom_and_preserves_val
         raw_ses.extend_from_slice(&count.to_le_bytes()); // ses_len
         assert_eq!(
             Acc::decode_partial(&raw_ses, Unit::Hour).err().as_deref(),
-            Some("partial_unreadable")
+            Some("partial_unreadable:sessions")
         );
 
         let mut raw_grp = PARTIAL_MAGIC.to_vec();
@@ -1317,7 +1317,7 @@ fn decode_partial_rejects_oversized_element_counts_without_oom_and_preserves_val
         raw_grp.extend_from_slice(&count.to_le_bytes()); // v_len
         assert_eq!(
             Acc::decode_partial(&raw_grp, Unit::Hour).err().as_deref(),
-            Some("partial_unreadable")
+            Some("partial_unreadable:group_values")
         );
     }
 
@@ -2040,7 +2040,7 @@ fn streaming_partial_roundtrips_and_matches_legacy_pack() {
         Acc::decode_packed_partial(truncated, Unit::Hour)
             .err()
             .as_deref(),
-        Some("partial_unreadable")
+        Some("partial_unreadable:eof")
     );
 
     let mut with_trailing = packed_ref;
@@ -2052,7 +2052,7 @@ fn streaming_partial_roundtrips_and_matches_legacy_pack() {
         Acc::decode_packed_partial(with_trailing, Unit::Hour)
             .err()
             .as_deref(),
-        Some("partial_unreadable")
+        Some("partial_unreadable:trailing")
     );
 }
 
@@ -2231,7 +2231,7 @@ fn group_index_matches_groups_and_packed_partial_roundtrips() {
         Acc::decode_packed_partial(bad_len, Unit::Hour)
             .err()
             .as_deref(),
-        Some("partial_unreadable")
+        Some("partial_unreadable:eof")
     );
 
     let mut trailing = single;
@@ -2240,7 +2240,7 @@ fn group_index_matches_groups_and_packed_partial_roundtrips() {
         Acc::decode_packed_partial(trailing, Unit::Hour)
             .err()
             .as_deref(),
-        Some("partial_unreadable")
+        Some("partial_unreadable:trailing")
     );
 }
 
@@ -2726,13 +2726,28 @@ fn ins_ip_win_and_field_ip_totals_roundtrip_partial_and_gate_older_sources() {
 }
 
 #[test]
-fn partial_raw_max_is_64_mib_and_unpack_rejects_larger() {
-    assert_eq!(PARTIAL_RAW_MAX, 64 << 20);
+fn partial_raw_max_is_256_mib_and_writer_matches_reader() {
+    assert_eq!(PARTIAL_RAW_MAX, 256 << 20);
+    let over = (PARTIAL_RAW_MAX as usize) + 1;
     let mut head = Vec::new();
     head.extend_from_slice(PACKED_MAGIC);
     head.extend_from_slice(&1u32.to_le_bytes());
-    head.extend_from_slice(&((64u64 << 20) + 1).to_le_bytes());
-    assert_eq!(unpack_partial(&[head]).unwrap_err(), "partial_unreadable");
+    head.extend_from_slice(&(over as u64).to_le_bytes());
+    assert_eq!(
+        unpack_partial(&[head]).unwrap_err(),
+        "partial_unreadable:raw_len_max"
+    );
+    assert_eq!(
+        pack_partial_chunks(over, &[0u8; 4], 4096).unwrap_err(),
+        "partial_raw_too_large"
+    );
+    let mut writer = CountingZstdWriter::new(PARTIAL_PART_LIMIT).unwrap();
+    let chunk = vec![0u8; 1 << 20];
+    for _ in 0..256 {
+        writer.put(&chunk).unwrap();
+    }
+    writer.put(&[0u8]).unwrap();
+    assert_eq!(writer.finish_split().unwrap_err(), "partial_raw_too_large");
 }
 
 #[test]
@@ -5007,6 +5022,16 @@ impl TreeHour {
 
     /// One execution with `calls` left, resuming from the partials in the store.
     fn pass(&self, calls: u32, sizes: &BTreeMap<String, u64>) -> (Step, BundleReport) {
+        let mut failed = BTreeMap::new();
+        self.pass_with_failures(calls, sizes, &mut failed).unwrap()
+    }
+
+    fn pass_with_failures(
+        &self,
+        calls: u32,
+        sizes: &BTreeMap<String, u64>,
+        failed_partials: &mut BTreeMap<String, u8>,
+    ) -> Result<(Step, BundleReport), String> {
         let service = serde_json::from_value(serde_json::json!({
             "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
             "updated_at": 0, "config_version": 1, "logging_enabled": true,
@@ -5055,8 +5080,8 @@ impl TreeHour {
             unit: Unit::Hour,
             coverage: None,
         };
-        let step = ctx.build_with_sizes::<Acc>(job, None, sizes).unwrap();
-        (step, ctx.report)
+        let step = ctx.build_with_sizes_and_failures::<Acc>(job, None, sizes, failed_partials)?;
+        Ok((step, ctx.report))
     }
 
     fn fold_level_0(&self) {
@@ -5341,6 +5366,81 @@ fn a_tree_fold_rebuilds_a_node_it_cannot_read() {
     assert_eq!((report.discarded, report.deleted), (1, 1));
     assert!(!hour.rt.partials().contains(&broken));
     assert_eq!(hour.bundle(32).0, hour.one_fold());
+}
+
+#[test]
+fn tree_fold_breaks_repeated_unreadable_node_loop_instead_of_rebuilding() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK));
+    hour.fold_level_0();
+    let broken = hour.rt.partials()[3].clone();
+    let mut failed_partials = BTreeMap::new();
+
+    hour.rt
+        .objects
+        .borrow_mut()
+        .get_mut(&broken)
+        .unwrap()
+        .truncate(40);
+    let (step, report) = hour
+        .pass_with_failures(32, &BTreeMap::new(), &mut failed_partials)
+        .unwrap();
+    assert!(matches!(step, Step::Pending) && report.more_pending);
+    assert_eq!((report.discarded, report.deleted), (1, 1));
+    assert_eq!(failed_partials.get(&broken).copied(), Some(1));
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.starts_with("partial_unreadable:") && e.contains(&file_name(&broken))));
+
+    // Rebuild once, then corrupt the same node key again to simulate a deterministic failure.
+    hour.fold_level_0();
+    assert!(hour.rt.partials().contains(&broken));
+    hour.rt
+        .objects
+        .borrow_mut()
+        .get_mut(&broken)
+        .unwrap()
+        .truncate(40);
+    let err = hour
+        .pass_with_failures(32, &BTreeMap::new(), &mut failed_partials)
+        .err()
+        .expect("second consecutive unreadable failure must stop looping");
+    assert!(
+        err.starts_with("partial_unreadable_loop:") && err.contains(&file_name(&broken)),
+        "{err}"
+    );
+    assert_eq!(failed_partials.get(&broken).copied(), Some(2));
+    assert!(hour.rt.partials().contains(&broken));
+}
+
+#[test]
+fn tree_fold_clears_failed_partials_after_hour_completes() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK));
+    hour.fold_level_0();
+    let broken = hour.rt.partials()[3].clone();
+    let mut failed_partials = BTreeMap::new();
+    hour.rt
+        .objects
+        .borrow_mut()
+        .get_mut(&broken)
+        .unwrap()
+        .truncate(40);
+    let (step, _) = hour
+        .pass_with_failures(32, &BTreeMap::new(), &mut failed_partials)
+        .unwrap();
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(failed_partials.get(&broken).copied(), Some(1));
+
+    for _ in 0..2 * hour.sources.len() + 8 {
+        let (step, _) = hour
+            .pass_with_failures(32, &BTreeMap::new(), &mut failed_partials)
+            .unwrap();
+        if matches!(step, Step::Done) {
+            assert!(failed_partials.is_empty(), "{failed_partials:?}");
+            return;
+        }
+    }
+    panic!("tree fold never completed");
 }
 
 #[test]

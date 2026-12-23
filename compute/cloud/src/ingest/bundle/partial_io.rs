@@ -20,16 +20,25 @@ pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0a";
 pub(super) const PACKED_MAGIC: &[u8; 5] = b"FLPB\x04";
 pub(super) const PACKED_HEAD: usize = PACKED_MAGIC.len() + 4 + 8;
 /// A raw partial is a few times its bundle; larger means a corrupt length.
-pub(super) const PARTIAL_RAW_MAX: u64 = 64 << 20;
+/// `absorb_reader` streams without allocating the raw body, so 256 MiB accommodates
+/// multi-level packed nodes while rejecting corrupt length headers on both write and read.
+pub(super) const PARTIAL_RAW_MAX: u64 = 256 << 20;
 /// Cap packed partial chunk objects at 4 MiB (matches `storage::RETRYABLE_PAYLOAD_LIMIT`, half of
 /// `CDN_READ_LIMIT`) so single PUTs stay well within Compute Wasm memory headroom.
 pub(super) const PARTIAL_PART_LIMIT: usize = 4 * 1024 * 1024;
+
+pub(super) fn is_partial_unreadable(error: &str) -> bool {
+    error == "partial_unreadable" || error.starts_with("partial_unreadable:")
+}
 
 pub(super) fn pack_partial_chunks(
     raw_len: usize,
     mut rest: &[u8],
     limit: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
+    if raw_len as u64 > PARTIAL_RAW_MAX {
+        return Err("partial_raw_too_large".into());
+    }
     if limit <= PACKED_HEAD {
         return Err("partial_encode_failed".into());
     }
@@ -164,6 +173,9 @@ impl CountingZstdWriter {
 
     pub(super) fn finish_split(self) -> Result<Vec<Vec<u8>>, String> {
         use std::io::Write;
+        if self.raw_len as u64 > PARTIAL_RAW_MAX {
+            return Err("partial_raw_too_large".into());
+        }
         let mut encoder = self
             .encoder
             .into_inner()
@@ -276,9 +288,9 @@ pub(super) fn packed_parts(head: &[u8]) -> Option<usize> {
 /// The encoded partial from all of a packed partial's objects, head first.
 pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let head = objects.first().ok_or("partial_unreadable")?;
+    let head = objects.first().ok_or("partial_unreadable:missing_head")?;
     if packed_parts(head) != Some(objects.len()) {
-        return Err("partial_unreadable".into());
+        return Err("partial_unreadable:part_count".into());
     }
     let raw_len = u64::from_le_bytes(
         head[PACKED_MAGIC.len() + 4..PACKED_HEAD]
@@ -286,21 +298,24 @@ pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
             .unwrap(),
     );
     if raw_len > PARTIAL_RAW_MAX {
-        return Err("partial_unreadable".into());
+        return Err("partial_unreadable:raw_len_max".into());
     }
     let mut decoder = zstd::stream::read::Decoder::new(SliceChainReader::new(
         &head[PACKED_HEAD..],
         &objects[1..],
     ))
-    .map_err(|_| "partial_unreadable".to_string())?;
+    .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
     let mut raw = Vec::with_capacity((raw_len as usize).min(16 << 20));
     decoder
         .by_ref()
         .take(raw_len + 1)
         .read_to_end(&mut raw)
-        .map_err(|_| "partial_unreadable".to_string())?;
-    if raw.len() as u64 != raw_len || !raw.starts_with(PARTIAL_MAGIC) {
-        return Err("partial_unreadable".into());
+        .map_err(|_| "partial_unreadable:zstd_read".to_string())?;
+    if raw.len() as u64 != raw_len {
+        return Err("partial_unreadable:raw_len_mismatch".into());
+    }
+    if !raw.starts_with(PARTIAL_MAGIC) {
+        return Err("partial_unreadable:magic".into());
     }
     Ok(raw)
 }
@@ -678,9 +693,9 @@ impl Acc {
     /// Merges a packed partial into this state, as folding its sources here would. The partial's
     /// sources follow this state's. After an error the state is half merged and must be dropped.
     pub(super) fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
-        let head = objects.first().ok_or("partial_unreadable")?;
+        let head = objects.first().ok_or("partial_unreadable:missing_head")?;
         if packed_parts(head) != Some(objects.len()) {
-            return Err("partial_unreadable".into());
+            return Err("partial_unreadable:part_count".into());
         }
         let raw_len = u64::from_le_bytes(
             head[PACKED_MAGIC.len() + 4..PACKED_HEAD]
@@ -688,11 +703,12 @@ impl Acc {
                 .unwrap(),
         );
         if raw_len > PARTIAL_RAW_MAX {
-            return Err("partial_unreadable".into());
+            return Err("partial_unreadable:raw_len_max".into());
         }
-        let raw_len = usize::try_from(raw_len).map_err(|_| "partial_unreadable".to_string())?;
+        let raw_len = usize::try_from(raw_len)
+            .map_err(|_| "partial_unreadable:raw_len_overflow".to_string())?;
         let decoder = zstd::stream::read::Decoder::new(ChunkedVecReader::new(objects))
-            .map_err(|_| "partial_unreadable".to_string())?;
+            .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
         self.absorb_reader(
             std::io::BufReader::with_capacity(16 * 1024, decoder),
             raw_len,
@@ -715,22 +731,22 @@ impl Acc {
             }
             fn read_exact_slice(&mut self, dst: &mut [u8]) -> Result<(), String> {
                 if self.remaining < dst.len() {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:eof".to_string());
                 }
                 self.reader
                     .read_exact(dst)
-                    .map_err(|_| "partial_unreadable".to_string())?;
+                    .map_err(|_| "partial_unreadable:eof".to_string())?;
                 self.remaining -= dst.len();
                 Ok(())
             }
             fn read_temp(&mut self, n: usize) -> Result<&[u8], String> {
                 if n > self.remaining {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:eof".to_string());
                 }
                 self.scratch.resize(n, 0);
                 self.reader
                     .read_exact(&mut self.scratch[..n])
-                    .map_err(|_| "partial_unreadable".to_string())?;
+                    .map_err(|_| "partial_unreadable:eof".to_string())?;
                 self.remaining -= n;
                 Ok(&self.scratch[..n])
             }
@@ -770,14 +786,15 @@ impl Acc {
                 let bytes = self.read_temp(len)?;
                 out.clear();
                 out.push_str(
-                    std::str::from_utf8(bytes).map_err(|_| "partial_unreadable".to_string())?,
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| "partial_unreadable:utf8".to_string())?,
                 );
                 Ok(())
             }
             fn cells(&mut self) -> Result<Vec<Cell>, String> {
                 let len = self.u32()? as usize;
                 if len > self.remaining {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:cells_len".to_string());
                 }
                 let mut out = Vec::with_capacity(len.min(64));
                 for _ in 0..len {
@@ -794,12 +811,12 @@ impl Acc {
                             } else {
                                 Cell::H(Box::new(
                                     Hist::from_bytes(bytes)
-                                        .ok_or_else(|| "partial_unreadable".to_string())?,
+                                        .ok_or_else(|| "partial_unreadable:hist".to_string())?,
                                 ))
                             }
                         }
                         5 => Cell::Sketch(Box::new(self.hll()?)),
-                        _ => return Err("partial_unreadable".to_string()),
+                        _ => return Err("partial_unreadable:cell_tag".to_string()),
                     };
                     out.push(cell);
                 }
@@ -808,7 +825,7 @@ impl Acc {
             fn hll(&mut self) -> Result<Hll, String> {
                 let len = self.u32()? as usize;
                 let bytes = self.read_temp(len)?;
-                Hll::from_bytes(bytes).ok_or_else(|| "partial_unreadable".to_string())
+                Hll::from_bytes(bytes).ok_or_else(|| "partial_unreadable:hll".to_string())
             }
             fn legs(&mut self) -> Result<BTreeMap<i64, Vec<u8>>, String> {
                 let mut windows = BTreeMap::new();
@@ -821,7 +838,7 @@ impl Acc {
                         || !n.is_multiple_of(summary::SHIELD_LEG_BYTES)
                         || windows.contains_key(&ts)
                     {
-                        return Err("partial_unreadable".to_string());
+                        return Err("partial_unreadable:shield_legs".to_string());
                     }
                     let mut bytes = vec![0; n];
                     self.read_exact_slice(&mut bytes)?;
@@ -836,24 +853,24 @@ impl Acc {
         let mut magic = [0u8; PARTIAL_MAGIC.len()];
         cur.read_exact_slice(&mut magic)?;
         if &magic != PARTIAL_MAGIC {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:magic".to_string());
         }
         let sources = cur.u64()?;
         let empty_sources = cur.u64()?;
         if empty_sources > sources {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:sources".to_string());
         }
         let mut val = String::new();
 
         let ov_len = cur.u32()? as usize;
         if ov_len > cur.remaining / 16 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:overview".to_string());
         }
         for _ in 0..ov_len {
             let hour = cur.i64()?;
             let mut cells = cur.cells()?;
             if cells.len() > OV_COLS.len() {
-                return Err("partial_unreadable".into());
+                return Err("partial_unreadable:overview".into());
             }
             cells.resize(OV_COLS.len(), Cell::Null);
             let hll = cur.hll()?;
@@ -873,7 +890,7 @@ impl Acc {
 
         let min_len = cur.u32()? as usize;
         if min_len > cur.remaining / 12 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:minutes".to_string());
         }
         for _ in 0..min_len {
             let minute = cur.i64()?;
@@ -882,7 +899,7 @@ impl Acc {
 
         let fld_len = cur.u32()? as usize;
         if fld_len > cur.remaining / 17 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:fields".to_string());
         }
         for _ in 0..fld_len {
             let acc = self.fields.entry(cur.str()?).or_default();
@@ -891,7 +908,7 @@ impl Acc {
             acc.sources = acc.sources.saturating_add(cur.u64()?);
             let val_len = cur.u32()? as usize;
             if val_len > cur.remaining / 22 {
-                return Err("partial_unreadable".to_string());
+                return Err("partial_unreadable:field_values".to_string());
             }
             if acc.values.is_empty() {
                 acc.values.reserve(val_len);
@@ -934,7 +951,7 @@ impl Acc {
 
         let ses_len = cur.u32()? as usize;
         if ses_len > cur.remaining / 9 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:sessions".to_string());
         }
         if self.sessions.is_empty() {
             self.sessions.reserve(ses_len);
@@ -960,7 +977,7 @@ impl Acc {
         for (group, fields) in GROUPS.iter().zip(&mut self.groups) {
             let f_len = cur.u32()? as usize;
             if f_len > cur.remaining / 5 {
-                return Err("partial_unreadable".to_string());
+                return Err("partial_unreadable:groups".to_string());
             }
             for _ in 0..f_len {
                 let acc = fields.entry(cur.str()?).or_default();
@@ -969,7 +986,7 @@ impl Acc {
                 acc.sources = acc.sources.saturating_add(cur.u64()?);
                 let v_len = cur.u32()? as usize;
                 if v_len > cur.remaining / 8 {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:group_values".to_string());
                 }
                 if acc.values.is_empty() {
                     acc.values.reserve(v_len);
@@ -978,7 +995,7 @@ impl Acc {
                     cur.str_into(&mut val)?;
                     let r_len = cur.u32()? as usize;
                     if r_len > cur.remaining / 12 {
-                        return Err("partial_unreadable".to_string());
+                        return Err("partial_unreadable:group_rows".to_string());
                     }
                     if !acc.values.contains_key(val.as_str()) {
                         acc.values.insert(val.as_str().to_owned(), BTreeMap::new());
@@ -994,7 +1011,7 @@ impl Acc {
 
         let s_len = cur.u32()? as usize;
         if s_len > cur.remaining / 20 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:sample".to_string());
         }
         for _ in 0..s_len {
             let key = cur.i64()?;
@@ -1004,7 +1021,7 @@ impl Acc {
 
         let p_len = cur.u32()? as usize;
         if p_len > cur.remaining / 17 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:pivots".to_string());
         }
         for _ in 0..p_len {
             let acc = self.pivots.entry(cur.str()?).or_default();
@@ -1013,7 +1030,7 @@ impl Acc {
             acc.sources = acc.sources.saturating_add(cur.u64()?);
             let v_len = cur.u32()? as usize;
             if v_len > cur.remaining / 24 {
-                return Err("partial_unreadable".to_string());
+                return Err("partial_unreadable:pivot_values".to_string());
             }
             if acc.values.is_empty() {
                 acc.values.reserve(v_len);
@@ -1024,7 +1041,7 @@ impl Acc {
                 slice.ips.merge(&cur.hll()?);
                 let m_len = cur.u32()? as usize;
                 if m_len > cur.remaining / 12 {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:pivot_minutes".to_string());
                 }
                 for _ in 0..m_len {
                     let minute = cur.i64()?;
@@ -1032,7 +1049,7 @@ impl Acc {
                 }
                 let f_len = cur.u32()? as usize;
                 if f_len > cur.remaining / 5 {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:pivot_fields".to_string());
                 }
                 for _ in 0..f_len {
                     let f = slice.fields.entry(cur.str()?).or_default();
@@ -1040,7 +1057,7 @@ impl Acc {
                     f.truncated |= cur.u8()? != 0;
                     let n_len = cur.u32()? as usize;
                     if n_len > cur.remaining / 12 {
-                        return Err("partial_unreadable".to_string());
+                        return Err("partial_unreadable:pivot_field_values".to_string());
                     }
                     if f.values.is_empty() {
                         f.values.reserve(n_len);
@@ -1061,7 +1078,7 @@ impl Acc {
 
         let fip_len = cur.u32()? as usize;
         if fip_len > cur.remaining / 13 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:field_ip_sources".to_string());
         }
         for _ in 0..fip_len {
             let held = self.field_ip_sources.entry(cur.str()?).or_default();
@@ -1077,14 +1094,14 @@ impl Acc {
                 };
                 let count = cur.u32()? as usize;
                 if count > MAX_EDGE_PREFIXES || count > cur.remaining / 5 {
-                    return Err("partial_unreadable".to_string());
+                    return Err("partial_unreadable:shield_edges".to_string());
                 }
                 if count > 0 {
                     join.edges.segments.resize_with(EDGE_SEGMENTS, Vec::new);
                     for entries in &mut join.edges.segments {
                         let len = usize::from(cur.u8()?);
                         if len > EDGE_SEGMENT_CAP || join.edges.count + len > count {
-                            return Err("partial_unreadable".to_string());
+                            return Err("partial_unreadable:shield_edges".to_string());
                         }
                         if len == 0 {
                             continue;
@@ -1095,7 +1112,7 @@ impl Acc {
                         join.edges.count += len;
                     }
                     if join.edges.count != count {
-                        return Err("partial_unreadable".to_string());
+                        return Err("partial_unreadable:shield_edges".to_string());
                     }
                 }
                 join.windows = cur.legs()?;
@@ -1107,16 +1124,16 @@ impl Acc {
                 }
                 Some(join)
             }
-            _ => return Err("partial_unreadable".to_string()),
+            _ => return Err("partial_unreadable:shield_join_tag".to_string()),
         };
         let foreign = cur.u8()? != 0;
         if cur.remaining != 0 {
-            return Err("partial_unreadable".to_string());
+            return Err("partial_unreadable:remaining".to_string());
         }
         let mut trailing = [0u8; 1];
         match cur.reader.read(&mut trailing) {
             Ok(0) => {}
-            _ => return Err("partial_unreadable".to_string()),
+            _ => return Err("partial_unreadable:trailing".to_string()),
         }
 
         self.shield_join = if self.sources == 0 {

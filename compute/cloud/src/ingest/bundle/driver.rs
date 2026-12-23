@@ -12,7 +12,10 @@ use super::{
         WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
-    partial_io::{packed_parts, part_key, unreadable, PARTIAL_MAGIC, PARTIAL_PART_LIMIT},
+    partial_io::{
+        is_partial_unreadable, packed_parts, part_key, unreadable, PARTIAL_MAGIC,
+        PARTIAL_PART_LIMIT,
+    },
 };
 use crate::ingest::{
     cmcd_summary, hour_dir, raw_key_minute, raw_prefix, rum_summary, scope,
@@ -214,6 +217,10 @@ pub(super) struct State {
     /// a catalog from before it says nothing about what is listed now.
     #[serde(default)]
     pub(super) committed: u64,
+    /// Consecutive unreadable failures per tree-fold partial key, used to break deterministic
+    /// delete/rebuild loops instead of rewriting the same node forever.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) failed_partials: BTreeMap<String, u8>,
 }
 
 pub(super) enum Step {
@@ -615,6 +622,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         sources: &[String],
         names: &[&str],
         layout: &str,
+        mut failed_partials: Option<&mut BTreeMap<String, u8>>,
     ) -> Result<Step, String> {
         let mut existing: BTreeMap<(u8, usize), (SubName, String)> = BTreeMap::new();
         let mut all_sub_keys: BTreeSet<String> = partials.iter().cloned().collect();
@@ -744,8 +752,23 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         return Ok(Step::Pending);
                     };
                     if let Err(error) = objects.and_then(|objects| acc.absorb_packed(objects)) {
-                        // A node that cannot be read never will be: delete it, so the next pass
-                        // folds its sources again.
+                        // A node that fails once may be a transient corrupt upload: delete it so
+                        // the next pass rebuilds. Repeating on the same key means a deterministic
+                        // failure, so stop instead of churning writes forever.
+                        if is_partial_unreadable(&error) {
+                            if let Some(failures) = failed_partials.as_deref_mut() {
+                                let count = failures.entry(key.clone()).or_insert(0);
+                                *count = count.saturating_add(1);
+                                if *count >= 2 {
+                                    let reason = error
+                                        .strip_prefix("partial_unreadable:")
+                                        .unwrap_or("unknown");
+                                    return Err(format!(
+                                        "partial_unreadable_loop:{reason}:{source}"
+                                    ));
+                                }
+                            }
+                        }
                         self.report.errors.push(format!("{error}:{source}"));
                         self.report.discarded += 1;
                         self.report.more_pending = true;
@@ -802,16 +825,29 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 if !stale.is_empty() && self.room(1) {
                     self.delete_stale(&stale);
                 }
+                if let Some(failures) = failed_partials.as_deref_mut() {
+                    failures.retain(|k, _| !k.starts_with(folder));
+                }
                 self.report.rows += folded_rows;
                 return Ok(Step::Done);
+            }
+            let fp = partial_fp(layout, names[start..start + folded_count].iter().copied());
+            let key = sub_bundle_key(folder, level, start, folded_count, folded_rows, fp);
+            if failed_partials
+                .as_deref()
+                .and_then(|failures| failures.get(&key))
+                .is_some_and(|&count| count >= 2)
+            {
+                return Err(format!(
+                    "partial_unreadable_loop:write_blocked:{}",
+                    file_name(&key)
+                ));
             }
             let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT)?;
             if !self.room(objects.len() as u32) {
                 self.report.more_pending = true;
                 return Ok(Step::Pending);
             }
-            let fp = partial_fp(layout, names[start..start + folded_count].iter().copied());
-            let key = sub_bundle_key(folder, level, start, folded_count, folded_rows, fp);
             self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
             all_sub_keys.extend(self.put_parts(&key, &mut objects)?);
             self.store
@@ -857,7 +893,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
     ) -> Result<Step, String> {
-        self.build_with_sizes_inner::<A>(job, open, partial_sizes, None)
+        self.build_with_sizes_inner::<A>(job, open, partial_sizes, None, None)
+    }
+
+    pub(super) fn build_with_sizes_and_failures<A: Fold>(
+        &mut self,
+        job: Job<'_>,
+        open: Option<Open<'_>>,
+        partial_sizes: &BTreeMap<String, u64>,
+        failed_partials: &mut BTreeMap<String, u8>,
+    ) -> Result<Step, String> {
+        self.build_with_sizes_inner::<A>(job, open, partial_sizes, None, Some(failed_partials))
     }
 
     fn build_with_sizes_inner<A: Fold>(
@@ -866,6 +912,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         mut open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
         mut open_partials: Option<&mut BTreeMap<i64, Vec<String>>>,
+        failed_partials: Option<&mut BTreeMap<String, u8>>,
     ) -> Result<Step, String> {
         let mut sources = job.sources;
         sources.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
@@ -918,6 +965,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &sources,
                     &names,
                     &layout,
+                    failed_partials,
                 );
             }
         }
@@ -995,7 +1043,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 }
                 // Bytes that do not decode never will: delete them now, or every execution
                 // would reread them until this build writes, and fold on without them.
-                Some(Err(error)) if error == "partial_unreadable" => {
+                Some(Err(error)) if is_partial_unreadable(&error) => {
                     let parts = format!("{}-p", key.trim_end_matches(".parquet"));
                     let (gone, kept): (Vec<String>, Vec<String>) = partials
                         .into_iter()
@@ -1351,7 +1399,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         } else if let Some(parts) = packed_parts(&head) {
             parts
         } else {
-            return Ok(Some(Err("partial_unreadable".into())));
+            return Ok(Some(Err("partial_unreadable:head_magic".into())));
         };
         let mut objects = vec![head];
         for i in 1..parts {
@@ -1632,20 +1680,22 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 built_generation: self.catalog.generation,
             }
         });
-        let step = self.build_with_sizes::<A>(
+        let step = self.build_with_sizes_and_failures::<A>(
             Job {
                 sources: windows,
                 partials,
                 final_key: Some(&key),
-                folder,
+                folder: folder.clone(),
                 start: hour,
                 unit: Unit::Hour,
                 coverage,
             },
             None,
             &partial_sizes,
+            &mut state.failed_partials,
         )?;
         if let Step::Done = step {
+            state.failed_partials.retain(|k, _| !k.starts_with(&folder));
             self.retire(state, had, Some(&key));
             let prev_open = state.open_bundles.remove(&hour);
             self.retire(state, prev_open, Some(&key));
@@ -1805,6 +1855,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }),
             &BTreeMap::new(),
             open_partials,
+            None,
         )?;
         if let (Step::Done, Some(check), Some(keys)) = (&step, check, window_keys) {
             if let Some(marker) = check.marker.clone() {
@@ -1947,10 +1998,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             return;
         }
         if let Some(usage) = self.store.runtime.usage_agg() {
-            usage.note_sizes(
-                due.iter()
-                    .filter_map(|key| state.retire_sizes.get(key).copied().map(|sz| (key.as_str(), sz))),
-            );
+            usage.note_sizes(due.iter().filter_map(|key| {
+                state
+                    .retire_sizes
+                    .get(key)
+                    .copied()
+                    .map(|sz| (key.as_str(), sz))
+            }));
         }
         match self.store.delete_objects(&due) {
             Ok(result) => {
