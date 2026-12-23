@@ -2164,7 +2164,161 @@ async function collectAggregator(
     /** Its cached filtered result has rows outside the range: query clipped. */
     clipOnly?: boolean;
   };
-  const pending: PendingFile[] = [];
+  const microFiles = new Set<string>();
+  let microBytes = 0;
+  const wallNow = options.wallNow?.() ?? Date.now();
+  const isMicroCandidate = (file: ManifestFile) =>
+    Boolean(source.persistFile) &&
+    Number.isSafeInteger(file.size) &&
+    file.size > 0 &&
+    file.size <= 8 * 1024 * 1024 &&
+    Date.parse(file.start) < Date.parse(file.end) &&
+    Date.parse(file.end) <= Math.min(toMs, wallNow) &&
+    !(
+      source.fetchRange &&
+      !(Date.parse(file.start) >= fromMs && Date.parse(file.end) <= toMs) &&
+      Date.parse(file.end) - Date.parse(file.start) >= EDGE_PRUNE_MIN_SPAN_MS
+    );
+  // A filtered scan or field search reads rows of only its cards' and filters'
+  // columns, so it fetches those column chunks rather than the whole file.
+  const projectionColumns = dashboardScanColumns(fields, options.filters ?? [], readFields);
+  const coverageProjection = projectionColumns
+    ? [...projectionColumns, ...(sourceCoverageFields.length ? ["_fla_source_fields_v1"] : [])]
+    : null;
+  const scanColumns =
+    (!fullCards || hasFilters || edgeOnly || searchQuery !== undefined) && source.fetchRange
+      ? coverageProjection
+      : null;
+  const readProjected = scanColumns
+    ? projectedReader(source, scanColumns, signal)
+    : null;
+  // A file straddling the range edge (the closed hour a relative range starts
+  // in) is read only in the row groups its footer says reach into the range.
+  const edgeColumns = source.fetchRange
+    ? (scanColumns ?? coverageProjection)
+    : null;
+  const readEdge = edgeColumns
+    ? projectedReader(source, edgeColumns, signal, { fromMs, toMs })
+    : null;
+  // A 2-minute window is one small row group: a footer round trip would only
+  // delay it. Compacts span many windows, each its own row groups.
+  const spansRowGroups = (file: ManifestFile) =>
+    Date.parse(file.end) - Date.parse(file.start) >= EDGE_PRUNE_MIN_SPAN_MS;
+  const wholeReadable = (file: ManifestFile) =>
+    searchQuery === undefined &&
+    Number.isSafeInteger(file.size) &&
+    file.size > 0 &&
+    file.size <= WHOLE_READ_MAX_BYTES;
+  // A whole file the browser cache holds is read as is; a Range probe would
+  // only revalidate the remote copy, which cached bytes never come from.
+  const cachedWhole = (entry: PendingFile) =>
+    entry.local &&
+    !entry.opfs &&
+    !microFiles.has(entry.file.key) &&
+    wholeReadable(entry.file);
+  // Cache hits need no network slot, so they run beside the network pool
+  // rather than queueing behind its downloads.
+  const cacheReady = (entry: PendingFile) =>
+    !entry.summary &&
+    (entry.opfs ||
+      (entry.local && (!source.openParquet || cachedWhole(entry))));
+  // A compact straddling the range start has the longest footer, range and
+  // query chain, so it starts first. The open hour changes most and is read
+  // next; older hours then fill in.
+  const straddlesEdgeFile = (file: ManifestFile) =>
+    readEdge !== null && !insideRange(file) && spansRowGroups(file);
+  const compareFilesNewestFirst = (a: ManifestFile, b: ManifestFile) =>
+    Number(straddlesEdgeFile(b)) - Number(straddlesEdgeFile(a)) ||
+    Date.parse(b.end) - Date.parse(a.end);
+  const comparePendingNewestFirst = (a: PendingFile, b: PendingFile) =>
+    Number(!a.summary && straddlesEdgeFile(a.file)) -
+      Number(!b.summary && straddlesEdgeFile(b.file)) ||
+    Date.parse(b.file.end) - Date.parse(a.file.end);
+
+  const createStreamingPool = <T>(
+    lanes: number,
+    handle: (item: T) => Promise<void>,
+    compare?: (a: T, b: T) => number,
+  ) => {
+    const queue: T[] = [];
+    let active = 0;
+    let firstError: unknown = null;
+    let hasError = false;
+    const waiters: (() => void)[] = [];
+    const notify = () => {
+      if (hasError || (active === 0 && queue.length === 0)) {
+        for (const wake of waiters.splice(0)) wake();
+      }
+    };
+    const pump = () => {
+      while (!hasError && active < lanes && queue.length > 0) {
+        try {
+          assertActive();
+        } catch (error) {
+          hasError = true;
+          firstError = error;
+          queue.length = 0;
+          notify();
+          return;
+        }
+        const item = queue.shift()!;
+        active++;
+        Promise.resolve()
+          .then(() => handle(item))
+          .then(
+            () => {
+              active--;
+              pump();
+              notify();
+            },
+            (error: unknown) => {
+              active--;
+              if (!hasError) {
+                hasError = true;
+                firstError = error;
+                queue.length = 0;
+              }
+              notify();
+            },
+          );
+      }
+    };
+    return {
+      push(item: T) {
+        if (hasError) return;
+        if (compare) {
+          let idx = queue.length;
+          while (idx > 0 && compare(item, queue[idx - 1]) < 0) idx--;
+          queue.splice(idx, 0, item);
+        } else {
+          queue.push(item);
+        }
+        pump();
+      },
+      pending() {
+        return hasError || active > 0 || queue.length > 0;
+      },
+      async drain() {
+        pump();
+        while (!hasError && (active > 0 || queue.length > 0)) {
+          await new Promise<void>((resolve) => waiters.push(resolve));
+        }
+        if (hasError) throw firstError;
+      },
+    };
+  };
+
+  const readPendingRef: { run?: (entry: PendingFile) => Promise<void> } = {};
+  const streamLanes = options.concurrency ?? FETCH_CONCURRENCY;
+  const cachePool = createStreamingPool<PendingFile>(
+    streamLanes,
+    (entry) => readPendingRef.run!(entry),
+  );
+  const netPool = createStreamingPool<PendingFile>(
+    streamLanes,
+    (entry) => readPendingRef.run!(entry),
+    comparePendingNewestFirst,
+  );
   let toFetch = 0;
   let toDecode = 0;
   const addPending = async (entry: Omit<PendingFile, "local" | "opfs">) => {
@@ -2182,9 +2336,27 @@ async function collectAggregator(
         (await source.hasPersistentFile?.(entry.file, signal, variant)),
       );
     assertActive();
+    if (
+      !entry.summary &&
+      !local &&
+      !opfs &&
+      source.openParquet &&
+      isMicroCandidate(entry.file) &&
+      !microFiles.has(entry.file.key) &&
+      microFiles.size < 128 &&
+      microBytes + entry.file.size <= 8 * 1024 * 1024
+    ) {
+      microFiles.add(entry.file.key);
+      microBytes += entry.file.size;
+    }
     if (local || opfs) toDecode++;
     else toFetch++;
-    pending.push({ ...entry, local, opfs });
+    progress.toFetch = toFetch;
+    progress.toDecode = toDecode;
+    progress.phase = "files";
+    const resolved: PendingFile = { ...entry, local, opfs };
+    if (cacheReady(resolved)) cachePool.push(resolved);
+    else netPool.push(resolved);
   };
   const classify = async (file: ManifestFile) => {
     const scopedKey = scopedKeyOf(file.key);
@@ -2288,78 +2460,20 @@ async function collectAggregator(
     });
   };
   const probeLanes = options.concurrency ?? CACHE_PROBE_CONCURRENCY;
-  await runPool(
-    summaryUses,
-    (summary) =>
-      addPending({
-        file: summary.file,
-        scopedKey: scopedKeyOf(summary.file.key),
-        hadRollup: false,
-        summary,
-      }),
-    probeLanes,
-  );
-  await runPool(files, classify, probeLanes);
-
-  progress.toFetch = toFetch;
-  progress.toDecode = toDecode;
-  progress.phase = "files";
-  if (pending.length > 0) maybeReportProgress(toFetch > 0);
+  const probeItems: (
+    | { kind: "summary"; summary: SummaryUse }
+    | { kind: "file"; file: ManifestFile }
+  )[] = [
+    ...[...summaryUses]
+      .sort((a, b) => Date.parse(b.file.end) - Date.parse(a.file.end))
+      .map((summary) => ({ kind: "summary" as const, summary })),
+    ...[...files]
+      .sort(compareFilesNewestFirst)
+      .map((file) => ({ kind: "file" as const, file })),
+  ];
   const finishFile = () => {
     progress.done++;
     maybeReportProgress(false);
-  };
-
-  const microFiles = new Set<string>();
-  let microBytes = 0;
-  const wallNow = options.wallNow?.() ?? Date.now();
-  const reserveMicroFiles = async (items: readonly ManifestFile[]) => {
-    if (!source.persistFile) return;
-    const candidates = items
-      .filter(
-        (file) =>
-          Number.isSafeInteger(file.size) &&
-          file.size > 0 &&
-          file.size <= 8 * 1024 * 1024 &&
-          Date.parse(file.start) < Date.parse(file.end) &&
-          Date.parse(file.end) <= Math.min(toMs, wallNow) &&
-          !(
-            source.fetchRange &&
-            !(Date.parse(file.start) >= fromMs && Date.parse(file.end) <= toMs) &&
-            Date.parse(file.end) - Date.parse(file.start) >= EDGE_PRUNE_MIN_SPAN_MS
-          ),
-      )
-      .sort(
-        (a, b) =>
-          Date.parse(b.end) - Date.parse(a.end) || a.key.localeCompare(b.key),
-      );
-    for (
-      let index = 0;
-      index < candidates.length && microFiles.size < 128;
-      index += FETCH_CONCURRENCY
-    ) {
-      assertActive();
-      const chunk = candidates.slice(index, index + FETCH_CONCURRENCY);
-      // Hits need no prefetch reservation; openParquet revalidates them before use.
-      const hits = await Promise.all(
-        chunk.map((file) =>
-          microFiles.has(file.key) || microBytes + file.size > 8 * 1024 * 1024
-            ? false
-            : source.hasPersistentFile?.(file, signal, variant),
-        ),
-      );
-      assertActive();
-      chunk.forEach((file, i) => {
-        if (microFiles.size >= 128 || hits[i]) return;
-        if (
-          microFiles.has(file.key) ||
-          microBytes + file.size > 8 * 1024 * 1024
-        )
-          return;
-        microFiles.add(file.key);
-        microBytes += file.size;
-      });
-    }
   };
 
   const readSummary = async (summary: SummaryUse) => {
@@ -2490,8 +2604,8 @@ async function collectAggregator(
     } else {
       // Unreadable, retired, truncated, or another version: read its windows instead.
       stats.listed += summary.covers.length;
-      await reserveMicroFiles(summary.covers);
-      for (const file of summary.covers) await classify(file);
+      const orderedCovers = [...summary.covers].sort(compareFilesNewestFirst);
+      for (const file of orderedCovers) await classify(file);
       progress.toFetch = toFetch;
       progress.toDecode = toDecode;
     }
@@ -2611,53 +2725,6 @@ async function collectAggregator(
     for (const wake of wholeWaiters.splice(0)) wake();
   };
 
-  await reserveMicroFiles(
-    pending.filter((entry) => !entry.summary).map((entry) => entry.file),
-  );
-  // A filtered scan or field search reads rows of only its cards' and filters'
-  // columns, so it fetches those column chunks rather than the whole file.
-  const projectionColumns = dashboardScanColumns(fields, options.filters ?? [], readFields);
-  const coverageProjection = projectionColumns
-    ? [...projectionColumns, ...(sourceCoverageFields.length ? ["_fla_source_fields_v1"] : [])]
-    : null;
-  const scanColumns =
-    (!fullCards || hasFilters || edgeOnly || searchQuery !== undefined) && source.fetchRange
-      ? coverageProjection
-      : null;
-  const readProjected = scanColumns
-    ? projectedReader(source, scanColumns, signal)
-    : null;
-  // A file straddling the range edge (the closed hour a relative range starts
-  // in) is read only in the row groups its footer says reach into the range.
-  const edgeColumns = source.fetchRange
-    ? (scanColumns ?? coverageProjection)
-    : null;
-  const readEdge = edgeColumns
-    ? projectedReader(source, edgeColumns, signal, { fromMs, toMs })
-    : null;
-  // A 2-minute window is one small row group: a footer round trip would only
-  // delay it. Compacts span many windows, each its own row groups.
-  const spansRowGroups = (file: ManifestFile) =>
-    Date.parse(file.end) - Date.parse(file.start) >= EDGE_PRUNE_MIN_SPAN_MS;
-
-  const wholeReadable = (file: ManifestFile) =>
-    searchQuery === undefined &&
-    Number.isSafeInteger(file.size) &&
-    file.size > 0 &&
-    file.size <= WHOLE_READ_MAX_BYTES;
-  // A whole file the browser cache holds is read as is; a Range probe would
-  // only revalidate the remote copy, which cached bytes never come from.
-  const cachedWhole = (entry: PendingFile) =>
-    entry.local &&
-    !entry.opfs &&
-    !microFiles.has(entry.file.key) &&
-    wholeReadable(entry.file);
-  // Cache hits need no network slot, so they run beside the network pool
-  // rather than queueing behind its downloads.
-  const cacheReady = (entry: PendingFile) =>
-    !entry.summary &&
-    (entry.opfs ||
-      (entry.local && (!source.openParquet || cachedWhole(entry))));
   const readPending = async (entry: PendingFile) => {
     assertActive();
     const { file, scopedKey, hadRollup, rollupMeta } = entry;
@@ -3027,25 +3094,26 @@ async function collectAggregator(
     if (isCdnHit(cdn)) stats.cdnHits++;
     finishFile();
   };
-  // A compact straddling the range start has the longest footer, range and
-  // query chain, so it starts first. The open hour changes most and is read
-  // next; older hours then fill in.
-  const straddlesEdge = (entry: PendingFile) =>
-    !entry.summary && readEdge !== null && !insideRange(entry.file) &&
-    spansRowGroups(entry.file);
-  const newestFirst = (a: PendingFile, b: PendingFile) =>
-    Number(straddlesEdge(b)) - Number(straddlesEdge(a)) ||
-    Date.parse(b.file.end) - Date.parse(a.file.end);
-  for (let offset = 0; offset < pending.length; ) {
-    const batch = pending.slice(offset);
-    offset = pending.length;
-    await Promise.all([
-      runPool(batch.filter(cacheReady), readPending),
-      runPool(
-        batch.filter((entry) => !cacheReady(entry)).sort(newestFirst),
-        readPending,
-      ),
-    ]);
+  readPendingRef.run = readPending;
+  await runPool(
+    probeItems,
+    (item) =>
+      item.kind === "summary"
+        ? addPending({
+            file: item.summary.file,
+            scopedKey: scopedKeyOf(item.summary.file.key),
+            hadRollup: false,
+            summary: item.summary,
+          })
+        : classify(item.file),
+    probeLanes,
+  );
+  progress.toFetch = toFetch;
+  progress.toDecode = toDecode;
+  progress.phase = "files";
+  if (toFetch + toDecode > 0) maybeReportProgress(toFetch > 0);
+  while (cachePool.pending() || netPool.pending()) {
+    await Promise.all([cachePool.drain(), netPool.drain()]);
   }
   progress.phase = "aggregate";
   maybeReportProgress(false);

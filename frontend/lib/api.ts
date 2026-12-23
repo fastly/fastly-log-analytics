@@ -102,6 +102,11 @@ export function getApiBase() {
 export const client = createClient<paths>({
   baseUrl: getApiBase(),
   fetch: async (req) => {
+    const reqPriority = (req as Request & { priority?: RequestPriority }).priority;
+    const sendFetch = () =>
+      reqPriority
+        ? globalThis.fetch(req, { priority: reqPriority } as RequestInit)
+        : globalThis.fetch(req);
     if (IS_CLOUD_MODE || isCloudMode()) {
       const { handleCloudAnalyticalRequest } = await getCloudAdapter();
       const intercepted = await handleCloudAnalyticalRequest(req);
@@ -112,7 +117,7 @@ export const client = createClient<paths>({
       const serviceId = req.headers.get("x-service-id");
       const response = await measureCloudQuery(
         `api.${url.pathname}`,
-        () => globalThis.fetch(req),
+        sendFetch,
         undefined,
         serviceId,
       );
@@ -133,7 +138,7 @@ export const client = createClient<paths>({
       }
       return response;
     }
-    return globalThis.fetch(req);
+    return sendFetch();
   },
 });
 
@@ -215,6 +220,10 @@ async function handleApiStatusSideEffects(
   method?: string,
   assertCurrent?: () => void,
 ): Promise<{ msg: string; isBusy503: boolean; isDead403: boolean; alreadyHandled: boolean }> {
+  const genericFallback =
+    status === 502 || status === 503 || status === 504
+      ? `Service temporarily unavailable (HTTP ${status}) — waiting for restart`
+      : "An unknown error occurred";
   let error: unknown = bodyOrError;
   if (typeof bodyOrError === "string") {
     const trimmed = bodyOrError.trim();
@@ -222,13 +231,14 @@ async function handleApiStatusSideEffects(
       try {
         error = JSON.parse(trimmed);
       } catch {
-        error = { message: trimmed || "An unknown error occurred" };
+        error = { message: trimmed || genericFallback };
       }
     } else {
-      error = { message: trimmed || "An unknown error occurred" };
+      const isHtml = (status === 502 || status === 503 || status === 504) && trimmed.startsWith("<");
+      error = { message: isHtml || !trimmed ? genericFallback : trimmed };
     }
   } else if (bodyOrError == null) {
-    error = { message: "An unknown error occurred" };
+    error = { message: genericFallback };
   }
 
   const msg = extractApiError(error);
@@ -518,6 +528,31 @@ export function isStaleDashboardViewError(err: unknown): err is StaleDashboardVi
   return err instanceof StaleDashboardViewError || (err instanceof Error && err.name === "StaleDashboardViewError");
 }
 
+const GENERIC_503_MSG_RE =
+  /^(?:|unknown error|an unknown error occurred|service unavailable|bad gateway|gateway timeout|http 50[234]|service temporarily unavailable.*)$/i;
+const NETWORK_RESTART_RE = /^(?:failed to fetch|load failed|networkerror\b|fetch failed)/i;
+const CHUNK_LOAD_RE = /loading (?:css )?chunk \S+ failed/i;
+
+export function isChunkLoadError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === "ChunkLoadError" || CHUNK_LOAD_RE.test(err.message);
+}
+
+export function isServiceRestartingError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  if (isChunkLoadError(err)) return true;
+  const e = err as { status?: number; response?: { status?: number }; busy?: boolean; message?: string };
+  if (e.busy === true) return false;
+  const status = typeof e.status === "number" ? e.status : e.response?.status;
+  if (status === 502 || status === 504) return true;
+  const msg = typeof e.message === "string" ? e.message.trim() : "";
+  if (status === 503) {
+    return msg.startsWith("<") || GENERIC_503_MSG_RE.test(msg);
+  }
+  if (status == null && err instanceof Error && NETWORK_RESTART_RE.test(msg)) return true;
+  return false;
+}
+
 interface AggregatesWindow {
   startTime?: string | null;
   endTime?: string | null;
@@ -555,8 +590,12 @@ export function throwIfStaleAggregates<T>(data: T, window?: AggregatesWindow, ha
 
 export const STALE_VIEW_POLL_MS = 5000;
 export const STALE_VIEW_RETRY_OPTIONS = {
-  retry: (failureCount: number, error: Error) => isStaleDashboardViewError(error) && failureCount < 2,
+  retry: (failureCount: number, error: Error) =>
+    (isStaleDashboardViewError(error) || isServiceRestartingError(error)) && failureCount < 2,
   retryDelay: (attempt: number) => 400 * (attempt + 1),
   refetchInterval: (query: { state: { error: unknown; data?: unknown } }) =>
-    isStaleDashboardViewError(query.state.error) && query.state.data == null ? STALE_VIEW_POLL_MS : false,
+    (isStaleDashboardViewError(query.state.error) || isServiceRestartingError(query.state.error)) &&
+    query.state.data == null
+      ? STALE_VIEW_POLL_MS
+      : false,
 } as const;

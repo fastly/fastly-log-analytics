@@ -202,6 +202,50 @@ describe("runDashboard", () => {
     expect(peak).toBe(40);
   });
 
+  it("starts fetching a cache miss while other files are still being probed", async () => {
+    const bytes = await parquetFixture([row(5)]);
+    const source = fixtureSource(
+      [
+        {
+          files: [
+            manifestEntry("fast", "2026-10-29T10:01:00Z", "2026-10-29T10:02:00Z", 1),
+            manifestEntry("slow", "2026-10-29T10:00:00Z", "2026-10-29T10:01:00Z", 1),
+          ],
+          next_cursor: null,
+          complete: true,
+        },
+      ],
+      { fast: bytes, slow: bytes },
+    );
+    let releaseSlowProbe!: () => void;
+    const slowProbeGate = new Promise<void>((resolve) => {
+      releaseSlowProbe = resolve;
+    });
+    let slowProbeSettled = false;
+    let fastFetchedBeforeSlowProbeSettled = false;
+    await runDashboard(
+      {
+        ...source,
+        hasFile: async (key: string) => {
+          if (key === "slow") {
+            await slowProbeGate;
+            slowProbeSettled = true;
+          }
+          return false;
+        },
+        fetchFile: async (key, signal, mode) => {
+          if (key === "fast") {
+            fastFetchedBeforeSlowProbeSettled = !slowProbeSettled;
+            releaseSlowProbe();
+          }
+          return source.fetchFile(key, signal, mode);
+        },
+      },
+      { from: "2026-10-29T10:00:00Z", to: "2026-10-29T10:03:00Z" },
+    );
+    expect(fastFetchedBeforeSlowProbeSettled).toBe(true);
+  });
+
   it("fetches network misses newest first at high priority", async () => {
     const hours = ["07", "08", "09", "10"];
     const keys = hours.map((h) => `pq/${h}.parquet`);

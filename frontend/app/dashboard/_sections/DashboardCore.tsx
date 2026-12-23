@@ -4,7 +4,7 @@ import React from 'react'
 import { useRouter } from 'next/navigation'
 import { parseAsString, useQueryState } from 'nuqs'
 import { useQuery } from '@tanstack/react-query'
-import { client, extractApiError, unwrapClient, queryKeys, STALE_VIEW_RETRY_OPTIONS, throwIfStaleAggregates, isStaleDashboardViewError } from '@/lib/api'
+import { client, extractApiError, unwrapClient, queryKeys, STALE_VIEW_RETRY_OPTIONS, throwIfStaleAggregates, isStaleDashboardViewError, isServiceRestartingError, isChunkLoadError } from '@/lib/api'
 import { SourceCoverageError } from '@/lib/cloud-engine/source-coverage'
 import { isChartMetric, type ChartMetric, type FiltersPayload, type PlotlyLayout, type PlotlyRelayoutEvent, type PlotlyTrace } from '@/types/api'
 import type { components } from '@/types/api.generated'
@@ -521,6 +521,27 @@ function DashboardBody({
         <div role="status" className="mb-6 flex items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
           <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" aria-hidden />
           <span>Preparing your data — newly ingested logs are still being indexed. This will refresh automatically.</span>
+        </div>
+      ) : activeError && isServiceRestartingError(activeError) ? (
+        <div role="status" data-testid="service-restarting-banner" className="mb-6 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+          <span className="flex items-center gap-2">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-amber-500" aria-hidden />
+            <span>
+              {isChunkLoadError(activeError)
+                ? 'A new version was deployed. Reload this page to load the updated interface.'
+                : 'Updating — waiting for the backend or frontend to finish restarting. This will refresh automatically.'}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (isChunkLoadError(activeError)) window.location.reload()
+              else void (bundleQuery.isError ? bundleQuery.refetch() : chartQuery.refetch())
+            }}
+            className="rounded border border-amber-400 px-2 py-1 text-xs hover:bg-amber-100 dark:hover:bg-amber-900"
+          >
+            {isChunkLoadError(activeError) ? 'Reload' : 'Retry now'}
+          </button>
         </div>
       ) : activeError ? (
         <div role="alert" className="mb-6 flex flex-col items-start gap-2 rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-700 dark:bg-red-950 dark:text-red-100">

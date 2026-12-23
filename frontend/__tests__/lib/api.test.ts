@@ -59,9 +59,10 @@ vi.mock('@/stores/filterStore', async (importOriginal) => {
 })
 
 import {
-  client, extractApiError, customFieldsApi, adminJson, adminJsonResult,
+  client, unwrapClient, extractApiError, customFieldsApi, adminJson, adminJsonResult,
   queryKeys, seedBootstrapDependentCaches, throwIfStaleAggregates, isStaleDashboardViewError,
   STALE_VIEW_RETRY_OPTIONS, STALE_VIEW_POLL_MS,
+  isServiceRestartingError, isChunkLoadError,
   type CustomField, type VclLintRequest,
 } from '@/lib/api'
 import { ssrUpstreamGet } from '@/lib/apiSsrProxy'
@@ -415,6 +416,43 @@ describe('seedBootstrapDependentCaches header keys', () => {
     expect(qc.getQueryData(queryKeys.syncStatus(SVC))).toEqual(status)
     expect(qc.getQueryState(queryKeys.lastSync(SVC))?.status).toBe('success')
     expect(qc.getQueryData(queryKeys.lastSync(SVC))).toBeNull()
+  })
+})
+
+describe('deploy restart detection', () => {
+  it('identifies 502/504, generic or HTML 503, network errors, and chunk load errors as restarting', () => {
+    expect(isServiceRestartingError(Object.assign(new Error('Bad Gateway'), { status: 502 }))).toBe(true)
+    expect(isServiceRestartingError(Object.assign(new Error('Gateway Timeout'), { status: 504 }))).toBe(true)
+    expect(isServiceRestartingError(Object.assign(new Error(''), { status: 503 }))).toBe(true)
+    expect(isServiceRestartingError(Object.assign(new Error('<html>503</html>'), { status: 503 }))).toBe(true)
+    expect(isServiceRestartingError(Object.assign(new Error('An unknown error occurred'), { status: 503 }))).toBe(true)
+    expect(isServiceRestartingError(new TypeError('Failed to fetch'))).toBe(true)
+    const chunkErr = new Error('Loading chunk 123 failed.')
+    chunkErr.name = 'ChunkLoadError'
+    expect(isChunkLoadError(chunkErr)).toBe(true)
+    expect(isServiceRestartingError(chunkErr)).toBe(true)
+  })
+
+  it('does not treat domain 503, busy 503, or 500 errors as restarting', () => {
+    expect(isServiceRestartingError(Object.assign(new Error('Catalog discovery unavailable; retry'), { status: 503 }))).toBe(false)
+    expect(isServiceRestartingError(Object.assign(new Error('Service Unavailable'), { status: 503, busy: true }))).toBe(false)
+    expect(isServiceRestartingError(Object.assign(new Error('Internal Server Error'), { status: 500 }))).toBe(false)
+  })
+
+  it('maps empty or HTML 502/503/504 responses to a clear restart message instead of unknown error', async () => {
+    server.use(http.post(`${API_BASE}/api/dashboard/aggregates`, () => new HttpResponse('<html><body>502 Bad Gateway</body></html>', { status: 502 })))
+    await expect(
+      unwrapClient(client.POST('/api/dashboard/aggregates', {
+        body: { start_time: 't', end_time: 't', filters: {}, chart_interval: '1h', chart_metric: 'requests' },
+      })),
+    ).rejects.toThrow('Service temporarily unavailable (HTTP 502) — waiting for restart')
+  })
+
+  it('polls on service-restarting errors in STALE_VIEW_RETRY_OPTIONS', () => {
+    const err = Object.assign(new Error('Bad Gateway'), { status: 502 })
+    expect(STALE_VIEW_RETRY_OPTIONS.retry(0, err)).toBe(true)
+    expect(STALE_VIEW_RETRY_OPTIONS.retry(2, err)).toBe(false)
+    expect(STALE_VIEW_RETRY_OPTIONS.refetchInterval({ state: { error: err, data: undefined } })).toBe(STALE_VIEW_POLL_MS)
   })
 })
 

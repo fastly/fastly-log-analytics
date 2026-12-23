@@ -263,7 +263,11 @@ export function useSyncStatus(opts?: { enabled?: boolean }) {
     queryKey: queryKeys.syncStatus(activeServiceId),
     queryFn: async ({ signal }) =>
       (await unwrapClient(
-        client.GET('/api/sync-status', { signal, params: { query: { skip_fos: true } } }),
+        client.GET('/api/sync-status', {
+          signal,
+          params: { query: { skip_fos: true } },
+          ...({ priority: 'low' } as object),
+        }),
       )) as SyncStatus,
     enabled:
       callerEnabled &&
