@@ -340,7 +340,7 @@ pub fn transform_rt_response(rt_json: &Value, now: u64) -> Value {
         .collect();
 
     let estimated_cost = (total_requests as f64 / 10_000.0) * 0.008
-        + (total_bandwidth as f64 / 1_073_741_824.0) * 0.08;
+        + (total_bandwidth as f64 / 1_000_000_000.0) * 0.08;
     let origin_offload = round_dp(total_origin_offload / n, 4);
 
     let hit_latency_ms = round_dp((sum_hit_time / n) * 1000.0, 2);
@@ -1096,6 +1096,7 @@ mod tests {
         assert_eq!(data["error_rate"], 0.1);
         assert_eq!(data["cache_hit_ratio"], 0.8421);
         assert_eq!(data["bandwidth_mbps"], 10.0);
+        assert_eq!(data["estimated_cost_usd"], 0.00018);
         assert_eq!(data["waf_blocked"], 3);
         assert_eq!(data["bot_challenge_starts"], 5);
         assert_eq!(data["vcl_recv_time_ms"], 3.35);

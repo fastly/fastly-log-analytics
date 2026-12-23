@@ -192,14 +192,14 @@ export function priceKvStorageGb(
   return priceProgressive(gbMonths, 1, KV_STORAGE_TIERS, ratePerGb, LIST_RATES.kv_storage_rate_per_gb_month);
 }
 
-export const KV_BINARY_GIB = 1_073_741_824;
+export const BYTES_PER_GB = 1_000_000_000;
 
-export function kvStorageGibMonthsFromHourlyMax(hourlyMaxBytes: readonly number[], hoursInMonth = 720): number {
+export function kvStorageGbMonthsFromHourlyMax(hourlyMaxBytes: readonly number[], hoursInMonth = 720): number {
   if (hourlyMaxBytes.length === 0 || hoursInMonth <= 0) return 0;
   let total = 0;
   for (const bytes of hourlyMaxBytes) {
     if (Number.isFinite(bytes) && bytes > 0) {
-      total += bytes / KV_BINARY_GIB / hoursInMonth;
+      total += bytes / BYTES_PER_GB / hoursInMonth;
     }
   }
   return total;

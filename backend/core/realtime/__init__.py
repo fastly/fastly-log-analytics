@@ -301,7 +301,7 @@ def transform_rt_response(rt_json: dict) -> dict:
         if c["errors"] > 0 and c["requests"] > 0 and c["errors"] / c["requests"] > 0.05
     ]
 
-    estimated_cost = (total_requests / 10_000) * 0.008 + (total_bandwidth / 1_073_741_824) * 0.08
+    estimated_cost = (total_requests / 10_000) * 0.008 + (total_bandwidth / 1_000_000_000) * 0.08
 
     origin_offload = round(total_origin_offload / n, 4)
 

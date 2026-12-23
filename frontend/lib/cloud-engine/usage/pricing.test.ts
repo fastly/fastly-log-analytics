@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  KV_BINARY_GIB,
-  kvStorageGibMonthsFromHourlyMax,
+  BYTES_PER_GB,
+  kvStorageGbMonthsFromHourlyMax,
   priceCdnEgress,
   priceCdnRequests,
   priceComputeRequests,
@@ -28,7 +28,7 @@ describe("Fastly tiered monthly pricing", () => {
     expect(priceKvClassB(1_000_000)).toBe(0);
     expect(priceKvStorageGb(1)).toBe(0);
     expect(priceKvStorageGb(3)).toBeCloseTo(1.0, 6);
-    expect(kvStorageGibMonthsFromHourlyMax(Array.from({ length: 720 }, () => 2 * KV_BINARY_GIB))).toBeCloseTo(2, 6);
+    expect(kvStorageGbMonthsFromHourlyMax(Array.from({ length: 720 }, () => 2 * BYTES_PER_GB))).toBeCloseTo(2, 6);
     expect(priceSecrets(10)).toBe(0);
   });
 
