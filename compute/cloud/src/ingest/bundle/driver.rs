@@ -182,6 +182,9 @@ pub(super) struct State {
     pub(super) revisited_at: i64,
     /// Replaced bundles and when they may be deleted.
     pub(super) retire: BTreeMap<String, i64>,
+    /// Byte sizes of retired bundles so cross-execution deletes credit exact `bytes_deleted`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) retire_sizes: BTreeMap<String, u64>,
     #[serde(default)]
     pub(super) inventory: Option<crate::ingest::catalog::bundles::Inventory>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1253,7 +1256,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         built_generation: self.catalog.generation,
                     });
                 } else {
+                    let bytes = body.len() as u64;
                     self.store.put(&open_key, body)?;
+                    state.retire_sizes.insert(open_key.clone(), bytes);
                     let old = state.open_bundles.insert(job.start, open_key.clone());
                     self.retire(state, old, Some(&open_key));
                 }
@@ -1364,6 +1369,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             // the catalog retires it in that same commit and deletes it after its grace.
             if self.cataloged(&old) {
                 return;
+            }
+            if let Some(size) = self
+                .store
+                .runtime
+                .usage_agg()
+                .and_then(|usage| usage.size_of(&old))
+            {
+                state.retire_sizes.insert(old.clone(), size);
             }
             state.retire.insert(old, self.now + RETIRE_GRACE_S);
         }
@@ -1885,6 +1898,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 || referenced.is_some_and(|r| r.contains(key))
             {
                 state.retire.remove(key);
+                state.retire_sizes.remove(key);
             }
             referenced.is_some_and(|r| !r.contains(key))
                 && !catalog.bundle_retired.contains_key(key)
@@ -1897,11 +1911,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             self.report.more_pending = true;
             return;
         }
+        if let Some(usage) = self.store.runtime.usage_agg() {
+            usage.note_sizes(
+                due.iter()
+                    .filter_map(|key| state.retire_sizes.get(key).copied().map(|sz| (key.as_str(), sz))),
+            );
+        }
         match self.store.delete_objects(&due) {
             Ok(result) => {
                 self.report.deleted += result.deleted.len() as u64;
                 for key in result.deleted {
                     state.retire.remove(&key);
+                    state.retire_sizes.remove(&key);
                 }
             }
             Err(error) => self.report.errors.push(error),

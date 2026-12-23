@@ -346,6 +346,16 @@ impl UsageAgg {
         }
     }
 
+    /// Looks up a previously noted object size without removing it.
+    pub fn size_of(&self, key: &str) -> Option<u64> {
+        let sizes = self.sizes.borrow();
+        sizes
+            .recent
+            .get(key)
+            .or_else(|| sizes.older.get(key))
+            .copied()
+    }
+
     pub fn forget_sizes(&self, keys: &[String]) {
         let mut sizes = self.sizes.borrow_mut();
         for key in keys {

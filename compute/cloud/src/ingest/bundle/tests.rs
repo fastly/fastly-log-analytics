@@ -5407,6 +5407,7 @@ fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited(
         objects: RefCell<BTreeMap<String, Vec<u8>>>,
         cas_keys: RefCell<Vec<String>>,
         remaining: Cell<u32>,
+        usage: crate::telemetry::usage::UsageAgg,
     }
     impl SetupStores for MockRt {
         fn config_present(&self, _: &str) -> Result<bool, String> {
@@ -5505,6 +5506,9 @@ fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited(
         fn admin_remaining_calls(&self) -> u32 {
             self.remaining.get()
         }
+        fn usage_agg(&self) -> Option<&crate::telemetry::usage::UsageAgg> {
+            Some(&self.usage)
+        }
         fn heap_mib(&self) -> Option<u32> {
             Some(48)
         }
@@ -5550,6 +5554,7 @@ fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited(
                     next_hour: Some(NOW),
                     revisited_at: NOW,
                     retire: BTreeMap::from([(retired_key.clone(), NOW - 1)]),
+                    retire_sizes: BTreeMap::from([(retired_key.clone(), 4242)]),
                     ..State::default()
                 })
                 .unwrap(),
@@ -5562,6 +5567,7 @@ fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited(
             objects: RefCell::new(objects),
             cas_keys: RefCell::new(Vec::new()),
             remaining: Cell::new(remaining),
+            usage: crate::telemetry::usage::UsageAgg::default(),
         }
     };
     fn make_store<'a, R: Runtime>(runtime: &'a R, service: &'a Service) -> Store<'a, R> {
@@ -5584,6 +5590,13 @@ fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited(
     assert_eq!(*rt.cas_keys.borrow(), vec![STATE_KEY.to_owned()]);
     assert_eq!(rt.kv.borrow()[CMCD_STATE_KEY].1["led"], json!(0));
     assert_eq!(rt.kv.borrow()[STATE_KEY].1["led"], json!(NOW));
+    let rows = rt
+        .usage
+        .drain_rows(&crate::auth::settings::UsageLogging::default());
+    let del = rows.iter().find(|r| r["op"] == "DELETE_OBJECTS").unwrap();
+    assert_eq!(del["bytes_deleted"], 4242);
+    assert_eq!(del["bytes_deleted_complete"], true);
+    assert!(rt.kv.borrow()[STATE_KEY].1.get("retire_sizes").is_none());
 
     // (b) When calls run out after the idle leader with unvisited pending work on request, cmcd
     // still rotates behind request so request runs first on the next tick.
