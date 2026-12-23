@@ -1344,16 +1344,22 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
       1e9;
     const frontGbPerDay = b.cdnBandwidthBytes / 1e9 / W;
     const frontReqsPerDay = b.cdnRequests / W;
-    const modeledFilesPerDay = rawFilesPerDay(inputs);
     setUnit(
       "deliveryGbPerDay",
       computeBandwidthBytes / 1e9 / W +
         Math.max(0, frontGbPerDay - measuredRawGbPerDay - measuredProbesGbPerDay),
     );
-    setUnit(
-      "frontRequestsPerDay",
-      Math.max(0, frontReqsPerDay - units.frontRequestsPerFile * modeledFilesPerDay - measuredProbesPerDay),
-    );
+    // Subtract every front request `estimateMonthly` already models (files, probes, summaries,
+    // segments, RUM, compaction) so measured `billing.cdnRequests` is never double-counted.
+    const modeledFrontReqsPerDay =
+      estimateMonthly(
+        inputs,
+        { ...units, frontRequestsPerDay: 0 },
+        LIST_PRICE_RATES,
+        compaction,
+        { relay: m.service?.ingest_relay ?? 0 },
+      ).totals.frontRequests / MONTH_DAYS;
+    setUnit("frontRequestsPerDay", Math.max(0, frontReqsPerDay - modeledFrontReqsPerDay));
   }
   if (m.fixedStoredBytes !== null) {
     setUnit("fixedStoredGb", m.fixedStoredBytes / 1e9);

@@ -1417,12 +1417,14 @@ describe("session scorer in the Cloud monthly estimate", () => {
         },
       ],
     });
-    const est = estimateMonthly(measured.inputs, measured.units, LIST_PRICE_RATES);
+    const est = estimateMonthly(measured.inputs, measured.units, LIST_PRICE_RATES, measured.compaction, {
+      relay: measured.relay,
+    });
     const delivery = est.lines.find((l) => l.id === "delivery")!;
     // 30 * (57.51 GB front + 1/7 GB compute) ~= 1729.6 GB -> ~$195 egress (not $0.0000).
     expect(est.totals.egressGb).toBeCloseTo(30 * (DAY_GB + 1 / 7), 1);
-    expect(est.totals.frontRequests).toBeGreaterThanOrEqual(30 * DAY_REQS);
-    expect(est.totals.frontRequests).toBeLessThan(30 * DAY_REQS * 1.01);
+    // Exact to the single request: no double-count from summaries/segments/RUM/compaction.
+    expect(est.totals.frontRequests).toBeCloseTo(30 * DAY_REQS, 0);
     expect(delivery.parts?.find((p) => p.label === "Egress")?.usd ?? 0).toBeGreaterThan(190);
   });
 });
