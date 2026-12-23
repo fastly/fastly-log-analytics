@@ -242,7 +242,10 @@ def test_archive_replay_requires_verifiable_wire_record(raw: str | None) -> None
 @pytest.mark.no_postgres
 def test_orphaned_deep_crawl_requires_captured_referer_for_empty_string() -> None:
     detection = DETECTIONS["orphaned_deep_crawl"]
-    expected_clause = "((mapContains(custom_fields, 'referer') AND referer = '') OR referer = '-')"
+    expected_clause = (
+        "((referer = '' AND (bitAnd(capture_v1, 32768) != 0 "
+        "OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR referer = '-')"
+    )
     assert expected_clause in detection.row_filter
 
     rendered = _base_sql(detection, "orphaned_deep_crawl")

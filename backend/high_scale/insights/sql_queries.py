@@ -1009,11 +1009,11 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "orphaned_deep_crawl": Detection(
         ("ip", "url", "referer"),
-        """ , win AS (SELECT ip, countIf(is_w) AS w_reqs, uniqExactIf(url, is_w) AS w_distinct_urls, countIf(is_b) AS b_reqs FROM base WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 50) GROUP BY ip HAVING w_reqs >= 50 AND w_distinct_urls >= 10)
+        """ , win AS (SELECT ip, countIf(is_w) AS w_reqs, uniqExactIf(url, is_w) AS w_distinct_urls, countIf(is_b) AS b_reqs FROM base GROUP BY ip HAVING w_reqs >= 50 AND w_distinct_urls >= 10)
     SELECT ip AS label, w_reqs, w_distinct_urls, b_reqs, w_reqs * 1.0 / greatest(toFloat64(w_distinct_urls), 1.0) AS requests_per_url,
         w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio
     FROM win ORDER BY w_reqs DESC LIMIT 15 """,
-        row_filter="url LIKE '/%/%/%' AND url NOT LIKE '%.%' AND ((mapContains(custom_fields, 'referer') AND referer = '') OR referer = '-')",
+        row_filter="url LIKE '/%/%/%' AND url NOT LIKE '%.%' AND ((referer = '' AND (bitAnd(capture_v1, 32768) != 0 OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR referer = '-')",
         prewhere="custom_fields['referer'] IN ('', '-')",
         baseline_sampled=True,
     ),
@@ -1195,6 +1195,7 @@ def _base_sql(
                 "crawler_disparity",
                 "stale_browser_version",
                 "shield_path_degradation",
+                "orphaned_deep_crawl",
             )
         ):
             where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
