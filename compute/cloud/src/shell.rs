@@ -1139,11 +1139,27 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
                 let response = crate::admin::handle(self.runtime, &user.id, request);
                 if path == "/api/services" {
-                    let response = if user.role != Role::Admin {
+                    let mut response = if user.role != Role::Admin {
                         redact_services(response)
                     } else {
                         response
                     };
+                    if response.status == 200 {
+                        if is_fresh_query(request) {
+                            response = response.header("cache-control", "private, no-store");
+                        } else if let Some(sid) = crate::admin::installed_service_id(self.runtime) {
+                            response = response
+                                .header(
+                                    "cache-control",
+                                    "private, max-age=30, stale-while-revalidate=120",
+                                )
+                                .header(
+                                    "surrogate-control",
+                                    "max-age=30, stale-while-revalidate=120",
+                                )
+                                .header("surrogate-key", format!("fla-config-{sid}"));
+                        }
+                    }
                     return Ok(crate::http::with_etag(request, response));
                 }
                 if response.status == 200 {
@@ -1164,8 +1180,17 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     match crate::admin::bot_sources::handle(self.runtime, request) {
                         Ok(response) => {
                             if response.status == 200 {
-                                let response =
-                                    response.header("cache-control", "private, max-age=300");
+                                let response = if is_fresh_query(request) {
+                                    response.header("cache-control", "private, no-store")
+                                } else {
+                                    response
+                                        .header("cache-control", "private, max-age=300")
+                                        .header(
+                                            "surrogate-control",
+                                            "max-age=300, stale-while-revalidate=60",
+                                        )
+                                        .header("surrogate-key", "fla-bot-classifier")
+                                };
                                 crate::http::with_etag(request, response)
                             } else {
                                 response
@@ -1272,6 +1297,23 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     crate::admin::dr::sync_best_effort(self.runtime, &service);
                 }
                 if request.method == "GET" && path.starts_with("/api/views/") {
+                    let response = if response.status == 200
+                        && user.role != Role::AnalystNoPii
+                        && !is_fresh_query(request)
+                    {
+                        response
+                            .header(
+                                "cache-control",
+                                "private, max-age=30, stale-while-revalidate=120",
+                            )
+                            .header(
+                                "surrogate-control",
+                                "max-age=30, stale-while-revalidate=120",
+                            )
+                            .header("surrogate-key", format!("fla-views-{}", service.service_id))
+                    } else {
+                        response
+                    };
                     return Ok(crate::http::with_etag(request, response));
                 }
                 return Ok(response);
@@ -1410,9 +1452,31 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             Err(_) => error(503, "Ingestion catalog is unavailable."),
                         }
                     }
-                    "/api/files" => api_json(self.timed("list", || {
-                        api::files(self.runtime, &service, query, started)
-                    })),
+                    "/api/files" => {
+                        let result = self.timed("list", || {
+                            api::files(self.runtime, &service, query, started)
+                        });
+                        let ops_cache_kind = match (&result, wanted("dataset")) {
+                            (Ok(value), Some(dataset))
+                                if value["complete"].as_bool() == Some(true)
+                                    && wanted("cursor").is_none()
+                                    && wanted("since_generation").is_none()
+                                    && wanted("fork").is_none()
+                                    && !is_fresh_query(request) =>
+                            {
+                                dataset.strip_prefix("ops:").map(str::to_owned)
+                            }
+                            _ => None,
+                        };
+                        let mut response = api_json(result);
+                        if let Some(kind) = ops_cache_kind {
+                            response = response
+                                .header("cache-control", "private, max-age=60")
+                                .header("surrogate-control", "max-age=60")
+                                .header("surrogate-key", format!("fla-fos-ops-{kind}"));
+                        }
+                        response
+                    }
                     "/api/file" => {
                         match self.timed("resolve", || {
                             api::file(self.runtime, &service, query, request.header("range"))
@@ -1469,7 +1533,24 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             }
                             None => Err((503, "Storage credentials unavailable.")),
                         };
-                        api_json(result)
+                        let mut response = api_json(result);
+                        if response.status == 200 && !is_fresh_query(request) {
+                            let today_start = (now as i64) - (now as i64).rem_euclid(86_400);
+                            let recent = to_s > today_start.saturating_sub(86_400);
+                            let (browser_max_age, edge_max_age) =
+                                if recent { (60, 300) } else { (300, 3600) };
+                            response = response
+                                .header(
+                                    "cache-control",
+                                    format!("private, max-age={browser_max_age}"),
+                                )
+                                .header("surrogate-control", format!("max-age={edge_max_age}"))
+                                .header(
+                                    "surrogate-key",
+                                    format!("fla-ngwaf-bots-{}", service.service_id),
+                                );
+                        }
+                        response
                     }
                     _ => {
                         let response = api_json(api::extents(self.runtime, &service, started));
@@ -1559,15 +1640,32 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 };
                 let name = path.trim_start_matches("/api/");
                 let sid = crate::admin::installed_service_id(self.runtime);
+                let skip_edge_cache = fresh || is_fresh_query(request);
+                let with_admin_status_cache = |resp: Response| -> Response {
+                    if skip_edge_cache {
+                        return resp.header("cache-control", "private, no-store");
+                    }
+                    let Some(sid) = sid.as_deref() else {
+                        return resp;
+                    };
+                    resp.header(
+                        "cache-control",
+                        "private, max-age=15, stale-while-revalidate=30",
+                    )
+                    .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
+                    .header("surrogate-key", crate::admin::status_surrogate(sid))
+                };
                 let cache_key = sid
                     .as_deref()
                     .map(|sid| crate::admin::status_cache_key(name, sid));
                 if !fresh {
                     if let Some(key) = &cache_key {
                         if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(key) {
-                            return Ok(Response::new(200, body)
-                                .header("content-type", "application/json")
-                                .private());
+                            return Ok(with_admin_status_cache(
+                                Response::new(200, body)
+                                    .header("content-type", "application/json")
+                                    .private(),
+                            ));
                         }
                     }
                 }
@@ -1585,12 +1683,14 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         body.clone(),
                         Vec::new(),
                     );
-                    return Ok(Response::new(200, body)
-                        .header("content-type", "application/json")
-                        .private()
-                        .compress_hint());
+                    return Ok(with_admin_status_cache(
+                        Response::new(200, body)
+                            .header("content-type", "application/json")
+                            .private()
+                            .compress_hint(),
+                    ));
                 }
-                return Ok(json_response(payload));
+                return Ok(with_admin_status_cache(json_response(payload)));
             }
             if path == "/api/cron-runs/trigger" && request.method == "POST" {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
@@ -6207,6 +6307,17 @@ mod tests {
 
         let services = admin_shell.handle(&bootstrap_request("/api/services", Some(&cookie_hdr)));
         assert_eq!(services.status, 200);
+        assert_eq!(
+            services
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=30, stale-while-revalidate=120")
+        );
+        assert_eq!(
+            services.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-config-fixtureService12345678")
+        );
         let services_etag = services
             .headers
             .get("etag")
@@ -6218,11 +6329,33 @@ mod tests {
             .insert("if-none-match".into(), services_etag);
         assert_eq!(admin_shell.handle(&services_304_req).status, 304);
 
+        let services_fresh = admin_shell.handle(&bootstrap_request(
+            "/api/services?fresh=true",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(services_fresh.status, 200);
+        assert_eq!(
+            services_fresh
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!services_fresh.headers.contains_key("surrogate-control"));
+
         let views = admin_shell.handle(&bootstrap_request(
             "/api/views/fixtureService12345678",
             Some(&cookie_hdr),
         ));
         assert_eq!(views.status, 200);
+        assert_eq!(
+            views.headers.get("surrogate-control").map(String::as_str),
+            Some("max-age=30, stale-while-revalidate=120")
+        );
+        assert_eq!(
+            views.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-views-fixtureService12345678")
+        );
         let views_etag = views.headers.get("etag").cloned().expect("views etag");
         let mut views_304_req =
             bootstrap_request("/api/views/fixtureService12345678", Some(&cookie_hdr));
@@ -6231,11 +6364,29 @@ mod tests {
             .insert("if-none-match".into(), views_etag);
         assert_eq!(admin_shell.handle(&views_304_req).status, 304);
 
+        let masked_views = masked_shell.handle(&bootstrap_request(
+            "/api/views/fixtureService12345678",
+            Some(&format!("fla_session={masked_cookie}")),
+        ));
+        assert_eq!(masked_views.status, 200);
+        assert!(!masked_views.headers.contains_key("surrogate-control"));
+
         let classifier = admin_shell.handle(&bootstrap_request(
             "/api/bot-sources/classifier",
             Some(&cookie_hdr),
         ));
         assert_eq!(classifier.status, 200);
+        assert_eq!(
+            classifier
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=300, stale-while-revalidate=60")
+        );
+        assert_eq!(
+            classifier.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-bot-classifier")
+        );
         let classifier_etag = classifier
             .headers
             .get("etag")
@@ -6247,6 +6398,179 @@ mod tests {
             .headers
             .insert("if-none-match".into(), classifier_etag);
         assert_eq!(admin_shell.handle(&classifier_304_req).status, 304);
+
+        for admin_path in ["/api/sync-status", "/api/cron-runs"] {
+            let ok = admin_shell.handle(&bootstrap_request(admin_path, Some(&cookie_hdr)));
+            assert_eq!(ok.status, 200, "{admin_path}");
+            assert_eq!(
+                ok.headers.get("surrogate-control").map(String::as_str),
+                Some("max-age=30, stale-while-revalidate=15"),
+                "{admin_path}"
+            );
+            assert_eq!(
+                ok.headers.get("surrogate-key").map(String::as_str),
+                Some("fla-status-fixtureService12345678"),
+                "{admin_path}"
+            );
+            let fresh_resp = admin_shell.handle(&bootstrap_request(
+                &format!("{admin_path}?fresh=true"),
+                Some(&cookie_hdr),
+            ));
+            assert_eq!(fresh_resp.status, 200, "{admin_path}?fresh");
+            assert_eq!(
+                fresh_resp.headers.get("cache-control").map(String::as_str),
+                Some("private, no-store")
+            );
+            assert!(!fresh_resp.headers.contains_key("surrogate-control"));
+        }
+
+        struct FosListRt<'a>(&'a Platform);
+        impl SetupStores for FosListRt<'_> {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.0.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.0.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.0.state_linked()
+            }
+        }
+        impl Runtime for FosListRt<'_> {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(self.0)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(self.0)
+            }
+            fn checks(&self, deep: bool) -> Result<Value, String> {
+                self.0.checks(deep)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.0.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.0.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.0.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                Runtime::admin_get(self.0, key)
+            }
+            fn admin_fos(
+                &self,
+                _request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let mut fos_platform = self::platform(true);
+        fos_platform
+            .secrets
+            .insert("cdn_key".into(), "c".repeat(48));
+        fos_platform
+            .secrets
+            .insert("fos_ak.PRIVATE_ACCESS".into(), "ak-test".into());
+        fos_platform
+            .secrets
+            .insert("fos_sk.PRIVATE_SECRET".into(), "sk-test".into());
+        seed_bootstrap_service(&fos_platform);
+        {
+            let mut records = fos_platform.records.borrow_mut();
+            let sid = "fixtureService12345678";
+            let mut svc = records.remove("svc:fixtureService").expect("svc record");
+            svc.value["service_id"] = json!(sid);
+            records.insert(format!("svc:{sid}"), svc);
+            let install = records.get_mut("admin:install").expect("install record");
+            install.value["service_id"] = json!(sid);
+        }
+        let fos_rt = FosListRt(&fos_platform);
+        let fos_shell = Shell::new(&fos_rt, &admin_state, &[]);
+
+        let now = Runtime::now(&fos_platform);
+        let ngwaf_closed = fos_shell.handle(&bootstrap_request(
+            "/api/security/ngwaf-bots?from=-90000&to=-86400",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(ngwaf_closed.status, 200);
+        assert_eq!(
+            ngwaf_closed
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=3600")
+        );
+        assert_eq!(
+            ngwaf_closed
+                .headers
+                .get("surrogate-key")
+                .map(String::as_str),
+            Some("fla-ngwaf-bots-fixtureService12345678")
+        );
+
+        let ngwaf_recent = fos_shell.handle(&bootstrap_request(
+            &format!("/api/security/ngwaf-bots?from=0&to={now}"),
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(ngwaf_recent.status, 200);
+        assert_eq!(
+            ngwaf_recent
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=300")
+        );
+        assert_eq!(
+            ngwaf_recent
+                .headers
+                .get("surrogate-key")
+                .map(String::as_str),
+            Some("fla-ngwaf-bots-fixtureService12345678")
+        );
+
+        let ops_ok = fos_shell.handle(&bootstrap_request(
+            "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(ops_ok.status, 200);
+        assert_eq!(
+            ops_ok.headers.get("surrogate-control").map(String::as_str),
+            Some("max-age=60")
+        );
+        assert_eq!(
+            ops_ok.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-fos-ops-api_telemetry")
+        );
+
+        for uncached_files in [
+            "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
+        ] {
+            let resp = fos_shell.handle(&bootstrap_request(uncached_files, Some(&cookie_hdr)));
+            assert_eq!(
+                resp.headers.get("cache-control").map(String::as_str),
+                Some("private, no-store"),
+                "{uncached_files}"
+            );
+            assert!(
+                !resp.headers.contains_key("surrogate-control"),
+                "{uncached_files}"
+            );
+        }
     }
 
     #[test]

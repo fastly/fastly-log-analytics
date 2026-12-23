@@ -487,6 +487,21 @@ const BILLING_MAX_SPAN_S: u64 = 31 * 86_400;
 const COMPUTE_BILLING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 const COMPUTE_BILLING_PARTIAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn apply_billing_cache_headers(response: Response, billing: &Value) -> Response {
+    if billing["available"].as_bool() == Some(false) {
+        return response.header("cache-control", "private, no-store");
+    }
+    let max_age = if billing.get("scorer_unavailable").is_some() {
+        30
+    } else {
+        120
+    };
+    response
+        .header("cache-control", format!("private, max-age={max_age}"))
+        .header("surrogate-control", format!("max-age={max_age}"))
+        .header("surrogate-key", "fla-compute-billing")
+}
+
 fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     let param = |name: &str| {
         crate::http::query_value(query, name).and_then(|value| value.parse::<u64>().ok())
@@ -503,7 +518,9 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     if crate::shell::cache_ops_remaining(runtime) > 2 {
         if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
             if let Ok(billing) = serde_json::from_slice::<Value>(&body) {
-                return done(billing, None);
+                let mut outcome = done(billing.clone(), None);
+                outcome.response = apply_billing_cache_headers(outcome.response, &billing);
+                return outcome;
             }
         }
     }
@@ -525,7 +542,9 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
                     );
                 }
             }
-            done(billing, None)
+            let mut outcome = done(billing.clone(), None);
+            outcome.response = apply_billing_cache_headers(outcome.response, &billing);
+            outcome
         }
         Err(error) => done(
             json!({
@@ -645,14 +664,22 @@ fn service_stats(runtime: &impl Runtime, query: &str) -> Outcome {
             }))
         })
         .collect();
-    done(
+    let current_hour = runtime.now() / 3600 * 3600;
+    let max_age = if to > current_hour { 60 } else { 300 };
+    let mut outcome = done(
         json!({
             "service_id": service.service_id, "from": from, "to": to,
             "sample_rate": sample_rate, "edge_only": edge_only,
             "hours": hours,
         }),
         None,
-    )
+    );
+    outcome.response = outcome
+        .response
+        .header("cache-control", format!("private, max-age={max_age}"))
+        .header("surrogate-control", format!("max-age={max_age}"))
+        .header("surrogate-key", traffic_rows_surrogate(&service.service_id));
+    outcome
 }
 
 /// Complete UTC days of logged-service traffic the cost estimate averages, as in v3's prefill.
@@ -815,7 +842,19 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                 }
             }
             traffic["logging"] = logging;
-            done(traffic, None)
+            let unavailable = traffic["available"].as_bool() == Some(false);
+            let mut outcome = done(traffic, None);
+            if !unavailable {
+                outcome.response = outcome
+                    .response
+                    .header(
+                        "cache-control",
+                        "private, max-age=60, stale-while-revalidate=60",
+                    )
+                    .header("surrogate-control", "max-age=60, stale-while-revalidate=60")
+                    .header("surrogate-key", traffic_rows_surrogate(&service.service_id));
+            }
+            outcome
         }
         Err(error) => done(
             json!({
@@ -5801,8 +5840,32 @@ mod tests {
         };
         let first = compute_billing(&partial_rt, query);
         assert_eq!(first.response.status, 200);
+        assert_eq!(
+            first
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=30")
+        );
+        assert_eq!(
+            first
+                .response
+                .headers
+                .get("surrogate-key")
+                .map(String::as_str),
+            Some("fla-compute-billing")
+        );
         let second = compute_billing(&partial_rt, query);
         assert_eq!(second.response.status, 200);
+        assert_eq!(
+            second
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=30")
+        );
         assert_eq!(partial_rt.calls.get(), 1);
         assert_eq!(
             partial_rt
@@ -5821,8 +5884,34 @@ mod tests {
             cache: RefCell::new(BTreeMap::new()),
             ttls: RefCell::new(BTreeMap::new()),
         };
-        assert_eq!(compute_billing(&full_rt, query).response.status, 200);
-        assert_eq!(compute_billing(&full_rt, query).response.status, 200);
+        let full_first = compute_billing(&full_rt, query);
+        assert_eq!(full_first.response.status, 200);
+        assert_eq!(
+            full_first
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=120")
+        );
+        assert_eq!(
+            full_first
+                .response
+                .headers
+                .get("surrogate-key")
+                .map(String::as_str),
+            Some("fla-compute-billing")
+        );
+        let full_second = compute_billing(&full_rt, query);
+        assert_eq!(full_second.response.status, 200);
+        assert_eq!(
+            full_second
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=120")
+        );
         assert_eq!(full_rt.calls.get(), 1);
         assert_eq!(
             full_rt.ttls.borrow().values().copied().collect::<Vec<_>>(),
@@ -5836,7 +5925,187 @@ mod tests {
             cache: RefCell::new(BTreeMap::new()),
             ttls: RefCell::new(BTreeMap::new()),
         };
-        assert_eq!(compute_billing(&err_rt, query).response.status, 200);
+        let err_resp = compute_billing(&err_rt, query);
+        assert_eq!(err_resp.response.status, 200);
+        assert_eq!(
+            err_resp
+                .response
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!err_resp.response.headers.contains_key("surrogate-control"));
+        assert!(!err_resp.response.headers.contains_key("surrogate-key"));
         assert!(err_rt.cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn service_stats_and_logged_traffic_emit_surrogate_headers_and_no_store_on_error() {
+        struct UsageRt {
+            base: TestRt,
+            now_s: u64,
+            stats_reply: RefCell<Result<Value, String>>,
+            traffic_reply: RefCell<Result<Value, String>>,
+        }
+        impl crate::setup::SetupStores for UsageRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.base.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.base.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for UsageRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                self.base.config(key)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.now_s
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.base.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                Some("svc-usage".into())
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                Some("1".into())
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.base.admin_get(key)
+            }
+            fn service_stats(
+                &self,
+                _service_id: &str,
+                _from: u64,
+                _to: u64,
+                _fields: &[&str],
+            ) -> Result<Value, String> {
+                self.stats_reply.borrow().clone()
+            }
+            fn logged_traffic(
+                &self,
+                _service_id: &str,
+                _from: u64,
+                _to: u64,
+            ) -> Result<Value, String> {
+                self.traffic_reply.borrow().clone()
+            }
+        }
+
+        let now_s = 1_700_006_400 + 1_200; // 20m into exact UTC hour 1_700_006_400
+        let rt = UsageRt {
+            base: TestRt::default(),
+            now_s,
+            stats_reply: RefCell::new(Ok(json!([]))),
+            traffic_reply: RefCell::new(Ok(json!({"days": []}))),
+        };
+        rt.base.kv.borrow_mut().insert(
+            "admin:install".into(),
+            json!({"service_id": "svc1", "job_id": null, "fence": 0}),
+        );
+        rt.base.kv.borrow_mut().insert(
+            "svc:svc1".into(),
+            json!({
+                "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+                "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+                "log_period": 60, "sample_rate": 100, "edge_only": false, "custom_condition": "",
+                "fos_bucket": "bucket-a", "fos_prefix": "", "fos_region": "us-east-1",
+                "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+                "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+                "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+                "last_reconcile": null, "pending_job_id": null, "rum": {"enabled": false}
+            }),
+        );
+
+        let closed = service_stats(&rt, "from=1700002800000&to=1700006400000");
+        assert_eq!(closed.response.status, 200);
+        assert_eq!(
+            closed
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=300")
+        );
+        assert_eq!(
+            closed
+                .response
+                .headers
+                .get("surrogate-key")
+                .map(String::as_str),
+            Some("fla-traffic-rows-svc1")
+        );
+
+        let open = service_stats(&rt, "from=1700006400000&to=1700010000000");
+        assert_eq!(open.response.status, 200);
+        assert_eq!(
+            open.response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=60")
+        );
+
+        *rt.stats_reply.borrow_mut() = Err("stats_down".into());
+        let stats_err = service_stats(&rt, "from=1700002800000&to=1700006400000");
+        assert_eq!(stats_err.response.status, 200);
+        assert_eq!(
+            stats_err
+                .response
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!stats_err.response.headers.contains_key("surrogate-control"));
+
+        let traffic_ok = logged_traffic(&rt);
+        assert_eq!(traffic_ok.response.status, 200);
+        assert_eq!(
+            traffic_ok
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=60, stale-while-revalidate=60")
+        );
+        assert_eq!(
+            traffic_ok
+                .response
+                .headers
+                .get("surrogate-key")
+                .map(String::as_str),
+            Some("fla-traffic-rows-svc1")
+        );
+
+        *rt.traffic_reply.borrow_mut() = Err("traffic_down".into());
+        let traffic_err = logged_traffic(&rt);
+        assert_eq!(traffic_err.response.status, 200);
+        assert_eq!(
+            traffic_err
+                .response
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!traffic_err
+            .response
+            .headers
+            .contains_key("surrogate-control"));
     }
 }
