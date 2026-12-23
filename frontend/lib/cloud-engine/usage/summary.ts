@@ -2609,7 +2609,7 @@ type UsageSummaryResult = UsageSummary & {
   totalUsd: number;
 };
 
-const SUMMARY_TTL_MS = 15_000;
+const SUMMARY_TTL_MS = 60_000;
 const sharedUsageSummaries = createSharedRequests<UsageSummaryResult>();
 const settledUsageSummaries = new Map<
   string,

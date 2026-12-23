@@ -484,6 +484,8 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
 const BILLING_MAX_SPAN_S: u64 = 31 * 86_400;
 
 /// Fastly's billed Compute usage for `from`..`to` (epoch ms), to reconcile the logged counts.
+const COMPUTE_BILLING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     let param = |name: &str| {
         crate::http::query_value(query, name).and_then(|value| value.parse::<u64>().ok())
@@ -495,8 +497,32 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     if from >= to || to - from > BILLING_MAX_SPAN_S {
         return fail(400, "invalid_range");
     }
+    let scope = runtime.compute_service_id().unwrap_or_default();
+    let cache_key = format!("billing-v1:{scope}:{}:{}", from / 60, to / 60);
+    if crate::shell::cache_ops_remaining(runtime) > 2 {
+        if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
+            if let Ok(billing) = serde_json::from_slice::<Value>(&body) {
+                return done(billing, None);
+            }
+        }
+    }
     match runtime.compute_billing(from, to) {
-        Ok(billing) => done(billing, None),
+        Ok(billing) => {
+            if billing.get("scorer_unavailable").is_none()
+                && crate::shell::cache_ops_remaining(runtime) > 2
+            {
+                if let Ok(bytes) = serde_json::to_vec(&billing) {
+                    let _ = runtime.core_cache_put(
+                        &cache_key,
+                        &["fla-compute-billing"],
+                        COMPUTE_BILLING_CACHE_TTL,
+                        bytes,
+                        Vec::new(),
+                    );
+                }
+            }
+            done(billing, None)
+        }
         Err(error) => done(
             json!({
                 "available": false,
