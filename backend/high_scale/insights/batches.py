@@ -66,6 +66,7 @@ def _parse_int(value: Any) -> int | None:
 
 _CANDIDATE_LIMIT = 500
 _URL_PERF_CANDIDATE_LIMIT = 2000
+_IP_OUTLIER_CANDIDATE_LIMIT = 2000
 _IP_ABUSE_CANDIDATE_LIMIT = 2000
 _FP_SPREAD_CANDIDATE_LIMIT = 2000
 _CANDIDATE_JSON_MAX_WIRE_BYTES = 65536
@@ -1192,7 +1193,7 @@ def _build_ip_outlier_candidates(
         f"/* insight:batch_ip_outlier_candidates */ SELECT client_ip AS k {ip_out_win_from} "
         f"GROUP BY client_ip HAVING countIf({COLUMNS['req_header_bytes']} > 0) >= 3 "
         f"OR countIf({COLUMNS['conn_requests']} > 0) >= 5 "
-        f"LIMIT {_CANDIDATE_LIMIT + 1}"
+        f"LIMIT {_IP_OUTLIER_CANDIDATE_LIMIT + 1}"
     )
 
 
@@ -1219,12 +1220,16 @@ def _build_ip_outlier(
     stride = max(1, row_sample_stride)
     ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
     ip_cands = candidates.get("ip") if candidates is not None else None
+    empty_ip_cands = isinstance(ip_cands, list) and not ip_cands
     prewhere_clause = (
         _candidate_in_clause("client_ip", ip_cands, "cand_ip", candidate_params)
         if isinstance(ip_cands, list) and ip_cands
         else ""
     )
-    if prewhere_clause:
+    if empty_ip_cands:
+        row_filter = "0 = 1"
+        prewhere_clause = ip_hash_pre
+    elif prewhere_clause:
         row_filter = (
             "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
             "(req_header_bytes > 0 OR conn_requests > 0)"
@@ -2712,6 +2717,13 @@ def _build_beaconing(
         )
         row_filter = f"({ip_keep} OR {fp_keep}) AND {bot_filter}"
         meta_sql = (
+            "cand AS ("
+            "SELECT k.1 AS g_ip, k.2 AS entity "
+            "FROM base "
+            "ARRAY JOIN arrayFilter(x -> x.2 != '', [(toUInt8(0), s_ip), (toUInt8(1), s_fp)]) AS k "
+            "GROUP BY g_ip, entity "
+            "HAVING count() >= 13 AND (max(sec) - min(sec)) >= 12 "
+            "AND (count() * 1.0 / nullIf(max(sec) - min(sec), 0)) < 2.0), "
             "meta AS ("
             "SELECT k.1 AS g_ip, k.2 AS entity, "
             "uniqCombined(if(k.1 = 0, ua, ip)) AS diversity, "
@@ -2719,19 +2731,32 @@ def _build_beaconing(
             "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
             "FROM base "
             "ARRAY JOIN arrayFilter(x -> x.2 != '', [(toUInt8(0), s_ip), (toUInt8(1), s_fp)]) AS k "
+            "WHERE (k.1, k.2) IN (SELECT g_ip, entity FROM cand) "
             "GROUP BY g_ip, entity "
             "HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
         )
     else:
         row_filter = bot_filter
         meta_sql = (
+            "cand AS ("
+            f"SELECT grouping(ip) AS g_ip, if(grouping(ip) = 0, ip, {fp}) AS entity "
+            f"FROM base GROUP BY GROUPING SETS ((ip), ({fp})) "
+            "HAVING entity != '' AND count() >= 13 AND (max(sec) - min(sec)) >= 12 "
+            "AND (count() * 1.0 / nullIf(max(sec) - min(sec), 0)) < 2.0), "
             "meta AS ("
-            f"SELECT grouping(ip) AS g_ip, if(grouping(ip) = 0, ip, {fp}) AS entity, "
-            "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
+            "SELECT toUInt8(0) AS g_ip, ip AS entity, uniqCombined(ua) AS diversity, "
             "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
             "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
-            f"FROM base GROUP BY GROUPING SETS ((ip), ({fp})) "
-            "HAVING entity != '' AND n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
+            "FROM base WHERE ip IN (SELECT entity FROM cand WHERE g_ip = 0) "
+            "GROUP BY ip "
+            "HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0 "
+            "UNION ALL "
+            f"SELECT toUInt8(1) AS g_ip, {fp} AS entity, uniqCombined(ip) AS diversity, "
+            "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
+            "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
+            f"FROM base WHERE {fp} IN (SELECT entity FROM cand WHERE g_ip = 1) "
+            f"GROUP BY {fp} "
+            "HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
         )
     cte, source = _base_cte(
         "beaconing",
@@ -2864,7 +2889,9 @@ DETECTION_BATCHES: tuple[DetectionBatch, ...] = (
         build_sql=_build_ip_outlier,
         extract_rows=_extract_ip_outlier,
         build_candidates_sql=_build_ip_outlier_candidates,
-        parse_candidates=lambda _active, rows: _parse_single_key_candidates("ip", rows),
+        parse_candidates=lambda _active, rows: _parse_single_key_candidates(
+            "ip", rows, limit=_IP_OUTLIER_CANDIDATE_LIMIT
+        ),
     ),
     DetectionBatch(
         name="ip_abuse",

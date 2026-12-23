@@ -301,3 +301,35 @@ def test_rum_analytics_30d_small_dataset_runs_exact_without_sampling(
     assert all("transform(" not in sql for sql in data_calls)
     assert res["beacon_count"] == 1200
     assert res["estimated"] is False
+
+
+def test_rum_analytics_unit_weight_fast_path_and_subsampled_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    def _run_with_sampled(sampled_kinds: list[dict[str, Any]]) -> list[str]:
+        def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* rum_analytics_sample_rate_probe */" in sql:
+                return sampled_kinds
+            if "/* rum_analytics_any_data */" in sql:
+                return [{"has_data": 1}]
+            return []
+
+        client = _FakeRealCHClient(_handler)
+        svc = _service(client, f"svc-ch-rate-{len(sampled_kinds)}")
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            hs_rum.rum_analytics(svc, "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
+        return [sql for sql, _ in client.calls]
+
+    unit_calls = _run_with_sampled([])
+    unit_ctp = next(sql for sql in unit_calls if "rum_analytics_counts_trends_pages" in sql)
+    unit_env = next(sql for sql in unit_calls if "rum_analytics_environments" in sql)
+    assert "uniqCombined64(" in unit_ctp and "uniqCombined64If(" in unit_ctp and "maxMapIf(" not in unit_ctp
+    assert "uniqCombined64(" in unit_env and "maxMapIf(" not in unit_env
+
+    sampled_calls = _run_with_sampled([{"kind": "vitals"}])
+    sampled_ctp = next(sql for sql in sampled_calls if "rum_analytics_counts_trends_pages" in sql)
+    sampled_env = next(sql for sql in sampled_calls if "rum_analytics_environments" in sql)
+    assert "maxMapIf(" in sampled_ctp
+    assert "maxMapIf(" in sampled_env

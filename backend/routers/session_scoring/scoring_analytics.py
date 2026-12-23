@@ -125,8 +125,14 @@ def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dic
         raise HTTPException(status_code=400, detail={"error": redact_error_text(e)})
 
 
-def _scoring_source(table: str, cols: set[str] | None = None) -> str:
+def _scoring_source(table: str, cols: set[str] | None = None, *, ts_predicate: str | None = None) -> str:
+    from backend.high_scale._common import visible_fact_clauses
+
     del table, cols
+    where_clauses = list(visible_fact_clauses("request"))
+    if ts_predicate:
+        inner_ts = re.sub(r"\btimestamp\b", "event_timestamp", ts_predicate)
+        where_clauses.append(f"({inner_ts})")
     return (
         "("
         "SELECT "
@@ -152,12 +158,7 @@ def _scoring_source(table: str, cols: set[str] | None = None) -> str:
         "toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS edge_score_rtt_us, "
         "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
         "FROM request_facts "
-        "WHERE service_id = {service_id:String} "
-        "AND publication_state = 'visible' "
-        "AND batch_id IN ("
-        "SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible'"
-        ")"
+        f"WHERE {' AND '.join(where_clauses)}"
         ")"
     )
 
@@ -318,7 +319,8 @@ def _fetch_session_events(
 ) -> dict[str, list[dict]]:
     if not sids:
         return {}
-    src = _scoring_source(_safe_table_name(service_id), _table_columns(service_id))
+    where_ts = ts_predicate or f"timestamp >= now() - INTERVAL {int(since_days)} DAY"
+    src = _scoring_source(_safe_table_name(service_id), _table_columns(service_id), ts_predicate=where_ts)
     params: dict[str, str] = {}
     sid_placeholders: list[str] = []
     for idx, raw_sid in enumerate(sids):
@@ -326,7 +328,6 @@ def _fetch_session_events(
         params[key] = str(raw_sid)
         sid_placeholders.append(f"{{{key}:String}}")
     sids_in = ", ".join(sid_placeholders)
-    where_ts = ts_predicate or f"timestamp >= now() - INTERVAL {int(since_days)} DAY"
     per_sid_cap = int(limit_per_sid)
     sql = f"""
         SELECT edge_sid, ts, url, status, ip, ua,
@@ -537,10 +538,12 @@ def _prepare_scoring_query(
 ) -> tuple[str, set[str], str, str | None]:
     _enforce_scoring_service_scope(request, service_id)
     cols = _table_columns(service_id)
+    ts_pred, window_key = _scoring_time_window(request, since_hours, end_time=end_time, clamp_end=clamp_end)
     return (
-        _scoring_source(_safe_table_name(service_id), cols),
+        _scoring_source(_safe_table_name(service_id), cols, ts_predicate=ts_pred),
         cols,
-        *_scoring_time_window(request, since_hours, end_time=end_time, clamp_end=clamp_end),
+        ts_pred,
+        window_key,
     )
 
 

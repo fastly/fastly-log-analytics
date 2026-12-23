@@ -477,9 +477,12 @@ _BEACON_MODE = (
 
 def _beaconing(entity: str, diversity: str) -> str:
     """Regular-cadence (beaconing) detection per ``entity``: gap statistics over distinct active seconds."""
-    return f""" , meta AS (SELECT {entity}, {diversity} AS diversity, count() AS n_events, (max(sec) - min(sec)) AS span_s,
+    return f""" , cand AS (SELECT {entity} FROM base GROUP BY {entity}
+            HAVING count() >= 13 AND (max(sec) - min(sec)) >= 12 AND (count() * 1.0 / nullIf(max(sec) - min(sec), 0)) < 2.0),
+    meta AS (SELECT {entity}, {diversity} AS diversity, count() AS n_events, (max(sec) - min(sec)) AS span_s,
             arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr
-        FROM base GROUP BY {entity} HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0),
+        FROM base WHERE {entity} IN (SELECT {entity} FROM cand)
+        GROUP BY {entity} HAVING n_events >= 13 AND length(gaps_arr) >= 12 AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0),
     agg AS (SELECT {entity}, diversity, n_events, span_s,
             length(gaps_arr) AS n_gaps, arrayAvg(gaps_arr) AS mean_gap,
             arrayReduce('varSamp', gaps_arr) AS var_gap, arrayReduce('stddevSamp', gaps_arr) AS sd_gap,

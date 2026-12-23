@@ -871,111 +871,6 @@ def _cmcd_aggregates_compute(
 
             tasks.append(("timeseries", _run_timeseries))
 
-    sess_group_col = "sid_h" if live_ch else "sid"
-    sess_bucket_expr = (
-        "toString(toUnixTimestamp(toStartOfInterval(first_ts, INTERVAL {bucket_seconds:UInt32} SECOND)))"
-        if live_ch
-        else _BUCKET.format(column="first_ts")
-    )
-    if req_ts["sessions_ts"] and want_duration_dist:
-        sess_events = _ev("ts", sess_group_col)
-
-        def _run_sessions() -> dict[str, Any]:
-            rows = execute(
-                "/* cmcd:sessions */ WITH sess AS ("
-                f"SELECT {sess_group_col}, min(ts) AS first_ts, "
-                "(toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration "
-                f"FROM ({sess_events}) GROUP BY {sess_group_col}) "
-                f"SELECT 'new_sessions' AS kind, {sess_bucket_expr} AS k, "
-                "toUInt64(count()) AS session_count, toFloat64(0) AS positive_duration_sum, "
-                "toUInt64(0) AS positive_duration_count FROM sess GROUP BY k "
-                "UNION ALL "
-                "SELECT 'duration' AS kind, toString(multiIf(duration < 30, 1, duration < 120, 2, "
-                "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)) AS k, "
-                "toUInt64(count()) AS session_count, toFloat64(sum(duration)) AS positive_duration_sum, "
-                "toUInt64(count()) AS positive_duration_count FROM sess GROUP BY k",
-                params,
-            )
-            new_sessions: dict[str, int] = {}
-            dur_rows: list[dict[str, Any]] = []
-            for row in rows:
-                if row.get("kind") == "new_sessions":
-                    b_key = _format_bucket_ts(row["k"]) if live_ch else str(row["k"])
-                    new_sessions[b_key] = int(row.get("session_count") or 0)
-                elif row.get("kind") == "duration":
-                    dur_rows.append(row)
-            dur_rows.sort(key=lambda r: int(r["k"]))
-            out: dict[str, Any] = {
-                "_new_sessions": new_sessions,
-                "session_duration_dist": [
-                    {
-                        "duration_bucket": _DURATION_BUCKETS[int(row["k"])],
-                        "session_count": _scale_count(row["session_count"], sample_stride),
-                    }
-                    for row in dur_rows
-                ],
-            }
-            if want_overview:
-                duration_count = sum(int(row.get("positive_duration_count") or 0) for row in dur_rows)
-                if duration_count > 0:
-                    duration_sum = sum(float(row.get("positive_duration_sum") or 0.0) for row in dur_rows)
-                    out["_avg_duration"] = duration_sum / duration_count
-                else:
-                    out["_avg_duration"] = None
-            return out
-
-        tasks.append(("sessions", _run_sessions))
-    elif req_ts["sessions_ts"]:
-        sess_events = _ev("ts", sess_group_col)
-
-        def _run_new_sessions() -> dict[str, Any]:
-            first_seen = execute(
-                "/* cmcd:new_sessions */ SELECT "
-                f"{sess_bucket_expr} AS bucket, count() AS new_sessions FROM ("
-                f"SELECT {sess_group_col}, min(ts) AS first_ts FROM ({sess_events}) GROUP BY {sess_group_col}) GROUP BY bucket",
-                params,
-            )
-            return {
-                "_new_sessions": {
-                    (_format_bucket_ts(row["bucket"]) if live_ch else str(row["bucket"])): int(row["new_sessions"] or 0)
-                    for row in first_seen
-                }
-            }
-
-        tasks.append(("new_sessions", _run_new_sessions))
-    elif want_duration_dist:
-        sess_events = _ev("ts", sess_group_col)
-
-        def _run_session_duration() -> dict[str, Any]:
-            rows = execute(
-                "/* cmcd:session_duration_dist */ SELECT sort_order, count() AS session_count, "
-                "sum(duration) AS positive_duration_sum, count() AS positive_duration_count FROM ("
-                "SELECT duration, multiIf(duration < 30, 1, duration < 120, 2, duration < 300, 3, duration < 600, 4, "
-                "duration < 1800, 5, duration < 3600, 6, 7) AS sort_order FROM ("
-                "SELECT (toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration "
-                f"FROM ({sess_events}) GROUP BY {sess_group_col})) GROUP BY sort_order ORDER BY sort_order",
-                params,
-            )
-            out: dict[str, Any] = {
-                "session_duration_dist": [
-                    {
-                        "duration_bucket": _DURATION_BUCKETS[int(row["sort_order"])],
-                        "session_count": _scale_count(row["session_count"], sample_stride),
-                    }
-                    for row in rows
-                ]
-            }
-            if want_overview:
-                duration_count = sum(int(row.get("positive_duration_count") or 0) for row in rows)
-                if duration_count > 0:
-                    duration_sum = sum(float(row.get("positive_duration_sum") or 0.0) for row in rows)
-                    out["_avg_duration"] = duration_sum / duration_count
-                else:
-                    out["_avg_duration"] = None
-            return out
-
-        tasks.append(("session_duration", _run_session_duration))
-
     req_content = wanted("top_content")
     req_country = wanted("rebuffer_by_country")
     req_asn = wanted("rebuffer_by_asn")
@@ -996,10 +891,122 @@ def _cmcd_aggregates_compute(
     if req_asn:
         sess_dims.append("asn")
 
+    sess_group_col = "sid_h" if live_ch else "sid"
+    sess_bucket_expr = (
+        "toString(toUnixTimestamp(toStartOfInterval(first_ts, INTERVAL {bucket_seconds:UInt32} SECOND)))"
+        if live_ch
+        else _BUCKET.format(column="first_ts")
+    )
+    want_any_sessions = bool(req_ts["sessions_ts"] or want_duration_dist)
+    fold_sessions_and_breakdowns = bool(live_ch and want_any_sessions and len(sess_dims) >= 2)
+    if want_any_sessions and not fold_sessions_and_breakdowns:
+        if req_ts["sessions_ts"] and want_duration_dist:
+            sess_events = _ev("ts", sess_group_col)
+
+            def _run_sessions() -> dict[str, Any]:
+                rows = execute(
+                    "/* cmcd:sessions */ WITH sess AS ("
+                    f"SELECT {sess_group_col}, min(ts) AS first_ts, "
+                    "(toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration "
+                    f"FROM ({sess_events}) GROUP BY {sess_group_col}) "
+                    f"SELECT 'new_sessions' AS kind, {sess_bucket_expr} AS k, "
+                    "toUInt64(count()) AS session_count, toFloat64(0) AS positive_duration_sum, "
+                    "toUInt64(0) AS positive_duration_count FROM sess GROUP BY k "
+                    "UNION ALL "
+                    "SELECT 'duration' AS kind, toString(multiIf(duration < 30, 1, duration < 120, 2, "
+                    "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)) AS k, "
+                    "toUInt64(count()) AS session_count, toFloat64(sum(duration)) AS positive_duration_sum, "
+                    "toUInt64(count()) AS positive_duration_count FROM sess GROUP BY k",
+                    params,
+                )
+                new_sessions: dict[str, int] = {}
+                dur_rows: list[dict[str, Any]] = []
+                for row in rows:
+                    if row.get("kind") == "new_sessions":
+                        b_key = _format_bucket_ts(row["k"]) if live_ch else str(row["k"])
+                        new_sessions[b_key] = int(row.get("session_count") or 0)
+                    elif row.get("kind") == "duration":
+                        dur_rows.append(row)
+                dur_rows.sort(key=lambda r: int(r["k"]))
+                out: dict[str, Any] = {
+                    "_new_sessions": new_sessions,
+                    "session_duration_dist": [
+                        {
+                            "duration_bucket": _DURATION_BUCKETS[int(row["k"])],
+                            "session_count": _scale_count(row["session_count"], sample_stride),
+                        }
+                        for row in dur_rows
+                    ],
+                }
+                if want_overview:
+                    duration_count = sum(int(row.get("positive_duration_count") or 0) for row in dur_rows)
+                    if duration_count > 0:
+                        duration_sum = sum(float(row.get("positive_duration_sum") or 0.0) for row in dur_rows)
+                        out["_avg_duration"] = duration_sum / duration_count
+                    else:
+                        out["_avg_duration"] = None
+                return out
+
+            tasks.append(("sessions", _run_sessions))
+        elif req_ts["sessions_ts"]:
+            sess_events = _ev("ts", sess_group_col)
+
+            def _run_new_sessions() -> dict[str, Any]:
+                first_seen = execute(
+                    "/* cmcd:new_sessions */ SELECT "
+                    f"{sess_bucket_expr} AS bucket, count() AS new_sessions FROM ("
+                    f"SELECT {sess_group_col}, min(ts) AS first_ts FROM ({sess_events}) GROUP BY {sess_group_col}) GROUP BY bucket",
+                    params,
+                )
+                return {
+                    "_new_sessions": {
+                        (_format_bucket_ts(row["bucket"]) if live_ch else str(row["bucket"])): int(
+                            row["new_sessions"] or 0
+                        )
+                        for row in first_seen
+                    }
+                }
+
+            tasks.append(("new_sessions", _run_new_sessions))
+        elif want_duration_dist:
+            sess_events = _ev("ts", sess_group_col)
+
+            def _run_session_duration() -> dict[str, Any]:
+                rows = execute(
+                    "/* cmcd:session_duration_dist */ SELECT sort_order, count() AS session_count, "
+                    "sum(duration) AS positive_duration_sum, count() AS positive_duration_count FROM ("
+                    "SELECT duration, multiIf(duration < 30, 1, duration < 120, 2, duration < 300, 3, duration < 600, 4, "
+                    "duration < 1800, 5, duration < 3600, 6, 7) AS sort_order FROM ("
+                    "SELECT (toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration "
+                    f"FROM ({sess_events}) GROUP BY {sess_group_col})) GROUP BY sort_order ORDER BY sort_order",
+                    params,
+                )
+                out: dict[str, Any] = {
+                    "session_duration_dist": [
+                        {
+                            "duration_bucket": _DURATION_BUCKETS[int(row["sort_order"])],
+                            "session_count": _scale_count(row["session_count"], sample_stride),
+                        }
+                        for row in rows
+                    ]
+                }
+                if want_overview:
+                    duration_count = sum(int(row.get("positive_duration_count") or 0) for row in rows)
+                    if duration_count > 0:
+                        duration_sum = sum(float(row.get("positive_duration_sum") or 0.0) for row in rows)
+                        out["_avg_duration"] = duration_sum / duration_count
+                    else:
+                        out["_avg_duration"] = None
+                return out
+
+            tasks.append(("session_duration", _run_session_duration))
+
     if sess_dims:
         need_br_bl = req_content or req_asn
         need_mtp = req_country
         sess_bd_cols: list[str] = ["sid_h", "ot", "bs"]
+        if fold_sessions_and_breakdowns:
+            sess_bd_cols.append("ts")
         if req_content:
             sess_bd_cols.append("cid")
         if req_country:
@@ -1129,29 +1136,137 @@ def _cmcd_aggregates_compute(
             mtp_outer = (
                 "CAST(NULL, 'Nullable(Float64)') AS median_mtp, CAST(NULL, 'Nullable(Float64)') AS median_mtp_all"
             )
-        session_breakdown_sql = (
-            f"/* cmcd:session_breakdowns */ WITH events AS ({sess_bd_events}), "
-            "sess_agg AS ("
-            f"SELECT {g_cid} AS g_cid, {g_country} AS g_country, {g_asn} AS g_asn, "
-            f"{', '.join(dim_cols)}, sid_h, {', '.join(inner_aggs)} "
-            f"FROM events WHERE {' OR '.join(where_parts)} "
-            f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-            f"HAVING {' OR '.join(having_parts)}) "
-            f"SELECT {breakdown_cols} FROM ("
-            "SELECT kind, k, session_count, toUInt64(0) AS request_count, rebuffer_rate, "
-            "avg_br, avg_br_all, avg_bl, avg_bl_all, median_mtp, median_mtp_all, "
-            "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn FROM ("
-            "SELECT kind, k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_rebuffer) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"{br_bl_outer}, {mtp_outer} "
-            f"FROM (SELECT {', '.join(tagged_cols)} FROM sess_agg) "
-            "GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
-        )
+        if fold_sessions_and_breakdowns:
+            sess_gsets = ["(sid_h)", *gsets]
+            is_sess_expr = " AND ".join(
+                expr
+                for enabled, expr in (
+                    (req_content, "g_cid = 1"),
+                    (req_country, "g_country = 1"),
+                    (req_asn, "g_asn = 1"),
+                )
+                if enabled
+            )
+            sess_having = f"({is_sess_expr}) OR {' OR '.join(having_parts)}"
+            sess_aggs = [
+                *inner_aggs,
+                "min(ts) AS first_ts",
+                "(toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration",
+            ]
+            outer_gsets = ["(kind, k)"]
+            outer_kind_cases: list[str] = []
+            outer_k_cases: list[str] = []
+            outer_having_parts = ["(grouping(kind) = 0 AND kind != '')"]
+            tagged_fold_cols = list(tagged_cols)
+            if req_ts["sessions_ts"]:
+                tagged_fold_cols.append(f"if({is_sess_expr}, {sess_bucket_expr}, '') AS ns_bucket")
+                outer_gsets.append("(ns_bucket)")
+                outer_kind_cases.append("grouping(ns_bucket) = 0, 'new_sessions'")
+                outer_k_cases.append("grouping(ns_bucket) = 0, ns_bucket")
+                outer_having_parts.append("(grouping(ns_bucket) = 0 AND ns_bucket != '')")
+            if want_duration_dist:
+                tagged_fold_cols.append(
+                    f"if({is_sess_expr}, toString(multiIf(duration < 30, 1, duration < 120, 2, "
+                    "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)), '') AS dur_bucket"
+                )
+                tagged_fold_cols.append("duration")
+                outer_gsets.append("(dur_bucket)")
+                outer_kind_cases.append("grouping(dur_bucket) = 0, 'duration'")
+                outer_k_cases.append("grouping(dur_bucket) = 0, dur_bucket")
+                outer_having_parts.append("(grouping(dur_bucket) = 0 AND dur_bucket != '')")
+            outer_kind_expr = f"multiIf({', '.join(outer_kind_cases)}, kind)"
+            outer_k_expr = f"multiIf({', '.join(outer_k_cases)}, k)"
+            dur_sum_expr = (
+                "if(grouping(dur_bucket) = 0, toFloat64(sum(duration)), toFloat64(0))"
+                if want_duration_dist
+                else "toFloat64(0)"
+            )
+            dur_cnt_expr = (
+                "if(grouping(dur_bucket) = 0, toUInt64(count()), toUInt64(0))" if want_duration_dist else "toUInt64(0)"
+            )
+            sessions_and_breakdowns_sql = (
+                f"/* cmcd:sessions_and_breakdowns */ WITH events AS ({sess_bd_events}), "
+                "sess_agg AS ("
+                f"SELECT {g_cid} AS g_cid, {g_country} AS g_country, {g_asn} AS g_asn, "
+                f"{', '.join(dim_cols)}, sid_h, {', '.join(sess_aggs)} "
+                f"FROM events "
+                f"GROUP BY GROUPING SETS ({', '.join(sess_gsets)}) "
+                f"HAVING {sess_having}) "
+                f"SELECT {breakdown_cols}, positive_duration_sum, positive_duration_count FROM ("
+                "SELECT kind, k, session_count, toUInt64(0) AS request_count, rebuffer_rate, "
+                "avg_br, avg_br_all, avg_bl, avg_bl_all, median_mtp, median_mtp_all, "
+                "positive_duration_sum, positive_duration_count, "
+                "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn FROM ("
+                f"SELECT {outer_kind_expr} AS kind, {outer_k_expr} AS k, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_rebuffer) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"{br_bl_outer}, {mtp_outer}, "
+                f"{dur_sum_expr} AS positive_duration_sum, "
+                f"{dur_cnt_expr} AS positive_duration_count "
+                f"FROM (SELECT {', '.join(tagged_fold_cols)} FROM sess_agg) "
+                f"GROUP BY GROUPING SETS ({', '.join(outer_gsets)}) "
+                f"HAVING {' OR '.join(outer_having_parts)})) "
+                "WHERE kind IN ('new_sessions', 'duration') OR rn <= {top_n:UInt32}"
+            )
 
-        def _run_session_breakdowns() -> dict[str, Any]:
-            return {"_session_breakdown_rows": execute(session_breakdown_sql, params)}
+            def _run_sessions_and_breakdowns() -> dict[str, Any]:
+                rows = execute(sessions_and_breakdowns_sql, params)
+                new_sessions: dict[str, int] = {}
+                dur_rows: list[dict[str, Any]] = []
+                bd_rows: list[dict[str, Any]] = []
+                for row in rows:
+                    rk = row.get("kind")
+                    if rk == "new_sessions":
+                        new_sessions[_format_bucket_ts(row["k"])] = int(row.get("session_count") or 0)
+                    elif rk == "duration":
+                        dur_rows.append(row)
+                    else:
+                        bd_rows.append(row)
+                out: dict[str, Any] = {"_session_breakdown_rows": bd_rows}
+                if req_ts["sessions_ts"]:
+                    out["_new_sessions"] = new_sessions
+                if want_duration_dist:
+                    dur_rows.sort(key=lambda r: int(r["k"]))
+                    out["session_duration_dist"] = [
+                        {
+                            "duration_bucket": _DURATION_BUCKETS[int(row["k"])],
+                            "session_count": _scale_count(row["session_count"], sample_stride),
+                        }
+                        for row in dur_rows
+                    ]
+                    if want_overview:
+                        duration_count = sum(int(row.get("positive_duration_count") or 0) for row in dur_rows)
+                        if duration_count > 0:
+                            duration_sum = sum(float(row.get("positive_duration_sum") or 0.0) for row in dur_rows)
+                            out["_avg_duration"] = duration_sum / duration_count
+                        else:
+                            out["_avg_duration"] = None
+                return out
 
-        tasks.append(("session_breakdowns", _run_session_breakdowns))
+            tasks.append(("sessions_and_breakdowns", _run_sessions_and_breakdowns))
+        else:
+            session_breakdown_sql = (
+                f"/* cmcd:session_breakdowns */ WITH events AS ({sess_bd_events}), "
+                "sess_agg AS ("
+                f"SELECT {g_cid} AS g_cid, {g_country} AS g_country, {g_asn} AS g_asn, "
+                f"{', '.join(dim_cols)}, sid_h, {', '.join(inner_aggs)} "
+                f"FROM events WHERE {' OR '.join(where_parts)} "
+                f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+                f"HAVING {' OR '.join(having_parts)}) "
+                f"SELECT {breakdown_cols} FROM ("
+                "SELECT kind, k, session_count, toUInt64(0) AS request_count, rebuffer_rate, "
+                "avg_br, avg_br_all, avg_bl, avg_bl_all, median_mtp, median_mtp_all, "
+                "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn FROM ("
+                "SELECT kind, k, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_rebuffer) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"{br_bl_outer}, {mtp_outer} "
+                f"FROM (SELECT {', '.join(tagged_cols)} FROM sess_agg) "
+                "GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
+            )
+
+            def _run_session_breakdowns() -> dict[str, Any]:
+                return {"_session_breakdown_rows": execute(session_breakdown_sql, params)}
+
+            tasks.append(("session_breakdowns", _run_session_breakdowns))
     elif sess_dims:
         if req_content:
             single_sess_branch = (

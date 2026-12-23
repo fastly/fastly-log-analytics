@@ -234,6 +234,13 @@ def _weighted_beacons(condition: str = "1", *, identity: str = "beacon_id", weig
     return f"toUInt64(round(arraySum(mapValues(maxMapIf(map({identity}, {weight}), {condition})))))"
 
 
+def _distinct_beacons(condition: str = "1", *, identity: str = "beacon_id") -> str:
+    """Distinct beacons when every matching row has weight 1 (avoids Map allocation)."""
+    if condition == "1":
+        return f"toUInt64(uniqCombined64({identity}))"
+    return f"toUInt64(uniqCombined64If({identity}, {condition}))"
+
+
 _RUM_FILTERS_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
 
 
@@ -397,6 +404,7 @@ def _rum_analytics_compute(
     errors_prewhere_filters: list[str] | None = None,
     errors_where_filters: list[str] | None = None,
     allow_sampling: bool = True,
+    _known_sub_sampled: tuple[bool, bool] | None = None,
 ) -> dict[str, Any]:
     params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
     live_ch = _is_live_clickhouse_client(service.client)
@@ -416,12 +424,16 @@ def _rum_analytics_compute(
             ]
         )
 
+    ran_sample_probe = _known_sub_sampled is not None
+    vitals_sub_sampled, errors_sub_sampled = _known_sub_sampled or (False, False)
     if rum_stride > 1:
+        ran_sample_probe = True
         windows = _rum_sample_windows(rum_stride, start=start, end=end)
         in_window, req_pk_clause = _rum_pk_sample_clauses(rum_stride, start=start, end=end)
         by_day = (
             f"toUnixTimestamp(toStartOfDay(event_timestamp, 'UTC')) AS day, count() AS total, "
-            f"countIf({in_window}) AS in_sample"
+            f"countIf({in_window}) AS in_sample, "
+            "countIf(sample_rate > 0 AND sample_rate < 1) AS sub_sampled"
         )
         probe_sql = (
             f"/* rum_analytics_sample_probe */ SELECT if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind, {by_day} "
@@ -430,12 +442,17 @@ def _rum_analytics_compute(
             f"FROM rum_error_facts PREWHERE {prewhere_scope('rum_errors')} GROUP BY kind, day"
         )
         rows_by_kind: dict[str, dict[int, tuple[int, int]]] = {"vitals": {}, "ttlb": {}, "errors": {}}
+        sub_sampled_by_kind: dict[str, int] = {"vitals": 0, "ttlb": 0, "errors": 0}
         for row in service.client.execute(probe_sql, params):
-            rows_by_kind[row["kind"]][int(row["day"])] = (int(row["total"]), int(row["in_sample"]))
+            kind = row["kind"]
+            rows_by_kind[kind][int(row["day"])] = (int(row["total"]), int(row["in_sample"]))
+            sub_sampled_by_kind[kind] += int(row.get("sub_sampled") or 0)
         totals = {kind: sum(total for total, _ in days.values()) for kind, days in rows_by_kind.items()}
         if totals["vitals"] + totals["errors"] <= _RUM_EXACT_MAX_ROWS:
             rum_stride = 1
             req_pk_clause = "1"
+            vitals_sub_sampled = sub_sampled_by_kind["vitals"] > 0
+            errors_sub_sampled = sub_sampled_by_kind["errors"] > 0
         else:
             vitals_read = _rum_sample(windows, rows_by_kind["vitals"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
             ttlb_read = _rum_sample(windows, rows_by_kind["ttlb"])
@@ -558,11 +575,31 @@ def _rum_analytics_compute(
         f"sumIf({vitals_read.weight}, {vitals_poor}) as poor "
         f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} GROUP BY metric_name"
     )
+    if live_ch and rum_stride == 1 and not ran_sample_probe:
+        rate_probe_sql = (
+            "/* rum_analytics_sample_rate_probe */ SELECT kind FROM ("
+            f"(SELECT 'vitals' AS kind FROM rum_vitals_facts PREWHERE {vitals_prewhere} "
+            "AND sample_rate > 0 AND sample_rate < 1"
+            f"{f' WHERE {rem_sql}' if rem_sql else ''} LIMIT 1) "
+            "UNION ALL "
+            f"(SELECT 'errors' AS kind FROM rum_error_facts PREWHERE {errors_prewhere} "
+            "AND sample_rate > 0 AND sample_rate < 1"
+            f"{f' WHERE {err_rem_sql}' if err_rem_sql else ''} LIMIT 1))"
+        )
+        sampled_kinds = {str(r.get("kind") or "") for r in (service.client.execute(rate_probe_sql, params) or ())}
+        vitals_sub_sampled = "vitals" in sampled_kinds
+        errors_sub_sampled = "errors" in sampled_kinds
+
     env_identity = f"cityHash64({identity})" if live_ch else identity
+    env_beacons_expr = (
+        _distinct_beacons(identity=env_identity)
+        if (live_ch and rum_stride == 1 and not vitals_sub_sampled)
+        else _weighted_beacons(identity=env_identity, weight=vitals_read.weight)
+    )
     environments_sql = (
         f"/* rum_analytics_environments */ SELECT if(browser = '', 'Unknown', browser) AS env_browser, "
         f"if(os = '', 'Unknown', os) AS env_os, if(device = '', 'Unknown', device) AS env_device, "
-        f"{_weighted_beacons(identity=env_identity, weight=vitals_read.weight)} AS beacons, "
+        f"{env_beacons_expr} AS beacons, "
         f"grouping(browser) AS g_browser, grouping(os) AS g_os, "
         f"grouping(device) AS g_device FROM rum_vitals_facts PREWHERE {vitals_prewhere}"
         f"{vitals_where_clause} GROUP BY GROUPING SETS ((browser), (os), (device))"
@@ -610,6 +647,13 @@ def _rum_analytics_compute(
             f"{error_beacon_w} AS beacon_w "
             f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
         )
+        events_uniform_weight = rum_stride == 1 and not vitals_sub_sampled and not errors_sub_sampled
+
+        def _event_beacons(cond: str = "1", *, weight: str = "w") -> str:
+            if events_uniform_weight:
+                return _distinct_beacons(cond, identity=beacon_col)
+            return _weighted_beacons(cond, identity=beacon_col, weight=weight)
+
         counts_trends_pages_sql = (
             events_folded + "/* rum_analytics_counts_trends_pages */ "
             "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
@@ -623,11 +667,11 @@ def _rum_analytics_compute(
             "FROM ("
             "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, "
             "bucket_col AS bucket, pathname AS path, "
-            f"{_weighted_beacons(identity=beacon_col, weight='beacon_w')} AS beacons, "
-            f"{_weighted_beacons(is_vital, identity=beacon_col)} AS views, "
-            f"{_weighted_beacons(pageview, identity=beacon_col)} AS pageviews, "
-            f"{_weighted_beacons(interaction, identity=beacon_col)} AS interactions, "
-            f"{_weighted_beacons(is_error, identity=beacon_col)} AS errors, "
+            f"{_event_beacons(weight='beacon_w')} AS beacons, "
+            f"{_event_beacons(is_vital)} AS views, "
+            f"{_event_beacons(pageview)} AS pageviews, "
+            f"{_event_beacons(interaction)} AS interactions, "
+            f"{_event_beacons(is_error)} AS errors, "
             "countIf(w > 1) > 0 AS sampled, "
             f"{average('metric_value', when=page_load)} AS avg_load, "
             f"{vital_p75('lcp')} AS lcp, "
@@ -672,6 +716,7 @@ def _rum_analytics_compute(
                 errors_prewhere_filters=errors_prewhere_filters,
                 errors_where_filters=errors_where_filters,
                 allow_sampling=False,
+                _known_sub_sampled=(sub_sampled_by_kind["vitals"] > 0, sub_sampled_by_kind["errors"] > 0),
             )
     else:
         events = (

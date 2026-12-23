@@ -295,7 +295,7 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
                     "p50_throughput_all": 8000.0,
                 },
             ]
-        if "/* cmcd:sessions */" in sql:
+        if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [
                 {"kind": "new_sessions", "k": str(bucket_epoch), "session_count": 3},
                 {
@@ -305,9 +305,6 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
                     "positive_duration_sum": 900.0,
                     "positive_duration_count": 10,
                 },
-            ]
-        if "/* cmcd:session_breakdowns */" in sql:
-            return [
                 {
                     "kind": "content",
                     "k": "c1",
@@ -315,7 +312,7 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
                     "rebuffer_rate": 25.0,
                     "avg_br": 3000.0,
                     "avg_bl": 10.0,
-                }
+                },
             ]
         if "/* cmcd:breakdowns */" in sql:
             return [{"kind": "ot", "k": "v", "session_count": 25, "request_count": 25}]
@@ -475,7 +472,7 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                     "_reb_sess": 0,
                 }
             ]
-        if "/* cmcd:sessions */" in sql:
+        if "/* cmcd:sessions_and_breakdowns */" in sql:
             if is_sampled:
                 return [
                     {"kind": "new_sessions", "k": str(bucket_1), "session_count": 3},
@@ -485,6 +482,14 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                         "session_count": 8,
                         "positive_duration_sum": 120.0,
                         "positive_duration_count": 8,
+                    },
+                    {
+                        "kind": "content",
+                        "k": "c1",
+                        "session_count": 8,
+                        "rebuffer_rate": 0.0,
+                        "avg_br": 3000.0,
+                        "avg_bl": 10.0,
                     },
                 ]
             return [
@@ -498,17 +503,14 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                     "positive_duration_sum": 480.0,
                     "positive_duration_count": 32,
                 },
-            ]
-        if "/* cmcd:session_breakdowns */" in sql:
-            return [
                 {
                     "kind": "content",
                     "k": "c1",
-                    "session_count": 8 if is_sampled else 32,
+                    "session_count": 32,
                     "rebuffer_rate": 0.0,
                     "avg_br": 3000.0,
                     "avg_bl": 10.0,
-                }
+                },
             ]
         if "/* cmcd:breakdowns */" in sql:
             return [

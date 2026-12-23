@@ -960,7 +960,12 @@ def value_summary(
         elapsed_us_expr = f"({_ELAPSED_MS} * 1000.0)"
         bytes_expr = "toInt64OrZero(coalesce(nullIf(custom_fields['resp_bytes'], ''), custom_fields['bytes']))"
         proto_expr = "upper(trimBoth(coalesce(nullIf(custom_fields['proto'], ''), custom_fields['protocol'])))"
-        tls_expr = "lower(trimBoth(coalesce(nullIf(custom_fields['tls_version'], ''), custom_fields['tls'])))"
+        ready_cf_fn = getattr(service.client, "_ready_materialized_cf_keys", None) if is_real_ch else None
+        ready_cf_keys = ready_cf_fn() if callable(ready_cf_fn) else frozenset()
+        if is_real_ch and "tls" in ready_cf_keys and "tls_version" not in ready_cf_keys:
+            tls_expr = "lower(trimBoth(custom_fields['tls']))"
+        else:
+            tls_expr = "lower(trimBoth(coalesce(nullIf(custom_fields['tls_version'], ''), custom_fields['tls'])))"
         ssl_expr = "lower(custom_fields['is_ssl'])"
         ipv6_expr = "coalesce(nullIf(custom_fields['is_ipv6'], ''), custom_fields['ipv6'])"
 
@@ -993,10 +998,19 @@ def value_summary(
                 need_bytes
                 and req_start_dt is not None
                 and req_end_dt is not None
-                and rep_start_dt == req_start_dt
-                and rep_end_dt == req_end_dt
+                and rep_start_dt is not None
+                and rep_end_dt is not None
             ):
-                return reported, None
+                if rep_start_dt == req_start_dt and rep_end_dt == req_end_dt:
+                    return reported, None
+                if (
+                    bucket_sec <= 3600
+                    and req_start_dt <= rep_start_dt < rep_end_dt <= req_end_dt
+                    and int(req_start_dt.timestamp()) % bucket_sec == 0
+                    and int(rep_start_dt.timestamp()) % bucket_sec == 0
+                    and int(rep_end_dt.timestamp()) % bucket_sec == 0
+                ):
+                    return reported, {"_from_buckets": (rep_start_dt, rep_end_dt)}
             w_where, w_params = _facts_where(
                 service.service_id, reported["window_start"], reported["window_end"], {}, end_inclusive=False
             )
@@ -1161,6 +1175,15 @@ def value_summary(
                 if w_row is None:
                     logged_requests = total_requests
                     logged_bandwidth_bytes = sum(int(b.get("total_bytes") or 0) for b in buckets)
+                elif "_from_buckets" in w_row:
+                    rep_s, rep_e = w_row["_from_buckets"]
+                    logged_requests = 0
+                    logged_bandwidth_bytes = 0
+                    for b in buckets:
+                        b_dt = parse_iso_utc(b.get("bucket"))
+                        if b_dt is not None and rep_s <= b_dt < rep_e:
+                            logged_requests += int(b.get("total") or 0)
+                            logged_bandwidth_bytes += int(b.get("total_bytes") or 0)
                 else:
                     logged_requests = int(w_row.get("requests") or 0)
                     logged_bandwidth_bytes = int(w_row.get("bandwidth_bytes") or 0)

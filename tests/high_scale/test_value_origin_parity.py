@@ -575,6 +575,64 @@ def test_value_summary_prunes_unused_bucket_columns_and_reuses_matching_reported
     assert res2.fastly_reported.logged_bandwidth_bytes == 2500
 
 
+def test_value_summary_prefers_cf_tls_before_tls_version_ready_and_reuses_aligned_subwindow(monkeypatch) -> None:
+    calls: list[str] = []
+
+    class _RealClient:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return frozenset({"tls"})
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "value:combined_buckets" in sql:
+                return [
+                    {
+                        "bucket": f"2026-11-24T{h}:00:00Z",
+                        "total": tot,
+                        "hit_cnt": tot,
+                        "miss_cnt": 0,
+                        "pass_cnt": 0,
+                        "synth_cnt": 0,
+                        "total_bytes": tot * 100,
+                    }
+                    for h, tot in ((16, 10), (17, 20), (18, 30))
+                ]
+            return []
+
+    from backend.repositories import value as value_repo
+
+    monkeypatch.setattr(
+        value_repo,
+        "fetch_fastly_reported",
+        lambda *_a, **_kw: {
+            "window_start": "2026-11-24T16:00:00Z",
+            "window_end": "2026-11-24T18:00:00Z",
+            "requests": 32,
+            "bandwidth_bytes": 3200,
+            "hit_requests": 15,
+        },
+    )
+    svc = _empty_service(_RealClient(), service_id="svc-tls-subwin")
+    req = ValueSummaryRequest(
+        filters={},
+        sections=["overview", "network"],
+        chart_interval="1 hour",
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T19:00:00Z",
+    )
+    res = value_summary(svc, req, "2026-11-24T16:00:00Z", "2026-11-24T19:00:00Z", sections={"overview", "network"})
+    bucket_sql = next(sql for sql in calls if "value:combined_buckets" in sql)
+    assert "custom_fields['tls_version']" not in bucket_sql
+    assert "custom_fields['tls']" in bucket_sql
+    assert not any("value:fastly_reported_window" in sql for sql in calls)
+    assert res.fastly_reported is not None
+    assert res.fastly_reported.logged_requests == 30
+    assert res.fastly_reported.logged_bandwidth_bytes == 3000
+
+
 def test_value_summary_io_url_extension_fallback_and_ctype_precedence() -> None:
     calls: list[str] = []
 
