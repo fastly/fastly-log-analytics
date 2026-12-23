@@ -500,3 +500,196 @@ def test_sessions_prebucket_parity_in_chdb(tmp_path) -> None:
                 )
     finally:
         db.close()
+
+
+def test_sessions_packed_key_parity_and_fallback_in_chdb(tmp_path) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import sessions as hs_sessions
+
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            """
+            CREATE TABLE IF NOT EXISTS request_facts (
+                service_id String,
+                publication_state String,
+                batch_id UUID,
+                event_timestamp DateTime64(3, 'UTC'),
+                client_ip String,
+                url String,
+                country String,
+                custom_fields Map(String, String),
+                cmcd Map(String, String)
+            ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+            """
+        )
+        bid = "00000000-0000-4000-8000-000000000001"
+        db.query(
+            f"""
+            INSERT INTO request_facts VALUES
+            ('v4', 'visible', '{bid}', '2026-09-15 10:00:10.000', '2.0.0.1', '/a', 'US', {{'ja4':'jb'}}, {{}}),
+            ('v4', 'visible', '{bid}', '2026-09-15 10:00:10.000', '10.0.0.1', '/a', 'US', {{'ja4':'jb'}}, {{}}),
+            ('v4', 'visible', '{bid}', '2026-09-15 10:00:10.000', '10.0.0.1', '/b', 'US', {{'ja4':'ja'}}, {{}}),
+            ('v4', 'visible', '{bid}', '2026-09-15 10:00:10.000', '10.0.0.1', '/c', 'US', {{'ja4':''}}, {{}}),
+            ('v4', 'visible', '{bid}', '2026-09-15 10:31:00.000', '2.0.0.1', '/d', 'US', {{'ja4':'jb'}}, {{}}),
+            ('v4', 'visible', '{bid}', '2026-09-15 11:00:00.000', '2.0.0.1', '/e', 'US', {{'ja4':'jb'}}, {{}}),
+            ('v6', 'visible', '{bid}', '2026-09-15 10:00:10.000', '2001:db8::1', '/a', 'US', {{'ja4':'ja'}}, {{}}),
+            ('v6', 'visible', '{bid}', '2026-09-15 10:00:10.000', '10.0.0.1', '/a', 'US', {{'ja4':'ja'}}, {{}})
+            """
+        )
+        base_s = int(datetime(2026, 9, 15, 10, 0, 0, tzinfo=UTC).timestamp())
+        end_s = int(datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC).timestamp())
+        where_v4 = "service_id = 'v4' AND publication_state = 'visible'"
+        ja4s = ["", "ja", "jb"]
+
+        def _bind(sql: str, params: dict[str, Any]) -> str:
+            out = (
+                sql.replace("{min_reqs_flag:UInt32}", "100")
+                .replace("{min_4xx_pct_flag:Float64}", "40.0")
+                .replace("{limit:UInt32}", "100")
+                .replace("{offset:UInt32}", "0")
+            )
+            for k, v in params.items():
+                escaped = v.replace("'", "\\'")
+                out = out.replace(f"{{{k}:String}}", f"'{escaped}'")
+            return out
+
+        for sort_by, sort_dir in (
+            ("session_start", "desc"),
+            ("req_count", "desc"),
+            ("ip", "asc"),
+            ("ja4", "desc"),
+        ):
+            packed = hs_sessions._build_packed_sessions_page_sql(
+                where_v4,
+                ja4_values=ja4s,
+                base_s=base_s,
+                end_s=end_s,
+                sort_by=sort_by,
+                sort_dir=sort_dir,
+            )
+            assert packed is not None
+            packed_sql, ja4_params = packed
+            assert "jk0" in ja4_params and "'jb'" not in packed_sql
+            packed_rows = json.loads(str(db.query(_bind(packed_sql, ja4_params), "JSON")))["data"]
+            assert packed_rows and all(int(r["needs_fallback"]) == 0 for r in packed_rows)
+            got = [
+                (
+                    r["ip"],
+                    ja4s[int(r["jid"])],
+                    r["session_start"],
+                    r["session_end"],
+                    int(r["req_count"]),
+                    int(r["total_sessions"]),
+                )
+                for r in packed_rows
+            ]
+
+            ref_sql = (
+                hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(where=where_v4, request_timestamp="event_timestamp")
+                + " SELECT ip, ja4, session_start, session_end, req_count, count() OVER () AS total_sessions "
+                f"FROM flagged_sessions ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
+                "LIMIT 100 OFFSET 0"
+            )
+            ref_rows = json.loads(str(db.query(_bind(ref_sql, {}), "JSON")))["data"]
+            exp = [
+                (r["ip"], r["ja4"], r["session_start"], r["session_end"], int(r["req_count"]), int(r["total_sessions"]))
+                for r in ref_rows
+            ]
+            assert got == exp, f"mismatch for sort={sort_by} {sort_dir}"
+
+        # IPv6 row triggers needs_fallback=1 so the caller falls back to the general CTE.
+        packed_v6 = hs_sessions._build_packed_sessions_page_sql(
+            "service_id = 'v6' AND publication_state = 'visible'",
+            ja4_values=["ja"],
+            base_s=base_s,
+            end_s=end_s,
+            sort_by="session_start",
+            sort_dir="desc",
+        )
+        assert packed_v6 is not None
+        v6_rows = json.loads(str(db.query(_bind(*packed_v6), "JSON")))["data"]
+        assert v6_rows and int(v6_rows[0]["needs_fallback"]) == 1
+
+        # Unseen JA4 value triggers needs_fallback=1.
+        packed_unk = hs_sessions._build_packed_sessions_page_sql(
+            where_v4,
+            ja4_values=["ja"],
+            base_s=base_s,
+            end_s=end_s,
+            sort_by="session_start",
+            sort_dir="desc",
+        )
+        assert packed_unk is not None
+        unk_rows = json.loads(str(db.query(_bind(*packed_unk), "JSON")))["data"]
+        assert unk_rows and int(unk_rows[0]["needs_fallback"]) == 1
+
+        # Too many distinct JA4 values skips the packed path.
+        assert (
+            hs_sessions._build_packed_sessions_page_sql(
+                where_v4,
+                ja4_values=[f"j{i}" for i in range(hs_sessions._MAX_PACKED_JA4 + 1)],
+                base_s=base_s,
+                end_s=end_s,
+                sort_by="session_start",
+                sort_dir="desc",
+            )
+            is None
+        )
+    finally:
+        db.close()
+
+
+def test_sessions_packed_fallback_reruns_general_page_sql() -> None:
+    from backend.high_scale.sessions import sessions_endpoint
+
+    seen: list[str] = []
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            seen.append("ja4_dict")
+            return [{"ja4": "j1"}]
+        if "needs_fallback_row" in sql:
+            seen.append("packed")
+            return [
+                {
+                    "ip": "0.0.0.0",
+                    "jid": 1,
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:00:00.000",
+                    "req_count": 1,
+                    "total_sessions": 1,
+                    "needs_fallback": 1,
+                }
+            ]
+        if "sessions:page" in sql:
+            seen.append("general")
+            return [
+                {
+                    "ip": "2001:db8::1",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:00:00.000",
+                    "req_count": 1,
+                    "total_sessions": 1,
+                    "any_ja4": 1,
+                }
+            ]
+        if "sessions:enrich" in sql:
+            seen.append("enrich")
+            return [{"row_idx": 0, "en_unique_urls": 1, "en_country": "US"}]
+        return []
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    client = FakeRealCHClient(_handler, pending=pending)
+    res = sessions_endpoint(
+        SimpleNamespace(service_id="svc-packed-fallback", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert seen[:3] == ["ja4_dict", "packed", "general"]
+    assert res["sessions"][0]["ip"] == "2001:db8::1"
+    assert res["has_ja4"] is True

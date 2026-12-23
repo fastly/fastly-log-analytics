@@ -60,8 +60,188 @@ _HELPER_COLUMNS = (
     "status_missing",
 )
 _DETAIL_LIMIT = 500
+_MAX_PACKED_JA4 = 256
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
+
+
+def _build_packed_sessions_page_sql(
+    where: str,
+    *,
+    ja4_values: list[str],
+    base_s: int,
+    end_s: int,
+    sort_by: str,
+    sort_dir: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """Pack (IPv4, ja4_id, 30-min bucket) into one UInt64 key when all bits fit.
+
+    Rows with non-IPv4/0.0.0.0 addresses, timestamps outside the packed range, or
+    JA4 values unseen by the dict probe map to the sentinel (ip4=0, jid=unknown_jid)
+    so the caller detects needs_fallback=1 and falls back to the general CTE.
+    """
+    if not (1 <= len(ja4_values) <= _MAX_PACKED_JA4):
+        return None
+    unknown_jid = len(ja4_values)
+    j_bits = max(1, unknown_jid.bit_length())
+    j_mask = (1 << j_bits) - 1
+    max_gb = max(0, (end_s - base_s) // 1800 + 1)
+    g_bits = max(1, max_gb.bit_length())
+    if 32 + j_bits + g_bits > 64:
+        return None
+    ip_shift = j_bits + g_bits
+    max_s = base_s + (1 << g_bits) * 1800
+    unknown_key = unknown_jid << g_bits
+    ja4_params = {f"jk{i}": v for i, v in enumerate(ja4_values)}
+    ja4_keys_sql = ", ".join(f"{{jk{i}:String}}" for i in range(len(ja4_values)))
+    ja4_ids_sql = ", ".join(str(i) for i in range(len(ja4_values)))
+    packed_sort_by = "jid" if sort_by == "ja4" else sort_by
+    sql = f"""/* sessions:page */
+    WITH gap_buckets AS (
+        SELECT
+            if(
+                toInt64(toUnixTimestamp(event_timestamp)) >= {base_s}
+                AND toInt64(toUnixTimestamp(event_timestamp)) < {max_s},
+                bitOr(
+                    bitShiftLeft(toUInt64(IPv4StringToNumOrDefault(client_ip)), {ip_shift}),
+                    bitOr(
+                        bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
+                        toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
+                    )
+                ),
+                toUInt64({unknown_key})
+            ) AS k,
+            min(event_timestamp) AS b_min,
+            max(event_timestamp) AS b_max,
+            count() AS b_reqs
+        FROM request_facts
+        PREWHERE {where}
+        GROUP BY k
+    ),
+    pair_grouped AS (
+        SELECT
+            bitShiftRight(k, {g_bits}) AS pk,
+            min(b_min) AS p_min,
+            max(b_max) AS p_max,
+            sum(b_reqs) AS p_reqs,
+            if(
+                toInt64(toUnixTimestamp(max(b_max))) - toInt64(toUnixTimestamp(min(b_min))) > 1800,
+                groupArray((toUInt64(toUnixTimestamp64Milli(b_min)), toUInt64(toUnixTimestamp64Milli(b_max)), toUInt64(b_reqs))),
+                CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')
+            ) AS rb
+        FROM gap_buckets
+        GROUP BY pk
+    ),
+    pair_sorted AS (
+        SELECT
+            pk,
+            p_min,
+            p_max,
+            p_reqs,
+            arraySort(x -> x.1, rb) AS sb
+        FROM pair_grouped
+    ),
+    pair_sessions AS (
+        SELECT
+            pk,
+            p_min,
+            p_max,
+            p_reqs,
+            sb,
+            if(
+                length(sb) = 0,
+                [toUInt32(1)],
+                arrayFilter(
+                    i -> i = 1 OR toInt64(intDiv(sb[i].1, 1000)) - toInt64(intDiv(sb[i - 1].2, 1000)) > 1800,
+                    arrayEnumerate(sb)
+                )
+            ) AS starts
+        FROM pair_sorted
+    ),
+    sessions_agg AS (
+        SELECT
+            IPv4NumToString(toUInt32(bitShiftRight(pk, {j_bits}))) AS ip,
+            bitAnd(pk, {j_mask}) AS jid,
+            if(sess_idx = 0, p_min, fromUnixTimestamp64Milli(toInt64(sb[starts[sess_idx]].1), 'UTC')) AS session_start,
+            if(
+                sess_idx = 0,
+                p_max,
+                fromUnixTimestamp64Milli(toInt64(sb[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sb)))].2), 'UTC')
+            ) AS session_end,
+            if(
+                sess_idx = 0,
+                toUInt64(p_reqs),
+                toUInt64(arraySum(x -> x.3, arraySlice(
+                    sb,
+                    greatest(toUInt64(starts[sess_idx]), 1),
+                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sb)) - toInt64(starts[sess_idx]) + 1), 0))
+                )))
+            ) AS req_count,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
+            toUInt64(0) AS total_bytes,
+            toUInt64(0) AS edge_count,
+            toUInt64(0) AS shield_count,
+            toUInt8(0) AS has_rtt_row,
+            toUInt8(0) AS has_edge_sid_row,
+            toUInt64(0) AS streaming_reqs,
+            if(sess_idx = 0, toUInt32(1), sess_idx) AS sid,
+            toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid}) AS needs_fallback_row
+        FROM pair_sessions
+        ARRAY JOIN if(length(starts) <= 1, [toUInt32(0)], arrayEnumerate(starts)) AS sess_idx
+    ),
+    flagged_sessions AS (
+        SELECT
+            ip,
+            jid,
+            session_start,
+            session_end,
+            req_count,
+            reqs_4xx,
+            reqs_5xx,
+            total_bytes,
+            edge_count,
+            shield_count,
+            has_rtt_row,
+            has_edge_sid_row,
+            streaming_reqs,
+            sid,
+            needs_fallback_row,
+            if(req_count >= {{min_reqs_flag:UInt32}} OR {{min_4xx_pct_flag:Float64}} <= 0,
+                toUInt8(1), CAST(NULL, 'Nullable(UInt8)')) AS flagged,
+            (streaming_reqs > 0) AS is_streaming
+        FROM sessions_agg
+    )
+    SELECT
+        ip,
+        jid,
+        session_start,
+        session_end,
+        req_count,
+        reqs_4xx,
+        reqs_5xx,
+        total_bytes,
+        edge_count,
+        shield_count,
+        has_rtt_row,
+        has_edge_sid_row,
+        streaming_reqs,
+        sid,
+        flagged,
+        is_streaming,
+        count() OVER () AS total_sessions,
+        toUInt8(0) AS any_rtt,
+        toUInt8(0) AS any_ja4,
+        toUInt8(0) AS any_edge,
+        toUInt8(0) AS any_edge_sid,
+        toUInt8(0) AS any_cmcd,
+        max(needs_fallback_row) OVER () AS needs_fallback
+    FROM flagged_sessions
+    ORDER BY {packed_sort_by} {sort_dir}, ip ASC, jid ASC, session_start ASC, session_end ASC
+    LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}"""
+    return sql, ja4_params
+
+
 # A half-open 30-minute bucket cannot contain a session break (>1800 whole seconds).
 # Its first and last event suffice for the gaps to both neighboring buckets.
 _SESSIONS_INDEX_FAST_CTE = """
@@ -794,14 +974,42 @@ def sessions_endpoint(
             "LIMIT {limit:UInt32} OFFSET {offset:UInt32}"
         )
         page_params = {**params, "limit": req.limit, "offset": (req.page - 1) * req.limit}
+        packed_ja4_values: list[str] | None = None
         if is_real_ch:
             with _sessions_ch_sem:
                 if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
                     return cached_sem
-                raw_page_rows = service.client.execute(page_sql, page_params)
+                raw_page_rows = None
+                if use_slim_index and cte is fast_cte and not precise_bounds:
+                    ja4_dict_sql = (
+                        f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
+                        f"FROM request_facts PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+                    )
+                    ja4_rows = service.client.execute(ja4_dict_sql, params)
+                    ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
+                    packed = _build_packed_sessions_page_sql(
+                        eff_where,
+                        ja4_values=ja4_values,
+                        base_s=int(start_dt.replace(microsecond=0).timestamp()),
+                        end_s=int(end_dt.timestamp()) + 1,
+                        sort_by=sort_by,
+                        sort_dir=sort_dir,
+                    )
+                    if packed is not None:
+                        packed_sql, ja4_params = packed
+                        candidate_rows = service.client.execute(packed_sql, {**page_params, **ja4_params})
+                        if not candidate_rows or int(candidate_rows[0].get("needs_fallback") or 0) == 0:
+                            raw_page_rows = candidate_rows
+                            packed_ja4_values = ja4_values
+                if raw_page_rows is None:
+                    raw_page_rows = service.client.execute(page_sql, page_params)
         else:
             raw_page_rows = service.client.execute(page_sql, page_params)
         rows = [dict(r) for r in raw_page_rows]
+        if packed_ja4_values is not None:
+            for row in rows:
+                row["ja4"] = packed_ja4_values[int(row.pop("jid"))]
+                row.pop("needs_fallback", None)
         if rows and "unique_urls" not in rows[0]:
             _enrich_paginated_sessions(
                 service,
@@ -839,7 +1047,9 @@ def sessions_endpoint(
             has_rtt = bool(first.get("any_rtt")) or (
                 use_slim_index and any(r.get("median_rtt_ms") is not None for r in rows)
             )
-            has_ja4 = bool(first.get("any_ja4"))
+            has_ja4 = (
+                any(v != "" for v in packed_ja4_values) if packed_ja4_values is not None else bool(first.get("any_ja4"))
+            )
             has_edge = bool(first.get("any_edge")) or (
                 use_slim_index
                 and any((int(r.get("edge_count") or 0) + int(r.get("shield_count") or 0)) > 0 for r in rows)

@@ -468,8 +468,15 @@ def test_a_batch_delete_that_times_out_on_one_table_still_reaches_the_others(cli
         return httpx.Response(200, content=b"")
 
     with pytest.raises(ch.ClickHouseError):
-        clients(handler).delete_batch_rows("request_aggregates", "123e4567-e89b-12d3-a456-426614174000")
-    assert reached == ["request_aggregates", "request_aggregates_1h", "request_aggregates_1h"]
+        clients(handler).delete_batch_rows("request_facts", "123e4567-e89b-12d3-a456-426614174000")
+    assert reached == [
+        "request_facts",
+        "request_insight_hourly_v2",
+        "request_insight_hourly_v2_repair",
+        "request_insight_hourly_v2_repair_marker",
+        "slo_burn_5m",
+        "slo_burn_hourly",
+    ]
 
 
 def test_high_scale_tables_are_exactly_the_fresh_install_tables(monkeypatch: pytest.MonkeyPatch) -> None:
