@@ -1902,3 +1902,195 @@ sub api_cache_fetch_enforces_no_store_admin_role_and_ops_cursor {
   assert.equal(beresp.ttl, 3600s);
   assert.state(deliver);
 }
+
+
+// @scope: hash
+sub api_cache_bootstrap_shared_hashes_path_host_sid_role_and_build {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.http.host = "fla.example";
+  set req.http.Cookie = "fla_session=user-a";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/api/bootstrap/shared?ignored=1";
+  set req.http.x-fla-api-cache = "bootstrap-shared";
+  set req.http.x-fla-api-role = "admin";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(
+          digest.hash_sha256(
+            digest.hash_sha256(digest.hash_sha256("/api/bootstrap/shared") req.http.host) "api-sid:"
+          ) "AAAAAAAAAAAAAAAAAAAAAA"
+        ) "api-role:"
+      ) "admin"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_bootstrap_shared_analyst_hash_differs_from_admin {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/api/bootstrap/shared";
+  set req.http.x-fla-api-cache = "bootstrap-shared";
+  set req.http.x-fla-api-role = "analyst";
+  testing.call_subroutine("vcl_hash");
+  assert.equal(req.http.x-test-build-hash, "called");
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(
+          digest.hash_sha256(
+            digest.hash_sha256(digest.hash_sha256("/api/bootstrap/shared") req.http.host) "api-sid:"
+          ) "AAAAAAAAAAAAAAAAAAAAAA"
+        ) "api-role:"
+      ) "analyst"
+    )
+  );
+}
+
+
+// @scope: hash
+sub api_cache_realtime_tick_hashes_url_host_and_sid_without_build {
+  testing.mock("fla_build_hash", "mock_api_cache_build_hash");
+  set req.url = "/api/realtime/tick?cursor=1700000100";
+  set req.http.host = "fla.example";
+  set req.http.x-fla-api-cache = "realtime-tick";
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_hash");
+  assert.is_notset(req.http.x-test-build-hash);
+  assert.equal(
+    req.hash,
+    digest.hash_sha256(
+      digest.hash_sha256(
+        digest.hash_sha256(digest.hash_sha256(req.url) req.http.host) "api-sid:"
+      ) "AAAAAAAAAAAAAAAAAAAAAA"
+    )
+  );
+}
+
+
+// @scope: recv
+sub api_cache_bootstrap_shared_and_realtime_tick_guards {
+  testing.inject_variable("req.is_ssl", true);
+  testing.fixed_time("2026-10-29 12:34:56");
+  declare local var.shash STRING;
+  declare local var.analyst_payload STRING;
+  declare local var.analyst_sig STRING;
+  declare local var.nopii_payload STRING;
+  declare local var.nopii_sig STRING;
+  set var.shash = substr(digest.hash_sha256("s1"), 0, 16);
+  set var.analyst_payload = "AAAAAAAAAAAAAAAAAAAAAA~analyst~1893456000~" + var.shash + "~logs/";
+  set var.analyst_sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.analyst_payload), 2, 64);
+  set var.nopii_payload = "AAAAAAAAAAAAAAAAAAAAAA~analyst-no-pii~1893456000~" + var.shash + "~logs/";
+  set var.nopii_sig = substr(digest.hmac_sha256("test-cdn-key-not-a-live-secret", "fla-cdn-v1~" + var.nopii_payload), 2, 64);
+
+  # Spoofed internal headers are stripped and /api/bootstrap remains strictly pass.
+  set req.http.Cookie = "fla_session=s1";
+  set req.http.x-fla-api-sid = "BBBBBBBBBBBBBBBBBBBBBB";
+  set req.http.x-fla-api-role = "admin";
+  set req.http.x-fla-api-cache = "bootstrap-shared";
+  set req.url = "/api/bootstrap/shared";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-sid);
+  assert.is_notset(req.http.x-fla-api-role);
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  # Analyst gets lookup on /api/bootstrap/shared and valid numeric realtime tick.
+  set req.http.Cookie = "fla_session=s1; fla_cdn=" + var.analyst_payload + "~" + var.analyst_sig;
+  set req.url = "/api/bootstrap/shared";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "bootstrap-shared");
+  assert.equal(req.http.x-fla-api-role, "analyst");
+  assert.equal(req.http.x-fla-api-sid, "AAAAAAAAAAAAAAAAAAAAAA");
+  assert.state(lookup);
+
+  set req.url = "/api/bootstrap/shared?fresh=1";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/bootstrap";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/realtime/tick?cursor=1700000100";
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.x-fla-api-cache, "realtime-tick");
+  assert.equal(req.http.x-fla-api-sid, "AAAAAAAAAAAAAAAAAAAAAA");
+  assert.state(lookup);
+
+  set req.url = "/api/realtime/tick";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/realtime/tick?cursor=1700abc";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/realtime/tick?cursor=1&cursor=bad";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/realtime/tick?cursor=1700000100&fresh=true";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  # AnalystNoPii stays pass on both routes.
+  set req.http.Cookie = "fla_session=s1; fla_cdn=" + var.nopii_payload + "~" + var.nopii_sig;
+  set req.url = "/api/bootstrap/shared";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+
+  set req.url = "/api/realtime/tick?cursor=1700000100";
+  testing.call_subroutine("vcl_recv");
+  assert.is_notset(req.http.x-fla-api-cache);
+  assert.state(pass);
+}
+
+
+// @scope: fetch
+sub api_cache_bootstrap_shared_and_realtime_tick_fetch {
+  set req.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-role = "analyst";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/json";
+
+  set req.url = "/api/bootstrap/shared";
+  set req.http.x-fla-api-cache = "bootstrap-shared";
+  set beresp.http.Cache-Control = "private, max-age=30, stale-while-revalidate=60";
+  set beresp.http.Surrogate-Control = "max-age=300, stale-while-revalidate=60";
+  set beresp.http.Surrogate-Key = "fla-bootstrap-AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.equal(beresp.ttl, 300s);
+  assert.equal(beresp.stale_while_revalidate, 60s);
+  assert.state(deliver);
+
+  set req.url = "/api/realtime/tick?cursor=1700000100";
+  set req.http.x-fla-api-cache = "realtime-tick";
+  set beresp.http.Cache-Control = "private, max-age=1";
+  set beresp.http.Surrogate-Control = "max-age=1";
+  set beresp.http.Surrogate-Key = "fla-rt-AAAAAAAAAAAAAAAAAAAAAA";
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.equal(beresp.ttl, 1s);
+  assert.state(deliver);
+
+  set req.url = "/api/realtime/tick?cursor=bad";
+  testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+}

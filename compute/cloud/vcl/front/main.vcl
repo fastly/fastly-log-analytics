@@ -122,6 +122,8 @@ sub vcl_recv {
     ) {
       if (req.url.path ~ "^/api/(log-fields/catalog|rum/versions)$") {
         set var.api_cache_kind = "catalog";
+      } else if (req.url.path == "/api/bootstrap/shared") {
+        set var.api_cache_kind = "bootstrap-shared";
       } else if (req.url.path == "/api/bot-sources/classifier") {
         set var.api_cache_kind = "classifier";
       } else if (req.url.path == "/api/services") {
@@ -132,6 +134,12 @@ sub vcl_recv {
         set var.api_cache_kind = "status";
       } else if (req.url.path == "/api/realtime/seed") {
         set var.api_cache_kind = "realtime";
+      } else if (
+        req.url.path == "/api/realtime/tick" &&
+        req.url.qs ~ "(^|&)cursor=[0-9]+(&|$)" &&
+        req.url.qs !~ "(^|&)cursor=[^&]*[^0-9&]"
+      ) {
+        set var.api_cache_kind = "realtime-tick";
       } else if (req.url.path == "/api/security/ngwaf-bots") {
         set var.api_cache_kind = "ngwaf-bots";
       } else if (req.url.path ~ "^/api/(sync-status|cron-runs)$") {
@@ -461,11 +469,18 @@ sub vcl_recv {
     req.url.qs !~ "(?i)(^|&)fresh=(true|1)(&|$)" &&
     (
       (req.http.x-fla-api-cache == "catalog" && req.url.path ~ "^/api/(log-fields/catalog|rum/versions)$") ||
+      (req.http.x-fla-api-cache == "bootstrap-shared" && req.url.path == "/api/bootstrap/shared") ||
       (req.http.x-fla-api-cache == "classifier" && req.url.path == "/api/bot-sources/classifier") ||
       (req.http.x-fla-api-cache == "config" && req.url.path == "/api/services") ||
       (req.http.x-fla-api-cache == "views" && req.url.path ~ "^/api/views/[A-Za-z0-9]{22}$") ||
       (req.http.x-fla-api-cache == "status" && req.url.path ~ "^/api/(log-extents|header-badge)$") ||
       (req.http.x-fla-api-cache == "realtime" && req.url.path == "/api/realtime/seed") ||
+      (
+        req.http.x-fla-api-cache == "realtime-tick" &&
+        req.url.path == "/api/realtime/tick" &&
+        req.url.qs ~ "(^|&)cursor=[0-9]+(&|$)" &&
+        req.url.qs !~ "(^|&)cursor=[^&]*[^0-9&]"
+      ) ||
       (req.http.x-fla-api-cache == "ngwaf-bots" && req.url.path == "/api/security/ngwaf-bots") ||
       (req.http.x-fla-api-role == "admin" && req.http.x-fla-api-cache == "admin-status" && req.url.path ~ "^/api/(sync-status|cron-runs)$") ||
       (req.http.x-fla-api-role == "admin" && req.http.x-fla-api-cache == "admin-billing" && req.url.path == "/api/admin/usage/compute-billing") ||
@@ -523,6 +538,16 @@ sub vcl_hash {
     call fla_build_hash;
     return(hash);
   }
+  if (req.http.x-fla-api-cache == "bootstrap-shared" && req.http.x-fla-api-sid && req.http.x-fla-api-role) {
+    set req.hash += req.url.path;
+    set req.hash += req.http.host;
+    set req.hash += "api-sid:";
+    set req.hash += req.http.x-fla-api-sid;
+    set req.hash += "api-role:";
+    set req.hash += req.http.x-fla-api-role;
+    call fla_build_hash;
+    return(hash);
+  }
   set req.hash += req.url;
   set req.hash += req.http.host;
   if (req.http.x-fla-fos-service) {
@@ -540,7 +565,10 @@ sub vcl_hash {
     if (req.http.x-fla-api-cache == "status" && req.http.x-fla-api-sid) {
       set req.hash += "api-sid:";
       set req.hash += req.http.x-fla-api-sid;
-    } else if (req.http.x-fla-api-cache == "realtime" && req.http.x-fla-api-sid) {
+    } else if (
+      (req.http.x-fla-api-cache == "realtime" || req.http.x-fla-api-cache == "realtime-tick") &&
+      req.http.x-fla-api-sid
+    ) {
       set req.hash += "api-sid:";
       set req.hash += req.http.x-fla-api-sid;
       return(hash);
@@ -719,11 +747,18 @@ sub vcl_fetch {
     req.url.qs !~ "(?i)(^|&)fresh=(true|1)(&|$)" &&
     (
       (req.http.x-fla-api-cache == "catalog" && req.url.path ~ "^/api/(log-fields/catalog|rum/versions)$") ||
+      (req.http.x-fla-api-cache == "bootstrap-shared" && req.url.path == "/api/bootstrap/shared") ||
       (req.http.x-fla-api-cache == "classifier" && req.url.path == "/api/bot-sources/classifier") ||
       (req.http.x-fla-api-cache == "config" && req.url.path == "/api/services") ||
       (req.http.x-fla-api-cache == "views" && req.url.path ~ "^/api/views/[A-Za-z0-9]{22}$") ||
       (req.http.x-fla-api-cache == "status" && req.url.path ~ "^/api/(log-extents|header-badge)$") ||
       (req.http.x-fla-api-cache == "realtime" && req.url.path == "/api/realtime/seed") ||
+      (
+        req.http.x-fla-api-cache == "realtime-tick" &&
+        req.url.path == "/api/realtime/tick" &&
+        req.url.qs ~ "(^|&)cursor=[0-9]+(&|$)" &&
+        req.url.qs !~ "(^|&)cursor=[^&]*[^0-9&]"
+      ) ||
       (req.http.x-fla-api-cache == "ngwaf-bots" && req.url.path == "/api/security/ngwaf-bots") ||
       (req.http.x-fla-api-role == "admin" && req.http.x-fla-api-cache == "admin-status" && req.url.path ~ "^/api/(sync-status|cron-runs)$") ||
       (req.http.x-fla-api-role == "admin" && req.http.x-fla-api-cache == "admin-billing" && req.url.path == "/api/admin/usage/compute-billing") ||

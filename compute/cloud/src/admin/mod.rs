@@ -1715,6 +1715,7 @@ fn save_service_with_limit(
     )?;
     if sync_dr {
         dr::sync_best_effort(context.runtime, service);
+        purge_front_config_and_bootstrap(context.runtime, service);
     }
     Ok(())
 }
@@ -2808,6 +2809,9 @@ fn run_step(
                     )?;
                 }
             }
+            if !job.dry_run {
+                purge_front_config_and_bootstrap(context.runtime, &service);
+            }
             job.status = "complete".into();
             advance(job, "complete");
             Ok(())
@@ -3648,6 +3652,69 @@ pub fn purge_status_cache(runtime: &impl Runtime, service_id: &str) -> Result<()
     runtime
         .core_cache_purge(&status_surrogate(service_id))
         .map_err(|error| format!("{error:?}"))
+}
+
+/// Best-effort surrogate-key purge against the front CDN service so raised VCL
+/// `Surrogate-Control` TTLs stay fresh across admin mutations. Never fails the caller.
+pub(crate) fn purge_front_surrogates_best_effort(
+    runtime: &impl Runtime,
+    service_token_ref: Option<&str>,
+    surrogates: &[&str],
+) {
+    if surrogates.is_empty() || runtime.admin_remaining_calls() < 1 {
+        return;
+    }
+    let Some(front) = runtime
+        .config("front_service_id")
+        .ok()
+        .flatten()
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let token_ref = match service_token_ref.filter(|r| !r.is_empty()) {
+        Some(r) => r.to_owned(),
+        None => match active_service(runtime).ok().flatten() {
+            Some(svc) if !svc.fastly_token_ref.is_empty() => svc.fastly_token_ref,
+            _ => return,
+        },
+    };
+    let Some(token) = runtime
+        .secret(&token_ref)
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_empty())
+    else {
+        return;
+    };
+    for surrogate in surrogates {
+        if surrogate.is_empty() || runtime.admin_remaining_calls() < 1 {
+            break;
+        }
+        let path = format!(
+            "/service/{}/purge/{}",
+            transport::encode(&front),
+            transport::encode(surrogate)
+        );
+        let _ = runtime.admin_api(ApiRequest {
+            method: "POST",
+            path: &path,
+            query: "",
+            token: &token,
+            body: None,
+            timeout: transport::FASTLY_API_TIMEOUT,
+        });
+    }
+}
+
+pub(crate) fn purge_front_config_and_bootstrap(runtime: &impl Runtime, service: &Service) {
+    let config_tag = format!("fla-config-{}", service.service_id);
+    let boot_tag = bootstrap_surrogate(&service.service_id);
+    purge_front_surrogates_best_effort(
+        runtime,
+        Some(&service.fastly_token_ref),
+        &[config_tag.as_str(), boot_tag.as_str()],
+    );
 }
 
 /// Whether this execution may not run the clock or flush: probes reach only fla, never the
@@ -6430,5 +6497,74 @@ mod audit_outbox_tests {
         assert_eq!(rt.cron_writes.get(), 1);
         assert!(done.deferred_idle.is_empty());
         assert_eq!(rt.kv.borrow()["cron:state"].1["rum_first"], false);
+    }
+
+    #[test]
+    fn purge_front_config_and_bootstrap_is_best_effort() {
+        struct PurgeRt {
+            purged: RefCell<Vec<String>>,
+            fail: bool,
+        }
+        impl crate::setup::SetupStores for PurgeRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PurgeRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "front_service_id").then(|| "frontSvc123".into()))
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "t").then(|| "tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                0
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_api(&self, req: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                self.purged.borrow_mut().push(req.path.to_owned());
+                if self.fail {
+                    return Err("front_down".into());
+                }
+                Ok(ApiResponse {
+                    status: 200,
+                    body: json!({}),
+                    retry_after: None,
+                })
+            }
+        }
+
+        let rt = PurgeRt {
+            purged: RefCell::new(Vec::new()),
+            fail: true,
+        };
+        purge_front_config_and_bootstrap(&rt, &service());
+        assert_eq!(
+            rt.purged.borrow().as_slice(),
+            [
+                "/service/frontSvc123/purge/fla-config-svc",
+                "/service/frontSvc123/purge/fla-bootstrap-svc",
+            ]
+        );
     }
 }

@@ -682,6 +682,12 @@ pub fn error_tick_payload(last_good: Option<&Value>, now: u64) -> Value {
     })
 }
 
+pub fn is_error_tick_response(payload: &Value) -> bool {
+    payload.get("error").is_some()
+        || payload.get("ticks").is_none()
+        || payload["tick"]["status"].as_str() == Some("rt_down")
+}
+
 fn cache_lookup_json(runtime: &impl Runtime, key: &str) -> Option<Value> {
     if cache_ops_remaining(runtime) <= 8 {
         return None;

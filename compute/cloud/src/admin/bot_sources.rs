@@ -207,6 +207,11 @@ pub fn handle(runtime: &impl Runtime, request: &Request) -> Result<Response, Err
             let expected = expected_generation(request, generation.as_deref())?;
             sources.push(source.clone());
             let generation = save(runtime, expected, &sources)?;
+            crate::admin::purge_front_surrogates_best_effort(
+                runtime,
+                None,
+                &["fla-bot-classifier"],
+            );
             Ok(Response::json(
                 201,
                 &json!({"source": source, "generation": generation}),
@@ -239,6 +244,11 @@ pub fn handle(runtime: &impl Runtime, request: &Request) -> Result<Response, Err
             validate(source)?;
             let updated = source.clone();
             let generation = save(runtime, expected, &sources)?;
+            crate::admin::purge_front_surrogates_best_effort(
+                runtime,
+                None,
+                &["fla-bot-classifier"],
+            );
             Ok(Response::json(
                 200,
                 &json!({"source": updated, "generation": generation}),
@@ -253,6 +263,11 @@ pub fn handle(runtime: &impl Runtime, request: &Request) -> Result<Response, Err
                 return Err(Error::new(404, "bot_source_not_found"));
             }
             let generation = save(runtime, expected, &sources)?;
+            crate::admin::purge_front_surrogates_best_effort(
+                runtime,
+                None,
+                &["fla-bot-classifier"],
+            );
             Ok(Response::json(
                 200,
                 &json!({"ok": true, "generation": generation}),
@@ -576,5 +591,133 @@ mod tests {
         let stored = &binding.get(STATE_KEY).expect("state").1;
         assert!(stored.is_object());
         assert!(stored["sources"].is_array());
+    }
+
+    #[test]
+    fn bot_source_mutations_purge_front_classifier_best_effort() {
+        struct PurgeRt {
+            inner: DummyRt,
+            purged: RefCell<Vec<String>>,
+            fail_purge: bool,
+        }
+        impl crate::setup::SetupStores for PurgeRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PurgeRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "front_service_id").then(|| "frontSvc123".into()))
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "t").then(|| "tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.inner.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                if key == "admin:install" {
+                    return Ok(Some(crate::admin::Record {
+                        value: json!({"service_id": "svc1", "job_id": null, "fence": 0}),
+                        generation: "1".into(),
+                    }));
+                }
+                if key == "svc:svc1" {
+                    return Ok(Some(crate::admin::Record {
+                        value: json!({
+                            "service_id": "svc1", "name": "n", "status": "active",
+                            "created_at": 0, "updated_at": 0, "config_version": 1,
+                            "logging_enabled": true, "logging_endpoint_name": "e",
+                            "log_period": 120, "sample_rate": 1, "edge_only": false,
+                            "custom_condition": "", "fos_bucket": "b", "fos_prefix": "",
+                            "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [],
+                            "field_limits": {}, "fastly_token_ref": "t",
+                            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+                            "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+                            "last_activated_version": null, "last_reconcile": null,
+                            "pending_job_id": null
+                        }),
+                        generation: "1".into(),
+                    }));
+                }
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.inner.admin_cas(key, generation, value)
+            }
+            fn admin_api(
+                &self,
+                req: crate::admin::ApiRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                self.purged.borrow_mut().push(req.path.to_owned());
+                if self.fail_purge {
+                    return Err("purge_failed".into());
+                }
+                Ok(crate::admin::ApiResponse {
+                    status: 200,
+                    body: json!({}),
+                    retry_after: None,
+                })
+            }
+            fn admin_api_raw(
+                &self,
+                req: crate::admin::ApiRawRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                self.inner.admin_api_raw(req)
+            }
+            fn admin_fos(
+                &self,
+                req: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.inner.admin_fos(req)
+            }
+        }
+
+        let rt = PurgeRt {
+            inner: DummyRt::default(),
+            purged: RefCell::new(Vec::new()),
+            fail_purge: true,
+        };
+        let patched = handle(
+            &rt,
+            &request(
+                "PATCH",
+                "/api/admin/bot-sources/well-known-bots",
+                json!({"enabled": false}),
+                None,
+            ),
+        )
+        .expect("patch must succeed even if front purge fails");
+        assert_eq!(patched.status, 200);
+        assert_eq!(
+            rt.purged.borrow().as_slice(),
+            ["/service/frontSvc123/purge/fla-bot-classifier"]
+        );
     }
 }

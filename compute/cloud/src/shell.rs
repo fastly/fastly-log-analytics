@@ -1142,6 +1142,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     self.runtime.checks(front_rl).map_err(storage)?,
                 ));
             }
+            if path == "/api/bootstrap/shared" && request.method == "GET" {
+                let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
+                return self.bootstrap_shared_response(user, request);
+            }
             if matches!(
                 path,
                 "/api/services" | "/api/log-fields/catalog" | "/api/rum/versions"
@@ -1162,11 +1166,11 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             response = response
                                 .header(
                                     "cache-control",
-                                    "private, max-age=30, stale-while-revalidate=120",
+                                    "private, max-age=30, stale-while-revalidate=60",
                                 )
                                 .header(
                                     "surrogate-control",
-                                    "max-age=30, stale-while-revalidate=120",
+                                    "max-age=300, stale-while-revalidate=60",
                                 )
                                 .header("surrogate-key", format!("fla-config-{sid}"));
                         }
@@ -1195,10 +1199,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                     response.header("cache-control", "private, no-store")
                                 } else {
                                     response
-                                        .header("cache-control", "private, max-age=300")
+                                        .header(
+                                            "cache-control",
+                                            "private, max-age=300, stale-while-revalidate=60",
+                                        )
                                         .header(
                                             "surrogate-control",
-                                            "max-age=300, stale-while-revalidate=60",
+                                            "max-age=1800, stale-while-revalidate=60",
                                         )
                                         .header("surrogate-key", "fla-bot-classifier")
                                 };
@@ -1221,8 +1228,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 && request.method == "GET"
             {
                 let _user = user.as_ref().ok_or(AuthError::Unauthorized)?;
+                let raw_cursor = if path == "/api/realtime/tick" {
+                    request.query_param("cursor")
+                } else {
+                    None
+                };
                 let cursor = if path == "/api/realtime/tick" {
-                    match request.query_param("cursor") {
+                    match raw_cursor.as_deref() {
                         Some(raw) => match raw.parse::<u64>() {
                             Ok(value) => value,
                             Err(_) => return Ok(error(400, "Invalid cursor.")),
@@ -1263,13 +1275,25 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         crate::realtime::tick_response(self.runtime, &service, cursor, now)
                     }
                 };
+                let is_error_tick = crate::realtime::is_error_tick_response(&payload);
                 let mut response = json_response(payload);
-                if path == "/api/realtime/seed" && !is_fresh_query(request) {
+                if !is_fresh_query(request) {
                     if let Some(sid) = active_sid {
-                        response = response
-                            .header("cache-control", "private, max-age=15")
-                            .header("surrogate-control", "max-age=15")
-                            .header("surrogate-key", crate::admin::status_surrogate(&sid));
+                        if path == "/api/realtime/seed" {
+                            response = response
+                                .header("cache-control", "private, max-age=15")
+                                .header("surrogate-control", "max-age=15")
+                                .header("surrogate-key", crate::admin::status_surrogate(&sid));
+                        } else if !is_error_tick
+                            && raw_cursor.as_deref().is_some_and(|raw| {
+                                !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        {
+                            response = response
+                                .header("cache-control", "private, max-age=1")
+                                .header("surrogate-control", "max-age=1")
+                                .header("surrogate-key", format!("fla-rt-{sid}"));
+                        }
                     }
                 }
                 return Ok(response);
@@ -1306,6 +1330,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     && (200..300).contains(&response.status)
                 {
                     crate::admin::dr::sync_best_effort(self.runtime, &service);
+                    let views_tag = format!("fla-views-{}", service.service_id);
+                    let boot_tag = crate::admin::bootstrap_surrogate(&service.service_id);
+                    crate::admin::purge_front_surrogates_best_effort(
+                        self.runtime,
+                        Some(&service.fastly_token_ref),
+                        &[views_tag.as_str(), boot_tag.as_str()],
+                    );
                 }
                 if request.method == "GET" && path.starts_with("/api/views/") {
                     let response = if response.status == 200
@@ -1315,11 +1346,11 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         response
                             .header(
                                 "cache-control",
-                                "private, max-age=30, stale-while-revalidate=120",
+                                "private, max-age=30, stale-while-revalidate=60",
                             )
                             .header(
                                 "surrogate-control",
-                                "max-age=30, stale-while-revalidate=120",
+                                "max-age=300, stale-while-revalidate=60",
                             )
                             .header("surrogate-key", format!("fla-views-{}", service.service_id))
                     } else {
@@ -2124,6 +2155,207 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         }
     }
 
+    fn load_bootstrap_shared(
+        &self,
+        user: &User,
+        request: &Request,
+        use_cache: bool,
+    ) -> Result<Result<(Value, Option<String>), Response>, AuthError> {
+        let requested = request
+            .query_param("service_id")
+            .or_else(|| request.header("x-service-id").map(str::to_owned));
+        let installed_sid = self.active_service().map(|service| service.service_id);
+        let cache_target = installed_sid
+            .as_deref()
+            .filter(|sid| requested.is_none() || requested.as_deref() == Some(*sid))
+            .map(|sid| {
+                (
+                    sid.to_owned(),
+                    crate::admin::bootstrap_cache_key(sid, user.role.variant()),
+                )
+            });
+        if use_cache {
+            if let Some((sid, cache_key)) = &cache_target {
+                if cache_ops_remaining(self.runtime) > 2 {
+                    if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(cache_key) {
+                        if let Ok(shared) = serde_json::from_slice::<Value>(&body) {
+                            return Ok(Ok((shared, Some(sid.clone()))));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut base_headers = request.headers.clone();
+        base_headers.insert("content-type".into(), "application/json".into());
+        let service_request = Request {
+            method: "GET".into(),
+            path: "/api/services".into(),
+            headers: base_headers.clone(),
+            body: Vec::new(),
+        };
+        let service_response = crate::admin::handle(self.runtime, &user.id, &service_request);
+        let service_response = if user.role == Role::Admin {
+            service_response
+        } else {
+            redact_services(service_response)
+        };
+        if service_response.status != 200 {
+            return Ok(Err(service_response));
+        }
+        let service_body: Value =
+            serde_json::from_slice(&service_response.body).map_err(|_| AuthError::Storage)?;
+        let mut services = service_body["services"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for service in &mut services {
+            if let Some(object) = service.as_object_mut() {
+                let cmcd_enabled = object
+                    .get("cmcd")
+                    .and_then(|cmcd| cmcd.get("enabled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                object.insert("cmcd_enabled".into(), json!(cmcd_enabled));
+            }
+        }
+        let active = services
+            .iter()
+            .find(|service| requested.as_deref() == service["service_id"].as_str())
+            .or_else(|| services.first());
+        let active_id = active
+            .and_then(|service| service["service_id"].as_str())
+            .map(str::to_owned);
+        let active_fields = active
+            .and_then(|service| service["active_log_field_ids"].as_array().cloned())
+            .unwrap_or_default();
+
+        let catalog = if let Some(service_id) = active_id.as_deref() {
+            let mut catalog_path = String::from("/api/log-fields/catalog");
+            catalog_path.push_str("?service_id=");
+            catalog_path.push_str(service_id);
+            let catalog_request = Request {
+                method: "GET".into(),
+                path: catalog_path,
+                headers: base_headers,
+                body: Vec::new(),
+            };
+            let catalog_response = crate::admin::handle(self.runtime, &user.id, &catalog_request);
+            if catalog_response.status != 200 {
+                return Ok(Err(catalog_response));
+            }
+            Some(
+                serde_json::from_slice::<Value>(&catalog_response.body)
+                    .map_err(|_| AuthError::Storage)?,
+            )
+        } else {
+            None
+        };
+        let views = active_id
+            .as_deref()
+            .map(|service_id| {
+                crate::views::list_for_role(
+                    self.runtime,
+                    service_id,
+                    user.role,
+                    crate::views::MAX_VIEWS,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+
+        let ngwaf_configured = active
+            .and_then(|service| {
+                service["ngwaf_workspace_id"]
+                    .as_str()
+                    .map(|w| !w.trim().is_empty())
+                    .or_else(|| service["ngwaf_configured"].as_bool())
+            })
+            .unwrap_or(false);
+
+        let shared = json!({
+            "services": services,
+            "active_service_id": active_id,
+            "active_log_field_ids": active_fields,
+            "log_fields_catalog": catalog,
+            "views": views,
+            "ngwaf_configured": ngwaf_configured,
+        });
+        let cached_sid = cache_target.as_ref().map(|(sid, _)| sid.clone());
+        if let Some((sid, cache_key)) = cache_target {
+            if cache_ops_remaining(self.runtime) > 2 {
+                if let Ok(bytes) = serde_json::to_vec(&shared) {
+                    let boot_tag = crate::admin::bootstrap_surrogate(&sid);
+                    let install_tag = kv_core_cache_purge_tag("admin:install");
+                    let svc_tag = kv_core_cache_purge_tag(&format!("svc:{sid}"));
+                    let views_tag = kv_core_cache_purge_tag(&format!("views:{sid}"));
+                    let mut tags = vec![boot_tag.as_str()];
+                    if let Some(tag) = install_tag.as_deref() {
+                        tags.push(tag);
+                    }
+                    if let Some(tag) = svc_tag.as_deref() {
+                        tags.push(tag);
+                    }
+                    if let Some(tag) = views_tag.as_deref() {
+                        tags.push(tag);
+                    }
+                    let _ = self.runtime.core_cache_put(
+                        &cache_key,
+                        &tags,
+                        crate::admin::BOOTSTRAP_CACHE_TTL,
+                        bytes,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        Ok(Ok((shared, cached_sid)))
+    }
+
+    fn bootstrap_shared_response(
+        &self,
+        user: &User,
+        request: &Request,
+    ) -> Result<Response, AuthError> {
+        let fresh = is_fresh_query(request);
+        let (shared, cached_sid) = match self.load_bootstrap_shared(user, request, !fresh)? {
+            Ok(loaded) => loaded,
+            Err(response) => return Ok(response),
+        };
+        let mut response = json_response(json!({
+            "runtime_mode": "cloud",
+            "services": shared["services"],
+            "active_service_id": shared["active_service_id"],
+            "active_log_field_ids": shared["active_log_field_ids"],
+            "views": shared["views"],
+            "build_sha": env!("FLA_BUILD_SHA"),
+            "ngwaf_configured": shared["ngwaf_configured"],
+            "fastly_bots_available": true,
+            "capabilities": capability_json(CLOUD_CAPABILITIES),
+        }));
+        if fresh {
+            response = response.header("cache-control", "private, no-store");
+        } else if user.role != Role::AnalystNoPii {
+            if let Some(sid) = cached_sid.filter(|_| !shared["active_service_id"].is_null()) {
+                response = response
+                    .header(
+                        "cache-control",
+                        "private, max-age=30, stale-while-revalidate=60",
+                    )
+                    .header(
+                        "surrogate-control",
+                        "max-age=300, stale-while-revalidate=60",
+                    )
+                    .header("surrogate-key", crate::admin::bootstrap_surrogate(&sid));
+            } else {
+                response = response.header("cache-control", "private, no-cache");
+            }
+        } else {
+            response = response.header("cache-control", "private, no-cache");
+        }
+        Ok(crate::http::with_etag(request, response))
+    }
+
     fn bootstrap_response(
         &self,
         auth: &AuthService<'_, S>,
@@ -2172,9 +2404,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             return Ok(crate::http::with_etag(request, response));
         };
 
-        let requested = request
-            .query_param("service_id")
-            .or_else(|| request.header("x-service-id").map(str::to_owned));
         let assemble = |shared: &Value| -> Response {
             let header_badge = if matches!(user.role, Role::Analyst | Role::AnalystNoPii) {
                 let (body, _) = self.cached_header_badge();
@@ -2221,148 +2450,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             }
             crate::http::with_etag(request, response)
         };
-        let installed_sid = self.active_service().map(|service| service.service_id);
-        let cache_target = installed_sid
-            .as_deref()
-            .filter(|sid| requested.is_none() || requested.as_deref() == Some(*sid))
-            .map(|sid| {
-                (
-                    sid,
-                    crate::admin::bootstrap_cache_key(sid, user.role.variant()),
-                )
-            });
-        if let Some((_, cache_key)) = &cache_target {
-            if cache_ops_remaining(self.runtime) > 2 {
-                if let Ok(Some((body, _))) = self.runtime.core_cache_lookup(cache_key) {
-                    if let Ok(shared) = serde_json::from_slice::<Value>(&body) {
-                        return Ok(assemble(&shared));
-                    }
-                }
-            }
-        }
-
-        let mut base_headers = request.headers.clone();
-        base_headers.insert("content-type".into(), "application/json".into());
-        let service_request = Request {
-            method: "GET".into(),
-            path: "/api/services".into(),
-            headers: base_headers.clone(),
-            body: Vec::new(),
+        let (shared, _) = match self.load_bootstrap_shared(&user, request, true)? {
+            Ok(loaded) => loaded,
+            Err(response) => return Ok(response),
         };
-        let service_response = crate::admin::handle(self.runtime, &user.id, &service_request);
-        let service_response = if user.role == Role::Admin {
-            service_response
-        } else {
-            redact_services(service_response)
-        };
-        if service_response.status != 200 {
-            return Ok(service_response);
-        }
-        let service_body: Value =
-            serde_json::from_slice(&service_response.body).map_err(|_| AuthError::Storage)?;
-        let mut services = service_body["services"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for service in &mut services {
-            if let Some(object) = service.as_object_mut() {
-                let cmcd_enabled = object
-                    .get("cmcd")
-                    .and_then(|cmcd| cmcd.get("enabled"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                object.insert("cmcd_enabled".into(), json!(cmcd_enabled));
-            }
-        }
-        let active = services
-            .iter()
-            .find(|service| requested.as_deref() == service["service_id"].as_str())
-            .or_else(|| services.first());
-        let active_id = active
-            .and_then(|service| service["service_id"].as_str())
-            .map(str::to_owned);
-        let active_fields = active
-            .and_then(|service| service["active_log_field_ids"].as_array().cloned())
-            .unwrap_or_default();
-
-        let catalog = if let Some(service_id) = active_id.as_deref() {
-            let mut catalog_path = String::from("/api/log-fields/catalog");
-            catalog_path.push_str("?service_id=");
-            catalog_path.push_str(service_id);
-            let catalog_request = Request {
-                method: "GET".into(),
-                path: catalog_path,
-                headers: base_headers,
-                body: Vec::new(),
-            };
-            let catalog_response = crate::admin::handle(self.runtime, &user.id, &catalog_request);
-            if catalog_response.status != 200 {
-                return Ok(catalog_response);
-            }
-            Some(
-                serde_json::from_slice::<Value>(&catalog_response.body)
-                    .map_err(|_| AuthError::Storage)?,
-            )
-        } else {
-            None
-        };
-        let views = active_id
-            .as_deref()
-            .map(|service_id| {
-                crate::views::list_for_role(
-                    self.runtime,
-                    service_id,
-                    user.role,
-                    crate::views::MAX_VIEWS,
-                )
-            })
-            .transpose()?
-            .unwrap_or_default();
-
-        let ngwaf_configured = active
-            .and_then(|service| {
-                service["ngwaf_workspace_id"]
-                    .as_str()
-                    .map(|w| !w.trim().is_empty())
-                    .or_else(|| service["ngwaf_configured"].as_bool())
-            })
-            .unwrap_or(false);
-
-        let shared = json!({
-            "services": services,
-            "active_service_id": active_id,
-            "active_log_field_ids": active_fields,
-            "log_fields_catalog": catalog,
-            "views": views,
-            "ngwaf_configured": ngwaf_configured,
-        });
-        if let Some((sid, cache_key)) = cache_target {
-            if cache_ops_remaining(self.runtime) > 2 {
-                if let Ok(bytes) = serde_json::to_vec(&shared) {
-                    let boot_tag = crate::admin::bootstrap_surrogate(sid);
-                    let install_tag = kv_core_cache_purge_tag("admin:install");
-                    let svc_tag = kv_core_cache_purge_tag(&format!("svc:{sid}"));
-                    let views_tag = kv_core_cache_purge_tag(&format!("views:{sid}"));
-                    let mut tags = vec![boot_tag.as_str()];
-                    if let Some(tag) = install_tag.as_deref() {
-                        tags.push(tag);
-                    }
-                    if let Some(tag) = svc_tag.as_deref() {
-                        tags.push(tag);
-                    }
-                    if let Some(tag) = views_tag.as_deref() {
-                        tags.push(tag);
-                    }
-                    let _ = self.runtime.core_cache_put(
-                        &cache_key,
-                        &tags,
-                        crate::admin::BOOTSTRAP_CACHE_TTL,
-                        bytes,
-                        Vec::new(),
-                    );
-                }
-            }
-        }
         Ok(assemble(&shared))
     }
 
@@ -6227,7 +6318,10 @@ mod tests {
                 "/api/rum/versions",
                 "private, max-age=3600, stale-while-revalidate=86400",
             ),
-            ("/api/bot-sources/classifier", "private, max-age=300"),
+            (
+                "/api/bot-sources/classifier",
+                "private, max-age=300, stale-while-revalidate=60",
+            ),
         ] {
             let ok = shell.handle(&bootstrap_request(path, Some(&cookie_header)));
             assert_eq!(ok.status, 200, "{path}");
@@ -6346,11 +6440,15 @@ mod tests {
         let services = admin_shell.handle(&bootstrap_request("/api/services", Some(&cookie_hdr)));
         assert_eq!(services.status, 200);
         assert_eq!(
+            services.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=30, stale-while-revalidate=60")
+        );
+        assert_eq!(
             services
                 .headers
                 .get("surrogate-control")
                 .map(String::as_str),
-            Some("max-age=30, stale-while-revalidate=120")
+            Some("max-age=300, stale-while-revalidate=60")
         );
         assert_eq!(
             services.headers.get("surrogate-key").map(String::as_str),
@@ -6387,8 +6485,12 @@ mod tests {
         ));
         assert_eq!(views.status, 200);
         assert_eq!(
+            views.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=30, stale-while-revalidate=60")
+        );
+        assert_eq!(
             views.headers.get("surrogate-control").map(String::as_str),
-            Some("max-age=30, stale-while-revalidate=120")
+            Some("max-age=300, stale-while-revalidate=60")
         );
         assert_eq!(
             views.headers.get("surrogate-key").map(String::as_str),
@@ -6415,11 +6517,15 @@ mod tests {
         ));
         assert_eq!(classifier.status, 200);
         assert_eq!(
+            classifier.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=300, stale-while-revalidate=60")
+        );
+        assert_eq!(
             classifier
                 .headers
                 .get("surrogate-control")
                 .map(String::as_str),
-            Some("max-age=300, stale-while-revalidate=60")
+            Some("max-age=1800, stale-while-revalidate=60")
         );
         assert_eq!(
             classifier.headers.get("surrogate-key").map(String::as_str),
@@ -6649,6 +6755,265 @@ mod tests {
                 "{uncached_files}"
             );
         }
+    }
+
+    #[test]
+    fn bootstrap_shared_omits_private_fields_and_realtime_tick_caches_valid_cursor() {
+        struct PurgeAndTickRt {
+            inner: Platform,
+            purged: RefCell<Vec<String>>,
+            rt_status: u16,
+            rt_body: Value,
+        }
+        impl SetupStores for PurgeAndTickRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for PurgeAndTickRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                if name == "front_service_id" {
+                    return Ok(Some("frontSvc123".into()));
+                }
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.inner)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(&self.inner)
+            }
+            fn checks(&self, deep: bool) -> Result<Value, String> {
+                self.inner.checks(deep)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                Runtime::admin_get(&self.inner, key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut records = self.inner.records.borrow_mut();
+                if records.get(key).map(|r| r.generation.as_str()) != generation {
+                    return Ok(false);
+                }
+                records.insert(
+                    key.to_owned(),
+                    crate::admin::Record {
+                        value: value.clone(),
+                        generation: "2".into(),
+                    },
+                );
+                Ok(true)
+            }
+            fn admin_api(
+                &self,
+                request: crate::admin::ApiRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                if request.method == "POST" {
+                    self.purged.borrow_mut().push(request.path.to_owned());
+                }
+                Ok(crate::admin::ApiResponse {
+                    status: 200,
+                    body: json!({"status": "ok"}),
+                    retry_after: None,
+                })
+            }
+            fn realtime_api(
+                &self,
+                _path: &str,
+                _token: &str,
+                _timeout: std::time::Duration,
+            ) -> Result<(u16, Value), String> {
+                Ok((self.rt_status, self.rt_body.clone()))
+            }
+        }
+
+        let sid = "fixtureService12345678";
+        let make_platform = || {
+            let mut p = self::platform(true);
+            p.secrets
+                .insert("fastly_token.PRIVATE_TOKEN".into(), "tok-test".into());
+            seed_bootstrap_service(&p);
+            let mut records = p.records.borrow_mut();
+            let mut svc = records.remove("svc:fixtureService").expect("svc record");
+            svc.value["service_id"] = json!(sid);
+            records.insert(format!("svc:{sid}"), svc);
+            records.get_mut("admin:install").expect("install").value["service_id"] = json!(sid);
+            drop(records);
+            p
+        };
+
+        let rt = PurgeAndTickRt {
+            inner: make_platform(),
+            purged: RefCell::new(Vec::new()),
+            rt_status: 200,
+            rt_body: json!({
+                "Timestamp": 1700000101,
+                "AggregateDelay": 0,
+                "Data": [{"aggregated": {"requests": 10, "status_2xx": 10, "hits": 8, "miss": 2}}]
+            }),
+        };
+        let (admin_state, admin_cookie) = signed_bootstrap_state(Role::Admin);
+        let admin_shell = Shell::new(&rt, &admin_state, &[]);
+        let cookie_hdr = format!("fla_session={admin_cookie}");
+
+        let unauth = admin_shell.handle(&bootstrap_request("/api/bootstrap/shared", None));
+        assert_eq!(unauth.status, 401);
+        assert_eq!(
+            unauth.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store")
+        );
+
+        let shared = admin_shell.handle(&bootstrap_request(
+            "/api/bootstrap/shared",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(shared.status, 200);
+        assert!(shared.cookies().is_empty());
+        assert_eq!(
+            shared.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=30, stale-while-revalidate=60")
+        );
+        assert_eq!(
+            shared.headers.get("surrogate-control").map(String::as_str),
+            Some("max-age=300, stale-while-revalidate=60")
+        );
+        assert_eq!(
+            shared.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-bootstrap-fixtureService12345678")
+        );
+        let body: Value = serde_json::from_slice(&shared.body).expect("shared json");
+        for expected in [
+            "services",
+            "active_service_id",
+            "active_log_field_ids",
+            "views",
+            "ngwaf_configured",
+            "runtime_mode",
+            "build_sha",
+            "fastly_bots_available",
+            "capabilities",
+        ] {
+            assert!(body.get(expected).is_some(), "missing {expected}");
+        }
+        for forbidden in [
+            "log_fields_catalog",
+            "user",
+            "settings",
+            "debug_state",
+            "header_badge",
+        ] {
+            assert!(body.get(forbidden).is_none(), "leaked {forbidden}");
+        }
+        let etag = shared.headers.get("etag").cloned().expect("shared etag");
+        let mut req_304 = bootstrap_request("/api/bootstrap/shared", Some(&cookie_hdr));
+        req_304.headers.insert("if-none-match".into(), etag);
+        assert_eq!(admin_shell.handle(&req_304).status, 304);
+
+        let fresh = admin_shell.handle(&bootstrap_request(
+            "/api/bootstrap/shared?fresh=1",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(fresh.status, 200);
+        assert_eq!(
+            fresh.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!fresh.headers.contains_key("surrogate-control"));
+
+        let (masked_state, masked_cookie) = signed_bootstrap_state(Role::AnalystNoPii);
+        let masked_shell = Shell::new(&rt, &masked_state, &[]);
+        let masked = masked_shell.handle(&bootstrap_request(
+            "/api/bootstrap/shared",
+            Some(&format!("fla_session={masked_cookie}")),
+        ));
+        assert_eq!(masked.status, 200);
+        assert!(!masked.headers.contains_key("surrogate-control"));
+        assert!(!masked.headers.contains_key("surrogate-key"));
+
+        // View mutation triggers best-effort front purge of views + bootstrap tags.
+        let mut save_view = bootstrap_request("/api/views", Some(&cookie_hdr));
+        save_view.method = "POST".into();
+        save_view
+            .headers
+            .insert("content-type".into(), "application/json".into());
+        save_view
+            .headers
+            .insert("origin".into(), "https://example.invalid".into());
+        save_view.body = serde_json::to_vec(&json!({
+            "service_id": sid,
+            "name": "Test view",
+            "filters_json": "{}",
+        }))
+        .unwrap();
+        let saved = admin_shell.handle(&save_view);
+        assert_eq!(saved.status, 201);
+        let purged = rt.purged.borrow().clone();
+        assert!(purged.contains(&format!("/service/frontSvc123/purge/fla-views-{sid}")));
+        assert!(purged.contains(&format!("/service/frontSvc123/purge/fla-bootstrap-{sid}")));
+
+        // Realtime tick emits 1s surrogate headers only with valid cursor and non-error payload.
+        let tick = admin_shell.handle(&bootstrap_request(
+            "/api/realtime/tick?cursor=1700000100",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(tick.status, 200);
+        assert_eq!(
+            tick.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=1")
+        );
+        assert_eq!(
+            tick.headers.get("surrogate-control").map(String::as_str),
+            Some("max-age=1")
+        );
+        assert_eq!(
+            tick.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-rt-fixtureService12345678")
+        );
+        for uncached_tick in [
+            "/api/realtime/tick",
+            "/api/realtime/tick?cursor=1700000100&fresh=true",
+        ] {
+            let resp = admin_shell.handle(&bootstrap_request(uncached_tick, Some(&cookie_hdr)));
+            assert_eq!(resp.status, 200, "{uncached_tick}");
+            assert!(!resp.headers.contains_key("surrogate-control"));
+        }
+
+        let err_rt = PurgeAndTickRt {
+            inner: make_platform(),
+            purged: RefCell::new(Vec::new()),
+            rt_status: 500,
+            rt_body: json!({"error": "upstream"}),
+        };
+        let err_shell = Shell::new(&err_rt, &admin_state, &[]);
+        let err_tick = err_shell.handle(&bootstrap_request(
+            "/api/realtime/tick?cursor=1700000100",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(err_tick.status, 200);
+        assert!(!err_tick.headers.contains_key("surrogate-control"));
+        assert!(!err_tick.headers.contains_key("surrogate-key"));
     }
 
     #[test]
