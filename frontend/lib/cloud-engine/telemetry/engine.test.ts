@@ -11,7 +11,7 @@ import {
   readLogs,
   type OpsSource,
 } from "./engine";
-import { deleteDecodedParquet } from "./decoded-cache";
+import { clearOpsManifestCache, deleteDecodedParquet } from "./decoded-cache";
 import type { ManifestFile } from "../dashboard/manifest";
 import type { RunProgress } from "../dashboard/engine";
 
@@ -2483,5 +2483,174 @@ describe("tagged compact files (Rust parity)", () => {
       opts,
     );
     expect(dayFoldWrites).toBe(0);
+  });
+
+  it("readFosDeletions awaits writeFosDeletionsFold and invalidates fold cache when file etag changes", async () => {
+    clearOpsDecodedCache();
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const key = `${DIR}compact=100-200-c2-n2.parquet`;
+    const makeBuf = (bytesDeleted: number) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(baseTs + 1000), new Date(baseTs + 2000)] },
+          { name: "op", type: "STRING", data: ["DELETE_OBJECTS", "GET"] },
+          { name: "dataset", type: "STRING", data: ["pq_request", "pq_request"] },
+          { name: "bytes_deleted", type: "INT64", data: [BigInt(bytesDeleted), BigInt(0)] },
+          { name: "bytes_deleted_complete", type: "BOOLEAN", data: [true, true] },
+        ],
+        codec: "SNAPPY",
+      });
+    const v1Buf = makeBuf(1024);
+    const v2Buf = makeBuf(8192);
+    const persisted = new Map<string, Awaited<ReturnType<NonNullable<OpsSource["readFosDeletionsFold"]>>>>();
+    let writeFinished = false;
+    let activeBuf = v1Buf;
+    let fetches = 0;
+
+    const makeSrc = (etag: string): OpsSource => {
+      const { src } = source({
+        live: noLive,
+        manifest: [{
+          files: [{
+            key,
+            start: "2026-10-29T10:00:00Z",
+            end: "2026-10-29T11:00:00Z",
+            size: activeBuf.byteLength,
+            rows: 2,
+            etag,
+          }],
+          next_cursor: null,
+        }],
+        files: { [key]: activeBuf },
+      });
+      const origFetch = src.fetchFile;
+      src.fetchFile = async (k, sig) => {
+        fetches += 1;
+        return origFetch(k, sig);
+      };
+      src.cacheScope = "scope-fos-etag-test";
+      src.readFosDeletionsFold = async (k, _sig, e) => persisted.get(`${k}|${e ?? ""}`) ?? null;
+      src.writeFosDeletionsFold = async (k, fold, _sig, e) => {
+        await new Promise((r) => setTimeout(r, 10));
+        persisted.set(`${k}|${e ?? ""}`, fold);
+        writeFinished = true;
+      };
+      return src;
+    };
+
+    const r1 = await readFosDeletions(makeSrc("e1"), range);
+    expect(writeFinished).toBe(true);
+    expect(r1.rows[0]?.bytes_deleted).toBe(1024);
+    expect(fetches).toBe(1);
+
+    const r1Warm = await readFosDeletions(makeSrc("e1"), range);
+    expect(r1Warm.rows[0]?.bytes_deleted).toBe(1024);
+    expect(fetches).toBe(1);
+
+    activeBuf = v2Buf;
+    writeFinished = false;
+    // Drop the cached ops manifest so makeSrc("e2") re-lists with etag "e2" while fosDeletionsFoldCache stays warm.
+    clearOpsManifestCache();
+    const r2 = await readFosDeletions(makeSrc("e2"), range);
+    expect(writeFinished).toBe(true);
+    expect(r2.rows[0]?.bytes_deleted).toBe(8192);
+    expect(fetches).toBe(2);
+  });
+
+  it("reuses, slices, and unions adjacent complete ops manifests per cacheScope and never caches incomplete listings", async () => {
+    clearOpsDecodedCache();
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 12 * 3_600_000;
+    const t2 = DAY_MS + 24 * 3_600_000;
+    const k1 = `${DIR}hour=01/window=100-104-a-n1.parquet`;
+    const k2 = `${DIR}hour=13/window=200-204-b-n1.parquet`;
+    const makeBuf = (ts: number, id: string) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(ts)] },
+          { name: "event_id", type: "STRING", data: [id] },
+        ],
+        codec: "SNAPPY",
+      });
+    const b1 = makeBuf(t0 + 3_600_000, "e1");
+    const b2 = makeBuf(t1 + 3_600_000, "e2");
+    const f1: ManifestFile = {
+      key: k1,
+      start: new Date(t0 + 3_600_000).toISOString(),
+      end: new Date(t0 + 2 * 3_600_000).toISOString(),
+      size: b1.byteLength,
+      rows: 1,
+    };
+    const f2: ManifestFile = {
+      key: k2,
+      start: new Date(t1 + 3_600_000).toISOString(),
+      end: new Date(t1 + 2 * 3_600_000).toISOString(),
+      size: b2.byteLength,
+      rows: 1,
+    };
+    let listCalls = 0;
+    let completeResponses = true;
+    const makeSrc = (scopeName: string): OpsSource => ({
+      cacheScope: scopeName,
+      async fetchJson(url) {
+        if (url.startsWith("/api/logs/")) return { rows: [], next_cursor: null };
+        listCalls += 1;
+        const params = new URLSearchParams(url.split("?")[1]);
+        const fromMs = Date.parse(params.get("from")!);
+        const toMs = Date.parse(params.get("to")!);
+        const files = [f1, f2].filter((f) => Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs);
+        return { files, next_cursor: null, complete: completeResponses };
+      },
+      async fetchFile(k) {
+        return { bytes: (k === k1 ? b1 : b2).slice(0), cached: false };
+      },
+      async cachedKeys() {
+        return [];
+      },
+      async evict() {},
+    });
+
+    await readLogs(makeSrc("ops-manifest-scope"), "fos_usage", {
+      from: new Date(t0).toISOString(),
+      to: new Date(t1).toISOString(),
+    });
+    await readLogs(makeSrc("ops-manifest-scope"), "fos_usage", {
+      from: new Date(t1).toISOString(),
+      to: new Date(t2).toISOString(),
+    });
+    expect(listCalls).toBe(2);
+
+    // Sub-range spanning both adjacent cached listings unions without issuing a new /api/files LIST call.
+    const spanned = await readLogs(makeSrc("ops-manifest-scope"), "fos_usage", {
+      from: new Date(t0 + 1_800_000).toISOString(),
+      to: new Date(t2 - 1_800_000).toISOString(),
+    });
+    expect(listCalls).toBe(2);
+    expect(spanned.rows.map((r) => r.event_id).sort()).toEqual(["e1", "e2"]);
+
+    // Incomplete listing is never cached.
+    completeResponses = false;
+    await expect(
+      readLogs(makeSrc("ops-incomplete-scope"), "fos_usage", {
+        from: new Date(t0).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+    ).rejects.toThrow("incomplete");
+    expect(listCalls).toBe(3);
+
+    completeResponses = true;
+    await readLogs(makeSrc("ops-incomplete-scope"), "fos_usage", {
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+    });
+    expect(listCalls).toBe(4);
+
+    // clearOpsDecodedCache drops settled ops manifests.
+    clearOpsDecodedCache();
+    await readLogs(makeSrc("ops-manifest-scope"), "fos_usage", {
+      from: new Date(t0).toISOString(),
+      to: new Date(t1).toISOString(),
+    });
+    expect(listCalls).toBe(5);
   });
 });

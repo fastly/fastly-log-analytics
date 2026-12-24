@@ -672,4 +672,89 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(new Uint8Array(part.bytes)).toEqual(new Uint8Array([9, 8]));
     expect(calls).toBe(6);
   });
+
+  it("persists HTTP 206 ops ranges in OPS_FOLD_CACHE_PREFIX across reloads, invalidates on etag change, and evicts by key", async () => {
+    const payload = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17]);
+    const file = {
+      key: "processed/ops/fos_usage/year=2026/month=11/day=24/compact=1-2-c1-n1.parquet",
+      start: "2026-11-24T00:00:00Z",
+      end: "2026-11-24T01:00:00Z",
+      size: payload.byteLength,
+      rows: 1,
+      etag: "etag-v1",
+    };
+    const otherFile = {
+      key: "processed/ops/fos_usage/year=2026/month=11/day=23/compact=1-2-c1-n1.parquet",
+      start: "2026-11-23T00:00:00Z",
+      end: "2026-11-23T01:00:00Z",
+      size: payload.byteLength,
+      rows: 1,
+      etag: "etag-other",
+    };
+    const v2Payload = new Uint8Array([20, 21, 22, 23, 24, 25, 26, 27]);
+    let networkCalls = 0;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      networkCalls += 1;
+      const url = String(_input);
+      const body = url.includes("day=24") && networkCalls > 2 ? v2Payload : payload;
+      const headers = new Headers(init?.headers);
+      expect(headers.get("range")).toBe("bytes=2-5");
+      return new Response(body.slice(2, 6), {
+        status: 206,
+        headers: {
+          "content-range": `bytes 2-5/${body.byteLength}`,
+          etag: url.includes("day=24") && networkCalls > 2 ? "etag-v2" : "etag-v1",
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const first = await src.fetchRange!(file, 2, 6);
+    expect(new Uint8Array(first.bytes)).toEqual(new Uint8Array([12, 13, 14, 15]));
+    expect(first.cached).toBe(false);
+    expect(networkCalls).toBe(1);
+    expect(await src.cachedKeys()).toEqual([]);
+
+    const other = await src.fetchRange!(otherFile, 2, 6);
+    expect(other.cached).toBe(false);
+    expect(networkCalls).toBe(2);
+
+    // Simulate reload with a fresh module heap sharing the same CacheStorage backing store.
+    vi.resetModules();
+    const freshSources = await import("./sources");
+    const reloadedSrc = freshSources.browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const warm = await reloadedSrc.fetchRange!(file, 2, 6);
+    expect(warm.cached).toBe(true);
+    expect(new Uint8Array(warm.bytes)).toEqual(new Uint8Array([12, 13, 14, 15]));
+    expect(networkCalls).toBe(2);
+
+    // ETag change must miss both in-memory and CacheStorage entries.
+    const revised = await reloadedSrc.fetchRange!({ ...file, etag: "etag-v2" }, 2, 6);
+    expect(revised.cached).toBe(false);
+    expect(new Uint8Array(revised.bytes)).toEqual(new Uint8Array([22, 23, 24, 25]));
+    expect(networkCalls).toBe(3);
+
+    // ETag-scoped fosDeletions fold persists separately and evict(key) clears both range and fold entries for that key only.
+    await reloadedSrc.writeFosDeletionsFold!(
+      file.key,
+      { rowCount: 1, minTs: 1000, maxTs: 1000, rows: [] },
+      undefined,
+      "etag-v2",
+    );
+    expect(await reloadedSrc.readFosDeletionsFold!(file.key, undefined, "etag-v1")).toBeNull();
+    expect(await reloadedSrc.readFosDeletionsFold!(file.key, undefined, "etag-v2")).not.toBeNull();
+
+    await reloadedSrc.evict(file.key);
+    expect(await reloadedSrc.readFosDeletionsFold!(file.key, undefined, "etag-v2")).toBeNull();
+    const afterEvict = await reloadedSrc.fetchRange!({ ...file, etag: "etag-v2" }, 2, 6);
+    expect(afterEvict.cached).toBe(false);
+    expect(networkCalls).toBe(4);
+
+    // Unrelated file's persisted range remains intact.
+    const otherWarm = await reloadedSrc.fetchRange!(otherFile, 2, 6);
+    expect(otherWarm.cached).toBe(true);
+    expect(networkCalls).toBe(4);
+    await freshSources.clearOpsCaches();
+  });
 });

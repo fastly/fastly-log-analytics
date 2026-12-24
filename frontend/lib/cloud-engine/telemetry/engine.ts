@@ -43,6 +43,7 @@ import {
   loadDecodedParquet,
   loadFosDeletionsFileFold,
   loadIngestFileFold,
+  loadOpsManifestCached,
   setCachedIngestFold,
 } from "./decoded-cache";
 import {
@@ -129,11 +130,13 @@ export type OpsSource = {
   readFosDeletionsFold?: (
     key: string,
     signal?: AbortSignal,
+    etag?: string,
   ) => Promise<FosDeletionsFold | null>;
   writeFosDeletionsFold?: (
     key: string,
     fold: FosDeletionsFold,
     signal?: AbortSignal,
+    etag?: string,
   ) => Promise<void>;
   cachedKeys: () => Promise<string[]>;
   evict: (key: string) => Promise<void>;
@@ -611,7 +614,7 @@ export async function readLogs(
   };
   const [live, manifest, cachedKeyList] = await Promise.all([
     readLive(source, kind, fromMs, signal),
-    fetchOpsManifest(source.fetchJson, kind, range.from, range.to, signal),
+    fetchOpsManifest(source.fetchJson, kind, range.from, range.to, signal, source.cacheScope),
     source.cachedKeys(),
   ]);
   if (!manifest.complete) {
@@ -968,9 +971,9 @@ interface FoldedOpsReadSpec<TFold extends { rowCount: number; minTs: number; max
   ) => Promise<{ fold: TFold; coalesced: boolean }>;
   foldCacheKey?: (file: ManifestFile) => string;
   allowFileSpanCache?: (file: ManifestFile) => boolean;
-  readPersistedFold?: (key: string, signal?: AbortSignal) => Promise<TFold | null>;
+  readPersistedFold?: (key: string, signal?: AbortSignal, etag?: string) => Promise<TFold | null>;
   readPersistedForFile?: (file: ManifestFile, signal?: AbortSignal) => Promise<TFold | null>;
-  writePersistedFold?: (key: string, fold: TFold, signal?: AbortSignal) => Promise<void>;
+  writePersistedFold?: (key: string, fold: TFold, signal?: AbortSignal, etag?: string) => Promise<void>;
   /** Parts that stand in for the listed files of whole days they summarize. */
   summaries?: {
     dataset: "ingest_billing";
@@ -995,28 +998,37 @@ async function fetchOpsManifest(
   from: string,
   to: string,
   signal?: AbortSignal,
+  cacheScope?: string,
 ) {
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
   const dataset = `ops:${kind}`;
-  if (!Number.isFinite(toMs - fromMs) || toMs - fromMs <= OPS_MANIFEST_WINDOW_MS) {
-    return fetchManifest(fetchJson, from, to, signal, dataset);
-  }
-  // Cloud caps listings at 62 days. Union before reading: a compact can span two
-  // listings, and creation and deletion of the same raw file can be months apart.
-  const files = new Map<string, ManifestFile>();
-  for (let start = fromMs; start < toMs;) {
-    let end = Math.min(start + OPS_MANIFEST_WINDOW_MS, toMs);
-    // Compute truncates bounds to Unix seconds, so leave the last listing a full second.
-    if (end < toMs && toMs - end < 1000) end -= 1000;
-    const part = await fetchManifest(
-      fetchJson, new Date(start).toISOString(), new Date(end).toISOString(), signal, dataset,
-    );
-    if (!part.complete) return part;
-    for (const file of part.files) files.set(file.key, file);
-    start = end;
-  }
-  return { files: [...files.values()], complete: true };
+  const loadRange = async (sig?: AbortSignal) => {
+    if (!Number.isFinite(toMs - fromMs) || toMs - fromMs <= OPS_MANIFEST_WINDOW_MS) {
+      return fetchManifest(fetchJson, from, to, sig, dataset);
+    }
+    // Cloud caps listings at 62 days. Union before reading: a compact can span two
+    // listings, and creation and deletion of the same raw file can be months apart.
+    const files = new Map<string, ManifestFile>();
+    for (let start = fromMs; start < toMs;) {
+      let end = Math.min(start + OPS_MANIFEST_WINDOW_MS, toMs);
+      // Compute truncates bounds to Unix seconds, so leave the last listing a full second.
+      if (end < toMs && toMs - end < 1000) end -= 1000;
+      const part = await fetchManifest(
+        fetchJson,
+        new Date(start).toISOString(),
+        new Date(end).toISOString(),
+        sig,
+        dataset,
+      );
+      if (!part.complete) return part;
+      for (const file of part.files) files.set(file.key, file);
+      start = end;
+    }
+    return { files: [...files.values()], complete: true };
+  };
+  if (!cacheScope) return loadRange(signal);
+  return loadOpsManifestCached(cacheScope, dataset, fromMs, toMs, loadRange, signal);
 }
 
 async function readCompactedOpsFold<
@@ -1055,10 +1067,10 @@ async function readCompactedOpsFold<
 
   const [live, manifest, cachedKeyList, summaryListing] = await Promise.all([
     readLive(source, spec.kind, fromMs, signal),
-    fetchOpsManifest(source.fetchJson, spec.kind, from, to, signal),
+    fetchOpsManifest(source.fetchJson, spec.kind, from, to, signal, source.cacheScope),
     source.cachedKeys(),
     spec.summaries
-      ? fetchOpsManifest(source.fetchJson, spec.summaries.dataset, from, to, signal)
+      ? fetchOpsManifest(source.fetchJson, spec.summaries.dataset, from, to, signal, source.cacheScope)
           .then((listing) => (listing.complete ? listing.files : null))
           .catch((error) => {
             if (signal?.aborted) throw error;
@@ -1098,6 +1110,7 @@ async function readCompactedOpsFold<
   );
   stats.evicted = evictions.length;
 
+  const pendingFoldWrites: Promise<void>[] = [];
   const loadFold = async (
     file: ManifestFile,
     parsed: ParsedKey | null,
@@ -1121,7 +1134,7 @@ async function readCompactedOpsFold<
           const readPersisted = spec.readPersistedForFile
             ? () => spec.readPersistedForFile!(file, sharedSignal)
             : spec.readPersistedFold
-              ? () => spec.readPersistedFold!(file.key, sharedSignal)
+              ? () => spec.readPersistedFold!(file.key, sharedSignal, file.etag)
               : null;
           if (readPersisted) {
             const persisted = await readPersisted().catch(() => null);
@@ -1137,9 +1150,11 @@ async function readCompactedOpsFold<
           }
           const computed = await spec.fetchAndFold(file, cachedKeys, stats, progress, sharedSignal);
           if (spec.writePersistedFold && !sharedSignal.aborted) {
-            void spec
-              .writePersistedFold(file.key, computed, sharedSignal)
-              .catch(() => {});
+            pendingFoldWrites.push(
+              spec
+                .writePersistedFold(file.key, computed, sharedSignal, file.etag)
+                .catch(() => {}),
+            );
           }
           return computed;
         },
@@ -1455,6 +1470,10 @@ async function readCompactedOpsFold<
     );
   }
 
+  if (pendingFoldWrites.length > 0 && !signal?.aborted) {
+    await Promise.all(pendingFoldWrites);
+  }
+
   progress.phase = "aggregate";
   onProgress?.({ ...progress });
   stats.liveRows = live.rows.length;
@@ -1660,6 +1679,7 @@ export async function readFosDeletions(
     createFold: createFosDeletionsFold,
     mergeFold: mergeFosDeletionsFold,
     foldLive: foldFosDeletionRows,
+    foldCacheKey: (file) => (file.etag ? `${file.key}\0etag=${file.etag}` : file.key),
     allowFileSpanCache: () => true,
     loadFileFold: loadFosDeletionsFileFold,
     readPersistedFold: source.readFosDeletionsFold,

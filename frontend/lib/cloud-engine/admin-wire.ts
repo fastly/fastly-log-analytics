@@ -575,6 +575,20 @@ function isoFromMs(value: unknown): string | null {
   return value != null && value !== "" && Number.isFinite(n) ? new Date(n).toISOString() : null;
 }
 
+const INGESTED_FILES_COLUMNS = [
+  "timestamp",
+  "event_id",
+  "service_id",
+  "raw_key",
+  "raw_size",
+  "rows",
+  "status",
+  "raw_deleted",
+  "raw_deleted_at",
+  "dataset",
+  "state_version",
+] as const;
+
 async function ingestedFiles(
   request: Request,
   entryMetaEpoch: number,
@@ -594,7 +608,7 @@ async function ingestedFiles(
   const result = await queryOpsLogs(
     "ingest_files",
     { from: new Date(from).toISOString(), to: new Date(to).toISOString() },
-    { signal: request.signal },
+    { signal: request.signal, columns: INGESTED_FILES_COLUMNS },
   );
   assertAdminWireEpoch(request, entryMetaEpoch, entryOpsEpoch);
   const known = new Map<string, { rows: unknown; size: unknown }>();

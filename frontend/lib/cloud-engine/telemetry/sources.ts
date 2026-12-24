@@ -78,8 +78,12 @@ const sharedOpsFiles = createSharedRequests<OpsFileResult>();
 const sharedOpsRanges = createSharedRequests<OpsFileResult>();
 
 const OPS_RANGE_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const OPS_RANGE_PERSIST_ENTRY_MAX_BYTES = 2 * 1024 * 1024;
+const OPS_RANGE_PERSIST_MAX_ENTRIES = 256;
+const OPS_RANGE_PRUNE_INTERVAL = 32;
 const opsRangeCache = new Map<string, ArrayBuffer>();
 let opsRangeCacheBytes = 0;
+let persistedRangeWritesSincePrune = 0;
 
 function getCachedOpsRange(key: string): ArrayBuffer | undefined {
   const hit = opsRangeCache.get(key);
@@ -115,6 +119,40 @@ function setCachedOpsRange(key: string, bytes: ArrayBuffer): void {
 function clearOpsRangeCache(): void {
   opsRangeCache.clear();
   opsRangeCacheBytes = 0;
+  persistedRangeWritesSincePrune = 0;
+}
+
+function deleteCachedOpsRangesForKey(name: string, url: string): void {
+  for (const [key, bytes] of [...opsRangeCache.entries()]) {
+    try {
+      const parsed = JSON.parse(key) as [number, string, string];
+      if (parsed[1] === name && parsed[2] === url) {
+        opsRangeCache.delete(key);
+        opsRangeCacheBytes -= bytes.byteLength;
+      }
+    } catch {
+      // Skip malformed cache key.
+    }
+  }
+}
+
+async function prunePersistedOpsRanges(
+  cache: Cache,
+  baseUrl: string,
+  callEpoch: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (callEpoch !== opsCacheEpoch || signal.aborted) return;
+  const prefix = `${baseUrl}/__fla_ops_range?`;
+  const rangeKeys = (await cache.keys().catch(() => [])).filter((req) =>
+    req.url.startsWith(prefix),
+  );
+  if (rangeKeys.length <= OPS_RANGE_PERSIST_MAX_ENTRIES) return;
+  const excess = rangeKeys.length - OPS_RANGE_PERSIST_MAX_ENTRIES;
+  for (let i = 0; i < excess; i++) {
+    if (callEpoch !== opsCacheEpoch || signal.aborted) return;
+    await cache.delete(rangeKeys[i].url).catch(() => {});
+  }
 }
 
 const CONTENT_RANGE_RE = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i;
@@ -360,8 +398,19 @@ export function browserOpsSource(
     `${baseUrl}/__fla_ingest_fold?${new URLSearchParams({ v: "1", key })}`;
   const dayFoldUrl = (dir: string, mode: string) =>
     `${baseUrl}/__fla_ingest_day_fold?${new URLSearchParams({ v: "1", dir, mode })}`;
-  const fosDeletionsFoldUrl = (key: string) =>
-    `${baseUrl}/__fla_fos_deletions_fold?${new URLSearchParams({ v: "1", key })}`;
+  const fosDeletionsFoldUrl = (key: string, etag = "") => {
+    const params = new URLSearchParams({ v: "1", key });
+    if (etag) params.set("etag", etag);
+    return `${baseUrl}/__fla_fos_deletions_fold?${params}`;
+  };
+  const opsRangeUrl = (key: string, etag: string, start: number, end: number) =>
+    `${baseUrl}/__fla_ops_range?${new URLSearchParams({
+      v: "1",
+      key,
+      etag,
+      start: String(start),
+      end: String(end),
+    })}`;
   const readPersistedFold = async <T>(
     url: string,
     deserialize: (bytes: ArrayBuffer) => T | null,
@@ -697,7 +746,9 @@ export function browserOpsSource(
       }
       const entryEpoch = opsCacheEpoch;
       const url = fileUrl(file.key);
-      const dedupKey = JSON.stringify([entryEpoch, name, url, start, end]);
+      const etag = file.etag ?? "";
+      const dedupKey = JSON.stringify([entryEpoch, name, url, etag, start, end]);
+      const rangeUrl = opsRangeUrl(file.key, etag, start, end);
       const memHit = getCachedOpsRange(dedupKey);
       if (memHit !== undefined) {
         return { bytes: memHit.slice(0), cached: true, cdn: null };
@@ -720,10 +771,41 @@ export function browserOpsSource(
                 : undefined;
             assertOpsActive(callEpoch, controller);
             if (hit) {
-              const fullBytes = await hit.arrayBuffer();
+              const hitEtag = hit.headers.get("etag") ?? "";
+              if (!etag || hitEtag === etag) {
+                const fullBytes = await hit.arrayBuffer();
+                assertOpsActive(callEpoch, controller);
+                if (end <= fullBytes.byteLength) {
+                  const bytes = fullBytes.slice(start, end);
+                  const cacheEnd =
+                    typeof performance !== "undefined" ? performance.now() : Date.now();
+                  resolvedOptions?.onApiCall?.({
+                    source: "Browser Cache",
+                    method: "GET",
+                    path,
+                    status: 206,
+                    duration_ms: Math.max(0, Math.round(cacheEnd - cacheStart)),
+                    bytes: bytes.byteLength,
+                    cache: "browser",
+                    endpoint: "GET /api/file",
+                    page_load_id: pageLoadId,
+                  });
+                  return { bytes, cached: true };
+                }
+              }
+            }
+            const foldCache = await openFold(callEpoch, controller.signal.aborted);
+            assertOpsActive(callEpoch, controller);
+            const rangeHit =
+              callEpoch === opsCacheEpoch && !controller.signal.aborted
+                ? await foldCache?.match(rangeUrl).catch(() => undefined)
+                : undefined;
+            assertOpsActive(callEpoch, controller);
+            if (rangeHit) {
+              const rangeBytes = await rangeHit.arrayBuffer().catch(() => null);
               assertOpsActive(callEpoch, controller);
-              if (end <= fullBytes.byteLength) {
-                const bytes = fullBytes.slice(start, end);
+              if (rangeBytes && rangeBytes.byteLength === end - start) {
+                setCachedOpsRange(dedupKey, rangeBytes.slice(0));
                 const cacheEnd =
                   typeof performance !== "undefined" ? performance.now() : Date.now();
                 resolvedOptions?.onApiCall?.({
@@ -732,12 +814,12 @@ export function browserOpsSource(
                   path,
                   status: 206,
                   duration_ms: Math.max(0, Math.round(cacheEnd - cacheStart)),
-                  bytes: bytes.byteLength,
+                  bytes: rangeBytes.byteLength,
                   cache: "browser",
                   endpoint: "GET /api/file",
                   page_load_id: pageLoadId,
                 });
-                return { bytes, cached: true };
+                return { bytes: rangeBytes, cached: true };
               }
             }
             const headers = {
@@ -815,6 +897,41 @@ export function browserOpsSource(
             }
             if (callEpoch === opsCacheEpoch && !controller.signal.aborted) {
               setCachedOpsRange(dedupKey, bytes.slice(0));
+              if (
+                foldCache &&
+                bytes.byteLength <= OPS_RANGE_PERSIST_ENTRY_MAX_BYTES
+              ) {
+                const rangeHeaders: Record<string, string> = {
+                  "content-type": "application/octet-stream",
+                };
+                const respEtag = response.headers.get("etag") ?? etag;
+                if (respEtag) rangeHeaders.etag = respEtag;
+                const writePromise = foldCache
+                  .put(
+                    rangeUrl,
+                    new Response(bytes.slice(0), {
+                      status: 200,
+                      headers: rangeHeaders,
+                    }),
+                  )
+                  .then(async () => {
+                    persistedRangeWritesSincePrune += 1;
+                    if (persistedRangeWritesSincePrune >= OPS_RANGE_PRUNE_INTERVAL) {
+                      persistedRangeWritesSincePrune = 0;
+                      await prunePersistedOpsRanges(
+                        foldCache,
+                        baseUrl,
+                        callEpoch,
+                        controller.signal,
+                      );
+                    }
+                  })
+                  .catch(() => {});
+                activeOpsWrites.add(writePromise);
+                writePromise.finally(() => activeOpsWrites.delete(writePromise));
+                await writePromise;
+                assertOpsActive(callEpoch, controller);
+              }
             }
             const reqEnd =
               typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -882,11 +999,20 @@ export function browserOpsSource(
         signal,
       );
     },
-    readFosDeletionsFold(key, signal) {
-      return readPersistedFold(fosDeletionsFoldUrl(key), deserializeFosDeletionsFold, signal);
+    readFosDeletionsFold(key, signal, etag) {
+      return readPersistedFold(
+        fosDeletionsFoldUrl(key, etag),
+        deserializeFosDeletionsFold,
+        signal,
+      );
     },
-    writeFosDeletionsFold(key, fold, signal) {
-      return writePersistedFold(fosDeletionsFoldUrl(key), fold, serializeFosDeletionsFold, signal);
+    writeFosDeletionsFold(key, fold, signal, etag) {
+      return writePersistedFold(
+        fosDeletionsFoldUrl(key, etag),
+        fold,
+        serializeFosDeletionsFold,
+        signal,
+      );
     },
     async cachedKeys() {
       const callEpoch = opsCacheEpoch;
@@ -898,8 +1024,31 @@ export function browserOpsSource(
     },
     async evict(key) {
       const callEpoch = opsCacheEpoch;
+      const targetUrl = fileUrl(key);
+      deleteCachedOpsRangesForKey(name, targetUrl);
       const foldCache = await openFold(callEpoch);
       const dayDir = extractOpsDayDir(key);
+      const extraDeletes: Promise<unknown>[] = [];
+      if (foldCache) {
+        const rangePrefix = `${baseUrl}/__fla_ops_range?`;
+        const fosFoldPrefix = `${baseUrl}/__fla_fos_deletions_fold?`;
+        const foldKeys = await foldCache.keys().catch(() => []);
+        for (const req of foldKeys) {
+          if (
+            !req.url.startsWith(rangePrefix) &&
+            !req.url.startsWith(fosFoldPrefix)
+          ) {
+            continue;
+          }
+          try {
+            if (new URL(req.url).searchParams.get("key") === key) {
+              extraDeletes.push(foldCache.delete(req.url));
+            }
+          } catch {
+            // Skip malformed cache entry URL.
+          }
+        }
+      }
       await Promise.all([
         (await open(callEpoch))?.delete(fileUrl(key)),
         foldCache?.delete(foldUrl(key)),
@@ -911,6 +1060,7 @@ export function browserOpsSource(
             )
           : []),
         foldCache?.delete(fosDeletionsFoldUrl(key)),
+        ...extraDeletes,
       ]);
     },
   };
