@@ -125,6 +125,15 @@ export async function storageEstimate(): Promise<{
   }
 }
 
+export function isQuotaExceededError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "QuotaExceededError"
+  );
+}
+
 export function describeError(error: unknown): string {
   if (error instanceof Error) {
     return error.name && !error.message.includes(error.name)
@@ -189,6 +198,10 @@ export class StoreIndex {
     for (const key of this.pinned) this.touch(key);
   }
 
+  pinnedKeys(): ReadonlySet<string> {
+    return this.pinned;
+  }
+
   reset(): void {
     this.epoch += 1;
     this.entries.clear();
@@ -240,13 +253,27 @@ export class StoreIndex {
     openCache: () => Promise<Cache | null>,
     bytes: number,
     onEvict: (key: string) => void,
-  ): Promise<{ ok: boolean; usage: number | null; quota: number | null }> {
+    options?: { force?: boolean; extraPinned?: ReadonlySet<string> },
+  ): Promise<{
+    ok: boolean;
+    evicted: number;
+    usage: number | null;
+    quota: number | null;
+  }> {
     const { usage, quota } = await storageEstimate();
-    if (usage === null || quota === null) return { ok: true, usage, quota };
-    let excess = usage + bytes - quota * STORE_QUOTA_FRACTION;
-    if (excess <= 0) return { ok: true, usage, quota };
+    if (!options?.force && (usage === null || quota === null)) {
+      return { ok: true, evicted: 0, usage, quota };
+    }
+    const estimatedExcess =
+      usage !== null && quota !== null
+        ? usage + bytes - quota * STORE_QUOTA_FRACTION
+        : 0;
+    let excess = options?.force
+      ? Math.max(bytes, estimatedExcess)
+      : estimatedExcess;
+    if (excess <= 0) return { ok: true, evicted: 0, usage, quota };
     const cache = await openCache();
-    if (!cache) return { ok: false, usage, quota };
+    if (!cache) return { ok: false, evicted: 0, usage, quota };
     await this.load();
     const candidates: { url: string; key: string; at: number }[] = [];
     for (const request of await cache.keys()) {
@@ -262,7 +289,9 @@ export class StoreIndex {
               }
             })()
           : null);
-      if (!key || this.pinned.has(key)) continue;
+      if (!key || this.pinned.has(key) || options?.extraPinned?.has(key)) {
+        continue;
+      }
       candidates.push({
         url: request.url,
         key,
@@ -270,16 +299,20 @@ export class StoreIndex {
       });
     }
     candidates.sort((a, b) => a.at - b.at);
+    let evicted = 0;
     for (const candidate of candidates.slice(0, MAX_EVICTIONS_PER_WRITE)) {
       if (excess <= 0) break;
       const size =
         this.entries.get(candidate.key)?.[1] ??
         (await cachedSize(cache, candidate.url));
-      if (await cache.delete(candidate.url)) excess -= size;
+      if (await cache.delete(candidate.url)) {
+        excess -= size;
+        evicted += 1;
+      }
       this.forget(candidate.key);
       onEvict(candidate.key);
     }
-    return { ok: excess <= 0, usage, quota };
+    return { ok: excess <= 0, evicted, usage, quota };
   }
 }
 
