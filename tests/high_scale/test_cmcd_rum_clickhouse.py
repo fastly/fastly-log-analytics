@@ -822,7 +822,7 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             },
         )
 
-    assert len(client.calls) == 6
+    assert len(client.calls) == 7
     markers = {re.search(r"/\* (\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
     assert markers == {
         "rum_analytics_sample_rate_probe",
@@ -830,6 +830,7 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
         "rum_analytics_vitals",
         "rum_analytics_environments",
         "rum_analytics_exceptions",
+        "rum_analytics_slowest_rids",
         "rum_analytics_slowest",
     }
 
@@ -843,11 +844,19 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             pre_txt = pre_match.group(2)
             assert "lower(country) IN ({flt_0_0:String})" in pre_txt
             assert "pathname IN" not in pre_txt
-        if "rum_analytics_slowest" in sql:
+        if "rum_analytics_slowest_rids" in sql:
             assert "metric_name = 'ttlb'" in sql
+            assert "SELECT DISTINCT req_id" in sql
+        elif "rum_analytics_slowest" in sql:
+            assert "metric_name = 'ttlb'" in sql
+            assert "sample_rate" not in sql
+            assert "FROM request_facts PREWHERE" not in sql
             assert "ARRAY JOIN [('url'," in sql
         elif "rum_analytics_exceptions" not in sql and "rum_analytics_sample_rate_probe" not in sql:
             assert "metric_name != 'ttlb'" in sql
+
+    rate_probe_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_sample_rate_probe" in sql)
+    assert "'ttlb' AS kind" in rate_probe_sql
 
     ctp_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_counts_trends_pages" in sql)
     assert "uniqCombined64(" in ctp_sql and "maxMapIf(" not in ctp_sql
