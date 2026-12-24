@@ -78,7 +78,8 @@ const effectiveWholeBelowBytes = (spec: SummarySpec): number =>
 export const summaryProjectionLimits = { wholeBelowBytes: 1024 * 1024, wholeAboveShare: 0.6 };
 
 const SUMMARY_TARGET_RANGES = 1;
-const SUMMARY_SOFT_MERGE_MAX_GAP = 256 * 1024;
+// Keep at 128 KiB: with targetRanges = 1, 256 KiB bridges unrelated bundle sections into multi-MB reads.
+const SUMMARY_SOFT_MERGE_MAX_GAP = 128 * 1024;
 const MAX_SUMMARY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SUMMARY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
 const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
