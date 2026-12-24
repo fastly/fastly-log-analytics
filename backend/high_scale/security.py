@@ -89,6 +89,9 @@ _POP_COORDS = tuple((code, lat, lon) for code, (lat, lon) in sorted(_effective_p
 _POP_DEFAULT = (38.0, -97.0)
 _IS_IPV6 = "lower(custom_fields['is_ipv6']) IN ('1', 'true', 't', 'yes')"
 _IPV6_OBSERVED = "lower(custom_fields['is_ipv6']) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
+_IS_IPV6_VALUE = "lower(value) IN ('1', 'true', 't', 'yes')"
+_IPV6_OBSERVED_VALUE = "lower(value) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
+_VB_PREFIX_PRED = "startsWith(lower(value), 'verified-bot.') AND length(value) > length('VERIFIED-BOT.')"
 _IS_BOT = "lower(custom_fields['is_bot']) IN ('1', 'true', 't', 'yes')"
 _BOT_OBSERVED = "lower(custom_fields['is_bot']) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
 
@@ -151,17 +154,23 @@ def _scope(service: HighScaleService, req: Any, start_time: str | None, end_time
     )
 
 
-def _run(service: HighScaleService, scope: _Scope, tag: str, sql: str, **extra: Any) -> list[dict[str, Any]]:
-    source: Literal["fact", "projection"] = (
+def _run(
+    service: HighScaleService,
+    scope: _Scope,
+    tag: str,
+    sql: str,
+    **extra: Any,
+) -> list[dict[str, Any]]:
+    eff_source: Literal["fact", "projection"] = (
         "projection"
         if tag in {"ngwaf_bots", "ngwaf_verified_bots_ts", "ngwaf_combined", "top_bots_ua"} and not scope.filtered
         else "fact"
     )
     is_real_ch = is_real_clickhouse_client(service.client)
     rendered = sql.replace(_WHERE, scope.where)
-    if is_real_ch and source == "fact" and "PREWHERE" not in rendered and "ARRAY JOIN" not in rendered:
+    if is_real_ch and eff_source == "fact" and "PREWHERE" not in rendered and "ARRAY JOIN" not in rendered:
         rendered = rendered.replace("FROM request_facts WHERE ", "FROM request_facts PREWHERE ")
-    with clickhouse_source(source):
+    with clickhouse_source(eff_source):
         return service.client.execute(f"/* hs_security:{tag} */ {rendered}", {**scope.params, **extra})
 
 
@@ -256,7 +265,191 @@ def _tls_ciphers(service: HighScaleService, scope: _Scope) -> list[dict[str, Any
     return _run_breakdown(service, scope, SECURITY_BREAKDOWN_SPECS["tls_ciphers"])
 
 
+def _agg_rollup_eligible(service: HighScaleService, scope: _Scope) -> bool:
+    if not is_real_clickhouse_client(service.client) or scope.filtered or scope.start is None or scope.end is None:
+        return False
+    from backend.high_scale.aggregate_query import _is_partial_minute_window
+
+    return not _is_partial_minute_window(scope.start, scope.end)
+
+
+def _vb_agg_eligible(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> bool:
+    return _agg_rollup_eligible(service, scope) and bucket_seconds >= 60 and bucket_seconds % 60 == 0
+
+
+def _vb_hourly_eligible(bucket_seconds: int) -> bool:
+    return bucket_seconds >= 3600 and bucket_seconds % 3600 == 0
+
+
+def _query_sec_agg_rollup(
+    service: HighScaleService,
+    scope: _Scope,
+    wanted: tuple[str, ...],
+    *,
+    bucket_seconds: int = 3600,
+    tag: str = "security_agg_rollup",
+) -> dict[str, Any]:
+    from backend.high_scale.aggregate_query import (
+        _hourly_edge_time_clause,
+        can_use_hourly_rollup,
+        hourly_rollup_params,
+        hourly_rollup_sql,
+    )
+
+    want_fp = "fingerprint_coverage" in wanted
+    want_proxy = "proxy_dist" in wanted
+    want_ipv6 = "ipv6_adoption" in wanted
+    want_vb = "verified_bots_ts" in wanted
+    bs = max(1, int(bucket_seconds))
+
+    dims: list[str] = []
+    pred_parts: list[str] = []
+    if want_fp:
+        dims.extend(("cache", "tls_ciphers_sha"))
+        pred_parts.append("dimension = 'cache'")
+        pred_parts.append("(dimension = 'tls_ciphers_sha' AND value != '')")
+    if want_proxy:
+        dims.append("p_type")
+        pred_parts.append("(dimension = 'p_type' AND value != '')")
+    if want_ipv6:
+        dims.append("is_ipv6")
+        pred_parts.append("dimension = 'is_ipv6'")
+    if want_vb:
+        dims.append("waf_sig_ind")
+        pred_parts.append(f"(dimension = 'waf_sig_ind' AND {_VB_PREFIX_PRED})")
+
+    dim_list = ", ".join(f"'{d}'" for d in dims)
+    where_filter = (
+        f"dimension IN ({dim_list}) AND ({' OR '.join(pred_parts)})"
+        if (want_fp or want_proxy or want_vb)
+        else f"dimension IN ({dim_list})"
+    )
+
+    bucket_arms: list[str] = []
+    if want_ipv6:
+        bucket_arms.append("dimension = 'is_ipv6', toUInt64(toUnixTimestamp(toStartOfHour(bucket_start)))")
+    if want_vb:
+        bucket_arms.append(f"dimension = 'waf_sig_ind', toUInt64(intDiv(toUnixTimestamp(bucket_start), {bs}) * {bs})")
+    bucket_expr = f"multiIf({', '.join(bucket_arms)}, toUInt64(0))" if bucket_arms else "toUInt64(0)"
+
+    key_arms: list[str] = []
+    if want_proxy:
+        key_arms.append("dimension = 'p_type', value")
+    if want_vb:
+        key_arms.append("dimension = 'waf_sig_ind', substring(value, length('VERIFIED-BOT.') + 1)")
+    key_expr = f"multiIf({', '.join(key_arms)}, '')" if key_arms else "''"
+
+    cnt_expr = (
+        f"sumIf(request_count, dimension != 'is_ipv6' OR {_IS_IPV6_VALUE})" if want_ipv6 else "sum(request_count)"
+    )
+    cnt2_expr = (
+        f"sumIf(request_count, dimension = 'is_ipv6' AND {_IPV6_OBSERVED_VALUE})" if want_ipv6 else "toUInt64(0)"
+    )
+    select_sql = f"dimension, {bucket_expr} AS bucket_ts, {key_expr} AS key, {cnt_expr} AS cnt, {cnt2_expr} AS cnt2"
+
+    agg_table = request_aggregates_read_table()
+    agg_fence = visible_publication_fence_sql("request_aggregate", client=service.client, service_id=service.service_id)
+    allow_hourly = (not want_vb) or _vb_hourly_eligible(bs)
+    hourly_bounds = can_use_hourly_rollup(service.client, "request", scope.start, scope.end) if allow_hourly else None
+    if hourly_bounds is not None and scope.start is not None and scope.end is not None:
+        h_start, h_end = hourly_bounds
+        edge_clause = _hourly_edge_time_clause(scope.start.astimezone(UTC), scope.end.astimezone(UTC), h_start, h_end)
+        union_sql = hourly_rollup_sql(
+            service.client,
+            service.service_id,
+            select=select_sql,
+            where=where_filter,
+            group_by="dimension, bucket_ts, key",
+        )
+        if edge_clause is not None:
+            union_sql += (
+                f" UNION ALL SELECT {select_sql} FROM {agg_table} "
+                f"WHERE service_id={{service_id:String}} AND {where_filter} "
+                f"AND {edge_clause} AND {agg_fence} "
+                "GROUP BY dimension, bucket_ts, key"
+            )
+        sql = (
+            "SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
+            f"FROM ({union_sql}) GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
+        )
+        extra_params = hourly_rollup_params(h_start, h_end)
+    else:
+        sql = (
+            f"SELECT {select_sql} FROM {agg_table} "
+            f"WHERE service_id={{service_id:String}} AND {where_filter} "
+            "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+            f"AND {agg_fence} GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
+        )
+        extra_params = {}
+
+    with clickhouse_source("projection"):
+        rows = service.client.execute(f"/* hs_security:{tag} */ {sql}", {**scope.params, **extra_params})
+
+    total_rows = 0
+    tls_pop = 0
+    p_counts: dict[str, int] = defaultdict(int)
+    ipv6_by_hour: dict[int, list[int]] = {}
+    vb_counts: dict[tuple[int, str], int] = defaultdict(int)
+    for r in rows:
+        dim = str(r.get("dimension") or "")
+        cnt = int(r.get("cnt") or 0)
+        if dim == "cache":
+            total_rows += cnt
+        elif dim == "tls_ciphers_sha":
+            tls_pop += cnt
+        elif dim == "p_type":
+            p_type = _normalize_proxy_type(r.get("key"))
+            if p_type:
+                p_counts[p_type] += cnt
+        elif dim == "is_ipv6":
+            cnt2 = int(r.get("cnt2") or 0)
+            if cnt2 > 0:
+                hr_ts = int(r.get("bucket_ts") or 0)
+                acc = ipv6_by_hour.setdefault(hr_ts, [0, 0])
+                acc[0] += cnt
+                acc[1] += cnt2
+        elif dim == "waf_sig_ind":
+            bt = str(r.get("key") or "")
+            if bt and cnt > 0:
+                vb_counts[(int(r.get("bucket_ts") or 0), bt)] += cnt
+
+    out: dict[str, Any] = {}
+    if want_fp:
+        out["fingerprint_coverage"] = {"tls_ciphers_sha": (tls_pop / total_rows) if total_rows > 0 else 0.0}
+    if want_proxy:
+        out["proxy_dist"] = [
+            {"type": k, "count": v} for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True) if v > 0
+        ]
+    if want_ipv6:
+        out["ipv6_adoption"] = [
+            {"time": _sec_iso(hr_ts), "pct": ipv6_cnt * 100.0 / tot_cnt}
+            for hr_ts, (ipv6_cnt, tot_cnt) in sorted(ipv6_by_hour.items())
+        ]
+    if want_vb:
+        out["verified_bots_ts"] = [
+            {"time": _sec_iso(ts), "bot_type": bt, "count": cnt} for (ts, bt), cnt in sorted(vb_counts.items())
+        ]
+    return out
+
+
+def _sec_combined_agg_rollup(
+    service: HighScaleService,
+    scope: _Scope,
+    wanted: tuple[str, ...],
+    sec_base_key: str | None,
+    *,
+    bucket_seconds: int = 3600,
+) -> dict[str, Any]:
+    bundle = _query_sec_agg_rollup(service, scope, wanted, bucket_seconds=bucket_seconds)
+    _populate_sec_memo_bundle(sec_base_key, bundle)
+    return bundle
+
+
 def _fingerprint_coverage(service: HighScaleService, scope: _Scope) -> dict[str, float]:
+    if _agg_rollup_eligible(service, scope):
+        return _query_sec_agg_rollup(service, scope, ("fingerprint_coverage",), tag="fingerprint_coverage")[
+            "fingerprint_coverage"
+        ]
     rows = _run(
         service,
         scope,
@@ -310,6 +503,8 @@ def _conn_reuse_dist(service: HighScaleService, scope: _Scope) -> list[dict[str,
 
 
 def _ipv6_adoption(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
+    if _agg_rollup_eligible(service, scope):
+        return _query_sec_agg_rollup(service, scope, ("ipv6_adoption",), tag="ipv6_adoption")["ipv6_adoption"]
     rows = _run(
         service,
         scope,
@@ -322,6 +517,8 @@ def _ipv6_adoption(service: HighScaleService, scope: _Scope) -> list[dict[str, A
 
 
 def _proxy_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
+    if _agg_rollup_eligible(service, scope):
+        return _query_sec_agg_rollup(service, scope, ("proxy_dist",), tag="proxy_dist")["proxy_dist"]
     rows = _run(
         service,
         scope,
@@ -338,6 +535,14 @@ def _proxy_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]
 
 
 def _verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> list[dict[str, Any]]:
+    if _vb_agg_eligible(service, scope, bucket_seconds):
+        return _query_sec_agg_rollup(
+            service,
+            scope,
+            ("verified_bots_ts",),
+            bucket_seconds=bucket_seconds,
+            tag="verified_bots_ts",
+        )["verified_bots_ts"]
     rows = _run(
         service,
         scope,
@@ -782,6 +987,15 @@ def _unpack_summap(val: Any) -> list[tuple[Any, int]]:
     return []
 
 
+_AGG_ROLLUP_KEYS = (
+    "fingerprint_coverage",
+    "ipv6_adoption",
+    "proxy_dist",
+)
+_OVERVIEW_FACT_KEYS = (
+    "req_size_dist",
+    "conn_reuse_dist",
+)
 _COMBINED_OVERVIEW_KEYS = (
     "fingerprint_coverage",
     "req_size_dist",
@@ -979,6 +1193,7 @@ def _sec_combined_overview(
     sec_base_key: str | None,
     *,
     bucket_seconds: int = 3600,
+    include_agg_metrics: bool = True,
     include_verified_bots: bool = False,
     include_unenriched_vb: bool = True,
     stride: int = 1,
@@ -989,6 +1204,23 @@ def _sec_combined_overview(
         f"intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds}"
         if include_verified_bots
         else "toUnixTimestamp(toStartOfHour(event_timestamp))"
+    )
+    agg_select = (
+        "count() AS total_rows, "
+        "countIf(has_tls) AS tls_populated, "
+        "countIf(is_v6) AS ipv6_rows, "
+        "countIf(has_ip_version) AS ipv6_observed, "
+        if include_agg_metrics
+        else ""
+    )
+    agg_map_select = (
+        ", sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map" if include_agg_metrics else ""
+    )
+    agg_inner = (
+        f"custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_IS_IPV6} AS is_v6, "
+        f"{_IPV6_OBSERVED} AS has_ip_version, custom_fields['p_type'] AS p_t, "
+        if include_agg_metrics
+        else ""
     )
     vb_select = ", sumMap(vb_tags, arrayMap(_ -> toUInt64(1), vb_tags)) AS vb_map" if include_verified_bots else ""
     vb_inner = (
@@ -1011,18 +1243,15 @@ def _sec_combined_overview(
     sample_clause = _security_pk_sample_clause(scope, stride)
     overview_sql = (
         f"SELECT {bucket_expr} AS bucket_ts, "
-        "count() AS total_rows, "
-        "countIf(has_tls) AS tls_populated, "
-        "countIf(is_v6) AS ipv6_rows, "
-        "countIf(has_ip_version) AS ipv6_observed, "
+        f"{agg_select}"
         f"{unenriched_select}"
         f"{h_countifs}, "
-        f"{c_countifs}, "
-        f"sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map{vb_select} "
-        f"FROM (SELECT event_timestamp, custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_IS_IPV6} AS is_v6, "
-        f"{_IPV6_OBSERVED} AS has_ip_version, "
+        f"{c_countifs}"
+        f"{agg_map_select}{vb_select} "
+        f"FROM (SELECT event_timestamp, "
+        f"{agg_inner}"
         f"{unenriched_inner}"
-        "custom_fields['p_type'] AS p_t, toUInt64OrNull(custom_fields['req_header_bytes']) AS h, "
+        "toUInt64OrNull(custom_fields['req_header_bytes']) AS h, "
         f"toUInt64OrNull(custom_fields['conn_requests']) AS c{vb_inner} "
         f"FROM request_facts PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
     )
@@ -1036,45 +1265,46 @@ def _sec_combined_overview(
     p_counts: dict[str, int] = defaultdict(int)
     vb_entries: list[tuple[int, str, int]] = []
     for r in rows:
-        tr = int(r.get("total_rows") or 0) * stride
-        total_rows += tr
-        tls_pop += int(r.get("tls_populated") or 0) * stride
-        unenriched_vb += int(r.get("unenriched_vb") or 0)
         b_ts = int(r["bucket_ts"])
-        observed = int(r.get("ipv6_observed") or 0)
-        if observed > 0:
-            hr_ts = (b_ts // 3600) * 3600
-            acc = ipv6_by_hour.setdefault(hr_ts, [0, 0])
-            acc[0] += int(r.get("ipv6_rows") or 0)
-            acc[1] += observed
+        if include_agg_metrics:
+            tr = int(r.get("total_rows") or 0) * stride
+            total_rows += tr
+            tls_pop += int(r.get("tls_populated") or 0) * stride
+            observed = int(r.get("ipv6_observed") or 0)
+            if observed > 0:
+                hr_ts = (b_ts // 3600) * 3600
+                acc = ipv6_by_hour.setdefault(hr_ts, [0, 0])
+                acc[0] += int(r.get("ipv6_rows") or 0)
+                acc[1] += observed
+            for k, v in _unpack_summap(r.get("p_map")):
+                if k:
+                    p_counts[_normalize_proxy_type(k)] += v * stride
+        unenriched_vb += int(r.get("unenriched_vb") or 0)
         for alias, label in h_aliases:
             if cnt := int(r.get(alias) or 0):
                 h_counts[label] += cnt * stride
         for alias, label in c_aliases:
             if cnt := int(r.get(alias) or 0):
                 c_counts[label] += cnt * stride
-        for k, v in _unpack_summap(r.get("p_map")):
-            if k:
-                p_counts[_normalize_proxy_type(k)] += v * stride
         if include_verified_bots:
             for k, v in _unpack_summap(r.get("vb_map")):
                 if k and v > 0:
                     vb_entries.append((b_ts, str(k), v * stride))
-    ipv6_list = [
-        {"time": _sec_iso(hr_ts), "pct": ipv6_cnt * 100.0 / tot_cnt}
-        for hr_ts, (ipv6_cnt, tot_cnt) in sorted(ipv6_by_hour.items())
-    ]
     h_order = [*(lbl for _, lbl in _REQ_HEADER_BUCKETS), _REQ_HEADER_LAST]
     c_order = [*(lbl for _, lbl in _CONN_REUSE_BUCKETS), _CONN_REUSE_LAST]
     bundle: dict[str, Any] = {
-        "fingerprint_coverage": {"tls_ciphers_sha": (tls_pop / total_rows) if total_rows > 0 else 0.0},
         "req_size_dist": [{"bucket": b, "count": h_counts[b]} for b in h_order if h_counts.get(b, 0) > 0],
         "conn_reuse_dist": [{"bucket": b, "count": c_counts[b]} for b in c_order if c_counts.get(b, 0) > 0],
-        "ipv6_adoption": ipv6_list,
-        "proxy_dist": [
-            {"type": k, "count": v} for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True) if v > 0
-        ],
     }
+    if include_agg_metrics:
+        bundle["fingerprint_coverage"] = {"tls_ciphers_sha": (tls_pop / total_rows) if total_rows > 0 else 0.0}
+        bundle["ipv6_adoption"] = [
+            {"time": _sec_iso(hr_ts), "pct": ipv6_cnt * 100.0 / tot_cnt}
+            for hr_ts, (ipv6_cnt, tot_cnt) in sorted(ipv6_by_hour.items())
+        ]
+        bundle["proxy_dist"] = [
+            {"type": k, "count": v} for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True) if v > 0
+        ]
     if include_verified_bots:
         bundle["verified_bots_ts"] = [
             {"time": _sec_iso(ts), "bot_type": bt, "count": cnt}
@@ -1220,15 +1450,30 @@ def security_aggregates(
         def want(name: str) -> bool:
             return sections is None or name in sections
 
-        can_fold_vb = is_real_ch and bucket_seconds <= 3600 and 3600 % bucket_seconds == 0
-        overview_keys = (*_COMBINED_OVERVIEW_KEYS, "verified_bots_ts") if can_fold_vb else _COMBINED_OVERVIEW_KEYS
-        wanted_overview = [
-            k
-            for k in overview_keys
-            if want(k) and (sec_base_key is None or f"{sec_base_key}:{k}" not in _security_memo.cache)
-        ]
-        use_combined_overview = is_real_ch and len(wanted_overview) >= 2
-        fold_vb_in_overview = use_combined_overview and can_fold_vb and ("verified_bots_ts" in wanted_overview)
+        agg_eligible = _agg_rollup_eligible(service, scope)
+        vb_agg_eligible = _vb_agg_eligible(service, scope, bucket_seconds)
+        hourly_eligible = False
+        if agg_eligible:
+            from backend.high_scale.aggregate_query import can_use_hourly_rollup
+
+            hourly_eligible = can_use_hourly_rollup(service.client, "request", scope.start, scope.end) is not None
+        agg_rollup_candidates = (
+            (*_AGG_ROLLUP_KEYS, "verified_bots_ts")
+            if (vb_agg_eligible and (not hourly_eligible or _vb_hourly_eligible(bucket_seconds)))
+            else _AGG_ROLLUP_KEYS
+        )
+        wanted_agg_rollup = (
+            tuple(
+                k
+                for k in agg_rollup_candidates
+                if want(k) and (sec_base_key is None or f"{sec_base_key}:{k}" not in _security_memo.cache)
+            )
+            if agg_eligible
+            else ()
+        )
+        use_combined_agg_rollup = len(wanted_agg_rollup) >= 2
+        combined_agg_set = frozenset(wanted_agg_rollup) if use_combined_agg_rollup else frozenset()
+
         want_any_ngwaf = want("ngwaf_verified_bots") or want("ngwaf_verified_bots_ts")
         use_combined_ngwaf = (
             is_real_ch
@@ -1241,6 +1486,19 @@ def security_aggregates(
                 )
             )
         )
+        include_unenriched_vb = use_combined_ngwaf and bool(_ngwaf_workspace_id(service))
+        can_fold_vb = is_real_ch and bucket_seconds <= 3600 and 3600 % bucket_seconds == 0 and not vb_agg_eligible
+        base_overview_keys = _OVERVIEW_FACT_KEYS if agg_eligible else _COMBINED_OVERVIEW_KEYS
+        overview_keys = (*base_overview_keys, "verified_bots_ts") if can_fold_vb else base_overview_keys
+        wanted_overview = [
+            k
+            for k in overview_keys
+            if want(k) and (sec_base_key is None or f"{sec_base_key}:{k}" not in _security_memo.cache)
+        ]
+        use_combined_overview = is_real_ch and (
+            len(wanted_overview) >= 2 or (include_unenriched_vb and len(wanted_overview) >= 1)
+        )
+        fold_vb_in_overview = use_combined_overview and can_fold_vb and ("verified_bots_ts" in wanted_overview)
         use_combined_tls_ips = (
             is_real_ch
             and want("tls_fingerprints")
@@ -1303,7 +1561,6 @@ def security_aggregates(
             elif need_budget and stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
                 if _hs_window_exceeds_exact_budget(service.client, service.service_id, scope.start, scope.end):
                     stride = 4
-        include_unenriched_vb = use_combined_ngwaf and bool(_ngwaf_workspace_id(service))
         candidates: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "_combined_tls_ips",
@@ -1326,6 +1583,17 @@ def security_aggregates(
                 for spec in SECURITY_BREAKDOWN_SPECS.values()
             ),
             (
+                "_combined_agg_rollup",
+                use_combined_agg_rollup,
+                lambda: _sec_combined_agg_rollup(
+                    service,
+                    scope,
+                    wanted_agg_rollup,
+                    sec_base_key,
+                    bucket_seconds=bucket_seconds,
+                ),
+            ),
+            (
                 "_combined_overview",
                 use_combined_overview,
                 lambda: _sec_combined_overview(
@@ -1333,6 +1601,7 @@ def security_aggregates(
                     scope,
                     sec_base_key,
                     bucket_seconds=bucket_seconds,
+                    include_agg_metrics=not agg_eligible,
                     include_verified_bots=fold_vb_in_overview,
                     include_unenriched_vb=include_unenriched_vb,
                     stride=stride,
@@ -1340,7 +1609,9 @@ def security_aggregates(
             ),
             (
                 "fingerprint_coverage",
-                want("fingerprint_coverage") and not use_combined_overview,
+                want("fingerprint_coverage")
+                and "fingerprint_coverage" not in combined_agg_set
+                and not (use_combined_overview and not agg_eligible),
                 lambda: _fingerprint_coverage(service, scope),
             ),
             (
@@ -1355,12 +1626,16 @@ def security_aggregates(
             ),
             (
                 "ipv6_adoption",
-                want("ipv6_adoption") and not use_combined_overview,
+                want("ipv6_adoption")
+                and "ipv6_adoption" not in combined_agg_set
+                and not (use_combined_overview and not agg_eligible),
                 lambda: _ipv6_adoption(service, scope),
             ),
             (
                 "proxy_dist",
-                want("proxy_dist") and not use_combined_overview,
+                want("proxy_dist")
+                and "proxy_dist" not in combined_agg_set
+                and not (use_combined_overview and not agg_eligible),
                 lambda: _proxy_dist(service, scope),
             ),
             (
@@ -1370,7 +1645,7 @@ def security_aggregates(
             ),
             (
                 "verified_bots_ts",
-                want("verified_bots_ts") and not fold_vb_in_overview,
+                want("verified_bots_ts") and "verified_bots_ts" not in combined_agg_set and not fold_vb_in_overview,
                 lambda: _verified_bots_ts(service, scope, bucket_seconds),
             ),
             (
@@ -1405,7 +1680,12 @@ def security_aggregates(
             ("_proxies", want("proxies"), lambda: _proxies(service, scope, mask_ips, stride=stride)),
         )
         tasks = [
-            (k, fn if k in ("_combined_overview", "_combined_ngwaf", "_combined_tls_ips") else _wrap_sec(k, fn))
+            (
+                k,
+                fn
+                if k in ("_combined_overview", "_combined_agg_rollup", "_combined_ngwaf", "_combined_tls_ips")
+                else _wrap_sec(k, fn),
+            )
             for k, w, fn in candidates
             if w
         ]
@@ -1417,6 +1697,12 @@ def security_aggregates(
                 return "unknown"
             if key == "_top_bots" and not scope.filtered:
                 return "mixed"
+            if key == "_combined_agg_rollup":
+                return "projection"
+            if agg_eligible and key in _AGG_ROLLUP_KEYS:
+                return "projection"
+            if vb_agg_eligible and key == "verified_bots_ts":
+                return "projection"
             return (
                 "projection"
                 if (key.startswith("ngwaf_") or key == "_combined_ngwaf") and not scope.filtered
@@ -1441,7 +1727,7 @@ def security_aggregates(
                 for ok in overview_keys:
                     if ok in val and want(ok):
                         res[ok] = val[ok]
-            elif k in ("_combined_ngwaf", "_combined_tls_ips"):
+            elif k in ("_combined_agg_rollup", "_combined_ngwaf", "_combined_tls_ips"):
                 res.update(val)
             else:
                 res[k] = val

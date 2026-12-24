@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import sys
 import threading
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.core import json_compat
 from backend.core.clickhouse.client import has_non_publication_subquery
+from backend.core.clickhouse.constants import request_aggregates_read_table
 from backend.core.clickhouse.params import _date_value
 from backend.high_scale._common import (
     REQUEST_TIMESTAMP_SQL as _REQUEST_TIMESTAMP,
@@ -22,6 +23,7 @@ from backend.high_scale._common import (
     range_value,
     request_filter_clauses,
     visible_fact_clauses,
+    visible_publication_fence_sql,
 )
 from backend.models.analytics import SessionDetailRequest, SessionsRequest
 from backend.repositories.utils.response_cache import (
@@ -46,7 +48,7 @@ if TYPE_CHECKING:
 
 _sessions_memo = ResponseMemo(ttl=30.0, maxsize=128)
 _CacheRegistry.register("high_scale.sessions._response_cache", _sessions_memo.cache)
-_ja4_dict_cache: BoundedTTLCache[str, tuple[str, ...]] = BoundedTTLCache(
+_ja4_dict_cache: BoundedTTLCache[str, tuple[tuple[str, ...], bool]] = BoundedTTLCache(
     maxsize=256, ttl_seconds=60.0, name="high_scale.sessions._ja4_dict_cache"
 )
 _CacheRegistry.register("high_scale.sessions._ja4_dict_cache", _ja4_dict_cache)
@@ -104,8 +106,68 @@ _HELPER_COLUMNS = (
 )
 _DETAIL_LIMIT = 500
 _MAX_PACKED_JA4 = 256
+_IPV6_TRUE_VALUES_SQL = "('true', '1', 't', 'yes')"
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
+
+
+def _build_ja4_dict_rollup_sql(
+    client: Any,
+    service_id: str,
+    start_utc: datetime,
+    end_utc: datetime,
+) -> tuple[str, dict[str, Any]]:
+    from backend.high_scale.aggregate_query import (
+        _hourly_edge_time_clause,
+        can_use_hourly_rollup,
+        hourly_rollup_params,
+        hourly_rollup_sql,
+    )
+
+    agg_table = request_aggregates_read_table()
+    agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+    dim_where = "dimension IN ('ja4', 'is_ipv6')"
+    hourly_bounds = can_use_hourly_rollup(client, "request", start_utc, end_utc)
+    query_params: dict[str, Any] = {"service_id": service_id, "start": start_utc, "end": end_utc}
+    if hourly_bounds is not None:
+        h_start, h_end = hourly_bounds
+        query_params.update(hourly_rollup_params(h_start, h_end))
+        edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
+        source_sql = hourly_rollup_sql(
+            client,
+            service_id,
+            select="dimension, value, sum(request_count) AS request_count",
+            where=dim_where,
+            group_by="dimension, value",
+        )
+        if edge_clause is not None:
+            source_sql += (
+                f" UNION ALL SELECT dimension, value, request_count FROM {agg_table} "
+                f"WHERE service_id={{service_id:String}} AND {dim_where} AND {edge_clause} AND {agg_fence}"
+            )
+    else:
+        source_sql = (
+            f"SELECT dimension, value, request_count FROM {agg_table} "
+            f"WHERE service_id={{service_id:String}} AND {dim_where} "
+            "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+            f"AND {agg_fence}"
+        )
+    sql = (
+        "/* sessions:ja4_dict */ "
+        "SELECT ja4, has_ipv6 FROM ("
+        "SELECT "
+        "if(dimension = 'ja4', value, '') AS ja4, "
+        f"toUInt8(dimension = 'is_ipv6' AND lower(value) IN {_IPV6_TRUE_VALUES_SQL}) AS has_ipv6 "
+        f"FROM ({source_sql}) "
+        f"WHERE dimension = 'ja4' OR lower(value) IN {_IPV6_TRUE_VALUES_SQL} "
+        "GROUP BY dimension, value "
+        "HAVING sum(request_count) > 0"
+        ") "
+        "GROUP BY has_ipv6, ja4 "
+        "ORDER BY has_ipv6 DESC, ja4 ASC "
+        f"LIMIT {_MAX_PACKED_JA4 + 1} BY has_ipv6"
+    )
+    return sql, query_params
 
 
 def _build_packed_sessions_page_sql(
@@ -1049,10 +1111,14 @@ def sessions_endpoint(
                     return cached_sem
                 raw_page_rows = None
                 if use_slim_index and cte is fast_cte and not precise_bounds:
+                    has_ipv6 = False
                     ja4_disabled = active_fields is not None and "ja4" not in active_fields
                     if ja4_disabled:
                         ja4_values = [""]
                     else:
+                        start_utc = start_dt.astimezone(UTC)
+                        end_utc = end_dt.astimezone(UTC)
+                        use_rollup_ja4 = not filter_clauses and start_utc.second == 0 and end_utc.second == 0
                         ja4_cache_key = service_digest_key(
                             service.service_id,
                             {
@@ -1065,11 +1131,27 @@ def sessions_endpoint(
                                 "e": end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"),
                                 "fc": list(filter_clauses),
                                 "fp": sorted((k, str(v)) for k, v in filter_params.items()),
+                                "t": request_aggregates_read_table() if use_rollup_ja4 else "request_facts",
                             },
                         )
                         cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
                         if cached_ja4 is not None:
-                            ja4_values = list(cached_ja4)
+                            cached_values, has_ipv6 = cached_ja4
+                            ja4_values = list(cached_values)
+                        elif use_rollup_ja4:
+                            ja4_dict_sql, ja4_dict_params = _build_ja4_dict_rollup_sql(
+                                service.client, service.service_id, start_utc, end_utc
+                            )
+                            ja4_rows = service.client.execute(ja4_dict_sql, ja4_dict_params)
+                            ja4_set = {""}
+                            for r in ja4_rows:
+                                if int(r.get("has_ipv6") or 0):
+                                    has_ipv6 = True
+                                else:
+                                    ja4_set.add(str(r.get("ja4") or ""))
+                            ja4_values = sorted(ja4_set)
+                            if ja4_rows:
+                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6))
                         else:
                             ja4_dict_sql = (
                                 f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
@@ -1078,14 +1160,18 @@ def sessions_endpoint(
                             ja4_rows = service.client.execute(ja4_dict_sql, params)
                             ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
                             if ja4_values:
-                                _ja4_dict_cache.set(ja4_cache_key, tuple(ja4_values))
-                    packed = _build_packed_sessions_page_sql(
-                        eff_where,
-                        ja4_values=ja4_values,
-                        base_s=int(start_dt.replace(microsecond=0).timestamp()),
-                        end_s=int(end_dt.timestamp()) + 1,
-                        sort_by=sort_by,
-                        sort_dir=sort_dir,
+                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), False))
+                    packed = (
+                        None
+                        if has_ipv6
+                        else _build_packed_sessions_page_sql(
+                            eff_where,
+                            ja4_values=ja4_values,
+                            base_s=int(start_dt.replace(microsecond=0).timestamp()),
+                            end_s=int(end_dt.timestamp()) + 1,
+                            sort_by=sort_by,
+                            sort_dir=sort_dir,
+                        )
                     )
                     if packed is not None:
                         packed_sql, ja4_params = packed

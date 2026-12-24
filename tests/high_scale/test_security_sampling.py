@@ -120,8 +120,8 @@ def test_threat_intel_requires_observed_bot_and_proxy_evidence_per_fingerprint()
 def test_security_ipv6_omits_unobserved_hours_but_keeps_ipv4_only() -> None:
     client = _FakeRealCHClient(
         [
-            {"bucket_ts": 1_790_002_800, "pct": None},
-            {"bucket_ts": 1_790_006_400, "pct": 0.0},
+            {"dimension": "is_ipv6", "bucket_ts": 1_790_002_800, "key": "", "cnt": 0, "cnt2": 0},
+            {"dimension": "is_ipv6", "bucket_ts": 1_790_006_400, "key": "", "cnt": 0, "cnt2": 10},
         ]
     )
     result = hs_security.security_aggregates(
@@ -132,6 +132,8 @@ def test_security_ipv6_omits_unobserved_hours_but_keeps_ipv4_only() -> None:
         sections={"ipv6_adoption"},
     )
     assert result.model_dump()["ipv6_adoption"] == [{"time": "2026-09-21T16:00:00Z", "pct": 0.0}]
+    assert "FROM request_aggregates" in client.calls[0][0]
+    assert "request_facts" not in client.calls[0][0]
 
 
 def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,21 +145,24 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     t0 = 1_790_002_800
 
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:security_agg_rollup */" in sql:
+            return [
+                {"dimension": "cache", "bucket_ts": 0, "key": "", "cnt": 100, "cnt2": 0},
+                {"dimension": "tls_ciphers_sha", "bucket_ts": 0, "key": "", "cnt": 80, "cnt2": 0},
+                {"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 10, "cnt2": 0},
+                {"dimension": "is_ipv6", "bucket_ts": t0, "key": "", "cnt": 25, "cnt2": 50},
+                {"dimension": "is_ipv6", "bucket_ts": t0 + 3600, "key": "", "cnt": 0, "cnt2": 0},
+                {"dimension": "is_ipv6", "bucket_ts": t0 + 7200, "key": "", "cnt": 0, "cnt2": 10},
+            ]
         if "/* hs_security:overview_5in1 */" in sql:
             return [
                 {
                     "bucket_ts": t0,
-                    "total_rows": 100,
-                    "tls_populated": 80,
-                    "ipv6_rows": 25,
-                    "ipv6_observed": 50,
                     "h_b_0": 100,
                     "c_b_0": 100,
-                    "p_map": {"hosting": 10},
-                    "vb_map": {},
                 },
-                {"bucket_ts": t0 + 3600, "total_rows": 20, "ipv6_rows": 0, "ipv6_observed": 0},
-                {"bucket_ts": t0 + 7200, "total_rows": 20, "ipv6_rows": 0, "ipv6_observed": 10},
+                {"bucket_ts": t0 + 3600},
+                {"bucket_ts": t0 + 7200},
             ]
         if "/* hs_security:tls_and_ips */" in sql:
             return [
@@ -204,9 +209,16 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     overview_sql = next(q for q, _ in client.calls if "/* hs_security:overview_5in1 */" in q)
     assert "line_ordinal %" not in overview_sql
     assert "h_map" not in overview_sql and "c_map" not in overview_sql
+    assert "tls_ciphers_sha" not in overview_sql
+    assert "is_ipv6" not in overview_sql
+    assert "p_type" not in overview_sql
+    assert "waf_sig" not in overview_sql
     assert "countIf(h <= 256) AS h_b_0" in overview_sql
     assert "countIf(c > 0 AND c <= 1) AS c_b_0" in overview_sql
     assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
+    rollup_sql = next(q for q, _ in client.calls if "/* hs_security:security_agg_rollup */" in q)
+    assert "request_aggregates" in rollup_sql
+    assert "request_facts" not in rollup_sql
 
     tls_sql = next(q for q, _ in client.calls if "/* hs_security:tls_and_ips */" in q)
     assert tls_sql.count("toDateTime(") >= 4
@@ -272,7 +284,7 @@ def test_security_escalates_1h_burst_over_exact_budget_when_not_under_pytest_gua
         if "/* hs_security:window_budget */" in sql:
             return [{"total_requests": 3_000_000}]
         if "/* hs_security:overview_5in1 */" in sql:
-            return [{"bucket_ts": 1790000000, "total_rows": 10, "tls_populated": 10}]
+            return [{"bucket_ts": 1790000000, "h_b_0": 10, "c_b_0": 10}]
         return []
 
     client = _FakeRealCHClient(_handler)
@@ -282,13 +294,13 @@ def test_security_escalates_1h_burst_over_exact_budget_when_not_under_pytest_gua
         SimpleNamespace(filters={}, bucket_seconds=300),
         "2026-09-21T16:00:00Z",
         "2026-09-21T17:00:00Z",
-        sections={"fingerprint_coverage", "req_size_dist"},
+        sections={"conn_reuse_dist", "req_size_dist"},
     ).model_dump()
     assert any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
     overview_sql = next(sql for sql, _ in client.calls if "/* hs_security:overview_5in1 */" in sql)
     assert "line_ordinal %" not in overview_sql
     assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
-    assert res_1h["fingerprint_coverage"] == {"tls_ciphers_sha": 1.0}
+    assert res_1h["req_size_dist"] == [{"bucket": "0-256B", "count": 40}]
 
 
 def test_security_tls_ciphers_only_skips_window_budget_query(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -337,7 +349,7 @@ def test_security_window_budget_memoized_across_stride_calls(monkeypatch: pytest
         req,
         "2026-09-21T11:00:00Z",
         "2026-09-21T17:00:00Z",
-        sections={"fingerprint_coverage", "req_size_dist"},
+        sections={"conn_reuse_dist", "req_size_dist"},
     ).model_dump(by_alias=True)
     second = hs_security.security_aggregates(
         svc,
@@ -397,18 +409,19 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* hs_security:window_budget */" in sql:
             return [{"total_requests": 3_000_000}]
+        if "/* hs_security:security_agg_rollup */" in sql:
+            return [
+                {"dimension": "cache", "bucket_ts": 0, "key": "", "cnt": 100, "cnt2": 0},
+                {"dimension": "tls_ciphers_sha", "bucket_ts": 0, "key": "", "cnt": 80, "cnt2": 0},
+                {"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 200, "cnt2": 0},
+                {"dimension": "is_ipv6", "bucket_ts": t0, "key": "", "cnt": 25, "cnt2": 50},
+            ]
         if "/* hs_security:overview_5in1 */" in sql:
             return [
                 {
                     "bucket_ts": t0,
-                    "total_rows": 100,
-                    "tls_populated": 80,
-                    "ipv6_rows": 25,
-                    "ipv6_observed": 50,
                     "h_b_0": 100,
                     "c_b_0": 100,
-                    "p_map": {"hosting": 10},
-                    "vb_map": {},
                 }
             ]
         return []
@@ -667,7 +680,7 @@ def test_security_overview_skips_unenriched_vb_when_ngwaf_unconfigured(monkeypat
         SimpleNamespace(filters={}, bucket_seconds=3600),
         "2026-09-21T15:00:00Z",
         "2026-09-21T16:00:00Z",
-        sections={"fingerprint_coverage", "req_size_dist"},
+        sections={"conn_reuse_dist", "req_size_dist"},
     )
     overview_sql = next(sql for sql, _ in client.calls if "/* hs_security:overview_5in1 */" in sql)
     assert "toUInt64(0) AS unenriched_vb" in overview_sql

@@ -10,12 +10,14 @@ import {
   fileDisplayPath,
   fileRequestPath,
   keyFromFileUrl,
+  makeRoomForExternalStore,
   openCache,
   type BrowserSourceOptions,
 } from "../dashboard/sources";
 import {
   currentStoreMetaEpoch,
   describeError,
+  isQuotaExceededError,
   recordStoreError,
   storageEstimate,
 } from "../dashboard/file-store";
@@ -153,6 +155,78 @@ async function prunePersistedOpsRanges(
     if (callEpoch !== opsCacheEpoch || signal.aborted) return;
     await cache.delete(rangeKeys[i].url).catch(() => {});
   }
+}
+
+async function putWithQuotaRecovery(params: {
+  cache: Cache;
+  cacheName: string;
+  url: string;
+  errorKey: string;
+  bytes: number;
+  buildResponse: () => Response;
+  isCurrent: () => boolean;
+  callMetaEpoch: number;
+  onSuccess?: () => Promise<void>;
+}): Promise<void> {
+  const {
+    cache,
+    cacheName,
+    url,
+    errorKey,
+    bytes,
+    buildResponse,
+    isCurrent,
+    callMetaEpoch,
+    onSuccess,
+  } = params;
+  let lastError: unknown;
+  let wrote = false;
+  try {
+    await cache.put(url, buildResponse());
+    wrote = true;
+  } catch (error) {
+    lastError = error;
+    if (!isCurrent()) return;
+    if (isQuotaExceededError(error)) {
+      let evicted = 0;
+      try {
+        const room = await makeRoomForExternalStore(bytes);
+        evicted = room.evicted;
+      } catch (evictError) {
+        lastError = new Error(
+          `${describeError(error)} (eviction failed: ${describeError(evictError)})`,
+        );
+      }
+      if (!isCurrent()) return;
+      if (evicted > 0) {
+        try {
+          await cache.put(url, buildResponse());
+          wrote = true;
+        } catch (retryError) {
+          lastError = retryError;
+        }
+      }
+    }
+  }
+  if (wrote) {
+    await onSuccess?.();
+    return;
+  }
+  if (!isCurrent()) return;
+  const estimate = await storageEstimate();
+  if (!isCurrent()) return;
+  await recordStoreError(
+    {
+      at: Date.now(),
+      cache: cacheName,
+      key: errorKey,
+      bytes,
+      message: describeError(lastError),
+      usage: estimate.usage,
+      quota: estimate.quota,
+    },
+    callMetaEpoch,
+  );
 }
 
 const CONTENT_RANGE_RE = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i;
@@ -428,6 +502,7 @@ export function browserOpsSource(
   };
   const writePersistedFold = async <T>(
     url: string,
+    errorKey: string,
     fold: T,
     serialize: (value: T) => ArrayBuffer,
     signal?: AbortSignal,
@@ -442,14 +517,23 @@ export function browserOpsSource(
     } catch {
       return;
     }
-    const writePromise = cache
-      .put(
-        url,
-        new Response(bytes, {
+    const callMetaEpoch = currentStoreMetaEpoch();
+    const writePromise = putWithQuotaRecovery({
+      cache,
+      cacheName: foldName,
+      url,
+      errorKey,
+      bytes: bytes.byteLength,
+      buildResponse: () =>
+        new Response(bytes.slice(0), {
           headers: { "content-type": "application/json" },
         }),
-      )
-      .catch(() => {});
+      isCurrent: () =>
+        callEpoch === opsCacheEpoch &&
+        !signal?.aborted &&
+        callMetaEpoch === currentStoreMetaEpoch(),
+      callMetaEpoch,
+    });
     activeOpsWrites.add(writePromise);
     writePromise.finally(() => activeOpsWrites.delete(writePromise));
     await writePromise;
@@ -644,43 +728,23 @@ export function browserOpsSource(
               if (contentType) cacheHeaders["content-type"] = contentType;
               const etag = response.headers.get("etag");
               if (etag) cacheHeaders.etag = etag;
-              const writePromise = cache
-                .put(
-                  url,
+              const writePromise = putWithQuotaRecovery({
+                cache,
+                cacheName: name,
+                url,
+                errorKey: key,
+                bytes: bytes.byteLength,
+                buildResponse: () =>
                   new Response(bytes.slice(0), {
                     status: 200,
                     headers: cacheHeaders,
                   }),
-                )
-                .catch(async (error) => {
-                  if (
-                    callEpoch !== opsCacheEpoch ||
-                    controller.signal.aborted ||
-                    callMetaEpoch !== currentStoreMetaEpoch()
-                  ) {
-                    return;
-                  }
-                  const estimate = await storageEstimate();
-                  if (
-                    callEpoch !== opsCacheEpoch ||
-                    controller.signal.aborted ||
-                    callMetaEpoch !== currentStoreMetaEpoch()
-                  ) {
-                    return;
-                  }
-                  await recordStoreError(
-                    {
-                      at: Date.now(),
-                      cache: name,
-                      key,
-                      bytes: bytes.byteLength,
-                      message: describeError(error),
-                      usage: estimate.usage,
-                      quota: estimate.quota,
-                    },
-                    callMetaEpoch,
-                  );
-                });
+                isCurrent: () =>
+                  callEpoch === opsCacheEpoch &&
+                  !controller.signal.aborted &&
+                  callMetaEpoch === currentStoreMetaEpoch(),
+                callMetaEpoch,
+              });
               activeOpsWrites.add(writePromise);
               writePromise.finally(() => activeOpsWrites.delete(writePromise));
               await writePromise;
@@ -901,20 +965,29 @@ export function browserOpsSource(
                 foldCache &&
                 bytes.byteLength <= OPS_RANGE_PERSIST_ENTRY_MAX_BYTES
               ) {
+                const callMetaEpoch = currentStoreMetaEpoch();
                 const rangeHeaders: Record<string, string> = {
                   "content-type": "application/octet-stream",
                 };
                 const respEtag = response.headers.get("etag") ?? etag;
                 if (respEtag) rangeHeaders.etag = respEtag;
-                const writePromise = foldCache
-                  .put(
-                    rangeUrl,
+                const writePromise = putWithQuotaRecovery({
+                  cache: foldCache,
+                  cacheName: foldName,
+                  url: rangeUrl,
+                  errorKey: file.key,
+                  bytes: bytes.byteLength,
+                  buildResponse: () =>
                     new Response(bytes.slice(0), {
                       status: 200,
                       headers: rangeHeaders,
                     }),
-                  )
-                  .then(async () => {
+                  isCurrent: () =>
+                    callEpoch === opsCacheEpoch &&
+                    !controller.signal.aborted &&
+                    callMetaEpoch === currentStoreMetaEpoch(),
+                  callMetaEpoch,
+                  onSuccess: async () => {
                     persistedRangeWritesSincePrune += 1;
                     if (persistedRangeWritesSincePrune >= OPS_RANGE_PRUNE_INTERVAL) {
                       persistedRangeWritesSincePrune = 0;
@@ -925,8 +998,8 @@ export function browserOpsSource(
                         controller.signal,
                       );
                     }
-                  })
-                  .catch(() => {});
+                  },
+                });
                 activeOpsWrites.add(writePromise);
                 writePromise.finally(() => activeOpsWrites.delete(writePromise));
                 await writePromise;
@@ -982,7 +1055,13 @@ export function browserOpsSource(
       return readPersistedFold(foldUrl(key), deserializeIngestLifecycleFold, signal);
     },
     writeIngestFold(key, fold, signal) {
-      return writePersistedFold(foldUrl(key), fold, serializeIngestLifecycleFold, signal);
+      return writePersistedFold(
+        foldUrl(key),
+        key,
+        fold,
+        serializeIngestLifecycleFold,
+        signal,
+      );
     },
     readIngestDayFold(dir, mode, expectedSig, signal) {
       return readPersistedFold(
@@ -994,6 +1073,7 @@ export function browserOpsSource(
     writeIngestDayFold(dir, mode, expectedSig, fold, signal) {
       return writePersistedFold(
         dayFoldUrl(dir, mode),
+        `${dir}:${mode}`,
         fold,
         (value) => serializeIngestDayFold(expectedSig, value),
         signal,
@@ -1009,6 +1089,7 @@ export function browserOpsSource(
     writeFosDeletionsFold(key, fold, signal, etag) {
       return writePersistedFold(
         fosDeletionsFoldUrl(key, etag),
+        key,
         fold,
         serializeFosDeletionsFold,
         signal,

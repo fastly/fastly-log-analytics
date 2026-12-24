@@ -7,9 +7,11 @@ import {
   clearOpsCaches,
   OPS_FOLD_CACHE_PREFIX,
   opsCacheName,
+  opsFoldCacheName,
   syncOpsCacheForSession,
 } from "./sources";
-import { readStoreError } from "../dashboard/file-store";
+import { CACHE_NAME, browserSource, clearRequestLogCaches } from "../dashboard/sources";
+import { readStoreError, STORE_META_CACHE } from "../dashboard/file-store";
 import { createIngestLifecycleFold } from "./ingest-lifecycle";
 
 function installMemoryCaches() {
@@ -756,5 +758,339 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(otherWarm.cached).toBe(true);
     expect(networkCalls).toBe(4);
     await freshSources.clearOpsCaches();
+  });
+});
+
+describe("browserOpsSource quota recovery", () => {
+  const MiB = 1024 * 1024;
+
+  function installQuotaCaches(
+    putFailure?: (name: string, attempt: number, url: string) => unknown | null,
+  ) {
+    const buckets = new Map<string, Map<string, Response>>();
+    const openedCaches: string[] = [];
+    const putAttempts = new Map<string, number>();
+    const retryBytes = new Map<string, number>();
+    vi.stubGlobal("caches", {
+      async open(name: string) {
+        openedCaches.push(name);
+        let store = buckets.get(name);
+        if (!store) {
+          store = new Map();
+          buckets.set(name, store);
+        }
+        return {
+          async match(req: RequestInfo | URL) {
+            return store!.get(String(req))?.clone();
+          },
+          async put(req: RequestInfo | URL, res: Response) {
+            const url = String(req);
+            const attempt = (putAttempts.get(name) ?? 0) + 1;
+            putAttempts.set(name, attempt);
+            const failure = putFailure?.(name, attempt, url);
+            if (failure) throw failure;
+            const buf = await res.clone().arrayBuffer();
+            retryBytes.set(name, buf.byteLength);
+            store!.set(url, res.clone());
+          },
+          async delete(req: RequestInfo | URL) {
+            return store!.delete(String(req));
+          },
+          async keys() {
+            return [...store!.keys()].map((u) => new Request(u));
+          },
+        };
+      },
+      async keys() {
+        return [...buckets.keys()];
+      },
+      async delete(name: string) {
+        return buckets.delete(name);
+      },
+    });
+    return { buckets, openedCaches, putAttempts, retryBytes };
+  }
+
+  async function seedParquetCache(
+    buckets: Map<string, Map<string, Response>>,
+    entries: Array<{ key: string; at: number; bytes: number }>,
+  ) {
+    const parquetBucket = new Map<string, Response>();
+    const index: Record<string, [number, number]> = {};
+    for (const item of entries) {
+      parquetBucket.set(
+        `http://localhost/fos/${item.key}`,
+        new Response(new Uint8Array([1]), {
+          status: 200,
+          headers: { "content-length": String(item.bytes) },
+        }),
+      );
+      index[item.key] = [item.at, item.bytes];
+    }
+    buckets.set(CACHE_NAME, parquetBucket);
+    const metaBucket = buckets.get(STORE_META_CACHE) ?? new Map<string, Response>();
+    metaBucket.set(
+      "/__fla_store_index?v=1",
+      new Response(JSON.stringify(index), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    buckets.set(STORE_META_CACHE, metaBucket);
+  }
+
+  beforeEach(async () => {
+    await clearOpsCaches();
+    await clearRequestLogCaches();
+  });
+
+  afterEach(async () => {
+    await clearOpsCaches();
+    await clearRequestLogCaches();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("evicts oldest unpinned fla-parquet-v1 entries while sparing pinned keys and retries fetchFile put once", async () => {
+    const opsName = opsCacheName("alice", "admin");
+    const { buckets, putAttempts, retryBytes } = installQuotaCaches((name, attempt) =>
+      name === opsName && attempt === 1
+        ? new DOMException("Quota exceeded", "QuotaExceededError")
+        : null,
+    );
+    vi.stubGlobal("navigator", {
+      storage: { estimate: vi.fn(async () => ({ usage: 0, quota: 100 * MiB })) },
+    });
+    await syncOpsCacheForSession({ userId: "alice", role: "admin" });
+
+    const pinnedKey = "processed/request/year=2026/month=11/day=24/pinned.parquet";
+    const oldKey = "processed/request/year=2026/month=11/day=20/old.parquet";
+    const midKey = "processed/request/year=2026/month=11/day=21/mid.parquet";
+    const newerKey = "processed/request/year=2026/month=11/day=22/newer.parquet";
+    await seedParquetCache(buckets, [
+      { key: pinnedKey, at: 500, bytes: 2 * MiB },
+      { key: oldKey, at: 1000, bytes: 3 * MiB },
+      { key: midKey, at: 2000, bytes: 2 * MiB },
+      { key: newerKey, at: 3000, bytes: 2 * MiB },
+    ]);
+
+    const dash = browserSource("http://localhost");
+    await dash.pruneCache!(
+      {
+        complete: false,
+        files: [{ key: pinnedKey, start: "", end: "", size: 2 * MiB, rows: 1 }],
+      },
+      0,
+      1,
+    );
+
+    const payload = new Uint8Array([1, 2, 3, 4, 5]);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(payload, { status: 200 })));
+    const key = "processed/ops/ingest_files/quota-recover.parquet";
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const res = await src.fetchFile(key);
+
+    expect(new Uint8Array(res.bytes)).toEqual(payload);
+    expect(putAttempts.get(opsName)).toBe(2);
+    expect(retryBytes.get(opsName)).toBe(payload.byteLength);
+    expect(await readStoreError()).toBeNull();
+    const remaining = [...(buckets.get(CACHE_NAME)?.keys() ?? [])];
+    expect(remaining).toContain(`http://localhost/fos/${pinnedKey}`);
+    expect(remaining).toContain(`http://localhost/fos/${newerKey}`);
+    expect(remaining).not.toContain(`http://localhost/fos/${oldKey}`);
+    expect(remaining).not.toContain(`http://localhost/fos/${midKey}`);
+    expect(await src.cachedKeys()).toEqual([key]);
+  });
+
+  it("evicts unpinned fla-parquet-v1 entries and retries fetchRange foldCache.put once", async () => {
+    const foldName = opsFoldCacheName("alice", "admin");
+    const { buckets, putAttempts, retryBytes } = installQuotaCaches((name, attempt) =>
+      name === foldName && attempt === 1
+        ? new DOMException("Quota exceeded", "QuotaExceededError")
+        : null,
+    );
+    vi.stubGlobal("navigator", {
+      storage: { estimate: vi.fn(async () => ({ usage: null, quota: null })) },
+    });
+    await syncOpsCacheForSession({ userId: "alice", role: "admin" });
+
+    const oldKey = "processed/request/year=2026/month=11/day=20/range-old.parquet";
+    await seedParquetCache(buckets, [{ key: oldKey, at: 1000, bytes: 4 * MiB }]);
+
+    const payload = new Uint8Array([10, 11, 12, 13, 14, 15]);
+    const file = {
+      key: "processed/ops/fos_usage/quota-range.parquet",
+      start: "2026-11-24T00:00:00Z",
+      end: "2026-11-24T01:00:00Z",
+      size: payload.byteLength,
+      rows: 1,
+      etag: "etag-1",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(payload.slice(1, 5), {
+          status: 206,
+          headers: { "content-range": `bytes 1-4/${payload.byteLength}`, etag: "etag-1" },
+        }),
+      ),
+    );
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const part = await src.fetchRange!(file, 1, 5);
+
+    expect(new Uint8Array(part.bytes)).toEqual(new Uint8Array([11, 12, 13, 14]));
+    expect(putAttempts.get(foldName)).toBe(2);
+    expect(retryBytes.get(foldName)).toBe(4);
+    expect(buckets.get(CACHE_NAME)?.size ?? 0).toBe(0);
+    expect(buckets.get(foldName)?.size ?? 0).toBe(1);
+    expect(await readStoreError()).toBeNull();
+  });
+
+  it("evicts unpinned fla-parquet-v1 entries and retries writePersistedFold once without a live browserSource", async () => {
+    vi.resetModules();
+    const freshOps = await import("./sources");
+    const freshStore = await import("../dashboard/file-store");
+    const foldName = freshOps.opsFoldCacheName("alice", "admin");
+    const { buckets, putAttempts, retryBytes } = installQuotaCaches((name, attempt) =>
+      name === foldName && attempt === 1
+        ? new DOMException("Quota exceeded", "QuotaExceededError")
+        : null,
+    );
+    vi.stubGlobal("navigator", {
+      storage: { estimate: vi.fn(async () => ({ usage: 0, quota: 100 * MiB })) },
+    });
+    await freshOps.clearOpsCaches();
+    await freshOps.syncOpsCacheForSession({ userId: "alice", role: "admin" });
+
+    const oldKey = "processed/request/year=2026/month=11/day=20/worker-old.parquet";
+    await seedParquetCache(buckets, [{ key: oldKey, at: 1000, bytes: 4 * MiB }]);
+
+    const src = freshOps.browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const key = "processed/ops/ingest_files/quota-fold.parquet";
+    const fold = createIngestLifecycleFold();
+    fold.rowCount = 3;
+    fold.minTs = 1000;
+    fold.maxTs = 3000;
+    await src.writeIngestFold!(key, fold);
+
+    expect(putAttempts.get(foldName)).toBe(2);
+    expect(retryBytes.get(foldName)).toBeGreaterThan(0);
+    expect(buckets.get(CACHE_NAME)?.size ?? 0).toBe(0);
+    expect((await src.readIngestFold!(key))?.rowCount).toBe(3);
+    expect(await freshStore.readStoreError()).toBeNull();
+    await freshOps.clearOpsCaches();
+  });
+
+  it("stops after one retry and records the error when retry still throws QuotaExceededError", async () => {
+    const foldName = opsFoldCacheName("alice", "admin");
+    const { buckets, putAttempts } = installQuotaCaches((name) =>
+      name === foldName
+        ? new DOMException("Quota exceeded", "QuotaExceededError")
+        : null,
+    );
+    vi.stubGlobal("navigator", {
+      storage: { estimate: vi.fn(async () => ({ usage: 9 * MiB, quota: 10 * MiB })) },
+    });
+    await syncOpsCacheForSession({ userId: "alice", role: "admin" });
+    await seedParquetCache(buckets, [
+      { key: "processed/request/year=2026/month=11/day=20/evict-me.parquet", at: 1000, bytes: 1024 },
+    ]);
+
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const key = "processed/ops/ingest_files/retry-fail.parquet";
+    await src.writeIngestFold!(key, createIngestLifecycleFold());
+
+    expect(putAttempts.get(foldName)).toBe(2);
+    expect(buckets.get(CACHE_NAME)?.size ?? 0).toBe(0);
+    expect(await readStoreError()).toMatchObject({
+      cache: foldName,
+      key,
+      message: expect.stringContaining("QuotaExceededError"),
+      usage: 9 * MiB,
+      quota: 10 * MiB,
+    });
+  });
+
+  it("records non-quota errors on writePersistedFold and fetchRange without evicting or retrying", async () => {
+    const foldName = opsFoldCacheName("alice", "admin");
+    const { buckets, putAttempts } = installQuotaCaches((name) =>
+      name === foldName ? new TypeError("disk io failed") : null,
+    );
+    await syncOpsCacheForSession({ userId: "alice", role: "admin" });
+    await seedParquetCache(buckets, [
+      { key: "processed/request/year=2026/month=11/day=20/keep-me.parquet", at: 1000, bytes: 1024 },
+    ]);
+
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    const foldKey = "processed/ops/ingest_files/non-quota-fold.parquet";
+    await src.writeIngestFold!(foldKey, createIngestLifecycleFold());
+
+    expect(putAttempts.get(foldName)).toBe(1);
+    expect(buckets.get(CACHE_NAME)?.size).toBe(1);
+    expect(await readStoreError()).toMatchObject({
+      cache: foldName,
+      key: foldKey,
+      message: expect.stringContaining("disk io failed"),
+    });
+
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(payload.slice(0, 2), {
+          status: 206,
+          headers: { "content-range": "bytes 0-1/4", etag: "etag-1" },
+        }),
+      ),
+    );
+    const rangeKey = "processed/ops/fos_usage/non-quota-range.parquet";
+    await src.fetchRange!(
+      { key: rangeKey, start: "", end: "", size: 4, rows: 1, etag: "etag-1" },
+      0,
+      2,
+    );
+    expect(putAttempts.get(foldName)).toBe(2);
+    expect(buckets.get(CACHE_NAME)?.size).toBe(1);
+    expect(await readStoreError()).toMatchObject({
+      cache: foldName,
+      key: rangeKey,
+      message: expect.stringContaining("disk io failed"),
+    });
+  });
+
+  it("does not estimate storage or open fla-parquet-v1 when cache writes succeed", async () => {
+    const { openedCaches } = installQuotaCaches();
+    const estimateSpy = vi.fn(async () => ({ usage: 0, quota: 100 * MiB }));
+    vi.stubGlobal("navigator", { storage: { estimate: estimateSpy } });
+    await syncOpsCacheForSession({ userId: "alice", role: "admin" });
+
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (new Headers(init?.headers).get("range")) {
+          return new Response(payload.slice(0, 2), {
+            status: 206,
+            headers: { "content-range": "bytes 0-1/4", etag: "e1" },
+          });
+        }
+        return new Response(payload, { status: 200 });
+      }),
+    );
+
+    const src = browserOpsSource("http://localhost", { user: "alice", role: "admin" });
+    await src.fetchFile("processed/ops/ingest_files/ok.parquet");
+    await src.fetchRange!(
+      { key: "processed/ops/fos_usage/ok-range.parquet", start: "", end: "", size: 4, rows: 1, etag: "e1" },
+      0,
+      2,
+    );
+    await src.writeIngestFold!(
+      "processed/ops/ingest_files/ok-fold.parquet",
+      createIngestLifecycleFold(),
+    );
+
+    expect(estimateSpy).not.toHaveBeenCalled();
+    expect(openedCaches).not.toContain(CACHE_NAME);
+    expect(await readStoreError()).toBeNull();
   });
 });

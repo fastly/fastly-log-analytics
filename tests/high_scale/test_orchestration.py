@@ -2205,8 +2205,9 @@ def test_the_rum_client_id_is_redacted_in_masked_rum_views_including_nullable_co
 @pytest.mark.security_regression
 def test_a_raw_view_is_a_plain_projection_without_redaction() -> None:
     view = _view_stmt(_provision(), "svc-a", False, "request_facts")
-    assert "SELECT * FROM `fla_db`.`request_facts`" in view
-    assert "SELECT * REPLACE (" not in view and "[redacted]" not in view
+    projection = ", ".join(f"`{name}`" for name, _ in _SCHEMAS["request_facts"])
+    assert f"SELECT {projection} FROM `fla_db`.`request_facts`" in view
+    assert "SELECT *" not in view and "[redacted]" not in view and "mapApply(" not in view
 
 
 @pytest.mark.security_regression
@@ -2533,9 +2534,12 @@ def _ddl_columns() -> dict[str, set[str]]:
                     current += char
             columns.append(current.strip())
             found[match.group(1)] = {
-                c.split()[0]
+                name
                 for c in columns
-                if c and c.split()[0].upper() not in {"INDEX", "PROJECTION", "CONSTRAINT"} and " MATERIALIZED " not in c
+                if c
+                and (name := c.split()[0].strip("`")).upper() not in {"INDEX", "PROJECTION", "CONSTRAINT"}
+                and " MATERIALIZED " not in c
+                and not (match.group(1) == "request_facts" and name.lower().startswith("_cf_"))
             }
     return found
 

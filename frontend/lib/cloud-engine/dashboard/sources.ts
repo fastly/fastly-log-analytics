@@ -101,11 +101,75 @@ export function dashboardCacheIdentity(): string | null {
 type ActiveSourceClosure = {
   clearMemoryCache: () => void;
   drainStoreQueue: () => Promise<void>;
+  pinnedKeys: () => ReadonlySet<string>;
+  evictFromMemory: (key: string) => void;
+  makeRoom: StoreIndex["makeRoom"];
 };
 
 const activeSources = new Set<WeakRef<ActiveSourceClosure>>();
 const sourceKeepAlive = new WeakMap<object, ActiveSourceClosure>();
 const pendingSourceClosures = new Set<ActiveSourceClosure>();
+const EXTERNAL_STORE_EVICT_MIN_BYTES = 4 * 1024 * 1024;
+let externalRoomQueue: Promise<unknown> = Promise.resolve();
+
+export function makeRoomForExternalStore(
+  bytes: number,
+): Promise<{
+  ok: boolean;
+  evicted: number;
+  usage: number | null;
+  quota: number | null;
+}> {
+  const callMetaEpoch = currentStoreMetaEpoch();
+  const targetBytes = Math.max(bytes, EXTERNAL_STORE_EVICT_MIN_BYTES);
+  const run = async () => {
+    if (callMetaEpoch !== currentStoreMetaEpoch()) {
+      return { ok: false, evicted: 0, usage: null, quota: null };
+    }
+    const live: ActiveSourceClosure[] = [];
+    const extraPinned = new Set<string>();
+    for (const ref of activeSources) {
+      const instance = ref.deref();
+      if (!instance) {
+        activeSources.delete(ref);
+        continue;
+      }
+      live.push(instance);
+      for (const key of instance.pinnedKeys()) extraPinned.add(key);
+    }
+    const openFileCache = () =>
+      callMetaEpoch === currentStoreMetaEpoch()
+        ? openCache(CACHE_NAME)
+        : Promise.resolve(null);
+    const notifyEvict = (key: string) => {
+      for (const instance of live) instance.evictFromMemory(key);
+    };
+    if (live.length > 0) {
+      return live[0].makeRoom(openFileCache, targetBytes, notifyEvict, {
+        force: true,
+        extraPinned,
+      });
+    }
+    const tempIndex = new StoreIndex();
+    try {
+      const result = await tempIndex.makeRoom(
+        openFileCache,
+        targetBytes,
+        () => {},
+        { force: true },
+      );
+      if (result.evicted > 0 && callMetaEpoch === currentStoreMetaEpoch()) {
+        await tempIndex.flush();
+      }
+      return result;
+    } finally {
+      tempIndex.reset();
+    }
+  };
+  const pending = externalRoomQueue.then(run, run);
+  externalRoomQueue = pending;
+  return pending;
+}
 
 // A listed object that answered 404 is remembered for this realm so later reads and pages
 // re-plan around it without another request. Keys are content-named, so one that reappears
@@ -815,6 +879,13 @@ export function browserSource(
         ...[...filteredCaches.values()].map((c) => c.drain()),
       ]);
     },
+    pinnedKeys: () => storeIndex.pinnedKeys(),
+    evictFromMemory: (key) => {
+      forgetFile(key);
+      forgetStoreIndex(key);
+    },
+    makeRoom: (open, bytes, onEvict, opts) =>
+      storeIndex.makeRoom(open, bytes, onEvict, opts),
   };
   activeSources.add(new WeakRef(closureHandle));
   function syncClosurePin(): void {

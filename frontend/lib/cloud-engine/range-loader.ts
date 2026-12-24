@@ -1180,7 +1180,7 @@ export async function ensureCloudRange(
         return inRangeSlot(
           downloads.signal,
           () => fileSource.fetchFile(file.key, downloads.signal, {
-            identity: file.scopedKey,
+            identity: file.wholeKey,
             expectedEtag: file.etag,
             ...(lane === "large" ? { priority: "low" as const } : {}),
           }),

@@ -4,7 +4,7 @@ import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { fetchManifest, type Manifest, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
-import { projectedReader } from "./dashboard/projected-read";
+import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
 import type { queryRollup } from "./dashboard/rollup-query";
 import { mapLimit } from "./dashboard/sources";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
@@ -991,8 +991,8 @@ async function summarizeRawRum(
   const rows = new RumRows(out, fromMs, toMs);
   const project = source.fetchRange
     ? {
-        errors: projectedReader(source, RUM_ERROR_COLUMNS, signal, { fromMs, toMs }),
-        vitals: projectedReader(source, RUM_VITALS_COLUMNS, signal, { fromMs, toMs }),
+        errors: projectedReader(source, RUM_ERROR_COLUMNS, signal, { fromMs, toMs }, "rum"),
+        vitals: projectedReader(source, RUM_VITALS_COLUMNS, signal, { fromMs, toMs }, "rum"),
       }
     : null;
   await mapLimit([...files], RESIDUAL_READ_CONCURRENCY, async (file) => {
@@ -1003,7 +1003,10 @@ async function summarizeRawRum(
       if (projected.empty) return;
       bytes = (await projected.read()).bytes;
     } else {
-      bytes = (await fetchLanes.run(rawLaneForBytes(file.size), () => source.fetchFile(file.key, signal), signal)).bytes;
+      bytes = (await fetchLanes.run(rawLaneForBytes(file.size), () => source.fetchFile(file.key, signal, {
+        identity: wholeFileIdentity(source.cacheScope, file, "rum"),
+        expectedEtag: file.etag,
+      }), signal)).bytes;
     }
     signal?.throwIfAborted();
     await (table === "errors" ? rows.addErrors(bytes) : rows.addVitals(bytes));

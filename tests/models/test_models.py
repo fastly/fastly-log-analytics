@@ -571,6 +571,9 @@ _ROWS: dict[str, list[tuple]] = {
     "stale_browser_version": [("Chrome/90", 300, 12, 6.5)],
     "orphaned_deep_crawl": [("1.2.3.4", 600, 20, 10, 30.0, 12.5)],
     "residential_fingerprint_dispersion": [("t13d1516h2_8daaf6152771", 40, 12, 900, 3, 4.5)],
+    "vary_fragmentation": [("/page", "Cookie", 100, 10, 80), ("/home", "*", 50, 0, 0)],
+    "ddos_detection_events": [("2026-09-14T12:00:00Z", 120, 500)],
+    "fastly_error_spike": [("503_origin", 40, 2), ("500_vcl", 25, 0)],
 }
 _ENVELOPE: dict[str, Any] = {
     "window_start": "2026-09-14T00:00:00Z",

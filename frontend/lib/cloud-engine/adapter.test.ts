@@ -4437,7 +4437,7 @@ describe("adapter.ts domain route dispatching", () => {
     );
     expect(availRes).not.toBeNull();
     const availJson = await availRes!.json();
-    expect(availJson.insights).toHaveLength(51);
+    expect(availJson.insights).toHaveLength(54);
 
     const insightsRes = await handleCloudAnalyticalRequest(
       new Request("http://localhost/api/insights", {

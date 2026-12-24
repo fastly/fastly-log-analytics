@@ -363,7 +363,8 @@ export function wholeFileIdentity(
   file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
   dataset = "request",
 ): string {
-  return JSON.stringify([cacheScope ?? "", dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? ""]);
+  const scope = (cacheScope ?? "").replace(/:$/, "");
+  return JSON.stringify([scope, dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? ""]);
 }
 
 /**
@@ -415,6 +416,7 @@ export function projectedReader(
   columns: readonly string[],
   signal?: AbortSignal,
   window?: ProjectionWindow,
+  dataset = "request",
 ): (file: ManifestFile) => Promise<ProjectedRead> {
   const fetchFrom = source.fetchRange;
   if (!fetchFrom) throw new Error("Projected Cloud reads need a range-capable file source");
@@ -575,7 +577,7 @@ export function projectedReader(
     const keyOf = (footer: ParquetFooter, rowGroups: number[]) =>
       projectionKey(rowGroups.length < footer.metadata.row_groups.length ? rowGroups : undefined);
     const fetchFile = source.fetchFile;
-    const wholeId = wholeFileIdentity(source.cacheScope, file);
+    const wholeId = wholeFileIdentity(source.cacheScope, file, dataset);
     if (fetchFile && (
       (readsWholeFirst(file) && !(file.size > wholeReadLimits.anyUpToBytes && isPartialDayCompactWindow(file, window)))
       || prefersWholeForWideProjection(file, effectiveColumnCount, window)

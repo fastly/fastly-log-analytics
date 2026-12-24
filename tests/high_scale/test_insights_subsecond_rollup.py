@@ -1028,7 +1028,7 @@ def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch
     )
     res = hs_security.security_aggregates(
         svc,
-        SimpleNamespace(filters={}, bucket_seconds=3600),
+        SimpleNamespace(filters={"country": {"mode": "include", "values": ["US"]}}, bucket_seconds=3600),
         start.isoformat(),
         end.isoformat(),
         sections={"fingerprint_coverage", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist"},
