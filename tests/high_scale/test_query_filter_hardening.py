@@ -1045,10 +1045,29 @@ def test_admin_console_cf_fence_and_boolean_alias_col_list_parity() -> None:
                 tables=None,
             )
             assert len(captured_queries) == 1
-            assert "`_cf_" not in captured_queries[0], (
-                f"Leaked _cf_ rewrite in Admin SQL Console: {captured_queries[0]}"
-            )
-            assert "custom_fields['pop']" in captured_queries[0]
+            emitted_admin = captured_queries[0]
+            assert "custom_fields['pop']" in emitted_admin
+            if "SELECT * FROM logs" in admin_sql:
+                assert "WITH __fla_req_facts AS (" in emitted_admin
+                assert "q.`_cf_pop`" not in emitted_admin and "sub.`_cf_pop`" not in emitted_admin
+            else:
+                assert "if(`_cf_pop` != '', `_cf_pop`, custom_fields['pop'])" in emitted_admin
+                assert "if(`_cf_status` != '', `_cf_status`, custom_fields['status'])" in emitted_admin
+
+        from backend.high_scale.postgres_control import console_access
+
+        captured_queries.clear()
+        hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(sql="SELECT url, pop, status FROM logs WHERE status = 200", max_rows=10),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=True,
+            tables=console_access.console_tables("svc_alpha", masked=True),
+        )
+        assert len(captured_queries) == 1
+        assert "_cf_" not in captured_queries[0]
+        assert "custom_fields['pop']" in captured_queries[0]
     finally:
         ch_client.close()
 
@@ -1212,12 +1231,12 @@ def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
             (
                 "SELECT url FROM logs WHERE edge IS TRUE AND is_bot IS NOT TRUE AND waf IS FALSE AND is_ipv6 IS NOT FALSE AND true = edge AND 200 = status AND 500 > status",
                 (
-                    "lower(custom_fields['edge']) IN ('true', '1')",
-                    "lower(custom_fields['is_bot']) NOT IN ('true', '1')",
-                    "lower(custom_fields['waf']) IN ('false', '0')",
-                    "lower(custom_fields['is_ipv6']) NOT IN ('false', '0')",
-                    "'200' = custom_fields['status']",
-                    "500 > toFloat64OrZero(custom_fields['status'])",
+                    "lower(if(`_cf_edge` != '', `_cf_edge`, custom_fields['edge'])) IN ('true', '1')",
+                    "lower(if(`_cf_is_bot` != '', `_cf_is_bot`, custom_fields['is_bot'])) NOT IN ('true', '1')",
+                    "lower(if(`_cf_waf` != '', `_cf_waf`, custom_fields['waf'])) IN ('false', '0')",
+                    "lower(if(`_cf_is_ipv6` != '', `_cf_is_ipv6`, custom_fields['is_ipv6'])) NOT IN ('false', '0')",
+                    "'200' = if(`_cf_status` != '', `_cf_status`, custom_fields['status'])",
+                    "500 > toFloat64OrZero(if(`_cf_status` != '', `_cf_status`, custom_fields['status']))",
                 ),
                 (),
             ),
@@ -1238,6 +1257,19 @@ def test_console_col_lists_unsafe_fn_guard_and_derived_parity() -> None:
                 assert exp in emitted, f"Missing {exp!r} in emitted SQL for {sql!r}:\n{emitted}"
             for forb in forbidden_subs:
                 assert forb not in emitted, f"Unexpected {forb!r} in emitted SQL for {sql!r}:\n{emitted}"
+        captured_queries.clear()
+        hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(sql=coercion_cases[-1][0], max_rows=10),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=True,
+            tables=console_access.console_tables("svc_alpha", masked=True),
+        )
+        assert len(captured_queries) == 1
+        assert "_cf_" not in captured_queries[0]
+        assert "lower(custom_fields['edge']) IN ('true', '1')" in captured_queries[0]
+        assert "500 > toFloat64OrZero(custom_fields['status'])" in captured_queries[0]
     finally:
         ch_client.close()
 
@@ -1763,7 +1795,8 @@ def test_allowlist_collist_between_and_hyphenated_pii() -> None:
                 tables=None,
             )
             assert len(captured_queries) == 1
-            assert forbidden_frag not in captured_queries[0], f"Unexpected {forbidden_frag!r} in {captured_queries[0]}"
+            inner_sql = captured_queries[0].split("SELECT * FROM (\n", 1)[1]
+            assert forbidden_frag not in inner_sql, f"Unexpected {forbidden_frag!r} in {inner_sql}"
     finally:
         ch_client.close()
 
@@ -6090,5 +6123,465 @@ def test_order_by_timestamp_desc_in_reverse_order_chdb_parity(tmp_path) -> None:
             ]
             assert len(actual) == 2000
             assert actual == expected
+    finally:
+        db.close()
+
+
+def test_admin_query_promoted_cf_merge_and_fallback_in_clickhouse(tmp_path) -> None:
+    from chdb import session as chdb
+
+    from backend.high_scale.postgres_control import console_access
+
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), url String, client_ip String, "
+            "custom_fields Map(String, String), cmcd Map(String, String), "
+            "`_cf_status` LowCardinality(String) DEFAULT '', `_cf_method` LowCardinality(String) DEFAULT '', "
+            "`_cf_pop` LowCardinality(String) DEFAULT '', `_cf_cache` LowCardinality(String) DEFAULT '', "
+            "`_cf_ts_ms` String DEFAULT '', `_cf_oip` LowCardinality(String) DEFAULT '', "
+            "`_cf_cid` LowCardinality(String) DEFAULT '', "
+            "batch_id UUID, publication_state String) ENGINE=MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, batch_id UUID, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            "('svc','request','00000000-0000-0000-0000-000000000001','visible')"
+        )
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            "('svc','2026-11-19 00:00:00.000','/new','198.51.100.10',map('lt_run','r1','lt_req','q1'),map(),"
+            "'200','GET','DEN','HIT','1795046400250','203.0.113.9','SECRET_CID_1',"
+            "'00000000-0000-0000-0000-000000000001','visible'),"
+            "('svc','2026-11-19 00:00:01.000','/legacy','198.51.100.11',"
+            "map('lt_run','r1','lt_req','q2','status','404','method','POST','pop','SJC','cache','MISS'),map(),"
+            "'','','','','','','',"
+            "'00000000-0000-0000-0000-000000000001','visible'),"
+            "('svc','2026-11-19 00:00:02.000','/mixed','198.51.100.12',"
+            "map('lt_run','r1','lt_req','q3','pop','LAX'),map(),"
+            "'201','PUT','','PASS','','','',"
+            "'00000000-0000-0000-0000-000000000001','visible'),"
+            "('svc','2026-11-19 00:00:03.000','/empty','198.51.100.13',map('lt_run','r1','lt_req','q4'),map(),"
+            "'','','','','','','',"
+            "'00000000-0000-0000-0000-000000000001','visible')"
+        )
+        promoted_cols = [
+            ("_cf_status", "status"),
+            ("_cf_method", "method"),
+            ("_cf_pop", "pop"),
+            ("_cf_cache", "cache"),
+            ("_cf_ts_ms", "ts_ms"),
+            ("_cf_oip", "oip"),
+            ("_cf_cid", "cid"),
+        ]
+        view_cols = [
+            ("service_id", "String"),
+            ("event_timestamp", "DateTime64(3, 'UTC')"),
+            ("url", "String"),
+            ("client_ip", "String"),
+            ("custom_fields", "Map(String, String)"),
+            ("cmcd", "Map(String, String)"),
+        ]
+        db.query(
+            "CREATE VIEW fla_cv_masked AS "
+            + console_access._view_select(
+                "default", "request_facts", view_cols, "svc", masked=True, promoted_cf_cols=promoted_cols
+            )
+        )
+
+        class _PromotedChdbClient:
+            _table_filters_verified = True
+
+            def __init__(self, ready: frozenset[str]) -> None:
+                self._ready = ready
+                self.queries: list[str] = []
+
+            def _ready_materialized_cf_keys(self) -> frozenset[str]:
+                return self._ready
+
+            def execute(self, query, params=None, settings=None, rewrite_cf=True):
+                self.queries.append(query)
+                scope = (settings or {}).get("additional_table_filters")
+                run_sql = f"{query} SETTINGS additional_table_filters = {scope}" if scope else query
+                raw = str(db.query(run_sql, "JSONEachRow"))
+                return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        all_ready = frozenset({"status", "method", "pop", "cache", "ts_ms", "oip", "cid"})
+        client = _PromotedChdbClient(all_ready)
+        svc = SimpleNamespace(service_id="svc", client=client)
+
+        direct = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql=(
+                    "SELECT url, custom_fields['status'], custom_fields['method'], "
+                    "custom_fields['pop'], custom_fields['cache'], custom_fields['lt_run'] "
+                    "FROM logs ORDER BY url"
+                ),
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert direct["columns"] == ["url", "status", "method", "pop", "cache", "lt_run"]
+        assert direct["data"] == [
+            {"url": "/empty", "status": "", "method": "", "pop": "", "cache": "", "lt_run": "r1"},
+            {"url": "/legacy", "status": "404", "method": "POST", "pop": "SJC", "cache": "MISS", "lt_run": "r1"},
+            {"url": "/mixed", "status": "201", "method": "PUT", "pop": "LAX", "cache": "PASS", "lt_run": "r1"},
+            {"url": "/new", "status": "200", "method": "GET", "pop": "DEN", "cache": "HIT", "lt_run": "r1"},
+        ]
+        assert "mapUpdate(" not in client.queries[-1]
+
+        reconcile = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql=(
+                    "SELECT custom_fields['lt_run'] AS lt_run, count() AS lt_n, "
+                    "min(custom_fields['status']) AS lt_smin, max(custom_fields['status']) AS lt_smax, "
+                    "min(custom_fields['pop']) AS lt_pop FROM logs "
+                    "WHERE custom_fields['lt_run'] = 'r1' AND custom_fields['status'] != '' "
+                    "AND timestamp >= '2026-11-19T00:00:00Z' GROUP BY lt_run"
+                ),
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert reconcile["data"] == [{"lt_run": "r1", "lt_n": 3, "lt_smin": "200", "lt_smax": "404", "lt_pop": "DEN"}]
+
+        has_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT url, mapContains(custom_fields, 'status') AS has_st FROM logs ORDER BY url",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert has_res["data"] == [
+            {"url": "/empty", "has_st": 0},
+            {"url": "/legacy", "has_st": 1},
+            {"url": "/mixed", "has_st": 1},
+            {"url": "/new", "has_st": 1},
+        ]
+
+        has_keys_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT url, has(mapKeys(custom_fields), 'pop') AS has_pop FROM logs ORDER BY url",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert has_keys_res["data"] == [
+            {"url": "/empty", "has_pop": 0},
+            {"url": "/legacy", "has_pop": 1},
+            {"url": "/mixed", "has_pop": 1},
+            {"url": "/new", "has_pop": 1},
+        ]
+
+        ae_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT url, arrayElement(custom_fields, 'status') AS st FROM logs WHERE url IN ('/new', '/legacy') ORDER BY url",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert ae_res["data"] == [{"url": "/legacy", "st": "404"}, {"url": "/new", "st": "200"}]
+
+        ts_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT url, timestamp FROM logs WHERE url = '/new'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert ts_res["data"] == [{"url": "/new", "timestamp": "2026-11-19 00:00:00.250"}]
+
+        raw_cf = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT url, custom_fields FROM logs WHERE url IN ('/new', '/legacy') ORDER BY url", max_rows=10
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert raw_cf["data"][0]["custom_fields"]["status"] == "404"
+        assert raw_cf["data"][0]["custom_fields"]["pop"] == "SJC"
+        assert raw_cf["data"][1]["custom_fields"]["status"] == "200"
+        assert raw_cf["data"][1]["custom_fields"]["pop"] == "DEN"
+        assert raw_cf["data"][1]["custom_fields"]["lt_run"] == "r1"
+
+        star_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(sql="SELECT * FROM logs LIMIT 10", max_rows=10),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        by_url = {row["url"]: row for row in star_res["data"]}
+        assert by_url["/new"]["status"] == 200
+        assert by_url["/new"]["pop"] == "DEN"
+        assert by_url["/new"]["custom_fields"]["method"] == "GET"
+        assert by_url["/legacy"]["status"] == 404
+        assert all(not k.startswith("_cf_") for row in star_res["data"] for k in row)
+
+        nested_star = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(sql="SELECT * FROM (SELECT * FROM logs) LIMIT 10", max_rows=10),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert all(not k.startswith("_cf_") for k in nested_star["columns"])
+        assert all(not k.startswith("_cf_") for row in nested_star["data"] for k in row)
+
+        aliased = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT r.url, r.custom_fields['status'] AS st FROM logs AS r WHERE r.custom_fields['pop'] = 'DEN'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert aliased["data"] == [{"url": "/new", "st": "200"}]
+
+        cte_cf = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="WITH q AS (SELECT url, custom_fields FROM logs) SELECT q.url, q.custom_fields['status'] AS st FROM q WHERE q.custom_fields['pop'] = 'DEN'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert cte_cf["data"] == [{"url": "/new", "st": "200"}]
+
+        cte_star = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="WITH q AS (SELECT * FROM logs) SELECT q.url, q.pop FROM q WHERE q.status = 200 ORDER BY q.url",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert cte_star["data"] == [{"url": "/new", "pop": "DEN"}]
+
+        masked_admin = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT custom_fields['oip'], custom_fields['cid'], custom_fields['status'] FROM logs WHERE url = '/new'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=True,
+            tables=None,
+        )
+        assert masked_admin["columns"] == ["oip", "cid", "status"]
+        assert masked_admin["data"] == [{"oip": "[redacted]", "cid": "[redacted]", "status": "200"}]
+
+        lit_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT 'custom_fields[''status'']' AS lit FROM logs WHERE url = '/new'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert lit_res["data"] == [{"lit": "custom_fields['status']"}]
+
+        with pytest.raises(ValueError, match="_cf_"):
+            hs_query.query_endpoint(
+                svc,
+                DashboardQueryRequest(sql="SELECT url FROM logs WHERE _cf_status = '200'", max_rows=10),
+                "2026-11-19T00:00:00Z",
+                "2026-11-19T01:00:00Z",
+                mask_ips=False,
+                tables=None,
+            )
+
+        client.queries.clear()
+        analyst_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT custom_fields['status'] AS st, custom_fields['oip'] AS oip FROM logs WHERE url = '/new'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=True,
+            tables={"request_facts": "fla_cv_masked"},
+        )
+        assert "_cf_" not in client.queries[-1]
+        assert analyst_res["data"] == [{"st": "200", "oip": "[redacted]"}]
+
+        partial_client = _PromotedChdbClient(frozenset({"status"}))
+        partial_svc = SimpleNamespace(service_id="svc", client=partial_client)
+        partial_res = hs_query.query_endpoint(
+            partial_svc,
+            DashboardQueryRequest(
+                sql="SELECT url, custom_fields['status'], custom_fields['pop'] FROM logs WHERE url = '/new'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert partial_res["data"] == [{"url": "/new", "status": "200", "pop": ""}]
+        assert "_cf_pop" not in partial_client.queries[-1]
+
+        partial_star = hs_query.query_endpoint(
+            partial_svc,
+            DashboardQueryRequest(sql="SELECT * FROM (SELECT * FROM logs) WHERE url = '/new'", max_rows=10),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert all(not k.startswith("_cf_") for k in partial_star["columns"])
+        assert all(not k.startswith("_cf_") for row in partial_star["data"] for k in row)
+
+        unpromoted_client = _PromotedChdbClient(frozenset())
+        unpromoted_svc = SimpleNamespace(service_id="svc", client=unpromoted_client)
+        hs_query.query_endpoint(
+            unpromoted_svc,
+            DashboardQueryRequest(sql="SELECT custom_fields['status'] FROM logs WHERE url = '/legacy'", max_rows=10),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert "_cf_" not in unpromoted_client.queries[-1]
+
+        collision = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT custom_fields['status'], custom_fields['status'] AS status, lower(custom_fields['pop']) FROM logs WHERE url = '/new'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert collision["columns"] == [
+            "arrayElement(custom_fields, 'status')",
+            "status",
+            "lower(arrayElement(custom_fields, 'pop'))",
+        ]
+        assert all("_cf_" not in col for col in collision["columns"])
+
+        union_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql=(
+                    "SELECT url, custom_fields['status'] AS st FROM logs WHERE url = '/new' "
+                    "UNION ALL "
+                    "SELECT url, custom_fields['status'] AS st FROM logs WHERE url = '/legacy'"
+                ),
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert sorted(union_res["data"], key=lambda r: r["url"]) == [
+            {"url": "/legacy", "st": "404"},
+            {"url": "/new", "st": "200"},
+        ]
+
+        comma_res = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql=(
+                    "SELECT a.url, a.custom_fields['status'] AS st FROM logs AS a, logs AS b "
+                    "WHERE a.url = b.url AND b.custom_fields['pop'] = 'DEN'"
+                ),
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert comma_res["data"] == [{"url": "/new", "st": "200"}]
+
+        rf_qual = hs_query.query_endpoint(
+            svc,
+            DashboardQueryRequest(
+                sql="SELECT request_facts.url, request_facts.custom_fields['status'] AS st FROM request_facts WHERE request_facts.url = '/new' UNION ALL SELECT url, custom_fields['status'] AS st FROM (SELECT * FROM request_facts) WHERE url = '/legacy'",
+                max_rows=10,
+            ),
+            "2026-11-19T00:00:00Z",
+            "2026-11-19T01:00:00Z",
+            mask_ips=False,
+            tables=None,
+        )
+        assert sorted(rf_qual["data"], key=lambda r: r["url"]) == [
+            {"url": "/legacy", "st": "404"},
+            {"url": "/new", "st": "200"},
+        ]
+
+        db.query(
+            "CREATE TABLE v_slo_burn_5m (service_id String, window_start DateTime64(3, 'UTC'), bad UInt64) ENGINE=Memory"
+        )
+        db.query("INSERT INTO v_slo_burn_5m VALUES ('svc', '2026-11-19 00:00:00.000', 7)")
+        for inner_sql in (
+            "SELECT r.url, r.custom_fields['status'] AS st, s.bad FROM (SELECT * FROM request_facts) AS r JOIN slo_burn_5m AS s ON r.service_id = s.service_id WHERE r.url = '/new'",
+            "WITH q AS (SELECT url, service_id, custom_fields FROM request_facts) SELECT q.url, q.custom_fields['status'] AS st, s.bad FROM q JOIN slo_burn_5m AS s ON q.service_id = s.service_id WHERE q.url = '/new'",
+        ):
+            rw_sql, promoted_def = hs_query._rewrite_admin_promoted_cf_sql(inner_sql, all_ready)
+            wrapped = hs_query._wrap_admin_or_slo_query(
+                rw_sql,
+                row_cap=11,
+                slo_views={"slo_burn_5m": "v_slo_burn_5m"},
+                promoted_cte_def=promoted_def,
+            )
+            prefix = wrapped.split("SELECT * FROM (\n", 1)[0]
+            assert prefix.startswith("WITH __fla_req_facts AS (")
+            assert prefix.count("WITH ") == 1
+            assert ", slo_burn_5m AS (SELECT * FROM v_slo_burn_5m)" in prefix
+            rows = [json.loads(line) for line in str(db.query(wrapped, "JSONEachRow")).splitlines() if line.strip()]
+            assert rows == [{"url": "/new", "st": "200", "bad": 7}]
     finally:
         db.close()

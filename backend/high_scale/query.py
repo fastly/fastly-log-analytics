@@ -27,6 +27,7 @@ from backend.core.catalog import (
     get_lf_config,
     get_system_feature_custom_fields,
 )
+from backend.core.clickhouse.constants import PROMOTED_CF_KEYS
 from backend.core.log_fields import LOG_FIELD_CATALOG, SqlType, try_get
 from backend.core.share_db import (
     CONSOLE_EXTRA_IP_PII_KEYS,
@@ -7568,6 +7569,358 @@ def scrub_console_output(data: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _scrub_ip_leaves(scrubbed)
 
 
+_ADMIN_TABLE_ALIAS_STOPWORDS = frozenset(
+    {
+        "WHERE",
+        "PREWHERE",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "SEMI",
+        "ANTI",
+        "ANY",
+        "ALL",
+        "ASOF",
+        "GLOBAL",
+        "ARRAY",
+        "ON",
+        "USING",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "QUALIFY",
+        "WINDOW",
+        "SETTINGS",
+        "FORMAT",
+        "FINAL",
+        "SAMPLE",
+        "NATURAL",
+        "OUTER",
+        "LATERAL",
+        "SELECT",
+        "FROM",
+        "SET",
+        "INTO",
+        "VALUES",
+    }
+)
+_ADMIN_FROM_RESET_KEYWORDS = frozenset(
+    {
+        "SELECT",
+        "WHERE",
+        "PREWHERE",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "QUALIFY",
+        "WINDOW",
+        "ON",
+        "USING",
+        "SET",
+    }
+)
+_PROMOTED_CF_VAL_RE = re.compile(
+    r"if\(notEquals\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+),\s*''\),\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_\1,\s*arrayElement\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\1'\)\)"
+    r"|if\(notEmpty\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+)\),\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_\2,\s*arrayElement\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\2'\)\)"
+)
+_PROMOTED_CF_HAS_RE = re.compile(
+    r"or\(notEquals\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+),\s*''\),\s*mapContains\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\1'\)\)"
+    r"|or\(notEmpty\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+)\),\s*mapContains\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\2'\)\)"
+)
+
+
+def _ready_promoted_cf_keys(client: Any) -> frozenset[str]:
+    """Return promoted ``_cf_*`` keys ready on raw ``request_facts`` for ``client``."""
+    has_fn = getattr(client, "_has_materialized_cf_columns", None)
+    ready_fn = getattr(client, "_ready_materialized_cf_keys", None)
+    if not callable(has_fn) and not callable(ready_fn):
+        return frozenset()
+    promoted = frozenset(PROMOTED_CF_KEYS)
+    if callable(has_fn):
+        from backend.core.clickhouse.client import ClickHouseClient
+
+        if type(client)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns:
+            return promoted if has_fn() else frozenset()
+    if callable(ready_fn):
+        return frozenset(ready_fn()) & promoted
+    return frozenset()
+
+
+def _promoted_cf_merged_expr(ready_keys: frozenset[str]) -> str:
+    pairs = ", ".join(f"{_literal(key)}, toString(`_cf_{key}`)" for key in sorted(ready_keys))
+    # Right operand wins in ClickHouse mapUpdate, preserving explicit entries (including '' null markers).
+    return f"mapUpdate(mapFilter((_cf_k, _cf_v) -> _cf_v != '', map({pairs})), custom_fields)"
+
+
+def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tuple[str, str]:
+    """Merge promoted ``_cf_*`` columns back into admin ``request_facts`` queries without touching analyst views."""
+    if not ready_keys:
+        return sql, ""
+    low_sql = sql.lower()
+    if "custom_fields" not in low_sql and "*" not in sql:
+        return sql, ""
+    tokens = [(m.lastgroup or "OTHER", m.group(0)) for m in _CONSOLE_SQL_LEX_RE.finditer(sql)]
+    sig_idxs = [i for i, (kind, _) in enumerate(tokens) if kind not in ("WS", "COMMENT")]
+    sig_len = len(sig_idxs)
+    if sig_len == 0:
+        return sql, ""
+
+    paren_match: dict[int, int] = {}
+    pstack: list[int] = []
+    for s_pos, tok_i in enumerate(sig_idxs):
+        kind, tok = tokens[tok_i]
+        if kind == "OP":
+            if tok == "(":
+                pstack.append(s_pos)
+            elif tok == ")" and pstack:
+                open_p = pstack.pop()
+                paren_match[open_p] = s_pos
+                paren_match[s_pos] = open_p
+
+    cte_names: set[str] = set()
+    request_alias_candidates: set[str] = set()
+    non_request_aliases: set[str] = set()
+    request_table_tok_idxs: set[int] = set()
+    in_from_stack: list[bool] = [False]
+    has_star_proj = False
+    has_custom_fields_alias = False
+
+    def _read_optional_alias(after_pos: int) -> str | None:
+        if after_pos >= sig_len:
+            return None
+        ak, av = tokens[sig_idxs[after_pos]]
+        if ak == "IDENT" and av.upper() == "AS":
+            if after_pos + 1 < sig_len and tokens[sig_idxs[after_pos + 1]][0] == "IDENT":
+                return tokens[sig_idxs[after_pos + 1]][1].lower()
+            return None
+        if ak == "IDENT" and av.upper() not in _ADMIN_TABLE_ALIAS_STOPWORDS:
+            return av.lower()
+        return None
+
+    for s_pos, tok_i in enumerate(sig_idxs):
+        kind, tok = tokens[tok_i]
+        prev_tok = tokens[sig_idxs[s_pos - 1]] if s_pos > 0 else None
+        prev_is_as = prev_tok is not None and prev_tok[0] == "IDENT" and prev_tok[1].upper() == "AS"
+        prev_is_dot = prev_tok == ("OP", ".")
+
+        if kind == "OP":
+            if tok == "(":
+                in_from_stack.append(False)
+            elif tok == ")":
+                if len(in_from_stack) > 1:
+                    in_from_stack.pop()
+                if s_pos in paren_match:
+                    open_p = paren_match[s_pos]
+                    if open_p > 0:
+                        before_open = tokens[sig_idxs[open_p - 1]]
+                        if (before_open[0] == "IDENT" and before_open[1].upper() in ("FROM", "JOIN")) or (
+                            before_open == ("OP", ",") and in_from_stack[-1]
+                        ):
+                            sub_alias = _read_optional_alias(s_pos + 1)
+                            if sub_alias:
+                                non_request_aliases.add(sub_alias)
+            elif tok == "*" and s_pos > 0 and prev_tok is not None:
+                if prev_tok in (("OP", "."), ("OP", ",")) or (
+                    prev_tok[0] == "IDENT" and prev_tok[1].upper() in ("SELECT", "DISTINCT", "ALL")
+                ):
+                    has_star_proj = True
+            continue
+
+        if kind != "IDENT":
+            continue
+        upper = tok.upper()
+        lower = tok.lower()
+
+        if prev_is_as and lower == "custom_fields":
+            has_custom_fields_alias = True
+
+        if not prev_is_dot and not prev_is_as:
+            if prev_tok is not None and (
+                (prev_tok[0] == "IDENT" and prev_tok[1].upper() == "WITH") or prev_tok == ("OP", ",")
+            ):
+                chk = s_pos + 1
+                if chk < sig_len and tokens[sig_idxs[chk]] == ("OP", "(") and chk in paren_match:
+                    chk = paren_match[chk] + 1
+                if (
+                    chk + 1 < sig_len
+                    and tokens[sig_idxs[chk]][0] == "IDENT"
+                    and tokens[sig_idxs[chk]][1].upper() == "AS"
+                    and tokens[sig_idxs[chk + 1]] == ("OP", "(")
+                ):
+                    cte_names.add(lower)
+                    non_request_aliases.add(lower)
+                    continue
+
+            prev_is_table_kw = (
+                prev_tok is not None and prev_tok[0] == "IDENT" and prev_tok[1].upper() in ("FROM", "JOIN")
+            )
+            in_table_pos = prev_is_table_kw or (prev_tok == ("OP", ",") and in_from_stack[-1])
+            if (
+                in_table_pos
+                and upper != "LATERAL"
+                and (s_pos + 1 >= sig_len or tokens[sig_idxs[s_pos + 1]] != ("OP", "("))
+            ):
+                if lower == "request_facts" and lower not in cte_names:
+                    request_table_tok_idxs.add(tok_i)
+                    alias = _read_optional_alias(s_pos + 1)
+                    if alias and alias != "request_facts":
+                        request_alias_candidates.add(alias)
+                else:
+                    non_request_aliases.add(lower)
+                    alias = _read_optional_alias(s_pos + 1)
+                    if alias:
+                        non_request_aliases.add(alias)
+
+            if upper in ("FROM", "JOIN"):
+                in_from_stack[-1] = True
+            elif upper in _ADMIN_FROM_RESET_KEYWORDS:
+                in_from_stack[-1] = False
+
+    direct_request_aliases = ({"request_facts"} | request_alias_candidates) - non_request_aliases - cte_names
+    needs_merged_cte = has_star_proj or has_custom_fields_alias
+    replacements: dict[int, tuple[int, str]] = {}
+
+    for s_pos, tok_i in enumerate(sig_idxs):
+        kind, tok = tokens[tok_i]
+        if kind != "IDENT" or tok.lower() != "custom_fields":
+            continue
+        prev_tok = tokens[sig_idxs[s_pos - 1]] if s_pos > 0 else None
+        next_tok = tokens[sig_idxs[s_pos + 1]] if s_pos + 1 < sig_len else None
+        if prev_tok is not None and prev_tok[0] == "IDENT" and prev_tok[1].upper() == "AS":
+            continue
+        if next_tok == ("OP", "("):
+            continue
+
+        qual_idx: int | None = None
+        qual_prefix = ""
+        qual_safe = True
+        if s_pos >= 2 and prev_tok == ("OP", ".") and tokens[sig_idxs[s_pos - 2]][0] == "IDENT":
+            qual_idx = sig_idxs[s_pos - 2]
+            qual_name = tokens[qual_idx][1]
+            qual_prefix = f"{qual_name}."
+            qual_safe = qual_name.lower() in direct_request_aliases
+
+        if (
+            s_pos + 3 < sig_len
+            and tokens[sig_idxs[s_pos + 1]] == ("OP", "[")
+            and tokens[sig_idxs[s_pos + 2]][0] == "STR"
+            and tokens[sig_idxs[s_pos + 3]] == ("OP", "]")
+        ):
+            key = tokens[sig_idxs[s_pos + 2]][1][1:-1].replace("''", "'")
+            if not qual_safe:
+                needs_merged_cte = True
+            elif key in ready_keys:
+                span_start = qual_idx if qual_idx is not None else tok_i
+                replacements[span_start] = (
+                    sig_idxs[s_pos + 3],
+                    f"if({qual_prefix}`_cf_{key}` != '', {qual_prefix}`_cf_{key}`, {qual_prefix}custom_fields['{key}'])",
+                )
+            continue
+
+        fn_s_pos = (s_pos - 4) if qual_idx is not None else (s_pos - 2)
+        if (
+            fn_s_pos >= 0
+            and tokens[sig_idxs[fn_s_pos]][0] == "IDENT"
+            and tokens[sig_idxs[fn_s_pos]][1].lower() in ("arrayelement", "mapcontains")
+            and tokens[sig_idxs[fn_s_pos + 1]] == ("OP", "(")
+            and s_pos + 3 < sig_len
+            and tokens[sig_idxs[s_pos + 1]] == ("OP", ",")
+            and tokens[sig_idxs[s_pos + 2]][0] == "STR"
+            and tokens[sig_idxs[s_pos + 3]] == ("OP", ")")
+        ):
+            fn_low = tokens[sig_idxs[fn_s_pos]][1].lower()
+            key = tokens[sig_idxs[s_pos + 2]][1][1:-1].replace("''", "'")
+            if not qual_safe:
+                needs_merged_cte = True
+            elif key in ready_keys:
+                expr = (
+                    f"({qual_prefix}`_cf_{key}` != '' OR mapContains({qual_prefix}custom_fields, '{key}'))"
+                    if fn_low == "mapcontains"
+                    else f"if({qual_prefix}`_cf_{key}` != '', {qual_prefix}`_cf_{key}`, {qual_prefix}custom_fields['{key}'])"
+                )
+                replacements[sig_idxs[fn_s_pos]] = (sig_idxs[s_pos + 3], expr)
+            continue
+
+        needs_merged_cte = True
+
+    if needs_merged_cte:
+        if not request_table_tok_idxs or "request_facts" in cte_names or "request_facts" in non_request_aliases:
+            return sql, ""
+        cte_name = "__fla_req_facts"
+        suffix = 1
+        while cte_name in low_sql:
+            cte_name = f"__fla_req_facts_{suffix}"
+            suffix += 1
+        except_cols = ", ".join(f"`_cf_{key}`" for key in sorted(ready_keys))
+        merge_expr = _promoted_cf_merged_expr(ready_keys)
+        cte_def = (
+            f"{cte_name} AS "
+            f"(SELECT * EXCEPT ({except_cols}) REPLACE ({merge_expr} AS custom_fields) FROM request_facts)"
+        )
+        qual_idxs = {
+            tok_i
+            for s_pos, tok_i in enumerate(sig_idxs)
+            if tokens[tok_i][0] == "IDENT"
+            and tokens[tok_i][1].lower() == "request_facts"
+            and s_pos + 1 < sig_len
+            and tokens[sig_idxs[s_pos + 1]] == ("OP", ".")
+            and (s_pos == 0 or tokens[sig_idxs[s_pos - 1]] != ("OP", "."))
+            and not (
+                s_pos > 0
+                and tokens[sig_idxs[s_pos - 1]][0] == "IDENT"
+                and tokens[sig_idxs[s_pos - 1]][1].upper() == "AS"
+            )
+        }
+        target_idxs = request_table_tok_idxs | qual_idxs
+        rebuilt = "".join(cte_name if i in target_idxs else tok for i, (_, tok) in enumerate(tokens))
+        return rebuilt, cte_def
+
+    if not replacements:
+        return sql, ""
+    out_parts: list[str] = []
+    skip_until = -1
+    for i, (_, tok) in enumerate(tokens):
+        if i <= skip_until:
+            continue
+        rep = replacements.get(i)
+        if rep is not None:
+            skip_until, text = rep
+            out_parts.append(text)
+        else:
+            out_parts.append(tok)
+    return "".join(out_parts), ""
+
+
+def _wrap_admin_or_slo_query(
+    sql: str,
+    *,
+    row_cap: int,
+    slo_views: Mapping[str, str],
+    promoted_cte_def: str = "",
+) -> str:
+    cte_defs: list[str] = []
+    if promoted_cte_def:
+        cte_defs.append(promoted_cte_def)
+    cte_defs.extend(f"{tbl} AS (SELECT * FROM {view})" for tbl, view in slo_views.items())
+    cte_prefix = f"WITH {', '.join(cte_defs)}\n" if cte_defs else ""
+    return f"{cte_prefix}SELECT * FROM (\n{sql}\n) LIMIT {row_cap}"
+
+
 def query_endpoint(
     service: HighScaleService,
     req: DashboardQueryRequest,
@@ -7820,12 +8173,12 @@ def query_endpoint(
         )
         sql = f"{cte}\nSELECT * FROM (\n{sql}\n) LIMIT {row_cap}"
     else:
-        slo_cte = (
-            "WITH " + ", ".join(f"{tbl} AS (SELECT * FROM {view})" for tbl, view in slo_views.items()) + "\n"
-            if slo_views
-            else ""
-        )
-        sql = f"{slo_cte}SELECT * FROM (\n{sql}\n) LIMIT {row_cap}"
+        promoted_cte_def = ""
+        if tables is None and "request_facts" in fact_tables:
+            ready_cf_keys = _ready_promoted_cf_keys(client)
+            if ready_cf_keys:
+                sql, promoted_cte_def = _rewrite_admin_promoted_cf_sql(sql, ready_cf_keys)
+        sql = _wrap_admin_or_slo_query(sql, row_cap=row_cap, slo_views=slo_views, promoted_cte_def=promoted_cte_def)
 
     if fact_tables or mv_tables:
         _assert_table_filters_enforced(client)
@@ -7962,17 +8315,31 @@ def query_endpoint(
     _t_serialize = time.perf_counter()
     _cf_col_re = re.compile(r"arrayElement\(custom_fields,\s*'([A-Za-z0-9_]+)'\)")
 
+    def _strip_promoted_cf_col(col_key: str) -> str:
+        norm = _PROMOTED_CF_VAL_RE.sub(
+            lambda m: f"arrayElement(custom_fields, '{m.group(1) or m.group(2)}')",
+            col_key,
+        )
+        return _PROMOTED_CF_HAS_RE.sub(
+            lambda m: f"mapContains(custom_fields, '{m.group(1) or m.group(2)}')",
+            norm,
+        )
+
     def _norm_col(col_key: str) -> str:
-        m = _cf_col_re.fullmatch(col_key)
-        return m.group(1) if m else col_key
+        norm = _strip_promoted_cf_col(col_key)
+        m = _cf_col_re.fullmatch(norm)
+        return m.group(1) if m else norm
 
     data: list[dict[str, Any]] = []
-    raw_cols = list(res[0].keys()) if res else []
+    raw_cols = [rk for rk in (res[0].keys() if res else ()) if not rk.startswith("_cf_")]
     seen_cols = set(raw_cols)
-    col_map = {rk: (_norm_col(rk) if _norm_col(rk) not in seen_cols or _norm_col(rk) == rk else rk) for rk in raw_cols}
+    col_map = {
+        rk: (_norm_col(rk) if _norm_col(rk) not in seen_cols or _norm_col(rk) == rk else _strip_promoted_cf_col(rk))
+        for rk in raw_cols
+    }
     cols = [col_map[rk] for rk in raw_cols]
     for d in res:
-        row_copy = {col_map.get(k, k): v for k, v in d.items()}
+        row_copy = {col_map.get(k, k): v for k, v in d.items() if not k.startswith("_cf_")}
         for k, v in row_copy.items():
             if hasattr(v, "isoformat"):
                 val = v.isoformat()
