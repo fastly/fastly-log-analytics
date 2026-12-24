@@ -1,9 +1,10 @@
 use super::{
     keys::Unit,
     merge::{
-        group_index, merge_cell, Acc, Cell, FieldAcc, FieldVal, GroupAcc, JoinHead, Op, PivotAcc,
-        SampleRow, SessionKey, ShieldJoin, EDGE_SEGMENTS, EDGE_SEGMENT_CAP, GROUPS,
-        MAX_EDGE_PREFIXES, OV_COLS, PENDING_ROUTES, SESSION_COLS, TS_COLS,
+        group_index, merge_cell, Acc, Cell, EdgeSegments, FieldAcc, FieldVal, GroupAcc, GroupRows,
+        JoinHead, Op, PivotAcc, SampleRow, SessionKey, ShieldJoin, EDGE_DENSE_THRESHOLD,
+        EDGE_SEGMENTS, EDGE_SEGMENT_CAP, GROUPS, MAX_EDGE_PREFIXES, OV_COLS, PENDING_ROUTES,
+        SESSION_COLS, TS_COLS,
     },
 };
 use crate::ingest::{
@@ -331,7 +332,7 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 11;
+pub(super) const PARTIAL_VERSION: u32 = 12;
 
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {
@@ -342,9 +343,32 @@ impl ShieldJoin {
         Acc::put_i64(out, join.settled_before)?;
         Acc::put_u32(out, join.edges.count as u32)?;
         if join.edges.count > 0 {
-            for entries in &join.edges.segments {
-                out.put(&[entries.len() as u8])?;
-                out.put(entries.as_flattened())?;
+            match &join.edges.segments {
+                EdgeSegments::Sparse(map) => {
+                    debug_assert!(map.len() < EDGE_DENSE_THRESHOLD);
+                    out.put(&[0])?;
+                    out.put(&(map.len() as u16).to_le_bytes())?;
+                    for (&seg, entries) in map {
+                        debug_assert!(!entries.is_empty() && entries.len() <= EDGE_SEGMENT_CAP);
+                        out.put(&seg.to_le_bytes())?;
+                        out.put(&[entries.len() as u8])?;
+                        out.put(entries.as_flattened())?;
+                    }
+                }
+                EdgeSegments::Dense(dense) => {
+                    out.put(&[1])?;
+                    let mut lens = vec![0u8; EDGE_SEGMENTS];
+                    for (len, entries) in lens.iter_mut().zip(dense) {
+                        debug_assert!(entries.len() <= EDGE_SEGMENT_CAP);
+                        *len = entries.len() as u8;
+                    }
+                    out.put(&lens)?;
+                    for entries in dense {
+                        if !entries.is_empty() {
+                            out.put(entries.as_flattened())?;
+                        }
+                    }
+                }
             }
         }
         Self::encode_legs(&join.windows, out)?;
@@ -513,22 +537,35 @@ impl Acc {
 
     fn write_group_section(
         out: &mut impl PartialSink,
+        timed: bool,
         fields: &BTreeMap<String, GroupAcc>,
         scratch: &mut Vec<u8>,
     ) -> Result<(), String> {
         Self::put_u32(out, fields.len() as u32)?;
         for (field, acc) in fields {
+            debug_assert_eq!(matches!(acc.values, GroupRows::Timed(_)), timed);
             Self::put_str(out, field)?;
             Self::put_i64(out, acc.total)?;
             out.put(&[u8::from(acc.truncated)])?;
             Self::put_u64(out, acc.sources)?;
-            Self::put_u32(out, acc.values.len() as u32)?;
-            for (val, rows) in &acc.values {
-                Self::put_str(out, val)?;
-                Self::put_u32(out, rows.len() as u32)?;
-                for (bucket, cells) in rows {
-                    Self::put_i64(out, *bucket)?;
-                    Self::put_cells(out, cells, scratch)?;
+            match &acc.values {
+                GroupRows::Untimed(map) => {
+                    Self::put_u32(out, map.len() as u32)?;
+                    for (val, cells) in map {
+                        Self::put_str(out, val)?;
+                        Self::put_cells(out, cells, scratch)?;
+                    }
+                }
+                GroupRows::Timed(map) => {
+                    Self::put_u32(out, map.len() as u32)?;
+                    for (val, rows) in map {
+                        Self::put_str(out, val)?;
+                        Self::put_u32(out, rows.len() as u32)?;
+                        for (bucket, cells) in rows {
+                            Self::put_i64(out, *bucket)?;
+                            Self::put_cells(out, cells, scratch)?;
+                        }
+                    }
                 }
             }
         }
@@ -607,8 +644,8 @@ impl Acc {
         Self::write_minutes_section(out, &self.minutes, &mut scratch)?;
         Self::write_fields_section(out, &self.fields, &mut scratch)?;
         Self::write_sessions_section(out, &self.sessions, &mut scratch)?;
-        for fields in &self.groups {
-            Self::write_group_section(out, fields, &mut scratch)?;
+        for (group, fields) in GROUPS.iter().zip(&self.groups) {
+            Self::write_group_section(out, group.timed, fields, &mut scratch)?;
         }
         Self::write_sample_section(out, &self.sample, &mut scratch)?;
         Self::write_pivots_section(out, &self.pivots, &mut scratch)?;
@@ -638,9 +675,9 @@ impl Acc {
             let sessions = std::mem::take(&mut self.sessions);
             Self::write_sessions_section(out, &sessions, &mut scratch)?;
         }
-        for group in &mut self.groups {
+        for (group_def, group) in GROUPS.iter().zip(&mut self.groups) {
             let fields = std::mem::take(group);
-            Self::write_group_section(out, &fields, &mut scratch)?;
+            Self::write_group_section(out, group_def.timed, &fields, &mut scratch)?;
         }
         {
             let sample = std::mem::take(&mut self.sample);
@@ -1048,7 +1085,9 @@ impl Acc {
                 return Err("partial_unreadable:groups".to_string());
             }
             for _ in 0..f_len {
-                let acc = fields.entry(cur.str()?).or_default();
+                let acc = fields
+                    .entry(cur.str()?)
+                    .or_insert_with(|| GroupAcc::new(group.timed));
                 acc.total = acc.total.saturating_add(cur.i64()?);
                 acc.truncated |= cur.u8()? != 0;
                 acc.sources = acc.sources.saturating_add(cur.u64()?);
@@ -1056,23 +1095,54 @@ impl Acc {
                 if v_len > cur.remaining / 8 {
                     return Err("partial_unreadable:group_values".to_string());
                 }
-                if acc.values.is_empty() {
-                    acc.values.reserve(v_len);
-                }
-                for _ in 0..v_len {
-                    cur.str_into(&mut val)?;
-                    let r_len = cur.u32()? as usize;
-                    if r_len > cur.remaining / 12 {
-                        return Err("partial_unreadable:group_rows".to_string());
+                match &mut acc.values {
+                    GroupRows::Untimed(map) => {
+                        if map.is_empty() {
+                            map.reserve(v_len);
+                        }
+                        for _ in 0..v_len {
+                            cur.str_into(&mut val)?;
+                            cur.cells_into(&mut row_cells)?;
+                            match map.get_mut(val.as_str()) {
+                                Some(held) => merge_cells(held, &mut row_cells, group.cols),
+                                None => {
+                                    map.insert(
+                                        val.as_str().to_owned(),
+                                        std::mem::take(&mut row_cells),
+                                    );
+                                }
+                            }
+                        }
                     }
-                    if !acc.values.contains_key(val.as_str()) {
-                        acc.values.insert(val.as_str().to_owned(), BTreeMap::new());
-                    }
-                    let rows = acc.values.get_mut(val.as_str()).expect("inserted");
-                    for _ in 0..r_len {
-                        let bucket = cur.i64()?;
-                        cur.cells_into(&mut row_cells)?;
-                        merge_row(rows, bucket, &mut row_cells, group.cols);
+                    GroupRows::Timed(map) => {
+                        if map.is_empty() {
+                            map.reserve(v_len);
+                        }
+                        for _ in 0..v_len {
+                            cur.str_into(&mut val)?;
+                            let r_len = cur.u32()? as usize;
+                            if r_len > cur.remaining / 12 {
+                                return Err("partial_unreadable:group_rows".to_string());
+                            }
+                            match map.get_mut(val.as_str()) {
+                                Some(rows) => {
+                                    for _ in 0..r_len {
+                                        let bucket = cur.i64()?;
+                                        cur.cells_into(&mut row_cells)?;
+                                        merge_row(rows, bucket, &mut row_cells, group.cols);
+                                    }
+                                }
+                                None => {
+                                    let mut rows = BTreeMap::new();
+                                    for _ in 0..r_len {
+                                        let bucket = cur.i64()?;
+                                        cur.cells_into(&mut row_cells)?;
+                                        merge_row(&mut rows, bucket, &mut row_cells, group.cols);
+                                    }
+                                    map.insert(val.as_str().to_owned(), rows);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1171,25 +1241,91 @@ impl Acc {
                     return Err("partial_unreadable:shield_edges_remaining".to_string());
                 }
                 if count > 0 {
-                    join.edges.segments.resize_with(EDGE_SEGMENTS, Vec::new);
-                    for entries in &mut join.edges.segments {
-                        let len = usize::from(cur.u8()?);
-                        if len > EDGE_SEGMENT_CAP {
-                            return Err("partial_unreadable:shield_edges_seg_cap".to_string());
+                    match cur.u8()? {
+                        0 => {
+                            let non_empty = usize::from(u16::from_le_bytes(cur.read_array()?));
+                            if non_empty == 0 || non_empty >= EDGE_DENSE_THRESHOLD {
+                                return Err("partial_unreadable:shield_edges_sparse".to_string());
+                            }
+                            if non_empty > cur.remaining / 8 {
+                                return Err("partial_unreadable:shield_edges_remaining".to_string());
+                            }
+                            let mut map =
+                                FastMap::with_capacity_and_hasher(non_empty, Default::default());
+                            for _ in 0..non_empty {
+                                let seg = u16::from_le_bytes(cur.read_array()?);
+                                if usize::from(seg) >= EDGE_SEGMENTS {
+                                    return Err("partial_unreadable:shield_edges_seg".to_string());
+                                }
+                                let len = usize::from(cur.u8()?);
+                                if len == 0 || len > EDGE_SEGMENT_CAP {
+                                    return Err(
+                                        "partial_unreadable:shield_edges_seg_cap".to_string()
+                                    );
+                                }
+                                if join.edges.count + len > count {
+                                    return Err(
+                                        "partial_unreadable:shield_edges_overflow".to_string()
+                                    );
+                                }
+                                if map.contains_key(&seg) {
+                                    return Err(
+                                        "partial_unreadable:shield_edges_dup_seg".to_string()
+                                    );
+                                }
+                                let mut entries = vec![[0; 5]; len];
+                                cur.read_exact_slice(entries.as_flattened_mut())?;
+                                join.edges.count += len;
+                                map.insert(seg, entries);
+                            }
+                            if join.edges.count != count {
+                                return Err("partial_unreadable:shield_edges_mismatch".to_string());
+                            }
+                            join.edges.segments = EdgeSegments::Sparse(map);
                         }
-                        if join.edges.count + len > count {
-                            return Err("partial_unreadable:shield_edges_overflow".to_string());
+                        1 => {
+                            let mut lens = vec![0u8; EDGE_SEGMENTS];
+                            cur.read_exact_slice(&mut lens)?;
+                            let mut non_empty = 0usize;
+                            let mut total = 0usize;
+                            for &raw_len in &lens {
+                                let len = usize::from(raw_len);
+                                if len > EDGE_SEGMENT_CAP {
+                                    return Err(
+                                        "partial_unreadable:shield_edges_seg_cap".to_string()
+                                    );
+                                }
+                                if len > 0 {
+                                    non_empty += 1;
+                                    total = total
+                                        .checked_add(len)
+                                        .filter(|&sum| sum <= count)
+                                        .ok_or_else(|| {
+                                            "partial_unreadable:shield_edges_overflow".to_string()
+                                        })?;
+                                }
+                            }
+                            if non_empty < EDGE_DENSE_THRESHOLD {
+                                return Err("partial_unreadable:shield_edges_dense".to_string());
+                            }
+                            if total != count {
+                                return Err("partial_unreadable:shield_edges_mismatch".to_string());
+                            }
+                            let mut dense = Vec::with_capacity(EDGE_SEGMENTS);
+                            for raw_len in lens {
+                                let len = usize::from(raw_len);
+                                if len == 0 {
+                                    dense.push(Vec::new());
+                                    continue;
+                                }
+                                let mut entries = vec![[0; 5]; len];
+                                cur.read_exact_slice(entries.as_flattened_mut())?;
+                                dense.push(entries);
+                            }
+                            join.edges.count = total;
+                            join.edges.segments = EdgeSegments::Dense(dense);
                         }
-                        if len == 0 {
-                            continue;
-                        }
-                        entries.reserve_exact(len);
-                        entries.resize(len, [0; 5]);
-                        cur.read_exact_slice(entries.as_flattened_mut())?;
-                        join.edges.count += len;
-                    }
-                    if join.edges.count != count {
-                        return Err("partial_unreadable:shield_edges_mismatch".to_string());
+                        _ => return Err("partial_unreadable:shield_edges_mode".to_string()),
                     }
                 }
                 join.windows = cur.legs()?;
@@ -1338,7 +1474,11 @@ mod tests {
         let group = acc.group_acc(series, "asn");
         group.sources = 12;
         for a in 0..asn_count {
-            let rows = group.values.entry(format!("{}", 64500 + a)).or_default();
+            let rows = group
+                .values
+                .timed_mut()
+                .entry(format!("{}", 64500 + a))
+                .or_default();
             for t in 0..ts_per_asn {
                 let mut cells = vec![Cell::Null; cols.len()];
                 for (i, (cell, (_, op))) in cells.iter_mut().zip(cols).enumerate() {
@@ -1369,6 +1509,7 @@ mod tests {
         let series = group_index("series5").expect("series5 group");
         acc.groups[series]["asn"]
             .values
+            .timed()
             .values()
             .flat_map(|rows| rows.values())
             .flatten()

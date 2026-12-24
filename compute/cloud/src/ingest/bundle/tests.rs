@@ -115,7 +115,7 @@ fn shield_routes_join_separate_pop_shards_through_partial_hour_and_day() {
         let mut decoded = Acc::new(Unit::Day);
         decoded.fold(file, 1).unwrap();
         let routes = &decoded.groups[group_index("shield_routes").unwrap()];
-        let cells = &routes["route"].values[r#"["CHI","IAD"]"#][&0];
+        let cells = &routes["route"].values.untimed()[r#"["CHI","IAD"]"#];
         assert_eq!(int(&cells[0]), 3);
         let h = match &cells[1] {
             Cell::H(h) => h.as_ref().clone(),
@@ -269,9 +269,9 @@ fn shield_partial_multipart_roundtrips_under_partial_part_limit() {
     for i in 0..45_000_i64 {
         let a = hex::encode(Sha256::digest(i.to_le_bytes()));
         let b = hex::encode(Sha256::digest((i + 1_000_000).to_le_bytes()));
-        url_acc.values.insert(
+        url_acc.values.untimed_mut().insert(
             format!("/edge/shield/{a}/{b}"),
-            BTreeMap::from([(0, vec![Cell::I(1), Cell::I(2), Cell::I(3), Cell::I(4)])]),
+            vec![Cell::I(1), Cell::I(2), Cell::I(3), Cell::I(4)],
         );
     }
     acc.shield_join = Some(join);
@@ -421,8 +421,14 @@ fn connection_mix_preserves_empty_speed_through_partial_and_day_bundle() {
     let mut first = Acc::new(Unit::Hour);
     first.fold(source.clone(), 1).unwrap();
     let mix = &first.groups[mix_group]["c_type_mix"];
-    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",null]"]), 1);
-    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",\"\"]"]), 1);
+    assert_eq!(
+        GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",null]"]),
+        1
+    );
+    assert_eq!(
+        GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",\"\"]"]),
+        1
+    );
     assert!(first.groups[source_group].contains_key(marker));
     assert!(!first.groups[source_group].contains_key("!sampling:unsampled_v2"));
 
@@ -434,8 +440,14 @@ fn connection_mix_preserves_empty_speed_through_partial_and_day_bundle() {
     let mut day = Acc::new(Unit::Day);
     day.fold(hour, 1).unwrap();
     let mix = &day.groups[mix_group]["c_type_mix"];
-    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",null]"]), 2);
-    assert_eq!(GroupAcc::requests(&mix.values["[\"cellular\",\"\"]"]), 2);
+    assert_eq!(
+        GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",null]"]),
+        2
+    );
+    assert_eq!(
+        GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",\"\"]"]),
+        2
+    );
     assert!(day.groups[source_group].contains_key(marker));
     let bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
     let mut result = Acc::new(Unit::Day);
@@ -1262,7 +1274,7 @@ fn dense_day_partial_resume_preserves_worker_headroom() {
     let series = group_index("series5").unwrap();
     let group = day.group_acc(series, "asn");
     group.sources = 23;
-    let rows = group.values.entry("64500".into()).or_default();
+    let rows = group.values.timed_mut().entry("64500".into()).or_default();
     for i in 0..23 {
         let mut cells = vec![Cell::Null; SERIES_COLS.len()];
         cells[0] = Cell::I(2800);
@@ -1280,7 +1292,7 @@ fn dense_day_partial_resume_preserves_worker_headroom() {
     }
     let packed = day.encode_packed_ref(CDN_READ_LIMIT).unwrap();
     let resumed = Acc::decode_packed_partial(packed, Unit::Day).unwrap();
-    let bytes: usize = resumed.groups[series]["asn"].values["64500"]
+    let bytes: usize = resumed.groups[series]["asn"].values.timed()["64500"]
         .values()
         .flatten()
         .map(|cell| match cell {
@@ -1953,23 +1965,20 @@ fn hour_and_day_bundles_retain_slow_urls_across_partial_and_prune() {
         elapsed.add(elapsed_us);
         let group_acc = acc.group_acc(urls_idx, "url");
         group_acc.total += 1;
-        group_acc.values.insert(
+        group_acc.values.untimed_mut().insert(
             url.to_owned(),
-            BTreeMap::from([(
-                0,
-                vec![
-                    Cell::I(1),
-                    Cell::I(1),
-                    Cell::F(elapsed_us as f64),
-                    Cell::I(1),
-                    if lat.is_empty() {
-                        Cell::Null
-                    } else {
-                        Cell::H(Box::new(lat))
-                    },
-                    Cell::H(Box::new(elapsed)),
-                ],
-            )]),
+            vec![
+                Cell::I(1),
+                Cell::I(1),
+                Cell::F(elapsed_us as f64),
+                Cell::I(1),
+                if lat.is_empty() {
+                    Cell::Null
+                } else {
+                    Cell::H(Box::new(lat))
+                },
+                Cell::H(Box::new(elapsed)),
+            ],
         );
     };
     for i in 0..(summary::URL_K + 600) {
@@ -1984,8 +1993,8 @@ fn hour_and_day_bundles_retain_slow_urls_across_partial_and_prune() {
     resumed.prune();
 
     let kept_urls = &resumed.groups[urls_idx]["url"];
-    assert!(kept_urls.values.contains_key("/z_slow_elapsed"));
-    assert!(kept_urls.values.contains_key("/z_slow_ttfb"));
+    assert!(kept_urls.values.untimed().contains_key("/z_slow_elapsed"));
+    assert!(kept_urls.values.untimed().contains_key("/z_slow_ttfb"));
 
     let ranked_day = kept_urls.ranked_urls(DAY_URL_K, 5);
     let day_names: std::collections::HashSet<&str> =
@@ -2033,7 +2042,7 @@ fn write_summary_and_bundle_prune_retains_single_hit_multi_hour_slow_urls() {
     let urls_idx = GROUPS.iter().position(|g| g.name == "urls").unwrap();
     let kept = &acc.groups[urls_idx]["url"];
     assert!(
-        kept.values.contains_key("/messagebroker/http"),
+        kept.values.untimed().contains_key("/messagebroker/http"),
         "1-hit slow URL within busy window must survive window & hour pruning"
     );
     let ranked_day = kept.ranked_urls(DAY_URL_K, 5);
@@ -2157,9 +2166,9 @@ fn streaming_partial_avoids_large_contiguous_raw_buffer_under_alloc_cap() {
     let urls_idx = GROUPS.iter().position(|g| g.name == "urls").unwrap();
     let entry = acc.group_acc(urls_idx, "url");
     for i in 0..25_000 {
-        entry.values.insert(
+        entry.values.untimed_mut().insert(
             format!("/synthetic/path/with/some/length/item/{i:05}"),
-            BTreeMap::from([(0, vec![Cell::I(1), Cell::I(2), Cell::I(3), Cell::I(4)])]),
+            vec![Cell::I(1), Cell::I(2), Cell::I(3), Cell::I(4)],
         );
     }
     acc.sources = 1;
@@ -4851,8 +4860,7 @@ fn day_partial_keeps_nontimed_histograms_packed_and_matches_direct_day_bundle() 
     let dims_idx = group_index("dims").unwrap();
     assert!(resumed.groups[dims_idx]
         .values()
-        .flat_map(|g| g.values.values())
-        .flat_map(|rows| rows.values())
+        .flat_map(|g| g.values.untimed().values())
         .flatten()
         .any(|cell| matches!(cell, Cell::PackedHist(_))));
 
@@ -4860,8 +4868,7 @@ fn day_partial_keeps_nontimed_histograms_packed_and_matches_direct_day_bundle() 
     resumed.prune();
     assert!(resumed.groups[dims_idx]
         .values()
-        .flat_map(|g| g.values.values())
-        .flat_map(|rows| rows.values())
+        .flat_map(|g| g.values.untimed().values())
         .flatten()
         .any(|cell| matches!(cell, Cell::PackedHist(_))));
 
@@ -4881,28 +4888,22 @@ fn url_metrics_reads_packed_and_unpacked_histograms_identically() {
     let ttfb_bytes = ttfb.to_bytes().unwrap().into_boxed_slice();
     let elapsed_bytes = elapsed.to_bytes().unwrap().into_boxed_slice();
 
-    let unpacked = BTreeMap::from([(
-        0,
-        vec![
-            Cell::I(12),
-            Cell::I(12),
-            Cell::F(240_000.0),
-            Cell::I(12),
-            Cell::H(Box::new(ttfb)),
-            Cell::H(Box::new(elapsed)),
-        ],
-    )]);
-    let packed = BTreeMap::from([(
-        0,
-        vec![
-            Cell::I(12),
-            Cell::I(12),
-            Cell::F(240_000.0),
-            Cell::I(12),
-            Cell::PackedHist(ttfb_bytes),
-            Cell::PackedHist(elapsed_bytes),
-        ],
-    )]);
+    let unpacked = vec![
+        Cell::I(12),
+        Cell::I(12),
+        Cell::F(240_000.0),
+        Cell::I(12),
+        Cell::H(Box::new(ttfb)),
+        Cell::H(Box::new(elapsed)),
+    ];
+    let packed = vec![
+        Cell::I(12),
+        Cell::I(12),
+        Cell::F(240_000.0),
+        Cell::I(12),
+        Cell::PackedHist(ttfb_bytes),
+        Cell::PackedHist(elapsed_bytes),
+    ];
     assert_eq!(
         GroupAcc::url_metrics(&packed),
         GroupAcc::url_metrics(&unpacked)
@@ -5340,8 +5341,9 @@ fn appended_shield_joins_settle_what_one_run_would() {
             join?.settle(i64::MAX, &mut routes)?;
             let counts: BTreeMap<String, i64> = routes
                 .values
+                .untimed()
                 .iter()
-                .map(|(route, rows)| (route.clone(), int(&rows[&0][0])))
+                .map(|(route, cells)| (route.clone(), int(&cells[0])))
                 .collect();
             Some((routes.total, counts))
         };
@@ -5359,10 +5361,15 @@ fn appended_shield_joins_settle_what_one_run_would() {
         };
         type Run = (Option<ShieldJoin>, GroupAcc);
         let append = |(join, mut routes): Run, (next, added): Run| {
-            for (route, rows) in added.values {
-                let count = int(&rows[&0][0]);
-                let held = routes.values.entry(route).or_default().entry(0);
-                let held = held.or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
+            let route_map = routes.values.untimed_mut();
+            let GroupRows::Untimed(added_map) = added.values else {
+                panic!("shield routes are untimed");
+            };
+            for (route, cells) in added_map {
+                let count = int(&cells[0]);
+                let held = route_map
+                    .entry(route)
+                    .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
                 held[0] = Cell::I(int(&held[0]) + count);
             }
             routes.total += added.total;
@@ -6110,4 +6117,280 @@ fn day_stop_vcpu_after_partial_decode_records_stop_detail() {
         "unexpected stop_detail: {:?}",
         ctx.report.stop_detail
     );
+}
+
+#[test]
+fn shield_edges_sparse_to_dense_promotion_roundtrip_and_collision_parity() {
+    let make_leg = |seg: u16, key: [u8; 5]| {
+        let mut leg = [0u8; summary::SHIELD_LEG_BYTES];
+        leg[..2].copy_from_slice(&seg.to_le_bytes());
+        leg[2..7].copy_from_slice(&key);
+        leg[16..19].copy_from_slice(b"CHI");
+        leg[19] = 1;
+        leg
+    };
+    let make_acc = |edges: ShieldJoin| {
+        let mut acc = Acc::new(Unit::Hour);
+        acc.sources = 1;
+        acc.shield_join = Some(edges);
+        acc
+    };
+
+    // Count == 0 omits mode tag.
+    let empty_raw = make_acc(ShieldJoin::default()).encode_partial();
+    let empty_back = Acc::decode_partial(&empty_raw, Unit::Hour).unwrap();
+    assert_eq!(empty_back.shield_join.as_ref().unwrap().edges.count, 0);
+    assert!(matches!(
+        empty_back.shield_join.as_ref().unwrap().edges.segments,
+        EdgeSegments::Sparse(_)
+    ));
+
+    // Fill 2,047 segments (with 2 entries in segment 0 so count == 2,048 while non_empty == 2,047).
+    let mut sparse = ShieldJoin::default();
+    let mut routes = GroupAcc::default();
+    let extra = make_leg(0, [9, 8, 7, 6, 5]);
+    sparse.push(0, &extra, &mut routes).unwrap();
+    for seg in 0..(EDGE_DENSE_THRESHOLD as u16 - 1) {
+        let leg = make_leg(seg, [1, 2, seg as u8, (seg >> 8) as u8, 0]);
+        sparse.push(0, &leg, &mut routes).unwrap();
+    }
+    assert_eq!(sparse.edges.count, EDGE_DENSE_THRESHOLD);
+    assert!(matches!(sparse.edges.segments, EdgeSegments::Sparse(_)));
+    let sparse_raw = make_acc(sparse).encode_partial();
+    // Tail: [shield_join tag=2][settled_before:8][count:4][mode=0][non_empty:2][...][win_len:4][foreign:1]
+    // Find the mode byte right after count: encode directly to inspect exact sparse header.
+    let mut sparse_enc = Vec::new();
+    let mut sparse_check = ShieldJoin::default();
+    sparse_check.push(0, &extra, &mut routes).unwrap();
+    for seg in 0..(EDGE_DENSE_THRESHOLD as u16 - 1) {
+        let leg = make_leg(seg, [1, 2, seg as u8, (seg >> 8) as u8, 0]);
+        sparse_check.push(0, &leg, &mut routes).unwrap();
+    }
+    ShieldJoin::encode(Some(&sparse_check), &mut sparse_enc).unwrap();
+    assert_eq!(sparse_enc[13], 0, "sparse mode tag must be 0");
+    assert_eq!(
+        u16::from_le_bytes([sparse_enc[14], sparse_enc[15]]),
+        (EDGE_DENSE_THRESHOLD - 1) as u16
+    );
+    let sparse_back = Acc::decode_partial(&sparse_raw, Unit::Hour).unwrap();
+    let sparse_back_join = sparse_back.shield_join.unwrap();
+    assert_eq!(sparse_back_join.edges.count, EDGE_DENSE_THRESHOLD);
+    assert!(matches!(
+        sparse_back_join.edges.segments,
+        EdgeSegments::Sparse(_)
+    ));
+
+    // Adding the 2,048th distinct segment promotes Sparse -> Dense.
+    let mut dense_join = sparse_back_join;
+    let trigger = make_leg(EDGE_DENSE_THRESHOLD as u16 - 1, [4, 5, 6, 7, 8]);
+    dense_join.push(0, &trigger, &mut routes).unwrap();
+    assert_eq!(dense_join.edges.count, EDGE_DENSE_THRESHOLD + 1);
+    assert!(matches!(dense_join.edges.segments, EdgeSegments::Dense(_)));
+    let mut dense_enc = Vec::new();
+    ShieldJoin::encode(Some(&dense_join), &mut dense_enc).unwrap();
+    assert_eq!(dense_enc[13], 1, "dense mode tag must be 1");
+    let dense_raw = make_acc(dense_join).encode_partial();
+    let dense_back = Acc::decode_partial(&dense_raw, Unit::Hour).unwrap();
+    let dense_back_join = dense_back.shield_join.unwrap();
+    assert_eq!(dense_back_join.edges.count, EDGE_DENSE_THRESHOLD + 1);
+    assert!(matches!(
+        dense_back_join.edges.segments,
+        EdgeSegments::Dense(_)
+    ));
+    assert!(
+        sparse_enc.len() < dense_enc.len(),
+        "sparse ({}) must be smaller than dense ({})",
+        sparse_enc.len(),
+        dense_enc.len()
+    );
+
+    // Collision / duplicate / matched / EDGE_SEGMENT_CAP parity across sparse & dense.
+    let mut sparse_a = ShieldJoin::default();
+    let mut sparse_b = Acc::fresh_after(Unit::Hour).shield_join.unwrap();
+    let mut shield_leg = make_leg(42, [10, 20, 30, 40, 0x05]);
+    shield_leg[19] = 0;
+    let edge_leg = make_leg(42, [10, 20, 30, 40, 0x05]);
+    let colliding_edge = {
+        let mut l = make_leg(42, [10, 20, 30, 40, 0x05]);
+        l[15] = 0xff; // differs only past the 14+38-bit prefix
+        l
+    };
+    sparse_a.push(0, &edge_leg, &mut routes).unwrap();
+    sparse_a.push(0, &shield_leg, &mut routes).unwrap();
+    sparse_a.settle(60_001, &mut routes).unwrap();
+    // Duplicate matching the 14+38-bit prefix after MATCHED rejects proof.
+    assert!(sparse_a
+        .push(60_001, &colliding_edge, &mut routes)
+        .is_none());
+
+    // Merging sparse into dense preserves matched+duplicate rejection and EDGE_SEGMENT_CAP.
+    let mut dense_target = dense_back_join;
+    sparse_b.push(0, &edge_leg, &mut routes).unwrap();
+    sparse_b.push(0, &shield_leg, &mut routes).unwrap();
+    sparse_b.settle(60_001, &mut routes).unwrap();
+    dense_target.append(sparse_b, &mut routes).unwrap();
+    assert!(dense_target
+        .push(60_001, &colliding_edge, &mut routes)
+        .is_none());
+
+    // Merging dense into sparse promotes target to dense and preserves matched+duplicate rejection.
+    let mut sparse_target = ShieldJoin::default();
+    let mut dense_after = Acc::fresh_after(Unit::Hour).shield_join.unwrap();
+    for seg in 0..(EDGE_DENSE_THRESHOLD as u16) {
+        dense_after
+            .push(
+                0,
+                &make_leg(seg, [2, 3, seg as u8, (seg >> 8) as u8, 0]),
+                &mut routes,
+            )
+            .unwrap();
+    }
+    dense_after.push(0, &edge_leg, &mut routes).unwrap();
+    dense_after.push(0, &shield_leg, &mut routes).unwrap();
+    dense_after.settle(60_001, &mut routes).unwrap();
+    sparse_target.append(dense_after, &mut routes).unwrap();
+    assert!(matches!(
+        sparse_target.edges.segments,
+        EdgeSegments::Dense(_)
+    ));
+    assert!(sparse_target
+        .push(60_001, &colliding_edge, &mut routes)
+        .is_none());
+
+    // Fill segment 500 to EDGE_SEGMENT_CAP in dense and confirm entry 65 fails.
+    let mut cap_join = ShieldJoin::default();
+    for seg in 0..(EDGE_DENSE_THRESHOLD as u16) {
+        cap_join
+            .push(0, &make_leg(seg, [0, 0, 0, 0, 0]), &mut routes)
+            .unwrap();
+    }
+    for i in 1..EDGE_SEGMENT_CAP {
+        cap_join
+            .push(0, &make_leg(500, [i as u8, 0, 0, 0, 0]), &mut routes)
+            .unwrap();
+    }
+    assert!(cap_join
+        .push(
+            0,
+            &make_leg(500, [EDGE_SEGMENT_CAP as u8, 0, 0, 0, 0]),
+            &mut routes
+        )
+        .is_none());
+}
+
+#[test]
+fn shield_edges_wire_rejects_malformed_mode_sparse_and_dense_headers() {
+    let wrap = |tail: &[u8]| {
+        let mut raw = PARTIAL_MAGIC.to_vec();
+        raw.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
+        raw.extend_from_slice(&0u32.to_le_bytes()); // overview
+        raw.extend_from_slice(&0u32.to_le_bytes()); // minutes
+        raw.extend_from_slice(&0u32.to_le_bytes()); // fields
+        raw.extend_from_slice(&0u32.to_le_bytes()); // sessions
+        for _ in 0..GROUPS.len() {
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u32.to_le_bytes()); // sample
+        raw.extend_from_slice(&0u32.to_le_bytes()); // pivots
+        raw.extend_from_slice(&0u32.to_le_bytes()); // field_ip_sources
+        raw.push(2); // shield_join tag
+        raw.extend_from_slice(&0i64.to_le_bytes()); // settled_before
+        raw.extend_from_slice(tail);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // windows
+        raw.push(0); // foreign
+        raw
+    };
+    let expect_err = |tail: &[u8], expected: &str| {
+        assert_eq!(
+            Acc::decode_partial(&wrap(tail), Unit::Hour)
+                .err()
+                .as_deref(),
+            Some(expected)
+        );
+    };
+
+    // Invalid mode tag.
+    let mut bad_mode = 1u32.to_le_bytes().to_vec();
+    bad_mode.push(2);
+    bad_mode.extend_from_slice(&[0; 8]);
+    expect_err(&bad_mode, "partial_unreadable:shield_edges_mode");
+
+    // Sparse non_empty == 0 and >= EDGE_DENSE_THRESHOLD.
+    for ne in [0u16, EDGE_DENSE_THRESHOLD as u16] {
+        let mut t = 1u32.to_le_bytes().to_vec();
+        t.push(0);
+        t.extend_from_slice(&ne.to_le_bytes());
+        t.extend_from_slice(&[0; 8]);
+        expect_err(&t, "partial_unreadable:shield_edges_sparse");
+    }
+
+    // Sparse seg >= EDGE_SEGMENTS.
+    let mut bad_seg = 1u32.to_le_bytes().to_vec();
+    bad_seg.push(0);
+    bad_seg.extend_from_slice(&1u16.to_le_bytes());
+    bad_seg.extend_from_slice(&(EDGE_SEGMENTS as u16).to_le_bytes());
+    bad_seg.push(1);
+    bad_seg.extend_from_slice(&[0; 5]);
+    expect_err(&bad_seg, "partial_unreadable:shield_edges_seg");
+
+    // Sparse duplicate segment.
+    let mut dup_seg = 2u32.to_le_bytes().to_vec();
+    dup_seg.push(0);
+    dup_seg.extend_from_slice(&2u16.to_le_bytes());
+    for _ in 0..2 {
+        dup_seg.extend_from_slice(&7u16.to_le_bytes());
+        dup_seg.push(1);
+        dup_seg.extend_from_slice(&[0; 5]);
+    }
+    expect_err(&dup_seg, "partial_unreadable:shield_edges_dup_seg");
+
+    // Dense with non_empty < EDGE_DENSE_THRESHOLD.
+    let mut sparse_in_dense = 1u32.to_le_bytes().to_vec();
+    sparse_in_dense.push(1);
+    sparse_in_dense.push(1);
+    sparse_in_dense.resize(sparse_in_dense.len() + EDGE_SEGMENTS - 1, 0);
+    sparse_in_dense.extend_from_slice(&[0; 5]);
+    expect_err(&sparse_in_dense, "partial_unreadable:shield_edges_dense");
+
+    // Dense with len > EDGE_SEGMENT_CAP.
+    let mut over_cap = (EDGE_SEGMENT_CAP as u32 + 1).to_le_bytes().to_vec();
+    over_cap.push(1);
+    over_cap.push(EDGE_SEGMENT_CAP as u8 + 1);
+    over_cap.resize(over_cap.len() + EDGE_SEGMENTS - 1, 0);
+    expect_err(&over_cap, "partial_unreadable:shield_edges_seg_cap");
+
+    // Dense with total != count.
+    let mut mismatch = (EDGE_DENSE_THRESHOLD as u32 + 1).to_le_bytes().to_vec();
+    mismatch.push(1);
+    mismatch.resize(mismatch.len() + EDGE_DENSE_THRESHOLD, 1);
+    mismatch.resize(mismatch.len() + EDGE_SEGMENTS - EDGE_DENSE_THRESHOLD, 0);
+    mismatch.resize(mismatch.len() + EDGE_DENSE_THRESHOLD * 5, 0);
+    expect_err(&mismatch, "partial_unreadable:shield_edges_mismatch");
+}
+
+#[test]
+fn untimed_group_omits_bucket_wire_overhead_and_v12_invalidates_v11() {
+    assert_eq!(PARTIAL_VERSION, 12);
+    let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
+    let v11_layout = Acc::layout().replacen("request:v12", "request:v11", 1);
+    assert_ne!(partial_fp(&v11_layout, names), partial_fingerprint(names));
+
+    let mut base = Acc::new(Unit::Hour);
+    base.sources = 1;
+    let empty_len = base.encode_partial().len();
+
+    let dims_idx = group_index("dims").unwrap();
+    let gacc = base.group_acc(dims_idx, "country");
+    gacc.sources = 1;
+    gacc.total = 2;
+    for (k, v) in [("US", 1), ("DE", 1)] {
+        gacc.values.untimed_mut().insert(k.into(), vec![Cell::I(v)]);
+    }
+    let with_two = base.encode_partial().len();
+    // Field header: str("country")=11 + total(8) + truncated(1) + sources(8) + v_len(4) = 32 bytes.
+    // Per untimed value: str(4+2) + cells_len(4) + tag(1) + i64(8) = 19 bytes (no r_len(4) + bucket(8)).
+    assert_eq!(with_two - empty_len, 32 + 2 * 19);
+    let decoded = Acc::decode_partial(&base.encode_partial(), Unit::Hour).unwrap();
+    assert_eq!(decoded.groups[dims_idx]["country"].values.len(), 2);
 }

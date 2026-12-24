@@ -965,69 +965,122 @@ pub(super) struct FieldAcc {
 
 pub(super) type SessionKey = (String, Option<String>);
 
-/// One field of a [`Group`]: per value, per bucket (0 when untimed), the summed cells.
+/// Per-value rows for a [`GroupAcc`]: untimed groups store one row directly per value.
+pub(super) enum GroupRows {
+    Untimed(FastMap<String, Vec<Cell>>),
+    Timed(FastMap<String, BTreeMap<i64, Vec<Cell>>>),
+}
+
+impl Default for GroupRows {
+    fn default() -> Self {
+        Self::Untimed(FastMap::default())
+    }
+}
+
+impl GroupRows {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Untimed(map) => map.len(),
+            Self::Timed(map) => map.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn untimed(&self) -> &FastMap<String, Vec<Cell>> {
+        match self {
+            Self::Untimed(map) => map,
+            Self::Timed(_) => panic!("expected untimed group rows"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn untimed_mut(&mut self) -> &mut FastMap<String, Vec<Cell>> {
+        match self {
+            Self::Untimed(map) => map,
+            Self::Timed(_) => panic!("expected untimed group rows"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn timed(&self) -> &FastMap<String, BTreeMap<i64, Vec<Cell>>> {
+        match self {
+            Self::Timed(map) => map,
+            Self::Untimed(_) => panic!("expected timed group rows"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn timed_mut(&mut self) -> &mut FastMap<String, BTreeMap<i64, Vec<Cell>>> {
+        match self {
+            Self::Timed(map) => map,
+            Self::Untimed(_) => panic!("expected timed group rows"),
+        }
+    }
+}
+
+/// One field of a [`Group`]: per value, summed cells (per bucket when timed).
 #[derive(Default)]
 pub(super) struct GroupAcc {
     /// Requests of every value, including cut ones.
     pub(super) total: i64,
     pub(super) truncated: bool,
-    pub(super) values: FastMap<String, BTreeMap<i64, Vec<Cell>>>,
+    pub(super) values: GroupRows,
     /// Folded sources (weighted like `Acc::sources`) with this field's `dim_totals` row.
     pub(super) sources: u64,
 }
 
 impl GroupAcc {
-    pub(super) fn requests(rows: &BTreeMap<i64, Vec<Cell>>) -> i64 {
-        rows.values().map(|c| int(&c[0])).sum()
+    pub(super) fn new(timed: bool) -> Self {
+        Self {
+            values: if timed {
+                GroupRows::Timed(FastMap::default())
+            } else {
+                GroupRows::Untimed(FastMap::default())
+            },
+            ..Default::default()
+        }
     }
 
-    fn ip_win_score(rows: &BTreeMap<i64, Vec<Cell>>) -> (i64, i64) {
-        let mut suspicious = 0i64;
-        let mut total = 0i64;
-        for c in rows.values() {
-            suspicious = suspicious.saturating_add(int(c.first().unwrap_or(&Cell::Null)));
-            total = total.saturating_add(int(c.get(4).unwrap_or(&Cell::Null)));
-        }
+    pub(super) fn requests_cells(c: &[Cell]) -> i64 {
+        int(&c[0])
+    }
+
+    pub(super) fn requests(rows: &BTreeMap<i64, Vec<Cell>>) -> i64 {
+        rows.values().map(|c| Self::requests_cells(c)).sum()
+    }
+
+    fn ip_win_score(c: &[Cell]) -> (i64, i64) {
+        let suspicious = int(c.first().unwrap_or(&Cell::Null));
+        let total = int(c.get(4).unwrap_or(&Cell::Null));
         (suspicious, total)
     }
 
-    fn ip_rsa_score(rows: &BTreeMap<i64, Vec<Cell>>) -> i64 {
-        rows.values()
-            .map(|c| match c.get(5) {
-                Some(Cell::F(v)) if v.is_finite() => *v as i64,
-                Some(Cell::I(v)) => *v,
-                _ => 0,
-            })
-            .sum()
+    fn ip_rsa_score(c: &[Cell]) -> i64 {
+        match c.get(5) {
+            Some(Cell::F(v)) if v.is_finite() => *v as i64,
+            Some(Cell::I(v)) => *v,
+            _ => 0,
+        }
     }
 
     /// `(requests, elapsed_max_us, elapsed_avg_us, ttfb_max_us)` for a `urls/url` entry (`URL_COLS`).
-    pub(super) fn url_metrics(rows: &BTreeMap<i64, Vec<Cell>>) -> (i64, i64, i64, i64) {
-        let mut reqs: i64 = 0;
-        let mut elapsed_sum = 0.0f64;
-        let mut elapsed_cnt: i64 = 0;
-        let mut elapsed_max: i64 = 0;
-        let mut ttfb_max: i64 = 0;
+    pub(super) fn url_metrics(c: &[Cell]) -> (i64, i64, i64, i64) {
         let cell_max = |cell: Option<&Cell>| match cell {
             Some(Cell::H(h)) if !h.is_empty() => Some(h.max),
             Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes),
             _ => None,
         };
-        for c in rows.values() {
-            reqs = reqs.saturating_add(int(c.first().unwrap_or(&Cell::Null)));
-            if let Some(Cell::F(s)) = c.get(2) {
-                elapsed_sum += *s;
-            }
-            if let Some(Cell::I(cnt)) = c.get(3) {
-                elapsed_cnt = elapsed_cnt.saturating_add(*cnt);
-            }
-            if let Some(max) = cell_max(c.get(4)) {
-                ttfb_max = ttfb_max.max(max);
-            }
-            if let Some(max) = cell_max(c.get(5)) {
-                elapsed_max = elapsed_max.max(max);
-            }
-        }
+        let reqs = int(c.first().unwrap_or(&Cell::Null));
+        let elapsed_sum = match c.get(2) {
+            Some(Cell::F(s)) => *s,
+            _ => 0.0,
+        };
+        let elapsed_cnt = match c.get(3) {
+            Some(Cell::I(cnt)) => *cnt,
+            _ => 0,
+        };
+        let ttfb_max = cell_max(c.get(4)).unwrap_or(0);
+        let elapsed_max = cell_max(c.get(5)).unwrap_or(0);
         let elapsed_avg = if elapsed_cnt > 0 {
             (elapsed_sum / elapsed_cnt as f64) as i64
         } else {
@@ -1037,7 +1090,7 @@ impl GroupAcc {
     }
 
     fn url_selection_flags(
-        entries: &[(&String, &BTreeMap<i64, Vec<Cell>>)],
+        entries: &[(&String, &[Cell])],
         cut: usize,
         min_requests: i64,
     ) -> Vec<bool> {
@@ -1047,7 +1100,7 @@ impl GroupAcc {
         }
         let metrics: Vec<(i64, i64, i64, i64)> = entries
             .iter()
-            .map(|(_, rows)| Self::url_metrics(rows))
+            .map(|(_, cells)| Self::url_metrics(cells))
             .collect();
         let mut selected = vec![false; n];
         let mut order: Vec<usize> = (0..n).collect();
@@ -1115,14 +1168,17 @@ impl GroupAcc {
     }
 
     fn retain_urls(&mut self, keep: usize, min_requests: i64) -> bool {
-        if self.values.len() <= keep {
+        let GroupRows::Untimed(map) = &mut self.values else {
+            unreachable!("urls group is untimed");
+        };
+        if map.len() <= keep {
             return false;
         }
         if keep == 0 {
-            self.values.clear();
+            map.clear();
             return true;
         }
-        let entries: Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> = self.values.iter().collect();
+        let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
         let selected = Self::url_selection_flags(&entries, keep, min_requests);
         let drop_keys: std::collections::HashSet<String> = entries
             .into_iter()
@@ -1130,44 +1186,49 @@ impl GroupAcc {
             .filter(|&((_, _), keep_flag)| !keep_flag)
             .map(|((k, _), _)| k.clone())
             .collect();
-        self.values.retain(|k, _| !drop_keys.contains(k));
+        map.retain(|k, _| !drop_keys.contains(k));
         true
     }
 
-    pub(super) fn ranked_urls(
-        &self,
-        cut: usize,
-        min_requests: i64,
-    ) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
-        let entries: Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> = self.values.iter().collect();
+    pub(super) fn ranked_urls(&self, cut: usize, min_requests: i64) -> Vec<(&String, &[Cell])> {
+        let GroupRows::Untimed(map) = &self.values else {
+            unreachable!("urls group is untimed");
+        };
+        let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
         let selected = Self::url_selection_flags(&entries, cut, min_requests);
         let mut kept: Vec<_> = entries
             .into_iter()
             .zip(selected)
             .filter(|&(_, keep_flag)| keep_flag)
-            .map(|(entry, _)| (Self::requests(entry.1), entry.0, entry.1))
+            .map(|(entry, _)| (Self::requests_cells(entry.1), entry.0, entry.1))
             .collect();
         kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        kept.into_iter().map(|(_, v, rows)| (v, rows)).collect()
+        kept.into_iter().map(|(_, v, cells)| (v, cells)).collect()
     }
 
-    /// Values by `score desc, value asc`.
-    fn ranked_by<R: Ord>(
-        &self,
-        score: impl Fn(&BTreeMap<i64, Vec<Cell>>) -> R,
-    ) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
-        let mut ranked: Vec<_> = self
-            .values
+    /// Untimed values by `score desc, value asc`.
+    fn ranked_untimed_by<R: Ord>(
+        map: &FastMap<String, Vec<Cell>>,
+        score: impl Fn(&[Cell]) -> R,
+    ) -> Vec<(&String, &[Cell])> {
+        let mut ranked: Vec<_> = map
             .iter()
-            .map(|(v, rows)| (score(rows), v, rows))
+            .map(|(v, cells)| (score(cells), v, cells.as_slice()))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked.into_iter().map(|(_, v, cells)| (v, cells)).collect()
+    }
+
+    /// Timed values by `(requests desc, value asc)`.
+    fn ranked_timed(
+        map: &FastMap<String, BTreeMap<i64, Vec<Cell>>>,
+    ) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
+        let mut ranked: Vec<_> = map
+            .iter()
+            .map(|(v, rows)| (Self::requests(rows), v, rows))
             .collect();
         ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         ranked.into_iter().map(|(_, v, rows)| (v, rows)).collect()
-    }
-
-    /// Values by `(requests desc, value asc)`.
-    fn ranked(&self) -> Vec<(&String, &BTreeMap<i64, Vec<Cell>>)> {
-        self.ranked_by(Self::requests)
     }
 }
 
@@ -1217,13 +1278,25 @@ pub(super) const PENDING_ROUTES: &str = "!pending";
 pub(in crate::ingest) const EDGE_SEGMENTS: usize = 1 << 14;
 pub(in crate::ingest) const EDGE_SEGMENT_CAP: usize = 64;
 pub(in crate::ingest) const MAX_EDGE_PREFIXES: usize = (2 << 20) / 5;
+pub(super) const EDGE_DENSE_THRESHOLD: usize = 2_048;
+
+pub(super) enum EdgeSegments {
+    Sparse(FastMap<u16, Vec<[u8; 5]>>),
+    Dense(Vec<Vec<[u8; 5]>>),
+}
+
+impl Default for EdgeSegments {
+    fn default() -> Self {
+        Self::Sparse(FastMap::default())
+    }
+}
 
 // An evicted edge can still invalidate a later match, and vice versa. Store
 // 14 bits in the segment index and 38 bits plus two flags in five bytes.
 // Collisions can only withhold proof; the join itself uses all 128 ID bits.
 #[derive(Default)]
 pub(super) struct EdgeIndex {
-    pub(super) segments: Vec<Vec<[u8; 5]>>,
+    pub(super) segments: EdgeSegments,
     pub(super) count: usize,
 }
 
@@ -1245,32 +1318,77 @@ impl EdgeIndex {
         if !matched {
             return self.add(segment, key);
         }
-        let entry = Self::find(self.segments.get_mut(segment)?, &key)?;
+        let entries = match &mut self.segments {
+            EdgeSegments::Sparse(map) => map.get_mut(&(segment as u16))?,
+            EdgeSegments::Dense(dense) => dense.get_mut(segment)?,
+        };
+        let entry = Self::find(entries, &key)?;
         entry[4] |= Self::MATCHED;
         (entry[4] & Self::FLAGS != Self::FLAGS).then_some(())
     }
 
-    fn add(&mut self, segment: usize, key: [u8; 5]) -> Option<()> {
-        if self.segments.is_empty() {
-            self.segments.resize_with(EDGE_SEGMENTS, Vec::new);
-        }
-        let entries = &mut self.segments[segment];
+    fn push_into(entries: &mut Vec<[u8; 5]>, count: &mut usize, key: [u8; 5]) -> Option<()> {
         if let Some(entry) = Self::find(entries, &key) {
             entry[4] |= key[4] & Self::FLAGS | Self::DUPLICATE;
             return (entry[4] & Self::FLAGS != Self::FLAGS).then_some(());
         }
-        if entries.len() >= EDGE_SEGMENT_CAP || self.count >= MAX_EDGE_PREFIXES {
+        if entries.len() >= EDGE_SEGMENT_CAP || *count >= MAX_EDGE_PREFIXES {
             return None;
         }
         entries.push(key);
-        self.count += 1;
+        *count += 1;
         Some(())
     }
 
+    fn add(&mut self, segment: usize, key: [u8; 5]) -> Option<()> {
+        match &mut self.segments {
+            EdgeSegments::Sparse(map) => {
+                let seg = segment as u16;
+                if let Some(entries) = map.get_mut(&seg) {
+                    return Self::push_into(entries, &mut self.count, key);
+                }
+                if self.count >= MAX_EDGE_PREFIXES {
+                    return None;
+                }
+                if map.len() + 1 >= EDGE_DENSE_THRESHOLD {
+                    let mut dense = Vec::with_capacity(EDGE_SEGMENTS);
+                    dense.resize_with(EDGE_SEGMENTS, Vec::new);
+                    for (old_seg, entries) in map.drain() {
+                        dense[usize::from(old_seg)] = entries;
+                    }
+                    dense[segment].push(key);
+                    self.count += 1;
+                    self.segments = EdgeSegments::Dense(dense);
+                } else {
+                    map.insert(seg, vec![key]);
+                    self.count += 1;
+                }
+                Some(())
+            }
+            EdgeSegments::Dense(dense) => {
+                Self::push_into(&mut dense[segment], &mut self.count, key)
+            }
+        }
+    }
+
     fn merge(&mut self, other: Self) -> Option<()> {
-        for (segment, entries) in other.segments.into_iter().enumerate() {
-            for key in entries {
-                self.add(segment, key)?;
+        if other.count == 0 {
+            return Some(());
+        }
+        match other.segments {
+            EdgeSegments::Sparse(map) => {
+                for (seg, entries) in map {
+                    for key in entries {
+                        self.add(usize::from(seg), key)?;
+                    }
+                }
+            }
+            EdgeSegments::Dense(dense) => {
+                for (segment, entries) in dense.into_iter().enumerate() {
+                    for key in entries {
+                        self.add(segment, key)?;
+                    }
+                }
             }
         }
         Some(())
@@ -1429,11 +1547,11 @@ impl ShieldJoin {
                 let edge_pop = std::str::from_utf8(&edge[16..19]).ok()?;
                 let shield_pop = std::str::from_utf8(&shield[16..19]).ok()?;
                 let key = serde_json::to_string(&(edge_pop, shield_pop)).ok()?;
-                let cells = routes
-                    .values
+                let GroupRows::Untimed(route_map) = &mut routes.values else {
+                    return None;
+                };
+                let cells = route_map
                     .entry(key)
-                    .or_default()
-                    .entry(0)
                     .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
                 let [Cell::I(count), hist, Cell::I(_)] = cells.as_mut_slice() else {
                     return None;
@@ -1456,7 +1574,7 @@ impl ShieldJoin {
                     let Cell::H(h) = hist else { return None };
                     h.add(i64::from(delta));
                 }
-                if routes.values.len() > summary::SHIELD_ROUTE_K {
+                if route_map.len() > summary::SHIELD_ROUTE_K {
                     return None;
                 }
             }
@@ -1717,9 +1835,10 @@ impl Acc {
     }
 
     pub(super) fn group_acc(&mut self, group: usize, field: &str) -> &mut GroupAcc {
+        let timed = GROUPS[group].timed;
         let fields = &mut self.groups[group];
         if !fields.contains_key(field) {
-            fields.insert(field.to_owned(), GroupAcc::default());
+            fields.insert(field.to_owned(), GroupAcc::new(timed));
         }
         fields.get_mut(field).expect("inserted")
     }
@@ -2148,25 +2267,44 @@ impl Acc {
                     return;
                 };
                 let group = &GROUPS[g];
-                let bucket = if group.timed {
-                    let step = if group.name == MINUTE_GROUP {
-                        summary::MINUTE_MS
-                    } else {
-                        self.step
-                    };
-                    cols.i(C::Bucket, i).unwrap_or_default().div_euclid(step) * step
+                let step = if group.name == MINUTE_GROUP {
+                    summary::MINUTE_MS
                 } else {
-                    0
+                    self.step
                 };
                 let acc = self.group_acc(g, f_str);
-                let rows = match acc.values.get_mut(v_str) {
-                    Some(rows) => rows,
-                    None => acc.values.entry(v_str.to_owned()).or_default(),
-                };
-                match rows.get_mut(&bucket) {
-                    Some(cells) => cols.merge_into(cells, group.cols, i, repack_merged, scratch),
-                    None => {
-                        rows.insert(bucket, cols.cells(group.cols, i));
+                if group.timed {
+                    let bucket = cols.i(C::Bucket, i).unwrap_or_default().div_euclid(step) * step;
+                    let GroupRows::Timed(map) = &mut acc.values else {
+                        unreachable!("timed group must hold timed rows");
+                    };
+                    match map.get_mut(v_str) {
+                        Some(rows) => match rows.get_mut(&bucket) {
+                            Some(cells) => {
+                                cols.merge_into(cells, group.cols, i, repack_merged, scratch)
+                            }
+                            None => {
+                                rows.insert(bucket, cols.cells(group.cols, i));
+                            }
+                        },
+                        None => {
+                            map.insert(
+                                v_str.to_owned(),
+                                BTreeMap::from([(bucket, cols.cells(group.cols, i))]),
+                            );
+                        }
+                    }
+                } else {
+                    let GroupRows::Untimed(map) = &mut acc.values else {
+                        unreachable!("untimed group must hold untimed rows");
+                    };
+                    match map.get_mut(v_str) {
+                        Some(cells) => {
+                            cols.merge_into(cells, group.cols, i, repack_merged, scratch)
+                        }
+                        None => {
+                            map.insert(v_str.to_owned(), cols.cells(group.cols, i));
+                        }
                     }
                 }
             }
@@ -2215,11 +2353,22 @@ impl Acc {
                 } else if group.name == "urls" && field == "asn" {
                     acc.retain_urls(cut, 10)
                 } else if group.name == "ins_ip" && field == "ip_win" {
-                    retain_top_by(&mut acc.values, cut, GroupAcc::ip_win_score)
+                    let GroupRows::Untimed(map) = &mut acc.values else {
+                        unreachable!("ins_ip group is untimed");
+                    };
+                    retain_top_by(map, cut, |c| GroupAcc::ip_win_score(c))
                 } else if group.name == "ins_ip" && field == "ip_rsa" {
-                    retain_top_by(&mut acc.values, cut, GroupAcc::ip_rsa_score)
+                    let GroupRows::Untimed(map) = &mut acc.values else {
+                        unreachable!("ins_ip group is untimed");
+                    };
+                    retain_top_by(map, cut, |c| GroupAcc::ip_rsa_score(c))
                 } else {
-                    retain_top(&mut acc.values, cut, GroupAcc::requests)
+                    match &mut acc.values {
+                        GroupRows::Untimed(map) => {
+                            retain_top(map, cut, |c| GroupAcc::requests_cells(c))
+                        }
+                        GroupRows::Timed(map) => retain_top(map, cut, GroupAcc::requests),
+                    }
                 };
                 if cut_any {
                     acc.truncated = true;
@@ -2697,43 +2846,86 @@ impl Acc {
                     {
                         continue;
                     }
+                    debug_assert_eq!(matches!(acc.values, GroupRows::Timed(_)), group.timed);
                     let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
-                    let mut ranked = if group.name == "urls" && field == "url" {
-                        acc.ranked_urls(cut, 5)
-                    } else if group.name == "urls" && field == "asn" {
-                        acc.ranked_urls(cut, 10)
-                    } else if group.name == "ins_ip" && field == "ip_win" {
-                        acc.ranked_by(GroupAcc::ip_win_score)
-                    } else if group.name == "ins_ip" && field == "ip_rsa" {
-                        acc.ranked_by(GroupAcc::ip_rsa_score)
-                    } else {
-                        acc.ranked()
-                    };
-                    let truncated = acc.truncated || ranked.len() > cut;
-                    ranked.truncate(cut);
-                    out.push(&[
-                        (C::Bundle, V::S("dim_totals")),
-                        (C::Bucket, V::I(bucket)),
-                        (C::FieldName, V::S(&field)),
-                        (C::Value, V::S(group.name)),
-                        (C::Requests, V::I(acc.total)),
-                        (C::Truncated, V::B(truncated)),
-                    ]);
-                    flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
-                    for (value, rows) in ranked {
-                        for (b, cells) in rows {
-                            row(
-                                &mut out,
-                                &[
-                                    (C::Bundle, V::S(group.name)),
-                                    (C::Bucket, V::I(if group.timed { *b } else { bucket })),
-                                    (C::FieldName, V::S(&field)),
-                                    (C::Value, V::S(value)),
-                                ],
-                                group.cols,
-                                cells,
-                            );
+                    match &acc.values {
+                        GroupRows::Untimed(map) => {
+                            let mut ranked = if group.name == "urls" && field == "url" {
+                                acc.ranked_urls(cut, 5)
+                            } else if group.name == "urls" && field == "asn" {
+                                acc.ranked_urls(cut, 10)
+                            } else if group.name == "ins_ip" && field == "ip_win" {
+                                GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score)
+                            } else if group.name == "ins_ip" && field == "ip_rsa" {
+                                GroupAcc::ranked_untimed_by(map, GroupAcc::ip_rsa_score)
+                            } else {
+                                GroupAcc::ranked_untimed_by(map, GroupAcc::requests_cells)
+                            };
+                            let truncated = acc.truncated || ranked.len() > cut;
+                            ranked.truncate(cut);
+                            out.push(&[
+                                (C::Bundle, V::S("dim_totals")),
+                                (C::Bucket, V::I(bucket)),
+                                (C::FieldName, V::S(&field)),
+                                (C::Value, V::S(group.name)),
+                                (C::Requests, V::I(acc.total)),
+                                (C::Truncated, V::B(truncated)),
+                            ]);
                             flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
+                            for (value, cells) in ranked {
+                                row(
+                                    &mut out,
+                                    &[
+                                        (C::Bundle, V::S(group.name)),
+                                        (C::Bucket, V::I(bucket)),
+                                        (C::FieldName, V::S(&field)),
+                                        (C::Value, V::S(value)),
+                                    ],
+                                    group.cols,
+                                    cells,
+                                );
+                                flush_if_full(
+                                    &mut out,
+                                    section_groups,
+                                    &mut writer,
+                                    &mut layout_rg,
+                                )?;
+                            }
+                        }
+                        GroupRows::Timed(map) => {
+                            let mut ranked = GroupAcc::ranked_timed(map);
+                            let truncated = acc.truncated || ranked.len() > cut;
+                            ranked.truncate(cut);
+                            out.push(&[
+                                (C::Bundle, V::S("dim_totals")),
+                                (C::Bucket, V::I(bucket)),
+                                (C::FieldName, V::S(&field)),
+                                (C::Value, V::S(group.name)),
+                                (C::Requests, V::I(acc.total)),
+                                (C::Truncated, V::B(truncated)),
+                            ]);
+                            flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
+                            for (value, rows) in ranked {
+                                for (b, cells) in rows {
+                                    row(
+                                        &mut out,
+                                        &[
+                                            (C::Bundle, V::S(group.name)),
+                                            (C::Bucket, V::I(*b)),
+                                            (C::FieldName, V::S(&field)),
+                                            (C::Value, V::S(value)),
+                                        ],
+                                        group.cols,
+                                        cells,
+                                    );
+                                    flush_if_full(
+                                        &mut out,
+                                        section_groups,
+                                        &mut writer,
+                                        &mut layout_rg,
+                                    )?;
+                                }
+                            }
                         }
                     }
                 }
@@ -2977,17 +3169,23 @@ mod layout_tests {
         gacc.sources = 1;
         gacc.total = count as i64;
         for i in 0..count {
-            let mut rows = BTreeMap::new();
-            let nb = if group.timed { buckets } else { 1 };
-            for b in 0..nb {
-                let bucket = if group.timed {
-                    base_bucket + b as i64 * 300_000
-                } else {
-                    0
-                };
-                rows.insert(bucket, make_cells(group.cols, (idx * 1000 + i + b) as i64));
+            if group.timed {
+                let mut rows = BTreeMap::new();
+                for b in 0..buckets {
+                    rows.insert(
+                        base_bucket + b as i64 * 300_000,
+                        make_cells(group.cols, (idx * 1000 + i + b) as i64),
+                    );
+                }
+                gacc.values
+                    .timed_mut()
+                    .insert(format!("{field}-{i:04}"), rows);
+            } else {
+                gacc.values.untimed_mut().insert(
+                    format!("{field}-{i:04}"),
+                    make_cells(group.cols, (idx * 1000 + i) as i64),
+                );
             }
-            gacc.values.insert(format!("{field}-{i:04}"), rows);
         }
     }
 
