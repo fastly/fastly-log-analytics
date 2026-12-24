@@ -1054,3 +1054,119 @@ def test_projection_custom_cards_execute_chunks_in_parallel_and_isolate_errors()
     assert [(e.value, e.count) for e in resp.data["probe_0"].top] == [("ok", 5)]
     assert resp.data["probe_tail"].total == 0
     assert not resp.data["probe_tail"].top
+
+
+def test_bundle_reuses_ua_rollup_and_fuses_virtual_custom_cards(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.high_scale import security as hs_security
+    from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    classified_inputs: list[list[tuple[str, int]]] = []
+
+    def _fake_classify(pairs: list[tuple[str, int]], limit: int) -> list[dict[str, Any]]:
+        classified_inputs.append(list(pairs))
+        return (
+            [{"name": "Googlebot", "id": "googlebot", "category": "search", "request_count": pairs[0][1]}]
+            if pairs
+            else []
+        )
+
+    monkeypatch.setattr(hs_security, "classify_ua_counts", _fake_classify)
+
+    seen: list[str] = []
+    crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+
+    def execute(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append(sql)
+        if "chart_bucket" in sql:
+            return [{"chart_bucket": _START, "value": 50}]
+        if "FROM request_aggregates" in sql:
+            dims = [str(v) for k, v in params.items() if k.startswith(("dim_", "mdim_", "hdim_"))]
+            rows: list[dict[str, Any]] = []
+            if "cache" in dims:
+                rows.append({"dimension": "cache", "value": "HIT", "aggregate_count": 50, "dim_total": 50})
+            if "country" in dims:
+                rows.append({"dimension": "country", "value": "US", "aggregate_count": 50, "dim_total": 50})
+            if "ua" in dims:
+                rows.append({"dimension": "ua", "value": crawler, "aggregate_count": 40, "dim_total": 50})
+                rows.extend(
+                    {
+                        "dimension": "ua",
+                        "value": f"Browser/{i}",
+                        "aggregate_count": 10 - i if i < 10 else 0,
+                        "dim_total": 50,
+                    }
+                    for i in range(12)
+                )
+            return rows
+        if "arrayConcat(" in sql and "FROM request_facts" in sql:
+            return [
+                *[{"field_name": "edge_score_reason", "v": f"r{i}", "c": 20 - i, "nn_total": 100} for i in range(12)],
+                {"field_name": "edge_score_reason_ind", "v": "sig_a", "c": 30, "nn_total": 45},
+                {"field_name": "edge_score_reason_ind", "v": "sig_b", "c": 15, "nn_total": 45},
+            ]
+        return []
+
+    client = FakeRealCHClient(execute)
+    svc = HighScaleService("svc-cards", client, b"secret", _watermark())
+    res = hs_dashboard.bundle(
+        svc,
+        AggregatesRequest(
+            fields=["cache", "ua", "edge_score_reason", "edge_score_reason_ind"],
+        ),
+        _START,
+        _END,
+    )
+
+    assert not any("/* hs_security:top_bots_ua */" in sql for sql in seen)
+    assert any(
+        f"LIMIT {_BOT_UA_CLASSIFY_LIMIT + 1}" in sql or f"THEN {_BOT_UA_CLASSIFY_LIMIT + 1}" in sql for sql in seen
+    )
+    fact_sqls = [sql for sql in seen if "FROM request_facts" in sql]
+    assert len(fact_sqls) == 1
+    assert "arrayConcat(" in fact_sqls[0]
+    assert "CAST('edge_score_reason_ind' AS String)" in fact_sqls[0]
+    assert "LIMIT 100 BY field_name" in fact_sqls[0]
+    assert len(res["aggregates"].data["ua"].top) == 10
+    assert len(res["aggregates"].data["edge_score_reason"].top) == 10
+    assert [(e.value, e.count) for e in res["aggregates"].data["edge_score_reason_ind"].top] == [
+        ("sig_a", 30),
+        ("sig_b", 15),
+    ]
+    assert classified_inputs and classified_inputs[0][0] == (crawler, 40)
+    assert any("Googlebot" in str(b.get("name") or "") for b in res["top_bots"].model_dump()["bots"])
+
+    # Warm dashboard memo with cold top_bots memo must not deadlock and must fall back cleanly.
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    seen.clear()
+    res_warm_dash = hs_dashboard.bundle(
+        svc,
+        AggregatesRequest(
+            fields=["cache", "ua", "edge_score_reason", "edge_score_reason_ind"],
+        ),
+        _START,
+        _END,
+    )
+    assert res_warm_dash["aggregates"].is_cached is True
+    assert any("/* hs_security:top_bots_ua */" in sql for sql in seen)
+
+    # Fields excluding "ua" must not deadlock and must fall back cleanly.
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    seen.clear()
+    res_no_ua = hs_dashboard.bundle(
+        svc,
+        AggregatesRequest(fields=["cache"]),
+        _START,
+        _END,
+    )
+    assert "cache" in res_no_ua["aggregates"].data
+    assert any("/* hs_security:top_bots_ua */" in sql for sql in seen)

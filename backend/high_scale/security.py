@@ -8,7 +8,7 @@ import os
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -217,9 +217,33 @@ def _load_security_breakdown_specs() -> dict[str, DimensionBreakdownSpec]:
 SECURITY_BREAKDOWN_SPECS: dict[str, DimensionBreakdownSpec] = _load_security_breakdown_specs()
 
 
-def _run_breakdown(service: HighScaleService, scope: _Scope, spec: DimensionBreakdownSpec) -> list[dict[str, Any]]:
+def _run_breakdown(
+    service: HighScaleService,
+    scope: _Scope,
+    spec: DimensionBreakdownSpec,
+    *,
+    stride: int = 1,
+) -> list[dict[str, Any]]:
     is_real_ch = is_real_clickhouse_client(service.client)
-    rows = _run(service, scope, spec.section, build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch))
+    sql = build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch)
+    pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
+    eff_stride = stride if pk_sample else 1
+    if pk_sample:
+        sampled_sql = (
+            sql.replace("WHERE __WHERE__", f"WHERE __WHERE__{pk_sample}", 1)
+            if "ARRAY JOIN" in sql
+            else sql.replace(
+                "FROM request_facts WHERE __WHERE__", f"FROM request_facts PREWHERE __WHERE__{pk_sample}", 1
+            )
+        )
+        rows = _run(service, scope, spec.section, sampled_sql)
+        if not rows:
+            eff_stride = 1
+            rows = _run(service, scope, spec.section, sql)
+    else:
+        rows = _run(service, scope, spec.section, sql)
+    if eff_stride > 1:
+        rows = [{**r, "request_count": int(r.get("request_count") or 0) * eff_stride} for r in rows]
     return shape_standalone_breakdown_rows(spec, rows)
 
 
@@ -549,10 +573,11 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
     return out
 
 
-def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
+def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1) -> list[dict[str, Any]]:
     from backend.utils.bot_sources import build_well_known_bots_matcher, get_bot_regex_pattern
 
     is_real_ch = is_real_clickhouse_client(service.client)
+    pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
     if is_real_ch and not scope.filtered and scope.start is not None and scope.end is not None:
         from backend.high_scale.aggregate_query import (
             _hourly_edge_time_clause,
@@ -609,30 +634,45 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope) -> list[dict[str, 
             capped_uas = matching_uas[:500]
             ua_params = {f"wkb_ua_{idx}": ua for idx, ua in enumerate(capped_uas)}
             in_list = ", ".join(f"{{{key}:String}}" for key in ua_params)
-            rows = _run(
-                service,
-                scope,
-                "wellknown_bots",
-                f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
-                f"PREWHERE __WHERE__ AND custom_fields['ua'] IN ({in_list}) AND client_ip != '' "
-                "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000",
-                **ua_params,
-            )
-            return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"])) for r in rows])
+
+            def _wkb_rollup_sql(sample_clause: str) -> str:
+                return (
+                    f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
+                    f"PREWHERE __WHERE__{sample_clause} AND custom_fields['ua'] IN ({in_list}) "
+                    "WHERE client_ip != '' "
+                    "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
+                )
+
+            rows = _run(service, scope, "wellknown_bots", _wkb_rollup_sql(pk_sample), **ua_params)
+            eff_stride = stride if pk_sample else 1
+            if pk_sample and not rows:
+                eff_stride = 1
+                rows = _run(service, scope, "wellknown_bots", _wkb_rollup_sql(""), **ua_params)
+            return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"]) * eff_stride) for r in rows])
     pattern = get_bot_regex_pattern(500)
     prefilter = " AND match(custom_fields['ua'], {bot_pattern:String})" if pattern else ""
-    where_kw = "PREWHERE" if is_real_ch else "WHERE"
-    post_filter = f" WHERE 1=1{prefilter}" if is_real_ch else prefilter
-    rows = _run(
-        service,
-        scope,
-        "wellknown_bots",
-        f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
-        f"{where_kw} __WHERE__ AND custom_fields['ua'] != '' AND client_ip != ''{post_filter} "
-        "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000",
-        **({"bot_pattern": pattern} if pattern else {}),
-    )
-    return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"])) for r in rows])
+
+    def _wkb_fallback_sql(sample_clause: str) -> str:
+        if is_real_ch:
+            return (
+                f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
+                f"PREWHERE __WHERE__{sample_clause} AND custom_fields['ua'] != '' "
+                f"WHERE client_ip != ''{prefilter} "
+                "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
+            )
+        return (
+            f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
+            f"WHERE __WHERE__ AND custom_fields['ua'] != '' AND client_ip != ''{prefilter} "
+            "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
+        )
+
+    bot_params = {"bot_pattern": pattern} if pattern else {}
+    rows = _run(service, scope, "wellknown_bots", _wkb_fallback_sql(pk_sample), **bot_params)
+    eff_stride = stride if pk_sample else 1
+    if pk_sample and not rows:
+        eff_stride = 1
+        rows = _run(service, scope, "wellknown_bots", _wkb_fallback_sql(""), **bot_params)
+    return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"]) * eff_stride) for r in rows])
 
 
 def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1) -> list[dict[str, Any]]:
@@ -911,6 +951,7 @@ def _sec_combined_overview(
     *,
     bucket_seconds: int = 3600,
     include_verified_bots: bool = False,
+    include_unenriched_vb: bool = True,
     stride: int = 1,
 ) -> dict[str, Any]:
     h_case = _bucket_case("h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST)
@@ -930,6 +971,14 @@ def _sec_combined_overview(
         if include_verified_bots
         else ""
     )
+    unenriched_select = (
+        "countIf(has_unenriched_vb) AS unenriched_vb, " if include_unenriched_vb else "toUInt64(0) AS unenriched_vb, "
+    )
+    unenriched_inner = (
+        "custom_fields['ngwaf_bot'] = '' AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 AS has_unenriched_vb, "
+        if include_unenriched_vb
+        else ""
+    )
     sample_clause = f" AND line_ordinal % {stride} = 0" if stride > 1 else ""
     overview_sql = (
         f"SELECT {bucket_expr} AS bucket_ts, "
@@ -937,13 +986,13 @@ def _sec_combined_overview(
         "countIf(has_tls) AS tls_populated, "
         "countIf(is_v6) AS ipv6_rows, "
         "countIf(has_ip_version) AS ipv6_observed, "
-        "countIf(has_unenriched_vb) AS unenriched_vb, "
+        f"{unenriched_select}"
         "sumMap(if(h IS NOT NULL, [h_b], []), if(h IS NOT NULL, [toUInt64(1)], [])) AS h_map, "
         "sumMap(if(c IS NOT NULL AND c > 0, [c_b], []), if(c IS NOT NULL AND c > 0, [toUInt64(1)], [])) AS c_map, "
         f"sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map{vb_select} "
         f"FROM (SELECT event_timestamp, custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_IS_IPV6} AS is_v6, "
         f"{_IPV6_OBSERVED} AS has_ip_version, "
-        "custom_fields['ngwaf_bot'] = '' AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 AS has_unenriched_vb, "
+        f"{unenriched_inner}"
         "custom_fields['p_type'] AS p_t, toUInt64OrNull(custom_fields['req_header_bytes']) AS h, "
         f"{h_case} AS h_b, toUInt64OrNull(custom_fields['conn_requests']) AS c, {c_case} AS c_b{vb_inner} "
         f"FROM request_facts PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
@@ -1188,7 +1237,15 @@ def security_aggregates(
             else ()
         )
         coalesced_breakdown_set = frozenset(coalesced_breakdowns)
-        need_stride = use_combined_tls_ips or use_combined_overview or want("bot_efficiency") or want("proxies")
+        need_budget = use_combined_tls_ips or use_combined_overview or want("bot_efficiency") or want("proxies")
+        need_stride = (
+            need_budget
+            or want("wellknown_bots")
+            or any(
+                want(spec.section) and spec.section not in coalesced_breakdown_set
+                for spec in SECURITY_BREAKDOWN_SPECS.values()
+            )
+        )
         span_s = (
             (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
         )
@@ -1212,9 +1269,10 @@ def security_aggregates(
                     stride = max(stride, row_stride)
                 elif stride > 1 and span_s <= 86400.0:
                     stride = 1
-            elif stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
+            elif need_budget and stride == 1 and span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
                 if _hs_window_exceeds_exact_budget(service.client, service.service_id, scope.start, scope.end):
                     stride = 4
+        include_unenriched_vb = use_combined_ngwaf and bool(_ngwaf_workspace_id(service))
         candidates: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "_combined_tls_ips",
@@ -1232,7 +1290,7 @@ def security_aggregates(
                 (
                     spec.section,
                     want(spec.section) and spec.section not in coalesced_breakdown_set,
-                    (lambda sp=spec: _run_breakdown(service, scope, sp)),
+                    (lambda sp=spec: _run_breakdown(service, scope, sp, stride=stride)),
                 )
                 for spec in SECURITY_BREAKDOWN_SPECS.values()
             ),
@@ -1245,6 +1303,7 @@ def security_aggregates(
                     sec_base_key,
                     bucket_seconds=bucket_seconds,
                     include_verified_bots=fold_vb_in_overview,
+                    include_unenriched_vb=include_unenriched_vb,
                     stride=stride,
                 ),
             ),
@@ -1309,7 +1368,7 @@ def security_aggregates(
                 want_any_ngwaf and not use_combined_ngwaf,
                 lambda: _ngwaf_verified_bots_ts(service, scope, bucket_seconds),
             ),
-            ("wellknown_bots", want("wellknown_bots"), lambda: _wellknown_bots(service, scope)),
+            ("wellknown_bots", want("wellknown_bots"), lambda: _wellknown_bots(service, scope, stride=stride)),
             ("bot_efficiency", want("bot_efficiency"), lambda: _bot_efficiency(service, scope, stride=stride)),
             ("_top_bots", want("top_bots"), lambda: _top_bots(service, scope)),
             ("_proxies", want("proxies"), lambda: _proxies(service, scope, mask_ips, stride=stride)),
@@ -1424,7 +1483,13 @@ def security_aggregates(
     return SecurityAggregatesResponse.with_telemetry(**_security_memo.coalesce(f"hs_security_agg:{memo_key}", _compute))
 
 
-def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str, list[dict[str, Any]]]:
+def _top_bots(
+    service: HighScaleService,
+    scope: _Scope,
+    n: int = 10,
+    *,
+    prefetched_ua_rows: Future[list[tuple[str, int]] | None] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
     if is_real_ch and scope.start is not None and scope.end is not None:
@@ -1488,6 +1553,25 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
     if hasattr(service.client, "responses"):
         ua_rows = _run(service, scope, "top_bots_ua", ua_sql, ua_limit=_BOT_UA_CLASSIFY_LIMIT, **ua_extra_params)
         ngwaf_rows = _ngwaf_summary(service, scope, limit=n)
+        ua_pairs = [(r["ua"], int(r["cnt"])) for r in ua_rows]
+    elif prefetched_ua_rows is not None and not scope.filtered:
+        from backend.utils.telemetry.metrics import get_queries
+
+        get_queries()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ngwaf_fut = pool.submit(
+                contextvars.copy_context().run,
+                lambda: _ngwaf_summary(service, scope, limit=n),
+            )
+            shared_ua = prefetched_ua_rows.result()
+            if shared_ua is None:
+                ua_rows = _run(
+                    service, scope, "top_bots_ua", ua_sql, ua_limit=_BOT_UA_CLASSIFY_LIMIT, **ua_extra_params
+                )
+                ua_pairs = [(r["ua"], int(r["cnt"])) for r in ua_rows]
+            else:
+                ua_pairs = shared_ua
+            ngwaf_rows = ngwaf_fut.result()
     else:
         from backend.utils.telemetry.metrics import get_queries
 
@@ -1503,8 +1587,9 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
             )
             ua_rows = ua_fut.result()
             ngwaf_rows = ngwaf_fut.result()
+        ua_pairs = [(r["ua"], int(r["cnt"])) for r in ua_rows]
     out = {
-        "bots": classify_ua_counts([(r["ua"], int(r["cnt"])) for r in ua_rows], n),
+        "bots": classify_ua_counts(ua_pairs, n),
         "ngwaf_bots": [
             shape_security_ngwaf_top_bot_row(r["bot_name"], r["bot_cat"], r["request_count"]) for r in ngwaf_rows
         ],
@@ -1515,13 +1600,20 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
 
 
 def top_bots(
-    service: HighScaleService, req: Any, start_time: str | None, end_time: str | None
+    service: HighScaleService,
+    req: Any,
+    start_time: str | None,
+    end_time: str | None,
+    *,
+    _prefetched_ua_rows: Future[list[tuple[str, int]] | None] | None = None,
 ) -> SecurityTopBotsResponse:
     if start_time is None or end_time is None:
         scope = _scope(service, req, start_time, end_time)
         trace = HighScaleSections(service.service_id, "security")
         result = trace.run(
-            "top_bots", lambda: _top_bots(service, scope), source="fact" if scope.filtered else "projection"
+            "top_bots",
+            lambda: _top_bots(service, scope, prefetched_ua_rows=_prefetched_ua_rows),
+            source="fact" if scope.filtered else "projection",
         )
         return SecurityTopBotsResponse.with_telemetry(
             **cache_result(result, state="bypass", prewarmer=False), section_timings=trace.timings()
@@ -1546,7 +1638,9 @@ def top_bots(
             return cached_inner
         trace = HighScaleSections(service.service_id, "security")
         result = trace.run(
-            "top_bots", lambda: _top_bots(service, scope), source="fact" if scope.filtered else "projection"
+            "top_bots",
+            lambda: _top_bots(service, scope, prefetched_ua_rows=_prefetched_ua_rows),
+            source="fact" if scope.filtered else "projection",
         )
         out = {**result, "section_timings": trace.timings()}
         _security_memo.put(memo_key, dict(out))
