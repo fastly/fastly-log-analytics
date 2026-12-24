@@ -24,7 +24,12 @@ from backend.high_scale._common import (
     visible_fact_clauses,
 )
 from backend.models.analytics import SessionDetailRequest, SessionsRequest
-from backend.repositories.utils.response_cache import ResponseMemo, client_cache_token, service_digest_key
+from backend.repositories.utils.response_cache import (
+    ResponseMemo,
+    client_cache_token,
+    register_service_cache_invalidator,
+    service_digest_key,
+)
 from backend.repositories.utils.response_shaping import (
     SESSIONS_DEFAULT_MIN_4XX_PCT_FLAG,
     SESSIONS_DEFAULT_MIN_REQS_FLAG,
@@ -33,6 +38,7 @@ from backend.repositories.utils.response_shaping import (
     normalize_sessions_sort,
     shape_sessions_envelope,
 )
+from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 
 if TYPE_CHECKING:
@@ -40,6 +46,43 @@ if TYPE_CHECKING:
 
 _sessions_memo = ResponseMemo(ttl=30.0, maxsize=128)
 _CacheRegistry.register("high_scale.sessions._response_cache", _sessions_memo.cache)
+_ja4_dict_cache: BoundedTTLCache[str, tuple[str, ...]] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=60.0, name="high_scale.sessions._ja4_dict_cache"
+)
+_CacheRegistry.register("high_scale.sessions._ja4_dict_cache", _ja4_dict_cache)
+
+
+def _invalidate_ja4_dict_cache(service_id: str = "") -> int:
+    if not service_id:
+        count = len(_ja4_dict_cache)
+        _ja4_dict_cache.clear()
+        return count
+    prefix = f"{service_id}:"
+    keys = [k for k in _ja4_dict_cache.keys() if k.startswith(prefix)]
+    for k in keys:
+        _ja4_dict_cache.pop(k, None)
+    return len(keys)
+
+
+register_service_cache_invalidator(_invalidate_ja4_dict_cache)
+
+
+def _watermark_cache_key(service: HighScaleService) -> tuple[Any, ...] | None:
+    wm_raw = getattr(service, "request_watermark", None)
+    # Real ClickHouse supplies a lazy callable; skip resolving it to avoid an extra query.
+    if wm_raw is None or callable(wm_raw):
+        return None
+    return (
+        wm_raw.owner_epoch,
+        wm_raw.coverage_start.isoformat() if isinstance(wm_raw.coverage_start, datetime) else wm_raw.coverage_start,
+        wm_raw.coverage_end.isoformat() if isinstance(wm_raw.coverage_end, datetime) else wm_raw.coverage_end,
+        wm_raw.last_accepted_cursor,
+        wm_raw.last_archived_event_id,
+        wm_raw.last_visible_event_id,
+        wm_raw.exact,
+    )
+
+
 _sessions_ch_sem = threading.Semaphore(2)
 _DEFAULT_MIN_REQS_FLAG = SESSIONS_DEFAULT_MIN_REQS_FLAG
 _DEFAULT_MIN_4XX_PCT_FLAG = SESSIONS_DEFAULT_MIN_4XX_PCT_FLAG
@@ -692,6 +735,7 @@ def _enrich_paginated_sessions(
     params: dict[str, Any],
     *,
     request_timestamp: str = _REQUEST_TIMESTAMP,
+    include_rtt: bool = True,
 ) -> None:
     pk_idxs: list[int] = []
     pk_ips: list[str] = []
@@ -748,10 +792,11 @@ def _enrich_paginated_sessions(
         if use_prewhere
         else f"WHERE {where} AND {uip_in} AND {request_timestamp} >= pk.pk_start AND {request_timestamp} <= pk.pk_end "
     )
-    rtt_median_expr = (
-        "quantileTDigest(0.5)(toFloat64OrNull(custom_fields['tcp_rtt']))"
-        if is_real_ch
-        else "median(toFloat64OrNull(custom_fields['tcp_rtt']))"
+    rtt_src_col = "        toFloat64OrNull(custom_fields['tcp_rtt']) AS en_tcp_rtt, " if include_rtt else ""
+    rtt_select_expr = (
+        f"    {'quantileTDigest(0.5)(en_tcp_rtt)' if is_real_ch else 'median(en_tcp_rtt)'} / 1000.0 AS en_median_rtt_ms, "
+        if include_rtt
+        else ""
     )
     enrich_sql = (
         "/* sessions:enrich */ "
@@ -771,30 +816,46 @@ def _enrich_paginated_sessions(
         "            JSONExtract({en_ends:String}, 'Array(String)')"
         "        )) AS t"
         "    )"
+        "), "
+        "en_rows AS ("
+        "    SELECT "
+        "        pk.pk_idx AS row_idx, "
+        f"        {request_timestamp} AS en_ts, "
+        "        toInt32OrNull(custom_fields['asn']) AS en_asn_val, "
+        "        country, "
+        "        url, "
+        "        custom_fields['ua'] AS en_ua_val, "
+        f"{rtt_src_col}"
+        "        custom_fields['edge_sid'] AS en_edge_sid_val, "
+        "        toInt32OrZero(custom_fields['status']) AS en_status, "
+        "        greatest(toInt64OrZero(custom_fields['resp_bytes']), 0) AS en_bytes, "
+        "        lower(custom_fields['edge']) AS en_edge, "
+        "        cmcd['sid'] AS en_cmcd_sid "
+        "    FROM request_facts "
+        "    INNER JOIN page_keys AS pk "
+        "        ON client_ip = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4 "
+        f"    {enrich_filter_sql}"
         ") "
         "SELECT "
-        "    pk.pk_idx AS row_idx, "
+        "    row_idx, "
         "    count() AS en_req_count, "
-        f"    min({request_timestamp}) AS en_session_start, "
-        f"    max({request_timestamp}) AS en_session_end, "
-        "    min(toInt32OrNull(custom_fields['asn'])) AS en_asn, "
+        "    min(en_ts) AS en_session_start, "
+        "    max(en_ts) AS en_session_end, "
+        "    min(en_asn_val) AS en_asn, "
         "    min(country) AS en_country, "
         "    uniq(url) AS en_unique_urls, "
-        "    min(custom_fields['ua']) AS en_ua, "
-        f"    {rtt_median_expr} / 1000.0 AS en_median_rtt_ms, "
-        "    max(custom_fields['edge_sid']) AS en_edge_sid, "
-        "    sum(if(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500, 1, 0)) AS en_reqs_4xx, "
-        "    sum(if(toInt32OrZero(custom_fields['status']) >= 500, 1, 0)) AS en_reqs_5xx, "
-        "    countIf(toInt32OrNull(custom_fields['status']) > 0) AS en_status_known, "
-        "    sum(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS en_total_bytes, "
-        "    sum(if(lower(custom_fields['edge']) IN ('1', 'true'), 1, 0)) AS en_edge_count, "
-        "    sum(if(lower(custom_fields['edge']) IN ('0', 'false'), 1, 0)) AS en_shield_count, "
-        "    sum(if(cmcd['sid'] != '', 1, 0)) AS en_streaming_reqs "
-        "FROM request_facts "
-        "INNER JOIN page_keys AS pk "
-        "    ON client_ip = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4 "
-        f"{enrich_filter_sql}"
-        "GROUP BY pk.pk_idx"
+        "    min(en_ua_val) AS en_ua, "
+        f"{rtt_select_expr}"
+        "    max(en_edge_sid_val) AS en_edge_sid, "
+        "    sum(if(en_status >= 400 AND en_status < 500, 1, 0)) AS en_reqs_4xx, "
+        "    sum(if(en_status >= 500, 1, 0)) AS en_reqs_5xx, "
+        "    countIf(en_status > 0) AS en_status_known, "
+        "    sum(en_bytes) AS en_total_bytes, "
+        "    sum(if(en_edge IN ('1', 'true'), 1, 0)) AS en_edge_count, "
+        "    sum(if(en_edge IN ('0', 'false'), 1, 0)) AS en_shield_count, "
+        "    sum(if(en_cmcd_sid != '', 1, 0)) AS en_streaming_reqs "
+        "FROM en_rows "
+        "GROUP BY row_idx"
     )
     enriched_rows = service.client.execute(enrich_sql, enrich_params)
     for en_row in enriched_rows:
@@ -979,6 +1040,8 @@ def sessions_endpoint(
             "LIMIT {limit:UInt32} OFFSET {offset:UInt32}"
         )
         page_params = {**params, "limit": req.limit, "offset": (req.page - 1) * req.limit}
+        active_fields = set(svcconfig.active_log_field_ids(svc_cfg)) if svc_cfg is not None else None
+        include_rtt = active_fields is None or ("tcp_rtt" in active_fields) or ("client_rtt_us" in active_fields)
         packed_ja4_values: list[str] | None = None
         if is_real_ch:
             with _sessions_ch_sem:
@@ -986,16 +1049,36 @@ def sessions_endpoint(
                     return cached_sem
                 raw_page_rows = None
                 if use_slim_index and cte is fast_cte and not precise_bounds:
-                    ja4_disabled = svc_cfg is not None and "ja4" not in svcconfig.active_log_field_ids(svc_cfg)
+                    ja4_disabled = active_fields is not None and "ja4" not in active_fields
                     if ja4_disabled:
                         ja4_values = [""]
                     else:
-                        ja4_dict_sql = (
-                            f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
-                            f"FROM request_facts PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+                        ja4_cache_key = service_digest_key(
+                            service.service_id,
+                            {
+                                "ep": "hs_sessions_ja4_dict",
+                                "cid": client_cache_token(service.client),
+                                "wm": _watermark_cache_key(service),
+                                "s": start_dt.replace(microsecond=0).isoformat()
+                                if start_time
+                                else start_dt.strftime("%Y-%m-%dT%H:%M"),
+                                "e": end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"),
+                                "fc": list(filter_clauses),
+                                "fp": sorted((k, str(v)) for k, v in filter_params.items()),
+                            },
                         )
-                        ja4_rows = service.client.execute(ja4_dict_sql, params)
-                        ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
+                        cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
+                        if cached_ja4 is not None:
+                            ja4_values = list(cached_ja4)
+                        else:
+                            ja4_dict_sql = (
+                                f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
+                                f"FROM request_facts PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+                            )
+                            ja4_rows = service.client.execute(ja4_dict_sql, params)
+                            ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
+                            if ja4_values:
+                                _ja4_dict_cache.set(ja4_cache_key, tuple(ja4_values))
                     packed = _build_packed_sessions_page_sql(
                         eff_where,
                         ja4_values=ja4_values,
@@ -1026,6 +1109,7 @@ def sessions_endpoint(
                 eff_where if (use_slim_index or (not use_index_fast and use_fast_prewhere)) else where,
                 params,
                 request_timestamp=request_timestamp_expr,
+                include_rtt=include_rtt,
             )
         if rows:
             total = int(rows[0]["total_sessions"])
@@ -1045,8 +1129,7 @@ def sessions_endpoint(
             session["flagged"] = None if session.get("flagged") is None else bool(session["flagged"])
             session["is_streaming"] = bool(session.get("is_streaming"))
             sessions.append(session)
-        if svc_cfg is not None:
-            active_fields = set(svcconfig.active_log_field_ids(svc_cfg))
+        if svc_cfg is not None and active_fields is not None:
             has_rtt = ("tcp_rtt" in active_fields) or ("client_rtt_us" in active_fields)
             has_ja4 = "ja4" in active_fields
             has_edge = "edge" in active_fields
