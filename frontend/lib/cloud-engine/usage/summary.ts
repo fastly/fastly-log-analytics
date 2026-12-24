@@ -825,6 +825,7 @@ const OVERHEAD_CALLERS = [
   "cron:log_compact",
   "cron:retention",
   "cron:summary_bundle",
+  "worker:summary_bundle",
 ];
 const OVERHEAD_CRON_KINDS = [
   "log_flush",

@@ -272,12 +272,13 @@ pub(crate) fn decode_object<T: serde::de::DeserializeOwned, R: Runtime>(
     })
 }
 
-fn read<T: serde::de::DeserializeOwned, R: Runtime>(
+pub(super) fn read_reserving<T: serde::de::DeserializeOwned, R: Runtime>(
     store: &Store<'_, R>,
     key: &str,
+    reserve: u32,
 ) -> Result<T, String> {
     let bytes = store
-        .get_direct(key, MANIFEST_LIMIT)?
+        .get_direct_with_reserve(key, MANIFEST_LIMIT, reserve)?
         .ok_or("catalog_object_not_visible")?;
     decode_object(store, key, &bytes)
 }
@@ -296,10 +297,18 @@ pub(crate) fn validate_day(day: &Day, service_id: &str) -> Result<(), &'static s
     Ok(())
 }
 
-pub(crate) fn read_day<R: Runtime>(store: &Store<'_, R>, key: &str) -> Result<Day, String> {
-    let day: Day = read(store, key)?;
+fn read_day_reserving<R: Runtime>(
+    store: &Store<'_, R>,
+    key: &str,
+    reserve: u32,
+) -> Result<Day, String> {
+    let day: Day = read_reserving(store, key, reserve)?;
     validate_day(&day, &store.service.service_id)?;
     Ok(day)
+}
+
+pub(crate) fn read_day<R: Runtime>(store: &Store<'_, R>, key: &str) -> Result<Day, String> {
+    read_day_reserving(store, key, 0)
 }
 
 /// Results of catalog reads sent ahead of need, by key.
@@ -716,7 +725,7 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
         let index = head
             .days
             .get(day)
-            .map(|key| read_day(store, key))
+            .map(|key| read_day_reserving(store, key, reserve + 1 + pending_read_extra))
             .transpose()?
             .unwrap_or_else(|| Day {
                 version: VERSION,
@@ -780,7 +789,8 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             if proof.visited_blocks.contains(&current.key) {
                 return Err("catalog_parent_invalid".into());
             }
-            let parent: Block = read(store, &current.key)?;
+            let parent: Block =
+                read_reserving(store, &current.key, reserve + 1 + pending_read_extra)?;
             if parent.version != VERSION
                 || parent.service_id != store.service.service_id
                 || parent.hour != *hour
@@ -876,7 +886,8 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                 } else {
                     head.generation
                 };
-                let parent: Block = read(store, &reference.key)?;
+                let parent: Block =
+                    read_reserving(store, &reference.key, reserve + 1 + pending_read_extra)?;
                 if parent.version != VERSION
                     || parent.service_id != store.service.service_id
                     || parent.hour != *hour
@@ -1212,7 +1223,7 @@ pub(super) fn is_file_published<R: Runtime>(
     if store.runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
         return Err("catalog_prepare_pending".into());
     }
-    let day = read_day(store, day_key)?;
+    let day = read_day_reserving(store, day_key, reserve)?;
     if is_day_compact(key) && day.day_compacts.iter().any(|file| file.key == key) {
         return Ok(true);
     }
@@ -1225,7 +1236,7 @@ pub(super) fn is_file_published<R: Runtime>(
         if store.runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
             return Err("catalog_prepare_pending".into());
         }
-        let block: Block = read(store, &reference.key)?;
+        let block: Block = read_reserving(store, &reference.key, reserve)?;
         if block.version != VERSION
             || block.service_id != store.service.service_id
             || block.hour != hour
@@ -1304,7 +1315,7 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
         {
             return Err("catalog_prepare_pending".into());
         }
-        let mut day = read_day(store, key)?;
+        let mut day = read_day_reserving(store, key, reserve)?;
         if day.hours.keys().any(|hour| *hour < cutoff) {
             day.hours.retain(|hour, _| *hour >= cutoff);
             day.summary_counts.retain(|hour, _| *hour >= cutoff);
@@ -3571,5 +3582,122 @@ mod tests {
         let blk_big_b = read_block(&wm_b);
         assert_eq!(blk_big_b.files.len(), 1);
         assert!(blk_big_b.previous.is_some());
+    }
+
+    #[test]
+    fn read_reserving_skips_retry_below_reserve_floor() {
+        use crate::admin::{FosRequest, FosResponse};
+        use crate::setup::SetupStores;
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        struct ReserveRt {
+            remaining: Cell<u32>,
+            calls: Cell<u32>,
+            body: Vec<u8>,
+        }
+        impl SetupStores for ReserveRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ReserveRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_wait(&self, _: u64) {}
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                let left = self.remaining.get().checked_sub(1).expect("call budget");
+                self.remaining.set(left);
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                Ok(if n == 1 {
+                    FosResponse {
+                        status: 503,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }
+                } else {
+                    FosResponse {
+                        status: 200,
+                        body: self.body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }
+                })
+            }
+        }
+
+        let service = test_service();
+        let body = serde_json::to_vec(&Day {
+            version: VERSION,
+            service_id: Some(service.service_id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let store_for = |rt: &ReserveRt| Store {
+            runtime: rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        let rt_low = ReserveRt {
+            remaining: Cell::new(5),
+            calls: Cell::new(0),
+            body: body.clone(),
+        };
+        assert_eq!(
+            read_reserving::<Day, _>(&store_for(&rt_low), "processed/_catalog/day.json", 4)
+                .err()
+                .as_deref(),
+            Some("get_http_503")
+        );
+        assert_eq!(rt_low.calls.get(), 1);
+        assert_eq!(rt_low.remaining.get(), 4);
+
+        let rt_ok = ReserveRt {
+            remaining: Cell::new(6),
+            calls: Cell::new(0),
+            body,
+        };
+        let day = read_reserving::<Day, _>(&store_for(&rt_ok), "processed/_catalog/day.json", 4)
+            .expect("retry should succeed when reserve + 2 calls remain");
+        assert_eq!(day.version, VERSION);
+        assert_eq!(rt_ok.calls.get(), 2);
+        assert_eq!(rt_ok.remaining.get(), 4);
     }
 }

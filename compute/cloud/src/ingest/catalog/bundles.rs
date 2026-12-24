@@ -175,7 +175,7 @@ pub fn collect_counting<R: Runtime>(
         if inventory.visited_blocks.contains(&reference.key) {
             return Err("catalog_parent_invalid".into());
         }
-        let block: Block = read(store, &reference.key)?;
+        let block: Block = read_reserving(store, &reference.key, reserve)?;
         if block.version != VERSION
             || block.service_id != store.service.service_id
             || block.hour != inventory.hour

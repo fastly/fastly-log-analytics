@@ -1132,6 +1132,8 @@ pub(super) struct MaintOutcome {
     pub(super) reconcile_next_at: Option<u64>,
     /// True only when all maintenance stages were actually checked without hitting budget stops.
     pub(super) idle: bool,
+    /// Sub-worker `fos_usage` rows forwarded back to the tick in the stage response envelope.
+    pub(super) usage_rows: Vec<Value>,
 }
 
 pub(super) struct CompactOutcome {
@@ -1143,6 +1145,8 @@ pub(super) struct CompactOutcome {
     pub(super) idle: super::schedule::CompactIdle,
     /// Future compaction check timestamp when idle, capped by the dispatcher.
     pub(super) next_check_at: Option<u64>,
+    /// Sub-worker `fos_usage` rows forwarded back to the tick in the stage response envelope.
+    pub(super) usage_rows: Vec<Value>,
 }
 
 /// A maintenance execution runs no rotating stage once the Delete Data step left it past this.
@@ -1181,6 +1185,7 @@ pub(super) fn maintenance_stage(
         delete_history_active: None,
         reconcile_next_at: None,
         idle: false,
+        usage_rows: Vec::new(),
     };
     let fencing = reset::fencing(tick.service);
     if store.within_wall() {
@@ -1207,8 +1212,8 @@ pub(super) fn maintenance_stage(
             1 => compact_stage(
                 &store,
                 settings,
-                &buffer,
                 &mut outcome.worker_executions_metrics,
+                &mut outcome.usage_rows,
             ),
             2 => {
                 if !allow_history {
@@ -1228,7 +1233,11 @@ pub(super) fn maintenance_stage(
                     row
                 }
             }
-            4 => bundle_stage(&store, &buffer, &mut outcome.worker_executions_metrics),
+            4 => bundle_stage(
+                &store,
+                &mut outcome.worker_executions_metrics,
+                &mut outcome.usage_rows,
+            ),
             6 => reset::reset_stage(&store),
             7 => ngwaf_bots_stage(&store),
             _ => unreachable!("MAINT_STAGES has eight entries; request_compact has its own job"),
@@ -1300,6 +1309,7 @@ pub(super) fn compact_execution(runtime: &impl Runtime, tick: &TickContext<'_>) 
         compact_pending: false,
         idle: Default::default(),
         next_check_at: None,
+        usage_rows: Vec::new(),
     };
     if reset::fencing(tick.service) || !store.within_wall() {
         return outcome;
@@ -1567,8 +1577,8 @@ fn catalog_gc_stage<R: Runtime>(
 fn compact_stage<R: Runtime>(
     store: &Store<'_, R>,
     settings: &OperationalLogSettings,
-    buffer: &LogBuffer,
     worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    usage_rows: &mut Vec<Value>,
 ) -> Option<StageRow> {
     let runtime = store.runtime;
     if !settings.compaction_enabled || !enough(runtime, MIN_COMPACT_CALLS) {
@@ -1620,8 +1630,8 @@ fn compact_stage<R: Runtime>(
             store,
             settings,
             compacted_through,
-            buffer,
             worker_metrics,
+            usage_rows,
             &mut row,
         ) {
             if runtime.vcpu_ms() < billing_rollup::START_VCPU_MS {
@@ -1657,14 +1667,20 @@ fn roll_up_billing<R: Runtime>(
     }
 }
 
+fn collect_usage_rows(reply: &Value, out: &mut Vec<Value>) {
+    if let Some(rows) = reply["usage"].as_array() {
+        out.extend(rows.iter().filter(|value| value.is_object()).cloned());
+    }
+}
+
 /// Hands a billing backlog to chained worker passes, or returns the loaded state for inline
 /// execution when there is no backlog or a worker cannot be dispatched.
 fn chain_billing_rollup<R: Runtime>(
     store: &Store<'_, R>,
     settings: &OperationalLogSettings,
     compacted_through: Option<i64>,
-    buffer: &LogBuffer,
     worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    usage_rows: &mut Vec<Value>,
     row: &mut StageRow,
 ) -> BillingChain {
     let runtime = store.runtime;
@@ -1711,11 +1727,7 @@ fn chain_billing_rollup<R: Runtime>(
         ));
         let report = reply.and_then(|reply| {
             worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
-            if let Some(rows) = reply["usage"].as_array() {
-                for value in rows {
-                    write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
-                }
-            }
+            collect_usage_rows(&reply, usage_rows);
             if reply["status"] != "ok" {
                 return Err(reply["error"]
                     .as_str()
@@ -1850,6 +1862,7 @@ fn request_compact_stage<R: Runtime>(
         store,
         buffer,
         &mut outcome.worker_executions_metrics,
+        &mut outcome.usage_rows,
         (reserve, MAX_COMPACT_PASSES),
         None,
         turn,
@@ -1978,6 +1991,7 @@ fn rum_compact_stage<R: Runtime>(
         store,
         buffer,
         &mut outcome.worker_executions_metrics,
+        &mut outcome.usage_rows,
         due,
         turn,
     );
@@ -2036,19 +2050,14 @@ impl PassChain {
 
     fn record_worker_meta(
         &mut self,
-        runtime: &impl Runtime,
-        buffer: &LogBuffer,
+        usage_rows: &mut Vec<Value>,
         reply: &Value,
     ) -> Result<(), String> {
         self.worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
         self.worker_kv_ops += reply["kv_ops"].as_u64().unwrap_or(0);
         self.worker_kv_class_a += reply["kv_class_a"].as_u64().unwrap_or(0);
         self.worker_kv_class_b += reply["kv_class_b"].as_u64().unwrap_or(0);
-        if let Some(rows) = reply["usage"].as_array() {
-            for value in rows {
-                write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
-            }
-        }
+        collect_usage_rows(reply, usage_rows);
         if reply["status"] != "ok" {
             return Err(reply["error"]
                 .as_str()
@@ -2128,6 +2137,7 @@ impl PassChain {
         store: &Store<'_, R>,
         buffer: &LogBuffer,
         worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+        usage_rows: &mut Vec<Value>,
         (reserve, limit): (Duration, u32),
         table: Option<&str>,
         turn: &str,
@@ -2181,7 +2191,7 @@ impl PassChain {
                 reply.as_ref().ok(),
             ));
             let report = reply.and_then(|reply| {
-                self.record_worker_meta(runtime, buffer, &reply)?;
+                self.record_worker_meta(usage_rows, &reply)?;
                 compaction::Report::deserialize(&reply["report"]).map_err(|e| e.to_string())
             });
             let report = match report {
@@ -2216,6 +2226,7 @@ impl PassChain {
         store: &Store<'_, R>,
         buffer: &LogBuffer,
         worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+        usage_rows: &mut Vec<Value>,
         due: &[&'static str],
         turn: &str,
     ) -> bool {
@@ -2287,7 +2298,7 @@ impl PassChain {
                 reply.as_ref().ok(),
             ));
             let parsed = reply.and_then(|reply| {
-                self.record_worker_meta(runtime, buffer, &reply)?;
+                self.record_worker_meta(usage_rows, &reply)?;
                 if single {
                     let report = compaction::Report::deserialize(&reply["report"])
                         .map_err(|e| e.to_string())?;
@@ -2461,8 +2472,8 @@ fn worker_pass_progressed(report: &bundle::WorkerBundleReport) -> bool {
 /// rapidly without exceeding any single execution's call or vCPU limit.
 fn bundle_stage<R: Runtime>(
     store: &Store<'_, R>,
-    buffer: &LogBuffer,
     worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    usage_rows: &mut Vec<Value>,
 ) -> Option<StageRow> {
     let runtime = store.runtime;
     let reserve = bundle::STAGE_CALL_RESERVE.max(TAIL + 1);
@@ -2635,11 +2646,7 @@ fn bundle_stage<R: Runtime>(
                 ));
                 let parsed = reply.and_then(|reply| {
                     worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
-                    if let Some(rows) = reply["usage"].as_array() {
-                        for value in rows {
-                            write_log(runtime, buffer, WritableLogKind::FosUsage, value.clone());
-                        }
-                    }
+                    collect_usage_rows(&reply, usage_rows);
                     if reply["status"] != "ok" {
                         return Err(reply["error"]
                             .as_str()
@@ -3893,6 +3900,9 @@ mod tests {
                 json!({
                     "status": "ok",
                     "vcpu_ms": 10,
+                    "usage": [
+                        { "caller": "worker:summary_bundle", "op": "PUT", "op_count": 2 }
+                    ],
                     "reports": {
                         "request": null,
                         "cmcd": { "Ok": {
@@ -3908,6 +3918,10 @@ mod tests {
                 json!({
                     "status": "ok",
                     "vcpu_ms": 10,
+                    "usage": [
+                        { "caller": "worker:summary_bundle", "op": "GET", "op_count": 1 },
+                        "ignored_non_object"
+                    ],
                     "reports": {
                         "request": null,
                         "cmcd": { "Ok": {
@@ -3964,7 +3978,6 @@ mod tests {
             "rum": {"enabled": false}
         }))
         .unwrap();
-        let buffer = LogBuffer::new("svc1", "t1");
         let store = Store {
             runtime: &rt,
             service: &service,
@@ -3974,7 +3987,8 @@ mod tests {
             vcpu_start: 0,
         };
         let mut metrics = Vec::new();
-        let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
+        let mut usage_rows = Vec::new();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows).unwrap();
         assert_eq!(
             row.details.as_ref().unwrap()["passes"],
             3,
@@ -3986,6 +4000,13 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[0]["open_checks"], expected_pass1);
         assert_eq!(bodies[1]["open_checks"], expected_pass2);
+        assert_eq!(
+            usage_rows,
+            vec![
+                json!({ "caller": "worker:summary_bundle", "op": "PUT", "op_count": 2 }),
+                json!({ "caller": "worker:summary_bundle", "op": "GET", "op_count": 1 }),
+            ]
+        );
     }
 
     #[test]
@@ -4272,7 +4293,6 @@ mod tests {
             "rum": {"enabled": true}
         }))
         .unwrap();
-        let buffer = LogBuffer::new("svc1", "t1");
         let store = Store {
             runtime: &rt,
             service: &service,
@@ -4282,7 +4302,8 @@ mod tests {
             vcpu_start: 0,
         };
         let mut metrics = Vec::new();
-        let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
+        let mut usage_rows = Vec::new();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows).unwrap();
         assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
         let bodies = rt.worker_bodies.borrow();
         assert_eq!(bodies.len(), 2);
@@ -4496,7 +4517,6 @@ mod tests {
             "rum": {"enabled": false}
         }))
         .unwrap();
-        let buffer = LogBuffer::new("svc1", "t1");
         let store = Store {
             runtime: &rt,
             service: &service,
@@ -4506,7 +4526,8 @@ mod tests {
             vcpu_start: 0,
         };
         let mut metrics = Vec::new();
-        let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
+        let mut usage_rows = Vec::new();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows).unwrap();
         assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
         assert_eq!(row.details.as_ref().unwrap()["cas_conflicts"], 3);
         assert_eq!(row.details.as_ref().unwrap()["cmcd"]["cas_conflicts"], 3);
@@ -4618,11 +4639,13 @@ mod tests {
         };
         let buffer = LogBuffer::new("svc1", "turn1");
         let mut metrics = Vec::new();
+        let mut usage_rows = Vec::new();
         let mut chain = PassChain::new(&rt, "request_compact");
         chain.run(
             &store,
             &buffer,
             &mut metrics,
+            &mut usage_rows,
             (Duration::ZERO, 1),
             None,
             "turn1",
@@ -5270,7 +5293,6 @@ mod tests {
         .unwrap();
         service.delete_after = true;
         let settings = OperationalLogSettings::default();
-        let buffer = LogBuffer::new("svc1", "t1");
         let store = Store {
             runtime: &rt,
             service: &service,
@@ -5288,7 +5310,8 @@ mod tests {
         };
 
         let mut metrics = Vec::new();
-        assert!(compact_stage(&store, &settings, &buffer, &mut metrics).is_none());
+        let mut usage_rows = Vec::new();
+        assert!(compact_stage(&store, &settings, &mut metrics, &mut usage_rows).is_none());
         assert_eq!(count("logs:compact_state"), 1);
         assert_eq!(count("logs:billing_state"), 1);
         assert_eq!(rt.worker_calls.get(), 0);
@@ -5303,7 +5326,7 @@ mod tests {
             .insert("logs:billing_state".into(), json!({"days": days}));
         rt.forbid_worker.set(true);
         rt.kv_reads.borrow_mut().clear();
-        assert!(compact_stage(&store, &settings, &buffer, &mut metrics).is_none());
+        assert!(compact_stage(&store, &settings, &mut metrics, &mut usage_rows).is_none());
         assert_eq!(rt.worker_calls.get(), 1);
         assert_eq!(count("logs:compact_state"), 1);
         assert_eq!(count("logs:billing_state"), 1);
@@ -5623,6 +5646,7 @@ mod tests {
             compact_pending: false,
             idle: Default::default(),
             next_check_at: None,
+            usage_rows: Vec::new(),
         };
         let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
             .unwrap();
@@ -5732,6 +5756,7 @@ mod tests {
             compact_pending: false,
             idle: Default::default(),
             next_check_at: None,
+            usage_rows: Vec::new(),
         };
         let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
             .unwrap();
@@ -5800,6 +5825,7 @@ mod tests {
             compact_pending: false,
             idle: Default::default(),
             next_check_at: None,
+            usage_rows: Vec::new(),
         };
         let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
             .unwrap();
@@ -5844,6 +5870,7 @@ mod tests {
             compact_pending: false,
             idle: Default::default(),
             next_check_at: None,
+            usage_rows: Vec::new(),
         };
         let row = rum_compact_stage(&store, &buffer, "r1", &mut outcome, &compaction::RUM_TABLES)
             .unwrap();
@@ -6382,5 +6409,220 @@ mod tests {
             .response
             .headers
             .contains_key("surrogate-control"));
+    }
+
+    #[test]
+    fn subworker_usage_rows_are_forwarded_off_and_on_log_shield() {
+        struct ForwardRt {
+            base: TestRt,
+            on_shield: bool,
+            cache_replaces: std::cell::Cell<u32>,
+            replies: RefCell<std::collections::VecDeque<Value>>,
+        }
+        impl crate::setup::SetupStores for ForwardRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                self.base.config_present("")
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                self.base.secret_present("")
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for ForwardRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.base.admin_fos(request)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn on_log_shield(&self) -> bool {
+                self.on_shield
+            }
+            fn core_cache_replace(
+                &self,
+                _key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: Duration,
+                _update: &dyn Fn(
+                    Option<crate::shell::CoreCacheEntry>,
+                ) -> crate::shell::CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                self.cache_replaces.set(self.cache_replaces.get() + 1);
+                Ok(())
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(self.replies.borrow_mut().pop_front().unwrap())]
+            }
+        }
+
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": true}
+        }))
+        .unwrap();
+        let billing_row = json!({ "caller": "cron:log_compact", "op": "GET", "op_count": 3 });
+        let req_compact_row =
+            json!({ "caller": "worker:request_compact", "op": "PUT", "op_count": 1 });
+        let rum_compact_row =
+            json!({ "caller": "worker:rum_compact", "op": "DELETE", "op_count": 2 });
+        let settings = OperationalLogSettings::default();
+
+        for on_shield in [false, true] {
+            let rt = ForwardRt {
+                base: TestRt::default(),
+                on_shield,
+                cache_replaces: std::cell::Cell::new(0),
+                replies: RefCell::new(std::collections::VecDeque::from([
+                    json!({
+                        "status": "ok",
+                        "vcpu_ms": 20,
+                        "usage": [billing_row.clone(), "non_object"],
+                        "report": {
+                            "parts": 1, "sources": 1, "bytes": 100, "deleted": 0,
+                            "more_pending": false, "conflict": false, "errors": []
+                        }
+                    }),
+                    json!({
+                        "status": "ok",
+                        "vcpu_ms": 30,
+                        "usage": [req_compact_row.clone()],
+                        "report": {
+                            "compacts": 1, "sources": 2, "rows": 10, "bytes_written": 500,
+                            "deleted": 0, "failed": 0, "more_pending": false, "errors": []
+                        }
+                    }),
+                    json!({
+                        "status": "ok",
+                        "vcpu_ms": 25,
+                        "usage": [rum_compact_row.clone()],
+                        "report": {
+                            "compacts": 1, "sources": 2, "rows": 8, "bytes_written": 250,
+                            "deleted": 0, "failed": 0, "more_pending": false, "errors": []
+                        }
+                    }),
+                ])),
+            };
+            let now = rt.now() as i64;
+            let closed_last = (now - 2 * 3600).div_euclid(86_400) - 1;
+            rt.base.kv.borrow_mut().insert(
+                "logs:billing_state".into(),
+                json!({
+                    "days": {
+                        closed_last.to_string(): { "complete": false, "next": 1, "checked": now }
+                    }
+                }),
+            );
+            let store = Store {
+                runtime: &rt,
+                service: &service,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let buffer = LogBuffer::new("svc1", "turn1");
+            let mut metrics = Vec::new();
+            let mut usage_rows = Vec::new();
+            let mut billing_stage_row = StageRow::new("log_compact", rt.now());
+            assert!(matches!(
+                chain_billing_rollup(
+                    &store,
+                    &settings,
+                    Some(closed_last),
+                    &mut metrics,
+                    &mut usage_rows,
+                    &mut billing_stage_row,
+                ),
+                BillingChain::Handled
+            ));
+            let mut req_chain = PassChain::new(&rt, "request_compact");
+            req_chain.run(
+                &store,
+                &buffer,
+                &mut metrics,
+                &mut usage_rows,
+                (Duration::ZERO, 1),
+                None,
+                "turn1",
+            );
+            let mut rum_chain = PassChain::new(&rt, "rum_compact");
+            rum_chain.run_rum_tables(
+                &store,
+                &buffer,
+                &mut metrics,
+                &mut usage_rows,
+                &["client_errors"],
+                "turn1",
+            );
+            let _ = telemetry::flush_request_buffer(&rt, &buffer);
+            assert_eq!(rt.cache_replaces.get(), 0);
+            let expected = vec![
+                billing_row.clone(),
+                req_compact_row.clone(),
+                rum_compact_row.clone(),
+            ];
+            assert_eq!(usage_rows, expected);
+            let envelope = json!({
+                "rows": usage_rows
+                    .into_iter()
+                    .map(|row| json!({ "kind": LogKind::FosUsage.as_str(), "row": row }))
+                    .collect::<Vec<_>>()
+            });
+            let parsed = crate::admin::stage::reply_rows(&envelope);
+            assert_eq!(
+                parsed,
+                expected
+                    .into_iter()
+                    .map(|row| (WritableLogKind::FosUsage, row))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 }

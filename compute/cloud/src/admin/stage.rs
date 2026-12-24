@@ -173,12 +173,18 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
     if !valid(&body) {
         return deny(400, "Invalid request");
     }
-    let reply = |mut value: Value| {
-        value["rows"] = telemetry::api::runtime_rows(runtime)
+    let reply = |mut value: Value, extra_rows: Vec<Value>| {
+        let mut rows: Vec<Value> = telemetry::api::runtime_rows(runtime)
             .into_iter()
             .map(|(kind, row)| json!({"kind": telemetry::LogKind::from(kind).as_str(), "row": row}))
-            .collect::<Vec<_>>()
-            .into();
+            .collect();
+        rows.extend(
+            extra_rows
+                .into_iter()
+                .filter(Value::is_object)
+                .map(|row| json!({"kind": telemetry::LogKind::FosUsage.as_str(), "row": row})),
+        );
+        value["rows"] = rows.into();
         value["calls"] = calls_at_start
             .saturating_sub(runtime.admin_remaining_calls())
             .into();
@@ -193,11 +199,19 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
     };
     let service = match load_installed_service(runtime) {
         Ok((_, Some(service), _)) if service.service_id == body.service_id => service,
-        Ok(_) => return reply(json!({"status": "not_installed", "next": body.start})),
-        Err(error) => return reply(json!({"status": "error", "error": error})),
+        Ok(_) => {
+            return reply(
+                json!({"status": "not_installed", "next": body.start}),
+                Vec::new(),
+            )
+        }
+        Err(error) => return reply(json!({"status": "error", "error": error}), Vec::new()),
     };
     let Some((access_key, secret_key)) = fos_credentials(runtime, &service) else {
-        return reply(json!({"status": "error", "error": "credentials_unavailable"}));
+        return reply(
+            json!({"status": "error", "error": "credentials_unavailable"}),
+            Vec::new(),
+        );
     };
     // The storage helpers stop at `WALL_STOP` after `started`; backdating it makes them stop at
     // `STAGE_STOP` instead.
@@ -218,15 +232,18 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
     };
     if body.compact_only {
         let outcome = logs::compact_execution(runtime, &tick);
-        return reply(json!({
-            "status": "ok",
-            "ran": outcome.rows.first().map(|row| row.kind),
-            "compact_pending": outcome.compact_pending,
-            "compact_idle": outcome.idle,
-            "next_check_at": outcome.next_check_at,
-            "worker_executions_metrics": outcome.worker_executions_metrics,
-            "stage_rows": stage_row_summaries(&outcome.rows),
-        }));
+        return reply(
+            json!({
+                "status": "ok",
+                "ran": outcome.rows.first().map(|row| row.kind),
+                "compact_pending": outcome.compact_pending,
+                "compact_idle": outcome.idle,
+                "next_check_at": outcome.next_check_at,
+                "worker_executions_metrics": outcome.worker_executions_metrics,
+                "stage_rows": stage_row_summaries(&outcome.rows),
+            }),
+            outcome.usage_rows,
+        );
     }
     let settings = telemetry::api::operational_settings(runtime);
     let outcome = logs::maintenance_stage(
@@ -238,16 +255,19 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         body.allow_reconcile,
     );
     let maint_idle = outcome.idle;
-    reply(json!({
-        "status": "ok",
-        "ran": outcome.ran.map(|index| MAINT_STAGES[index]),
-        "next": outcome.next,
-        "delete_pending": outcome.delete_pending,
-        "bundle_pending": outcome.bundle_pending,
-        "delete_history_active": outcome.delete_history_active,
-        "reconcile_next_at": outcome.reconcile_next_at,
-        "idle": maint_idle,
-        "worker_executions_metrics": outcome.worker_executions_metrics,
-        "stage_rows": stage_row_summaries(&outcome.rows),
-    }))
+    reply(
+        json!({
+            "status": "ok",
+            "ran": outcome.ran.map(|index| MAINT_STAGES[index]),
+            "next": outcome.next,
+            "delete_pending": outcome.delete_pending,
+            "bundle_pending": outcome.bundle_pending,
+            "delete_history_active": outcome.delete_history_active,
+            "reconcile_next_at": outcome.reconcile_next_at,
+            "idle": maint_idle,
+            "worker_executions_metrics": outcome.worker_executions_metrics,
+            "stage_rows": stage_row_summaries(&outcome.rows),
+        }),
+        outcome.usage_rows,
+    )
 }
