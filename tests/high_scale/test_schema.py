@@ -1284,8 +1284,9 @@ def test_hourly_rollup_answers_from_its_projection_exactly_as_the_batch_filter_d
     sql = aq.hourly_rollup_sql(
         object(), SERVICE, select="value, sum(request_count) AS n", where="dimension='pop'", group_by="value"
     )
+    ddl = [stmt for stmt in installed if not stmt.lstrip().upper().startswith("SELECT ")]
     script = [
-        *installed,
+        *ddl,
         *seed,
         f"SELECT value, sum(n) AS n FROM ({sql}) GROUP BY value ORDER BY value FORMAT TSV",
     ]
