@@ -793,7 +793,8 @@ fn a_closed_hour_of_2880_windows_bundles_in_bounded_executions() {
         fake.gets.get()
     );
     assert_eq!(fake.keys("partial=").len(), 0);
-    assert!(peak_bytes < 200_000, "{peak_bytes} B");
+    // Consumer-grouped row-group sections add metadata overhead; keep peak bundle under the 256 KiB probe cap.
+    assert!(peak_bytes < 256 * 1024, "{peak_bytes} B");
 }
 
 /// Ten seconds of a 10 s log period: the minutes whose windows ingest has written by `now`.
