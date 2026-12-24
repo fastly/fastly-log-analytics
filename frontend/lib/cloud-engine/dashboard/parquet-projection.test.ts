@@ -635,10 +635,11 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(8), 1_650_000, Math.ceil(1_650_000 * 0.45))).toBe(true);
     expect(shouldFallbackToWhole(planWith(10), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(true);
     expect(shouldFallbackToWhole(planWith(7), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(false);
-    // High/extreme fan-out size fallbacks require planned bytes >= 20% so narrow projections stay ranged.
+    // High/extreme fan-out size fallbacks require planned bytes >= 30% so narrow projections stay ranged.
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.19))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), 7 * 1024 * 1024, Math.floor(7 * 1024 * 1024 * 0.05))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.25))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.25))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(16), fileSize, Math.ceil(fileSize * 0.30))).toBe(true);
     const eightMibFile = 8 * 1024 * 1024;
     const mediumLargeFile = 12 * 1024 * 1024;
     expect(shouldFallbackToWhole(planWith(8), largeFile, Math.ceil(largeFile * 0.60))).toBe(true);
@@ -646,10 +647,10 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(12), mediumLargeFile, Math.floor(mediumLargeFile * 0.35))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), largeFile, Math.ceil(largeFile * 0.45))).toBe(true);
     expect(shouldFallbackToWhole(planWith(16), largeFile, Math.floor(largeFile * 0.35))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.19))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.ceil(eightMibFile * 0.20))).toBe(true);
-    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.19))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.ceil(mediumLargeFile * 0.20))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.29))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.ceil(eightMibFile * 0.30))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.29))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.ceil(mediumLargeFile * 0.30))).toBe(true);
     expect(shouldFallbackToWhole(planWith(24), largeFile, Math.ceil(largeFile * 0.30))).toBe(true);
     expect(shouldFallbackToWhole(planWith(24), largeFile, Math.floor(largeFile * 0.20))).toBe(false);
   });
@@ -1250,6 +1251,72 @@ describe("query schemas from footers", () => {
     expect(dataRangeCalls).toBe(14);
     expect(await query({ "c.parquet": projected.bytes },
       "SELECT count(*)::INT AS n, count(*) FILTER (WHERE status = 503)::INT AS errors FROM 'c.parquet'"))
+      .toEqual([{ n: totalRows, errors: totalRows / 10 }]);
+  });
+
+  it("keeps 16-range projections at 22-25% of 6-8 MiB request compacts ranged without whole-file fallback", async () => {
+    const rgRows = 500;
+    const rowGroups = 16;
+    const totalRows = rgRows * rowGroups;
+    const startMs = Date.parse("2026-12-24T05:00:00Z");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => (i % 10 === 0 ? 503 : 200)) },
+        { name: "meta", type: "STRING", data: Array.from({ length: totalRows }, () => noise(190)) },
+        { name: "wide0", type: "STRING", data: Array.from({ length: totalRows }, () => noise(325)) },
+        { name: "wide1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(325)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(6 * 1024 * 1024);
+    expect(bytes.byteLength).toBeLessThan(8 * 1024 * 1024);
+
+    const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
+    const plan = planParquetProjection(footer, new Set(["timestamp", "status", "meta"]));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plan.ranges.length).toBe(16);
+    expect(plannedBytes / bytes.byteLength).toBeGreaterThanOrEqual(0.22);
+    expect(plannedBytes / bytes.byteLength).toBeLessThanOrEqual(0.25);
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
+
+    const entry = {
+      key: "processed/request/year=2026/month=12/day=24/hour=05/compact=request-value-filtered.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(Date.now() + 60_000).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: "\"etag-16range-value\"",
+    };
+    let dataRangeCalls = 0;
+    let dataRangeBytes = 0;
+    let fileCalls = 0;
+    const source = {
+      cacheScope: "fixture-session:svc-16range-value",
+      fetchRange: async (_file: unknown, start: number, end: number) => {
+        if (end < bytes.byteLength) {
+          dataRangeCalls++;
+          dataRangeBytes += end - start;
+        }
+        return bytes.slice(start, end);
+      },
+      fetchFile: async () => {
+        fileCalls++;
+        return { bytes: bytes.slice(0), cached: false };
+      },
+    };
+    const read = projectedReader(source, ["timestamp", "status", "meta"]);
+    const projected = await (await read(entry)).read();
+    expect(fileCalls).toBe(0);
+    // The 512 KiB footer tail probe can already cover the last row group's range.
+    expect(dataRangeCalls).toBeGreaterThanOrEqual(15);
+    expect(dataRangeCalls).toBeLessThanOrEqual(plan.ranges.length);
+    expect(dataRangeBytes).toBeGreaterThan(0);
+    expect(dataRangeBytes).toBeLessThanOrEqual(plannedBytes);
+    expect(dataRangeBytes).toBeLessThan(bytes.byteLength * 0.30);
+    expect(await query({ "v.parquet": projected.bytes },
+      "SELECT count(*)::INT AS n, count(*) FILTER (WHERE status = 503)::INT AS errors FROM 'v.parquet'"))
       .toEqual([{ n: totalRows, errors: totalRows / 10 }]);
   });
 

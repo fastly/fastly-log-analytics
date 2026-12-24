@@ -91,7 +91,7 @@ export const WHOLE_FALLBACK_EXTREME_FANOUT_MIN = 24;
 export const WHOLE_FALLBACK_EXTREME_FANOUT_RATIO = 0.30;
 export const WHOLE_FALLBACK_EXTREME_FANOUT_MAX_BYTES = 16 * 1024 * 1024;
 /** Narrow projections below this share of file size stay ranged even at high range counts. */
-export const WHOLE_FALLBACK_FANOUT_MIN_RATIO = 0.20;
+export const WHOLE_FALLBACK_FANOUT_MIN_RATIO = 0.30;
 
 /**
  * Whether a post-footer projection plan should fall back to a single shared whole-file fetch

@@ -1741,9 +1741,9 @@ describe("Cloud first-page analytical range loading", () => {
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
         { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `198.51.100.${i % 250}`) },
-        { name: "meta", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(150)) },
-        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(260)) },
-        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(260)}`) },
+        { name: "meta", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(220)) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(220)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(220)}`) },
         { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
       ],
     });
@@ -1758,7 +1758,7 @@ describe("Cloud first-page analytical range loading", () => {
     const pass1Plan = planParquetProjection(await readWholeParquetFooter(bytes), new Set(["timestamp", "ip", "meta", "status"]));
     const pass1Bytes = pass1Plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
     expect(pass1Plan.ranges.length).toBeGreaterThanOrEqual(20);
-    expect(pass1Bytes / bytes.byteLength).toBeGreaterThanOrEqual(0.2);
+    expect(pass1Bytes / bytes.byteLength).toBeGreaterThanOrEqual(0.3);
     expect(pass1Bytes / bytes.byteLength).toBeLessThan(0.45);
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
 
