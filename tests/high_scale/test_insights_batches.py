@@ -159,8 +159,9 @@ def test_missing_status_is_not_a_clean_error_spike(window_invalid: int | None, b
     if window_invalid == 0:
         assert cards["image_optimization_opportunities"]["severity"] == "clean"
     sql = client.queries()["history"][0]
-    assert "toInt32OrNull(custom_fields['status'])" in sql
-    assert "isNull(toInt32OrNull(custom_fields['status']))" in sql and "<= 0" in sql
+    assert sql.count("toInt32OrNull(custom_fields['status'])") == 1
+    assert "isNull(toInt32OrNull(custom_fields['status']) AS _st)" in sql and "_st <= 0" in sql
+    assert "EXISTS" not in sql
     assert "sum(h_win_invalid_status) AS window_invalid_status" in sql
     assert "sum(h_invalid_status - h_win_invalid_status) AS baseline_invalid_status" in sql
     assert "event_timestamp >= {window_start:DateTime64(3)}" in sql

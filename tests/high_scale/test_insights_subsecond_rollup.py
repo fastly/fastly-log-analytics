@@ -1346,3 +1346,265 @@ def test_insights_history_and_security_overview_chdb_parity(monkeypatch: pytest.
         assert sec_out["ipv6_adoption"]
     finally:
         client.close()
+
+
+@pytest.mark.parametrize(
+    ("earliest_offset_hours", "expected_baseline_ready"),
+    [
+        (None, False),
+        (0.5, False),
+        (3.0, True),
+        (4.0, True),
+    ],
+)
+def test_history_sql_omits_exists_and_skips_lazy_has_prior_outside_baseline_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    earliest_offset_hours: float | None,
+    expected_baseline_ready: bool,
+) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+    earliest = None if earliest_offset_hours is None else now - timedelta(hours=earliest_offset_hours)
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            return [{"earliest": earliest, "window_total": 100.0, "min_sample_prob": 1.0, "hours": []}]
+        return []
+
+    client = _FakeClickHouseClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-no-prior",
+        client=client,
+        cursor_secret=b"test-no-prior-secret-32-bytes!!!",
+        request_watermark=lambda: now,
+    )
+    payload, _ = evaluator._evaluate(
+        svc, 1.0, 2.0, None, now.isoformat(), True, "", {}, frozenset(ALL_FIELDS), bypass_history_cache=True
+    )
+    history_sql = next(sql for sql, _, _ in client.calls if "/* insight:history */" in sql)
+    assert "EXISTS" not in history_sql
+    assert "has_prior" not in history_sql
+    assert history_sql.count("toInt32OrNull(`_cf_status`)") == 1
+    assert "isNull(toInt32OrNull(`_cf_status`) AS _st)" in history_sql and "_st <= 0" in history_sql
+    assert not any("/* insight:history_prior */" in sql for sql, _, _ in client.calls)
+    cards = {card["id"]: card for card in payload["insights"]}
+    insufficient = "Requires 2h of historical data" in cards["new_country_traffic"]["summary"]
+    assert insufficient is (not expected_baseline_ready)
+
+
+@pytest.mark.parametrize(
+    ("now", "clamp_start", "rollup_hit", "fact_hit", "filter_clause", "expect_rollup", "expect_facts", "expect_ready"),
+    [
+        # Whole-hour baseline_start: rollup hit stops before request_facts.
+        (datetime(2026, 11, 28, 12, 0, tzinfo=UTC), None, True, False, "", True, False, True),
+        # Whole-hour baseline_start: rollup miss still falls back to request_facts for un-aggregated hours.
+        (datetime(2026, 11, 28, 12, 0, tzinfo=UTC), None, False, True, "", True, True, True),
+        # Whole-hour baseline_start: rollup miss + fact miss yields insufficient baseline.
+        (datetime(2026, 11, 28, 12, 0, tzinfo=UTC), None, False, False, "", True, True, False),
+        # Sub-hour baseline_start: rollup hit skips request_facts.
+        (datetime(2026, 11, 28, 12, 30, tzinfo=UTC), None, True, False, "", True, False, True),
+        # Sub-hour baseline_start: rollup miss falls back to request_facts edge slice.
+        (datetime(2026, 11, 28, 12, 30, tzinfo=UTC), None, False, True, "", True, True, True),
+        # Sub-hour baseline_start: rollup miss + edge miss yields insufficient baseline.
+        (datetime(2026, 11, 28, 12, 30, tzinfo=UTC), None, False, False, "", True, True, False),
+        # Filtered evaluation bypasses rollup and checks request_facts directly.
+        (datetime(2026, 11, 28, 12, 0, tzinfo=UTC), None, True, True, "country = 'US'", False, True, True),
+        # Clamp floor at baseline_start short-circuits with zero prior queries.
+        (
+            datetime(2026, 11, 28, 12, 30, tzinfo=UTC),
+            "2026-11-28T09:30:00Z",
+            True,
+            True,
+            "",
+            False,
+            False,
+            False,
+        ),
+        # Multi-hour clamp with sub-hour bounds checks rollup then falls back to bounded request_facts.
+        (
+            datetime(2026, 11, 28, 12, 30, tzinfo=UTC),
+            "2026-11-28T06:15:00Z",
+            False,
+            True,
+            "",
+            True,
+            True,
+            True,
+        ),
+    ],
+)
+def test_lazy_has_prior_rollup_edge_fallback_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    now: datetime,
+    clamp_start: str | None,
+    rollup_hit: bool,
+    fact_hit: bool,
+    filter_clause: str,
+    expect_rollup: bool,
+    expect_facts: bool,
+    expect_ready: bool,
+) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    earliest = now - timedelta(hours=2)  # strictly inside (baseline_start=now-3h, window_start=now-1h)
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            return [{"earliest": earliest, "window_total": 100.0, "min_sample_prob": 1.0, "hours": []}]
+        if "/* insight:history_prior */" in sql:
+            if "FROM request_facts" in sql:
+                return [{"found": 1}] if fact_hit else []
+            return [{"found": 1}] if rollup_hit else []
+        return []
+
+    client = _FakeClickHouseClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-lazy-prior",
+        client=client,
+        cursor_secret=b"test-lazy-prior-secret-32-bytes!",
+        request_watermark=lambda: now,
+    )
+    payload, _ = evaluator._evaluate(
+        svc, 1.0, 2.0, clamp_start, now.isoformat(), True, filter_clause, {}, frozenset(ALL_FIELDS)
+    )
+    prior_calls = [(sql, params) for sql, params, _ in client.calls if "/* insight:history_prior */" in sql]
+    rollup_calls = [(sql, params) for sql, params in prior_calls if "FROM request_facts" not in sql]
+    fact_calls = [(sql, params) for sql, params in prior_calls if "FROM request_facts" in sql]
+    assert bool(rollup_calls) is expect_rollup
+    assert bool(fact_calls) is expect_facts
+    if rollup_calls:
+        r_sql, r_params = rollup_calls[0]
+        assert "dimension='cache'" in r_sql
+        assert "domain='request_aggregate'" in r_sql
+        assert "ORDER BY bucket_start DESC LIMIT 1" in r_sql
+        assert r_params["prior_full_end"] == (now - timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
+        if clamp_start == "2026-11-28T06:15:00Z":
+            assert r_params["prior_full_start"] == datetime(2026, 11, 28, 7, 0, tzinfo=UTC)
+    if fact_calls:
+        f_sql, f_params = fact_calls[0]
+        assert "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT 1" in f_sql
+        assert "event_timestamp < {baseline_start:DateTime64(3)}" in f_sql
+        if clamp_start == "2026-11-28T06:15:00Z":
+            assert "event_timestamp >= {history_floor:DateTime64(3)}" in f_sql
+            assert f_params["history_floor"] == datetime(2026, 11, 28, 6, 15, tzinfo=UTC)
+            assert f_params["baseline_start"] == datetime(2026, 11, 28, 9, 30, tzinfo=UTC)
+    cards = {card["id"]: card for card in payload["insights"]}
+    insufficient = "Requires 2h of historical data" in cards["new_country_traffic"]["summary"]
+    assert insufficient is (not expect_ready)
+
+    # Re-evaluating the same bounds must reuse cached has_prior without issuing another prior query.
+    client.calls.clear()
+    evaluator._evaluate(svc, 1.0, 2.0, clamp_start, now.isoformat(), True, filter_clause, {}, frozenset(ALL_FIELDS))
+    assert not any("/* insight:history_prior */" in sql for sql, _, _ in client.calls)
+
+
+def test_lazy_has_prior_and_single_status_bind_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.high_scale.test_schema import _CH_SKIP, SERVICE, _Fixture
+
+    if _CH_SKIP.args[0]:
+        pytest.skip(_CH_SKIP.kwargs.get("reason", "chdb not installed"))
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    end = datetime(2025, 1, 9, 15, 30, tzinfo=UTC)  # baseline_start=12:30, window_start=14:30
+    fields = frozenset(ALL_FIELDS)
+
+    class _RecordingEmbedded(EmbeddedInsightClient):
+        def __init__(self, db: Any) -> None:
+            super().__init__(db)
+            self.calls: list[str] = []
+
+        def execute(
+            self, sql: str, params: dict[str, Any], *, settings: Mapping[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            return super().execute(sql, params, settings=settings)
+
+    def _run_case(
+        *,
+        prior_full_hour_rollup: bool,
+        prior_sub_hour_fact: bool,
+    ) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, Any]]:
+        evaluator._INSIGHTS_CACHE.clear()
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+        evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+        fx = _Fixture()
+        fact_rows = [
+            fx.request(end - timedelta(minutes=30), "/win", status=200),
+            fx.request(end - timedelta(minutes=15), "/bad", status=""),
+            fx.request(end - timedelta(hours=2), "/base", status=0),
+        ]
+        if prior_sub_hour_fact:
+            fact_rows.append(fx.request(end - timedelta(hours=3, minutes=15), "/edge", status=200))
+        fx.insert("request_facts", "request", fact_rows)
+        if prior_full_hour_rollup:
+            fx.insert(
+                "request_aggregates",
+                "request_aggregate",
+                [
+                    {
+                        "service_id": SERVICE,
+                        "bucket_start": datetime(2025, 1, 9, 10, 0, tzinfo=UTC).isoformat(),
+                        "dimension": "cache",
+                        "value": "HIT",
+                        "request_count": 5,
+                        "batch_id": "22222222-2222-4222-8222-222222222222",
+                        "publication_state": "visible",
+                    }
+                ],
+            )
+        from chdb.session import Session
+
+        with Session() as db:
+            db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+            db.query(fx.seed)
+            client = _RecordingEmbedded(db)
+            svc = _make_client_service(client, SERVICE, end)
+            payload, _ = evaluator._evaluate(
+                svc, 1.0, 2.0, None, end.isoformat(), False, "", {}, fields, bypass_history_cache=True
+            )
+            ((cached,),) = evaluator._INSIGHTS_HISTORY_CACHE.values()
+            return {c["id"]: c for c in payload["insights"]}, list(client.calls), cached
+
+    def _make_client_service(client: Any, service_id: str, watermark: datetime) -> HighScaleService:
+        return HighScaleService(
+            service_id=service_id,
+            client=client,
+            cursor_secret=b"r22-chdb-lazy-prior-32-bytes!!!!",
+            request_watermark=lambda: watermark,
+        )
+
+    # 1. Full-hour rollup hit: stops at request_aggregates, never touches request_facts for prior.
+    cards_hit, calls_hit, cached_hit = _run_case(prior_full_hour_rollup=True, prior_sub_hour_fact=False)
+    assert cached_hit["has_prior"] == 1
+    assert int(cached_hit["window_invalid_status"]) == 1
+    assert int(cached_hit["baseline_invalid_status"]) == 1
+    assert "Requires 2h of historical data" not in cards_hit["new_country_traffic"]["summary"]
+    history_sql = next(sql for sql in calls_hit if "/* insight:history */" in sql)
+    assert "EXISTS" not in history_sql
+    assert history_sql.count("toInt32OrNull(`_cf_status`)") == 1
+    prior_hit = [sql for sql in calls_hit if "/* insight:history_prior */" in sql]
+    assert len(prior_hit) == 1 and "FROM request_facts" not in prior_hit[0]
+
+    # 2. Sub-hour edge fallback: rollup misses, request_facts finds 12:15 row in [12:00, 12:30).
+    cards_edge, calls_edge, cached_edge = _run_case(prior_full_hour_rollup=False, prior_sub_hour_fact=True)
+    assert cached_edge["has_prior"] == 1
+    assert "Requires 2h of historical data" not in cards_edge["new_country_traffic"]["summary"]
+    prior_edge = [sql for sql in calls_edge if "/* insight:history_prior */" in sql]
+    assert len(prior_edge) == 2
+    assert "FROM request_facts" not in prior_edge[0] and "FROM request_facts" in prior_edge[1]
+
+    # 3. No prior anywhere: rollup misses, edge misses, has_prior == 0.
+    cards_none, calls_none, cached_none = _run_case(prior_full_hour_rollup=False, prior_sub_hour_fact=False)
+    assert cached_none["has_prior"] == 0
+    assert "Requires 2h of historical data" in cards_none["new_country_traffic"]["summary"]
+    prior_none = [sql for sql in calls_none if "/* insight:history_prior */" in sql]
+    assert len(prior_none) == 2
