@@ -879,3 +879,167 @@ def test_origin_facts_summary_ts_reuses_exact_quantiles_with_full_parity(
     assert len(combined_sqls) == 1
     assert "ts_value" not in combined_sqls[0]
     assert "ts_value_n" not in combined_sqls[0]
+
+
+def test_origin_facts_dimensions_batch_grouping_sets_without_empty_set_parity(tmp_path: Path) -> None:
+    from backend.high_scale.origin import (
+        _facts_dimensions_batch,
+        _facts_latency_dimension,
+        _facts_scope,
+        _facts_slow_urls,
+        _facts_status_codes,
+    )
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    rows: list[dict[str, Any]] = []
+    # High-count URLs, low-count URL, POPs, edge true/false, OIPs >=10 and <10, HIT with no status/latency.
+    for i in range(12):
+        rows.append(
+            _event(
+                base + timedelta(minutes=i),
+                "/slow-a",
+                ottfb=100_000.0 + i * 1_000.0,
+                ost=502 if i == 0 else 200,
+                pop="IAD" if i < 6 else "SJC",
+                edge=i % 2 == 0,
+                oip="203.0.113.10",
+            )
+        )
+        rows.append(
+            _event(
+                base + timedelta(minutes=20 + i),
+                "/slow-b",
+                ottfb=50_000.0 + i * 2_000.0,
+                ost=204 if i < 4 else 200,
+                pop="FRA",
+                edge=True,
+                oip="203.0.113.20",
+            )
+        )
+    # Slow URL below min_requests=10 (must not steal a top-1 slot when url is capture_dim)
+    for i in range(2):
+        rows.append(
+            _event(
+                base + timedelta(minutes=40 + i),
+                "/tiny-very-slow",
+                ottfb=900_000.0,
+                ost=503,
+                pop="NRT",
+                edge=False,
+                oip="203.0.113.30",
+            )
+        )
+    # Empty-key HIT rows (latency_us IS NULL, status IS NULL, edge='', pop='', oip='')
+    rows.append(
+        _event(
+            base + timedelta(hours=1),
+            "",
+            ottfb=None,
+            ottlb=None,
+            elapsed=None,
+            obytes=None,
+            ost=None,
+            cache="HIT",
+            pop="",
+            edge=None,  # type: ignore[arg-type]
+            oip="",
+        )
+    )
+    rows_cap0 = [
+        *rows[:-1],
+        _event(
+            base + timedelta(hours=1),
+            "",
+            ottfb=None,
+            ottlb=None,
+            elapsed=None,
+            obytes=None,
+            ost=None,
+            cache="HIT",
+            pop="",
+            edge=None,  # type: ignore[arg-type]
+            oip="",
+            capture_mask=0,
+        ),
+    ]
+
+    db = _init_db(tmp_path / "dims-gs", "svc-all")
+    try:
+        _seed_dataset(db, "svc-all", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-cap0", rows_cap0, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-all", b"")
+        scope = _facts_scope(svc, base.isoformat(), end.isoformat(), {})
+
+        req = OriginAggregatesRequest(
+            slow_urls_min_requests=10,
+            slow_urls_limit=1,
+            pop_latency_limit=2,
+            ip_health_limit=1,
+        )
+        all_dims = ["url", "status", "edge", "pop", "oip"]
+        batched = _facts_dimensions_batch(
+            svc, scope, dimensions=all_dims, min_requests=10, slow_limit=1, pop_limit=2, ip_limit=1
+        )
+        ref_urls = _facts_slow_urls(svc, scope, req)
+        ref_status = _facts_status_codes(svc, scope)
+        ref_edge = _facts_latency_dimension(svc, scope, marker="edge", dimension="edge")
+        ref_pop = _facts_latency_dimension(svc, scope, marker="pop", dimension="pop", limit=2)
+        ref_oip = _facts_latency_dimension(svc, scope, marker="oip", dimension="oip", limit=1)
+
+        assert [r["value"] for r in batched["url"]] == [r["url"] for r in ref_urls["rows"]]
+        assert [(r["value"], int(r["requests"])) for r in batched["status"]] == [
+            (str(r["status"]), int(r["count"])) for r in ref_status["rows"]
+        ]
+        assert [(r["value"], int(r["requests"])) for r in batched["edge"]] == [
+            (r["value"], int(r["requests"])) for r in ref_edge
+        ]
+        assert [(r["value"], int(r["requests"])) for r in batched["pop"]] == [
+            (r["value"], int(r["requests"])) for r in ref_pop
+        ]
+        assert [(r["value"], int(r["requests"])) for r in batched["oip"]] == [
+            (r["value"], int(r["requests"])) for r in ref_oip
+        ]
+
+        # Test subsets exercising every capture_dim branch (status, pop, oip, url) with strict limits
+        for subset in (["url", "status"], ["pop", "oip"], ["url", "pop"], ["url", "oip"], ["url"]):
+            sub_res = _facts_dimensions_batch(
+                svc, scope, dimensions=subset, min_requests=10, slow_limit=1, pop_limit=2, ip_limit=1
+            )
+            if "url" in subset:
+                assert [r["value"] for r in sub_res["url"]] == ["/slow-a"]
+            if "pop" in subset:
+                assert len(sub_res["pop"]) == 2
+                assert all(r["value"] != "" for r in sub_res["pop"])
+            if "oip" in subset:
+                assert [r["value"] for r in sub_res["oip"]] == ["203.0.113.10"]
+            if "status" in subset:
+                assert all(r["value"] != "-2" for r in sub_res["status"])
+
+        # capture_v1 = 0 only on empty-key HIT row must suppress every dimension in every subset
+        svc_cap0 = make_ch_test_service(client, "svc-cap0", b"")
+        scope_cap0 = _facts_scope(svc_cap0, base.isoformat(), end.isoformat(), {})
+        for subset in (all_dims, ["url", "status"], ["pop", "oip"], ["url", "oip"], ["url"]):
+            suppressed = _facts_dimensions_batch(
+                svc_cap0, scope_cap0, dimensions=subset, min_requests=10, slow_limit=1, pop_limit=2, ip_limit=1
+            )
+            assert suppressed == {dim: [] for dim in subset}, subset
+
+        # Empty match set returns empty lists
+        empty_scope = _facts_scope(
+            svc, (end + timedelta(days=1)).isoformat(), (end + timedelta(days=2)).isoformat(), {}
+        )
+        assert _facts_dimensions_batch(
+            svc, empty_scope, dimensions=all_dims, min_requests=10, slow_limit=1, pop_limit=2, ip_limit=1
+        ) == {dim: [] for dim in all_dims}
+
+        batch_sqls = [s for s in client.calls if "origin:facts_dimensions_batch" in s]
+        assert batch_sqls
+        for sql in batch_sqls:
+            assert "ARRAY JOIN" not in sql
+            assert "GROUP BY GROUPING SETS (" in sql
+            assert ", ()" not in sql
+    finally:
+        db.close()
