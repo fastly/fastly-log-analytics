@@ -453,19 +453,27 @@ def test_sync_status_surrogate_headers_and_force_skip_fos_bypass(client):
 
 
 def test_cron_runs_surrogate_headers_and_fresh(client):
-    fake_src = {"name": MOCK_SERVICE_ID, "service_id": MOCK_SERVICE_ID}
-    with (
-        patch("backend.core.fos_client.get_source_for_service", return_value=fake_src),
-        patch("backend.routers.services.views.get_cron_logs", return_value=(0, [])),
-    ):
-        r1 = client.get("/api/cron-runs", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
-        assert r1.status_code == 200
-        assert r1.headers["cache-control"] == REALTIME_SEED_CACHE_CONTROL
-        assert r1.headers["surrogate-control"] == REALTIME_SEED_SURROGATE_CONTROL
-        assert r1.headers["surrogate-key"] == f"fla-status-{MOCK_SERVICE_ID}"
-        assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r1)
+    from backend.core.request_context import get_source
+    from backend.main import app
 
-        r_fresh = client.get("/api/cron-runs?fresh=true", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
-        assert r_fresh.status_code == 200
-        assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
-        assert r_fresh.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
+    fake_src = {"name": MOCK_SERVICE_ID, "service_id": MOCK_SERVICE_ID}
+    prev = app.dependency_overrides.get(get_source)
+    app.dependency_overrides[get_source] = lambda: fake_src
+    try:
+        with patch("backend.routers.services.views.get_cron_logs", return_value=(0, [])):
+            r1 = client.get("/api/cron-runs", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+            assert r1.status_code == 200
+            assert r1.headers["cache-control"] == REALTIME_SEED_CACHE_CONTROL
+            assert r1.headers["surrogate-control"] == REALTIME_SEED_SURROGATE_CONTROL
+            assert r1.headers["surrogate-key"] == f"fla-status-{MOCK_SERVICE_ID}"
+            assert {"x-fastly-service-id", "x-service-id"} <= _vary_tokens(r1)
+
+            r_fresh = client.get("/api/cron-runs?fresh=true", headers={"x-fastly-service-id": MOCK_SERVICE_ID})
+            assert r_fresh.status_code == 200
+            assert r_fresh.headers["cache-control"] == NO_STORE_CACHE_CONTROL
+            assert r_fresh.headers["surrogate-control"] == NO_STORE_SURROGATE_CONTROL
+    finally:
+        if prev is not None:
+            app.dependency_overrides[get_source] = prev
+        else:
+            app.dependency_overrides.pop(get_source, None)
