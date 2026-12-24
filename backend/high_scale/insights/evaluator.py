@@ -382,7 +382,7 @@ def _evaluate(
     else:
         in_range_expr = in_range
 
-    insight_mask = "toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))"
+    insight_mask = "toUInt32OrZero(custom_fields['_fla_insight_capture_v1'])"
     bad_status = "(isNull(toInt32OrNull(custom_fields['status']) AS _st) OR _st <= 0) AS _bad_st "
     history_floor = parse_iso_utc(clamp_start)
     if use_rollup:
@@ -407,8 +407,8 @@ def _evaluate(
             "h_invalid_status, h_win_invalid_status, h_captured, h_win_captured, h_mask, h_win_mask FROM ("
             "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
             "min(event_timestamp) AS h_earliest, "
-            "sum(if(_sp = 1.0, 1.0, 1.0 / _sp)) AS h_total, "
-            "sumIf(if(_sp = 1.0, 1.0, 1.0 / _sp), _in_w) AS h_win_total, "
+            "sum(_w) AS h_total, "
+            "sumIf(_w, _in_w) AS h_win_total, "
             "min(_sp) AS h_min_prob, "
             "groupBitAnd(capture_v1) AS h_captured, "
             "groupBitAndIf(capture_v1, _in_w) AS h_win_captured, "
@@ -421,6 +421,7 @@ def _evaluate(
             "SELECT event_timestamp, batch_id, capture_v1, "
             "event_timestamp >= {window_start:DateTime64(3)} AS _in_w, "
             f"{sample_prob} AS _sp, "
+            "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w, "
             f"{insight_mask} AS _imask, "
             f"{bad_status}"
             f"FROM request_facts PREWHERE {scope} AND {in_range_expr}"
