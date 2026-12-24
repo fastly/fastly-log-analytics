@@ -138,7 +138,7 @@ Use Mode B when both the Compute services **and** the `fla_state` KV Store are g
    make cloud-build
    make cloud-deploy NAME=fla
    ```
-3. Open `https://<install>.global.ssl.fastly.net/setup`, enter the one-time setup code printed by `make cloud-deploy`, and register your admin passkey.
+3. Open `https://<install>.freetls.fastly.net/setup` (Fastly registers `<install>.global.ssl.fastly.net` and serves its paired HTTP/2 `freetls.fastly.net` origin), enter the one-time setup code printed by `make cloud-deploy`, and register your admin passkey.
 
 ### 2. Trigger Cold-Start Recovery
 
@@ -154,7 +154,7 @@ Use Mode B when both the Compute services **and** the `fla_state` KV Store are g
    ```sh
    uv run compute/cloud/infra/provision.py recover \
      --mode fos \
-     --base-url https://<install>.global.ssl.fastly.net \
+     --base-url https://<install>.freetls.fastly.net \
      --service-id <monitored-vcl-service-id> \
      --bucket <fos-bucket> \
      --region <fos-region>
@@ -167,7 +167,7 @@ Use Mode B when both the Compute services **and** the `fla_state` KV Store are g
    export FLA_ADMIN_COOKIE="<fla_session-cookie-value-from-admin-browser>"
    uv run compute/cloud/infra/provision.py recover \
      --mode fos \
-     --base-url https://<install>.global.ssl.fastly.net \
+     --base-url https://<install>.freetls.fastly.net \
      --service-id <monitored-vcl-service-id> \
      --bucket <fos-bucket> \
      --region <fos-region> \

@@ -439,6 +439,22 @@ def _domain_suffix_for_role(role: str) -> str:
     return "global.ssl.fastly.net" if role == "front" else "edgecompute.app"
 
 
+def public_host_for_domain(host: str) -> str:
+    """Map Fastly's shared HTTP/1.1 service domain to its paired HTTP/2 freetls host."""
+    suffix = ".global.ssl.fastly.net"
+    if host.lower().endswith(suffix):
+        return host[: -len(suffix)] + ".freetls.fastly.net"
+    return host
+
+
+def _service_domain_for_front(host: str) -> str:
+    """Map a freetls.fastly.net public host back to the global.ssl.fastly.net domain Fastly registers."""
+    suffix = ".freetls.fastly.net"
+    if host.lower().endswith(suffix):
+        return host[: -len(suffix)] + ".global.ssl.fastly.net"
+    return host
+
+
 def _is_domain_conflict(err: APIError) -> bool:
     return err.status == 409 or "returned 409" in str(err)
 
@@ -467,16 +483,20 @@ def _rebuild_plan_with_domains(
     hosts: Mapping[str, str],
     generated_domains: Mapping[str, bool] | None = None,
 ) -> dict[str, Any]:
+    gen = (
+        {role: bool(generated_domains.get(role, False)) for role in ("front", "compute", "worker")}
+        if generated_domains is not None
+        else {role: False for role in ("front", "compute", "worker")}
+    )
+    front_public_host = public_host_for_domain(hosts["front"]) if gen["front"] else hosts["front"]
     rebuilt = resource_plan(
         plan["install_name"],
-        public_host=hosts["front"],
+        public_host=front_public_host,
         compute_host=hosts["compute"],
         worker_host=hosts["worker"],
     )
     if generated_domains is not None:
-        rebuilt["generated_domains"] = {
-            role: bool(generated_domains.get(role, False)) for role in ("front", "compute", "worker")
-        }
+        rebuilt["generated_domains"] = gen
     return rebuilt
 
 
@@ -533,16 +553,31 @@ def resource_plan(
     }
     hosts: dict[str, str] = {}
     generated_domains: dict[str, bool] = {}
+    public_host_override: str | None = None
     for role in ("front", "compute", "worker"):
         if explicit[role]:
-            hosts[role] = domain(explicit[role])  # type: ignore[arg-type]
+            raw_host = domain(explicit[role])  # type: ignore[arg-type]
+            if role == "front":
+                public_host_override = raw_host
+                hosts[role] = _service_domain_for_front(raw_host)
+            else:
+                hosts[role] = raw_host
             generated_domains[role] = False
         elif persisted.get(role):
-            hosts[role] = domain(persisted[role])
+            raw_host = domain(persisted[role])
+            if role == "front":
+                # Preserve existing public_base_url (rp_id) for persisted installs.
+                public_host_override = raw_host
+                hosts[role] = _service_domain_for_front(raw_host)
+            else:
+                hosts[role] = raw_host
             generated_domains[role] = False
         else:
             hosts[role] = opaque_subdomain(_domain_suffix_for_role(role))
             generated_domains[role] = True
+    public_host_final = (
+        public_host_override if public_host_override is not None else public_host_for_domain(hosts["front"])
+    )
     raw_prefix = _cli.ANALYTICS_LOG_LAYOUT.split("year=")[0]
     return {
         "install_name": name,
@@ -559,7 +594,7 @@ def resource_plan(
         "links": LINKS.copy(),
         "domains": hosts,
         "generated_domains": generated_domains,
-        "public_base_url": "https://" + hosts["front"],
+        "public_base_url": "https://" + public_host_final,
         "managed_prefix": f"{name}-",
         "backends": {
             "compute": [
@@ -1727,9 +1762,15 @@ def recover_relink(
 
     config_store_endpoint = f"{_stores.STORE_ENDPOINTS['config']}/{stores['config']['id']}"
     existing_config = _config_items_map(api.request("GET", config_store_endpoint + "/items"))
+    public_base_url = plan["public_base_url"]
+    existing_public_base_url = existing_config.get("public_base_url", "")
+    if existing_public_base_url:
+        existing_host = urllib.parse.urlsplit(existing_public_base_url).hostname or ""
+        if _service_domain_for_front(existing_host) == plan["domains"]["front"]:
+            public_base_url = existing_public_base_url
     config_updates: dict[str, str] = {
         "install_name": plan["install_name"],
-        "public_base_url": plan["public_base_url"],
+        "public_base_url": public_base_url,
         "fla_service_id": inventory["services"]["compute"]["id"],
         "worker_service_id": inventory["services"]["worker"]["id"],
         "front_service_id": front_id,
@@ -2093,7 +2134,7 @@ def main(argv: list[str] | None = None) -> int:
     recover.add_argument("--no-erl", action="store_true")
     recover.add_argument(
         "--base-url",
-        help="Target Cloud install origin, e.g. https://fla.global.ssl.fastly.net",
+        help="Target Cloud install origin, e.g. https://fla.freetls.fastly.net",
     )
     recover.add_argument("--service-id", help="Monitored Fastly VCL service ID to recover")
     recover.add_argument(
