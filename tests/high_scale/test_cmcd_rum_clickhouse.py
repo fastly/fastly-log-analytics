@@ -392,8 +392,23 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     assert "cityHash64(cmcd['sid']) AS sid_h" in ts_sql
 
     sb_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:sessions_and_breakdowns */" in sql)
-    assert "GROUP BY GROUPING SETS ((sid_h)," in sb_sql
-    assert "sumIf(br," in sb_sql and "avgIf(br," not in sb_sql
+    sess_branch, country_branch, br_bl_branch = sb_sql.split(" UNION ALL ")
+    assert "GROUP BY GROUPING SETS ((ns_bucket), (dur_bucket))" in sess_branch
+    assert "min(ts)" in sess_branch and "max(ts)" in sess_branch
+    assert "quantileTDigest" not in sess_branch
+    assert "sumIf(br," not in sess_branch and "sumIf(bl," not in sess_branch
+    assert "had_rebuffer" not in sess_branch
+    assert "WHERE country != ''" in country_branch
+    assert "quantileTDigestIf(0.5)(mtp" in country_branch
+    assert "quantileTDigest(0.5)(mtp)" in country_branch
+    assert "sumIf(br," not in country_branch and "sumIf(bl," not in country_branch
+    assert "min(ts)" not in country_branch and "max(ts)" not in country_branch
+    assert "WHERE cid != '' OR asn IS NOT NULL" in br_bl_branch
+    assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in br_bl_branch
+    assert "sumIf(br," in br_bl_branch and "avgIf(br," not in br_bl_branch
+    assert "quantileTDigest" not in br_bl_branch
+    assert "min(ts)" not in br_bl_branch and "max(ts)" not in br_bl_branch
+    assert "PARTITION BY out_kind ORDER BY session_count DESC, out_k ASC" in br_bl_branch
 
     bd_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:breakdowns */" in sql)
     assert "uniqExact(sid_h)" in bd_sql and "concat('all:'" not in bd_sql

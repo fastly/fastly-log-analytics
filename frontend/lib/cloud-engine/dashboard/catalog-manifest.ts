@@ -593,6 +593,30 @@ async function waitForStoreInvalidation(
   signal?.throwIfAborted();
 }
 
+/** Whether a completed `view="summary"` listing can be sliced to `[fromMs, toMs)` without splitting a bundle across a boundary. */
+export function canSliceSummaryFiles(
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+): boolean {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+    return false;
+  }
+  return !files.some((file) => {
+    const isBundle =
+      file.kind === "day" ||
+      file.kind === "hour" ||
+      file.key.includes("/day_bundle=") ||
+      file.key.includes("/hour_bundle=") ||
+      file.key.includes("/open_bundle=");
+    if (!isBundle) return false;
+    const s = Date.parse(file.start);
+    const e = Date.parse(file.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) return true;
+    return (s < fromMs && e > fromMs) || (s < toMs && e > toMs);
+  });
+}
+
 /**
  * Concurrent callers asking for the same listing share one request. A page
  * opens several panels at once; without this each one listed the range
@@ -699,14 +723,20 @@ export async function fetchCatalogManifest(
   }
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
-  // Slicing view="summary" across mid-day boundaries drops day_bundle coverage because the
-  // wider listing omits per-hour bundles for bundled days; UTC day-aligned sub-ranges keep them.
+  // Slicing view="summary" across a bundle boundary drops that bundle's coverage because the
+  // wider listing omits finer-grained entries; recent entries can check resolved files, while
+  // in-flight entries stay UTC day-aligned so callers never block on an unusable wider listing.
   const canSlice =
     Number.isFinite(fromMs) &&
     Number.isFinite(toMs) &&
     fromMs <= toMs &&
     (view !== "summary" || (fromMs % DAY_MS === 0 && toMs % DAY_MS === 0));
-  if (canSlice) {
+  const canSliceRecent =
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    fromMs <= toMs &&
+    (view !== "summary" || fromMs < toMs);
+  if (canSliceRecent) {
     const candidateKeys = withSummariesKey ? [key, withSummariesKey] : [key];
     for (const candidateKey of candidateKeys) {
       for (const young of recent.values()) {
@@ -724,6 +754,11 @@ export async function fetchCatalogManifest(
         )
           continue;
         if (summaries && young.manifest.summaryFiles === undefined) continue;
+        if (
+          view === "summary" &&
+          !canSliceSummaryFiles(young.manifest.files, fromMs, toMs)
+        )
+          continue;
         return {
           files: young.manifest.files.filter((file) => overlaps(file, from, to)),
           complete: young.manifest.complete,

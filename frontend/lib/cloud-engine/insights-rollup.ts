@@ -389,7 +389,6 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
-  wholeBelowBytes: 512 * 1024,
 });
 
 /** Narrower summary projection for /insights baseline (omits window-only oip, dims bytes/ost, and ip_win counters). */
@@ -435,7 +434,6 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
-  wholeBelowBytes: 512 * 1024,
 });
 
 function sumTotalRequests(rollup: Rollup): number {
@@ -1814,20 +1812,20 @@ export async function insightsFromRollup(
     const effectiveFromStart = Number.isFinite(earliestHourMs)
       ? Math.max(fromStart, earliestHourMs)
       : fromStart;
-    const splitDay = Math.floor(fromWindow / DAY_MS) * DAY_MS;
-    const splitsCoveredDay =
-      fromWindow % DAY_MS !== 0 && effectiveFromStart <= splitDay && toEnd >= splitDay + DAY_MS;
     const isDayBundleFile = (file: ManifestFile) =>
       file.kind === "day" || file.key.includes("/day_bundle=");
-    const canReusePrior = Boolean(
-      priorSummaries
-      && priorSummaries.endMs < toEnd
-      && !priorSummaries.files.some((file) => {
+    const findStraddlingDayBundle = (files: readonly ManifestFile[], boundaryMs: number) =>
+      files.find((file) => {
         if (!isDayBundleFile(file)) return false;
         const s = Date.parse(file.start);
         const e = Date.parse(file.end);
-        return (s < effectiveFromStart && e > effectiveFromStart) || (s < fromWindow && e > fromWindow);
-      }),
+        return s < boundaryMs && e > boundaryMs;
+      });
+    const canReusePrior = Boolean(
+      priorSummaries
+      && priorSummaries.endMs < toEnd
+      && !findStraddlingDayBundle(priorSummaries.files, effectiveFromStart)
+      && !findStraddlingDayBundle(priorSummaries.files, fromWindow),
     );
 
     // Fetch view=summary first so multi-day (8d) ranges do not paginate or truncate
@@ -1859,28 +1857,47 @@ export async function insightsFromRollup(
         allSummaries = wSum.files;
         windowSummaries = wSum.files;
         baselineSummaries = [];
-      } else if (splitsCoveredDay) {
-        const [wSum, bSum] = await Promise.all([
-          fetchManifest(source.fetchJson, isoFloor(fromWindow), isoCeil(toEnd), signal, undefined, "summary"),
-          fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), isoCeil(fromWindow), signal, undefined, "summary"),
-          loadAsnNames(),
-        ]);
-        if (!wSum.complete || !bSum.complete) return { wRes: null, bRes: null, summaries: null };
-        const merged = new Map<string, ManifestFile>();
-        for (const f of bSum.files) merged.set(f.key, f);
-        for (const f of wSum.files) merged.set(f.key, f);
-        allSummaries = [...merged.values()];
-        windowSummaries = wSum.files;
-        baselineSummaries = bSum.files;
       } else {
         const [supersetSummaries] = await Promise.all([
           fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), isoCeil(toEnd), signal, undefined, "summary"),
           loadAsnNames(),
         ]);
         if (!supersetSummaries.complete) return { wRes: null, bRes: null, summaries: null };
-        allSummaries = supersetSummaries.files;
-        windowSummaries = filesOverlapping(supersetSummaries.files, fromWindow, toEnd);
-        baselineSummaries = filesOverlapping(supersetSummaries.files, effectiveFromStart, fromWindow);
+        const straddler = findStraddlingDayBundle(supersetSummaries.files, fromWindow);
+        if (straddler) {
+          const dayStartMs = Date.parse(straddler.start);
+          const dayEndMs = Date.parse(straddler.end);
+          const splitLeftTo = isoCeil(fromWindow);
+          const splitRightFrom = isoFloor(fromWindow);
+          if (Date.parse(splitLeftTo) < dayEndMs && Date.parse(splitRightFrom) > dayStartMs) {
+            const [leftSum, rightSum] = await Promise.all([
+              fetchManifest(source.fetchJson, isoFloor(dayStartMs), splitLeftTo, signal, undefined, "summary"),
+              fetchManifest(source.fetchJson, splitRightFrom, isoCeil(dayEndMs), signal, undefined, "summary"),
+            ]);
+            if (!leftSum.complete || !rightSum.complete) return { wRes: null, bRes: null, summaries: null };
+            const merged = new Map<string, ManifestFile>();
+            for (const f of supersetSummaries.files) {
+              if (f.key !== straddler.key) merged.set(f.key, f);
+            }
+            for (const f of leftSum.files) merged.set(f.key, f);
+            for (const f of rightSum.files) merged.set(f.key, f);
+            allSummaries = [...merged.values()];
+          } else {
+            const [wSum, bSum] = await Promise.all([
+              fetchManifest(source.fetchJson, splitRightFrom, isoCeil(toEnd), signal, undefined, "summary"),
+              fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), splitLeftTo, signal, undefined, "summary"),
+            ]);
+            if (!wSum.complete || !bSum.complete) return { wRes: null, bRes: null, summaries: null };
+            const merged = new Map<string, ManifestFile>();
+            for (const f of bSum.files) merged.set(f.key, f);
+            for (const f of wSum.files) merged.set(f.key, f);
+            allSummaries = [...merged.values()];
+          }
+        } else {
+          allSummaries = supersetSummaries.files;
+        }
+        windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);
+        baselineSummaries = filesOverlapping(allSummaries, effectiveFromStart, fromWindow);
       }
     } catch (error) {
       if (error instanceof IncompleteManifestError) return { wRes: null, bRes: null, summaries: null };

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from backend.core.cache_state import Outcome
     from backend.high_scale.ingest_controller import HighScaleService
 
 import hashlib
@@ -18,9 +19,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
 
-from backend.core.cache_state import ch_origin_is, ch_outcome_in, ch_ratio_predicates
+from backend.core.cache_state import ch_base_state, ch_origin_is, ch_outcome_in, ch_ratio_predicates
 from backend.core.cache_state import classify as classify_cache_state
 from backend.core.catalog import VALID_NAME_RE
+from backend.core.clickhouse.client import has_non_publication_subquery
 from backend.core.clickhouse.constants import performance_dimensions_read_table
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
@@ -2351,9 +2353,19 @@ def value_summary(
         if req_e_bound is not None:
             prewhere_clauses.append("event_timestamp < {end:DateTime64(3)}")
             params["end"] = req_e_bound
-        bucket_prewhere = " AND ".join(prewhere_clauses)
-        bucket_where_parts = [filter_sql, pub_fence] if filter_sql != "1=1" else [pub_fence]
-        bucket_where_clause = f" WHERE {' AND '.join(bucket_where_parts)}"
+        eff_pub_fence = (
+            service.client.rewrite_publication_fence(pub_fence, params)
+            if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
+            else pub_fence
+        )
+        bucket_prewhere_clauses = list(prewhere_clauses)
+        bucket_where_parts = [filter_sql] if filter_sql != "1=1" else []
+        if not has_non_publication_subquery(eff_pub_fence):
+            bucket_prewhere_clauses.append(eff_pub_fence)
+        else:
+            bucket_where_parts.append(eff_pub_fence)
+        bucket_prewhere = " AND ".join(bucket_prewhere_clauses)
+        bucket_where_clause = f" WHERE {' AND '.join(bucket_where_parts)}" if bucket_where_parts else ""
         where = " AND ".join([prewhere_clauses[0], pub_fence, filter_sql, *prewhere_clauses[1:]])
         ready_cf_fn = getattr(service.client, "_ready_materialized_cf_keys", None) if is_real_ch else None
         ready_cf_keys = ready_cf_fn() if callable(ready_cf_fn) else frozenset()
@@ -2377,14 +2389,15 @@ def value_summary(
                 "(lower(custom_fields['is_shield']) IN ('true', '1') OR lower(custom_fields['edge']) IN ('false', '0'))"
             )
         waf_cond = "lower(custom_fields['waf']) IN ('1', 'true')"
-        _info_waf_re = (
-            "^(bot-analysis|datacenter|site-flagged-ip|tor-exit|corporate-proxy|"
-            "residential-proxy|public-proxy|vpn|verified-bot([.][a-z0-9_.-]+)?|"
-            "suspected-(bad-)?bot([.][a-z0-9_.-]+)?|site[.][a-z0-9_.-]+)$"
+        _info_waf_exact = (
+            "'bot-analysis', 'datacenter', 'site-flagged-ip', 'tor-exit', 'corporate-proxy', "
+            "'residential-proxy', 'public-proxy', 'vpn', 'verified-bot', 'suspected-bot', 'suspected-bad-bot'"
         )
+        _info_waf_prefix_re = "^(verified-bot|suspected-(bad-)?bot|site)[.][a-z0-9_.-]+$"
         _has_attack_waf_sig = (
-            f"arrayExists(t -> t != '' AND NOT match(lower(t), '{_info_waf_re}'), "
-            "splitByRegexp('[,[:space:]]+', custom_fields['waf_sig']))"
+            f"arrayExists(x -> x != '' AND x NOT IN ({_info_waf_exact}) "
+            f"AND NOT match(x, '{_info_waf_prefix_re}'), "
+            "arrayMap(t -> lower(trim(BOTH ' \\t\\n\\v\\f\\r' FROM t)), splitByChar(',', custom_fields['waf_sig'])))"
         )
         elapsed_us_expr = f"({_ELAPSED_MS} * 1000.0)"
         bytes_expr = f"toInt64OrZero({_single_cf_or_coalesce('resp_bytes', 'bytes')})"
@@ -2401,6 +2414,7 @@ def value_summary(
         need_waf_detail = bool({"security", "bots"} & wanted)
         need_network = "network" in wanted
         need_bots_inline = is_real_ch and "bots" in wanted
+        fold_p99 = is_real_ch and "performance" in wanted
 
         req_start_dt = parse_iso_utc(start_time) if start_time else None
         req_end_dt = parse_iso_utc(end_time) if end_time else None
@@ -2479,12 +2493,19 @@ def value_summary(
             outer_cols: list[str] = ["bucket", "sum(_rows) AS total"]
             if need_cache:
                 inner_cols.extend([f"{_CACHE} AS _cache_raw", "count() AS _rows"])
-                cache_hit = ch_outcome_in("_cache_raw", "hit")
-                cache_miss = ch_outcome_in("_cache_raw", "miss")
-                cache_pass = ch_outcome_in("_cache_raw", "pass")
-                cache_synth = ch_outcome_in("_cache_raw", "synthetic")
+                cache_base_expr = ch_base_state("_cache_raw")
+                cache_base_col = "_cache_base"
+
+                def _cache_pred(*outcomes: Outcome) -> str:
+                    return ch_outcome_in("_cache_raw", *outcomes).replace(cache_base_expr, cache_base_col)
+
+                cache_hit = _cache_pred("hit")
+                cache_miss = _cache_pred("miss")
+                cache_pass = _cache_pred("pass")
+                cache_synth = _cache_pred("synthetic")
                 outer_with.extend(
                     [
+                        f"{cache_base_expr} AS {cache_base_col}",
                         f"{cache_hit} AS _is_hit",
                         f"{cache_miss} AS _is_miss",
                         f"{cache_pass} AS _is_pass",
@@ -2502,7 +2523,7 @@ def value_summary(
             else:
                 inner_cols.append("count() AS total")
             if need_bytes:
-                outer_with.append(f"{ch_outcome_in('_cache_raw', 'miss', 'pass', 'error')} AS _is_origin")
+                outer_with.append(f"{_cache_pred('miss', 'pass', 'error')} AS _is_origin")
                 inner_cols.append(f"sum({bytes_expr}) AS _sum_bytes")
                 outer_cols.extend(
                     [
@@ -2513,11 +2534,11 @@ def value_summary(
                 )
             if need_shield:
                 cache_ratio_num, cache_ratio_den = ch_ratio_predicates("hit_ratio", "_cache_raw")
-                shield_num_expr = "_is_hit" if cache_ratio_num == cache_hit else cache_ratio_num
+                shield_num_raw = cache_ratio_num.replace(cache_base_expr, cache_base_col)
+                shield_den_raw = cache_ratio_den.replace(cache_base_expr, cache_base_col)
+                shield_num_expr = "_is_hit" if shield_num_raw == cache_hit else shield_num_raw
                 shield_den_expr = (
-                    "(_is_hit OR _is_miss)"
-                    if cache_ratio_den == ch_outcome_in("_cache_raw", "hit", "miss")
-                    else cache_ratio_den
+                    "(_is_hit OR _is_miss)" if shield_den_raw == _cache_pred("hit", "miss") else shield_den_raw
                 )
                 inner_cols.append(f"countIf({shield_cond}) AS _shield_rows")
                 outer_cols.extend(
@@ -2588,16 +2609,24 @@ def value_summary(
                         ]
                     )
             if need_network:
+                inner_with.extend(
+                    [
+                        f"{proto_expr} AS _proto",
+                        f"{tls_expr} AS _tls",
+                        f"{ssl_expr} AS _ssl",
+                        f"lower({ipv6_expr}) AS _ipv6",
+                    ]
+                )
                 inner_cols.extend(
                     [
-                        f"countIf({proto_expr} NOT IN ('', '-', 'NULL')) AS {p}proto_sample_cnt",
-                        f"countIf({proto_expr} IN ('3.0', '3', 'HTTP/3', 'HTTP/3.0', 'H3')) AS {p}http3_cnt",
-                        f"countIf({proto_expr} IN ('2.0', '2', 'HTTP/2', 'HTTP/2.0', 'H2')) AS {p}h2_cnt",
-                        f"countIf({proto_expr} IN ('1.1', 'HTTP/1.1')) AS {p}h11_cnt",
-                        f"countIf({ssl_expr} IN ('true', '1', 'false', '0') OR {tls_expr} NOT IN ('', '-', 'null')) AS {p}tls_sample_cnt",
-                        f"countIf({ssl_expr} IN ('true', '1') OR ({ssl_expr} NOT IN ('false', '0') AND {tls_expr} NOT IN ('', '-', 'null'))) AS {p}tls_cnt",
-                        f"countIf(lower({ipv6_expr}) IN ('true', '1')) AS {p}ipv6_cnt",
-                        f"countIf(lower({ipv6_expr}) IN ('true', '1', 'false', '0')) AS {p}ipv6_sample_cnt",
+                        f"countIf(_proto NOT IN ('', '-', 'NULL')) AS {p}proto_sample_cnt",
+                        f"countIf(_proto IN ('3.0', '3', 'HTTP/3', 'HTTP/3.0', 'H3')) AS {p}http3_cnt",
+                        f"countIf(_proto IN ('2.0', '2', 'HTTP/2', 'HTTP/2.0', 'H2')) AS {p}h2_cnt",
+                        f"countIf(_proto IN ('1.1', 'HTTP/1.1')) AS {p}h11_cnt",
+                        f"countIf(_ssl IN ('true', '1', 'false', '0') OR _tls NOT IN ('', '-', 'null')) AS {p}tls_sample_cnt",
+                        f"countIf(_ssl IN ('true', '1') OR (_ssl NOT IN ('false', '0') AND _tls NOT IN ('', '-', 'null'))) AS {p}tls_cnt",
+                        f"countIf(_ipv6 IN ('true', '1')) AS {p}ipv6_cnt",
+                        f"countIf(_ipv6 IN ('true', '1', 'false', '0')) AS {p}ipv6_sample_cnt",
                     ]
                 )
                 if need_cache:
@@ -2620,7 +2649,7 @@ def value_summary(
                 inner_cols.extend(
                     [
                         f"countIf(custom_fields['_bot_name'] != '') AS {p}bot_requests",
-                        f"countIf(positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0) AS {p}verified_bots",
+                        f"countIf(custom_fields['waf_sig'] != '' AND positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0) AS {p}verified_bots",
                         f"countIf(custom_fields['ua'] != '') AS {p}ua_cnt",
                     ]
                 )
@@ -2632,16 +2661,35 @@ def value_summary(
                             "sum(_ua_cnt) AS ua_cnt",
                         ]
                     )
+            if fold_p99:
+                inner_cols.append(f"quantileTDigestState(0.99)({_ELAPSED_MS}) AS _p99_state")
             inner_with_sql = f"WITH {', '.join(inner_with)} " if inner_with else ""
             if need_cache:
                 inner_sql = (
                     f"{inner_with_sql}SELECT {', '.join(inner_cols)} "
                     f"FROM request_facts PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket, _cache_raw"
                 )
-                sql = (
-                    f"/* value:combined_buckets */ WITH {', '.join(outer_with)} "
-                    f"SELECT {', '.join(outer_cols)} FROM ({inner_sql}) GROUP BY bucket ORDER BY bucket"
-                )
+                if fold_p99:
+                    outer_aliases = [col.rsplit(" AS ", 1)[-1].strip() for col in outer_cols]
+                    outer_cols_with_state = [
+                        *outer_cols,
+                        "quantileTDigestMergeState(0.99)(_p99_state) AS _bucket_p99_state",
+                    ]
+                    final_cols = [
+                        *outer_aliases,
+                        "quantileTDigestMerge(0.99)(_bucket_p99_state) OVER () AS p99_ms",
+                    ]
+                    sql = (
+                        f"/* value:combined_buckets */ SELECT {', '.join(final_cols)} "
+                        f"FROM (WITH {', '.join(outer_with)} "
+                        f"SELECT {', '.join(outer_cols_with_state)} FROM ({inner_sql}) GROUP BY bucket) "
+                        "ORDER BY bucket"
+                    )
+                else:
+                    sql = (
+                        f"/* value:combined_buckets */ WITH {', '.join(outer_with)} "
+                        f"SELECT {', '.join(outer_cols)} FROM ({inner_sql}) GROUP BY bucket ORDER BY bucket"
+                    )
             else:
                 sql = (
                     f"/* value:combined_buckets */ {inner_with_sql}SELECT {', '.join(inner_cols)} "
@@ -2655,18 +2703,7 @@ def value_summary(
                 params,
             )
 
-        if is_real_ch and "performance" in wanted:
-            init_res = trace.run_parallel(
-                [("combined_buckets", _run_bucket_scan), ("performance_p99", _run_p99)],
-                source="fact",
-                max_workers=2,
-                thread_name_prefix="hs-val",
-            )
-            buckets = init_res["combined_buckets"]
-            pre_p99_rows: list[dict[str, Any]] | None = init_res["performance_p99"]
-        else:
-            buckets = trace.run("combined_buckets", _run_bucket_scan, source="fact")
-            pre_p99_rows = None
+        buckets = trace.run("combined_buckets", _run_bucket_scan, source="fact")
 
         raw_buckets = buckets
         if use_hourly_for_reported and raw_buckets:
@@ -2683,7 +2720,7 @@ def value_summary(
                     acc = {"bucket": datetime.fromtimestamp(coarse_ts, UTC).strftime("%Y-%m-%d %H:%M:%S")}
                     merged[coarse_ts] = acc
                 for key, val in b.items():
-                    if key == "bucket" or val is None:
+                    if key in ("bucket", "p99_ms") or val is None:
                         continue
                     prev = acc.get(key)
                     if isinstance(val, float) or isinstance(prev, float):
@@ -2751,10 +2788,11 @@ def value_summary(
                 }
         if "performance" in wanted and "performance_from_buckets" in shaped:
             pf = shaped["performance_from_buckets"]
-            p99_rows = (
-                pre_p99_rows if pre_p99_rows is not None else trace.run("performance_p99", _run_p99, source="fact")
-            )
-            p99_val = _finite_float(p99_rows[0].get("p99_ms")) if p99_rows else None
+            if fold_p99:
+                p99_val = _finite_float(raw_buckets[0].get("p99_ms")) if raw_buckets else None
+            else:
+                p99_rows = trace.run("performance_p99", _run_p99, source="fact")
+                p99_val = _finite_float(p99_rows[0].get("p99_ms")) if p99_rows else None
             result["performance"] = {
                 "cache_accel_factor": pf["cache_accel_factor"],
                 "avg_hit_latency_ms": pf["avg_hit_latency_ms"],
@@ -2764,57 +2802,14 @@ def value_summary(
                 "latency_time_series": pf["latency_time_series"],
             }
 
-        if "security" in wanted:
-            _sec_sum = lambda k: sum(int(b.get(k, 0) or 0) for b in buckets)  # noqa: E731
-            threat_ts: list[dict[str, Any]] = []
-            for b in buckets:
-                t_str = safe_iso(b["bucket"])
-                if int(b.get("waf_blocked") or 0):
-                    threat_ts.append({"time": t_str, "value": int(b["waf_blocked"]), "category": "blocked"})
-                if int(b.get("waf_logged") or 0):
-                    threat_ts.append({"time": t_str, "value": int(b["waf_logged"]), "category": "logged"})
-            top_signals: list[dict[str, Any]] = []
-            if _sec_sum("waf_sig_cnt") > 0:
-                sig_rows = trace.run(
-                    "security_top_signals",
-                    lambda: service.client.execute(
-                        f"/* value:waf_signals */ SELECT trimBoth(sig) AS signal, count() AS cnt "
-                        f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
-                        f"WHERE {where} AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
-                        f"GROUP BY signal ORDER BY cnt DESC LIMIT 10",
-                        params,
-                    ),
-                    source="fact",
-                )
-                top_signals = [{"signal": str(r["signal"]), "count": int(r["cnt"])} for r in sig_rows]
-            result["security"] = {
-                "total_requests": total_requests,
-                "waf_inspected": _sec_sum("waf_inspected") if has_waf else 0,
-                "waf_blocked": _sec_sum("waf_blocked") if has_waf else None,
-                "waf_logged": _sec_sum("waf_logged") if has_waf else None,
-                "waf_passed": _sec_sum("waf_passed") if has_waf else None,
-                "threat_time_series": threat_ts,
-                "top_waf_signals": top_signals,
-            }
+        def _sec_sum(k: str) -> int:
+            return sum(int(b.get(k, 0) or 0) for b in buckets)
 
-        if "network" in wanted:
-
-            def complete(field: str) -> bool:
-                return total_requests > 0 and sum(int(b.get(field) or 0) for b in buckets) == total_requests
-
-            result["network"] = _shape_raw_network_buckets(
-                buckets,
-                total_requests,
-                has_protocol=any(int(b.get("proto_sample_cnt") or 0) > 0 for b in buckets),
-                has_is_ssl=complete("tls_sample_cnt"),
-                has_ipv6=complete("ipv6_sample_cnt"),
-            )
-
+        bot_req = 0
+        ver_bots = 0
+        ua_cnt = 0
+        waf_sig_cnt = 0
         if "bots" in wanted:
-            from backend.high_scale import security as hs_security
-            from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT
-            from backend.utils.bot_sources import build_matcher, build_well_known_bots_matcher, load_source
-
             if is_real_ch:
                 bot_req = sum(int(b.get("bot_requests", 0) or 0) for b in buckets)
                 ver_bots = sum(int(b.get("verified_bots", 0) or 0) for b in buckets)
@@ -2842,30 +2837,96 @@ def value_summary(
                     if bot_rows and "waf_sig_cnt" in bot_rows[0]
                     else sum(int(b.get("waf_sig_cnt", 0) or 0) for b in buckets)
                 )
+
+        followup_tasks: list[tuple[str, Any]] = []
+        if "security" in wanted and _sec_sum("waf_sig_cnt") > 0:
+            followup_tasks.append(
+                (
+                    "security_top_signals",
+                    lambda: service.client.execute(
+                        f"/* value:waf_signals */ SELECT trimBoth(sig) AS signal, count() AS cnt "
+                        f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
+                        f"WHERE {where} AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
+                        f"GROUP BY signal ORDER BY cnt DESC LIMIT 10",
+                        params,
+                    ),
+                )
+            )
+        if "bots" in wanted:
+            from backend.high_scale import security as hs_security
+            from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT
+            from backend.utils.bot_sources import build_matcher, build_well_known_bots_matcher, load_source
+
+            if bot_req > 0:
+                followup_tasks.append(
+                    (
+                        "top_bots",
+                        lambda: service.client.execute(
+                            f"/* value:top_bots */ SELECT custom_fields['_bot_name'] AS name, count() AS cnt "
+                            f"FROM request_facts WHERE {where} AND custom_fields['_bot_name'] != '' "
+                            f"GROUP BY name ORDER BY cnt DESC LIMIT 10",
+                            params,
+                        ),
+                    )
+                )
+            elif ua_cnt > 0:
+                followup_tasks.append(
+                    (
+                        "bot_uas",
+                        lambda: service.client.execute(
+                            f"/* value:bot_uas */ SELECT custom_fields['ua'] AS ua, count() AS cnt "
+                            f"FROM request_facts WHERE {where} AND custom_fields['ua'] != '' "
+                            f"GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {int(_BOT_UA_CLASSIFY_LIMIT)}",
+                            params,
+                        ),
+                    )
+                )
+        followup_res = (
+            trace.run_parallel(followup_tasks, source="fact", max_workers=2, thread_name_prefix="hs-val-fu")
+            if followup_tasks
+            else {}
+        )
+
+        if "security" in wanted:
+            threat_ts: list[dict[str, Any]] = []
+            for b in buckets:
+                t_str = safe_iso(b["bucket"])
+                if int(b.get("waf_blocked") or 0):
+                    threat_ts.append({"time": t_str, "value": int(b["waf_blocked"]), "category": "blocked"})
+                if int(b.get("waf_logged") or 0):
+                    threat_ts.append({"time": t_str, "value": int(b["waf_logged"]), "category": "logged"})
+            sig_rows = followup_res.get("security_top_signals") or []
+            top_signals = [{"signal": str(r["signal"]), "count": int(r["cnt"])} for r in sig_rows]
+            result["security"] = {
+                "total_requests": total_requests,
+                "waf_inspected": _sec_sum("waf_inspected") if has_waf else 0,
+                "waf_blocked": _sec_sum("waf_blocked") if has_waf else None,
+                "waf_logged": _sec_sum("waf_logged") if has_waf else None,
+                "waf_passed": _sec_sum("waf_passed") if has_waf else None,
+                "threat_time_series": threat_ts,
+                "top_waf_signals": top_signals,
+            }
+
+        if "network" in wanted:
+
+            def complete(field: str) -> bool:
+                return total_requests > 0 and sum(int(b.get(field) or 0) for b in buckets) == total_requests
+
+            result["network"] = _shape_raw_network_buckets(
+                buckets,
+                total_requests,
+                has_protocol=any(int(b.get("proto_sample_cnt") or 0) > 0 for b in buckets),
+                has_is_ssl=complete("tls_sample_cnt"),
+                has_ipv6=complete("ipv6_sample_cnt"),
+            )
+
+        if "bots" in wanted:
             top_bots_list: list[dict[str, Any]] = []
             if bot_req > 0:
-                tb_rows = trace.run(
-                    "top_bots",
-                    lambda: service.client.execute(
-                        f"/* value:top_bots */ SELECT custom_fields['_bot_name'] AS name, count() AS cnt "
-                        f"FROM request_facts WHERE {where} AND custom_fields['_bot_name'] != '' "
-                        f"GROUP BY name ORDER BY cnt DESC LIMIT 10",
-                        params,
-                    ),
-                    source="fact",
-                )
+                tb_rows = followup_res.get("top_bots") or []
                 top_bots_list = [{"name": str(r["name"]), "count": int(r["cnt"])} for r in tb_rows]
             elif ua_cnt > 0:
-                ua_rows = trace.run(
-                    "bot_uas",
-                    lambda: service.client.execute(
-                        f"/* value:bot_uas */ SELECT custom_fields['ua'] AS ua, count() AS cnt "
-                        f"FROM request_facts WHERE {where} AND custom_fields['ua'] != '' "
-                        f"GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {int(_BOT_UA_CLASSIFY_LIMIT)}",
-                        params,
-                    ),
-                    source="fact",
-                )
+                ua_rows = followup_res.get("bot_uas") or []
                 if ua_rows:
                     classified = hs_security.classify_ua_counts(ua_rows, 10)
                     top_bots_list = [{"name": str(b["name"]), "count": int(b["request_count"])} for b in classified]

@@ -817,8 +817,9 @@ def test_enrich_paginated_sessions_uses_tdigest_on_real_ch_and_median_otherwise(
         {"service_id": "svc-rtt"},
     )
     real_sql = real_client.calls[0][0]
-    assert "quantileTDigest(0.5)(toFloat64OrNull(custom_fields['tcp_rtt'])) / 1000.0 AS en_median_rtt_ms" in real_sql
-    assert "median(toFloat64OrNull(custom_fields['tcp_rtt']))" not in real_sql
+    assert "toFloat64OrNull(custom_fields['tcp_rtt']) AS en_tcp_rtt" in real_sql
+    assert "quantileTDigest(0.5)(en_tcp_rtt) / 1000.0 AS en_median_rtt_ms" in real_sql
+    assert "median(en_tcp_rtt)" not in real_sql
 
     fake_client = _PredicateClient(lambda _sql, _p: [])
     hs_sessions._enrich_paginated_sessions(
@@ -828,5 +829,189 @@ def test_enrich_paginated_sessions_uses_tdigest_on_real_ch_and_median_otherwise(
         {"service_id": "svc-rtt"},
     )
     fake_sql = fake_client.calls[0][0]
-    assert "median(toFloat64OrNull(custom_fields['tcp_rtt'])) / 1000.0 AS en_median_rtt_ms" in fake_sql
+    assert "toFloat64OrNull(custom_fields['tcp_rtt']) AS en_tcp_rtt" in fake_sql
+    assert "median(en_tcp_rtt) / 1000.0 AS en_median_rtt_ms" in fake_sql
     assert "quantileTDigest(0.5)(" not in fake_sql
+
+    no_rtt_client = FakeRealCHClient(lambda _sql, _p: [])
+    no_rtt_row = dict(row)
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-rtt", client=no_rtt_client),  # type: ignore[arg-type]
+        [no_rtt_row],
+        "service_id={service_id:String}",
+        {"service_id": "svc-rtt"},
+        include_rtt=False,
+    )
+    no_rtt_sql = no_rtt_client.calls[0][0]
+    assert "tcp_rtt" not in no_rtt_sql
+    assert "quantileTDigest(0.5)(" not in no_rtt_sql
+    assert "en_median_rtt_ms" not in no_rtt_sql
+    assert no_rtt_row["median_rtt_ms"] is None
+
+
+def test_sessions_enrich_hoists_status_and_edge_and_skips_rtt_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from backend.high_scale.sessions import sessions_endpoint
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"service_id": _sid})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["url", "status", "edge", "ja4"])
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            return [{"ja4": "j1"}]
+        if "needs_fallback_row" in sql:
+            return [
+                {
+                    "ip": "203.0.113.10",
+                    "jid": 0,
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:01:00.000",
+                    "req_count": 3,
+                    "total_sessions": 1,
+                    "needs_fallback": 0,
+                }
+            ]
+        if "sessions:enrich" in sql:
+            return [
+                {
+                    "row_idx": 0,
+                    "en_unique_urls": 2,
+                    "en_country": "US",
+                    "en_reqs_4xx": 1,
+                    "en_reqs_5xx": 0,
+                    "en_status_known": 3,
+                    "en_total_bytes": 120,
+                    "en_edge_count": 2,
+                    "en_shield_count": 1,
+                    "en_streaming_reqs": 0,
+                }
+            ]
+        return []
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    client = FakeRealCHClient(_handler, pending=pending)
+    res = sessions_endpoint(
+        SimpleNamespace(service_id="svc-enrich-hoist", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    enrich_sql, enrich_params = next((sql, params) for sql, params, _ in client.calls if "sessions:enrich" in sql)
+    assert "JSONExtract({en_uips:String}, 'Array(String)')" in enrich_sql
+    assert isinstance(enrich_params["en_uips"], str) and json.loads(enrich_params["en_uips"]) == ["203.0.113.10"]
+    assert enrich_sql.count("toInt32OrZero(custom_fields['status'])") == 1
+    assert "countIf(en_status > 0) AS en_status_known" in enrich_sql
+    assert enrich_sql.count("lower(custom_fields['edge'])") == 1
+    assert "tcp_rtt" not in enrich_sql
+    assert "en_median_rtt_ms" not in enrich_sql
+    assert res["sessions"][0]["median_rtt_ms"] is None
+    assert res["sessions"][0]["reqs_4xx"] == 1
+    assert res["sessions"][0]["edge_count"] == 2
+    assert res["sessions"][0]["shield_count"] == 1
+    assert res["has_rtt"] is False
+
+
+def test_sessions_ja4_dict_cache_isolation_watermark_callable_and_invalidation() -> None:
+    from backend.high_scale import sessions as hs_sessions
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+
+    def _make_handler(counts: dict[str, int]):
+        def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "sessions:ja4_dict" in sql:
+                counts["ja4_dict"] += 1
+                return [{"ja4": "j1"}]
+            if "needs_fallback_row" in sql:
+                return [
+                    {
+                        "ip": "203.0.113.10",
+                        "jid": 0,
+                        "session_start": "2026-09-15 00:00:00.000",
+                        "session_end": "2026-09-15 00:01:00.000",
+                        "req_count": 2,
+                        "total_sessions": 1,
+                        "needs_fallback": 0,
+                    }
+                ]
+            if "sessions:enrich" in sql:
+                return [{"row_idx": 0, "en_unique_urls": 1, "en_country": "US"}]
+            return []
+
+        return _handler
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    start = datetime(2026, 9, 15, 0, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 9, 15, 1, 0, 0, tzinfo=UTC)
+    wm_calls = 0
+
+    def _lazy_wm() -> ServingWatermark:
+        nonlocal wm_calls
+        wm_calls += 1
+        raise AssertionError("lazy request_watermark callable must not be invoked")
+
+    counts_a = {"ja4_dict": 0}
+    client_a = FakeRealCHClient(_make_handler(counts_a), pending=pending)
+    svc_lazy = HighScaleService(
+        service_id="svc-ja4-a",
+        client=client_a,
+        cursor_secret=b"s",
+        request_watermark=_lazy_wm,
+    )
+    hs_sessions.sessions_endpoint(
+        svc_lazy,
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    # Different sort misses _sessions_memo but reuses _ja4_dict_cache.
+    hs_sessions.sessions_endpoint(
+        svc_lazy, SessionsRequest(limit=10, sort_by="req_count", sort_dir="desc"), start.isoformat(), end.isoformat()
+    )
+    assert counts_a["ja4_dict"] == 1
+    assert wm_calls == 0
+
+    # Same client token on a different service must never share cached ja4 values.
+    svc_b = HighScaleService(
+        service_id="svc-ja4-b",
+        client=client_a,
+        cursor_secret=b"s",
+        request_watermark=_lazy_wm,
+    )
+    hs_sessions.sessions_endpoint(
+        svc_b, SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"), start.isoformat(), end.isoformat()
+    )
+    assert counts_a["ja4_dict"] == 2
+
+    # Ingest invalidation clears only the named service.
+    invalidate_service_cache("svc-ja4-a", scope="ingest")
+    hs_sessions.sessions_endpoint(
+        svc_lazy, SessionsRequest(limit=10, sort_by="ip", sort_dir="asc"), start.isoformat(), end.isoformat()
+    )
+    assert counts_a["ja4_dict"] == 3
+    hs_sessions.sessions_endpoint(
+        svc_b, SessionsRequest(limit=10, sort_by="ip", sort_dir="asc"), start.isoformat(), end.isoformat()
+    )
+    assert counts_a["ja4_dict"] == 3
+
+    # Advancing a concrete ServingWatermark invalidates the cache key immediately.
+    counts_wm = {"ja4_dict": 0}
+    client_wm = FakeRealCHClient(_make_handler(counts_wm), pending=pending)
+    wm1 = ServingWatermark("svc-ja4-wm", "request", 1, start, end, None, None, "ev-1", True)
+    wm2 = ServingWatermark("svc-ja4-wm", "request", 1, start, end, None, None, "ev-2", True)
+    hs_sessions.sessions_endpoint(
+        HighScaleService(service_id="svc-ja4-wm", client=client_wm, cursor_secret=b"s", request_watermark=wm1),
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    hs_sessions.sessions_endpoint(
+        HighScaleService(service_id="svc-ja4-wm", client=client_wm, cursor_secret=b"s", request_watermark=wm2),
+        SessionsRequest(limit=10, sort_by="req_count", sort_dir="desc"),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    assert counts_wm["ja4_dict"] == 2

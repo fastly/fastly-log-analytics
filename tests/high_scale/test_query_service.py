@@ -1029,7 +1029,11 @@ def test_session_enrichment_preserves_unknown_status(
     assert row["reqs_4xx"] == expected_4xx
     assert row["reqs_5xx"] == expected_4xx
     assert row["flagged"] is expected_flagged
-    assert "countIf(toInt32OrNull(custom_fields['status']) > 0) AS en_status_known" in client.sql
+    assert "toInt32OrZero(custom_fields['status']) AS en_status" in client.sql
+    assert client.sql.count("toInt32OrZero(custom_fields['status'])") == 1
+    assert "countIf(en_status > 0) AS en_status_known" in client.sql
+    assert "lower(custom_fields['edge']) AS en_edge" in client.sql
+    assert client.sql.count("lower(custom_fields['edge'])") == 1
 
 
 @pytest.mark.no_postgres
