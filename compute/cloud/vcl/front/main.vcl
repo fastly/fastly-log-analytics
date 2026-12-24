@@ -55,6 +55,9 @@ sub vcl_recv {
     if (!req.is_ssl || (req.url.path != "/_tick" && req.url.path != "/_flush")) {
       unset req.http.x-fla-continue;
     }
+    if (req.method == "POST" && req.url.path == "/api/telemetry/query" && !req.http.Origin && req.http.Host) {
+      set req.http.Origin = "https://" + req.http.Host;
+    }
     set req.http.x-fla-front-key = table.lookup(fla_front_auth, "front_key", "");
     if (req.http.x-fla-front-key == "") {
       error 620 "Front not configured";
