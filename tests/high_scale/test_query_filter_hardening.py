@@ -706,7 +706,10 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
             self.statements.append(sql)
             if sql.startswith("DESCRIBE TABLE"):
                 if "request_facts" in sql:
-                    return list(describe_rows)
+                    return [
+                        *describe_rows,
+                        {"name": "_cf_materialized_secret", "type": "String", "default_type": "MATERIALIZED"},
+                    ]
                 return [
                     {"name": "service_id", "type": "LowCardinality(String)", "default_type": ""},
                     {"name": "client_id", "type": "String", "default_type": ""},
@@ -724,7 +727,39 @@ def test_bug_hs_console_cf_pii_01_excludes_materialized_cf_columns_and_redacts_d
     console_access.provision_console_access(admin, "default", "svc_a", secret)
     masked_req_view = console_access.console_tables("svc_a", masked=True)["request_facts"]
     create_masked_stmt = next(s for s in admin.statements if f"CREATE VIEW `default`.`{masked_req_view}`" in s)
-    assert "`_cf_" not in create_masked_stmt
+    select_body = create_masked_stmt.split(" AS SELECT ", 1)[1]
+    proj_parts: list[str] = []
+    p_depth = 0
+    p_buf = ""
+    i = 0
+    while i < len(select_body):
+        if p_depth == 0 and select_body.startswith(" FROM ", i):
+            break
+        ch = select_body[i]
+        p_depth += (ch == "(") - (ch == ")")
+        if ch == "," and p_depth == 0:
+            proj_parts.append(p_buf.strip())
+            p_buf = ""
+        else:
+            p_buf += ch
+        i += 1
+    if p_buf.strip():
+        proj_parts.append(p_buf.strip())
+    projected_cols = [
+        (m.group(1) if (m := re.search(r"\bAS\s+`([^`]+)`\s*$", expr)) else expr.strip("`")) for expr in proj_parts
+    ]
+    assert projected_cols and "custom_fields" in projected_cols
+    assert not any(col.startswith("_cf_") for col in projected_cols)
+    assert "_cf_materialized_secret" not in create_masked_stmt
+    assert "mapUpdate(mapFilter(" in create_masked_stmt
+    for row in describe_rows:
+        name = row["name"]
+        if name.startswith("_cf_") and len(name) > 4:
+            key = name[4:]
+            if console_access._is_console_pii_identifier(key):
+                assert f"'{key}', if(toString(`{name}`) = '', '', '[redacted]')" in create_masked_stmt
+            elif key == "pop":
+                assert f"'pop', toString(`{name}`)" in create_masked_stmt
     assert "_alias_secret" not in create_masked_stmt
 
     keys_sql = ", ".join(f"'{k}'" for k in console_access._MAP_MASKED_KEYS)

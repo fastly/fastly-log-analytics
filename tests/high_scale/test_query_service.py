@@ -1338,6 +1338,7 @@ def test_waterfall_scatter_and_top_asn_labels(monkeypatch) -> None:
     client = _PerfClient({"waterfall": [wf_row]})
     res = _run_perf(client, sections={"waterfall", "scatter"})
     assert res.waterfall.avg is not None and res.waterfall.avg.model_dump() == {"edge_processing": 12.5, "origin_wait": 40.0, "origin_download": 5.0, "client_download": 9.25}  # fmt: skip
+    assert res.scatter == [] and "scatter" not in client.markers
     sql, params = client.sql_for("waterfall")
     assert (res.waterfall.total_requests, res.waterfall.first_byte_requests, res.waterfall.last_byte_requests) == (
         4,
@@ -1345,7 +1346,29 @@ def test_waterfall_scatter_and_top_asn_labels(monkeypatch) -> None:
         2,
     )
     assert "FROM performance_minute_summary" in sql and "request_facts" not in sql
-    assert "sum(edge_processing_sum_ms) / nullIf(first_byte_requests, 0)" in sql and "publication_state='visible'" in sql and params["service_id"] == "svc"  # fmt: skip
+    assert "sum(edge_processing_sum_ms) AS edge_processing_sum_ms" in sql and "GROUP BY bucket ORDER BY bucket ASC" in sql and "publication_state='visible'" in sql and params["service_id"] == "svc"  # fmt: skip
+
+    bucket_rows = [
+        {
+            "bucket": "2026-09-16T14:00:00Z",
+            "total_requests": 4,
+            "first_byte_requests": 3,
+            "last_byte_requests": 2,
+            "edge_processing_sum_ms": 37.5,
+            "origin_wait_sum_ms": 120.0,
+            "origin_download_sum_ms": 10.0,
+            "client_download_sum_ms": 18.5,
+        }
+    ]
+    res_bucket = _run_perf(_PerfClient({"waterfall": bucket_rows}), sections={"waterfall"})
+    assert res_bucket.waterfall.avg is not None and res_bucket.waterfall.avg.model_dump() == {
+        "edge_processing": 12.5,
+        "origin_wait": 40.0,
+        "origin_download": 5.0,
+        "client_download": 9.25,
+    }
+    assert len(res_bucket.waterfall.timeseries) == 1
+    assert res_bucket.waterfall.timeseries[0].bucket == "2026-09-16T14:00:00Z"
 
     zero_row = {"total_requests": 0, "first_byte_requests": 0, "last_byte_requests": 0, "edge_processing": None, "origin_wait": None, "origin_download": None, "client_download": None}  # fmt: skip
     res_zero = _run_perf(_PerfClient({"waterfall": [zero_row]}), sections={"waterfall"})
@@ -1353,58 +1376,15 @@ def test_waterfall_scatter_and_top_asn_labels(monkeypatch) -> None:
     res_empty = _run_perf(_PerfClient({"waterfall": []}), sections={"waterfall"})
     assert res_empty.waterfall.avg is None
 
-    sc_client = _PerfClient({"scatter": [{"origin_ms": 100.0, "edge_ms": 150.0, "cache": "MISS"}, {"origin_ms": 20.0, "edge_ms": 100.0, "cache": "HIT"}, {"origin_ms": 5.0, "edge_ms": 1.0, "cache": ""}]})  # fmt: skip
-    sc_res = _run_perf(sc_client, sections={"scatter", "waterfall"})
-    assert [(p.origin, p.edge, p.cache) for p in sc_res.scatter] == [(100.0, 150.0, "MISS"), (20.0, 100.0, "HIT"), (5.0, 1.0, None)]  # fmt: skip
-    sc_sql, sc_params = sc_client.sql_for("scatter")
-    assert "FROM performance_scatter_samples" in sc_sql and "semantic_version = {scatter_semantic_version:UInt8}" in sc_sql  # fmt: skip
-    assert "ORDER BY sample_key" in sc_sql and sc_params["scatter_limit"] == 300 and sc_params["scatter_semantic_version"] == 2  # fmt: skip
-
-    fallback_client = _PerfClient(
-        {
-            "scatter": [],
-            "scatter_fallback": [{"origin_ms": 7.0, "edge_ms": 3.0, "cache": "MISS"}],
-        }
-    )
-    fallback_res = _run_perf(fallback_client, sections={"scatter"})
-    assert [(p.origin, p.edge, p.cache) for p in fallback_res.scatter] == [(7.0, 3.0, "MISS")]
-    fallback_sql, fallback_params = fallback_client.sql_for("scatter_fallback")
-    assert "FROM request_facts" in fallback_sql and "ORDER BY cityHash64(event_id)" in fallback_sql
-    assert fallback_params["scatter_limit"] == 300
+    sc_only_client = _PerfClient()
+    sc_only_res = _run_perf(sc_only_client, sections={"scatter"})
+    assert sc_only_res.scatter == [] and sc_only_client.calls == []
 
     monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda service_id, asns: {7922: "Comcast Cable"} if asns else {})  # fmt: skip
     row = {**_PERCENTILE_ROW, "value": "7922", "req_count": 40}
     res_asn = _run_perf(_PerfClient({"top_asns": [row, {**row, "value": "64512"}]}), sections={"top_asns", "top_urls"})
     assert [a.asn for a in res_asn.top_asns] == [7922, 64512]
     assert res_asn.top_asns[0].label == "Comcast Cable (7922)" and res_asn.top_asns[1].label == "AS64512"
-
-
-@pytest.mark.no_postgres
-def test_scatter_mixed_legacy_and_v2_range_falls_back_to_full_range_facts() -> None:
-    client = _PerfClient(
-        {
-            "scatter_versions": [{"legacy_rows": 4, "v2_rows": 3}],
-            "scatter": [{"origin_ms": 99.0, "edge_ms": 1.0, "cache": "HIT"}],
-            "scatter_fallback": [
-                {"origin_ms": 7.0, "edge_ms": 3.0, "cache": "MISS"},
-                {"origin_ms": 11.0, "edge_ms": 5.0, "cache": "HIT"},
-            ],
-        }
-    )
-
-    response = _run_perf(client, sections={"scatter"})
-
-    assert [(point.origin, point.edge, point.cache) for point in response.scatter] == [
-        (7.0, 3.0, "MISS"),
-        (11.0, 5.0, "HIT"),
-    ]
-    assert client.markers == {"scatter_versions", "scatter_fallback"}
-    version_sql, version_params = client.sql_for("scatter_versions")
-    assert "countIf(semantic_version != {scatter_semantic_version:UInt8}) AS legacy_rows" in version_sql
-    assert version_params["scatter_semantic_version"] == 2
-    _, fallback_params = client.sql_for("scatter_fallback")
-    assert fallback_params["start"] == version_params["start"]
-    assert fallback_params["end"] == version_params["end"]
 
 
 @pytest.mark.parametrize("filtered", [False, True])
@@ -2653,13 +2633,16 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert not client.matching("FROM network_minute_dimensions")
     assert client.matching("sumMap(")
 
-    # Heatmap uses single-pass WITH + quantileTDigest + the hit-outcome predicate, and single-modulo line_ordinal sampling for >24 buckets.
+    # Heatmap uses two-stage TDigest state+merge + the hit-outcome predicate, and single-modulo line_ordinal sampling for >24 buckets.
     ((heatmap_sql, _),) = client.matching("AS throughput_bps")
     assert "line_ordinal % 20 = 0" in heatmap_sql
     assert "event_timestamp >= toDateTime(" not in heatmap_sql
     assert ") % 20 = 0" not in heatmap_sql
     assert "toMinute" not in heatmap_sql and "toSecond" not in heatmap_sql
-    assert "quantileTDigest(0.5)" in heatmap_sql
+    assert "quantileTDigestState(0.5)(" in heatmap_sql
+    assert "quantileTDigestMerge(0.5)(tp_st) AS throughput_bps" in heatmap_sql
+    assert "quantilesTDigestState(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_st" in heatmap_sql
+    assert "quantilesTDigestMerge(0.1, 0.5, 0.95, 0.99)(rtt_st) AS rtt_quants" in heatmap_sql
     hit_outcome = ch_outcome_in("custom_fields['cache']", "hit")
     assert f"if({hit_outcome} AND _elapsed > 0" in heatmap_sql
 

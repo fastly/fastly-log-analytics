@@ -465,7 +465,7 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_minute_path()
     class _MinuteClient:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             calls.append(sql)
-            if "request_aggregates_1h" in sql or "max(" in sql.lower() or "min(" in sql.lower():
+            if "request_aggregates_1h" in sql or re.search(r"\b(?:max|min)\(", sql, re.I):
                 return []
             if "AS total_count" in sql and "GROUP BY dimension" in sql:
                 return [

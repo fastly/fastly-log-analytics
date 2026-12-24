@@ -429,8 +429,6 @@ class _HsClient:
                     "client_download": 4.0,
                 }
             ]
-        if "perf:scatter" in sql:
-            return [{"origin_ms": 10.0, "edge_ms": 5.0, "cache": "HIT"}]
         return []
 
 
@@ -446,10 +444,11 @@ class TestWireDashboard:
             SimpleNamespace(service_id="svc", client=_HsClient()), SimpleNamespace(), None, None
         )
         assert captured["top_asns"][0]["asn"] == 7922 and captured["top_asns"][0]["label"] == "Comcast (7922)"
+        assert captured["scatter"] == []
         assert_sections_wire_identical(
             PerformanceAggregatesResponse,
             captured,
-            non_empty=("top_urls", "top_asns", "ttl_dist", "scatter", "waterfall"),
+            non_empty=("top_urls", "top_asns", "ttl_dist", "waterfall"),
         )
 
     def test_high_scale_detail_wire_identical(self):
