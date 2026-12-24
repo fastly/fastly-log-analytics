@@ -590,22 +590,8 @@ _CRAWLER_UA_NEEDLES = (
     "'other', 'preview', 'headless', 'python-', 'go-http-client', 'curl', 'wget', 'scrapy', "
     "'aiohttp', 'httpx', 'okhttp', 'axios']"
 )
-_CRAWLER_WINDOW_SAMPLE_STRIDE = 4
 _INLINE_SAMPLE_WEIGHT = clickhouse_sample_weight_sql()
-# crawler_traffic is non-empty exactly when a bot stem has 50+ window requests; deciding that
-# from sampled window blocks avoids re-running a full-range scan for the guard.
 _CRAWLER_WIN_SCOPE = " AND ".join(visible_fact_clauses("request"))
-_CRAWLER_IN_WINDOW = (
-    f"(SELECT count() FROM (SELECT {_BOT_STEM} AS bot_stem FROM ("
-    f"SELECT extract(lower(ua), {_CRAWLER_TOKEN}) AS raw_tok, cnt * {_CRAWLER_WINDOW_SAMPLE_STRIDE} AS cnt FROM ("
-    f"SELECT custom_fields['ua'] AS ua, sum({_INLINE_SAMPLE_WEIGHT}) AS cnt FROM request_facts "
-    f"PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-    "AND event_timestamp < {window_end:DateTime64(3)} "
-    f"AND intDiv(toUnixTimestamp(event_timestamp), 300) % {_CRAWLER_WINDOW_SAMPLE_STRIDE} = 0 "
-    f"AND custom_fields['ua'] != '' AND multiSearchAnyCaseInsensitive(custom_fields['ua'], {_CRAWLER_UA_NEEDLES}) "
-    "GROUP BY ua"
-    ")) WHERE raw_tok != '' AND bot_stem != '' GROUP BY bot_stem HAVING sum(cnt) >= 50 LIMIT 1)) > 0"
-)
 _STALE_CHROME_WIN_FILTER = (
     "custom_fields['ua'] != '' AND positionCaseInsensitive(custom_fields['ua'], 'chrome') > 0 "
     "AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], ['bot', 'crawler', 'spider']) "
@@ -1134,7 +1120,7 @@ DETECTIONS: dict[str, Detection] = {
     FROM combined c
     WHERE c.w_crawls >= 50 AND (c.w_referrals = 0 OR c.w_crawls * 1.0 / greatest(c.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(c.w_referrals, 1) >= 1048576.0)
     ORDER BY crawls_per_referral DESC, c.w_bytes DESC LIMIT 10 """,
-        row_filter=f"ua != '' AND {_CRAWLER_IN_WINDOW}",
+        row_filter="ua != ''",
         prewhere=f"{COLUMNS['ua']} != '' AND (({COLUMNS['referer']} != '' AND {COLUMNS['referer']} != '-') OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, {_CRAWLER_UA_NEEDLES}) OR positionCaseInsensitive({COLUMNS['ua']}, '-user') > 0 OR positionCaseInsensitive({COLUMNS['ua']}, '-externalfetcher') > 0)",
         baseline_sampled=True,
         window_sampled=True,
@@ -1220,28 +1206,13 @@ def _base_sql(
         cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 3)"
     elif insight_id == "connection_abuse":
         cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 5)"
-    elif window_start is not None and insight_id == "network_asn_health":
-        cnt_expr = f"sum({_INLINE_SAMPLE_WEIGHT})" if (weight_counts and not constant_sample_weight) else "count()"
+    elif insight_id == "network_asn_health":
         ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
         rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
         retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
-        win_asn_sql = (
-            "SELECT custom_fields['asn'] FROM request_facts "
-            f"PREWHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-            "AND custom_fields['asn'] != '' "
-            "WHERE toInt64OrNull(custom_fields['asn']) IS NOT NULL "
-            f"GROUP BY custom_fields['asn'] HAVING {cnt_expr}{w_scale} >= 50 "
-            f"AND (coalesce(avg({ploss_expr}), 0) >= 0.02 "
-            f"OR ifNull(quantileTDigest(0.95)({rtt_var_expr}), 0) >= 20000 "
-            f"OR coalesce(avg({retrans_expr}), 0) >= 0.5)"
-        )
-        cand_prewhere = f" AND custom_fields['asn'] IN ({win_asn_sql})"
         projection = (
             f"{COLUMNS['asn']} AS asn, {ploss_expr} AS ploss, {rtt_var_expr} AS rtt_var, {retrans_expr} AS retrans"
         )
-    elif insight_id == "network_asn_health":
-        cand_filter_fallback = "WHERE asn IN (SELECT asn FROM base WHERE is_w GROUP BY asn HAVING count() >= 50)"
     elif window_start is not None and insight_id == "orphaned_deep_crawl":
         ref_col = COLUMNS["referer"]
         od_ref_cond = (
@@ -1348,15 +1319,6 @@ def _base_sql(
     if constant_sample_weight:
         sql = sql.replace(f"sum({_INLINE_SAMPLE_WEIGHT})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
-    crawler_mod = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {_CRAWLER_WINDOW_SAMPLE_STRIDE} = 0"
-    if window_start is not None and window_end is not None and crawler_mod in sql:
-        cw_sample = build_pk_time_sample_clause(
-            w_stride=_CRAWLER_WINDOW_SAMPLE_STRIDE,
-            window_only=True,
-            window_start=window_start,
-            window_end=window_end,
-        )
-        sql = sql.replace(crawler_mod, cw_sample)
     return rewrite_materialized_cf(sql, params, use_cf=use_cf)
 
 

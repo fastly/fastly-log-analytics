@@ -298,9 +298,12 @@ def test_batch_network_asn_prunes_empty_detectors_and_guards_subset_having() -> 
         filter_clause="",
         window_hours=24.0,
     )
-    assert "'nah_asn' AS kind" in cand_sql
-    assert "'amp' AS kind" in cand_sql
-    assert "'mdd_metro' AS kind" in cand_sql
+    assert "'nah_asn'" in cand_sql
+    assert "'amp'" in cand_sql
+    assert "'mdd_metro'" in cand_sql
+    assert "GROUP BY GROUPING SETS" in cand_sql
+    assert "UNION ALL" not in cand_sql
+    assert cand_sql.count("FROM request_facts") == 1
 
     parsed_mdd_only = _parse_network_asn_candidates(active, [{"kind": "mdd_metro", "k": "501", "k2": ""}])
     assert parsed_mdd_only is not None

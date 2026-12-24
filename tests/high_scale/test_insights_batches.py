@@ -3211,8 +3211,9 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     w_start = now - timedelta(hours=24)
     b_start = w_start - timedelta(hours=168)
 
-    # Standalone outlier and ASN health push window-only candidate subqueries into PREWHERE.
-    for iid in ("request_size_anomaly", "connection_abuse", "network_asn_health", "orphaned_deep_crawl"):
+    # Standalone outlier detections push window-only candidate subqueries into PREWHERE;
+    # network_asn_health scans base once with empty-string guards instead of a second ASN pre-scan.
+    for iid in ("request_size_anomaly", "connection_abuse", "orphaned_deep_crawl"):
         rendered = sql_queries._base_sql(
             sql_queries.DETECTIONS[iid],
             iid,
@@ -3230,8 +3231,20 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
             assert "countSubstrings(url, '/') >= 3" in rendered
             assert "position(url, '.') = 0" in rendered
             assert "LIKE '/%/%/%'" not in rendered
-        if iid == "network_asn_health":
-            assert "quantileTDigest(0.95)(" in rendered
+    nah_sql = sql_queries._base_sql(
+        sql_queries.DETECTIONS["network_asn_health"],
+        "network_asn_health",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert "__CAND_FILTER__" not in nah_sql
+    assert "custom_fields['asn'] IN (" not in nah_sql
+    assert "if(custom_fields['ploss'] != ''" in nah_sql
+    assert "if(custom_fields['rtt_var'] != ''" in nah_sql
+    assert "if(custom_fields['retrans'] != ''" in nah_sql
 
     # low_and_slow keeps time-free probe PREWHERE while enforcing scope and client_ip sample in WHERE.
     ls_sql = sql_queries._base_sql(

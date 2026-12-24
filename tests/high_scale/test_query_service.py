@@ -3996,14 +3996,14 @@ def test_crawler_disparity_guard_reads_only_window_rows() -> None:
     _run_insights(client)
     sql, _ = client.queries()["crawler_disparity"]
     assert sql.count("FROM base") == 1
+    assert sql.count("FROM request_facts") == 2
     assert "GROUP BY GROUPING SETS" in sql
-    assert (
-        f"SELECT custom_fields['ua'] AS ua, sum({clickhouse_sample_weight_sql()}) AS cnt FROM request_facts PREWHERE "
-    ) in sql
+    assert "site_totals AS (" in sql
+    assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50)" in sql
     assert "event_timestamp >= {window_start:DateTime64(3)}" in sql
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in sql
     assert "toDateTime(" in sql
-    assert "HAVING sum(cnt) >= 50" in sql
+    assert "HAVING sum(cnt) >= 50" not in sql
 
 
 class _RollupInsightsClient(_InsightsClient):

@@ -363,8 +363,6 @@ def test_crawler_disparity_uses_prewhere_single_regex_stem_and_ua_prefilter() ->
     assert sql_queries._BOT_STEM.count("replaceRegexpOne") == 1
     assert "coalesce(nullIf(" in sql_queries._BOT_STEM
 
-    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']," in sql_queries._CRAWLER_IN_WINDOW
-
     rendered = sql_queries._base_sql(det, "crawler_disparity", baseline_hours=168.0)
     assert f"FROM request_facts PREWHERE {det.prewhere} WHERE " in rendered
 
