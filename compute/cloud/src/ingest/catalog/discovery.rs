@@ -1172,13 +1172,12 @@ pub const MAX_FORKS: usize = 16;
 /// Most concurrent chains one hour-level forked listing splits into, keeping
 /// typical 24h–7d cold listings within browser per-origin concurrency.
 const MAX_HOUR_FORKS: usize = 8;
-/// Fewest hours assigned to one hour-level fork. Each Compute invocation has a
-/// 32-call backend budget and 16-way FOS prefetch, so 6–8 hours fit in one page
-/// and one parallel FOS batch; ranges at or below this floor walk inline in one
-/// request instead of paying fork setup + parallel round-trip overhead.
-const MIN_HOURS_PER_FORK: usize = 8;
-/// Fewest hours per fork for `view=summary`, where bundled hours take one coverage read each.
-const SUMMARY_MIN_HOURS_PER_FORK: usize = 16;
+/// Fewest hours assigned to one hour-level fork. Ranges at or below this floor walk inline
+/// instead of paying fork setup and parallel round-trip overhead.
+const MIN_HOURS_PER_FORK: usize = 24;
+/// Fewest hours per fork for `view=summary`, where bundled hours take one coverage read each
+/// and a 24h range fits comfortably in one `FILES_PAGE`.
+const SUMMARY_MIN_HOURS_PER_FORK: usize = 48;
 /// Most day indexes a fork setup reads to split the range by hour; a longer range splits by day.
 const FORK_DAY_INDEXES: usize = 12;
 /// Ranges this short list in one page, so forking would only add a round trip.
@@ -2819,8 +2818,10 @@ mod tests {
 
         let svc = test_service();
         let day = day_start(BASE);
+        let day1 = day + 86_400;
         let stale_day = day - 5 * 86_400;
         let day_key = "processed/_catalog/day-test.json".to_owned();
+        let day_key1 = "processed/_catalog/day-test-1.json".to_owned();
         let mut hours = BTreeMap::new();
         let mut summary_counts = BTreeMap::new();
         let mut hour_bundles = BTreeMap::new();
@@ -2838,6 +2839,25 @@ mod tests {
                 hour,
                 Reference {
                     key: format!("processed/_catalog/hb-{h}.json"),
+                    generation: 1,
+                },
+            );
+        }
+        let mut hours1 = BTreeMap::new();
+        for h in 0..2i64 {
+            let hour = day1 + h * 3600;
+            hours1.insert(
+                hour,
+                Reference {
+                    key: format!("processed/_catalog/blk1-{h}.json"),
+                    generation: 1,
+                },
+            );
+            summary_counts.insert(hour, 40 + h as u64);
+            hour_bundles.insert(
+                hour,
+                Reference {
+                    key: format!("processed/_catalog/hb1-{h}.json"),
                     generation: 1,
                 },
             );
@@ -2880,6 +2900,12 @@ mod tests {
             summary_counts,
             ..Default::default()
         };
+        let day_index1 = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            hours: hours1,
+            ..Default::default()
+        };
         let head = Head {
             version: VERSION,
             generation: 1,
@@ -2889,7 +2915,7 @@ mod tests {
                 committed_at: None,
                 manifest: None,
             }],
-            days: BTreeMap::from([(day, day_key.clone())]),
+            days: BTreeMap::from([(day, day_key.clone()), (day1, day_key1.clone())]),
             hour_bundles,
             open_bundles,
             day_bundles,
@@ -2897,15 +2923,15 @@ mod tests {
         };
         let rt = TransientPutRt {
             inner: MockRt {
-                now: (day + 25 * 3600) as u64,
+                now: (day1 + 3 * 3600) as u64,
                 kv: RefCell::new(BTreeMap::from([(
                     WATERMARK_KEY.into(),
                     json!({ "catalog": head }),
                 )])),
-                objects: RefCell::new(BTreeMap::from([(
-                    day_key,
-                    serde_json::to_vec(&day_index).unwrap(),
-                )])),
+                objects: RefCell::new(BTreeMap::from([
+                    (day_key, serde_json::to_vec(&day_index).unwrap()),
+                    (day_key1, serde_json::to_vec(&day_index1).unwrap()),
+                ])),
             },
             remaining: Cell::new(32),
             fork_puts: Cell::new(0),
@@ -2921,15 +2947,15 @@ mod tests {
         let start = forked_page(
             &store,
             day,
-            day + 24 * 3600,
-            true,
+            day1 + 2 * 3600,
             false,
-            (day, day + 24 * 3600),
+            false,
+            (day, day1 + 2 * 3600),
         )
         .expect("forked_page must retry transient 503 on forks PUT and succeed");
         assert_eq!(rt.fork_puts.get(), 2);
         let Start::Forks { tokens, .. } = start else {
-            panic!("expected Start::Forks for 24-hour range");
+            panic!("expected Start::Forks for 26-hour range");
         };
         assert!(tokens.len() > 1);
         let forks_key = tokens[0].split('#').next().unwrap();
@@ -4041,27 +4067,32 @@ mod tests {
         // forked_page_ephemeral returns per-shard inline tokens with 0 FOS PUTs.
         rt.fos_puts.set(0);
         let day = 1_799_971_200i64;
-        let hours = (0..24)
-            .map(|h| {
-                (
-                    day + h * 3600,
-                    Reference {
-                        key: format!("processed/_catalog/h{h}.json"),
-                        generation: 1,
-                    },
-                )
-            })
-            .collect();
-        let day_key = "processed/_catalog/day-eph.json".to_owned();
-        let day_index = Day {
-            version: VERSION,
-            service_id: Some(svc.service_id.clone()),
-            hours,
-            ..Default::default()
-        };
-        rt.objects
-            .borrow_mut()
-            .insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+        let mut days = BTreeMap::new();
+        for (d, hour_count) in [(0i64, 24i64), (1, 24), (2, 2)] {
+            let d_start = day + d * 86_400;
+            let hours = (0..hour_count)
+                .map(|h| {
+                    (
+                        d_start + h * 3600,
+                        Reference {
+                            key: format!("processed/_catalog/d{d}h{h}.json"),
+                            generation: 1,
+                        },
+                    )
+                })
+                .collect();
+            let day_key = format!("processed/_catalog/day-eph-{d}.json");
+            let day_index = Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours,
+                ..Default::default()
+            };
+            rt.objects
+                .borrow_mut()
+                .insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+            days.insert(d_start, day_key);
+        }
         let head = Head {
             version: VERSION,
             generation: 1,
@@ -4071,24 +4102,19 @@ mod tests {
                 committed_at: None,
                 manifest: None,
             }],
-            days: BTreeMap::from([(day, day_key)]),
+            days,
             ..Default::default()
         };
         rt.kv
             .borrow_mut()
             .insert(WATERMARK_KEY.into(), json!({ "catalog": head }));
-        let Start::Forks { tokens, .. } = forked_page_ephemeral(
-            &store,
-            day,
-            day + 24 * 3600,
-            true,
-            false,
-            (day, day + 24 * 3600),
-        )
-        .unwrap() else {
-            panic!("expected forks");
+        let end = day + 2 * 86_400 + 2 * 3600;
+        let Start::Forks { tokens, .. } =
+            forked_page_ephemeral(&store, day, end, true, false, (day, end)).unwrap()
+        else {
+            panic!("expected forks for 50-hour summary range");
         };
-        assert!(tokens.len() > 1);
+        assert_eq!(tokens.len(), 2);
         assert!(tokens.iter().all(|t| t.starts_with(CURSOR_INLINE_PREFIX)));
         assert_eq!(rt.fos_puts.get(), 0);
     }
@@ -4316,7 +4342,7 @@ mod tests {
             (day_key, hour_bundles, objects)
         };
 
-        // 1) Cross-day 24h window (1h + 23h) without day bundles packs into 2 balanced 12h shards.
+        // 1) Cross-day 24h window (1h + 23h) stays inline without forking.
         let (k0, hb0, o0) = make_day(day0, 23..24);
         let (k1, hb1, o1) = make_day(day1, 0..23);
         let mut objects = o0;
@@ -4352,7 +4378,7 @@ mod tests {
             started: Instant::now(),
             vcpu_start: 0,
         };
-        let Start::Forks { tokens, .. } = forked_page(
+        let Start::Page(inline_page) = forked_page(
             &store,
             day0 + 23 * 3600,
             day1 + 23 * 3600,
@@ -4361,15 +4387,73 @@ mod tests {
             (day0 + 23 * 3600, day1 + 23 * 3600),
         )
         .unwrap() else {
-            panic!("expected Start::Forks for 24h unbundled summary window");
+            panic!("expected inline Start::Page for 24h unbundled summary window");
+        };
+        assert_eq!(inline_page.files.len(), 24);
+        assert!(inline_page.next.is_none());
+
+        // 1b) Cross-day 50h window (1h + 24h + 24h + 1h) without day bundles packs into 2 balanced 25h shards.
+        let day3 = day0 + 3 * 86_400;
+        let (wk0, whb0, wo0) = make_day(day0, 23..24);
+        let (wk1, whb1, wo1) = make_day(day1, 0..24);
+        let (wk2, whb2, wo2) = make_day(day2, 0..24);
+        let (wk3, whb3, wo3) = make_day(day3, 0..1);
+        let mut wide_objects = wo0;
+        wide_objects.extend(wo1);
+        wide_objects.extend(wo2);
+        wide_objects.extend(wo3);
+        let mut wide_hb = whb0;
+        wide_hb.extend(whb1);
+        wide_hb.extend(whb2);
+        wide_hb.extend(whb3);
+        let wide_head = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day0, wk0), (day1, wk1), (day2, wk2), (day3, wk3)]),
+            hour_bundles: wide_hb,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt_wide = MockRt {
+            now: (day3 + 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": wide_head }),
+            )])),
+            objects: RefCell::new(wide_objects),
+        };
+        let store_wide = Store {
+            runtime: &rt_wide,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks { tokens, .. } = forked_page(
+            &store_wide,
+            day0 + 23 * 3600,
+            day3 + 3600,
+            true,
+            false,
+            (day0 + 23 * 3600, day3 + 3600),
+        )
+        .unwrap() else {
+            panic!("expected Start::Forks for 50h unbundled summary window");
         };
         assert_eq!(tokens.len(), 2);
         let forks_key = tokens[0].split('#').next().unwrap();
-        let shards: Vec<State> = serde_json::from_slice(&rt.objects.borrow()[forks_key]).unwrap();
-        assert_eq!(shards[0].hours.len(), 12);
-        assert_eq!(shards[1].hours.len(), 12);
+        let shards: Vec<State> =
+            serde_json::from_slice(&rt_wide.objects.borrow()[forks_key]).unwrap();
+        assert_eq!(shards[0].hours.len(), 25);
+        assert_eq!(shards[1].hours.len(), 25);
         assert_eq!(shards[0].hours[0].0, day0 + 23 * 3600);
-        assert_eq!(shards[1].hours[11].0, day1 + 22 * 3600);
+        assert_eq!(shards[1].hours[24].0, day3);
         for shard in &shards {
             let held: BTreeSet<i64> = shard.hours.iter().map(|(h, _)| *h).collect();
             assert!(shard.hour_bundles.keys().all(|h| held.contains(h)));
@@ -4467,7 +4551,7 @@ mod tests {
         else {
             panic!("expected Start::Forks for mixed bundled + unbundled days");
         };
-        assert_eq!(mixed_tokens.len(), 4);
+        assert_eq!(mixed_tokens.len(), 3);
         let mixed_key = mixed_tokens[0].split('#').next().unwrap();
         let mixed_shards: Vec<State> =
             serde_json::from_slice(&rt_mixed.objects.borrow()[mixed_key]).unwrap();
@@ -4475,9 +4559,7 @@ mod tests {
         assert!(!mixed_shards[0].day_bundle_listed);
         assert!(mixed_shards[1].day_bundle.is_some());
         assert!(!mixed_shards[1].day_bundle_listed);
-        assert_eq!(mixed_shards[2].hours.len(), 12);
-        assert_eq!(mixed_shards[3].hours.len(), 11);
+        assert_eq!(mixed_shards[2].hours.len(), 23);
         assert!(mixed_shards[2].day_bundle.is_none());
-        assert!(mixed_shards[3].day_bundle.is_none());
     }
 }

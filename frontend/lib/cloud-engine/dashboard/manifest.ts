@@ -49,6 +49,7 @@ export type FetchJson = ((
 const MAX_PAGES = 1024;
 const HOUR_MS = 3_600_000;
 const SEGMENT_MAX_AGE_MS = HOUR_MS;
+const MAX_SUMMARY_WINDOWS = 24;
 
 /**
  * The raw request listing of `[from, to)`, closed hours the server marked
@@ -64,16 +65,64 @@ type Segment = {
 };
 
 let segment: Segment | null = null;
+let summaryEpoch = 0;
+let summaryRefreshGeneration = 0;
+const summaryLoadedAtRefresh = new Map<string, number>();
+const summaryResetScopes = new Map<string, number>();
+const summaryLoadedAtReset = new Map<string, number>();
+const summaryLoadedScopes = new Set<string>();
+const blockedSummaryScopes = new Set<string>();
+let summaryStoreWork: Promise<void> = Promise.resolve();
+let pendingSummaryInvalidation: Promise<void> | null = null;
+
+function queueSummaryStoreWork(operation: () => Promise<void>): Promise<void> {
+  const pending = summaryStoreWork.then(operation, operation);
+  summaryStoreWork = pending.then(
+    () => undefined,
+    () => undefined,
+  );
+  return pending;
+}
+
+function queueSummaryDelete(cacheKey: string): void {
+  if (typeof caches === "undefined") return;
+  const pending = queueSummaryStoreWork(async () => {
+    let deleted = false;
+    try {
+      deleted = await deleteManifestSnapshot(cacheKey);
+    } catch {
+      deleted = false;
+    }
+    if (deleted) blockedSummaryScopes.delete(cacheKey);
+    else blockedSummaryScopes.add(cacheKey);
+  });
+  pendingSummaryInvalidation = pending;
+  void pending.then(() => {
+    if (pendingSummaryInvalidation === pending) pendingSummaryInvalidation = null;
+  });
+}
+
+function scopeIdOfKey(cacheKey: string): string {
+  return (JSON.parse(cacheKey) as [string])[0];
+}
 
 /** Invalidates only recent/closed-segment cursors so future listings check freshness without aborting active loads. */
 export function invalidateManifestRecent(): void {
   segment = null;
+  summaryRefreshGeneration += 1;
   invalidateCatalogRecent();
 }
 
 /** Invalidates closed hours too: a committed late arrival can change them. */
 export function clearManifestCache(): void {
   segment = null;
+  summaryEpoch += 1;
+  summaryRefreshGeneration = 0;
+  summaryLoadedAtRefresh.clear();
+  summaryResetScopes.clear();
+  summaryLoadedAtReset.clear();
+  summaryLoadedScopes.clear();
+  blockedSummaryScopes.clear();
   clearCatalogManifests();
 }
 
@@ -86,6 +135,15 @@ export function observeManifestCommit(
   },
 ): void {
   segment = null;
+  if (event.type === "resync") {
+    const summaryKey = manifestCacheKey(fetchJson, "request", "summary", false);
+    const identity = scopeIdOfKey(summaryKey);
+    summaryResetScopes.set(identity, (summaryResetScopes.get(identity) ?? 0) + 1);
+    summaryLoadedAtRefresh.delete(summaryKey);
+    if (summaryLoadedScopes.delete(summaryKey)) {
+      queueSummaryDelete(summaryKey);
+    }
+  }
   observeCatalogCommit(fetchJson, event);
 }
 
@@ -305,7 +363,85 @@ async function fetchSnapshot(
 ): Promise<Manifest> {
   const cacheable =
     (!dataset || dataset === "request") && (!view || view === "raw");
+  const persistableSummary =
+    (!dataset || dataset === "request") && view === "summary" && !includeSummaries;
   if (!cacheable) {
+    if (!persistableSummary) {
+      const listing = await listPages(
+        fetchJson,
+        from,
+        to,
+        signal,
+        dataset,
+        view,
+        includeSummaries,
+        budget,
+      );
+      return {
+        files: listing.files,
+        complete: listing.complete,
+        ...(listing.catalogGeneration !== undefined
+          ? { catalogGeneration: listing.catalogGeneration }
+          : {}),
+        ...(listing.summaryFiles
+          ? {
+              summaryFiles: listing.summaryFiles,
+              summaryRange: listing.summaryRange,
+            }
+          : {}),
+      };
+    }
+    const callSummaryEpoch = summaryEpoch;
+    const callRefreshGen = summaryRefreshGeneration;
+    const baseIdentity = catalogBaseIdentity(fetchJson);
+    const scopeKey = manifestCacheKey(fetchJson, dataset, view, false);
+    const identity = scopeIdOfKey(scopeKey);
+    const callReset = summaryResetScopes.get(identity) ?? 0;
+    const toMs = Date.parse(to);
+    while (pendingSummaryInvalidation) {
+      signal?.throwIfAborted();
+      await pendingSummaryInvalidation;
+    }
+    signal?.throwIfAborted();
+    if (
+      callSummaryEpoch !== summaryEpoch ||
+      callReset !== (summaryResetScopes.get(identity) ?? 0)
+    ) {
+      throw new Error("File manifest cache identity changed during discovery");
+    }
+    const now = Date.now();
+    const isClosedRange =
+      Number.isFinite(toMs) && toMs <= Math.floor(now / HOUR_MS) * HOUR_MS;
+    const skipForRefresh =
+      (summaryLoadedAtRefresh.get(scopeKey) ?? 0) < callRefreshGen;
+    const skipForResync =
+      (summaryLoadedAtReset.get(scopeKey) ?? 0) < callReset;
+    const saved =
+      !fresh &&
+      !skipForRefresh &&
+      !skipForResync &&
+      isClosedRange &&
+      typeof caches !== "undefined" &&
+      !blockedSummaryScopes.has(scopeKey)
+        ? await readManifestSnapshotWithAge(scopeKey, now)
+        : null;
+    signal?.throwIfAborted();
+    if (
+      callSummaryEpoch !== summaryEpoch ||
+      callReset !== (summaryResetScopes.get(identity) ?? 0)
+    ) {
+      throw new Error("File manifest cache identity changed during discovery");
+    }
+    if (saved) {
+      // Exact (from, to) match only: slicing a day_bundle across a mid-day boundary drops it.
+      const matched = [saved.snapshot, ...(saved.windows ?? [])].find(
+        (entry) => entry.from === from && entry.to === to,
+      );
+      if (matched) {
+        summaryLoadedScopes.add(scopeKey);
+        return matched.manifest;
+      }
+    }
     const listing = await listPages(
       fetchJson,
       from,
@@ -316,19 +452,47 @@ async function fetchSnapshot(
       includeSummaries,
       budget,
     );
-    return {
+    const manifest: Manifest = {
       files: listing.files,
       complete: listing.complete,
       ...(listing.catalogGeneration !== undefined
         ? { catalogGeneration: listing.catalogGeneration }
         : {}),
-      ...(listing.summaryFiles
-        ? {
-            summaryFiles: listing.summaryFiles,
-            summaryRange: listing.summaryRange,
-          }
-        : {}),
     };
+    const persistNow = Date.now();
+    if (
+      listing.complete &&
+      listing.catalogGeneration !== undefined &&
+      Number.isFinite(toMs) &&
+      toMs <= Math.floor(persistNow / HOUR_MS) * HOUR_MS &&
+      baseIdentity === catalogBaseIdentity(fetchJson) &&
+      callSummaryEpoch === summaryEpoch &&
+      callReset === (summaryResetScopes.get(identity) ?? 0)
+    ) {
+      const snapshot: ManifestSnapshot = {
+        from,
+        to,
+        generation: listing.catalogGeneration,
+        manifest,
+      };
+      const priorWindows = saved
+        ? [saved.snapshot, ...(saved.windows ?? [])].filter(
+            (w) =>
+              !(w.from === from && w.to === to) &&
+              Date.parse(w.to) <= Math.floor(persistNow / HOUR_MS) * HOUR_MS,
+          )
+        : [];
+      const windows = priorWindows.slice(-(MAX_SUMMARY_WINDOWS - 1));
+      await queueSummaryStoreWork(() =>
+        persistManifestSnapshot(scopeKey, snapshot, windows),
+      );
+      if (callSummaryEpoch === summaryEpoch) {
+        summaryLoadedScopes.add(scopeKey);
+        summaryLoadedAtRefresh.set(scopeKey, callRefreshGen);
+        summaryLoadedAtReset.set(scopeKey, callReset);
+      }
+    }
+    return manifest;
   }
   const baseIdentity = catalogBaseIdentity(fetchJson);
   const fromMs = Date.parse(from);
@@ -446,6 +610,12 @@ export function filesOverlapping(
     return true;
   });
 }
+import {
+  deleteManifestSnapshot,
+  persistManifestSnapshot,
+  readManifestSnapshotWithAge,
+  type ManifestSnapshot,
+} from "./manifest-store";
 import { sleepWithAbort } from "../fetch-retry";
 import {
   accountManifestPage,

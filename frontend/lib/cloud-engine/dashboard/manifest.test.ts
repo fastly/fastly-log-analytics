@@ -2236,4 +2236,113 @@ describe("forked catalog listing", () => {
     expect(manifest.catalogGeneration).toBe(13);
     expect(keys(manifest.files)).toEqual(keys([file(T0), file(T0 + H)]));
   });
+
+  it("persists closed-hour request view=summary snapshots across reload without slicing sub-ranges or caching open hours", async () => {
+    const { SUMMARY_SNAPSHOT_MAX_AGE_MS } = await import("./manifest-store");
+    fakeManifestCacheStorage();
+    const closedFrom = iso(T0);
+    const closedTo = iso(T0 + 2 * H);
+    const dayBundle: ManifestFile = {
+      key: "processed/summary_bundle/request/day_bundle=1.parquet",
+      start: closedFrom,
+      end: closedTo,
+      size: 20,
+      rows: 5,
+      kind: "day",
+      sources: 2,
+    };
+    const calls: string[] = [];
+    let gen = 11;
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string) => {
+        calls.push(input);
+        const params = new URL(input, "http://x").searchParams;
+        expect(params.get("view")).toBe("summary");
+        return {
+          files: [dayBundle],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: gen,
+        };
+      }),
+      { manifestCacheScope: () => '["summary-persist-scope","service"]' },
+    );
+
+    const first = await fetchManifest(fetchJson, closedFrom, closedTo, undefined, undefined, "summary");
+    expect(first.files).toEqual([dayBundle]);
+    expect(calls).toHaveLength(1);
+
+    // Reload within bounded TTL hits persisted summary snapshot on exact (from, to).
+    vi.resetModules();
+    let mod = await import("./manifest");
+    calls.length = 0;
+    const hydrated = await mod.fetchManifest(fetchJson, closedFrom, closedTo, undefined, undefined, "summary");
+    expect(hydrated.files).toEqual([dayBundle]);
+    expect(calls).toHaveLength(0);
+
+    // Narrowed sub-range must NOT slice a persisted view=summary snapshot after reload.
+    vi.resetModules();
+    mod = await import("./manifest");
+    calls.length = 0;
+    await mod.fetchManifest(fetchJson, closedFrom, iso(T0 + H), undefined, undefined, "summary");
+    expect(calls).toHaveLength(1);
+
+    // Live commits keep reusing closed-hour view=summary snapshots until explicit refresh/resync/TTL.
+    gen = 12;
+    mod.observeManifestCommit(fetchJson, { type: "commit", generation: 12 });
+    calls.length = 0;
+    const acrossCommit = await mod.fetchManifest(fetchJson, closedFrom, closedTo, undefined, undefined, "summary");
+    expect(acrossCommit.files).toEqual([dayBundle]);
+    expect(calls).toHaveLength(0);
+
+    // Explicit recent invalidation refreshes from the server.
+    mod.invalidateManifestRecent();
+    calls.length = 0;
+    const afterRefresh = await mod.fetchManifest(fetchJson, closedFrom, closedTo, undefined, undefined, "summary");
+    expect(afterRefresh.catalogGeneration).toBe(12);
+    expect(calls).toHaveLength(1);
+
+    // TTL expiry forces a fresh fetch across reload.
+    vi.resetModules();
+    mod = await import("./manifest");
+    vi.setSystemTime(Date.now() + SUMMARY_SNAPSHOT_MAX_AGE_MS);
+    calls.length = 0;
+    await mod.fetchManifest(fetchJson, closedFrom, closedTo, undefined, undefined, "summary");
+    expect(calls).toHaveLength(1);
+
+    // Open-hour view=summary range is never persisted across reload.
+    const openFrom = iso(T0 + 5 * H);
+    const openTo = iso(T0 + 7 * H);
+    calls.length = 0;
+    await mod.fetchManifest(fetchJson, openFrom, openTo, undefined, undefined, "summary");
+    expect(calls).toHaveLength(1);
+    vi.resetModules();
+    mod = await import("./manifest");
+    calls.length = 0;
+    await mod.fetchManifest(fetchJson, openFrom, openTo, undefined, undefined, "summary");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("invalidates persisted closed-hour request view=summary snapshots on equal-generation resync", async () => {
+    fakeManifestCacheStorage();
+    const closedFrom = iso(T0);
+    const closedTo = iso(T0 + H);
+    let version = 1;
+    const fetchJson = Object.assign(
+      vi.fn(async () => ({
+        files: [{ ...file(T0, 60), key: `sum-v${version++}`, kind: "hour" }],
+        next_cursor: null,
+        complete: true,
+        catalog_generation: 20,
+      })),
+      { manifestCacheScope: () => '["summary-resync-scope","service"]' },
+    );
+
+    const first = await fetchManifest(fetchJson, closedFrom, closedTo, undefined, "request", "summary");
+    expect(first.files[0].key).toBe("sum-v1");
+    observeManifestCommit(fetchJson, { type: "resync", generation: 20 });
+    const after = await fetchManifest(fetchJson, closedFrom, closedTo, undefined, "request", "summary");
+    expect(after.files[0].key).toBe("sum-v2");
+    expect(fetchJson).toHaveBeenCalledTimes(2);
+  });
 });

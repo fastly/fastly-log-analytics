@@ -1557,7 +1557,7 @@ mod summary_bundles {
             day_rows(&fake) + open.num_rows() as u64
         );
 
-        // Forks of a whole-day summary view list its day bundle once, beside the same windows.
+        // Short summary ranges within SUMMARY_MIN_HOURS_PER_FORK list inline with the same files.
         for (from, to) in [
             (day, BASE + 17 * HOUR),
             (day, day + 86_400),
@@ -1568,9 +1568,16 @@ mod summary_bundles {
                 .into_iter()
                 .map(|entry| entry.1)
                 .collect();
-            let forked = walk_forked(&fake, &query);
-            assert!(forked.forks >= 2);
-            assert_eq!(forked.files, sequential);
+            let page = files_page(&fake, &format!("{query}&fork=1")).unwrap();
+            assert!(page.get("forks").is_none_or(Value::is_null));
+            assert_eq!(page["complete"], true);
+            let got: BTreeSet<String> = page["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["key"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(got, sequential);
         }
 
         // A range that starts mid-day reads the hours inside it, never the day bundle.

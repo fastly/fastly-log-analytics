@@ -62,11 +62,44 @@ fn catalog_discovery_reads_an_active_day_in_few_concurrent_rounds() {
     assert!(fake.fos_rounds.borrow().is_empty());
 }
 
+/// Publishes 28 active hours spanning 2 UTC days so raw listing crosses `MIN_HOURS_PER_FORK` (24).
+fn publish_forkable_range(fake: &Fake) -> (String, BTreeSet<String>, BTreeSet<String>) {
+    use fastly_log_analytics::ingest::summary;
+    let open = BASE - BASE.rem_euclid(3600);
+    let mut want_files = BTreeSet::new();
+    let mut want_summaries = BTreeSet::new();
+    for h in 0..15 {
+        let hour = open - (27 - h) * 3600;
+        let file = ingest::processed_key("processed/request/", hour + 60, hour + 180, "abc", 3);
+        let sum = summary::summary_key(
+            "processed/summary/request/",
+            hour + 60,
+            hour + 180,
+            "p1s0",
+            3,
+        );
+        fake.bucket.borrow_mut().insert(file.clone(), vec![1]);
+        fake.bucket.borrow_mut().insert(sum.clone(), vec![1]);
+        want_files.insert(file.clone());
+        want_summaries.insert(sum.clone());
+        publish_files(fake, &[file], &[sum], &[]);
+    }
+    let (_, active_files, active_summaries) = publish_active_day(fake);
+    want_files.extend(active_files);
+    want_summaries.extend(active_summaries);
+    let query = format!(
+        "summaries=1&from={}&to={}",
+        iso_url(open - 27 * 3600),
+        iso_url(open + 3600)
+    );
+    (query, want_files, want_summaries)
+}
+
 #[test]
 fn catalog_fork_listing_lists_the_sequential_walk_in_parallel_chains() {
     let fake = Fake::new(BASE);
     fake.heap_mib.set(Some(40));
-    let (query, want_files, want_summaries) = publish_active_day(&fake);
+    let (query, want_files, want_summaries) = publish_forkable_range(&fake);
     walk_files(&fake, &query);
     let sequential = fake.fos_rounds.borrow().len();
     let forked = walk_forked(&fake, &query);
@@ -74,7 +107,7 @@ fn catalog_fork_listing_lists_the_sequential_walk_in_parallel_chains() {
     assert_eq!(forked.summaries, want_summaries);
     assert!(
         (2..=4).contains(&forked.forks),
-        "expected 2..=4 balanced forks for 13h, got {}",
+        "expected 2..=4 balanced forks for 28h, got {}",
         forked.forks
     );
     // Setup reads the range's two day indexes in one round, then writes the forks.
@@ -119,7 +152,7 @@ fn catalog_fork_listing_lists_the_sequential_walk_in_parallel_chains() {
 #[test]
 fn catalog_fork_cursors_bind_their_range_and_expire_with_the_snapshot() {
     let fake = Fake::new(BASE);
-    let (query, _, _) = publish_active_day(&fake);
+    let (query, _, _) = publish_forkable_range(&fake);
     let setup = files_page(&fake, &format!("{query}&fork=1")).unwrap();
     let fork = setup["forks"][1].as_str().unwrap().to_owned();
     let open = BASE - BASE.rem_euclid(3600);
@@ -166,7 +199,7 @@ fn catalog_fork_is_skipped_for_short_multi_day_range_within_min_hours() {
     fake.heap_mib.set(Some(40));
     publish_active_day(&fake);
     // 6 hours spanning UTC midnight (2027-01-14T21:00Z .. 2027-01-15T03:00Z):
-    // 3 hours on day 1 + 3 hours on day 2 = 6 <= MIN_HOURS_PER_FORK (8).
+    // 3 hours on day 1 + 3 hours on day 2 = 6 <= MIN_HOURS_PER_FORK (24).
     let open = BASE - BASE.rem_euclid(3600);
     let from = open - 11 * 3600;
     let to = open - 5 * 3600;
@@ -193,16 +226,18 @@ fn catalog_fork_is_skipped_for_short_multi_day_range_within_min_hours() {
 }
 
 #[test]
-fn catalog_fork_24h_range_uses_few_balanced_forks_instead_of_16() {
+fn catalog_fork_24h_range_stays_inline_and_48h_forks_balanced() {
     use fastly_log_analytics::ingest::summary;
     let fake = Fake::new(BASE);
     fake.heap_mib.set(Some(40));
     let open = BASE - BASE.rem_euclid(3600);
     let mut want_files = BTreeSet::new();
     let mut want_summaries = BTreeSet::new();
-    // 24 hours spanning 2 UTC days: 16h on day 1 + 8h on day 2.
-    for h in 0..24 {
-        let hour = open - (23 - h) * 3600;
+    // 48 hours spanning 3 UTC days: 16h on day 1 + 24h on day 2 + 8h on day 3.
+    let mut want_24h_files = BTreeSet::new();
+    let mut want_24h_summaries = BTreeSet::new();
+    for h in 0..48 {
+        let hour = open - (47 - h) * 3600;
         let file = ingest::processed_key("processed/request/", hour + 60, hour + 180, "abc", 3);
         let sum = summary::summary_key(
             "processed/summary/request/",
@@ -215,20 +250,47 @@ fn catalog_fork_24h_range_uses_few_balanced_forks_instead_of_16() {
         fake.bucket.borrow_mut().insert(sum.clone(), vec![1]);
         want_files.insert(file.clone());
         want_summaries.insert(sum.clone());
+        if h >= 24 {
+            want_24h_files.insert(file.clone());
+            want_24h_summaries.insert(sum.clone());
+        }
         publish_files(&fake, &[file], &[sum], &[]);
     }
-    let query = format!(
+    let query_24h = format!(
         "summaries=1&from={}&to={}",
         iso_url(open - 23 * 3600),
         iso_url(open + 3600)
     );
-    let forked = walk_forked(&fake, &query);
+    let inline_24h = files_page(&fake, &format!("{query_24h}&fork=1")).unwrap();
+    assert!(inline_24h.get("forks").is_none_or(Value::is_null));
+    assert_eq!(inline_24h["complete"], true);
+    let got_files: BTreeSet<String> = inline_24h["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["key"].as_str().unwrap().to_owned())
+        .collect();
+    let got_summaries: BTreeSet<String> = inline_24h["summary_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["key"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(got_files, want_24h_files);
+    assert_eq!(got_summaries, want_24h_summaries);
+
+    let query_48h = format!(
+        "summaries=1&from={}&to={}",
+        iso_url(open - 47 * 3600),
+        iso_url(open + 3600)
+    );
+    let forked = walk_forked(&fake, &query_48h);
     assert_eq!(forked.files, want_files);
     assert_eq!(forked.summaries, want_summaries);
-    // 16h -> 2 shards of 8h, 8h -> 1 shard of 8h (or at most 4 shards for any 24h split).
+    // 16h -> 1 shard, 24h -> 1 shard, 8h -> 1 shard.
     assert!(
         (2..=4).contains(&forked.forks),
-        "expected 2..=4 forks for 24h, got {}",
+        "expected 2..=4 forks for 48h, got {}",
         forked.forks
     );
     assert_eq!(forked.longest, 1);

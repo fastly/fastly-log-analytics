@@ -1456,24 +1456,37 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         let result = self.timed("list", || {
                             api::files(self.runtime, &service, query, started)
                         });
-                        let ops_cache_kind = match (&result, wanted("dataset")) {
-                            (Ok(value), Some(dataset))
-                                if value["complete"].as_bool() == Some(true)
-                                    && wanted("cursor").is_none()
-                                    && wanted("since_generation").is_none()
-                                    && wanted("fork").is_none()
-                                    && !is_fresh_query(request) =>
-                            {
-                                dataset.strip_prefix("ops:").map(str::to_owned)
-                            }
-                            _ => None,
-                        };
+                        let first_page_complete = result
+                            .as_ref()
+                            .is_ok_and(|value| value["complete"].as_bool() == Some(true))
+                            && wanted("cursor").is_none()
+                            && wanted("since_generation").is_none()
+                            && wanted("fork").is_none()
+                            && !is_fresh_query(request);
+                        let dataset = wanted("dataset")
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or_else(|| "request".into());
+                        let view = wanted("view").filter(|v| !v.is_empty());
+                        let ops_cache_kind = first_page_complete
+                            .then(|| dataset.strip_prefix("ops:").map(str::to_owned))
+                            .flatten();
+                        // Browser-only: bundle/compaction commits only purge local Core Cache,
+                        // not the front CDN edge, so never emit Surrogate-Control/Surrogate-Key.
+                        let private_browser_cache = first_page_complete
+                            && ((dataset == "rum"
+                                && matches!(
+                                    view.as_deref(),
+                                    None | Some("raw") | Some("summary")
+                                ))
+                                || (dataset == "request" && view.as_deref() == Some("summary")));
                         let mut response = api_json(result);
                         if let Some(kind) = ops_cache_kind {
                             response = response
                                 .header("cache-control", "private, max-age=60")
                                 .header("surrogate-control", "max-age=60")
                                 .header("surrogate-key", format!("fla-fos-ops-{kind}"));
+                        } else if private_browser_cache {
+                            response = response.header("cache-control", "private, max-age=30");
                         }
                         response
                     }
@@ -6494,6 +6507,9 @@ mod tests {
         fos_platform
             .secrets
             .insert("fos_sk.PRIVATE_SECRET".into(), "sk-test".into());
+        fos_platform
+            .secrets
+            .insert("fastly_token.PRIVATE_TOKEN".into(), "tok-test".into());
         seed_bootstrap_service(&fos_platform);
         {
             let mut records = fos_platform.records.borrow_mut();
@@ -6562,8 +6578,41 @@ mod tests {
             Some("fla-fos-ops-api_telemetry")
         );
 
+        for private_files in [
+            "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=rum&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=rum&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+        ] {
+            let resp = fos_shell.handle(&bootstrap_request(private_files, Some(&cookie_hdr)));
+            assert_eq!(resp.status, 200, "{private_files}");
+            assert_eq!(
+                resp.headers.get("cache-control").map(String::as_str),
+                Some("private, max-age=30"),
+                "{private_files}"
+            );
+            assert_eq!(
+                resp.headers.get("vary").map(String::as_str),
+                Some("Cookie"),
+                "{private_files}"
+            );
+            assert!(
+                !resp.headers.contains_key("surrogate-control"),
+                "{private_files}"
+            );
+            assert!(
+                !resp.headers.contains_key("surrogate-key"),
+                "{private_files}"
+            );
+        }
+
         for uncached_files in [
             "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
+            "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
+            "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
         ] {
             let resp = fos_shell.handle(&bootstrap_request(uncached_files, Some(&cookie_hdr)));
@@ -6574,6 +6623,10 @@ mod tests {
             );
             assert!(
                 !resp.headers.contains_key("surrogate-control"),
+                "{uncached_files}"
+            );
+            assert!(
+                !resp.headers.contains_key("surrogate-key"),
                 "{uncached_files}"
             );
         }
