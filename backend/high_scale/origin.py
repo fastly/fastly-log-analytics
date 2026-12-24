@@ -1092,51 +1092,50 @@ def _facts_dimensions_batch(
     if not dimensions:
         return {}
     key_projections = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in dimensions]
-    latency_dims = [dim for dim in dimensions if dim != "status"]
-    latency_count = len(latency_dims)
-    has_status = "status" in dimensions
-    status_code = latency_count + 1 if has_status else 0
-    capture_code = latency_count + (2 if has_status else 1)
-    dim_codes = {dim: idx for idx, dim in enumerate(latency_dims, start=1)}
-    array_items = [f"(toUInt8({dim_codes[dim]}), {_FACTS_DIM_SPECS[dim][0]}, toInt32(0))" for dim in latency_dims]
-    if has_status:
-        array_items.append(f"(toUInt8({status_code}), '', status_key)")
-    array_items.append(f"(toUInt8({capture_code}), '', toInt32(0))")
-    where_arms = [f"dim_pair.1 = {capture_code}"]
-    if has_status:
-        where_arms.append(f"(dim_pair.1 = {status_code} AND dim_pair.3 != -2)")
-    if latency_count:
-        where_arms.append(f"(dim_pair.1 <= {latency_count} AND dim_pair.2 != '')")
-    dim_arms = ", ".join(
-        [f"d = {dim_codes[dim]}, '{dim}'" for dim in latency_dims]
-        + ([f"d = {status_code}, 'status'"] if has_status else [])
+    # Pick the lowest-cardinality dim to carry the global capture_v1 mask, avoiding a full-table () grouping set.
+    capture_dim = next(d for d in ("edge", "status", "pop", "oip", "url") if d in dimensions)
+    gsets = [f"({_FACTS_DIM_SPECS[dim][0]})" for dim in dimensions]
+    dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, '{dim}'" for dim in dimensions)
+    val_arms = ", ".join(
+        f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, "
+        + (f"toString({_FACTS_DIM_SPECS[dim][0]})" if dim == "status" else _FACTS_DIM_SPECS[dim][0])
+        for dim in dimensions
     )
-    val_expr = f"if(d = {status_code}, toString(iv), sv)" if has_status else "sv"
-    having_clauses: list[str] = []
-    if "url" in dim_codes:
-        having_clauses.append(f"(d != {dim_codes['url']} OR count() >= {{min_requests:UInt64}})")
-    if "oip" in dim_codes:
-        having_clauses.append(f"(d != {dim_codes['oip']} OR count() >= 10)")
-    having_sql = f" HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
-    quantiles_expr = (
-        f"quantilesExactIf(0.5, 0.95, 0.99)(latency_us, dim_pair.1 <= {latency_count}) AS latency_q"
-        if latency_count
-        else "CAST([], 'Array(Nullable(Float64))') AS latency_q"
-    )
-    limit_clauses = ["out_dim = '_capture'"]
+    having_clauses = [
+        f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0)"
+        if dim == capture_dim
+        else f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0 AND {_FACTS_DIM_SPECS[dim][2]})"
+        for dim in dimensions
+    ]
+    if capture_dim == "url":
+        rn_prefix = "(out_dim = 'url' AND (out_val = '' OR requests < {min_requests:UInt64})) ASC, "
+    elif capture_dim == "oip":
+        rn_prefix = "(out_dim = 'oip' AND (out_val = '' OR requests < 10)) ASC, "
+    elif capture_dim == "pop":
+        rn_prefix = "(out_dim = 'pop' AND out_val = '') ASC, "
+    else:
+        rn_prefix = ""
+    limit_clauses: list[str] = []
     params: dict[str, Any] = {**facts.params, "min_requests": int(min_requests)}
     for dim in dimensions:
         if dim == "url":
             params["slow_limit"] = int(slow_limit)
-            limit_clauses.append("(out_dim = 'url' AND rn <= {slow_limit:UInt32})")
+            extra = " AND out_val != '' AND requests >= {min_requests:UInt64}" if dim == capture_dim else ""
+            limit_clauses.append(f"(out_dim = 'url'{extra} AND rn <= {{slow_limit:UInt32}})")
         elif dim == "pop":
             params["pop_limit"] = int(pop_limit)
-            limit_clauses.append("(out_dim = 'pop' AND rn <= {pop_limit:UInt32})")
+            extra = " AND out_val != ''" if dim == capture_dim else ""
+            limit_clauses.append(f"(out_dim = 'pop'{extra} AND rn <= {{pop_limit:UInt32}})")
         elif dim == "oip":
             params["ip_limit"] = int(ip_limit)
-            limit_clauses.append("(out_dim = 'oip' AND rn <= {ip_limit:UInt32})")
+            extra = " AND out_val != '' AND requests >= 10" if dim == capture_dim else ""
+            limit_clauses.append(f"(out_dim = 'oip'{extra} AND rn <= {{ip_limit:UInt32}})")
+        elif dim == "status":
+            extra = " AND out_val != '-2'" if dim == capture_dim else ""
+            limit_clauses.append(f"(out_dim = 'status'{extra})")
         else:
-            limit_clauses.append(f"out_dim = '{dim}'")
+            extra = " AND out_val != ''" if dim == capture_dim else ""
+            limit_clauses.append(f"(out_dim = '{dim}'{extra})")
     rank_expr = (
         "multiIf("
         "out_dim = 'status', toFloat64(requests), "
@@ -1153,34 +1152,29 @@ def _facts_dimensions_batch(
         "/* origin:facts_dimensions_batch */ "
         "SELECT out_dim AS dimension, out_val AS value, requests, origin_5xx, latency_n, latency_q, captured "
         "FROM ("
-        "SELECT out_dim, out_val, requests, origin_5xx, latency_n, latency_q, captured, "
-        f"row_number() OVER (PARTITION BY out_dim ORDER BY {rank_expr} DESC, requests DESC, out_val ASC) AS rn "
+        "SELECT out_dim, out_val, requests, origin_5xx, latency_n, latency_q, "
+        f"groupBitAndIf(grp_captured, out_dim = '{capture_dim}') OVER () AS captured, "
+        f"row_number() OVER (PARTITION BY out_dim ORDER BY {rn_prefix}{rank_expr} DESC, requests DESC, out_val ASC) AS rn "
         "FROM ("
-        f"SELECT multiIf({dim_arms}, '_capture') AS out_dim, "
-        f"{val_expr} AS out_val, "
-        "requests, origin_5xx, latency_n, latency_q, captured "
-        "FROM ("
-        "SELECT dim_pair.1 AS d, dim_pair.2 AS sv, dim_pair.3 AS iv, "
+        f"SELECT multiIf({dim_arms}, '') AS out_dim, "
+        f"multiIf({val_arms}, '') AS out_val, "
         "count() AS requests, "
         "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL) AS latency_n, "
-        f"{quantiles_expr}, "
-        "groupBitAnd(capture_v1) AS captured "
+        "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+        "groupBitAnd(capture_v1) AS grp_captured "
         "FROM ("
         f"SELECT capture_v1, latency_us, status, {', '.join(key_projections)} FROM {facts.base}"
         ") "
-        f"ARRAY JOIN [{', '.join(array_items)}] AS dim_pair "
-        f"WHERE {' OR '.join(where_arms)} "
-        f"GROUP BY d, sv, iv{having_sql}"
-        ")"
+        f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+        f"HAVING {' OR '.join(having_clauses)}"
         ")"
         ") "
         f"WHERE {' OR '.join(limit_clauses)} "
         f"ORDER BY dimension ASC, {outer_rank_expr} DESC, requests DESC, value ASC",
         params,
     )
-    capture_row = next((r for r in rows if r.get("dimension") == "_capture"), None)
-    global_captured = int(capture_row.get("captured") or 0) if capture_row is not None else 0
+    global_captured = int(rows[0].get("captured") or 0) if rows else 0
     grouped: dict[str, list[dict[str, Any]]] = {dim: [] for dim in dimensions}
     for row in rows:
         dim = str(row.get("dimension") or "")
