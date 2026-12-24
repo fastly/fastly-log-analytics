@@ -3043,13 +3043,23 @@ impl Fold for Acc {
 }
 
 /// A CMCD partial is [`PARTIAL_MAGIC`] then the bundle Parquet of its state, which folds back
-/// to the same state.
+/// to the same state. Every merged field is associative and commutative (with `dim_totals`
+/// tracked as present-in-all plus sum across non-empty nodes, and `totals` as OR of `truncated`
+/// plus max of `reqs`).
 impl Fold for cmcd_summary::BundleAcc {
     fn fresh(_: Unit) -> Self {
         Self::default()
     }
+    fn supports_tree_fold() -> bool {
+        true
+    }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         self.fold(bytes)
+    }
+    fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
+        let mut raw = unpack_partial(&objects)?;
+        raw.drain(..PARTIAL_MAGIC.len());
+        self.fold(raw)
     }
     fn prune_state(&mut self) {
         self.prune()
@@ -3972,5 +3982,494 @@ mod layout_tests {
         let mut expected: BTreeSet<&str> = GROUPS.iter().map(|g| g.name).collect();
         expected.insert("sample");
         assert_eq!(seen, expected);
+    }
+}
+
+#[cfg(test)]
+mod cmcd_tree_fold_tests {
+    use super::super::partial_io::is_partial_unreadable;
+    use super::*;
+    use crate::ingest::convert;
+    use arrow_array::ArrayRef;
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use std::sync::Arc;
+
+    #[derive(Debug, PartialEq)]
+    enum CellVal {
+        Null,
+        Str(String),
+        Bool(bool),
+        I64(i64),
+        F64(f64),
+        Bin(Vec<u8>),
+    }
+
+    type RowKey = (String, Option<i64>, Option<String>);
+    type DecodedRows = BTreeMap<RowKey, BTreeMap<String, CellVal>>;
+
+    struct CmcdRow<'a> {
+        ts_ms: i64,
+        sid: Option<&'a str>,
+        cid: &'a str,
+        br: i64,
+        tb: i64,
+        bl: i64,
+        bs: bool,
+        mtp: i64,
+        ot: &'a str,
+        sf: &'a str,
+        st: &'a str,
+        su: bool,
+        ttfb_ms: f64,
+        geo_country: &'a str,
+        client_asn: i64,
+        as_name: Option<&'a str>,
+    }
+
+    fn cmcd_window(window_start_s: i64, rows: &[CmcdRow<'_>]) -> Vec<u8> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("cmcd_sid", DataType::Utf8, true),
+            Field::new("cmcd_cid", DataType::Utf8, true),
+            Field::new("cmcd_br", DataType::Int64, true),
+            Field::new("cmcd_tb", DataType::Int64, true),
+            Field::new("cmcd_bl", DataType::Int64, true),
+            Field::new("cmcd_bs", DataType::Boolean, true),
+            Field::new("cmcd_mtp", DataType::Int64, true),
+            Field::new("cmcd_ot", DataType::Utf8, true),
+            Field::new("cmcd_sf", DataType::Utf8, true),
+            Field::new("cmcd_st", DataType::Utf8, true),
+            Field::new("cmcd_su", DataType::Boolean, true),
+            Field::new("ttfb_ms", DataType::Float64, true),
+            Field::new("geo_country", DataType::Utf8, true),
+            Field::new("client_asn", DataType::Int64, true),
+            Field::new("as_name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(
+                    TimestampMillisecondArray::from(
+                        rows.iter().map(|r| r.ts_ms).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ) as ArrayRef,
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.sid).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| Some(r.cid)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| Some(r.br)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| Some(r.tb)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| Some(r.bl)).collect::<Vec<_>>(),
+                )),
+                Arc::new(BooleanArray::from(
+                    rows.iter().map(|r| Some(r.bs)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| Some(r.mtp)).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| Some(r.ot)).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| Some(r.sf)).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| Some(r.st)).collect::<Vec<_>>(),
+                )),
+                Arc::new(BooleanArray::from(
+                    rows.iter().map(|r| Some(r.su)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Float64Array::from(
+                    rows.iter().map(|r| Some(r.ttfb_ms)).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| Some(r.geo_country)).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| Some(r.client_asn)).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.as_name).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        cmcd_summary::write_cmcd_summary(&[&batch], window_start_s).unwrap()
+    }
+
+    fn totals_parquet(name: &str, truncated: bool, reqs: i64) -> Vec<u8> {
+        let schema = cmcd_summary::schema();
+        let cols: Vec<ArrayRef> = schema
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "kind" => Arc::new(StringArray::from(vec!["totals"])) as ArrayRef,
+                "key" => Arc::new(StringArray::from(vec![Some(name)])) as ArrayRef,
+                "truncated" => Arc::new(BooleanArray::from(vec![Some(truncated)])) as ArrayRef,
+                "reqs" => Arc::new(Int64Array::from(vec![Some(reqs)])) as ArrayRef,
+                _ => arrow_array::new_null_array(f.data_type(), 1),
+            })
+            .collect();
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        convert::encode_record_batch(
+            schema,
+            &batch,
+            vec![KeyValue::new(
+                "flp_cmcd_summary".to_string(),
+                cmcd_summary::CMCD_SUMMARY_VERSION.to_string(),
+            )],
+        )
+        .unwrap()
+    }
+
+    fn decode_rows(parquet: &[u8]) -> DecodedRows {
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(parquet))
+                .unwrap()
+                .build()
+                .unwrap();
+        let mut out = DecodedRows::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let schema = batch.schema();
+            let kind_col = batch
+                .column_by_name("kind")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let bucket_col = batch
+                .column_by_name("bucket")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let key_col = batch
+                .column_by_name("key")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let rk = (
+                    kind_col.value(row).to_owned(),
+                    bucket_col.is_valid(row).then(|| bucket_col.value(row)),
+                    key_col.is_valid(row).then(|| key_col.value(row).to_owned()),
+                );
+                let mut fields = BTreeMap::new();
+                for (idx, field) in schema.fields().iter().enumerate() {
+                    let col = batch.column(idx);
+                    let val = if !col.is_valid(row) {
+                        CellVal::Null
+                    } else {
+                        match field.data_type() {
+                            DataType::Utf8 => CellVal::Str(
+                                col.as_any()
+                                    .downcast_ref::<StringArray>()
+                                    .unwrap()
+                                    .value(row)
+                                    .to_owned(),
+                            ),
+                            DataType::Boolean => CellVal::Bool(
+                                col.as_any()
+                                    .downcast_ref::<BooleanArray>()
+                                    .unwrap()
+                                    .value(row),
+                            ),
+                            DataType::Int64 => CellVal::I64(
+                                col.as_any()
+                                    .downcast_ref::<Int64Array>()
+                                    .unwrap()
+                                    .value(row),
+                            ),
+                            DataType::Float64 => CellVal::F64(
+                                col.as_any()
+                                    .downcast_ref::<Float64Array>()
+                                    .unwrap()
+                                    .value(row),
+                            ),
+                            DataType::Binary => CellVal::Bin(
+                                col.as_any()
+                                    .downcast_ref::<BinaryArray>()
+                                    .unwrap()
+                                    .value(row)
+                                    .to_vec(),
+                            ),
+                            other => panic!("unexpected cmcd_summary column type: {other:?}"),
+                        }
+                    };
+                    fields.insert(field.name().clone(), val);
+                }
+                assert!(out.insert(rk, fields).is_none(), "duplicate cmcd row key");
+            }
+        }
+        out
+    }
+
+    fn assert_rows_eq(expected: &DecodedRows, actual: &DecodedRows) {
+        let exp_keys: Vec<_> = expected.keys().collect();
+        let act_keys: Vec<_> = actual.keys().collect();
+        assert_eq!(exp_keys, act_keys);
+        for (rk, exp_fields) in expected {
+            let act_fields = &actual[rk];
+            assert_eq!(exp_fields.len(), act_fields.len());
+            for (name, exp_val) in exp_fields {
+                let act_val = &act_fields[name];
+                match (exp_val, act_val) {
+                    (CellVal::F64(a), CellVal::F64(b)) => {
+                        let tol = 1e-12 * a.abs().max(b.abs()).max(1.0);
+                        assert!(
+                            (a - b).abs() <= tol,
+                            "row {rk:?} col {name}: {a} != {b} (tol {tol})"
+                        );
+                    }
+                    _ => assert_eq!(exp_val, act_val, "row {rk:?} col {name}"),
+                }
+            }
+        }
+    }
+
+    fn fold_linear(sources: &[Vec<u8>]) -> DecodedRows {
+        let mut acc = cmcd_summary::BundleAcc::fresh(Unit::Hour);
+        for s in sources {
+            acc.fold_source(s.clone()).unwrap();
+            acc.prune_state();
+        }
+        decode_rows(&acc.finish(1_800_000_000, Unit::Hour).unwrap())
+    }
+
+    fn fold_pair_packed(sources: &[Vec<u8>], after: bool, limit: usize) -> Vec<Vec<u8>> {
+        let mut acc = if after {
+            cmcd_summary::BundleAcc::fresh_after(Unit::Hour)
+        } else {
+            cmcd_summary::BundleAcc::fresh(Unit::Hour)
+        };
+        for s in sources {
+            acc.fold_source(s.clone()).unwrap();
+            acc.prune_state();
+        }
+        acc.encode_packed_owned(limit).unwrap()
+    }
+
+    fn sample_windows(include_last_sid: bool) -> Vec<Vec<u8>> {
+        let base = 1_800_000_000i64;
+        let ms = base * 1000;
+        vec![
+            cmcd_window(
+                base,
+                &[
+                    CmcdRow {
+                        ts_ms: ms + 1_000,
+                        sid: Some("s1"),
+                        cid: "movie-a",
+                        br: 1000,
+                        tb: 3000,
+                        bl: 4500,
+                        bs: false,
+                        mtp: 2500,
+                        ot: "v",
+                        sf: "h",
+                        st: "v",
+                        su: true,
+                        ttfb_ms: 42.5,
+                        geo_country: "US",
+                        client_asn: 13335,
+                        as_name: None,
+                    },
+                    CmcdRow {
+                        ts_ms: ms + 2_000,
+                        sid: Some("s2"),
+                        cid: "movie-a",
+                        br: 2000,
+                        tb: 7000,
+                        bl: 1200,
+                        bs: true,
+                        mtp: 900,
+                        ot: "v",
+                        sf: "h",
+                        st: "l",
+                        su: false,
+                        ttfb_ms: 0.0,
+                        geo_country: "US",
+                        client_asn: 13335,
+                        as_name: Some(""),
+                    },
+                ],
+            ),
+            cmcd_window(
+                base + 60,
+                &[CmcdRow {
+                    ts_ms: ms + 61_000,
+                    sid: Some("s1"),
+                    cid: "movie-b",
+                    br: 1500,
+                    tb: 3000,
+                    bl: 6000,
+                    bs: true,
+                    mtp: 3100,
+                    ot: "v",
+                    sf: "d",
+                    st: "v",
+                    su: false,
+                    ttfb_ms: 0.0,
+                    geo_country: "DE",
+                    client_asn: 13335,
+                    as_name: Some("ZedNet"),
+                }],
+            ),
+            cmcd_window(
+                base,
+                &[CmcdRow {
+                    ts_ms: ms + 3_000,
+                    sid: Some("s3"),
+                    cid: "movie-a",
+                    br: 1000,
+                    tb: 3000,
+                    bl: 800,
+                    bs: false,
+                    mtp: 4000,
+                    ot: "a",
+                    sf: "h",
+                    st: "v",
+                    su: true,
+                    ttfb_ms: 19.25,
+                    geo_country: "US",
+                    client_asn: 13335,
+                    as_name: Some("AlphaNet"),
+                }],
+            ),
+            cmcd_window(
+                base,
+                &[CmcdRow {
+                    ts_ms: ms + 4_000,
+                    sid: include_last_sid.then_some("s2"),
+                    cid: "movie-b",
+                    br: 2500,
+                    tb: 5000,
+                    bl: 2200,
+                    bs: true,
+                    mtp: 1800,
+                    ot: "v",
+                    sf: "d",
+                    st: "l",
+                    su: true,
+                    ttfb_ms: 12.75,
+                    geo_country: "DE",
+                    client_asn: 64512,
+                    as_name: Some("PeerNet"),
+                }],
+            ),
+        ]
+    }
+
+    #[test]
+    fn cmcd_bundle_acc_supports_tree_fold() {
+        assert!(cmcd_summary::BundleAcc::supports_tree_fold());
+    }
+
+    #[test]
+    fn cmcd_tree_fold_matches_linear_and_commutes() {
+        let windows = sample_windows(true);
+        let linear = fold_linear(&windows);
+        assert!(linear.contains_key(&("dim_totals".into(), None, Some("cmcd_sid".into()))));
+        assert_eq!(
+            linear[&("asn".into(), None, Some("13335".into()))]["label"],
+            CellVal::Str("AlphaNet".into())
+        );
+
+        let left = fold_pair_packed(&windows[..2], false, 128);
+        let right = fold_pair_packed(&windows[2..], true, 128);
+        assert!(left.len() > 1 && right.len() > 1);
+
+        let mut forward = cmcd_summary::BundleAcc::fresh(Unit::Hour);
+        forward.absorb_packed(left.clone()).unwrap();
+        forward.prune_state();
+        forward.absorb_packed(right.clone()).unwrap();
+        forward.prune_state();
+        let forward_rows = decode_rows(&forward.finish(1_800_000_000, Unit::Hour).unwrap());
+        assert_rows_eq(&linear, &forward_rows);
+
+        let mut reversed = cmcd_summary::BundleAcc::fresh_after(Unit::Hour);
+        reversed.absorb_packed(right).unwrap();
+        reversed.prune_state();
+        reversed.absorb_packed(left).unwrap();
+        reversed.prune_state();
+        let reversed_rows = decode_rows(&reversed.finish(1_800_000_000, Unit::Hour).unwrap());
+        assert_rows_eq(&linear, &reversed_rows);
+    }
+
+    #[test]
+    fn cmcd_tree_fold_preserves_totals_and_dim_totals() {
+        let windows = sample_windows(false);
+        let linear = fold_linear(&windows);
+        assert!(!linear.contains_key(&("dim_totals".into(), None, Some("cmcd_sid".into()))));
+        assert!(linear.contains_key(&("dim_totals".into(), None, Some("bitrate_ladder".into()))));
+        assert!(linear.contains_key(&("dim_totals".into(), None, Some("stream_type_dist".into()))));
+
+        let left = fold_pair_packed(&windows[..2], false, 128);
+        let right = fold_pair_packed(&windows[2..], true, 128);
+
+        let mut forward = cmcd_summary::BundleAcc::fresh(Unit::Hour);
+        forward.absorb_packed(left.clone()).unwrap();
+        forward.absorb_packed(right.clone()).unwrap();
+        assert_rows_eq(
+            &linear,
+            &decode_rows(&forward.finish(1_800_000_000, Unit::Hour).unwrap()),
+        );
+
+        let mut reversed = cmcd_summary::BundleAcc::fresh(Unit::Hour);
+        reversed.absorb_packed(right).unwrap();
+        reversed.absorb_packed(left).unwrap();
+        assert_rows_eq(
+            &linear,
+            &decode_rows(&reversed.finish(1_800_000_000, Unit::Hour).unwrap()),
+        );
+
+        let total_sources = vec![
+            totals_parquet("content", false, 50),
+            totals_parquet("content", true, 120),
+            totals_parquet("session", false, 80),
+        ];
+        let totals_linear = fold_linear(&total_sources);
+        let t_left = fold_pair_packed(&total_sources[..1], false, 128);
+        let t_right = fold_pair_packed(&total_sources[1..], true, 128);
+        let mut t_merged = cmcd_summary::BundleAcc::fresh(Unit::Hour);
+        t_merged.absorb_packed(t_right).unwrap();
+        t_merged.absorb_packed(t_left).unwrap();
+        let totals_tree = decode_rows(&t_merged.finish(1_800_000_000, Unit::Hour).unwrap());
+        assert_rows_eq(&totals_linear, &totals_tree);
+        let content_totals = &totals_tree[&("totals".into(), None, Some("content".into()))];
+        assert_eq!(content_totals["truncated"], CellVal::Bool(true));
+        assert_eq!(content_totals["reqs"], CellVal::I64(120));
+    }
+
+    #[test]
+    fn cmcd_absorb_packed_rejects_bad_magic_and_truncated_parts() {
+        let mut acc = cmcd_summary::BundleAcc::fresh(Unit::Hour);
+        let bad_magic = pack_partial_owned(b"BADMGpayload".to_vec(), 128).unwrap();
+        let err = acc.absorb_packed(bad_magic).unwrap_err();
+        assert_eq!(err, "partial_unreadable:magic");
+        assert!(is_partial_unreadable(&err));
+
+        let windows = sample_windows(true);
+        let packed = fold_pair_packed(&windows[..2], false, 128);
+        assert!(packed.len() > 1);
+        let err = acc
+            .absorb_packed(packed[..packed.len() - 1].to_vec())
+            .unwrap_err();
+        assert_eq!(err, "partial_unreadable:part_count");
+        assert!(is_partial_unreadable(&err));
     }
 }

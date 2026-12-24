@@ -69,6 +69,11 @@ pub const MAX_DAY_COMPACT_BYTES: u64 = PART_BYTES as u64;
 pub const MAX_SOURCES: usize = 32;
 /// A window this recently written may belong to a plan that is later abandoned.
 pub const MIN_AGE_S: u64 = 15 * 60;
+/// Minimum age before `rum_hour` considers an uncovered window for compaction.
+/// `RumPublication::uncommitted()` guards active/abandoned plans of any age; this exceeds
+/// `3 * LEASE_S + WALL_STOP + UPLOAD_SKEW_S` (280 s) and `RumBatchContext` cache staleness
+/// (`WALL_STOP + UPLOAD_SKEW_S`, 70 s).
+const RUM_MIN_AGE_S: u64 = 5 * 60;
 pub const FILE_TRIGGER: usize = 8;
 /// Request compaction reads only committed catalog manifests, so windows cannot vanish under it.
 pub const REQUEST_MIN_AGE_S: u64 = 60;
@@ -2694,8 +2699,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                 let Some(at) = mtime(object) else {
                     continue;
                 };
-                if at.saturating_add(MIN_AGE_S) > self.now {
-                    self.note_rum_recheck(at.saturating_add(MIN_AGE_S));
+                if at.saturating_add(RUM_MIN_AGE_S) > self.now {
+                    self.note_rum_recheck(at.saturating_add(RUM_MIN_AGE_S));
                     continue;
                 }
                 if self.rum_uncommitted.is_none() {
@@ -5598,7 +5603,7 @@ mod tests {
         assert_eq!(rt.fresh_plan_gets.get(), 0);
         assert_eq!(rt.fresh_wm_gets.get(), 0);
 
-        // Young uncovered windows (< MIN_AGE_S): 0 fresh publication reads.
+        // Young uncovered windows (< RUM_MIN_AGE_S): 0 fresh publication reads.
         let rt = TestRt::new(now);
         rt.fos.borrow_mut().insert(w0.clone(), body.clone());
         rt.fos_mtimes
@@ -7055,7 +7060,9 @@ mod tests {
             let start = hour + i * 60;
             let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
             rt.fos.borrow_mut().insert(key.clone(), body.clone());
-            rt.fos_mtimes.borrow_mut().insert(key, now as i64 - 60);
+            rt.fos_mtimes
+                .borrow_mut()
+                .insert(key, now as i64 - RUM_MIN_AGE_S as i64 + 1);
         }
         let store = Store {
             runtime: &rt,
@@ -7082,7 +7089,7 @@ mod tests {
             let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
             rt.fos_mtimes
                 .borrow_mut()
-                .insert(key, now as i64 - MIN_AGE_S as i64 - 1);
+                .insert(key, now as i64 - RUM_MIN_AGE_S as i64);
         }
         rt.kv.borrow_mut().remove(state_key);
         let at_trigger = compact_pass(
