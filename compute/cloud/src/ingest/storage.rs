@@ -551,11 +551,11 @@ impl<R: Runtime> Store<'_, R> {
                 .map_err(|_| "cdn_key_unavailable".to_owned())?
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "cdn_key_missing".to_owned())?;
-            return match self.get_retrying(&cdn_key, key, limit, retry.as_ref()) {
+            match self.get_retrying(&cdn_key, key, limit, retry.as_ref()) {
                 Ok(body) => Ok(body),
                 Err(err) if err == "cdn_body_too_large" => Err("get_body_too_large".into()),
                 Err(err) => Err(err),
-            };
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         loop {
@@ -616,8 +616,7 @@ impl<R: Runtime> Store<'_, R> {
                 Err(err) => return requests.iter().map(|_| Err(err.clone())).collect(),
             };
             let timeout = request_timeout(ceiling, self.runtime.admin_elapsed(self.started));
-            return self
-                .runtime
+            self.runtime
                 .admin_cdn_get_many(&self.service.service_id, requests, &cdn_key, timeout)
                 .into_iter()
                 .map(|response| match response {
@@ -625,7 +624,7 @@ impl<R: Runtime> Store<'_, R> {
                     Err(err) if err == "cdn_body_too_large" => Err("get_body_too_large".into()),
                     Err(err) => Err(err),
                 })
-                .collect();
+                .collect()
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

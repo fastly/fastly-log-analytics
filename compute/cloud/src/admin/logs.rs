@@ -1863,9 +1863,12 @@ fn request_compact_stage<R: Runtime>(
         buffer,
         &mut outcome.worker_executions_metrics,
         &mut outcome.usage_rows,
-        (reserve, MAX_COMPACT_PASSES),
-        None,
-        turn,
+        PassTarget {
+            reserve,
+            limit: MAX_COMPACT_PASSES,
+            table: None,
+            turn,
+        },
     );
     if outcome.idle.request_compact {
         let now = runtime.now();
@@ -1999,6 +2002,13 @@ fn rum_compact_stage<R: Runtime>(
 }
 
 /// A compaction row's chain of worker passes and what they reported.
+struct PassTarget<'a> {
+    reserve: Duration,
+    limit: u32,
+    table: Option<&'a str>,
+    turn: &'a str,
+}
+
 struct PassChain {
     row: StageRow,
     span: VcpuSpan,
@@ -2138,10 +2148,14 @@ impl PassChain {
         buffer: &LogBuffer,
         worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
         usage_rows: &mut Vec<Value>,
-        (reserve, limit): (Duration, u32),
-        table: Option<&str>,
-        turn: &str,
+        target: PassTarget<'_>,
     ) -> bool {
+        let PassTarget {
+            reserve,
+            limit,
+            table,
+            turn,
+        } = target;
         let runtime = store.runtime;
         let maintenance = self.row.kind;
         let mut idle = false;
@@ -4646,9 +4660,12 @@ mod tests {
             &buffer,
             &mut metrics,
             &mut usage_rows,
-            (Duration::ZERO, 1),
-            None,
-            "turn1",
+            PassTarget {
+                reserve: Duration::ZERO,
+                limit: 1,
+                table: None,
+                turn: "turn1",
+            },
         );
         let row = chain.finish(&rt).unwrap();
         let details = row.details.unwrap();
@@ -6588,9 +6605,12 @@ mod tests {
                 &buffer,
                 &mut metrics,
                 &mut usage_rows,
-                (Duration::ZERO, 1),
-                None,
-                "turn1",
+                PassTarget {
+                    reserve: Duration::ZERO,
+                    limit: 1,
+                    table: None,
+                    turn: "turn1",
+                },
             );
             let mut rum_chain = PassChain::new(&rt, "rum_compact");
             rum_chain.run_rum_tables(

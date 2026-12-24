@@ -5566,7 +5566,7 @@ fn tree_fold_breaks_repeated_unreadable_node_loop_instead_of_rebuilding() {
     assert!(report
         .errors
         .iter()
-        .any(|e| e.starts_with("partial_unreadable:") && e.contains(&file_name(&broken))));
+        .any(|e| e.starts_with("partial_unreadable:") && e.contains(file_name(&broken))));
 
     // Rebuild once, then corrupt the same node key again to simulate a deterministic failure.
     hour.fold_level_0();
@@ -5582,7 +5582,7 @@ fn tree_fold_breaks_repeated_unreadable_node_loop_instead_of_rebuilding() {
         .err()
         .expect("second consecutive unreadable failure must stop looping");
     assert!(
-        err.starts_with("partial_unreadable_loop:") && err.contains(&file_name(&broken)),
+        err.starts_with("partial_unreadable_loop:") && err.contains(file_name(&broken)),
         "{err}"
     );
     assert_eq!(failed_partials.get(&broken).copied(), Some(2));

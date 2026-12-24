@@ -1556,16 +1556,16 @@ mod tests {
     }
 
     fn make_hist(seed: i64, buckets: i16) -> Hist {
-        let mut h = Hist::default();
-        h.min = 120 + seed;
-        h.max = 250_000 + seed * 10;
-        h.under = (seed % 3) as u64;
-        h.over = (seed % 2) as u64;
         let start = 20 + (seed % 100) as i16;
-        h.buckets = (0..buckets)
-            .map(|i| Bucket::new(start + i * 3, (seed as u64 % 50) + i as u64 + 1))
-            .collect();
-        h
+        Hist {
+            min: 120 + seed,
+            max: 250_000 + seed * 10,
+            under: (seed % 3) as u64,
+            over: (seed % 2) as u64,
+            buckets: (0..buckets)
+                .map(|i| Bucket::new(start + i * 3, (seed as u64 % 50) + i as u64 + 1))
+                .collect(),
+        }
     }
 
     fn make_synthetic_acc(session_rows: usize, asn_count: usize, ts_per_asn: usize) -> Acc {
@@ -1952,8 +1952,8 @@ mod tests {
         };
         if dense {
             let mut segments = vec![Vec::new(); EDGE_SEGMENTS];
-            for seg in 0..EDGE_DENSE_THRESHOLD {
-                segments[seg].push([seg as u8, (seg >> 8) as u8, 1, 2, 0]);
+            for (seg, slot) in segments.iter_mut().enumerate().take(EDGE_DENSE_THRESHOLD) {
+                slot.push([seg as u8, (seg >> 8) as u8, 1, 2, 0]);
             }
             join.edges.count = EDGE_DENSE_THRESHOLD;
             join.edges.segments = EdgeSegments::Dense(segments);
@@ -2078,7 +2078,7 @@ mod tests {
             corrupt_tok
         );
 
-        let alloc = io::Error::new(io::ErrorKind::Other, "Allocation error : not enough memory");
+        let alloc = io::Error::other("Allocation error : not enough memory");
         let alloc_tok = zstd_error_token("zstd_read", &alloc);
         assert_eq!(
             alloc_tok,
@@ -2091,7 +2091,7 @@ mod tests {
         assert!(is_partial_unreadable(&alloc_tok));
         assert_eq!(crate::admin::safe_stage_error_code(&alloc_tok), alloc_tok);
 
-        let empty = io::Error::new(io::ErrorKind::Other, "   !!!___   ");
+        let empty = io::Error::other("   !!!___   ");
         assert_eq!(
             zstd_error_token("zstd_init", &empty),
             "partial_unreadable:zstd_init"
@@ -2101,7 +2101,7 @@ mod tests {
             "partial_unreadable:zstd_read"
         );
 
-        let messy = io::Error::new(io::ErrorKind::Other, "foo__BAR: baz!");
+        let messy = io::Error::other("foo__BAR: baz!");
         assert_eq!(
             zstd_error_token("zstd_read", &messy),
             "partial_unreadable:zstd_read_foo_bar_baz"

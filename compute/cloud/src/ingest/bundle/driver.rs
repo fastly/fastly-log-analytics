@@ -3409,14 +3409,14 @@ pub(super) fn run<R: Runtime, A: Fold>(
     }
     if !ctx.room(2) {
         // Out of calls right after publishing: save that and resume next execution.
-        if state_sha256(&state)? != orig_digest {
-            if !runtime.admin_cas(
+        if state_sha256(&state)? != orig_digest
+            && !runtime.admin_cas(
                 state_key,
                 record_gen.as_deref(),
                 &serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?,
-            )? {
-                ctx.report.cas_conflicts = ctx.report.cas_conflicts.saturating_add(1);
-            }
+            )?
+        {
+            ctx.report.cas_conflicts = ctx.report.cas_conflicts.saturating_add(1);
         }
         ctx.report.more_pending = true;
         ctx.report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());

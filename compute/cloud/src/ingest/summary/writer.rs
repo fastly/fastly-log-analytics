@@ -471,20 +471,11 @@ fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Seri
 /// `(sample_key, timestamp, batch, row)` of a `sample` row.
 type SampleAt = (i64, i64, usize, usize);
 
+#[derive(Default)]
 struct FilteredValueBucket<'a> {
     by_bucket: FastMap<i64, FastMap<(Cow<'a, str>, &'static str), ValueAgg>>,
     overflow: bool,
     overflow_reqs: i64,
-}
-
-impl Default for FilteredValueBucket<'_> {
-    fn default() -> Self {
-        Self {
-            by_bucket: FastMap::default(),
-            overflow: false,
-            overflow_reqs: 0,
-        }
-    }
 }
 
 impl<'a> FilteredValueBucket<'a> {
@@ -492,7 +483,7 @@ impl<'a> FilteredValueBucket<'a> {
     fn add(
         &mut self,
         bucket: i64,
-        filter_val: &Cow<'a, str>,
+        filter_val: Cow<'a, str>,
         dim_val: &'static str,
         cap: usize,
         body: Option<f64>,
@@ -500,7 +491,7 @@ impl<'a> FilteredValueBucket<'a> {
         with_metrics: bool,
     ) {
         let map = self.by_bucket.entry(bucket).or_default();
-        let key = (filter_val.clone(), dim_val);
+        let key = (filter_val, dim_val);
         if let Some(entry) = map.get_mut(&key) {
             if with_metrics {
                 entry.add_body(body);
@@ -531,6 +522,8 @@ impl<'a> FilteredValueBucket<'a> {
         map.insert(key, entry);
     }
 }
+
+type FilteredRollupMaps<'a> = [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()];
 
 type FilteredValueMaps<'a> =
     [[FilteredValueBucket<'a>; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()];
@@ -612,11 +605,7 @@ fn write_v3<'a>(
     bucket: i64,
     out: &mut Out,
     filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
-) -> (
-    Vec<SampleAt>,
-    [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()],
-    FilteredValueMaps<'a>,
-) {
+) -> (Vec<SampleAt>, FilteredRollupMaps<'a>, FilteredValueMaps<'a>) {
     const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
     let mut dims: Vec<FastMap<DimKey, Dim>> = DIMS.iter().map(|_| FastMap::default()).collect();
     let dim_at = |name: &str| DIMS.iter().position(|d| *d == name).expect("a dim");
@@ -893,7 +882,7 @@ fn write_v3<'a>(
             let mut record_fv = |k: usize, val: &Cow<'a, str>| {
                 filtered_value[k][0].add(
                     day,
-                    val,
+                    val.clone(),
                     cache_cls,
                     fv_caps[k][0],
                     body_opt,
@@ -901,14 +890,46 @@ fn write_v3<'a>(
                     true,
                 );
                 if is_shield {
-                    filtered_value[k][1].add(day, val, cache_cls, fv_caps[k][1], None, None, false);
+                    filtered_value[k][1].add(
+                        day,
+                        val.clone(),
+                        cache_cls,
+                        fv_caps[k][1],
+                        None,
+                        None,
+                        false,
+                    );
                 }
-                filtered_value[k][2].add(step, val, proto_bkt, fv_caps[k][2], None, None, false);
+                filtered_value[k][2].add(
+                    step,
+                    val.clone(),
+                    proto_bkt,
+                    fv_caps[k][2],
+                    None,
+                    None,
+                    false,
+                );
                 if let Some(tls_s) = tls_state {
-                    filtered_value[k][3].add(day, val, tls_s, fv_caps[k][3], None, None, false);
+                    filtered_value[k][3].add(
+                        day,
+                        val.clone(),
+                        tls_s,
+                        fv_caps[k][3],
+                        None,
+                        None,
+                        false,
+                    );
                 }
                 if let Some(ip6_s) = ipv6_state {
-                    filtered_value[k][4].add(day, val, ip6_s, fv_caps[k][4], None, None, false);
+                    filtered_value[k][4].add(
+                        day,
+                        val.clone(),
+                        ip6_s,
+                        fv_caps[k][4],
+                        None,
+                        None,
+                        false,
+                    );
                 }
             };
             for (k, col) in filter_cols.iter().enumerate() {
