@@ -5399,3 +5399,193 @@ fn resume_skips_uploaded_outputs_and_repairs_only_missing_ones() {
     assert_eq!(rt.get_kv(&q("aa")), None);
     assert!(rt.cursor().active_txn.is_none());
 }
+
+#[test]
+fn log_flush_reserving_defers_on_stale_cursor_confirmation() {
+    struct StaleCursorRt<'a> {
+        inner: &'a Rt,
+        cursor_gets: Cell<u32>,
+        fail_on: u32,
+        err: &'static str,
+    }
+    impl<'a> StaleCursorRt<'a> {
+        fn new(inner: &'a Rt, fail_on: u32, err: &'static str) -> Self {
+            Self {
+                inner,
+                cursor_gets: Cell::new(0),
+                fail_on,
+                err,
+            }
+        }
+    }
+    impl SetupStores for StaleCursorRt<'_> {
+        fn config_present(&self, n: &str) -> Result<bool, String> {
+            self.inner.config_present(n)
+        }
+        fn secret_present(&self, n: &str) -> Result<bool, String> {
+            self.inner.secret_present(n)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for StaleCursorRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, l: bool) -> Result<Value, String> {
+            self.inner.checks(l)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key == "logs:cursor:svc1" {
+                let call = self.cursor_gets.get() + 1;
+                self.cursor_gets.set(call);
+                if call == self.fail_on {
+                    return Err(self.err.into());
+                }
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+            self.inner.admin_cas(k, g, v)
+        }
+        fn kv_list(&self, p: &str, c: Option<&str>, l: u32) -> Result<KvPage, String> {
+            self.inner.kv_list(p, c, l)
+        }
+        fn kv_delete(&self, k: &str) -> Result<(), String> {
+            self.inner.kv_delete(k)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn core_cache_lookup(&self, k: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(k)
+        }
+        fn core_cache_replace(
+            &self,
+            k: &str,
+            sk: &[&str],
+            ttl: Duration,
+            u: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_replace(k, sk, ttl, u)
+        }
+        fn core_cache_purge(&self, s: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(s)
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    // 1. Initial load_cursor read returns stale confirmation -> Deferred.
+    let rt = Rt::new();
+    rt.set_cursor(NOW_MIN - 4);
+    seed_api(&rt, NOW_MIN - 3, &["api-1"]);
+    let stale = StaleCursorRt::new(&rt, 1, STALE_CONFIRMATION_ERR);
+    let rep = log_flush_reserving(
+        &stale,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Deferred);
+    assert_eq!(stale.cursor_gets.get(), 1);
+
+    // Non-stale cursor errors still propagate as Err.
+    let other_err = StaleCursorRt::new(&rt, 1, "admin_state_lookup_failed");
+    assert_eq!(
+        log_flush_reserving(
+            &other_err,
+            SID,
+            Some(&target()),
+            &OperationalLogSettings::default(),
+            true,
+            Instant::now(),
+            0,
+        )
+        .unwrap_err(),
+        "admin_state_lookup_failed"
+    );
+
+    let prepare_resumable = || {
+        let rt = Rt::new();
+        rt.set_cursor(NOW_MIN - 4);
+        seed_api(&rt, NOW_MIN - 3, &["api-1"]);
+        rt.fail_put.set(true);
+        run_err(&rt);
+        let txn = rt.get_kv("logs:cursor:svc1").unwrap()["active_txn"].clone();
+        let outputs: Vec<String> = serde_json::from_value(txn["outputs"].clone()).unwrap();
+        assert_eq!(outputs.len(), 1);
+        for key in outputs {
+            rt.objects.borrow_mut().insert(key, vec![1, 2, 3]);
+        }
+        rt.fail_put.set(false);
+        rt.cache_ops.set(0);
+        rt
+    };
+
+    // 2. commit_cursor_update fallback cursor read (call 2) returns stale -> Deferred,
+    // leaving active_txn intact for the next tick.
+    let rt2 = prepare_resumable();
+    let stale2 = StaleCursorRt::new(&rt2, 2, STALE_CONFIRMATION_ERR);
+    let rep2 = log_flush_reserving(
+        &stale2,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep2.status, FlushStatus::Deferred);
+    assert_eq!(stale2.cursor_gets.get(), 3);
+    assert!(rt2.cursor().active_txn.is_some());
+
+    // 3. Post-resume reload load_cursor (call 3) returns stale -> Deferred,
+    // preserving the already-committed cursor state (active_txn cleared).
+    let rt3 = prepare_resumable();
+    let stale3 = StaleCursorRt::new(&rt3, 3, STALE_CONFIRMATION_ERR);
+    let rep3 = log_flush_reserving(
+        &stale3,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep3.status, FlushStatus::Deferred);
+    assert_eq!(stale3.cursor_gets.get(), 3);
+    assert!(rt3.cursor().active_txn.is_none());
+}

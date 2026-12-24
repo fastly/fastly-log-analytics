@@ -267,6 +267,7 @@ pub fn is_direct_rest_cas_key(key: &str) -> bool {
         || key == crate::ingest::bundle::STATE_KEY
         || key == crate::ingest::bundle::CMCD_STATE_KEY
         || key == crate::ingest::bundle::RUM_STATE_KEY
+        || key.starts_with("logs:cursor:")
 }
 
 pub fn use_direct_rest_cas(
@@ -2132,6 +2133,27 @@ mod tests {
             true,
             4,
             true,
+        ));
+    }
+
+    #[test]
+    fn logs_cursor_uses_direct_rest_cas_without_stale_pop_overwrite() {
+        let key = "logs:cursor:svc";
+        let val = serde_json::json!({"scan_min": 10, "_kv_written_ms": 1_000});
+        assert!(super::is_direct_rest_cas_key(key));
+        assert!(!super::is_direct_rest_cas_key("logs:other"));
+        assert!(super::use_direct_rest_cas(key, true, 1, true));
+        assert!(!super::use_direct_rest_cas(key, false, 1, true));
+        assert!(!super::use_direct_rest_cas(key, true, 0, true));
+        assert!(!super::use_direct_rest_cas(key, true, 1, false));
+        assert!(!super::allow_stale_pop_overwrite(
+            key,
+            Some(&val),
+            &val,
+            Some("100"),
+            1_000,
+            "100",
+            120_000,
         ));
     }
 }
