@@ -794,27 +794,30 @@ export function networkRollupEligible(path: string, params: NetworkQueryParams):
  * the row groups that hold them.
  */
 export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["dims", "series5", "quality", "transport", "sample", "dim_totals", "ins_source"],
+  groups: ["dims", "series5", "quality", "transport", "sample", "shield_routes", "dim_totals", "ins_source"],
   columns: [
     "label", "requests", "count", "status_5xx", "cache_hits", "miss_requests", CACHE_V2_COLUMN, "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum",
     "ploss_count", "cwnd_sum", "cwnd_count", "rttvar_sum", "rttvar_count", "retrans_count", "lat_sum", "lon_sum",
     "geo_count", "delivery_rate_sum", "delivery_rate_count", "throughput_sum", "throughput_count", "ttfb_sum",
-    "sample_key", "rtt_hist", "ttfb_hist",
+    "sample_key", "rtt_hist", "ttfb_hist", "overhead_hist",
   ],
   only: {
-    label: ["dims", "series5", "quality"],
+    label: ["dims", "series5"],
+    requests: ["dims", "series5", "quality", "transport", "shield_routes"],
     count: ["transport"],
-    status_5xx: ["dims", "series5", "transport"],
+    status_5xx: ["dims", "series5"],
     cache_hits: ["dims"],
     miss_requests: ["dims"],
     [CACHE_V2_COLUMN]: ["dims"],
     resp_bytes_sum: ["dims", "transport"],
-    ploss_sum: ["dims", "series5", "quality", "transport"],
-    ploss_count: ["dims", "series5", "quality", "transport"],
-    cwnd_sum: ["dims", "transport"],
-    cwnd_count: ["dims", "transport"],
-    rttvar_sum: ["dims", "quality", "transport"],
-    rttvar_count: ["dims", "quality", "transport"],
+    rtt_sum: ["dims", "series5", "quality", "sample"],
+    rtt_count: ["dims", "series5", "quality"],
+    ploss_sum: ["dims", "series5", "transport"],
+    ploss_count: ["dims", "series5", "transport"],
+    cwnd_sum: ["dims"],
+    cwnd_count: ["dims"],
+    rttvar_sum: ["dims", "quality"],
+    rttvar_count: ["dims", "quality"],
     retrans_count: ["dims", "transport"],
     lat_sum: ["series5"],
     lon_sum: ["series5"],
@@ -825,14 +828,16 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
     throughput_count: ["quality"],
     ttfb_sum: ["sample"],
     sample_key: ["sample"],
-    rtt_hist: ["dims", "series5", "quality", "transport"],
+    rtt_hist: ["dims", "series5", "transport"],
     ttfb_hist: ["dims"],
+    overhead_hist: ["shield_routes"],
   },
   fields: {
     dims: ["country", "asn", "metro", "city", "pop", "proto"],
     series5: ["overall", "asn", "city", "metro_city", "origin"],
     quality: ["overall", "region", "asn"],
     transport: ["overall", "proto", "connection"],
+    shield_routes: ["route", "!complete_v2"],
   },
   wholeBelowBytes: 512 * 1024,
 });
@@ -1010,12 +1015,8 @@ export async function networkFromRollup(
     path === "/api/network-health" &&
     params.sections?.length === 1 &&
     params.sections[0] === "shielding_analysis";
-  const effectiveSpec =
-    spec === undefined
-      ? shieldingPreflight
-        ? SHIELDING_PREFLIGHT_SUMMARY_SPEC
-        : NETWORK_SUMMARY_SPEC
-      : spec;
+  // Reuse NETWORK_SUMMARY_SPEC for standalone shielding so it hits the warm projection and decoded rollup from bundleQuery.
+  const effectiveSpec = spec === undefined ? NETWORK_SUMMARY_SPEC : spec;
   if (shieldingPreflight) {
     return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
   }

@@ -2,8 +2,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { ASSETS_SUMMARY_SPEC, assetsFromRollup, type AssetsRollupBody } from "./assets-rollup";
+import { Histogram } from "./dashboard/histogram";
 import type { ManifestFile } from "./dashboard/manifest";
-import { decodeRollup, mergeRollups, rollupGroup } from "./dashboard/rollup-query";
+import { CACHE_V2_COLUMN, decodeRollup, mergeRollups, rollupGroup } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { editSummaryRows, withAssetRecipe, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import {
@@ -145,15 +146,16 @@ const PAGES: Record<string, Page> = {
     spec: NETWORK_SUMMARY_SPEC,
     fixtures: ["network", "dashboard"],
     inert: {
-      cwnd_sum: ["transport"],
-      cwnd_count: ["transport"],
-      label: ["dims", "series5", "quality"],
+      cwnd_sum: ["dims"],
+      cwnd_count: ["dims"],
+      label: ["dims", "series5"],
     },
-    elsewhere: ["group ins_source", "column count"],
+    elsewhere: ["group ins_source", "group shield_routes", "column count", "column overhead_hist"],
     answers: [
       network("/api/network/bundle", { sections: [...HEALTH, "pop_health", "transport"] }),
       network("/api/network-health", { sections: [...HEALTH, "cities", "map_buckets"] }),
       network("/api/network-health", { sections: ["cities", "map_buckets"] }),
+      network("/api/network-health", { sections: ["shielding_analysis"] }),
       network("/api/network-quality", { region_country: "US" }),
       network("/api/network/bundle", { sections: ["pop_health"] }),
     ],
@@ -361,6 +363,144 @@ it("omits the sample group and ottfb_us column from performance summary projecti
   expect([...(NETWORK_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(
     ["asn", "city", "country", "metro", "pop", "proto"],
   );
+});
+
+it("scopes every NETWORK_SUMMARY_SPEC column to the groups that emit and read it", () => {
+  const nonBase = [...NETWORK_SUMMARY_SPEC.columns].filter((column) => !BASE.has(column)).sort();
+  expect([...NETWORK_SUMMARY_SPEC.only.keys()].sort()).toEqual(nonBase);
+  const onlyObj = Object.fromEntries(
+    [...NETWORK_SUMMARY_SPEC.only.entries()].map(([col, groups]) => [col, [...groups].sort()]),
+  );
+  expect(onlyObj).toEqual({
+    [CACHE_V2_COLUMN]: ["dims"],
+    cache_hits: ["dims"],
+    count: ["transport"],
+    cwnd_count: ["dims"],
+    cwnd_sum: ["dims"],
+    delivery_rate_count: ["transport"],
+    delivery_rate_sum: ["transport"],
+    geo_count: ["series5"],
+    label: ["dims", "series5"],
+    lat_sum: ["series5"],
+    lon_sum: ["series5"],
+    miss_requests: ["dims"],
+    overhead_hist: ["shield_routes"],
+    ploss_count: ["dims", "series5", "transport"],
+    ploss_sum: ["dims", "series5", "transport"],
+    requests: ["dims", "quality", "series5", "shield_routes", "transport"],
+    resp_bytes_sum: ["dims", "transport"],
+    retrans_count: ["dims", "transport"],
+    rtt_count: ["dims", "quality", "series5"],
+    rtt_hist: ["dims", "series5", "transport"],
+    rtt_sum: ["dims", "quality", "sample", "series5"],
+    rttvar_count: ["dims", "quality"],
+    rttvar_sum: ["dims", "quality"],
+    sample_key: ["sample"],
+    status_5xx: ["dims", "series5"],
+    throughput_count: ["quality"],
+    throughput_sum: ["quality"],
+    ttfb_hist: ["dims"],
+    ttfb_sum: ["sample"],
+  });
+  expect([...(NETWORK_SUMMARY_SPEC.fields?.get("shield_routes") ?? [])].sort()).toEqual(["!complete_v2", "route"]);
+});
+
+it("reuses NETWORK_SUMMARY_SPEC projection for standalone shielding without a second range read", async () => {
+  const hour = FIXTURES.network.files("hour").find((f) => f.key.includes("-c4-"))!;
+  const hourStart = Date.parse(hour.start);
+  const hourEnd = Date.parse(hour.end);
+  const overhead = new Histogram();
+  overhead.add(20_000, 5);
+  const overheadBytes = overhead.toBytes()!;
+  const rtt = new Histogram();
+  rtt.add(10_000, 5);
+  const rttBytes = rtt.toBytes()!;
+  const t = new Date(hourStart);
+  const rows = [
+    ["dim_totals", "country", "dims", 5, false, null, null],
+    ["dim_totals", "asn", "dims", 5, false, null, null],
+    ["dim_totals", "overall", "series5", 5, false, null, null],
+    ["dim_totals", "asn", "series5", 5, false, null, null],
+    ["dim_totals", "origin", "series5", 10, false, null, null],
+    ["dim_totals", "route", "shield_routes", 5, false, null, null],
+    ["dim_totals", "!complete_v2", "shield_routes", 5, false, null, null],
+    ["dims", "country", "US", 5, null, rttBytes, null],
+    ["dims", "asn", "64500", 5, null, rttBytes, null],
+    ["series5", "overall", "", 5, null, rttBytes, null],
+    ["series5", "asn", "64500", 5, null, rttBytes, null],
+    ["series5", "origin", "true", 5, null, null, null],
+    ["series5", "origin", "false", 5, null, null, null],
+    ["shield_routes", "route", JSON.stringify(["EWR", "IAD"]), 5, null, null, overheadBytes],
+  ] as const;
+  const buf = parquetWriteBuffer({
+    kvMetadata: [{ key: "flp_summary", value: "3" }],
+    columnData: [
+      { name: "bundle", type: "STRING", data: rows.map((r) => r[0]) },
+      { name: "bucket", type: "TIMESTAMP", data: rows.map(() => t) },
+      { name: "field", type: "STRING", data: rows.map((r) => r[1]) },
+      { name: "value", type: "STRING", data: rows.map((r) => r[2]) },
+      { name: "requests", type: "INT64", data: rows.map((r) => BigInt(r[3])) },
+      { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r[4]) },
+      { name: "rtt_hist", type: "BYTE_ARRAY", data: rows.map((r) => r[5]) },
+      { name: "overhead_hist", type: "BYTE_ARRAY", data: rows.map((r) => r[6]) },
+    ],
+  });
+  const bytes = await withSummaryLayout(buf);
+  const file: ManifestFile = { ...hour, size: bytes.byteLength };
+  const buffers = { ...FIXTURES.network.buffers, [file.key]: bytes };
+  const rawFiles = FIXTURES.network.files("raw").filter((f) => Date.parse(f.start) >= hourStart && Date.parse(f.end) <= hourEnd);
+  const makeSource = (cacheScope: string) => Object.assign(
+    projectingSource(fixtureSource([fixturePage(rawFiles)], buffers, { json: [], files: [] }, [fixturePage([file])]), buffers),
+    { cacheScope },
+  );
+  const shieldingParams = {
+    start_time: file.start,
+    end_time: file.end,
+    sections: ["shielding_analysis"],
+    active_log_field_ids: ["edge", "rid", "prid", "pop", "ottfb"],
+  };
+
+  const whole = await networkFromRollup("/api/network-health", shieldingParams, makeSource("shield-whole"), undefined, null) as {
+    shielding_analysis: { has_data: boolean; rows: { edge_pop: string; shield_pop: string; requests: number; p50_ms: number }[] };
+  };
+  expect(whole.shielding_analysis.has_data).toBe(true);
+  expect(whole.shielding_analysis.rows).toMatchObject([{ edge_pop: "EWR", shield_pop: "IAD", requests: 5 }]);
+  expect(whole.shielding_analysis.rows[0].p50_ms).toBeGreaterThan(0);
+
+  const shared = makeSource("shield-shared");
+  const bundle = await networkFromRollup(
+    "/api/network/bundle",
+    { start_time: file.start, end_time: file.end, bucket_seconds: 300, sections: ["summary", "leaderboard", "buckets"] },
+    shared,
+  );
+  expect(bundle).not.toBeNull();
+  const rangesAfterBundle = shared.ranges.length;
+  const filesAfterBundle = shared.log.files.length;
+  expect(rangesAfterBundle).toBeGreaterThan(0);
+  const projected = await networkFromRollup("/api/network-health", shieldingParams, shared);
+  expect(projected).toEqual(whole);
+  expect(shared.ranges.length).toBe(rangesAfterBundle);
+  expect(shared.log.files.length).toBe(filesAfterBundle);
+
+  for (const drop of ["group:shield_routes", "column:overhead_hist"] as const) {
+    const reduced = defineSummarySpec({
+      groups: [...NETWORK_SUMMARY_SPEC.groups].filter((g) => !(drop === "group:shield_routes" && g === "shield_routes")),
+      columns: [...NETWORK_SUMMARY_SPEC.columns].filter((c) => !(drop === "column:overhead_hist" && c === "overhead_hist")),
+      only: Object.fromEntries(
+        [...NETWORK_SUMMARY_SPEC.only]
+          .filter(([c]) => !(drop === "column:overhead_hist" && c === "overhead_hist"))
+          .map(([c, g]) => [c, [...g]]),
+      ),
+      fields: Object.fromEntries([...NETWORK_SUMMARY_SPEC.fields!].map(([g, f]) => [g, [...f]])),
+    });
+    const src = makeSource(`shield-drop-${drop}`);
+    if (drop === "group:shield_routes") {
+      expect(await networkFromRollup("/api/network-health", shieldingParams, src, undefined, reduced)).toBeNull();
+    } else {
+      const got = await networkFromRollup("/api/network-health", shieldingParams, src, undefined, reduced) as typeof whole;
+      expect(got.shielding_analysis.rows[0].p50_ms).toBeNull();
+    }
+  }
 });
 
 it("projects source coverage from its layout row group", async () => {
