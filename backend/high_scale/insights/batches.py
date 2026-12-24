@@ -127,6 +127,7 @@ def _base_cte(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    cte_name: str = "base",
 ) -> tuple[str, QuerySource]:
     fact_scope = " AND ".join(visible_fact_clauses("request"))
     scope = f"{fact_scope} AND ({filter_clause})" if filter_clause else fact_scope
@@ -197,7 +198,7 @@ def _base_cte(
         f"FROM request_facts PREWHERE {fact_scope} AND event_timestamp >= {lower} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}{prewhere_extra}{raw_where}"
     )
-    return f"/* insight:batch_{name} */ WITH base AS ({raw})", "fact"
+    return f"/* insight:batch_{name} */ WITH {cte_name} AS ({raw})", "fact"
 
 
 def _window_from(
@@ -961,13 +962,13 @@ def _build_latency_dim(
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     proj: list[tuple[str, str]] = [("elapsed", COLUMNS["elapsed"])]
-    sets: list[str] = []
+    dims: list[str] = []
     if "pop_latency_regression" in active:
         proj.append(("pop", COLUMNS["pop"]))
-        sets.append("(pop)")
+        dims.append("pop")
     if "region_latency" in active:
         proj.extend([("server_region", COLUMNS["server_region"]), ("ottfb", COLUMNS["ottfb"])])
-        sets.append("(server_region)")
+        dims.append("reg")
     if "city_latency_regressions" in active:
         city_col = COLUMNS["city"]
         city_win_from = _window_from(
@@ -986,7 +987,7 @@ def _build_latency_dim(
                 ("country_raw", COLUMNS["country"]),
             ]
         )
-        sets.append("(city, region, country)")
+        dims.append("city")
     cte, source = _base_cte(
         "latency_dim",
         proj,
@@ -999,41 +1000,85 @@ def _build_latency_dim(
         window_start=window_start,
         window_end=window_end,
     )
-    g_pop = "grouping(pop)" if "pop_latency_regression" in active else "toUInt8(1)"
-    g_reg = "grouping(server_region)" if "region_latency" in active else "toUInt8(1)"
-    g_city = "grouping(city)" if "city_latency_regressions" in active else "toUInt8(1)"
-    ottfb_sel = (
-        f"if(countIf(is_w AND ottfb IS NOT NULL){w_scale} >= 20, round(quantileTDigestIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL) / 1000.0, 0), NULL) AS ottfb_p95"
-        if "region_latency" in active
-        else "CAST(NULL AS Nullable(Float64)) AS ottfb_p95"
+    use_array_join = len(dims) > 1
+    has_city = "city" in dims
+    g_pop = (
+        ("if(dim = 0, toUInt8(0), toUInt8(1))" if use_array_join else "toUInt8(0)") if "pop" in dims else "toUInt8(1)"
     )
+    g_reg = (
+        ("if(dim = 1, toUInt8(0), toUInt8(1))" if use_array_join else "toUInt8(0)") if "reg" in dims else "toUInt8(1)"
+    )
+    g_city = ("if(dim = 2, toUInt8(0), toUInt8(1))" if use_array_join else "toUInt8(0)") if has_city else "toUInt8(1)"
+    if "reg" in dims:
+        ottfb_cond = "dim = 1 AND is_w AND ottfb IS NOT NULL" if use_array_join else "is_w AND ottfb IS NOT NULL"
+        ottfb_expr = (
+            f"if(countIf(is_w AND ottfb IS NOT NULL){w_scale} >= 20, "
+            f"round(quantileTDigestIf(0.95)(ottfb, {ottfb_cond}) / 1000.0, 0), NULL)"
+        )
+        ottfb_sel = f"if(dim = 1, {ottfb_expr}, NULL) AS ottfb_p95" if use_array_join else f"{ottfb_expr} AS ottfb_p95"
+    else:
+        ottfb_sel = "CAST(NULL AS Nullable(Float64)) AS ottfb_p95"
     having: list[str] = []
-    if "pop_latency_regression" in active:
+    if "pop" in dims:
         having.append(
             "(g_pop = 0 AND pop != '' AND w_total >= 20 AND b_total >= 50 AND w_p95 >= b_p95 * 1.5 AND w_p95 - b_p95 >= 100)"
         )
-    if "region_latency" in active:
+    if "reg" in dims:
         having.append(
             "(g_reg = 0 AND server_region != '' AND w_total >= 20 AND b_total >= 50 AND w_p95 >= b_p95 * 1.5 AND w_p95 - b_p95 >= 100)"
         )
-    if "city_latency_regressions" in active:
+    if has_city:
         having.append(
             "(g_city = 0 AND city != '' AND w_total >= 10 AND b_total >= 50 AND w_p95 >= b_p95 * 3.0 AND w_p95 - b_p95 >= 500)"
         )
 
-    pop_col = "pop" if "pop_latency_regression" in active else "'' AS pop"
-    reg_col = "server_region" if "region_latency" in active else "'' AS server_region"
-    city_cols = (
-        "city, if(city != '', region_raw, '') AS region, if(city != '', country_raw, '') AS country"
-        if "city_latency_regressions" in active
-        else "'' AS city, '' AS region, '' AS country"
-    )
+    if use_array_join:
+        tuples: list[str] = []
+        if "pop" in dims:
+            tuples.append("(toUInt8(0), pop, '', '')" if has_city else "(toUInt8(0), pop)")
+        if "reg" in dims:
+            tuples.append("(toUInt8(1), server_region, '', '')" if has_city else "(toUInt8(1), server_region)")
+        if has_city:
+            tuples.append("(toUInt8(2), city, region_raw, country_raw)")
+        exp_cols = ["k.1 AS dim", "k.2 AS key"]
+        if has_city:
+            exp_cols.extend(["k.3 AS r_raw", "k.4 AS c_raw"])
+        exp_cols.append("elapsed")
+        if "reg" in dims:
+            exp_cols.append("ottfb")
+        exp_cols.extend(["is_b", "is_w"])
+        cte = (
+            f"{cte}, expanded AS (SELECT {', '.join(exp_cols)} FROM base "
+            f"ARRAY JOIN arrayFilter(x -> x.2 != '', [{', '.join(tuples)}]) AS k)"
+        )
+        pop_col = "if(dim = 0, key, '') AS pop" if "pop" in dims else "'' AS pop"
+        reg_col = "if(dim = 1, key, '') AS server_region" if "reg" in dims else "'' AS server_region"
+        city_cols = (
+            "if(dim = 2, key, '') AS city, if(dim = 2, r_raw, '') AS region, if(dim = 2, c_raw, '') AS country"
+            if has_city
+            else "'' AS city, '' AS region, '' AS country"
+        )
+        from_clause = f"FROM expanded GROUP BY {'dim, key, r_raw, c_raw' if has_city else 'dim, key'}"
+    else:
+        pop_col = "pop" if "pop" in dims else "'' AS pop"
+        reg_col = "server_region" if "reg" in dims else "'' AS server_region"
+        city_cols = (
+            "city, region_raw AS region, country_raw AS country"
+            if has_city
+            else "'' AS city, '' AS region, '' AS country"
+        )
+        if dims == ["pop"]:
+            from_clause = "FROM base WHERE pop != '' GROUP BY pop"
+        elif dims == ["reg"]:
+            from_clause = "FROM base WHERE server_region != '' GROUP BY server_region"
+        else:
+            from_clause = "FROM base WHERE city != '' GROUP BY city, region, country"
     sql = (
         f"{cte} SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
         f"{pop_col}, {reg_col}, {city_cols}, "
         f"{_P95}(elapsed, is_w) / 1000.0 AS w_p95, {_P95}(elapsed, is_b) / 1000.0 AS b_p95, "
         f"countIf(is_w){w_scale} AS w_total, countIf(is_b){b_scale} AS b_total, {ottfb_sel} "
-        f"FROM base GROUP BY GROUPING SETS ({', '.join(sets)}) HAVING {' OR '.join(having)}"
+        f"{from_clause} HAVING {' OR '.join(having)}"
     )
     return sql, source
 
@@ -2242,137 +2287,289 @@ def _build_network_asn(
     asn_metro_filters: list[str] = []
     asn_cands = candidates.get("asn") if candidates is not None else None
     metro_cands = candidates.get("metro") if candidates is not None else None
-    if has_asn:
-        if isinstance(asn_cands, list) and asn_cands:
-            asn_in = _candidate_in_clause("custom_fields['asn']", asn_cands, "cand_asn", candidate_params)
-            if not detailed_cands:
-                prewhere_preds.append(f"({asn_in})")
-            proj.append(
-                (
-                    "asn_str",
-                    f"if({asn_in}, custom_fields['asn'], '')" if has_metro else "custom_fields['asn']",
-                )
-            )
-        else:
-            asn_win_from = _window_from(
-                filter_clause=filter_clause,
-                row_filter="custom_fields['asn'] != ''",
-                sample_stride=w_stride,
-                window_start=window_start,
-                window_end=window_end,
-            )
-            win_asns = (
-                f"SELECT custom_fields['asn'] {asn_win_from} GROUP BY custom_fields['asn'] HAVING {win_count} >= 20"
-            )
-            proj.append(
-                (
-                    "asn_str",
-                    f"if(custom_fields['asn'] != '' AND custom_fields['asn'] IN ({win_asns}), custom_fields['asn'], '')",
-                )
-            )
-            if not detailed_cands:
-                asn_metro_filters.append("custom_fields['asn'] != ''")
-    if has_metro:
-        metro_col = COLUMNS["metro"]
-        if isinstance(metro_cands, list) and metro_cands:
-            metro_in = _candidate_in_clause(metro_col, metro_cands, "cand_metro", candidate_params)
-            if not detailed_cands:
-                prewhere_preds.append(f"({metro_in})")
-            proj.append(
-                (
-                    "metro",
-                    f"if({metro_in}, {metro_col}, '')" if has_asn else metro_col,
-                )
-            )
-        else:
-            metro_win_from = _window_from(
-                filter_clause=filter_clause,
-                row_filter=f"{metro_col} != ''",
-                sample_stride=w_stride,
-                window_start=window_start,
-                window_end=window_end,
-            )
-            win_metros = f"SELECT {metro_col} {metro_win_from} GROUP BY {metro_col} HAVING {win_count} >= 20"
-            proj.append(
-                (
-                    "metro",
-                    f"if({metro_col} != '' AND {metro_col} IN ({win_metros}), {metro_col}, '')",
-                )
-            )
-            if not detailed_cands:
-                asn_metro_filters.append("custom_fields['metro'] != ''")
-
     nah_cands = candidates.get("nah_asn") if detailed_cands and candidates is not None else None
     amp_asn_cands = candidates.get("amp_asn") if detailed_cands and candidates is not None else None
     amp_metro_cands = candidates.get("amp_metro") if detailed_cands and candidates is not None else None
     mdd_metro_cands = candidates.get("mdd_metro") if detailed_cands and candidates is not None else None
+    bounded_nah_asn = isinstance(nah_cands, list) and bool(nah_cands)
+    bounded_amp_asn = isinstance(amp_asn_cands, list) and bool(amp_asn_cands)
+    bounded_amp_metro = isinstance(amp_metro_cands, list) and bool(amp_metro_cands)
+    bounded_mdd_metro = isinstance(mdd_metro_cands, list) and bool(mdd_metro_cands)
+    use_flag_asn = (
+        detailed_cands
+        and has_asn
+        and ("network_asn_health" not in effective_active or bounded_nah_asn)
+        and ("asn_metro_performance" not in effective_active or bounded_amp_asn)
+    )
+    use_flag_metro = (
+        detailed_cands
+        and has_metro
+        and ("asn_metro_performance" not in effective_active or bounded_amp_metro)
+        and ("metro_delivery_degradation" not in effective_active or bounded_mdd_metro)
+    )
+    use_inner_raw = detailed_cands and len(effective_active) >= 2
+    metro_col = COLUMNS["metro"]
 
-    if "network_asn_health" in effective_active:
-        nah_in_sql = (
-            _candidate_in_clause("custom_fields['asn']", nah_cands, "cand_nah_asn", candidate_params)
-            if (detailed_cands and isinstance(nah_cands, list) and nah_cands)
-            else "custom_fields['asn'] != ''"
+    def _win_asns_sql() -> str:
+        asn_win_from = _window_from(
+            filter_clause=filter_clause,
+            row_filter="custom_fields['asn'] != ''",
+            sample_stride=w_stride,
+            window_start=window_start,
+            window_end=window_end,
         )
-        proj.extend(
-            [
-                ("ploss", f"if(({nah_in_sql}) AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"),
-                ("rtt_var", f"if(({nah_in_sql}) AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"),
-                ("retrans", f"if(({nah_in_sql}) AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"),
-            ]
+        return f"SELECT custom_fields['asn'] {asn_win_from} GROUP BY custom_fields['asn'] HAVING {win_count} >= 20"
+
+    def _win_metros_sql() -> str:
+        metro_win_from = _window_from(
+            filter_clause=filter_clause,
+            row_filter=f"{metro_col} != ''",
+            sample_stride=w_stride,
+            window_start=window_start,
+            window_end=window_end,
         )
-        sets.append("(asn_str)")
-        if detailed_cands:
+        return f"SELECT {metro_col} {metro_win_from} GROUP BY {metro_col} HAVING {win_count} >= 20"
+
+    if use_inner_raw:
+        raw_proj: list[tuple[str, str]] = []
+        base_proj: list[tuple[str, str]] = []
+        if has_asn:
+            raw_proj.append(("_asn", "custom_fields['asn']"))
+            if use_flag_asn:
+                asn_flags = [
+                    flag
+                    for det, flag in (("network_asn_health", "is_nah"), ("asn_metro_performance", "is_amp"))
+                    if det in effective_active
+                ]
+                base_proj.append(("asn_str", f"if({' OR '.join(asn_flags)}, _asn, '')" if has_metro else "_asn"))
+            else:
+                base_proj.append(("asn_str", f"if(_asn != '' AND _asn IN ({_win_asns_sql()}), _asn, '')"))
+        if has_metro:
+            raw_proj.append(("_metro", metro_col))
+            if use_flag_metro:
+                metro_flags = [
+                    flag
+                    for det, flag in (("asn_metro_performance", "is_amp"), ("metro_delivery_degradation", "is_mdd"))
+                    if det in effective_active
+                ]
+                base_proj.append(("metro", f"if({' OR '.join(metro_flags)}, _metro, '')" if has_asn else "_metro"))
+            else:
+                base_proj.append(("metro", f"if(_metro != '' AND _metro IN ({_win_metros_sql()}), _metro, '')"))
+        if "network_asn_health" in effective_active:
+            nah_in_sql = (
+                _candidate_in_clause("custom_fields['asn']", nah_cands, "cand_nah_asn", candidate_params)
+                if nah_cands
+                else "custom_fields['asn'] != ''"
+            )
+            raw_proj.extend(
+                [
+                    ("is_nah", f"({nah_in_sql})"),
+                    ("_ploss", "custom_fields['ploss']"),
+                    ("_rtt_var", "custom_fields['rtt_var']"),
+                    ("_retrans", "custom_fields['retrans']"),
+                ]
+            )
+            base_proj.extend(
+                [
+                    ("ploss", "if(is_nah AND _ploss != '', toFloat64OrNull(_ploss), NULL)"),
+                    ("rtt_var", "if(is_nah AND _rtt_var != '', toFloat64OrNull(_rtt_var), NULL)"),
+                    ("retrans", "if(is_nah AND _retrans != '', toFloat64OrNull(_retrans), NULL)"),
+                ]
+            )
+            sets.append("(asn_str)")
             prewhere_preds.append(f"({nah_in_sql})")
-    if "asn_metro_performance" in effective_active:
-        amp_parts = [f"{COLUMNS['country']} = 'US'", "custom_fields['tcp_rtt'] != ''"]
-        if detailed_cands:
-            metro_col = COLUMNS["metro"]
-            if isinstance(amp_asn_cands, list) and amp_asn_cands:
-                amp_parts.append(
-                    _candidate_in_clause("custom_fields['asn']", amp_asn_cands, "cand_amp_asn", candidate_params)
+        if "asn_metro_performance" in effective_active:
+            amp_parts = [f"{COLUMNS['country']} = 'US'", "custom_fields['tcp_rtt'] != ''"]
+            amp_parts.append(
+                _candidate_in_clause("custom_fields['asn']", amp_asn_cands, "cand_amp_asn", candidate_params)
+                if amp_asn_cands
+                else "custom_fields['asn'] != ''"
+            )
+            amp_parts.append(
+                _candidate_in_clause(metro_col, amp_metro_cands, "cand_amp_metro", candidate_params)
+                if amp_metro_cands
+                else f"{metro_col} != ''"
+            )
+            amp_in_sql = " AND ".join(amp_parts)
+            raw_proj.extend(
+                [
+                    ("is_amp", f"({amp_in_sql})"),
+                    ("_tcp_rtt", "custom_fields['tcp_rtt']"),
+                    ("country", COLUMNS["country"]),
+                ]
+            )
+            base_proj.extend(
+                [
+                    ("tcp_rtt", "if(is_amp, toFloat64OrNull(_tcp_rtt), NULL)"),
+                    ("country", "country"),
+                ]
+            )
+            sets.append("(asn_str, metro)")
+            prewhere_preds.append(f"({amp_in_sql})")
+        if "metro_delivery_degradation" in effective_active:
+            mdd_metro_sql = (
+                _candidate_in_clause(metro_col, mdd_metro_cands, "cand_mdd_metro", candidate_params)
+                if mdd_metro_cands
+                else f"{metro_col} != ''"
+            )
+            mdd_in_sql = f"custom_fields['delivery_rate'] != '' AND {mdd_metro_sql}"
+            raw_proj.extend(
+                [
+                    ("is_mdd", f"({mdd_in_sql})"),
+                    ("_delivery_rate", "custom_fields['delivery_rate']"),
+                ]
+            )
+            base_proj.append(("delivery_rate", "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL)"))
+            sets.append("(metro)")
+            prewhere_preds.append(f"({mdd_in_sql})")
+        base_proj.extend([("is_b", "is_b"), ("is_w", "is_w")])
+        raw_cte, source = _base_cte(
+            "network_asn",
+            raw_proj,
+            row_filter="",
+            prewhere_clause=" OR ".join(prewhere_preds),
+            filter_clause=filter_clause,
+            baseline_sample_stride=b_stride,
+            window_sample_stride=w_stride,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_end,
+            cte_name="raw",
+        )
+        base_select = ", ".join(alias if expr == alias else f"{expr} AS {alias}" for alias, expr in base_proj)
+        cte = f"{raw_cte}, base AS (SELECT {base_select} FROM raw)"
+    else:
+        if has_asn:
+            if use_flag_asn:
+                proj.append(("asn_str", "custom_fields['asn']"))
+            elif not detailed_cands and isinstance(asn_cands, list) and asn_cands:
+                asn_in = _candidate_in_clause("custom_fields['asn']", asn_cands, "cand_asn", candidate_params)
+                prewhere_preds.append(f"({asn_in})")
+                proj.append(
+                    (
+                        "asn_str",
+                        f"if({asn_in}, custom_fields['asn'], '')" if has_metro else "custom_fields['asn']",
+                    )
                 )
             else:
-                amp_parts.append("custom_fields['asn'] != ''")
-            if isinstance(amp_metro_cands, list) and amp_metro_cands:
-                amp_parts.append(_candidate_in_clause(metro_col, amp_metro_cands, "cand_amp_metro", candidate_params))
+                proj.append(
+                    (
+                        "asn_str",
+                        f"if(custom_fields['asn'] != '' AND custom_fields['asn'] IN ({_win_asns_sql()}), custom_fields['asn'], '')",
+                    )
+                )
+                if not detailed_cands:
+                    asn_metro_filters.append("custom_fields['asn'] != ''")
+        if has_metro:
+            if use_flag_metro:
+                proj.append(("metro", metro_col))
+            elif not detailed_cands and isinstance(metro_cands, list) and metro_cands:
+                metro_in = _candidate_in_clause(metro_col, metro_cands, "cand_metro", candidate_params)
+                prewhere_preds.append(f"({metro_in})")
+                proj.append(
+                    (
+                        "metro",
+                        f"if({metro_in}, {metro_col}, '')" if has_asn else metro_col,
+                    )
+                )
             else:
-                amp_parts.append(f"{metro_col} != ''")
-        amp_in_sql = " AND ".join(amp_parts)
-        proj.extend(
-            [
-                ("tcp_rtt", f"if({amp_in_sql}, {COLUMNS['tcp_rtt']}, NULL)"),
-                ("country", COLUMNS["country"]),
-            ]
-        )
-        sets.append("(asn_str, metro)")
-        if detailed_cands:
-            prewhere_preds.append(f"({amp_in_sql})")
-    if "metro_delivery_degradation" in effective_active:
-        mdd_metro_sql = (
-            _candidate_in_clause(COLUMNS["metro"], mdd_metro_cands, "cand_mdd_metro", candidate_params)
-            if (detailed_cands and isinstance(mdd_metro_cands, list) and mdd_metro_cands)
-            else f"{COLUMNS['metro']} != ''"
-        )
-        mdd_in_sql = f"custom_fields['delivery_rate'] != '' AND {mdd_metro_sql}"
-        proj.append(("delivery_rate", f"if({mdd_in_sql}, {COLUMNS['delivery_rate']}, NULL)"))
-        sets.append("(metro)")
-        if detailed_cands:
-            prewhere_preds.append(f"({mdd_in_sql})")
+                proj.append(
+                    (
+                        "metro",
+                        f"if({metro_col} != '' AND {metro_col} IN ({_win_metros_sql()}), {metro_col}, '')",
+                    )
+                )
+                if not detailed_cands:
+                    asn_metro_filters.append("custom_fields['metro'] != ''")
 
-    prewhere_clause = " OR ".join([*prewhere_preds, *asn_metro_filters])
-    row_filter = ""
-    cte, source = _base_cte(
-        "network_asn",
-        proj,
-        row_filter=row_filter,
-        prewhere_clause=prewhere_clause,
-        filter_clause=filter_clause,
-        baseline_sample_stride=b_stride,
-        window_sample_stride=w_stride,
-        baseline_start=baseline_start,
-        window_start=window_start,
-        window_end=window_end,
-    )
+        if "network_asn_health" in effective_active:
+            nah_in_sql = (
+                _candidate_in_clause("custom_fields['asn']", nah_cands, "cand_nah_asn", candidate_params)
+                if (detailed_cands and nah_cands)
+                else "custom_fields['asn'] != ''"
+            )
+            if detailed_cands:
+                proj.extend(
+                    [
+                        ("ploss", f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"),
+                        ("rtt_var", f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"),
+                        ("retrans", f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"),
+                    ]
+                )
+                prewhere_preds.append(f"({nah_in_sql})")
+            else:
+                proj.extend(
+                    [
+                        ("ploss", f"if(({nah_in_sql}) AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"),
+                        (
+                            "rtt_var",
+                            f"if(({nah_in_sql}) AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)",
+                        ),
+                        (
+                            "retrans",
+                            f"if(({nah_in_sql}) AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)",
+                        ),
+                    ]
+                )
+            sets.append("(asn_str)")
+        if "asn_metro_performance" in effective_active:
+            amp_parts = [f"{COLUMNS['country']} = 'US'", "custom_fields['tcp_rtt'] != ''"]
+            if detailed_cands:
+                amp_parts.append(
+                    _candidate_in_clause("custom_fields['asn']", amp_asn_cands, "cand_amp_asn", candidate_params)
+                    if amp_asn_cands
+                    else "custom_fields['asn'] != ''"
+                )
+                amp_parts.append(
+                    _candidate_in_clause(metro_col, amp_metro_cands, "cand_amp_metro", candidate_params)
+                    if amp_metro_cands
+                    else f"{metro_col} != ''"
+                )
+            amp_in_sql = " AND ".join(amp_parts)
+            proj.extend(
+                [
+                    (
+                        "tcp_rtt",
+                        COLUMNS["tcp_rtt"] if detailed_cands else f"if({amp_in_sql}, {COLUMNS['tcp_rtt']}, NULL)",
+                    ),
+                    ("country", COLUMNS["country"]),
+                ]
+            )
+            sets.append("(asn_str, metro)")
+            if detailed_cands:
+                prewhere_preds.append(f"({amp_in_sql})")
+        if "metro_delivery_degradation" in effective_active:
+            mdd_metro_sql = (
+                _candidate_in_clause(metro_col, mdd_metro_cands, "cand_mdd_metro", candidate_params)
+                if (detailed_cands and mdd_metro_cands)
+                else f"{metro_col} != ''"
+            )
+            mdd_in_sql = f"custom_fields['delivery_rate'] != '' AND {mdd_metro_sql}"
+            proj.append(
+                (
+                    "delivery_rate",
+                    COLUMNS["delivery_rate"]
+                    if detailed_cands
+                    else f"if({mdd_in_sql}, {COLUMNS['delivery_rate']}, NULL)",
+                )
+            )
+            sets.append("(metro)")
+            if detailed_cands:
+                prewhere_preds.append(f"({mdd_in_sql})")
+
+        prewhere_clause = " OR ".join([*prewhere_preds, *asn_metro_filters])
+        cte, source = _base_cte(
+            "network_asn",
+            proj,
+            row_filter="",
+            prewhere_clause=prewhere_clause,
+            filter_clause=filter_clause,
+            baseline_sample_stride=b_stride,
+            window_sample_stride=w_stride,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_end,
+        )
     g_asn = "grouping(asn_str)" if has_asn else "toUInt8(1)"
     g_metro = "grouping(metro)" if has_metro else "toUInt8(1)"
     sel = [

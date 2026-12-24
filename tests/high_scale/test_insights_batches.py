@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from backend.core.clickhouse.params import _parameter
 from backend.high_scale.capture import ALL_CAPTURED, capture_mask, insight_capture_mask
 from backend.high_scale.insights import batches, evaluator, sql_queries
 from backend.high_scale.insights.rollup import ROLLUP_SHAPES
@@ -3314,8 +3315,18 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
         window_end=now,
     )
     assert "cand_nah_asn_0" in cand_p and "cand_mdd_metro_0" in cand_p
-    assert "AND custom_fields['ploss'] != ''" in nasn_sql
-    assert "AND custom_fields['rtt_var'] != ''" in nasn_sql
+    assert "cand_asn_0" not in cand_p and "cand_metro_0" not in cand_p
+    assert "WITH raw AS (SELECT " in nasn_sql and ", base AS (SELECT " in nasn_sql
+    raw_select = nasn_sql.split("WITH raw AS (SELECT ", 1)[1].split(" FROM request_facts", 1)[0]
+    assert raw_select.count("cand_nah_asn_0") == 1
+    assert raw_select.count("cand_mdd_metro_0") == 1
+    assert "if(is_nah AND _ploss != '', toFloat64OrNull(_ploss), NULL) AS ploss" in nasn_sql
+    assert "if(is_nah AND _rtt_var != '', toFloat64OrNull(_rtt_var), NULL) AS rtt_var" in nasn_sql
+    assert "if(is_nah AND _retrans != '', toFloat64OrNull(_retrans), NULL) AS retrans" in nasn_sql
+    assert "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL) AS delivery_rate" in nasn_sql
+    assert ":Array(String)}" not in nasn_sql
+    for v in cand_p.values():
+        _parameter(v)
 
     # coverage_sql_for_spans pre-aggregates batch_id and emits range OR only for multi-span reads.
     cov_1 = coverage_sql_for_spans([(1000, 4600)])
@@ -3324,3 +3335,201 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     cov_2 = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "GROUP BY shape, hour, batch_id" in cov_2
     assert "toDateTime(1000" in cov_2 and "toDateTime(8200" in cov_2
+
+
+def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
+    from backend.high_scale.insights.batches import _build_latency_dim, _build_network_asn
+
+    b_start = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
+    w_start = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 11, 28, 0, 0, tzinfo=UTC)
+    present = {
+        "asn",
+        "metro",
+        "ploss",
+        "rtt_var",
+        "retrans",
+        "tcp_rtt",
+        "country",
+        "delivery_rate",
+        "elapsed",
+        "ottfb",
+        "pop",
+        "server_region",
+        "city",
+        "region",
+    }
+
+    # All 3 network_asn detectors with bounded detailed candidates evaluate JSONExtract once per row in raw.
+    all_params: dict[str, Any] = {}
+    all_sql, _ = _build_network_asn(
+        {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+        present=present,
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        candidates={
+            "asn": ["15169", "7922"],
+            "metro": ["501", "502"],
+            "nah_asn": ["15169"],
+            "amp_asn": ["7922"],
+            "amp_metro": ["501"],
+            "mdd_metro": ["502"],
+        },
+        candidate_params=all_params,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert set(all_params) == {"cand_nah_asn_0", "cand_amp_asn_0", "cand_amp_metro_0", "cand_mdd_metro_0"}
+    assert ":Array(String)}" not in all_sql
+    for v in all_params.values():
+        _parameter(v)
+    raw_select = all_sql.split("WITH raw AS (SELECT ", 1)[1].split(" FROM request_facts", 1)[0]
+    for pname in ("cand_nah_asn_0", "cand_amp_asn_0", "cand_amp_metro_0", "cand_mdd_metro_0"):
+        assert raw_select.count(pname) == 1
+    assert "if(is_nah OR is_amp, _asn, '') AS asn_str" in all_sql
+    assert "if(is_amp OR is_mdd, _metro, '') AS metro" in all_sql
+    assert "if(is_amp, toFloat64OrNull(_tcp_rtt), NULL) AS tcp_rtt" in all_sql
+    assert "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL) AS delivery_rate" in all_sql
+    assert "quantileTDigestIf(" not in all_sql
+    assert "quantileIf(0.95)(rtt_var, is_w AND asn_str != '') AS w_jitter" in all_sql
+    assert "countIf(is_w) * 4 AS nah_w_total" in all_sql
+    assert "countIf(is_b) * 8 AS nah_b_total" in all_sql
+    assert "PREWHERE " in all_sql
+
+    # Combined asn overflow with bounded per-detector lists still avoids win_asns and keeps HAVING guards.
+    ov_params: dict[str, Any] = {}
+    ov_sql, _ = _build_network_asn(
+        {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+        present=present,
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        candidates={
+            "asn": None,
+            "metro": ["501", "502"],
+            "nah_asn": ["15169"],
+            "amp_asn": ["7922"],
+            "amp_metro": ["501"],
+            "mdd_metro": ["502"],
+        },
+        candidate_params=ov_params,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert "GROUP BY custom_fields['asn']" not in ov_sql
+    assert "if(is_nah OR is_amp, _asn, '') AS asn_str" in ov_sql
+    assert "asn_str IN JSONExtract({cand_nah_asn_0:String}, 'Array(String)')" in ov_sql
+    assert "asn_str IN JSONExtract({cand_amp_asn_0:String}, 'Array(String)')" in ov_sql
+
+    # Detector-level overflow falls back to win_asns while bounded metro still uses flags.
+    part_params: dict[str, Any] = {}
+    part_sql, _ = _build_network_asn(
+        {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+        present=present,
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        candidates={
+            "asn": None,
+            "metro": ["501", "502"],
+            "nah_asn": None,
+            "amp_asn": None,
+            "amp_metro": ["501"],
+            "mdd_metro": ["502"],
+        },
+        candidate_params=part_params,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert "if(_asn != '' AND _asn IN (" in part_sql
+    assert "if(is_amp OR is_mdd, _metro, '') AS metro" in part_sql
+    assert ":Array(String)}" not in part_sql
+
+    # Single active detector with bounded detailed candidates skips raw CTE and JSONExtract in SELECT.
+    for det, cands, expected_col in (
+        (
+            "network_asn_health",
+            {"asn": ["15169"], "metro": [], "nah_asn": ["15169"], "amp_asn": [], "amp_metro": [], "mdd_metro": []},
+            "if(custom_fields['ploss'] != '', toFloat64OrNull(custom_fields['ploss']), NULL) AS ploss",
+        ),
+        (
+            "asn_metro_performance",
+            {
+                "asn": ["7922"],
+                "metro": ["501"],
+                "nah_asn": [],
+                "amp_asn": ["7922"],
+                "amp_metro": ["501"],
+                "mdd_metro": [],
+            },
+            "toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt",
+        ),
+        (
+            "metro_delivery_degradation",
+            {"asn": [], "metro": ["502"], "nah_asn": [], "amp_asn": [], "amp_metro": [], "mdd_metro": ["502"]},
+            "toFloat64OrNull(custom_fields['delivery_rate']) AS delivery_rate",
+        ),
+    ):
+        one_params: dict[str, Any] = {}
+        one_sql, _ = _build_network_asn(
+            {det},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=168.0,
+            window_hours=24.0,
+            candidates=cands,
+            candidate_params=one_params,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        assert "WITH raw AS (" not in one_sql
+        one_select = one_sql.split("WITH base AS (SELECT ", 1)[1].split(" FROM request_facts", 1)[0]
+        assert "JSONExtract(" not in one_select
+        assert expected_col in one_select
+        assert ":Array(String)}" not in one_sql
+
+    # latency_dim drops empty pop/server_region/city rows via expanded ARRAY JOIN CTE and guards ottfb_p95 to dim = 1.
+    lat_all, _ = _build_latency_dim(
+        {"pop_latency_regression", "region_latency", "city_latency_regressions"},
+        present=present,
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=168.0,
+        window_hours=24.0,
+    )
+    assert "GROUPING SETS" not in lat_all
+    assert ", expanded AS (SELECT k.1 AS dim, k.2 AS key, k.3 AS r_raw, k.4 AS c_raw" in lat_all
+    assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [" in lat_all
+    assert "(toUInt8(0), pop, '', '')" in lat_all
+    assert "(toUInt8(1), server_region, '', '')" in lat_all
+    assert "(toUInt8(2), city, region_raw, country_raw)" in lat_all
+    assert "FROM expanded GROUP BY dim, key, r_raw, c_raw" in lat_all
+    assert "if(dim = 1, if(countIf(is_w AND ottfb IS NOT NULL) * 4 >= 20," in lat_all
+    assert "quantileTDigestIf(0.95)(ottfb, dim = 1 AND is_w AND ottfb IS NOT NULL)" in lat_all
+    assert ":Array(String)}" not in lat_all
+
+    lat_two, _ = _build_latency_dim(
+        {"pop_latency_regression", "region_latency"},
+        present=present,
+        rollup_span=None,
+        filter_clause="",
+    )
+    assert "GROUPING SETS" not in lat_two
+    assert "(toUInt8(0), pop), (toUInt8(1), server_region)" in lat_two
+    assert "FROM expanded GROUP BY dim, key" in lat_two
+
+    lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
+    assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
+    assert "quantileTDigestIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL)" in lat_reg
+
+    lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")
+    assert "ARRAY JOIN" not in lat_city and "WHERE city != '' GROUP BY city, region, country" in lat_city
