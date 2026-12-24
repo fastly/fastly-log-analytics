@@ -2330,7 +2330,8 @@ fn group_index_matches_groups_and_packed_partial_roundtrips() {
     );
 
     let mut bad_len = single.clone();
-    bad_len[0][PACKED_MAGIC.len() + 4..PACKED_HEAD].copy_from_slice(&0u64.to_le_bytes());
+    bad_len[0][PACKED_MAGIC.len() + 4..PACKED_MAGIC.len() + 12]
+        .copy_from_slice(&0u64.to_le_bytes());
     assert_eq!(
         Acc::decode_packed_partial(bad_len, Unit::Hour)
             .err()
@@ -2837,8 +2838,17 @@ fn partial_raw_max_is_256_mib_and_writer_matches_reader() {
     head.extend_from_slice(PACKED_MAGIC);
     head.extend_from_slice(&1u32.to_le_bytes());
     head.extend_from_slice(&(over as u64).to_le_bytes());
+    head.extend_from_slice(&0u64.to_le_bytes());
     assert_eq!(
         unpack_partial(&[head]).unwrap_err(),
+        "partial_unreadable:raw_len_max"
+    );
+    let mut legacy_head = Vec::new();
+    legacy_head.extend_from_slice(PACKED_LEGACY_MAGIC);
+    legacy_head.extend_from_slice(&1u32.to_le_bytes());
+    legacy_head.extend_from_slice(&(over as u64).to_le_bytes());
+    assert_eq!(
+        unpack_partial(&[legacy_head]).unwrap_err(),
         "partial_unreadable:raw_len_max"
     );
     assert_eq!(
@@ -3813,6 +3823,15 @@ fn read_partial_memory_stop_makes_progress_without_livelock() {
                 },
             }
         }
+        fn admin_fos_etag(
+            &self,
+            request: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            use md5::{Digest, Md5};
+            let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+            let response = self.admin_fos(request)?;
+            Ok((response, Some(etag)))
+        }
         fn admin_remaining_calls(&self) -> u32 {
             self.remaining.get()
         }
@@ -4081,6 +4100,15 @@ fn summary_bundle_memory_guards_prevent_oom_without_livelock() {
                     }),
                 },
             }
+        }
+        fn admin_fos_etag(
+            &self,
+            request: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            use md5::{Digest, Md5};
+            let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+            let response = self.admin_fos(request)?;
+            Ok((response, Some(etag)))
         }
         fn admin_remaining_calls(&self) -> u32 {
             self.remaining.get()
@@ -4469,6 +4497,15 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
                     }),
                 },
             }
+        }
+        fn admin_fos_etag(
+            &self,
+            request: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            use md5::{Digest, Md5};
+            let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+            let response = self.admin_fos(request)?;
+            Ok((response, Some(etag)))
         }
         fn admin_remaining_calls(&self) -> u32 {
             self.remaining.get()
@@ -5059,6 +5096,15 @@ impl crate::shell::Runtime for TreeRt {
         }
         out.push_str("</DeleteResult>");
         Ok(Self::reply(200, out.into_bytes()))
+    }
+    fn admin_fos_etag(
+        &self,
+        request: crate::admin::FosRequest<'_>,
+    ) -> Result<(FosResponse, Option<String>), String> {
+        use md5::{Digest, Md5};
+        let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+        let response = self.admin_fos(request)?;
+        Ok((response, Some(etag)))
     }
     fn admin_cdn_get(
         &self,
