@@ -351,6 +351,11 @@ pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if header.raw_len > PARTIAL_RAW_MAX {
         return Err("partial_unreadable:raw_len_max".into());
     }
+    if let Some(expected) = header.parts_tag {
+        if compute_parts_tag(&objects[1..]) != expected {
+            return Err("partial_unreadable:parts_tag".into());
+        }
+    }
     let mut decoder = zstd::stream::read::Decoder::new(SliceChainReader::new(
         &head[header.head_len..],
         &objects[1..],
@@ -833,6 +838,11 @@ impl Acc {
         };
         if header.raw_len > PARTIAL_RAW_MAX {
             return Err("partial_unreadable:raw_len_max".into());
+        }
+        if let Some(expected) = header.parts_tag {
+            if compute_parts_tag(&objects[1..]) != expected {
+                return Err("partial_unreadable:parts_tag".into());
+            }
         }
         let raw_len = usize::try_from(header.raw_len)
             .map_err(|_| "partial_unreadable:raw_len_overflow".to_string())?;
@@ -1991,7 +2001,19 @@ mod tests {
                     Ok(_) => panic!("expected torn multipart partial to fail"),
                     Err(err) => err,
                 };
-                assert_eq!(err, "partial_unreadable:zstd_read");
+                assert_eq!(err, "partial_unreadable:parts_tag");
+                let mut legacy_head = vec![0u8; PACKED_LEGACY_HEAD];
+                legacy_head[..PACKED_LEGACY_MAGIC.len()].copy_from_slice(PACKED_LEGACY_MAGIC);
+                legacy_head[5..9].copy_from_slice(&(2u32).to_le_bytes());
+                let parsed_v5 = parse_packed_header(&packed[0]).expect("parse v5");
+                legacy_head[9..17].copy_from_slice(&parsed_v5.raw_len.to_le_bytes());
+                legacy_head.extend_from_slice(&packed[0][parsed_v5.head_len..]);
+                let legacy_torn = vec![legacy_head, rebuilt[1].clone()];
+                let legacy_err = match Acc::decode_packed_partial(legacy_torn, Unit::Hour) {
+                    Ok(_) => panic!("expected torn legacy multipart partial to fail"),
+                    Err(err) => err,
+                };
+                assert_eq!(legacy_err, "partial_unreadable:zstd_read");
             }
         }
     }

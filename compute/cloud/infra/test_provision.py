@@ -175,6 +175,9 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
         'set resp.http.x-fla-fos-cache = if(fastly_info.state ~ "^HIT" '
         '&& fastly_info.state !~ "(SYNTH|PASS)", "HIT", "MISS");'
     ) in deliver
+    # Fastly VCL decodes %XX inside "..." before regex compilation (falco does not).
+    bad_percent_regex = re.findall(r'~\s*"[^"]*%[0-9a-fA-F]{2}[^"]*"', vcl)
+    assert not bad_percent_regex, f'Use {{"..."}} for percent-encoded VCL regexes: {bad_percent_regex}'
     assert re.search(
         r"\(req\.method == \"GET\" \|\| req\.method == \"HEAD\"\) &&\s+"
         r"req\.restarts < 1 &&\s+"

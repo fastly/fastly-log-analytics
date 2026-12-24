@@ -3066,6 +3066,24 @@ pub(super) struct Spec<'a> {
     pub(super) pass: DatasetPass<'a>,
 }
 
+fn merge_failed_partials(
+    merged: &mut State,
+    orig: &BTreeMap<String, u8>,
+    candidate: &BTreeMap<String, u8>,
+) -> bool {
+    let mut updated = false;
+    for (key, &count) in candidate {
+        if orig.get(key).copied().unwrap_or(0) < count {
+            let entry = merged.failed_partials.entry(key.clone()).or_insert(0);
+            if *entry < count {
+                *entry = count;
+                updated = true;
+            }
+        }
+    }
+    updated
+}
+
 /// `record` is the dataset's state when the caller already read it; a `lead` run that had work
 /// stamps `led`, so the other dataset leads next.
 pub(super) fn run<R: Runtime, A: Fold>(
@@ -3117,6 +3135,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         .and_then(|r| serde_json::from_value(r.value).ok())
         .unwrap_or_default();
     let orig_digest = state_sha256(&state)?;
+    let orig_failed_partials = state.failed_partials.clone();
     let orig_bundles = (!spec.catalog).then(|| {
         (
             state.open_bundles.clone(),
@@ -3874,6 +3893,22 @@ pub(super) fn run<R: Runtime, A: Fold>(
     if changed {
         let value = serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?;
         if !runtime.admin_cas(state_key, record_gen.as_deref(), &value)? {
+            if state.failed_partials != orig_failed_partials && runtime.admin_remaining_calls() >= 2
+            {
+                if let Ok(Some(fresh)) = runtime.admin_get(state_key) {
+                    let mut merged: State = serde_json::from_value(fresh.value).unwrap_or_default();
+                    if merge_failed_partials(
+                        &mut merged,
+                        &orig_failed_partials,
+                        &state.failed_partials,
+                    ) {
+                        let merged_value =
+                            serde_json::to_value(&merged).map_err(|_| "bundle_state_encode")?;
+                        let _ =
+                            runtime.admin_cas(state_key, Some(&fresh.generation), &merged_value)?;
+                    }
+                }
+            }
             ctx.report.more_pending = true;
             state_persisted = false;
         }
@@ -7178,5 +7213,28 @@ mod tests {
         assert!(!objs.contains_key(&sub_part));
         assert!(objs.contains_key(&sub_head_16));
         assert!(objs.contains_key(&unrelated));
+    }
+
+    #[test]
+    fn merge_failed_partials_keeps_new_increments_without_resurrecting_cleared_keys() {
+        let mut orig = BTreeMap::new();
+        orig.insert("cleared".to_owned(), 1);
+        orig.insert("bumped".to_owned(), 1);
+
+        let mut candidate = BTreeMap::new();
+        candidate.insert("cleared".to_owned(), 1);
+        candidate.insert("bumped".to_owned(), 2);
+        candidate.insert("new_fail".to_owned(), 1);
+
+        let mut fresh = State::default();
+        fresh.failed_partials.insert("other".to_owned(), 1);
+        fresh.failed_partials.insert("bumped".to_owned(), 1);
+
+        assert!(merge_failed_partials(&mut fresh, &orig, &candidate));
+        assert!(!fresh.failed_partials.contains_key("cleared"));
+        assert_eq!(fresh.failed_partials.get("bumped"), Some(&2));
+        assert_eq!(fresh.failed_partials.get("new_fail"), Some(&1));
+        assert_eq!(fresh.failed_partials.get("other"), Some(&1));
+        assert!(!merge_failed_partials(&mut fresh, &orig, &candidate));
     }
 }
