@@ -1208,6 +1208,182 @@ describe("Cloud first-page analytical range loading", () => {
     read.release?.();
   });
 
+  it("falls back post-footer to 1 whole GET on <=6 MiB closed-hour compacts with edge_score and >15 sparse ranges while skipping absent compacts", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const rgRows = 400;
+    const rowGroups = 19;
+    const totalRows = rgRows * rowGroups;
+    let seed = 41;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const scoredCompact = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "edge_score", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => 50 + (i % 50)) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(360)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(360)}`) },
+      ],
+    });
+    const absentCompact = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(360)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(360)}`) },
+      ],
+    });
+    const plan = planParquetProjection(
+      await readWholeParquetFooter(scoredCompact),
+      new Set(["timestamp", "edge_score"]),
+    );
+    const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(scoredCompact.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(scoredCompact.byteLength).toBeLessThanOrEqual(wholeReadLimits.closedHourUpToBytes);
+    expect(absentCompact.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(absentCompact.byteLength).toBeLessThanOrEqual(wholeReadLimits.closedHourUpToBytes);
+    expect(plan.ranges.length).toBeGreaterThan(15);
+    expect(plannedRangeBytes / scoredCompact.byteLength).toBeLessThan(0.30);
+
+    const files = [
+      { ...file, key: "processed/request/year=2026/month=11/day=01/hour=00/compact=scored-sparse.parquet", size: scoredCompact.byteLength, etag: '"ss1"' },
+      { ...file, key: "processed/request/year=2026/month=11/day=01/hour=00/compact=absent-sparse.parquet", size: absentCompact.byteLength, etag: '"as1"' },
+    ];
+    const buffers = new Map([
+      [files[0].key, scoredCompact],
+      [files[1].key, absentCompact],
+    ]);
+    vi.mocked(fetchManifest).mockResolvedValue({ complete: true, files });
+    const wholeCache = new Map<string, ArrayBuffer>();
+    const footerRangeKeys: string[] = [];
+    const dataRangeKeys: string[] = [];
+    const wholeNetworkCalls: { key: string; identity?: string; expectedEtag?: string }[] = [];
+    source.fetchRange.mockImplementation(async (entry: { key: string }, start: number, end: number) => {
+      const buf = buffers.get(entry.key)!;
+      if (end === buf.byteLength) footerRangeKeys.push(entry.key);
+      else dataRangeKeys.push(entry.key);
+      return buf.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async (key: string, _sig?: AbortSignal, mode?: { identity?: string; expectedEtag?: string }) => {
+      const id = mode?.identity ?? "";
+      const hit = wholeCache.get(id);
+      if (hit) return { bytes: hit.slice(0), cached: true };
+      wholeNetworkCalls.push({ key, identity: mode?.identity, expectedEtag: mode?.expectedEtag });
+      const buf = buffers.get(key)!;
+      wholeCache.set(id, buf.slice(0));
+      return { bytes: buf.slice(0), cached: false };
+    });
+    const mutableSource = source as unknown as { hasFile?: (key: string, mode?: { identity?: string; expectedEtag?: string }) => Promise<boolean> };
+    const prevHasFile = mutableSource.hasFile;
+    mutableSource.hasFile = async (_key: string, mode?: { identity?: string }) => wholeCache.has(mode?.identity ?? "");
+    try {
+      const pass1 = await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: {
+          columns: ["timestamp", "edge_score"],
+          requireAnyColumns: ["edge_score"],
+        },
+      });
+      expect(await pass1.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+      pass1.release?.();
+
+      expect(footerRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
+      expect(dataRangeKeys.filter((k) => k === files[0].key)).toHaveLength(0);
+      expect(wholeNetworkCalls).toHaveLength(1);
+      expect(wholeNetworkCalls[0].key).toBe(files[0].key);
+      expect(wholeNetworkCalls[0].expectedEtag).toBe('"ss1"');
+      expect(wholeNetworkCalls[0].identity).toContain(files[0].key);
+      expect(footerRangeKeys.filter((k) => k === files[1].key)).toHaveLength(1);
+      expect(dataRangeKeys.filter((k) => k === files[1].key)).toHaveLength(0);
+
+      // Pass 2 reuses the persisted whole file with zero additional footer, range, or network whole GET calls.
+      const pass2 = await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: {
+          columns: ["timestamp", "edge_score", "ua"],
+          requireAnyColumns: ["edge_score"],
+        },
+      });
+      expect(await pass2.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+      pass2.release?.();
+      expect(wholeNetworkCalls).toHaveLength(1);
+      expect(footerRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
+      expect(dataRangeKeys).toHaveLength(0);
+    } finally {
+      if (prevHasFile === undefined) delete mutableSource.hasFile;
+      else mutableSource.hasFile = prevHasFile;
+    }
+  });
+
+  it("reuses cached Pass 1 ranges on >15 uncovered sparse ranges when savedBytes >= uncovered bytes", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const rgRows = 190;
+    const rowGroups = 19;
+    const totalRows = rgRows * rowGroups;
+    let seed = 53;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "prid", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `p-${i}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(220)) },
+        { name: "filler", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(1390)) },
+        { name: "edge_score", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => 50 + (i % 50)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(bytes.byteLength).toBeLessThanOrEqual(wholeReadLimits.closedHourUpToBytes);
+    const entry = {
+      ...file,
+      key: "processed/request/year=2026/month=11/day=01/hour=00/compact=cached-sparse.parquet",
+      size: bytes.byteLength,
+      etag: '"cs1"',
+    };
+    vi.mocked(fetchManifest).mockResolvedValue({ complete: true, files: [entry] });
+    const pass1Ranges = planParquetProjection(await readWholeParquetFooter(bytes), new Set(["timestamp", "prid", "ua"])).ranges;
+    const pass1Bytes = pass1Ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(pass1Ranges.length).toBeGreaterThan(15);
+    expect(pass1Bytes / bytes.byteLength).toBeLessThan(0.30);
+
+    let dataRangeBytes = 0;
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      if (end < bytes.byteLength) dataRangeBytes += end - start;
+      return bytes.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+
+    const pass1 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "prid", "ua"] },
+    });
+    expect(await pass1.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+    pass1.release?.();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+
+    dataRangeBytes = 0;
+    const pass2 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "ua", "edge_score"],
+        requireAnyColumns: ["edge_score"],
+      },
+    });
+    expect(await pass2.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+    pass2.release?.();
+
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(dataRangeBytes).toBeLessThan(pass1Bytes / 4);
+  });
+
   it("removes replaced, retired and other-service rows before using a new manifest", async () => {
     const original = parquetFixture([
       { timestamp: Date.parse(from) + 1000, status: 200, cache: "HIT", resp_bytes: 10 },

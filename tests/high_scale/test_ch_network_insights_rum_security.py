@@ -470,7 +470,9 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         window_hours=24.0,
     )
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" in nasn_cand_24h
-    assert "HAVING count() * 4 >= 20" in nasn_cand_24h
+    assert "countIf(is_mdd) * 4 AS mdd_cnt" in nasn_cand_24h
+    assert "GROUP BY GROUPING SETS" in nasn_cand_24h
+    assert "UNION ALL" not in nasn_cand_24h
 
     nasn_partial_cands, _ = _build_network_asn(
         {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},

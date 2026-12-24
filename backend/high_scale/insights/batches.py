@@ -1080,8 +1080,9 @@ def _build_url_perf_candidates(
     window_hours: float = 0.0,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> str:
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     url_win_from = _window_from(
         filter_clause=filter_clause,
@@ -1132,6 +1133,7 @@ def _build_url_perf(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
     proj = [
         ("url", COLUMNS["url"]),
@@ -1139,11 +1141,11 @@ def _build_url_perf(
     ]
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     url_cands = candidates.get("url") if candidates is not None else None
     prewhere_clause = (
-        _candidate_in_clause("url", url_cands, "cand_url", candidate_params)
+        f"{_candidate_in_clause('url', url_cands, 'cand_url', candidate_params)} AND custom_fields['elapsed'] != ''"
         if isinstance(url_cands, list) and url_cands
         else ""
     )
@@ -1984,60 +1986,136 @@ def _build_network_asn_candidates(
     row_sample_stride: int = 1,
 ) -> str:
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
-    w_count = f"count() * {w_stride}" if w_stride > 1 else "count()"
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_count = f"count(){w_scale}"
     metro_col = COLUMNS["metro"]
-    branches: list[str] = []
-    if "network_asn_health" in active:
-        nah_win_from = _window_from(
-            filter_clause=filter_clause,
-            row_filter="custom_fields['asn'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL",
-            sample_stride=w_stride,
-            window_start=window_start,
-            window_end=window_end,
+    has_nah = "network_asn_health" in active
+    has_amp = "asn_metro_performance" in active
+    has_mdd = "metro_delivery_degradation" in active
+    active_count = int(has_nah) + int(has_amp) + int(has_mdd)
+    nah_cond = "custom_fields['asn'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL"
+    amp_cond = (
+        f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND {metro_col} != '' "
+        f"AND custom_fields['tcp_rtt'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL "
+        f"AND {COLUMNS['tcp_rtt']} > 0"
+    )
+    mdd_cond = f"{metro_col} != '' AND custom_fields['delivery_rate'] != '' AND {COLUMNS['delivery_rate']} > 0"
+    ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
+    rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
+    retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
+    if active_count == 1:
+        if has_nah:
+            nah_win_from = _window_from(
+                filter_clause=filter_clause,
+                row_filter=nah_cond,
+                sample_stride=w_stride,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            branch = (
+                f"SELECT 'nah_asn' AS kind, custom_fields['asn'] AS k, '' AS k2 {nah_win_from} "
+                f"GROUP BY custom_fields['asn'] HAVING {w_count} >= 50 "
+                f"AND (coalesce(avg({ploss_expr}), 0) >= 0.02 "
+                f"OR ifNull(quantile(0.95)({rtt_var_expr}), 0) >= 20000 "
+                f"OR coalesce(avg({retrans_expr}), 0) >= 0.5) LIMIT {_CANDIDATE_LIMIT + 1}"
+            )
+        elif has_amp:
+            amp_win_from = _window_from(
+                filter_clause=filter_clause,
+                row_filter=amp_cond,
+                sample_stride=w_stride,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            branch = (
+                f"SELECT 'amp' AS kind, custom_fields['asn'] AS k, {metro_col} AS k2 {amp_win_from} "
+                f"GROUP BY custom_fields['asn'], {metro_col} HAVING {w_count} >= 20 "
+                f"AND ifNull(quantile(0.50)({COLUMNS['tcp_rtt']}), 0) / 1000.0 >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
+            )
+        else:
+            mdd_win_from = _window_from(
+                filter_clause=filter_clause,
+                row_filter=mdd_cond,
+                sample_stride=w_stride,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            branch = (
+                f"SELECT 'mdd_metro' AS kind, {metro_col} AS k, '' AS k2 {mdd_win_from} "
+                f"GROUP BY {metro_col} HAVING {w_count} >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
+            )
+        return f"/* insight:batch_network_asn_candidates */ {branch}"
+
+    row_conds: list[str] = []
+    inner_cols: list[str] = ["custom_fields['asn'] AS asn", f"{metro_col} AS metro"]
+    agg_cols: list[str] = ["grouping(asn) AS g_asn", "grouping(metro) AS g_metro", "asn", "metro"]
+    sets: list[str] = []
+    havings: list[str] = []
+    if has_nah:
+        row_conds.append(f"({nah_cond})")
+        inner_cols.extend(
+            [
+                f"({nah_cond}) AS is_nah",
+                f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss",
+                f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var",
+                f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans",
+            ]
         )
-        ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
-        rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
-        retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
-        branches.append(
-            f"SELECT 'nah_asn' AS kind, custom_fields['asn'] AS k, '' AS k2 {nah_win_from} "
-            f"GROUP BY custom_fields['asn'] HAVING {w_count} >= 50 "
-            f"AND (coalesce(avg({ploss_expr}), 0) >= 0.02 "
-            f"OR ifNull(quantile(0.95)({rtt_var_expr}), 0) >= 20000 "
-            f"OR coalesce(avg({retrans_expr}), 0) >= 0.5) LIMIT {_CANDIDATE_LIMIT + 1}"
+        agg_cols.extend(
+            [
+                f"countIf(is_nah){w_scale} AS nah_cnt",
+                "coalesce(avgIf(ploss, is_nah), 0) AS nah_ploss",
+                "ifNull(quantileIf(0.95)(rtt_var, is_nah), 0) AS nah_rtt_var",
+                "coalesce(avgIf(retrans, is_nah), 0) AS nah_retrans",
+            ]
         )
-    if "asn_metro_performance" in active:
-        amp_win_from = _window_from(
-            filter_clause=filter_clause,
-            row_filter=(
-                f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND {metro_col} != '' "
-                f"AND custom_fields['tcp_rtt'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL "
-                f"AND {COLUMNS['tcp_rtt']} > 0"
-            ),
-            sample_stride=w_stride,
-            window_start=window_start,
-            window_end=window_end,
+        sets.append("(asn)")
+        havings.append(
+            "(g_asn = 0 AND g_metro = 1 AND nah_cnt >= 50 "
+            "AND (nah_ploss >= 0.02 OR nah_rtt_var >= 20000 OR nah_retrans >= 0.5))"
         )
-        branches.append(
-            f"SELECT 'amp' AS kind, custom_fields['asn'] AS k, {metro_col} AS k2 {amp_win_from} "
-            f"GROUP BY custom_fields['asn'], {metro_col} HAVING {w_count} >= 20 "
-            f"AND ifNull(quantile(0.50)({COLUMNS['tcp_rtt']}), 0) / 1000.0 >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
+    if has_amp:
+        row_conds.append(f"({amp_cond})")
+        inner_cols.extend(
+            [
+                f"({amp_cond}) AS is_amp",
+                f"if(custom_fields['tcp_rtt'] != '', {COLUMNS['tcp_rtt']}, NULL) AS tcp_rtt",
+            ]
         )
-    if "metro_delivery_degradation" in active:
-        mdd_win_from = _window_from(
-            filter_clause=filter_clause,
-            row_filter=f"{metro_col} != '' AND custom_fields['delivery_rate'] != '' AND {COLUMNS['delivery_rate']} > 0",
-            sample_stride=w_stride,
-            window_start=window_start,
-            window_end=window_end,
+        agg_cols.extend(
+            [
+                f"countIf(is_amp){w_scale} AS amp_cnt",
+                "ifNull(quantileIf(0.50)(tcp_rtt, is_amp), 0) / 1000.0 AS amp_rtt_ms",
+            ]
         )
-        branches.append(
-            f"SELECT 'mdd_metro' AS kind, {metro_col} AS k, '' AS k2 {mdd_win_from} "
-            f"GROUP BY {metro_col} HAVING {w_count} >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
-        )
-    if len(branches) == 1:
-        return f"/* insight:batch_network_asn_candidates */ {branches[0]}"
-    wrapped = " UNION ALL ".join(f"SELECT kind, k, k2 FROM ({b})" for b in branches)
-    return f"/* insight:batch_network_asn_candidates */ {wrapped}"
+        sets.append("(asn, metro)")
+        havings.append("(g_asn = 0 AND g_metro = 0 AND amp_cnt >= 20 AND amp_rtt_ms >= 20)")
+    if has_mdd:
+        row_conds.append(f"({mdd_cond})")
+        inner_cols.append(f"({mdd_cond}) AS is_mdd")
+        agg_cols.append(f"countIf(is_mdd){w_scale} AS mdd_cnt")
+        sets.append("(metro)")
+        havings.append("(g_asn = 1 AND g_metro = 0 AND mdd_cnt >= 20)")
+
+    win_from = _window_from(
+        filter_clause=filter_clause,
+        row_filter=" OR ".join(row_conds),
+        sample_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    sql = (
+        "/* insight:batch_network_asn_candidates */ "
+        "SELECT multiIf(g_asn = 0 AND g_metro = 1, 'nah_asn', g_asn = 0 AND g_metro = 0, 'amp', 'mdd_metro') AS kind, "
+        "if(g_asn = 0, asn, metro) AS k, "
+        "if(g_asn = 0 AND g_metro = 0, metro, '') AS k2 "
+        f"FROM (SELECT {', '.join(agg_cols)} "
+        f"FROM (SELECT {', '.join(inner_cols)} {win_from}) "
+        f"GROUP BY GROUPING SETS ({', '.join(sets)}) "
+        f"HAVING {' OR '.join(havings)}) "
+        f"LIMIT {_CANDIDATE_LIMIT + 1} BY kind"
+    )
+    return sql
 
 
 def _parse_network_asn_candidates(
