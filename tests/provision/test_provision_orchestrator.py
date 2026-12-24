@@ -1461,6 +1461,8 @@ def test_deploy_and_delete_remote_frontend_flows():
         {"name": "gce_vm_origin"},
         {"id": "snippet1"},
         {"id": "snippet2"},
+        {"id": "snippet3"},
+        {"id": "snippet4"},
         {"number": 1, "active": True},
     ]
     calls: list[tuple] = []
@@ -1485,7 +1487,7 @@ def test_deploy_and_delete_remote_frontend_flows():
     assert any(
         m == "POST" and p == "/service/service123/version/1/domain" and b == {"name": domain_name} for m, p, b in calls
     )
-    assert len(calls) == 7 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
+    assert len(calls) == 9 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
 
     resp_ssl = [
         {"id": "service123"},
@@ -1494,6 +1496,8 @@ def test_deploy_and_delete_remote_frontend_flows():
         {"name": "gce_vm_origin"},
         {"id": "snippet1"},
         {"id": "snippet2"},
+        {"id": "snippet3"},
+        {"id": "snippet4"},
         {"active": True},
     ]
     calls_ssl: list[tuple] = []
@@ -1574,11 +1578,21 @@ def test_deploy_and_delete_remote_frontend_flows():
             "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
             "Attach Performance Snippet",
         ),
-        (6, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
+        (
+            6,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Freetls Redirect Recv Snippet",
+        ),
+        (
+            7,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Freetls Redirect Error Snippet",
+        ),
+        (8, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
     ],
 )
 def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
-    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]
+    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {}, {}, {"active": True}]
     state = {"i": 0}
 
     def fake_fastly(method, path, body=None, *, token, **kwargs):

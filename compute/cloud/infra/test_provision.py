@@ -2858,3 +2858,21 @@ def test_shared_pure_helpers_reused_from_fastly_client() -> None:
     assert provision.vcl_has_rate_limiting is fastly_client.vcl_has_rate_limiting
     assert provision.vcl_has_rate_limiting("pragma optional_param ratelimit_opt_in true;") is True
     assert provision.vcl_has_rate_limiting("pragma optional_param ratelimit_opt_in false;") is False
+
+
+def test_wait_for_front_probes_freetls_host_for_global_ssl_domain() -> None:
+    sha = "a" * 40
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, json={"build_sha": sha})
+
+    provision.wait_for_front(
+        "team-a.global.ssl.fastly.net",
+        sha,
+        timeout_s=5,
+        interval_s=0.01,
+        transport=httpx.MockTransport(handler),
+    )
+    assert seen == ["https://team-a.freetls.fastly.net/version"]

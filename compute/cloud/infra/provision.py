@@ -989,7 +989,7 @@ def wait_for_front(
     interval_s: float = 3,
     transport: httpx.BaseTransport | None = None,
 ) -> None:
-    domain(host)
+    probe_host = public_host_for_domain(domain(host))
     if timeout_s <= 0 or interval_s <= 0:
         raise ValueError("Readiness timeout and interval must be positive")
     started = time.monotonic()
@@ -1005,7 +1005,7 @@ def wait_for_front(
         try:
             with _http_client(timeout=min(10.0, remaining), transport=transport) as client:
                 response = client.get(
-                    f"https://{host}/version",
+                    f"https://{probe_host}/version",
                     headers={"Accept": "application/json", "Cache-Control": "no-cache"},
                 )
             last_status = response.status_code
