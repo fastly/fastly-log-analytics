@@ -811,12 +811,40 @@ export async function ensureCloudRange(
           !earlyAbortOnBudget &&
           files.some((file) => file.columns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow));
         const MAX_NARROW_WHOLE_FIRST_BYTES = 10 * 1024 * 1024;
+        const MEDIUM_NARROW_MIN_COLUMNS = 10;
+        const availableBudget = Math.max(0, byteLimit - residentPriorBytes);
+        const reserveOf = (file: typeof unknown[number]) =>
+          effectiveColumnCount <= 4
+            ? Math.min(Math.ceil(file.size * 0.25), 256 * 1024)
+            : Math.min(
+                file.size,
+                Math.max(256 * 1024, Math.ceil(file.size * Math.min(0.5, effectiveColumnCount / 32))),
+              );
+        let remainingReserve = unknown.reduce((sum, file) => sum + reserveOf(file), 0);
         const candidateBytes = candidates.reduce((total, file) => total + file.size, 0);
+        const isMediumNarrow =
+          !requiredAnyColumns &&
+          !earlyAbortOnBudget &&
+          effectiveColumnCount >= MEDIUM_NARROW_MIN_COLUMNS &&
+          effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS;
+        // Chunked medium-narrow passes already fit byteLimit via packFileChunks; keep closed-hour
+        // candidates whole-first per chunk so they skip footer probes before 200-full fallback.
+        const allowChunkWholeFirst = Boolean(fileKeyFilter) && isMediumNarrow;
         const narrowWholeCapExceeded =
-          effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS && candidateBytes > MAX_NARROW_WHOLE_FIRST_BYTES;
+          !allowChunkWholeFirst &&
+          effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS &&
+          candidateBytes > MAX_NARROW_WHOLE_FIRST_BYTES;
+        // When an unchunked medium-narrow scan's reserve already exceeds availableBudget,
+        // wholeFirst would be empty and every file would probe its footer before chunking.
+        const mediumNarrowChunkOverflow =
+          !fileKeyFilter &&
+          isMediumNarrow &&
+          projection?.maxBytes === undefined &&
+          residentPriorBytes + candidateBytes > byteLimit &&
+          remainingReserve > availableBudget;
         if (residentPriorBytes + candidateBytes <= byteLimit && !narrowWholeCapExceeded) {
           for (const file of candidates) wholeFirst.add(file.scopedKey);
-        } else if (hasWideProjectionFile && residentPriorBytes + candidateBytes > byteLimit) {
+        } else if ((hasWideProjectionFile || mediumNarrowChunkOverflow) && residentPriorBytes + candidateBytes > byteLimit) {
           throw overBudget(
             { unit: "bytes", needed: residentPriorBytes + candidateBytes, limit: byteLimit },
             packFileChunks(files, (file) => file.size, fileLimit, byteLimit, listFrom, listTo),
@@ -826,19 +854,10 @@ export async function ensureCloudRange(
           // (and a narrow-projection whole cap so multi-hour filtered scans like /assets-shield project
           // older compacts instead of downloading 70+ MiB whole).
           const MAX_OVER_BUDGET_WHOLE_PACK_BYTES = 20 * 1024 * 1024;
-          const availableBudget = Math.max(0, byteLimit - residentPriorBytes);
           const capCeiling = effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS
             ? MAX_NARROW_WHOLE_FIRST_BYTES
             : MAX_OVER_BUDGET_WHOLE_PACK_BYTES;
           const wholeCap = Math.min(Math.floor(availableBudget * 0.85), capCeiling);
-          const reserveOf = (file: typeof unknown[number]) =>
-            effectiveColumnCount <= 4
-              ? Math.min(Math.ceil(file.size * 0.25), 256 * 1024)
-              : Math.min(
-                  file.size,
-                  Math.max(256 * 1024, Math.ceil(file.size * Math.min(0.5, effectiveColumnCount / 32))),
-                );
-          let remainingReserve = unknown.reduce((sum, file) => sum + reserveOf(file), 0);
           let packedBytes = 0;
           const sortedCandidates = [...candidates].sort(
             (a, b) => (Date.parse(b.end) || 0) - (Date.parse(a.end) || 0),

@@ -57,9 +57,9 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
     if (activeTab === 'assets') return ['overview']
     return [activeTab]
   }, [activeTab]) as ValueSection[]
-  // Cloud answers VALUE_ROLLUP_SECTIONS from summaries when unfiltered, and overview from
-  // filtered_rollups for a single low-cardinality include filter on an hour-aligned range;
-  // split them only when valueRollupEligible will actually serve the rollup leg.
+  // Cloud answers VALUE_ROLLUP_SECTIONS from summaries when unfiltered, and SUMMARY_SECTIONS
+  // from filtered_rollups/filtered_value for a single low-cardinality include filter on an
+  // hour-aligned range; split them only when valueRollupEligible will actually serve the rollup leg.
   const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
   const rollupFirst = analyticsRollupFirst && !hasFilterValues(filterPayload)
   const filteredRollup =
@@ -72,8 +72,10 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
       const fromRollup = sections.filter((section) => servable.has(section))
       return [fromRollup, sections.filter((section) => !fromRollup.includes(section))]
     }
-    if (filteredRollup && sections.includes('overview')) {
-      return [['overview'] as ValueSection[], sections.filter((section) => section !== 'overview')]
+    if (filteredRollup) {
+      const servable = new Set<string>(SUMMARY_SECTIONS)
+      const fromRollup = sections.filter((section) => servable.has(section))
+      return [fromRollup, sections.filter((section) => !fromRollup.includes(section))]
     }
     return [[], sections]
   }, [rollupFirst, filteredRollup, activeTab, sections])
