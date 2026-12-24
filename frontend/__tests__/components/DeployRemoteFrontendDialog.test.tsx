@@ -136,8 +136,9 @@ describe('DeployRemoteFrontendDialog opaque naming', () => {
       await user.click(screen.getByRole('button', { name: /deploy remote frontend/i }))
       const input = await screen.findByLabelText(/subdomain prefix/i) as HTMLInputElement
       const prefix = input.value
+      expect(screen.getByText('.freetls.fastly.net')).toBeInTheDocument()
       expect(screen.getByText(/Fastly registers/i)).toHaveTextContent(
-        `Fastly registers ${prefix}.global.ssl.fastly.net and serves HTTP/2 at https://${prefix}.freetls.fastly.net.`,
+        `Fastly registers ${prefix}.global.ssl.fastly.net underneath.`,
       )
 
       await user.click(screen.getByRole('button', { name: /check domain availability/i }))

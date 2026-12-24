@@ -134,13 +134,12 @@ export function DeployStepDomain({
               className="rounded-r-none border-r-0 h-10"
             />
             <span className="inline-flex h-10 items-center rounded-r-md border border-input bg-muted px-3 text-xs text-muted-foreground font-mono select-none">
-              .global.ssl.fastly.net
+              .freetls.fastly.net
             </span>
           </div>
           <p className="text-[11px] text-muted-foreground">
             Only alphanumeric characters and hyphens allowed. Fastly registers{' '}
-            <span className="font-mono">{prefix || '<prefix>'}.global.ssl.fastly.net</span> and serves HTTP/2 at{' '}
-            <span className="font-mono">https://{prefix || '<prefix>'}.freetls.fastly.net</span>.
+            <span className="font-mono">{prefix || '<prefix>'}.global.ssl.fastly.net</span> underneath.
           </p>
         </div>
       ) : (

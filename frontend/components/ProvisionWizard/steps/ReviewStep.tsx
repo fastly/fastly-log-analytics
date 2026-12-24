@@ -202,8 +202,9 @@ export function ExecuteStep({ s }: { s: WizardState }) {
                     />
                     {config.cdn_prefix && (
                       <ReviewItem
-                        label="Fastly Service Domain"
+                        label="Fastly Service Domain (TLS backing)"
                         value={`${config.cdn_prefix}.global.ssl.fastly.net`}
+                        className="text-muted-foreground text-[11px]"
                       />
                     )}
                     <ReviewItem label="Shield POP" value={SHIELD_LABELS[config.cdn_shield] || "None"} />

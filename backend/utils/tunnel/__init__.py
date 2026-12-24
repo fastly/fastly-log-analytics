@@ -24,9 +24,11 @@ import secrets
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from urllib.parse import urlsplit, urlunsplit
 
 from backend.core import share_db
 from backend.core.product_role import compatibility_pii_policy, parse_invitable_role
+from backend.provision.opaque_names import public_host_for_domain
 from backend.utils.date_utils import iso_z_now, parse_iso_utc
 from backend.utils.rate_limit import SlidingWindowLimiter, normalize_rate_limit_ip
 
@@ -170,6 +172,23 @@ def persist_stopped_state(state: TunnelState) -> None:
         logger.exception("[tunnel] failed to persist stopped state")
 
 
+def _normalize_public_endpoint(endpoint: str) -> str:
+    parsed = urlsplit(endpoint)
+    if not parsed.hostname:
+        return endpoint
+    host = public_host_for_domain(parsed.hostname)
+    if host == parsed.hostname:
+        return endpoint
+    userinfo = ""
+    if parsed.username is not None:
+        userinfo = parsed.username
+        if parsed.password is not None:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    port = f":{parsed.port}" if parsed.port is not None else ""
+    return urlunsplit((parsed.scheme, f"{userinfo}{host}{port}", parsed.path, parsed.query, parsed.fragment))
+
+
 def restore_direct_state(state: TunnelState) -> bool:
     """Reload persisted direct-mode state into ``state`` in-place.
 
@@ -191,7 +210,7 @@ def restore_direct_state(state: TunnelState) -> bool:
         path = _state_file_path()
         if not os.path.exists(path):
             if db_enabled is True and db_endpoint and db_endpoint.lower().startswith("https://"):
-                state.public_endpoint = db_endpoint
+                state.public_endpoint = _normalize_public_endpoint(db_endpoint)
                 state.forward_port = 3000
                 state.started_at = iso_z_now()
                 logger.info("[tunnel] restored direct-mode share state from share_db for %s", state.public_endpoint)
@@ -202,7 +221,7 @@ def restore_direct_state(state: TunnelState) -> bool:
                 for cfg in config.list_configs():
                     rf = cfg.get("remote_frontend")
                     if isinstance(rf, dict) and rf.get("domain_name"):
-                        domain = rf["domain_name"].strip()
+                        domain = public_host_for_domain(rf["domain_name"].strip())
                         state.public_endpoint = f"https://{domain}"
                         state.forward_port = 3000
                         state.started_at = iso_z_now()
@@ -221,10 +240,10 @@ def restore_direct_state(state: TunnelState) -> bool:
         endpoint = data.get("public_endpoint")
         if not endpoint:
             return False
-        state.public_endpoint = endpoint
+        state.public_endpoint = _normalize_public_endpoint(endpoint)
         state.forward_port = data.get("forward_port", 3000)
         state.started_at = iso_z_now()
-        logger.info("[tunnel] restored direct-mode share state for %s", endpoint)
+        logger.info("[tunnel] restored direct-mode share state for %s", state.public_endpoint)
         return True
     except Exception:
         logger.exception("[tunnel] failed to restore direct-mode state")
