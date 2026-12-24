@@ -1391,11 +1391,11 @@ def _rum_live_events_compute(
             "ttfb_end": max_ts + timedelta(minutes=1),
         }
         if n_rids:
-            match_clauses.append("req_id IN {needed_rids:Array(String)}")
-            backfill_params["needed_rids"] = n_rids
+            match_clauses.append("req_id IN JSONExtract({needed_rids:String}, 'Array(String)')")
+            backfill_params["needed_rids"] = json.dumps(n_rids)
         if n_cids:
-            match_clauses.append("client_id IN {needed_cids:Array(String)}")
-            backfill_params["needed_cids"] = n_cids
+            match_clauses.append("client_id IN JSONExtract({needed_cids:String}, 'Array(String)')")
+            backfill_params["needed_cids"] = json.dumps(n_cids)
         return service.client.execute(
             f"/* rum_live_ttfb_backfill */ SELECT event_timestamp AS timestamp, client_id AS cid, "
             f"coalesce(nullIf(req_id, ''), coalesce(toString(request_event_id), '')) AS req_id, metric_value "

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections import Counter
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 
 from backend.core.clickhouse.client import PendingBatchSnapshot
+from backend.core.clickhouse.params import _parameter
 from backend.high_scale._common import build_published_facts_where, request_filter_clauses
 from backend.high_scale.archive import ServingWatermark
 from backend.high_scale.dashboard import aggregates, field_values
@@ -619,6 +621,8 @@ def test_field_values_asn_limit_forwarding_and_name_search(monkeypatch: pytest.M
     class _Client:
         def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
             p = dict(params or {})
+            for value in p.values():
+                _parameter(value)
             calls.append((sql, p))
             if "FROM request_aggregates" in sql and "AS total_count" in sql:
                 return [{"total_count": 30}]
@@ -629,7 +633,8 @@ def test_field_values_asn_limit_forwarding_and_name_search(monkeypatch: pytest.M
                 ]
             if "FROM request_facts" in sql:
                 if "matched_asn_strs" in p:
-                    assert "15169" in p["matched_asn_strs"]
+                    assert "JSONExtract({matched_asn_strs:String}, 'Array(String)')" in sql
+                    assert "15169" in json.loads(p["matched_asn_strs"])
                 return [{"v": "15169", "c": 12}]
             return []
 
@@ -674,8 +679,8 @@ def test_field_values_asn_limit_forwarding_and_name_search(monkeypatch: pytest.M
         _END,
     )
     facts_sql, facts_params = next((sql, p) for sql, p in calls if "FROM request_facts" in sql)
-    assert "matched_asn_strs" in facts_sql
-    assert "15169" in facts_params["matched_asn_strs"]
+    assert "JSONExtract({matched_asn_strs:String}, 'Array(String)')" in facts_sql
+    assert "15169" in json.loads(facts_params["matched_asn_strs"])
     assert [(v.value, v.count, v.label) for v in filtered_name.values] == [
         (15169, 12, "Google LLC, US (15169)"),
     ]
@@ -687,6 +692,8 @@ def test_field_values_country_pop_and_virtual_cards_parity(monkeypatch: pytest.M
     class _Client:
         def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
             p = dict(params or {})
+            for value in p.values():
+                _parameter(value)
             calls.append((sql, p))
             dim = p.get("dimension")
             if "FROM request_aggregates" in sql and "AS total_count" in sql:
@@ -710,10 +717,12 @@ def test_field_values_country_pop_and_virtual_cards_parity(monkeypatch: pytest.M
                 return [{"v": "rare-transition", "c": 4}]
             if "FROM request_facts" in sql:
                 if "matched_countries" in p:
-                    assert "DE" in p["matched_countries"]
+                    assert "JSONExtract({matched_countries:String}, 'Array(String)')" in sql
+                    assert "DE" in json.loads(p["matched_countries"])
                     return [{"v": "DE", "c": 8}]
                 if "matched_pops" in p:
-                    assert "DEN" in p["matched_pops"]
+                    assert "JSONExtract({matched_pops:String}, 'Array(String)')" in sql
+                    assert "DEN" in json.loads(p["matched_pops"])
                     return [{"v": "DEN", "c": 7}]
             return []
 

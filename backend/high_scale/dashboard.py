@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -1971,11 +1972,11 @@ def field_values(
             if len(asn_matched) <= 2000:
                 params["search_pat"] = f"%{req.search}%"
                 if asn_matched:
-                    params["matched_asn_strs"] = sorted(str(a) for a in asn_matched)
+                    params["matched_asn_strs"] = json.dumps(sorted(str(a) for a in asn_matched))
                     clauses.append(
                         f"({sql_col} ILIKE {{search_pat:String}} "
                         f"OR concat('AS', {sql_col}) ILIKE {{search_pat:String}} "
-                        f"OR {sql_col} IN {{matched_asn_strs:Array(String)}})"
+                        f"OR {sql_col} IN JSONExtract({{matched_asn_strs:String}}, 'Array(String)'))"
                     )
                 else:
                     clauses.append(
@@ -1987,9 +1988,10 @@ def field_values(
             params["search_pat"] = f"%{req.search}%"
             matched_country_list = _matching_country_codes(req.search)
             if matched_country_list:
-                params["matched_countries"] = matched_country_list
+                params["matched_countries"] = json.dumps(matched_country_list)
                 clauses.append(
-                    f"({sql_col} ILIKE {{search_pat:String}} OR upper({sql_col}) IN {{matched_countries:Array(String)}})"
+                    f"({sql_col} ILIKE {{search_pat:String}} "
+                    f"OR upper({sql_col}) IN JSONExtract({{matched_countries:String}}, 'Array(String)'))"
                 )
             else:
                 clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
@@ -1997,9 +1999,10 @@ def field_values(
             params["search_pat"] = f"%{req.search}%"
             matched_pop_list = _matching_pop_codes(req.search)
             if matched_pop_list:
-                params["matched_pops"] = matched_pop_list
+                params["matched_pops"] = json.dumps(matched_pop_list)
                 clauses.append(
-                    f"({sql_col} ILIKE {{search_pat:String}} OR upper({sql_col}) IN {{matched_pops:Array(String)}})"
+                    f"({sql_col} ILIKE {{search_pat:String}} "
+                    f"OR upper({sql_col}) IN JSONExtract({{matched_pops:String}}, 'Array(String)'))"
                 )
             else:
                 clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")

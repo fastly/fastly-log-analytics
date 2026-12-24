@@ -24,6 +24,7 @@ from psycopg_pool import ConnectionPool
 
 from backend.config import ClickHouseConfig
 from backend.core.clickhouse import ClickHouseClient
+from backend.core.clickhouse.params import _parameter
 from backend.core.request_context import build_request_context
 from backend.high_scale.archive import (
     ServingWatermark,
@@ -996,7 +997,10 @@ def test_live_events_ignore_synthetic_beacon_ttfb_and_prefer_req_id_vital_ttfb()
     # Verify out-of-window backfill runs scoped by req_id, handles sub-15ms TIME_TO_FIRST_BYTE, and skips extra query when already resolved
     class _BackfillClient(_EnvClient):
         def execute(self, sql, params=None):
-            self.calls.append((sql, params or {}))
+            p = dict(params or {})
+            for value in p.values():
+                _parameter(value)
+            self.calls.append((sql, p))
             if "rum_live_ttfb_backfill" in sql:
                 return [
                     {
@@ -1026,8 +1030,15 @@ def test_live_events_ignore_synthetic_beacon_ttfb_and_prefer_req_id_vital_ttfb()
     bf_events = rum_live_events(service_for(bf_client), START, END, 50)
     assert bf_events[0]["raw_log"]["ttfb"] == 8
     bf_sql, bf_params = bf_client.sql("rum_live_ttfb_backfill")
-    assert "req_id IN {needed_rids:Array(String)}" in bf_sql
-    assert bf_params["needed_rids"] == ["req-bf-1"]
+    assert "req_id IN JSONExtract({needed_rids:String}, 'Array(String)')" in bf_sql
+    assert json.loads(bf_params["needed_rids"]) == ["req-bf-1"]
+
+    cid_bf_client = _BackfillClient(live_rows=[{**bf_rows[0], "req_id": ""}])
+    cid_bf_events = rum_live_events(service_for(cid_bf_client), START, END, 50)
+    assert cid_bf_events[0]["raw_log"]["ttfb"] == 8
+    cid_bf_sql, cid_bf_params = cid_bf_client.sql("rum_live_ttfb_backfill")
+    assert "client_id IN JSONExtract({needed_cids:String}, 'Array(String)')" in cid_bf_sql
+    assert json.loads(cid_bf_params["needed_cids"]) == ["cid-backfill"]
 
     already_resolved_rows = [
         dict.fromkeys(_LIVE_STR_KEYS, "")
