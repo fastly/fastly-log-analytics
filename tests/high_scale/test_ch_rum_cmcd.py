@@ -252,12 +252,27 @@ def test_cmcd_projects_minimal_columns_per_task_and_hashes_sid() -> None:
         assert col not in sess_events
 
     sb_sql = by_marker["cmcd:session_breakdowns"]
-    sb_events = sb_sql.split("WITH events AS (", 1)[1].split("), sess_agg AS", 1)[0]
-    assert "cityHash64(cmcd['sid']) AS sid_h" in sb_events
-    assert "cmcd['sid'] AS sid," not in sb_events
-    for col in ("event_timestamp AS ts", "cmcd['sf']", "cmcd['st']", "cmcd['tb']", "cmcd['su']"):
-        assert col not in sb_events
-    assert "GROUP BY GROUPING SETS ((cid, sid_h), (country, sid_h), (asn, sid_h))" in sb_sql
+    country_part, br_bl_part = sb_sql.split(" UNION ALL ", 1)
+    assert "country != ''" in country_part
+    assert "quantileTDigestIf(0.5)(mtp" in country_part
+    assert "quantileTDigest(0.5)(mtp)" in country_part
+    for col in ("event_timestamp AS ts", "cmcd['cid']", "cmcd['br']", "cmcd['bl']", "asn"):
+        assert col not in country_part
+    assert "cityHash64(cmcd['sid']) AS sid_h" in br_bl_part
+    assert "cmcd['sid'] AS sid," not in br_bl_part
+    assert "WHERE cid != '' OR asn IS NOT NULL" in br_bl_part
+    assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in br_bl_part
+    assert "quantileTDigest" not in br_bl_part
+    for col in (
+        "event_timestamp AS ts",
+        "country",
+        "cmcd['mtp']",
+        "cmcd['sf']",
+        "cmcd['st']",
+        "cmcd['tb']",
+        "cmcd['su']",
+    ):
+        assert col not in br_bl_part
 
     bd_sql = by_marker["cmcd:breakdowns"]
     bd_events = bd_sql.split("WITH events AS (", 1)[1].split(") SELECT", 1)[0]
@@ -290,6 +305,80 @@ def test_cmcd_projects_minimal_columns_per_task_and_hashes_sid() -> None:
     ot_select = ot_events.split("FROM ", 1)[0]
     assert "cmcd['ot'] AS ot" in ot_select
     assert "cmcd['sid']" not in ot_select and "cmcd['sf']" not in ot_select
+
+
+def test_cmcd_session_breakdown_variants_specialize_aggregates_and_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _empty(_sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    class _FakeLiveClient(_RecordingCHClient):
+        def __init__(self) -> None:
+            super().__init__(_empty)
+            self._http = SimpleNamespace(_transport=object())
+
+    req = CmcdRequest(bucket_seconds=300, top_n=10)
+    monkeypatch.setattr(hs_cmcd, "_is_live_clickhouse_client", lambda _c: True)
+
+    # Folded with sessions_ts only (no duration dist): sess_only omits max(ts) and GROUPING SETS;
+    # 2 dims (content + country) emits a single-dim cid branch without GROUPING SETS or row_number().
+    live = _FakeLiveClient()
+    svc_live = SimpleNamespace(service_id="svc-variants-live", client=live)
+    hs_cmcd.cmcd_aggregates(
+        svc_live,
+        req,
+        "2026-11-25T10:00:00Z",
+        "2026-11-25T10:20:00Z",
+        {"sessions_ts", "top_content", "rebuffer_by_country"},
+        False,
+    )  # type: ignore[arg-type]
+    folded_sql = next(sql for sql, _, _ in live.calls if "/* cmcd:sessions_and_breakdowns */" in sql)
+    sess_b, country_b, content_b = folded_sql.split(" UNION ALL ")
+    assert "min(ts) AS first_ts" in sess_b and "max(ts)" not in sess_b
+    assert "GROUPING SETS" not in sess_b and "quantileTDigest" not in sess_b and "sumIf(br," not in sess_b
+    assert "WHERE country != ''" in country_b and "quantileTDigestIf(0.5)(mtp" in country_b
+    assert "sumIf(br," not in country_b and "sumIf(bl," not in country_b
+    assert "WHERE cid != ''" in content_b and "GROUP BY cid, sid_h" in content_b
+    assert "GROUPING SETS" not in content_b and "row_number()" not in content_b
+    assert "quantileTDigest" not in content_b and "asn" not in content_b
+
+    # Folded with session_duration_dist only (no sessions_ts): sess_only omits first_ts and GROUPING SETS.
+    hs_cmcd._memo.cache.clear()
+    live.calls.clear()
+    hs_cmcd.cmcd_aggregates(
+        svc_live,
+        req,
+        "2026-11-25T10:00:00Z",
+        "2026-11-25T10:20:00Z",
+        {"session_duration_dist", "rebuffer_by_country", "rebuffer_by_asn"},
+        False,
+    )  # type: ignore[arg-type]
+    dur_sql = next(sql for sql, _, _ in live.calls if "/* cmcd:sessions_and_breakdowns */" in sql)
+    dur_sess_b, _, dur_asn_b = dur_sql.split(" UNION ALL ")
+    assert "first_ts" not in dur_sess_b and "max(ts)" in dur_sess_b and "GROUPING SETS" not in dur_sess_b
+    assert "WHERE asn IS NOT NULL" in dur_asn_b and "GROUP BY asn, sid_h" in dur_asn_b
+    assert "GROUPING SETS" not in dur_asn_b and "row_number()" not in dur_asn_b
+
+    # Non-live content + asn (no country): single branch, no UNION ALL, no quantileTDigest.
+    hs_cmcd._memo.cache.clear()
+    monkeypatch.setattr(hs_cmcd, "_is_live_clickhouse_client", lambda _c: False)
+    nonlive = _RecordingCHClient(_empty)
+    svc_nonlive = SimpleNamespace(service_id="svc-variants-nonlive", client=nonlive)
+    hs_cmcd.cmcd_aggregates(
+        svc_nonlive,
+        req,
+        "2026-11-25T10:00:00Z",
+        "2026-11-25T10:20:00Z",
+        {"top_content", "rebuffer_by_asn"},
+        False,
+    )  # type: ignore[arg-type]
+    sb_sql = next(sql for sql, _, _ in nonlive.calls if "/* cmcd:session_breakdowns */" in sql)
+    assert "UNION ALL" not in sb_sql
+    assert "quantileTDigest" not in sb_sql
+    assert "WHERE cid != '' OR asn IS NOT NULL" in sb_sql
+    assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in sb_sql
+    assert "avgIf(br," in sb_sql and "avgIf(bl," in sb_sql
 
 
 def test_rum_analytics_applies_prewhere_and_fuses_slowest_queries(monkeypatch: pytest.MonkeyPatch) -> None:

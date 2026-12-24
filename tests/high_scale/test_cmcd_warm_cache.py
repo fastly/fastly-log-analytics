@@ -270,9 +270,14 @@ def test_cmcd_breakdowns_consolidate_flat_dimensions_with_grouping_sets_and_no_s
 
     cmcd_aggregates(svc, req, "2026-09-14T10:00:00Z", "2026-09-14T10:20:00Z", ALL_SECTIONS, False)
     sess_breakdown_sql = next(sql for sql, _ in client.calls if "/* cmcd:session_breakdowns */" in sql)
-    assert "GROUP BY GROUPING SETS ((cid, sid_h), (country, sid_h), (asn, sid_h))" in sess_breakdown_sql
-    assert "WITH events AS (" in sess_breakdown_sql
-    assert sess_breakdown_sql.count("FROM cmcd_projection_facts") == 1
+    country_branch, br_bl_branch = sess_breakdown_sql.split(" UNION ALL ", 1)
+    assert "WHERE country != ''" in country_branch
+    assert "quantileTDigestIf(0.5)(mtp" in country_branch
+    assert "avgIf(br," not in country_branch and "avgIf(bl," not in country_branch
+    assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in br_bl_branch
+    assert "WHERE cid != '' OR asn IS NOT NULL" in br_bl_branch
+    assert "quantileTDigest" not in br_bl_branch
+    assert sess_breakdown_sql.count("FROM cmcd_projection_facts") == 2
     breakdown_sql = next(sql for sql, _ in client.calls if "/* cmcd:breakdowns */" in sql)
     assert "SELECT * FROM (" not in breakdown_sql
     assert "GROUP BY GROUPING SETS ((ot), (sf))" in breakdown_sql
