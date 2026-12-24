@@ -1868,7 +1868,7 @@ def _surviving_stores(name: str = "team-a") -> dict[str, list[dict]]:
             "--mode",
             "fos",
             "--base-url",
-            "https://team-a.global.ssl.fastly.net",
+            "https://team-a.freetls.fastly.net",
             "--service-id",
             "svc123",
             "--bucket",
@@ -1908,7 +1908,7 @@ def test_recover_fos_rejects_removed_use_fos_keys_flag(capsys: pytest.CaptureFix
                 "--mode",
                 "fos",
                 "--base-url",
-                "https://team-a.global.ssl.fastly.net",
+                "https://team-a.freetls.fastly.net",
                 "--service-id",
                 "svc123",
                 "--bucket",
@@ -2340,7 +2340,7 @@ def test_recover_fos_posts_with_origin_json_cookie_and_returns_response(
             "--mode",
             "fos",
             "--base-url",
-            "https://team-a.global.ssl.fastly.net",
+            "https://team-a.freetls.fastly.net",
             "--service-id",
             "svc123",
             "--bucket",
@@ -2356,8 +2356,8 @@ def test_recover_fos_posts_with_origin_json_cookie_and_returns_response(
     assert len(seen) == 1
     req = seen[0]
     assert req.method == "POST"
-    assert str(req.url) == "https://team-a.global.ssl.fastly.net/api/admin/provision/recover"
-    assert req.headers["origin"] == "https://team-a.global.ssl.fastly.net"
+    assert str(req.url) == "https://team-a.freetls.fastly.net/api/admin/provision/recover"
+    assert req.headers["origin"] == "https://team-a.freetls.fastly.net"
     assert req.headers["content-type"].startswith("application/json")
     assert req.headers["cookie"] == "fla_session=sentinel-session-cookie"
     body = json.loads(req.content)
@@ -2398,7 +2398,7 @@ def test_recover_fos_error_redacts_body_token_and_cookie(
             "--mode",
             "fos",
             "--base-url",
-            "https://team-a.global.ssl.fastly.net",
+            "https://team-a.freetls.fastly.net",
             "--service-id",
             "svc123",
             "--bucket",
@@ -2440,7 +2440,7 @@ def test_recover_fos_derives_base_url_from_inventory_and_rejects_http_url(
     )
     assert rc == 0
     plan = json.loads(capsys.readouterr().out)
-    assert plan["base_url"] == "https://team-inv.global.ssl.fastly.net"
+    assert plan["base_url"] == "https://team-inv.freetls.fastly.net"
     assert plan["writes"] is False
 
     monkeypatch.setattr(
@@ -2618,6 +2618,7 @@ def test_idempotent_reuse_of_persisted_and_legacy_inventory_domains(tmp_path: Pa
         "compute": "team-a.edgecompute.app",
         "worker": "team-a-worker.edgecompute.app",
     }
+    assert plan["public_base_url"] == "https://team-a.freetls.fastly.net"
     assert plan["generated_domains"] == {"front": False, "compute": False, "worker": False}
 
 
@@ -2708,6 +2709,12 @@ def test_recover_relink_reuses_surviving_legacy_fastly_and_config_domains(
     assert inv["services"]["compute"]["domain"] == "team-a.edgecompute.app"
     assert inv["services"]["worker"]["domain"] == "team-a-worker.edgecompute.app"
     assert inv["services"]["front"]["domain"] == "team-a.global.ssl.fastly.net"
+    config_puts = {
+        path.rsplit("/", 1)[-1]: payload["item_value"]
+        for method, path, payload, _form in api.calls
+        if method == "PUT" and "/resources/stores/config/" in path and "/item/" in path
+    }
+    assert config_puts["public_base_url"] == "https://team-a.freetls.fastly.net"
 
 
 def test_recover_relink_preserves_existing_freetls_public_base_url(
