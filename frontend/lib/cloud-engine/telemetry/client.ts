@@ -1107,6 +1107,7 @@ export function readFosDeletions(
   options?: {
     user?: string;
     role?: string;
+    manifestTo?: string;
     signal?: AbortSignal;
     onProgress?: (progress: RunProgress) => void;
   },
@@ -1123,6 +1124,9 @@ export function readFosDeletions(
         {
           from: range.from,
           to: range.to,
+          ...(options?.manifestTo !== undefined
+            ? { manifestTo: options.manifestTo }
+            : {}),
           signal,
           onProgress,
         },

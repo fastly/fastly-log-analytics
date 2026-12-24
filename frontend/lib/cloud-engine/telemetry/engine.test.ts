@@ -2653,4 +2653,149 @@ describe("tagged compact files (Rust parity)", () => {
     });
     expect(listCalls).toBe(5);
   });
+
+  it("readFosDeletions manifestTo widens only the manifest LIST and slices back to [from, to] before fetching or evicting", async () => {
+    clearOpsDecodedCache();
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 12 * 3_600_000;
+    const t2 = DAY_MS + 24 * 3_600_000;
+    const k1 = windowKey(1, minute(1), 1, "aa11");
+    const k2 = windowKey(13, minute(13), 1, "bb22");
+    const staleInRange = windowKey(2, minute(2), 1, "cc33");
+    const staleAfterTo = windowKey(14, minute(14), 1, "dd44");
+    const makeBuf = (ts: number, id: string, bytesDeleted: number) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(ts)] },
+          { name: "event_id", type: "STRING", data: [id] },
+          { name: "op", type: "STRING", data: ["DELETE"] },
+          { name: "dataset", type: "STRING", data: ["pq_request"] },
+          { name: "bytes_deleted", type: "INT64", data: [BigInt(bytesDeleted)] },
+          { name: "bytes_deleted_complete", type: "BOOLEAN", data: [true] },
+        ],
+        codec: "SNAPPY",
+      });
+    const b1 = makeBuf(t0 + 3_600_000, "del-1", 512);
+    const b2 = makeBuf(t1 + 3_600_000, "del-2", 2048);
+    const f1: ManifestFile = {
+      key: k1,
+      start: new Date(t0 + 3_600_000).toISOString(),
+      end: new Date(t0 + 2 * 3_600_000).toISOString(),
+      size: b1.byteLength,
+      rows: 1,
+    };
+    const f2: ManifestFile = {
+      key: k2,
+      start: new Date(t1 + 3_600_000).toISOString(),
+      end: new Date(t1 + 2 * 3_600_000).toISOString(),
+      size: b2.byteLength,
+      rows: 1,
+    };
+    const listQueries: Array<{ from: string; to: string }> = [];
+    let completeResponses = true;
+    const makeSrc = (
+      scopeName: string,
+      fetchedFiles: string[],
+      evictedKeys: string[],
+    ): OpsSource => ({
+      cacheScope: scopeName,
+      async fetchJson(url) {
+        if (url.startsWith("/api/logs/")) return { rows: [], next_cursor: null };
+        const params = new URLSearchParams(url.split("?")[1]);
+        const fromParam = params.get("from")!;
+        const toParam = params.get("to")!;
+        listQueries.push({ from: fromParam, to: toParam });
+        const fromMs = Date.parse(fromParam);
+        const toMs = Date.parse(toParam);
+        const files = [f1, f2].filter((f) => Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs);
+        return { files, next_cursor: null, complete: completeResponses };
+      },
+      async fetchFile(k) {
+        fetchedFiles.push(k);
+        return { bytes: (k === k1 ? b1 : b2).slice(0), cached: false };
+      },
+      async cachedKeys() {
+        return [staleInRange, staleAfterTo];
+      },
+      async evict(k) {
+        evictedKeys.push(k);
+      },
+    });
+
+    const delFetched: string[] = [];
+    const delEvicted: string[] = [];
+    const logsFetched: string[] = [];
+    const logsEvicted: string[] = [];
+    const [deletions, summaryLogs] = await Promise.all([
+      readFosDeletions(makeSrc("fos-manifest-to-scope", delFetched, delEvicted), {
+        from: new Date(t0).toISOString(),
+        to: new Date(t1).toISOString(),
+        manifestTo: new Date(t2).toISOString(),
+      }),
+      readLogs(makeSrc("fos-manifest-to-scope", logsFetched, logsEvicted), "fos_usage", {
+        from: new Date(t1).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+    ]);
+
+    expect(listQueries).toEqual([{ from: new Date(t0).toISOString(), to: new Date(t2).toISOString() }]);
+    expect(deletions.stats?.listed).toBe(1);
+    expect(deletions.stats?.evicted).toBe(1);
+    expect(deletions.rows.map((r) => r.bytes_deleted)).toEqual([512]);
+    expect(delEvicted).toEqual([staleInRange]);
+    expect(delFetched).toEqual([k1]);
+    expect(logsFetched).toEqual([k2]);
+    expect(logsEvicted).toEqual([staleAfterTo]);
+    expect(summaryLogs.rows.map((r) => r.event_id)).toEqual(["del-2"]);
+
+    // manifestTo earlier than to is clamped to to.
+    clearOpsDecodedCache();
+    listQueries.length = 0;
+    await readFosDeletions(makeSrc("fos-manifest-clamp-scope", [], []), {
+      from: new Date(t0).toISOString(),
+      to: new Date(t1).toISOString(),
+      manifestTo: new Date(t0 + 3_600_000).toISOString(),
+    });
+    expect(listQueries).toEqual([{ from: new Date(t0).toISOString(), to: new Date(t1).toISOString() }]);
+
+    // Incomplete widened manifest propagates instead of slicing or succeeding.
+    clearOpsDecodedCache();
+    listQueries.length = 0;
+    completeResponses = false;
+    await expect(
+      readFosDeletions(makeSrc("fos-manifest-incomplete-scope", [], []), {
+        from: new Date(t0).toISOString(),
+        to: new Date(t1).toISOString(),
+        manifestTo: new Date(t2).toISOString(),
+      }),
+    ).rejects.toThrow("incomplete");
+
+    // Ranges > 60 days chunk via fetchManifest without re-entering loadOpsManifestCached.
+    clearOpsDecodedCache();
+    listQueries.length = 0;
+    completeResponses = true;
+    const wideFetched: string[] = [];
+    const wideEvicted: string[] = [];
+    const wideFrom = Date.parse("2026-08-29T00:00:00Z");
+    const wideSrc = makeSrc("fos-manifest-wide-scope", wideFetched, wideEvicted);
+    const wideDeletions = await readFosDeletions(wideSrc, {
+      from: new Date(wideFrom).toISOString(),
+      to: new Date(t1).toISOString(),
+      manifestTo: new Date(t2).toISOString(),
+    });
+    expect(listQueries).toHaveLength(2);
+    expect(listQueries[0].from).toBe(new Date(wideFrom).toISOString());
+    expect(listQueries[1].to).toBe(new Date(t2).toISOString());
+    expect(wideDeletions.stats?.listed).toBe(1);
+    expect(wideDeletions.rows.map((r) => r.bytes_deleted)).toEqual([512]);
+    expect(wideFetched).toEqual([k1]);
+    expect(wideEvicted).toEqual([staleInRange]);
+
+    const wideLogs = await readLogs(wideSrc, "fos_usage", {
+      from: new Date(t1).toISOString(),
+      to: new Date(t2).toISOString(),
+    });
+    expect(listQueries).toHaveLength(2);
+    expect(wideLogs.rows.map((r) => r.event_id)).toEqual(["del-2"]);
+  });
 });

@@ -1925,8 +1925,8 @@ export async function fetchUsageInput(
   ] as const;
   const settingsPromise = fetchUsageSettings(signal);
   // Yield one extra microtask after fetchUsageSettings resolves so a concurrent
-  // storageBillingIntervals call (which awaits fetchUsageSettings before reading 30d
-  // fos_usage) registers its wider fos_usage read first and this 24h read slices from it.
+  // full-range fos_usage read (or a non-default min_billed_days retry) that awaits
+  // fetchUsageSettings registers first and this 24h read slices from it.
   const afterStorageBilling = settingsPromise.then(async () => {
     await Promise.resolve();
   });
@@ -2013,7 +2013,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
   identity: { user?: string; role?: string } = currentOpsIdentity(),
   read: UsageLogReader = readLogs,
   signal?: AbortSignal,
-  options?: { deletionsOnly?: boolean },
+  options?: { deletionsOnly?: boolean; manifestTo?: string },
 ): Promise<{ rows: UsageInput["rows"][K]; complete: boolean }> {
   const startOpsEpoch = currentOpsCacheEpoch();
   assertOpsEpoch(startOpsEpoch, signal);
@@ -2026,6 +2026,9 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
       },
       {
         ...resolvedIdentity,
+        ...(options.manifestTo !== undefined
+          ? { manifestTo: options.manifestTo }
+          : {}),
         signal,
       },
     );

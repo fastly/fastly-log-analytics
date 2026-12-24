@@ -58,7 +58,7 @@ export function clearOpsDecodedCache(): void {
   clearOpsManifestCache();
 }
 
-function sliceManifestFiles(
+export function sliceManifestFiles(
   files: readonly ManifestFile[],
   fromMs: number,
   toMs: number,
