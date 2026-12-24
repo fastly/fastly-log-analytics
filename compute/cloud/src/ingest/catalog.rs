@@ -542,6 +542,8 @@ struct Preparing {
 }
 
 const MAX_PROOF_BLOCKS: usize = 16_384;
+const MAX_BLOCK_ENTRIES: usize = 256;
+const MAX_BLOCK_SUMMARIES: usize = 512;
 
 #[derive(Serialize, Deserialize)]
 struct Proof {
@@ -924,7 +926,8 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                         .into_iter()
                         .filter(|(key, _)| !new_keys.contains(key)),
                 );
-                if merged.files.len() + merged.summaries.len() + merged.replaces.len() <= 128
+                if merged.files.len() + merged.replaces.len() <= MAX_BLOCK_ENTRIES
+                    && merged.summaries.len() <= MAX_BLOCK_SUMMARIES
                     && serde_json::to_vec(&merged)
                         .map_err(|e| e.to_string())?
                         .len()
@@ -3410,5 +3413,163 @@ mod tests {
             vec![REPLACEMENT_PREPARING.to_owned()]
         );
         assert!(rt_replace.cas_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn prepare_reserving_coalesces_blocks_up_to_caps_and_splits_above_limits() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let day = day_start(hour);
+        let rt = MockRt {
+            kv: RefCell::new(BTreeMap::new()),
+            objects: RefCell::new(BTreeMap::new()),
+            remaining: Cell::new(200),
+            gets: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mk_sum = |i: i64| {
+            Output {
+            key: format!(
+                "processed/summary/request/year=2027/month=01/day=15/hour=08/summary={}-{}-s{i}-n1.parquet",
+                hour + i,
+                hour + i + 1
+            ),
+            rows: 1,
+            bytes: 100,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            metadata: None,
+        }
+        };
+        let mk_file = |i: i64| Output {
+            key: format!(
+                "processed/request/year=2027/month=01/day=15/hour=08/window={}-{}-{i}.parquet",
+                hour + i,
+                hour + i + 1
+            ),
+            rows: 1,
+            bytes: 100,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            metadata: None,
+        };
+        let read_block = |wm: &Value| -> Block {
+            let day_key = wm["catalog"]["days"][day.to_string()].as_str().unwrap();
+            let day_obj: Day = serde_json::from_slice(&rt.objects.borrow()[day_key]).unwrap();
+            let blk_key = &day_obj.hours[&hour].key;
+            serde_json::from_slice(&rt.objects.borrow()[blk_key]).unwrap()
+        };
+
+        // 1. 246 summaries + 200 raw files coalesce into a single Block when <= MANIFEST_LIMIT.
+        let mut wm = json!({});
+        let sums_a: Vec<Output> = (0..180).map(mk_sum).collect();
+        wm = prepare_reserving(&store, &wm, "s-a", "v2", &[], &sums_a, &[], &[], 0).unwrap();
+        let sums_b: Vec<Output> = (180..246).map(mk_sum).collect();
+        wm = prepare_reserving(&store, &wm, "s-b", "v2", &[], &sums_b, &[], &[], 0).unwrap();
+        let files_a: Vec<Output> = (0..200).map(mk_file).collect();
+        wm = prepare_reserving(&store, &wm, "f-a", "v2", &files_a, &[], &[], &[], 0).unwrap();
+        let blk = read_block(&wm);
+        assert_eq!(blk.summaries.len(), 246);
+        assert_eq!(blk.files.len(), 200);
+        assert!(blk.previous.is_none());
+
+        // 2. Summaries coalesce through MAX_BLOCK_SUMMARIES (512) and split on 513.
+        rt.remaining.set(200);
+        let sums_512: Vec<Output> = (0..MAX_BLOCK_SUMMARIES as i64).map(mk_sum).collect();
+        let mut wm_s = json!({});
+        wm_s =
+            prepare_reserving(&store, &wm_s, "s-512", "v2", &[], &sums_512, &[], &[], 0).unwrap();
+        let blk_512 = read_block(&wm_s);
+        assert_eq!(blk_512.summaries.len(), MAX_BLOCK_SUMMARIES);
+        assert!(blk_512.previous.is_none());
+        let sum_extra = mk_sum(MAX_BLOCK_SUMMARIES as i64);
+        wm_s = prepare_reserving(
+            &store,
+            &wm_s,
+            "s-513",
+            "v2",
+            &[],
+            std::slice::from_ref(&sum_extra),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let blk_513 = read_block(&wm_s);
+        assert_eq!(blk_513.summaries.len(), 1);
+        assert!(blk_513.previous.is_some());
+
+        // 3. Files coalesce through MAX_BLOCK_ENTRIES (256) and split on 257.
+        rt.remaining.set(200);
+        let files_256: Vec<Output> = (0..MAX_BLOCK_ENTRIES as i64).map(mk_file).collect();
+        let mut wm_f = json!({});
+        wm_f =
+            prepare_reserving(&store, &wm_f, "f-256", "v2", &files_256, &[], &[], &[], 0).unwrap();
+        let blk_256 = read_block(&wm_f);
+        assert_eq!(blk_256.files.len(), MAX_BLOCK_ENTRIES);
+        assert!(blk_256.previous.is_none());
+        let file_extra = mk_file(MAX_BLOCK_ENTRIES as i64);
+        wm_f = prepare_reserving(
+            &store,
+            &wm_f,
+            "f-257",
+            "v2",
+            std::slice::from_ref(&file_extra),
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let blk_257 = read_block(&wm_f);
+        assert_eq!(blk_257.files.len(), 1);
+        assert!(blk_257.previous.is_some());
+
+        // 4. Byte-size limit strictly splits above MANIFEST_LIMIT even with only 2 entries.
+        rt.remaining.set(200);
+        let big_a = Output {
+            md5: "a".repeat(300_000),
+            ..mk_file(0)
+        };
+        let big_b = Output {
+            md5: "b".repeat(300_000),
+            ..mk_file(1)
+        };
+        let mut wm_b = json!({});
+        wm_b = prepare_reserving(
+            &store,
+            &wm_b,
+            "big-a",
+            "v2",
+            std::slice::from_ref(&big_a),
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let blk_big_a = read_block(&wm_b);
+        assert_eq!(blk_big_a.files.len(), 1);
+        assert!(blk_big_a.previous.is_none());
+        wm_b = prepare_reserving(
+            &store,
+            &wm_b,
+            "big-b",
+            "v2",
+            std::slice::from_ref(&big_b),
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let blk_big_b = read_block(&wm_b);
+        assert_eq!(blk_big_b.files.len(), 1);
+        assert!(blk_big_b.previous.is_some());
     }
 }

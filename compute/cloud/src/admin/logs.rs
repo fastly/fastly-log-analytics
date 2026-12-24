@@ -2441,9 +2441,10 @@ impl PassChain {
     }
 }
 
-/// Extra worker passes `bundle_stage` may chain after its inline pass while a backlog remains: at
-/// about 1.8 s each, under half of [`crate::ingest::storage::WALL_STOP`].
-const MAX_BUNDLE_WORKER_PASSES: u32 = 9;
+/// Extra worker passes `bundle_stage` may chain after its inline pass while a backlog remains:
+/// bounded by the stage's remaining wall budget (`WALL_STOP - 5s`) and
+/// [`BUNDLE_CHAIN_VCPU_STOP_MS`].
+const MAX_BUNDLE_WORKER_PASSES: u32 = 16;
 /// Stop chaining those passes once the stage's own execution has spent this much vCPU, leaving
 /// headroom under 900 ms for the final dispatch, reply decoding, usage rows, and tail.
 const BUNDLE_CHAIN_VCPU_STOP_MS: u64 = 750;
