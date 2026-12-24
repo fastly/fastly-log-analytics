@@ -93,9 +93,9 @@ const EXPECTED: Record<string, [cold: number, revisit: number, reload: number]> 
   "/dashboard": [1, 1, 1],
   // /insights spans 8 days (24h + 7d baseline) so it lists view=summary first
   // (3 pages in fakeNetwork's stub), lists raw without summaries=1 (1 page) for
-  // uncovered ranges. The summary listing already covers the baseline manifest,
-  // so empty summary data does not trigger a duplicate summaries=1 listing.
-  "/insights": [4, 4, 4],
+  // uncovered ranges. Cold persists the closed-hour view=summary snapshot
+  // (5-min TTL in CacheStorage), so revisit and reload only re-list raw (1 page).
+  "/insights": [4, 1, 1],
   "/network": [1, 1, 1],
   "/security": [1, 1, 1],
   "/origin": [1, 1, 1],
