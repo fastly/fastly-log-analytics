@@ -298,6 +298,8 @@ export type Rollup = {
   loaded?: ReadonlySet<string>;
   /** `value` rows: field → value → UTC day start ms → sums (absent before any value row). */
   value?: Map<string, Map<string, Map<number, RollupValue>>>;
+  /** `filtered_value` rows: `"{filter_field}:{metric}"` → JSON `[filter_value, dim_value]` → bucket start ms → sums. */
+  filteredValue?: Map<string, Map<string, Map<number, RollupValue>>>;
   /** `value` `dim_totals` counts: field → requests over every value, kept or cut. */
   valueTotals?: Map<string, number>;
   /** `bins` `dim_totals` counts: field → requests (e.g. `verified_bot`). */
@@ -744,6 +746,7 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
   unloaded("samples", "sample");
   unloaded("series1", "series1");
   unloaded("value", "value");
+  unloaded("filteredValue", "filtered_value");
   unloaded("valueTotals", "value", "dim_totals");
   unloaded("binsTotals", "dim_totals");
   unloaded("fieldIpSketches", "all_fields_ip");
@@ -1019,6 +1022,14 @@ export async function decodeRollup(
         const sums = {} as RollupValue;
         for (const key of VALUE_KEYS) sums[key] = colNum(VALUE_COLUMNS[key], i);
         addValue((rollup.value ??= new Map()), name, String(value[i] ?? ""), t, sums);
+        break;
+      }
+      case "filtered_value": {
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        const sums = {} as RollupValue;
+        for (const key of VALUE_KEYS) sums[key] = colNum(VALUE_COLUMNS[key], i);
+        addValue((rollup.filteredValue ??= new Map()), name, String(value[i] ?? ""), t, sums);
         break;
       }
       case "overview": {
@@ -1310,6 +1321,12 @@ function mergeKept(
     if (!keep(`value/${field}`)) continue;
     for (const [value, days] of values) {
       for (const [day, sums] of days) addValue((out.value ??= new Map()), field, value, day, sums);
+    }
+  }
+  for (const [field, values] of own(rollup, "filteredValue") ?? []) {
+    if (!keep(`filtered_value/${field}`)) continue;
+    for (const [value, buckets] of values) {
+      for (const [t, sums] of buckets) addValue((out.filteredValue ??= new Map()), field, value, t, sums);
     }
   }
   for (const [field, n] of own(rollup, "valueTotals") ?? []) {
@@ -1850,6 +1867,7 @@ type EncodedRollup = {
   assetsByStatus?: [string, Record<string, number | null>][];
   samples?: [string, number, string | null, number | null, number | null, number | null, (number | null)?][];
   value?: [string, [string, [number, Record<string, number | null>][]][]][];
+  filteredValue?: [string, [string, [number, Record<string, number | null>][]][]][];
   valueTotals?: [string, number | null][];
   binsTotals?: [string, number | null][];
 };
@@ -2091,6 +2109,16 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
       ]),
     ]);
   }
+  const filteredValue = own(rollup, "filteredValue");
+  if (filteredValue && filteredValue.size > 0) {
+    payload.filteredValue = [...filteredValue].map(([field, values]) => [
+      field,
+      [...values].map(([v, buckets]) => [
+        v,
+        [...buckets].map(([t, sums]) => [t, encodeNumsRecord(sums, VALUE_KEYS)]),
+      ]),
+    ]);
+  }
   const valueTotals = own(rollup, "valueTotals");
   if (valueTotals && valueTotals.size > 0) {
     payload.valueTotals = [...valueTotals].map(([k, n]) => [k, encodeNum(n)]);
@@ -2248,6 +2276,19 @@ export function deserializeDecodedRollup(
       valueMap.set(field, vMap);
     }
     rollup.value = valueMap;
+  }
+  if (raw.filteredValue) {
+    const fvMap = new Map<string, Map<string, Map<number, RollupValue>>>();
+    for (const [field, values] of raw.filteredValue) {
+      const vMap = new Map<string, Map<number, RollupValue>>();
+      for (const [v, buckets] of values) {
+        const bMap = new Map<number, RollupValue>();
+        for (const [t, sums] of buckets) bMap.set(t, decodeNumsRecord<RollupValue>(sums, VALUE_KEYS));
+        vMap.set(v, bMap);
+      }
+      fvMap.set(field, vMap);
+    }
+    rollup.filteredValue = fvMap;
   }
   if (raw.valueTotals) {
     rollup.valueTotals = new Map(raw.valueTotals.map(([k, n]) => [k, decodeNum(n)]));
@@ -3150,6 +3191,7 @@ export function markCacheClassified(rollup: Rollup): Rollup {
   markKeyed(rollup.filteredSeries);
   for (const fields of rollup.groups?.values() ?? []) for (const values of fields.values()) for (const agg of values.values()) mark(agg);
   for (const values of rollup.value?.values() ?? []) for (const days of values.values()) for (const sums of days.values()) mark(sums);
+  for (const values of rollup.filteredValue?.values() ?? []) for (const buckets of values.values()) for (const sums of buckets.values()) mark(sums);
   if (rollup.overview) mark(rollup.overview);
   if (rollup.waterfall) mark(rollup.waterfall);
   return rollup;

@@ -6534,3 +6534,139 @@ fn untimed_group_omits_bucket_wire_overhead_and_v12_invalidates_v11() {
     let decoded = Acc::decode_partial(&base.encode_partial(), Unit::Hour).unwrap();
     assert_eq!(decoded.groups[dims_idx]["country"].values.len(), 2);
 }
+
+#[test]
+fn filtered_value_roundtrips_through_hour_partial_and_day_bundle() {
+    let start = 1_800_000_000i64;
+    let w1 = rich_window(0);
+    let w2 = rich_window(300);
+
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(w1.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(w2.clone(), 1).unwrap();
+    resumed.prune();
+    assert_eq!(
+        resumed.write(start, Some(Unit::Hour), "hour").unwrap(),
+        hour
+    );
+
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+
+    let inspect = |bytes: &[u8]| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut fv_totals = BTreeSet::new();
+        let mut status_cache_buckets = BTreeSet::new();
+        let mut status_proto_buckets = BTreeSet::new();
+        let mut status_200_hit_reqs = 0i64;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let bucket =
+                crate::ingest::arrow::col::<arrow_array::TimestampMillisecondArray>(&b, "bucket")
+                    .unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "dim_totals" && value.value(r) == "filtered_value" {
+                    fv_totals.insert(field.value(r).to_owned());
+                } else if bundle.value(r) == "filtered_value" {
+                    match field.value(r) {
+                        "status:cache" => {
+                            status_cache_buckets.insert(bucket.value(r));
+                            if value.value(r) == r#"["200","HIT"]"# {
+                                status_200_hit_reqs += reqs.value(r);
+                            }
+                        }
+                        "status:proto" => {
+                            status_proto_buckets.insert(bucket.value(r));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (
+            fv_totals,
+            status_cache_buckets,
+            status_proto_buckets,
+            status_200_hit_reqs,
+        )
+    };
+
+    let day_ms = (start * 1000).div_euclid(86_400_000) * 86_400_000;
+    let (h_totals, h_cache_bkts, h_proto_bkts, h_hit) = inspect(&hour);
+    assert_eq!(h_totals.len(), summary::FILTERED_VALUE_FIELDS.len());
+    assert_eq!(h_cache_bkts, BTreeSet::from([day_ms]));
+    assert_eq!(
+        h_proto_bkts,
+        BTreeSet::from([start * 1000, (start + 300) * 1000])
+    );
+    assert!(h_hit > 0);
+
+    let (d_totals, d_cache_bkts, d_proto_bkts, d_hit) = inspect(&day);
+    assert_eq!(d_totals.len(), summary::FILTERED_VALUE_FIELDS.len());
+    assert_eq!(d_cache_bkts, BTreeSet::from([day_ms]));
+    assert_eq!(d_proto_bkts, BTreeSet::from([start * 1000]));
+    assert_eq!(d_hit, h_hit);
+}
+
+#[test]
+fn filtered_value_is_dropped_when_merged_with_older_v3_summary() {
+    let start = 1_800_000_000i64;
+    let new_win = rich_window(0);
+    let other_win = rich_window(300);
+    let fv_idx = group_index("filtered_value").unwrap();
+    let mut old_acc = Acc::new(Unit::Hour);
+    old_acc.fold(other_win, 1).unwrap();
+    old_acc.groups[fv_idx].clear();
+    let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+    assert_eq!(flp_summary(&old_win).as_deref(), Some("3"));
+
+    for sources in [
+        [new_win.as_slice(), old_win.as_slice()],
+        [old_win.as_slice(), new_win.as_slice()],
+    ] {
+        let hour = merge(&sources, start, Unit::Hour).unwrap();
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        for bundle_bytes in [hour, day] {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bundle_bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut saw_fv = false;
+            let mut saw_fv_total = false;
+            let mut saw_filtered_rollups = false;
+            for part in reader {
+                let b = part.unwrap();
+                let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+                let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+                for r in 0..b.num_rows() {
+                    match bundle.value(r) {
+                        "filtered_value" => saw_fv = true,
+                        "dim_totals" if value.value(r) == "filtered_value" => saw_fv_total = true,
+                        "filtered_rollups" => saw_filtered_rollups = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                !saw_fv,
+                "mixed old/new v3 merge must not emit filtered_value rows"
+            );
+            assert!(
+                !saw_fv_total,
+                "mixed old/new v3 merge must not emit filtered_value dim_totals"
+            );
+            assert!(
+                saw_filtered_rollups,
+                "existing filtered_rollups must remain intact"
+            );
+        }
+    }
+}

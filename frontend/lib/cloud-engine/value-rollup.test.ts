@@ -3,7 +3,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
-import { decodeRollup, markCacheClassified, mergeRollups, type RollupResult, type RollupValue } from "./dashboard/rollup-query";
+import {
+  decodeRollup, deserializeDecodedRollup, markCacheClassified, mergeRollups, serializeDecodedRollup,
+  type RollupResult, type RollupValue,
+} from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { editSummaryRows } from "./dashboard/summary-layout-fixture";
 import { fixtureSource, fixtureSourceMarker, manifestEntry } from "./dashboard/test-fixtures";
@@ -624,8 +627,213 @@ describe("valueFromRollup", () => {
     expect(served!.rollup.lower_bound).toEqual([]);
 
     expect(valueRollupEligible("/api/value/summary", { ...reqBody, start_time: new Date(hourStart + 60_000).toISOString() })).toBe(false);
-    expect(valueRollupEligible("/api/value/summary", { ...reqBody, sections: ["overview", "caching"] })).toBe(false);
+    expect(valueRollupEligible("/api/value/summary", { ...reqBody, sections: ["overview", "caching", "network"] })).toBe(true);
+    expect(await valueFromRollup("/api/value/summary", { ...reqBody, sections: ["overview", "caching", "network"] }, sourceWith(80))).toBeNull();
+    expect(await valueFromRollup("/api/value/summary", { ...reqBody, sections: ["caching"] }, sourceWith(80))).toBeNull();
+    expect(await valueFromRollup("/api/value/summary", { ...reqBody, sections: ["network"] }, sourceWith(80))).toBeNull();
+    expect(valueRollupEligible("/api/value/summary", { ...reqBody, sections: ["overview", "security"] })).toBe(false);
     expect(valueRollupEligible("/api/value/summary", { ...reqBody, custom_filters: { tenant: { mode: "include", values: ["a"] } } })).toBe(false);
+  });
+
+  it("matches raw queryValueSummary for +status:200 on overview, caching, and network via filtered_value", async () => {
+    const startMs = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const endMs = startMs + HOUR;
+    const dayMs = Date.UTC(2027, 0, 15, 0, 0, 0);
+    const step0 = startMs;
+    const step1 = startMs + 300_000;
+    const marker = fixtureSourceMarker(["status", "cache", "edge", "resp_bytes", "elapsed", "proto", "tls", "is_ipv6", "sample_prob"], {
+      completeProbability: true,
+    });
+    const rawRows = [
+      { ts: step0 + 1_000, status: 200, cache: "HIT", edge: true, resp_bytes: 100, elapsed: 1_000, proto: "HTTP/3", tls: "TLSv1.3", is_ipv6: true },
+      { ts: step0 + 2_000, status: 200, cache: "HIT-STALE", edge: false, resp_bytes: 200, elapsed: 3_000, proto: "h2", tls: "", is_ipv6: false },
+      { ts: step0 + 3_000, status: 200, cache: "MISS-CLUSTER", edge: false, resp_bytes: 0, elapsed: 10_000, proto: "1.1", tls: "TLSv1.2", is_ipv6: true },
+      { ts: step1 + 1_000, status: 200, cache: "PASS", edge: true, resp_bytes: null, elapsed: null, proto: "HTTP/1.0", tls: "", is_ipv6: false },
+      { ts: step1 + 2_000, status: 200, cache: "ERROR", edge: true, resp_bytes: 50, elapsed: 500, proto: "-", tls: "TLSv1.3", is_ipv6: true },
+      { ts: step1 + 3_000, status: 200, cache: "SYNTH", edge: true, resp_bytes: 25, elapsed: 200, proto: null, tls: "TLSv1.3", is_ipv6: false },
+      { ts: step1 + 4_000, status: 404, cache: "MISS", edge: true, resp_bytes: 9_999, elapsed: 50_000, proto: "HTTP/2", tls: "TLSv1.3", is_ipv6: true },
+    ];
+    const rawBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rawRows.map((r) => new Date(r.ts)) },
+        { name: "ts_ms", type: "INT64", data: rawRows.map((r) => BigInt(r.ts)) },
+        { name: "status", type: "INT64", data: rawRows.map((r) => BigInt(r.status)) },
+        { name: "cache", type: "STRING", data: rawRows.map((r) => r.cache) },
+        { name: "edge", type: "BOOLEAN", data: rawRows.map((r) => r.edge) },
+        { name: "resp_bytes", type: "INT64", data: rawRows.map((r) => (r.resp_bytes === null ? null : BigInt(r.resp_bytes))) },
+        { name: "elapsed", type: "INT64", data: rawRows.map((r) => (r.elapsed === null ? null : BigInt(r.elapsed))) },
+        { name: "proto", type: "STRING", data: rawRows.map((r) => r.proto) },
+        { name: "tls", type: "STRING", data: rawRows.map((r) => r.tls) },
+        { name: "is_ipv6", type: "BOOLEAN", data: rawRows.map((r) => r.is_ipv6) },
+        { name: "sample_prob", type: "DOUBLE", data: rawRows.map(() => 1) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: rawRows.map(() => marker) },
+      ],
+    });
+    const rawKey = "processed/request/window=fv-parity.parquet";
+    const rawFile = { ...manifestEntry(rawKey, new Date(startMs).toISOString(), new Date(endMs).toISOString(), rawRows.length), size: rawBytes.byteLength };
+
+    const engine = new ParquetEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile(rawKey, "fv-parity.parquet", rawBytes, undefined, undefined, "request", { deferView: true });
+      await lease.publishView();
+      const baseReq = {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        filters: { status: { mode: "include" as const, values: ["200"] } },
+        sections: ["overview", "caching", "network"] as ("overview" | "caching" | "network")[],
+        chart_interval: "1 day",
+      };
+      const want = await queryValueSummary({ ...baseReq, engine: lease.readContext() });
+
+      type SummaryRow = {
+        bundle: string;
+        bucket: Date;
+        field: string;
+        value: string;
+        requests: bigint;
+        v2: bigint | null;
+        bytes: bigint | null;
+        count: bigint | null;
+        esum: number | null;
+        ecnt: bigint | null;
+        truncated: boolean | null;
+      };
+      const buildSummary = (opts: {
+        includeFv?: boolean;
+        includeUnsampled?: boolean;
+        truncatedFields?: ReadonlySet<string>;
+        badV2Field?: string;
+        dayBundle?: boolean;
+      } = {}) => {
+        const { includeFv = true, includeUnsampled = true, truncatedFields = new Set(), badV2Field } = opts;
+        const rows: SummaryRow[] = [];
+        const bkt = new Date(dayMs);
+        const s0 = new Date(step0);
+        const s1 = new Date(opts.dayBundle ? startMs : step1);
+        rows.push({ bundle: "overview", bucket: new Date(startMs), field: "", value: "", requests: 7n, v2: 7n, bytes: null, count: null, esum: null, ecnt: null, truncated: null });
+        if (includeUnsampled) {
+          rows.push({ bundle: "dim_totals", bucket: new Date(startMs), field: "!sampling:unsampled_v2", value: "ins_source", requests: 0n, v2: null, bytes: null, count: null, esum: null, ecnt: null, truncated: false });
+        }
+        if (includeFv) {
+          const pushTotal = (field: string, reqs: number) =>
+            rows.push({ bundle: "dim_totals", bucket: new Date(startMs), field, value: "filtered_value", requests: BigInt(reqs), v2: null, bytes: null, count: null, esum: null, ecnt: null, truncated: truncatedFields.has(field) });
+          const pushFv = (field: string, at: Date, val: string, reqs: number, extra?: { bytes: number; count: number; esum: number; ecnt: number }) =>
+            rows.push({
+              bundle: "filtered_value",
+              bucket: at,
+              field,
+              value: val,
+              requests: BigInt(reqs),
+              v2: BigInt(badV2Field === field ? reqs - 1 : reqs),
+              bytes: extra ? BigInt(extra.bytes) : null,
+              count: extra ? BigInt(extra.count) : null,
+              esum: extra ? extra.esum : null,
+              ecnt: extra ? BigInt(extra.ecnt) : null,
+              truncated: null,
+            });
+          pushTotal("status:cache", 7);
+          pushFv("status:cache", bkt, '["200","HIT"]', 2, { bytes: 300, count: 2, esum: 4_000, ecnt: 2 });
+          pushFv("status:cache", bkt, '["200","MISS"]', 1, { bytes: 0, count: 1, esum: 10_000, ecnt: 1 });
+          pushFv("status:cache", bkt, '["200","PASS"]', 1, { bytes: 0, count: 0, esum: 0, ecnt: 0 });
+          pushFv("status:cache", bkt, '["200","ERROR"]', 1, { bytes: 50, count: 1, esum: 500, ecnt: 1 });
+          pushFv("status:cache", bkt, '["200","SYNTH"]', 1, { bytes: 25, count: 1, esum: 200, ecnt: 1 });
+          pushTotal("status:shield", 2);
+          pushFv("status:shield", bkt, '["200","HIT"]', 1);
+          pushFv("status:shield", bkt, '["200","MISS"]', 1);
+          pushTotal("status:proto", 7);
+          pushFv("status:proto", s0, '["200","HTTP/3"]', 1);
+          pushFv("status:proto", s0, '["200","HTTP/2"]', 1);
+          pushFv("status:proto", s0, '["200","HTTP/1.1"]', 1);
+          pushFv("status:proto", s1, '["200","Other"]', 1);
+          pushFv("status:proto", s1, '["200",""]', 2);
+          pushTotal("status:tls", 7);
+          pushFv("status:tls", bkt, '["200","true"]', 4);
+          pushFv("status:tls", bkt, '["200","false"]', 2);
+          pushTotal("status:is_ipv6", 7);
+          pushFv("status:is_ipv6", bkt, '["200","true"]', 3);
+          pushFv("status:is_ipv6", bkt, '["200","false"]', 3);
+        }
+        return parquetWriteBuffer({
+          kvMetadata: [{ key: "flp_summary", value: "3" }],
+          columnData: [
+            { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+            { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+            { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+            { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+            { name: "requests", type: "INT64", data: rows.map((r) => r.requests) },
+            { name: "cache_state_v2_requests", type: "INT64", data: rows.map((r) => r.v2) },
+            { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => r.bytes) },
+            { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+            { name: "elapsed_sum", type: "DOUBLE", data: rows.map((r) => r.esum) },
+            { name: "elapsed_count", type: "INT64", data: rows.map((r) => r.ecnt) },
+            { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+          ],
+        });
+      };
+
+      let fvSeq = 0;
+      const makeSrc = (bytes: ArrayBuffer, key = `processed/summary/request/hour_bundle=08-c1-n7-hfv-${++fvSeq}.parquet`) => {
+        const sumFile = {
+          ...manifestEntry(key, new Date(startMs).toISOString(), new Date(endMs).toISOString(), rawRows.length),
+          size: bytes.byteLength,
+          kind: key.includes("/day_bundle=") ? ("day" as const) : ("hour" as const),
+        };
+        return fixtureSource([fixturePage([rawFile])], { [rawKey]: rawBytes, [key]: bytes }, { json: [], files: [] }, [fixturePage([sumFile])]);
+      };
+
+      const got = await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary()));
+      expect(got).not.toBeNull();
+      const { rollup: meta, ...sections } = got!;
+      expect(sections).toEqual(want);
+      expect(meta.lower_bound).toEqual([]);
+      expect(sections.overview!.cache_acceleration_factor).toBe(5);
+      expect(sections.caching!.bandwidth_saved_bytes).toBe(300);
+      expect(sections.caching!.shield_effectiveness_pct).toBe(50);
+      expect(sections.network!.http3_pct).toBe(16.7);
+      expect(sections.network!.h2_pct).toBe(16.7);
+      expect(sections.network!.tls_pct).toBe(66.7);
+      expect(sections.network!.ipv6_pct).toBe(50);
+
+      // Sub-day network series stays exact; sub-day caching falls back to raw.
+      const net5mReq = { ...baseReq, sections: ["network"] as ("network")[], chart_interval: "5 minutes" };
+      const wantNet5m = await queryValueSummary({ ...net5mReq, engine: lease.readContext() });
+      const { rollup: _m5, ...gotNet5m } = (await valueFromRollup("/api/value/summary", net5mReq, makeSrc(buildSummary())))!;
+      expect(gotNet5m).toEqual(wantNet5m);
+      expect(await valueFromRollup("/api/value/summary", { ...baseReq, chart_interval: "1 hour" }, makeSrc(buildSummary()))).toBeNull();
+
+      // Day bundle (1-hour step) cannot answer 5-minute protocol_time_series.
+      expect(await valueFromRollup(
+        "/api/value/summary",
+        net5mReq,
+        makeSrc(buildSummary({ dayBundle: true }), "processed/summary/request/day_bundle=2027-01-15-c1-n7-hfv.parquet"),
+      )).toBeNull();
+
+      // Absent filtered_value, truncated metric, or legacy cache_state_v2_requests falls back to null.
+      expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ includeFv: false })))).toBeNull();
+      expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ truncatedFields: new Set(["status:proto"]) })))).toBeNull();
+      expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ badV2Field: "status:cache" })))).toBeNull();
+      expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ badV2Field: "status:shield" })))).toBeNull();
+
+      // Without unsampled proof, ipv6_pct is null while other network metrics stay exact.
+      const noProof = await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ includeUnsampled: false })));
+      expect(noProof!.network!.ipv6_pct).toBeNull();
+      expect(noProof!.network!.tls_pct).toBe(66.7);
+
+      // Unmatched value with uncut filtered_value matches empty raw result.
+      const emptyReq = { ...baseReq, filters: { status: { mode: "include" as const, values: ["418"] } } };
+      const wantEmpty = await queryValueSummary({ ...emptyReq, engine: lease.readContext() });
+      const { rollup: _me, ...gotEmpty } = (await valueFromRollup("/api/value/summary", emptyReq, makeSrc(buildSummary())))!;
+      expect(gotEmpty).toEqual(wantEmpty);
+
+      // Decoded rollup cache serialization preserves filteredValue.
+      const decoded = (await decodeRollup(buildSummary(), 300_000, VALUE_FILTERED_SUMMARY_SPEC))!;
+      const roundtripped = deserializeDecodedRollup(serializeDecodedRollup(decoded), VALUE_FILTERED_SUMMARY_SPEC)!;
+      expect(roundtripped.filteredValue).toEqual(decoded.filteredValue);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
   });
 
   it("reads overview.threats_blocked and UA bots from rollups when waf/ua are logged, leaving active waf security to raw scan", async () => {
@@ -669,8 +877,13 @@ describe("valueFromRollup", () => {
     expect([...(VALUE_SUMMARY_SPEC.only.get("io_in_sum") ?? [])]).toEqual(["value"]);
     expect([...(VALUE_SUMMARY_SPEC.only.get("total_bandwidth_bytes") ?? [])]).toEqual(["overview"]);
     expect([...(VALUE_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "value"]);
-    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("requests") ?? [])]).toEqual(["filtered_rollups"]);
-    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["filtered_rollups"]);
+    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("requests") ?? [])]).toEqual(["filtered_rollups", "filtered_value"]);
+    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["filtered_rollups", "filtered_value"]);
+    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("count") ?? [])]).toEqual(["filtered_value"]);
+    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("elapsed_sum") ?? [])]).toEqual(["filtered_value"]);
+    expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("elapsed_count") ?? [])]).toEqual(["filtered_value"]);
+    expect(VALUE_FILTERED_SUMMARY_SPEC.groups.has("filtered_value")).toBe(true);
+    expect([...(VALUE_FILTERED_SUMMARY_SPEC.fields?.get("ins_source") ?? [])]).toEqual(["!sampling:unsampled_v2"]);
     expect(VALUE_SUMMARY_SPEC.groups.has("assets")).toBe(true);
     expect([...(VALUE_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toContain("assets");
     expect([...(VALUE_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["assets", "bins", "overview", "series5", "value"]);

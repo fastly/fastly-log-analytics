@@ -94,12 +94,14 @@ const LEGACY_LATENCY_STATES: Partial<Record<CacheOutcome, ReadonlySet<string>>> 
   miss: new Set(["MISS"]),
 };
 
+const FILTERED_VALUE_SECTIONS = new Set<string>(["overview", "caching", "network"]);
+
 /** Whether summaries may answer this /fastly-value read at all, before any range or listing is resolved. */
 export function valueRollupEligible(path: string, body: ValueRollupBody): boolean {
   if (!/^\/api\/value\/summary\/*$/.test(path)) return false;
   if (hasFilterValues(body.filters, body.custom_filters)) {
     if (!Array.isArray(body.sections) || body.sections.length === 0) return false;
-    if (!body.sections.every((section) => section === "overview")) return false;
+    if (!body.sections.every((section) => FILTERED_VALUE_SECTIONS.has(section))) return false;
     return singleLowCardFilter(body.filters, body.custom_filters, body) !== null;
   }
   const servable = new Set<string>(VALUE_ROLLUP_SECTIONS);
@@ -507,6 +509,199 @@ export function valueSummaryFromRollup(
   return pick();
 }
 
+function filteredValueRows(
+  rollup: Rollup,
+  filter: FilteredRollupFilter,
+  metric: string,
+): { totals: Map<string, RollupValue>; byBucket: Map<number, Map<string, RollupValue>> } | null {
+  if (rollup.loaded && !rollup.loaded.has("filtered_value")) return null;
+  const field = `${filter.field}:${metric}`;
+  if (!rollup.present?.has(`filtered_value/${field}`)) return null;
+  if (rollup.truncated.has(`filtered_value/${field}`)) return null;
+  const totals = new Map<string, RollupValue>();
+  const byBucket = new Map<number, Map<string, RollupValue>>();
+  for (const [encodedKey, buckets] of rollup.filteredValue?.get(field) ?? []) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(encodedKey);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") {
+      return null;
+    }
+    const [fVal, dimVal] = parsed;
+    if (fVal !== filter.value) continue;
+    const intoTotal = totals.get(dimVal) ?? emptyValue();
+    totals.set(dimVal, intoTotal);
+    for (const [bkt, sums] of buckets) {
+      if (!cacheOutcomesKnown(sums)) return null;
+      addValue(intoTotal, sums);
+      const bucketMap = byBucket.get(bkt) ?? new Map<string, RollupValue>();
+      byBucket.set(bkt, bucketMap);
+      const intoBucket = bucketMap.get(dimVal) ?? emptyValue();
+      bucketMap.set(dimVal, intoBucket);
+      addValue(intoBucket, sums);
+    }
+  }
+  return { totals, byBucket };
+}
+
+function filteredValueSummary(
+  result: RollupResult,
+  filter: FilteredRollupFilter,
+  body: ValueRollupBody,
+): (Partial<ValueSummary> & { rollup: NetworkRollupMeta & { logged_hours?: LoggedHour[] } }) | null {
+  const { rollup } = result;
+  const sections = (body.sections ?? []) as (keyof ValueSummary)[];
+  const want = (section: keyof ValueSummary) => sections.includes(section);
+  const daily = (CHART_INTERVAL_SECONDS[body.chart_interval ?? "1 day"] ?? 86400) === 86400;
+  if (want("caching") && !daily) return null;
+
+  const needCache = want("overview") || want("caching");
+  const needShield = want("caching");
+  const needNet = want("network");
+  const cacheData = needCache ? filteredValueRows(rollup, filter, "cache") : null;
+  const shieldData = needShield ? filteredValueRows(rollup, filter, "shield") : null;
+  const protoData = needNet ? filteredValueRows(rollup, filter, "proto") : null;
+  const tlsData = needNet ? filteredValueRows(rollup, filter, "tls") : null;
+  const ipv6Data = needNet ? filteredValueRows(rollup, filter, "is_ipv6") : null;
+
+  if ((needCache && !cacheData) || (needShield && !shieldData) || (needNet && (!protoData || !tlsData || !ipv6Data))) {
+    return sections.length === 1 && sections[0] === "overview"
+      ? filteredValueOverview(result, filter)
+      : null;
+  }
+
+  const meta: NetworkRollupMeta & { logged_hours?: LoggedHour[] } = {
+    data_from: new Date(result.dataFromMs).toISOString(),
+    data_through: new Date(result.dataThroughMs).toISOString(),
+    approximate: [],
+    lower_bound: [],
+  };
+  const out = emptyValueSummary();
+  const pick = () => ({ ...Object.fromEntries(sections.map((section) => [section, out[section]])), rollup: meta });
+
+  const total = sumOf((cacheData ?? protoData)!.totals.values()).requests;
+  if (!total) return pick();
+
+  if (cacheData) {
+    const byClass = cacheData.totals;
+    const cls = (name: string) => byClass.get(name) ?? emptyValue();
+    const hasCache = [...byClass].some(([name, v]) => name !== "" && v.requests > 0);
+    const hits = cls("HIT").requests;
+    const offload = hasCache ? roundTo((hits * 100) / total, 1) : null;
+    const avgOf = (v: RollupValue) => (v.elapsedCount ? roundTo(v.elapsedSum / v.elapsedCount / 1000, 2) : null);
+    const avgHit = avgOf(cls("HIT"));
+    const avgMiss = avgOf(cls("MISS"));
+    const acceleration = avgHit !== null && avgHit > 0 && avgMiss !== null ? roundTo(avgMiss / avgHit, 1) : null;
+    const bytes = sumOf(byClass.values());
+
+    if (want("overview")) {
+      out.overview = {
+        total_requests: total,
+        total_bandwidth_bytes: bytes.bytesCount ? roundTo(bytes.respBytes, 2) : null,
+        origin_offload_pct: offload,
+        cache_acceleration_factor: acceleration,
+        threats_blocked: null,
+        edge_hit_requests: hasCache ? hits : null,
+        origin_requests: hasCache
+          ? cls("MISS").requests + cls("PASS").requests + cls("ERROR").requests
+          : null,
+      };
+    }
+
+    if (want("caching")) {
+      const shieldByClass = shieldData!.totals;
+      const shieldHitRatio = cacheRatio({
+        hit: shieldByClass.get("HIT")?.requests ?? 0,
+        miss: shieldByClass.get("MISS")?.requests ?? 0,
+      }, "hit_ratio", 100);
+      const offloadSeries: ValuePoint[] = [];
+      const stateSeries: ValuePoint[] = [];
+      if (hasCache) {
+        for (const [day, values] of [...cacheData.byBucket].sort(([a], [b]) => a - b)) {
+          const time = new Date(day).toISOString();
+          const n = (name: string) => values.get(name)?.requests ?? 0;
+          const dayTotal = sumOf(values.values()).requests;
+          offloadSeries.push({ time, value: roundTo((n("HIT") * 100) / dayTotal, 1) });
+          for (const name of ["HIT", "MISS", "PASS"]) stateSeries.push({ time, value: n(name), category: name });
+          const other = dayTotal - n("HIT") - n("MISS") - n("PASS");
+          if (other) stateSeries.push({ time, value: other, category: "OTHER" });
+        }
+      }
+      out.caching = {
+        total_requests: total,
+        hit_requests: hasCache ? hits : 0,
+        miss_requests: hasCache ? cls("MISS").requests : null,
+        pass_requests: hasCache ? cls("PASS").requests : null,
+        synth_requests: hasCache ? cls("SYNTH").requests : null,
+        origin_offload_pct: offload,
+        bandwidth_saved_bytes: bytes.bytesCount ? cls("HIT").respBytes : null,
+        shield_effectiveness_pct: shieldHitRatio === null ? null : roundTo(shieldHitRatio, 1),
+        offload_time_series: offloadSeries,
+        cache_state_time_series: stateSeries,
+      };
+    }
+  }
+
+  if (want("network")) {
+    const protoTotals = protoData!.totals;
+    let protocolSamples = 0;
+    let h3Total = 0;
+    let h2Total = 0;
+    for (const [dimVal, sums] of protoTotals) {
+      if (!observed(dimVal)) continue;
+      protocolSamples += sums.requests;
+      const bucket = normalizeProtocolBucket(dimVal);
+      if (bucket === "HTTP/3") h3Total += sums.requests;
+      else if (bucket === "HTTP/2") h2Total += sums.requests;
+    }
+    const tlsTrue = tlsData!.totals.get("true")?.requests ?? 0;
+    const tlsSamples = tlsTrue + (tlsData!.totals.get("false")?.requests ?? 0);
+    const ipv6True = ipv6Data!.totals.get("true")?.requests ?? 0;
+    const ipv6Samples = ipv6True + (ipv6Data!.totals.get("false")?.requests ?? 0);
+    const pct = (samples: number, n: number) => (samples ? roundTo((n * 100) / total, 1) : null);
+    const series: ValuePoint[] = [];
+    if (protocolSamples) {
+      const bucketMs = (CHART_INTERVAL_SECONDS[body.chart_interval ?? "1 day"] ?? 86400) * 1000;
+      if (bucketMs % rollup.seriesStepMs !== 0) return null;
+      const buckets = new Map<number, { total: number; h3: number; h2: number; h11: number }>();
+      for (const [rawT, dimMap] of protoData!.byBucket) {
+        const t = Math.floor(rawT / bucketMs) * bucketMs;
+        const b = buckets.get(t) ?? { total: 0, h3: 0, h2: 0, h11: 0 };
+        buckets.set(t, b);
+        for (const [dimVal, sums] of dimMap) {
+          b.total += sums.requests;
+          if (!observed(dimVal)) continue;
+          const protocol = normalizeProtocolBucket(dimVal);
+          if (protocol === "HTTP/3") b.h3 += sums.requests;
+          else if (protocol === "HTTP/2") b.h2 += sums.requests;
+          else if (protocol === "HTTP/1.1") b.h11 += sums.requests;
+        }
+      }
+      for (const [t, b] of [...buckets].sort(([a], [z]) => a - z)) {
+        const time = new Date(t).toISOString();
+        for (const [key, category] of [["h3", "HTTP/3"], ["h2", "HTTP/2"], ["h11", "HTTP/1.1"]] as const) {
+          if (b[key]) series.push({ time, value: b[key], category });
+        }
+        const other = b.total - b.h3 - b.h2 - b.h11;
+        if (other) series.push({ time, value: other, category: "Other" });
+      }
+    }
+    out.network = {
+      total_requests: total,
+      http3_pct: pct(protocolSamples, h3Total),
+      h2_pct: pct(protocolSamples, h2Total),
+      tls_pct: tlsSamples === total ? pct(tlsSamples, tlsTrue) : null,
+      ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && ipv6Samples === total
+        ? pct(ipv6Samples, ipv6True) : null,
+      protocol_time_series: series,
+    };
+  }
+  return pick();
+}
+
 function filteredValueOverview(
   result: RollupResult,
   filter: FilteredRollupFilter,
@@ -603,27 +798,37 @@ export const VALUE_SUMMARY_TAB_SPEC = defineSummarySpec({
   wholeBelowBytes: 512 * 1024,
 });
 
-/** The summary groups and columns /fastly-value reads for a filtered overview. */
+/** The summary groups and columns /fastly-value reads for filtered overview, caching, and network. */
 export const VALUE_FILTERED_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["filtered_rollups", "dim_totals"],
-  columns: ["requests", "hit_requests", "miss_requests", "pass_requests", "error_requests", CACHE_V2_COLUMN, "resp_bytes_sum"],
+  groups: ["filtered_rollups", "filtered_value", "dim_totals", "ins_source"],
+  columns: [
+    "requests", "hit_requests", "miss_requests", "pass_requests", "error_requests",
+    CACHE_V2_COLUMN, "resp_bytes_sum", "count", "elapsed_sum", "elapsed_count",
+  ],
   only: {
-    requests: ["filtered_rollups"],
-    [CACHE_V2_COLUMN]: ["filtered_rollups"],
+    requests: ["filtered_rollups", "filtered_value"],
+    [CACHE_V2_COLUMN]: ["filtered_rollups", "filtered_value"],
     hit_requests: ["filtered_rollups"],
     miss_requests: ["filtered_rollups"],
     pass_requests: ["filtered_rollups"],
     error_requests: ["filtered_rollups"],
-    resp_bytes_sum: ["filtered_rollups"],
+    resp_bytes_sum: ["filtered_rollups", "filtered_value"],
+    count: ["filtered_value"],
+    elapsed_sum: ["filtered_value"],
+    elapsed_count: ["filtered_value"],
+  },
+  fields: {
+    ins_source: ["!sampling:unsampled_v2"],
   },
 });
 
 /**
  * Answers an unfiltered Cloud /fastly-value read (or an hour-aligned single
- * low-cardinality filtered overview read) from v3 summaries, or returns null
- * when the raw scan must: unsupported filters, summaries written before the
- * `value` rows a section reads, a chart interval other than a day for a
- * section with a series, or a range the summaries don't cover (see `queryRollup`).
+ * low-cardinality filtered overview/caching/network read) from v3 summaries, or
+ * returns null when the raw scan must: unsupported filters, summaries written
+ * before the `value` / `filtered_value` rows a section reads, a chart interval
+ * other than a day for a section with a series, or a range the summaries don't
+ * cover (see `queryRollup`).
  */
 export async function valueFromRollup(
   path: string,
@@ -642,19 +847,34 @@ export async function valueFromRollup(
     const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
     if (!filter) return null;
     const filteredSpec = spec === undefined ? VALUE_FILTERED_SUMMARY_SPEC : spec;
+    const reqSections = (body.sections ?? []) as (keyof ValueSummary)[];
+    const wantCache = reqSections.includes("overview") || reqSections.includes("caching");
+    const wantShield = reqSections.includes("caching");
     const result = await queryRollup(source, {
       fromMs,
       toMs,
       signal,
       spec: filteredSpec ?? undefined,
       acceptPart: (part) => {
-        const found = rollupGroup(part, "filtered_rollups", filter.field)?.get(filter.value);
-        return !found || cacheOutcomesKnown(found);
+        if (!part.loaded || part.loaded.has("filtered_rollups")) {
+          const found = rollupGroup(part, "filtered_rollups", filter.field)?.get(filter.value);
+          if (found && !cacheOutcomesKnown(found)) return false;
+        }
+        if ((!part.loaded || part.loaded.has("filtered_value")) && (wantCache || wantShield)) {
+          const metrics = [...(wantCache ? ["cache"] : []), ...(wantShield ? ["shield"] : [])];
+          for (const metric of metrics) {
+            const rows = filteredValueRows(part, filter, metric);
+            if (part.present?.has(`filtered_value/${filter.field}:${metric}`) && !rows && !part.truncated.has(`filtered_value/${filter.field}:${metric}`)) {
+              return false;
+            }
+          }
+        }
+        return true;
       },
-      acceptPartId: `val-filt-v2:${filter.field}=${filter.value}`,
+      acceptPartId: `val-filt-v3:${filter.field}=${filter.value}:${wantCache ? "c" : ""}${wantShield ? "s" : ""}`,
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     });
-    return result ? filteredValueOverview(result, filter) : null;
+    return result ? filteredValueSummary(result, filter, body) : null;
   }
   const effectiveSpec = spec === undefined
     ? (Array.isArray(body.sections) && body.sections.length > 0 &&

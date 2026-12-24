@@ -1,17 +1,18 @@
 //! Summary Parquet writers and classification/normalization helpers.
 
 use super::accumulators::{
-    asset_type, contains_ci, count_key, ends_with_ci, lat, leg, min_opt, rank, sketch_ids, top,
-    top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol, FilterSlices,
-    FilteredAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg,
-    InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num,
-    Origin, OriginRow, OriginSeries, Overview, Pivot, Quality, RowSlots, Rows, Series, Session,
-    ShieldRouteAgg, Tally, Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
+    asset_type, contains_ci, count_key, ends_with_ci, lat, leg, min_opt, rank, sketch_ids,
+    starts_with_ci, top, top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg,
+    FieldCol, FilterSlices, FilteredAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg,
+    InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key,
+    MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries, Overview, Pivot, Quality, RowSlots,
+    Rows, Series, Session, ShieldRouteAgg, Tally, Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
-    fields, filtered_rollup_cap, ip_sketch_fields, opt_s, push_hists, schema, value_keep, Out,
-    OutSink, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS,
-    DIMS, DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
+    fields, filtered_rollup_cap, filtered_value_cap, ip_sketch_fields, opt_s, push_hists, schema,
+    value_keep, Out, OutSink, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C,
+    CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS,
+    FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
     INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
     REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
     SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
@@ -470,9 +471,142 @@ fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Seri
 /// `(sample_key, timestamp, batch, row)` of a `sample` row.
 type SampleAt = (i64, i64, usize, usize);
 
+struct FilteredValueBucket<'a> {
+    by_bucket: FastMap<i64, FastMap<(Cow<'a, str>, &'static str), ValueAgg>>,
+    overflow: bool,
+    overflow_reqs: i64,
+}
+
+impl Default for FilteredValueBucket<'_> {
+    fn default() -> Self {
+        Self {
+            by_bucket: FastMap::default(),
+            overflow: false,
+            overflow_reqs: 0,
+        }
+    }
+}
+
+impl<'a> FilteredValueBucket<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        bucket: i64,
+        filter_val: &Cow<'a, str>,
+        dim_val: &'static str,
+        cap: usize,
+        body: Option<f64>,
+        elapsed: Option<f64>,
+        with_metrics: bool,
+    ) {
+        let map = self.by_bucket.entry(bucket).or_default();
+        let key = (filter_val.clone(), dim_val);
+        if let Some(entry) = map.get_mut(&key) {
+            if with_metrics {
+                entry.add_body(body);
+                if let Some(e) = elapsed {
+                    entry.elapsed.0 += e;
+                    entry.elapsed.1 += 1;
+                }
+            } else {
+                entry.requests += 1;
+            }
+            return;
+        }
+        if map.len() >= cap {
+            self.overflow = true;
+            self.overflow_reqs += 1;
+            return;
+        }
+        let mut entry = ValueAgg::default();
+        if with_metrics {
+            entry.add_body(body);
+            if let Some(e) = elapsed {
+                entry.elapsed.0 += e;
+                entry.elapsed.1 += 1;
+            }
+        } else {
+            entry.requests += 1;
+        }
+        map.insert(key, entry);
+    }
+}
+
+type FilteredValueMaps<'a> =
+    [[FilteredValueBucket<'a>; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()];
+
+fn filtered_proto_bucket(raw: Option<&str>) -> &'static str {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
+        return "";
+    }
+    if starts_with_ci(trimmed, "HTTP/3")
+        || trimmed.eq_ignore_ascii_case("H3")
+        || matches!(trimmed, "3" | "3.0")
+    {
+        "HTTP/3"
+    } else if trimmed.eq_ignore_ascii_case("HTTP/2")
+        || trimmed.eq_ignore_ascii_case("HTTP/2.0")
+        || trimmed.eq_ignore_ascii_case("H2")
+        || matches!(trimmed, "2" | "2.0")
+    {
+        "HTTP/2"
+    } else if trimmed.eq_ignore_ascii_case("HTTP/1.1") || trimmed == "1.1" {
+        "HTTP/1.1"
+    } else {
+        "Other"
+    }
+}
+
+fn filtered_tls_state(col: Option<FieldCol<'_>>, i: usize) -> Option<&'static str> {
+    match col? {
+        FieldCol::S(a) => {
+            if !a.is_valid(i) {
+                return None;
+            }
+            let raw = a.value(i);
+            if raw.is_empty() {
+                return Some("false");
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
+                None
+            } else {
+                Some("true")
+            }
+        }
+        FieldCol::B(a) => a
+            .is_valid(i)
+            .then(|| if a.value(i) { "true" } else { "false" }),
+        _ => None,
+    }
+}
+
+fn filtered_bool_state(col: Option<FieldCol<'_>>, i: usize) -> Option<&'static str> {
+    match col? {
+        FieldCol::B(a) => a
+            .is_valid(i)
+            .then(|| if a.value(i) { "true" } else { "false" }),
+        FieldCol::S(a) => {
+            if !a.is_valid(i) {
+                return None;
+            }
+            let trimmed = a.value(i).trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some("true")
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some("false")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The v3 rows (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`,
-/// `origin`, `urls`, `quality`, `filtered_rollups`, and their `dim_totals`) in one pass over the
-/// rows, returning `sample` rows in order for [`write_sample`].
+/// `origin`, `urls`, `quality`, `filtered_rollups`, `filtered_value`, and their `dim_totals`) in
+/// one pass over the rows, returning `sample` rows in order for [`write_sample`].
 fn write_v3<'a>(
     rows: &[Rows<'a>],
     bucket: i64,
@@ -481,6 +615,7 @@ fn write_v3<'a>(
 ) -> (
     Vec<SampleAt>,
     [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()],
+    FilteredValueMaps<'a>,
 ) {
     const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
     let mut dims: Vec<FastMap<DimKey, Dim>> = DIMS.iter().map(|_| FastMap::default()).collect();
@@ -523,6 +658,14 @@ fn write_v3<'a>(
     let mut quality_asns: FastMap<i64, Quality> = FastMap::default();
     let mut filtered: [FastMap<Cow<str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()] =
         Default::default();
+    let mut filtered_value: FilteredValueMaps<'a> =
+        std::array::from_fn(|_| std::array::from_fn(|_| FilteredValueBucket::default()));
+    let fv_caps: [[usize; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()] =
+        std::array::from_fn(|k| {
+            std::array::from_fn(|m| {
+                filtered_value_cap(FILTERED_VALUE_FIELDS[k * FILTERED_VALUE_METRICS.len() + m])
+            })
+        });
 
     for (at, r) in rows.iter().enumerate() {
         let c = &r.net;
@@ -532,10 +675,12 @@ fn write_v3<'a>(
         let mut retrans_captured = false;
         let field_cols = FIELD_DIMS.map(|d| FieldCol::resolve(r.batch, d));
         let filter_cols = &filter_cols[at];
-        let (url_col, asn_col, pop_col) = (
+        let (url_col, asn_col, pop_col, tls_col, ipv6_col) = (
             FieldCol::resolve(r.batch, "url"),
             FieldCol::resolve(r.batch, "asn"),
             FieldCol::resolve(r.batch, "pop"),
+            FieldCol::resolve(r.batch, "tls"),
+            FieldCol::resolve(r.batch, "is_ipv6"),
         );
         for i in r.live() {
             let marker = cell(source, i);
@@ -737,11 +882,42 @@ fn write_v3<'a>(
                 .entry(connection)
                 .or_default()
                 .add(0, None, None, None, retrans);
+            let day = ts.div_euclid(DAY_MS) * DAY_MS;
+            let cache_cls = c.cache.get(i, true).map_or("", cache_class);
+            let body_opt = c.body.get(i);
+            let tp_elapsed = c.tp_elapsed.get(i);
+            let is_shield = edge == Some(false);
+            let proto_bkt = filtered_proto_bucket(c.proto.get(i, true));
+            let tls_state = filtered_tls_state(tls_col, i);
+            let ipv6_state = filtered_bool_state(ipv6_col, i);
+            let mut record_fv = |k: usize, val: &Cow<'a, str>| {
+                filtered_value[k][0].add(
+                    day,
+                    val,
+                    cache_cls,
+                    fv_caps[k][0],
+                    body_opt,
+                    tp_elapsed,
+                    true,
+                );
+                if is_shield {
+                    filtered_value[k][1].add(day, val, cache_cls, fv_caps[k][1], None, None, false);
+                }
+                filtered_value[k][2].add(step, val, proto_bkt, fv_caps[k][2], None, None, false);
+                if let Some(tls_s) = tls_state {
+                    filtered_value[k][3].add(day, val, tls_s, fv_caps[k][3], None, None, false);
+                }
+                if let Some(ip6_s) = ipv6_state {
+                    filtered_value[k][4].add(day, val, ip6_s, fv_caps[k][4], None, None, false);
+                }
+            };
             for (k, col) in filter_cols.iter().enumerate() {
                 if let Some(col) = col {
                     col.for_each_key(i, true, |key| {
+                        let rendered = key.render();
+                        record_fv(k, &rendered);
                         filtered[k]
-                            .entry(key.render())
+                            .entry(rendered)
                             .or_default()
                             .add(&n, elapsed, rate);
                     });
@@ -750,8 +926,10 @@ fn write_v3<'a>(
             if let Some(raw_ct) = c.content_type.get(i, true) {
                 let base = raw_ct.split(';').next().unwrap_or(raw_ct).trim();
                 if !base.is_empty() {
+                    let ct = ascii_case(base, false);
+                    record_fv(CONTENT_TYPE_ROLLUP_IDX, &ct);
                     filtered[CONTENT_TYPE_ROLLUP_IDX]
-                        .entry(ascii_case(base, false))
+                        .entry(ct)
                         .or_default()
                         .add(&n, elapsed, rate);
                 }
@@ -1119,7 +1297,7 @@ fn write_v3<'a>(
         }
     }
 
-    (sample.into_sorted_vec(), filtered)
+    (sample.into_sorted_vec(), filtered, filtered_value)
 }
 
 fn ttl_bucket(ttl: f64) -> &'static str {
@@ -1145,6 +1323,37 @@ fn write_filtered_rollups(
         push_total(out, bucket, "filtered_rollups", field, total, truncated);
         for (value, agg) in &kept {
             agg.push(out, bucket, field, value);
+        }
+    }
+}
+
+fn write_filtered_value(mut filtered_value: FilteredValueMaps<'_>, bucket: i64, out: &mut Out) {
+    for k in 0..FILTERED_ROLLUP_FIELDS.len() {
+        for (m, &metric) in FILTERED_VALUE_METRICS.iter().enumerate() {
+            let field = FILTERED_VALUE_FIELDS[k * FILTERED_VALUE_METRICS.len() + m];
+            let entry = std::mem::take(&mut filtered_value[k][m]);
+            let mut flat: FastMap<(i64, Cow<'_, str>), ValueAgg> = FastMap::default();
+            for (bkt, map) in entry.by_bucket {
+                for ((filter_val, dim_val), agg) in map {
+                    let key = serde_json::to_string(&(filter_val.as_ref(), dim_val))
+                        .expect("strings serialize");
+                    flat.insert((bkt, Cow::Owned(key)), agg);
+                }
+            }
+            let cap = filtered_value_cap(field);
+            let (kept, total, truncated) = top_timed(flat, |v| v.requests, cap);
+            push_total(
+                out,
+                bucket,
+                "filtered_value",
+                field,
+                total + entry.overflow_reqs,
+                truncated || entry.overflow,
+            );
+            let with_metrics = metric == "cache";
+            for (bkt, value, v) in &kept {
+                v.push_filtered_value(out, *bkt, field, value, with_metrics);
+            }
         }
     }
 }
@@ -2928,13 +3137,14 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     }
     drop(sessions);
 
-    let (sample, filtered) = write_v3(&rows, bucket, &mut out, &slices.cols);
+    let (sample, filtered, filtered_value) = write_v3(&rows, bucket, &mut out, &slices.cols);
     write_ext(&rows, bucket, &mut out);
     write_insights(&rows, bucket, &mut out);
     write_asset_urls(&rows, bucket, &mut out);
     write_insights_lat_asn(&rows, bucket, &mut out);
     write_shield_routes(&rows, bucket, &mut out);
     write_filtered_rollups(filtered, bucket, &mut out);
+    write_filtered_value(filtered_value, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
     write_insight_source_coverage(common_fields.as_ref(), bucket, &mut out);
     write_insight_sampling_coverage(unsampled, bucket, &mut out);

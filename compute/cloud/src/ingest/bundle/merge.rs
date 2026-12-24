@@ -400,7 +400,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::MissRequests, Sum),
 ];
 
-pub(super) const GROUPS: [Group; 23] = [
+pub(super) const GROUPS: [Group; 24] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -609,6 +609,13 @@ pub(super) const GROUPS: [Group; 23] = [
         fields: &[],
         gated: &[],
     },
+    Group {
+        name: "filtered_value",
+        cols: VALUE_COLS,
+        timed: true,
+        fields: &summary::FILTERED_VALUE_FIELDS,
+        gated: &summary::FILTERED_VALUE_FIELDS,
+    },
 ];
 
 #[inline]
@@ -637,6 +644,7 @@ pub(super) fn group_index(name: &str) -> Option<usize> {
         "shield_routes" => Some(20),
         "filtered_rollups" => Some(21),
         "ins_source" => Some(22),
+        "filtered_value" => Some(23),
         _ => None,
     }
 }
@@ -660,6 +668,7 @@ impl Group {
             ("ins_asn", _) => summary::INS_ASN_K,
             ("shield_routes", _) => summary::SHIELD_ROUTE_K,
             ("filtered_rollups", field) => summary::filtered_rollup_cap(field),
+            ("filtered_value", field) => summary::filtered_value_cap(field),
             _ => summary::DIM_K,
         }
     }
@@ -1794,7 +1803,7 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `ins_source`, `asset_urls`) stay isolated.
+/// `filtered_value`, `ins_source`, `asset_urls`) stay isolated.
 const GROUP_SECTIONS: &[&[&str]] = &[
     &["dims"],
     &["series5"],
@@ -1808,6 +1817,7 @@ const GROUP_SECTIONS: &[&[&str]] = &[
     INSIGHTS_GROUPS,
     &["shield_routes"],
     &["filtered_rollups"],
+    &["filtered_value"],
     &["ins_source"],
     &["asset_urls"],
 ];
@@ -3333,6 +3343,7 @@ mod layout_tests {
         fill_group(&mut acc, "ins_asn", "c_type_mix", 20, 1, base_ms);
         fill_group(&mut acc, "shield_routes", "route", 100, 1, base_ms);
         fill_group(&mut acc, "filtered_rollups", "status", 100, 1, base_ms);
+        fill_group(&mut acc, "filtered_value", "status:cache", 10, 2, base_ms);
 
         let src_idx = group_index("ins_source").unwrap();
         let src_fields = &mut acc.groups[src_idx];
@@ -3448,7 +3459,7 @@ mod layout_tests {
         let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
         let rgs = parse_layout_rgs(&meta).expect("flp_summary_layout");
         assert_eq!(rgs.len(), meta.metadata().num_row_groups());
-        assert_eq!(rgs.len(), 17);
+        assert_eq!(rgs.len(), 18);
         assert!(
             footer < 256 * 1024,
             "footer {footer} exceeds 256 KiB FOOTER_PROBE_BYTES"
@@ -3862,6 +3873,19 @@ mod layout_tests {
                 ],
                 only: &[],
             },
+            Spec {
+                name: "filtered-value",
+                groups: &["filtered_value", "dim_totals"],
+                columns: &[
+                    "requests",
+                    "cache_state_v2_requests",
+                    "resp_bytes_sum",
+                    "count",
+                    "elapsed_sum",
+                    "elapsed_count",
+                ],
+                only: &[],
+            },
         ];
 
         for spec in &specs {
@@ -3871,7 +3895,8 @@ mod layout_tests {
                 | "/origin"
                 | "/insights"
                 | "shielding-preflight"
-                | "filtered-rollups" => {
+                | "filtered-rollups"
+                | "filtered-value" => {
                     for forbidden in [
                         "origin",
                         "bins",
@@ -3891,6 +3916,7 @@ mod layout_tests {
                         "ins_asn",
                         "shield_routes",
                         "filtered_rollups",
+                        "filtered_value",
                         "asset_urls",
                     ] {
                         if !spec.groups.contains(&forbidden) {

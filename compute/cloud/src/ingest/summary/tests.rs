@@ -1101,4 +1101,353 @@ mod accessor_tests {
         assert_eq!(ref_stem_values, vec!["chatgpt"]);
         assert_eq!(custom_values, vec!["alpha", "beta"]);
     }
+
+    #[test]
+    fn filtered_value_fields_match_cross_product_and_emit_expected_rows() {
+        use super::super::schema::{
+            filtered_value_cap, schema, DAY_MS, FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS,
+            FILTERED_VALUE_METRICS, SERIES_STEP_MS,
+        };
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(schema().fields().len(), 111);
+        assert_eq!(
+            FILTERED_VALUE_FIELDS.len(),
+            FILTERED_ROLLUP_FIELDS.len() * FILTERED_VALUE_METRICS.len()
+        );
+        for (k, f) in FILTERED_ROLLUP_FIELDS.iter().enumerate() {
+            for (m, metric) in FILTERED_VALUE_METRICS.iter().enumerate() {
+                assert_eq!(
+                    FILTERED_VALUE_FIELDS[k * FILTERED_VALUE_METRICS.len() + m],
+                    format!("{f}:{metric}")
+                );
+            }
+        }
+        assert_eq!(filtered_value_cap("status:cache"), 64 * 7);
+        assert_eq!(filtered_value_cap("status:proto"), 64 * 5);
+        assert_eq!(filtered_value_cap("status:tls"), 64 * 2);
+        assert_eq!(filtered_value_cap("edge:is_ipv6"), 2 * 2);
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let day_ms = t0.div_euclid(DAY_MS) * DAY_MS;
+        let step0 = t0.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
+        let step1 = step0 + SERIES_STEP_MS;
+
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        step0 + 1_000,
+                        step0 + 2_000,
+                        step0 + 3_000,
+                        step1 + 1_000,
+                        step1 + 2_000,
+                        step1 + 3_000,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![
+                    Some(200),
+                    Some(200),
+                    Some(200),
+                    Some(200),
+                    Some(200),
+                    Some(404),
+                ])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    Some("HIT"),
+                    Some("HIT-STALE"),
+                    Some("MISS"),
+                    Some("PASS"),
+                    Some(""),
+                    Some("MISS"),
+                ])),
+            ),
+            (
+                "edge",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(true),
+                ])),
+            ),
+            (
+                "resp_bytes",
+                Arc::new(Int64Array::from(vec![
+                    Some(100),
+                    Some(200),
+                    Some(0),
+                    None,
+                    Some(50),
+                    Some(10),
+                ])),
+            ),
+            (
+                "elapsed",
+                Arc::new(Int64Array::from(vec![
+                    Some(1_000),
+                    Some(3_000),
+                    Some(10_000),
+                    None,
+                    Some(500),
+                    Some(2_000),
+                ])),
+            ),
+            (
+                "proto",
+                Arc::new(StringArray::from(vec![
+                    Some("HTTP/3"),
+                    Some("h2"),
+                    Some("1.1"),
+                    Some("HTTP/1.0"),
+                    Some("-"),
+                    None,
+                ])),
+            ),
+            (
+                "tls",
+                Arc::new(StringArray::from(vec![
+                    Some("TLSv1.3"),
+                    Some(""),
+                    Some("-"),
+                    Some("null"),
+                    None,
+                    Some("TLSv1.2"),
+                ])),
+            ),
+            (
+                "is_ipv6",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ])),
+            ),
+            (
+                "content_type",
+                Arc::new(StringArray::from(vec![
+                    Some("Text/HTML; charset=utf-8"),
+                    Some("text/html"),
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        type FvKey = (String, i64, String);
+        type FvVal = (i64, i64, i64, i64, f64, i64);
+        let mut rows: BTreeMap<FvKey, FvVal> = BTreeMap::new();
+        let mut totals: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+        let mut saw_filtered_rollups = false;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
+            let bytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
+            let count = col::<Int64Array>(&b, "count").unwrap();
+            let esum = col::<Float64Array>(&b, "elapsed_sum").unwrap();
+            let ecnt = col::<Int64Array>(&b, "elapsed_count").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "filtered_rollups" => saw_filtered_rollups = true,
+                    "dim_totals" if value.value(r) == "filtered_value" => {
+                        totals.insert(
+                            field.value(r).to_owned(),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    "filtered_value" => {
+                        let k = (
+                            field.value(r).to_owned(),
+                            bucket.value(r),
+                            value.value(r).to_owned(),
+                        );
+                        let v = (
+                            reqs.value(r),
+                            v2.value(r),
+                            if bytes.is_valid(r) { bytes.value(r) } else { 0 },
+                            if count.is_valid(r) { count.value(r) } else { 0 },
+                            if esum.is_valid(r) { esum.value(r) } else { 0.0 },
+                            if ecnt.is_valid(r) { ecnt.value(r) } else { 0 },
+                        );
+                        rows.insert(k, v);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_filtered_rollups);
+        assert_eq!(totals.len(), FILTERED_VALUE_FIELDS.len());
+        for f in FILTERED_VALUE_FIELDS {
+            assert_eq!(totals.get(f).map(|t| t.1), Some(false), "field {f}");
+        }
+        assert_eq!(totals["status:cache"], (6, false));
+        assert_eq!(totals["status:shield"], (2, false));
+        assert_eq!(totals["status:proto"], (6, false));
+        assert_eq!(totals["status:tls"], (3, false));
+        assert_eq!(totals["status:is_ipv6"], (5, false));
+        assert_eq!(totals["content_type:cache"], (2, false));
+
+        assert_eq!(
+            rows.get(&("status:cache".into(), day_ms, r#"["200","HIT"]"#.into())),
+            Some(&(2, 2, 300, 2, 4_000.0, 2))
+        );
+        assert_eq!(
+            rows.get(&("status:cache".into(), day_ms, r#"["200","MISS"]"#.into())),
+            Some(&(1, 1, 0, 1, 10_000.0, 1))
+        );
+        assert_eq!(
+            rows.get(&("status:cache".into(), day_ms, r#"["200","PASS"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:cache".into(), day_ms, r#"["200",""]"#.into())),
+            Some(&(1, 1, 50, 1, 500.0, 1))
+        );
+        assert_eq!(
+            rows.get(&("status:shield".into(), day_ms, r#"["200","HIT"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:shield".into(), day_ms, r#"["200","MISS"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert!(!rows.contains_key(&("status:shield".into(), day_ms, r#"["200","PASS"]"#.into())));
+        assert_eq!(
+            rows.get(&("status:proto".into(), step0, r#"["200","HTTP/3"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:proto".into(), step0, r#"["200","HTTP/2"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:proto".into(), step0, r#"["200","HTTP/1.1"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:proto".into(), step1, r#"["200","Other"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:proto".into(), step1, r#"["200",""]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:proto".into(), step1, r#"["404",""]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:tls".into(), day_ms, r#"["200","true"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:tls".into(), day_ms, r#"["200","false"]"#.into())),
+            Some(&(1, 1, 0, 0, 0.0, 0))
+        );
+        assert!(!rows.contains_key(&("status:tls".into(), day_ms, r#"["200",""]"#.into())));
+        assert_eq!(
+            rows.get(&("status:is_ipv6".into(), day_ms, r#"["200","true"]"#.into())),
+            Some(&(2, 2, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&("status:is_ipv6".into(), day_ms, r#"["200","false"]"#.into())),
+            Some(&(2, 2, 0, 0, 0.0, 0))
+        );
+        assert_eq!(
+            rows.get(&(
+                "content_type:cache".into(),
+                day_ms,
+                r#"["text/html","HIT"]"#.into()
+            )),
+            Some(&(2, 2, 300, 2, 4_000.0, 2))
+        );
+    }
+
+    #[test]
+    fn filtered_value_overflow_caps_rows_and_marks_truncated() {
+        use super::super::schema::filtered_value_cap;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let cap = filtered_value_cap("method:is_ipv6");
+        assert_eq!(cap, 32);
+        let mut ts = Vec::new();
+        let mut methods = Vec::new();
+        let mut ipv6 = Vec::new();
+        for m in 0..17 {
+            for flag in [true, false] {
+                ts.push(t0 + (ts.len() as i64) * 1_000);
+                methods.push(format!("M{m:02}"));
+                ipv6.push(flag);
+            }
+        }
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+            ),
+            ("method", Arc::new(StringArray::from(methods))),
+            ("is_ipv6", Arc::new(BooleanArray::from(ipv6))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut count = 0usize;
+        let mut total = None;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_value" && field.value(r) == "method:is_ipv6" {
+                    count += 1;
+                } else if bundle.value(r) == "dim_totals"
+                    && value.value(r) == "filtered_value"
+                    && field.value(r) == "method:is_ipv6"
+                {
+                    total = Some((reqs.value(r), trunc.is_valid(r) && trunc.value(r)));
+                }
+            }
+        }
+        assert_eq!(count, cap);
+        assert_eq!(total, Some((34, true)));
+    }
 }

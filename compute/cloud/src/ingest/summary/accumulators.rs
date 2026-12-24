@@ -1633,6 +1633,33 @@ impl ValueAgg {
         }
         out.push(&row);
     }
+
+    pub(super) fn push_filtered_value(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        with_metrics: bool,
+    ) {
+        let mut row = vec![
+            (C::Bundle, V::S("filtered_value")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+        ];
+        if with_metrics {
+            row.extend([
+                (C::RespBytesSum, V::I(self.bytes.0)),
+                (C::Count, V::I(self.bytes.1)),
+                (C::ElapsedSum, V::F(self.elapsed.0)),
+                (C::ElapsedCount, V::I(self.elapsed.1)),
+            ]);
+        }
+        out.push(&row);
+    }
 }
 
 #[derive(Default)]

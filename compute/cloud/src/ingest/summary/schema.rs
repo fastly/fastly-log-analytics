@@ -273,6 +273,65 @@ pub fn filtered_rollup_cap(field: &str) -> usize {
     }
 }
 
+/// Metrics written per [`FILTERED_ROLLUP_FIELDS`] entry in the additive `filtered_value` group.
+pub const FILTERED_VALUE_METRICS: [&str; 5] = ["cache", "shield", "proto", "tls", "is_ipv6"];
+
+/// All `filtered_value` field names (`"{filter_field}:{metric}"`), in deterministic write order.
+pub const FILTERED_VALUE_FIELDS: [&str; 40] = [
+    "status:cache",
+    "status:shield",
+    "status:proto",
+    "status:tls",
+    "status:is_ipv6",
+    "cache:cache",
+    "cache:shield",
+    "cache:proto",
+    "cache:tls",
+    "cache:is_ipv6",
+    "pop:cache",
+    "pop:shield",
+    "pop:proto",
+    "pop:tls",
+    "pop:is_ipv6",
+    "country:cache",
+    "country:shield",
+    "country:proto",
+    "country:tls",
+    "country:is_ipv6",
+    "proto:cache",
+    "proto:shield",
+    "proto:proto",
+    "proto:tls",
+    "proto:is_ipv6",
+    "method:cache",
+    "method:shield",
+    "method:proto",
+    "method:tls",
+    "method:is_ipv6",
+    "content_type:cache",
+    "content_type:shield",
+    "content_type:proto",
+    "content_type:tls",
+    "content_type:is_ipv6",
+    "edge:cache",
+    "edge:shield",
+    "edge:proto",
+    "edge:tls",
+    "edge:is_ipv6",
+];
+
+/// Max `(filter_value, dim_value)` pairs kept per `filtered_value` field per window or bundle.
+pub fn filtered_value_cap(field: &str) -> usize {
+    let (filter_field, metric) = field.split_once(':').unwrap_or((field, ""));
+    let metric_cap = match metric {
+        "cache" | "shield" => 7,
+        "proto" => 5,
+        "tls" | "is_ipv6" => 2,
+        _ => 7,
+    };
+    filtered_rollup_cap(filter_field) * metric_cap
+}
+
 /// `{scope}processed/summary/{table}/`: a tree apart from the window files, so their readers'
 /// LIST caps and `window=` parsing never see summaries.
 pub fn summary_prefix(scope: &str, table: &str) -> String {
