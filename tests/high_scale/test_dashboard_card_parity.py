@@ -1025,3 +1025,32 @@ def test_filtered_breakdown_keeps_the_where_path_while_the_final_fence_remains()
         "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         for sql in calls
     )
+
+
+def test_projection_custom_cards_execute_chunks_in_parallel_and_isolate_errors() -> None:
+    import threading
+
+    from backend.core.clickhouse import ClickHouseError
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    def execute(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "request_aggregates" in sql:
+            return [{"total_count": 5, "value": "HIT", "aggregate_count": 5}]
+        if "FROM request_facts" in sql:
+            barrier.wait()
+            if "probe_tail" in sql:
+                raise ClickHouseError("simulated chunk failure", query_id="q-err")
+            return [{"field_name": "probe_0", "v": "ok", "c": 5, "nn_total": 5}]
+        return []
+
+    client = FakeRealCHClient(execute)
+    svc = HighScaleService("svc-cards", client, b"secret", _watermark())
+    fields = [*(f"probe_{i}" for i in range(8)), "probe_tail"]
+    resp = aggregates(svc, AggregatesRequest(fields=fields, sections=["topten"]), _START, _END)
+
+    assert len([sql for sql, _, _ in client.calls if "FROM request_facts" in sql]) == 2
+    assert resp.data["probe_0"].total == 5
+    assert [(e.value, e.count) for e in resp.data["probe_0"].top] == [("ok", 5)]
+    assert resp.data["probe_tail"].total == 0
+    assert not resp.data["probe_tail"].top

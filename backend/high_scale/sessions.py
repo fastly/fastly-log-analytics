@@ -748,6 +748,11 @@ def _enrich_paginated_sessions(
         if use_prewhere
         else f"WHERE {where} AND {uip_in} AND {request_timestamp} >= pk.pk_start AND {request_timestamp} <= pk.pk_end "
     )
+    rtt_median_expr = (
+        "quantileTDigest(0.5)(toFloat64OrNull(custom_fields['tcp_rtt']))"
+        if is_real_ch
+        else "median(toFloat64OrNull(custom_fields['tcp_rtt']))"
+    )
     enrich_sql = (
         "/* sessions:enrich */ "
         "WITH page_keys AS ("
@@ -776,7 +781,7 @@ def _enrich_paginated_sessions(
         "    min(country) AS en_country, "
         "    uniq(url) AS en_unique_urls, "
         "    min(custom_fields['ua']) AS en_ua, "
-        "    median(toFloat64OrNull(custom_fields['tcp_rtt'])) / 1000.0 AS en_median_rtt_ms, "
+        f"    {rtt_median_expr} / 1000.0 AS en_median_rtt_ms, "
         "    max(custom_fields['edge_sid']) AS en_edge_sid, "
         "    sum(if(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500, 1, 0)) AS en_reqs_4xx, "
         "    sum(if(toInt32OrZero(custom_fields['status']) >= 500, 1, 0)) AS en_reqs_5xx, "

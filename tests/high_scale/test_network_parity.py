@@ -1247,3 +1247,105 @@ def test_shielding_analysis_pushes_prid_filter_only_when_exact_and_bounded(monke
     assert "shield_prid_0" not in wide_sql
     assert "shield_prid_0" not in wide_params
     assert "custom_fields['rid'] != ''" in wide_sql
+
+
+@pytest.mark.no_postgres
+def test_network_health_heatmap_excludes_c_speed_from_tdigest_group_and_matches_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import threading
+
+    from chdb.session import Session
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start_s, end_s = "2026-09-14T00:00:00Z", "2026-09-14T02:00:00Z"
+    db_lock = threading.Lock()
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query("""
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-nh-par', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, line_ordinal UInt64, country String,
+                 custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            INSERT INTO request_facts VALUES
+                ('svc-nh-par', '2026-09-14 00:10:00', 1, 'visible', 1, 'US',
+                 map('asn', '7922', 'c_speed', 'fast', 'tcp_rtt', '20000', 'tcp_rtt_min', '15000', 'tcp_rtt_var', '1000', 'tcp_ploss', '0.01', 'elapsed', '40000', 'resp_bytes', '2000', 'cache', 'HIT', 'status', '200')),
+                ('svc-nh-par', '2026-09-14 00:20:00', 1, 'visible', 2, 'US',
+                 map('asn', '7922', 'c_speed', 'fast', 'tcp_rtt', '30000', 'tcp_rtt_min', '15000', 'tcp_rtt_var', '2000', 'tcp_ploss', '0.02', 'elapsed', '50000', 'resp_bytes', '4000', 'cache', 'HIT', 'status', '200')),
+                ('svc-nh-par', '2026-09-14 00:30:00', 1, 'visible', 3, 'US',
+                 map('asn', '7922', 'c_speed', 'slow', 'tcp_rtt', '80000', 'tcp_rtt_min', '20000', 'tcp_rtt_var', '5000', 'tcp_ploss', '0.05', 'elapsed', '90000', 'resp_bytes', '1000', 'cache', 'MISS', 'status', '503')),
+                ('svc-nh-par', '2026-09-14 00:40:00', 1, 'visible', 4, 'US',
+                 map('asn', '7922', 'c_speed', '', 'tcp_rtt', '40000', 'tcp_rtt_min', '18000', 'tcp_rtt_var', '1500', 'tcp_ploss', '0.0', 'elapsed', '60000', 'resp_bytes', '3000', 'cache', 'HIT', 'status', '200')),
+                ('svc-nh-par', '2026-09-14 01:10:00', 1, 'visible', 5, 'US',
+                 map('asn', '7922', 'c_speed', 'medium', 'tcp_rtt', '50000', 'tcp_rtt_min', '20000', 'tcp_rtt_var', '2500', 'tcp_ploss', '0.03', 'elapsed', '70000', 'resp_bytes', '2500', 'cache', 'HIT', 'status', '200')),
+                ('svc-nh-par', '2026-09-14 00:15:00', 1, 'visible', 6, 'US',
+                 map('asn', '13335', 'c_speed', '', 'tcp_rtt', '25000', 'tcp_rtt_min', '10000', 'tcp_rtt_var', '500', 'tcp_ploss', '0.0', 'elapsed', '30000', 'resp_bytes', '1500', 'cache', 'HIT', 'status', '200'))
+        """)
+
+        def _responder(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "FROM request_aggregates" in sql:
+                return [{"asn": 7922, "cnt": 5}, {"asn": 13335, "cnt": 1}]
+            if "AS throughput_bps" in sql or "AS lat" in sql:
+                bound = {
+                    k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
+                    for k, v in params.items()
+                }
+                with db_lock:
+                    return json.loads(str(db.query(sql, "JSON", params=bound)))["data"]
+            return []
+
+        client = _RecordingClient(_responder)
+        svc = HighScaleService(service_id="svc-nh-par", client=client, cursor_secret=b"secret", request_watermark=None)
+        resp = network_health(
+            svc, NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=10), start_s, end_s
+        )
+        ((new_sql, new_params),) = client.matching("AS throughput_bps")
+        assert "GROUP BY asn, bucket_ts)" in new_sql
+        assert "GROUP BY asn, bucket_ts, c_speed" not in new_sql
+        assert "sumMap(" in new_sql
+        bound = {
+            k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
+            for k, v in new_params.items()
+        }
+        new_rows = json.loads(str(db.query(new_sql, "JSON", params=bound)))["data"]
+        legacy_sql = (
+            new_sql.replace(
+                "sumMap(speed_map_st.1, speed_map_st.2) AS speed_map",
+                "sumMap(if(c_speed != '', [c_speed], []), if(c_speed != '', [n], [])) AS speed_map",
+            )
+            .replace(", custom_fields['c_speed'] AS _c_speed", "")
+            .replace(", sumMapIf([_c_speed], [toUInt64(1)], _c_speed != '') AS speed_map_st", "")
+            .replace("count() AS n, ", "custom_fields['c_speed'] AS c_speed, count() AS n, ")
+            .replace("GROUP BY asn, bucket_ts)", "GROUP BY asn, bucket_ts, c_speed)")
+        )
+        assert "GROUP BY asn, bucket_ts, c_speed)" in legacy_sql
+        legacy_rows = json.loads(str(db.query(legacy_sql, "JSON", params=bound)))["data"]
+
+    assert new_rows
+    assert len(new_rows) == len(legacy_rows)
+    for nr, lr in zip(new_rows, legacy_rows, strict=True):
+        assert nr["is_whole"] == lr["is_whole"]
+        assert nr["asn"] == lr["asn"]
+        assert nr["bucket_ts"] == lr["bucket_ts"]
+        assert nr["reqs"] == lr["reqs"]
+        assert nr["speed_map"] == lr["speed_map"]
+        assert nr["rtt_avg_us"] == pytest.approx(lr["rtt_avg_us"])
+        assert nr["avg_ploss"] == pytest.approx(lr["avg_ploss"])
+        assert nr["error_pct"] == pytest.approx(lr["error_pct"])
+        assert nr["throughput_bps"] == pytest.approx(lr["throughput_bps"])
+        assert nr["rtt_quants"] == pytest.approx(lr["rtt_quants"])
+        assert nr["rtt_baseline_us"] == pytest.approx(lr["rtt_baseline_us"])
+        assert nr["rtt_congestion_us"] == pytest.approx(lr["rtt_congestion_us"])
+        assert nr["rtt_jitter_us"] == pytest.approx(lr["rtt_jitter_us"])
+    by_asn = {r.asn: r for r in resp.leaderboard}
+    assert by_asn[7922].c_speed_mix == {"fast": 0.5, "medium": 0.25, "slow": 0.25}
+    assert by_asn[13335].c_speed_mix == {}

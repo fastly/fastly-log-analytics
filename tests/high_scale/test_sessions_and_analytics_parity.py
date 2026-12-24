@@ -752,3 +752,81 @@ def test_sessions_skips_ja4_dict_when_ja4_disabled_and_falls_back_if_present(mon
     assert seen == ["packed", "enrich"]
     assert res["sessions"][0]["ip"] == "203.0.113.10"
     assert res["has_ja4"] is False
+
+
+@pytest.mark.parametrize("metric", ["p50_latency", "p95_latency", "p99_latency", "ttfb", "ttfb_ms", "req_size"])
+def test_dashboard_facts_time_series_uses_tdigest_on_real_ch_and_exact_otherwise(metric: str) -> None:
+    real_client = FakeRealCHClient(
+        lambda _sql, _p: [{"bucket_start": "2026-10-23T16:00:00Z", "value": 12.5, "_bucket_cnt": 3}]
+    )
+    real_svc = _service(real_client)
+    hs_dashboard._facts_time_series(
+        real_svc,
+        "2026-10-23T16:00:00Z",
+        "2026-10-23T18:00:00Z",
+        "1 minute",
+        metric,
+        "service_id={service_id:String}",
+        {"service_id": "svc-parity-test"},
+    )
+    hs_dashboard._facts_time_series_with_count(
+        real_svc,
+        "2026-10-23T16:00:00Z",
+        "2026-10-23T18:00:00Z",
+        "1 minute",
+        metric,
+        "service_id={service_id:String}",
+        {"service_id": "svc-parity-test"},
+    )
+    assert len(real_client.calls) == 2
+    for sql, _, _ in real_client.calls:
+        assert "quantileTDigestOrNullIf(" in sql
+        assert "quantileExactOrNullIf(" not in sql
+
+    fake_client = _PredicateClient(
+        lambda _sql, _p: [{"bucket_start": "2026-10-23T16:00:00Z", "value": 12.5, "_bucket_cnt": 3}]
+    )
+    hs_dashboard._facts_time_series(
+        _service(fake_client),
+        "2026-10-23T16:00:00Z",
+        "2026-10-23T18:00:00Z",
+        "1 minute",
+        metric,
+        "service_id={service_id:String}",
+        {"service_id": "svc-parity-test"},
+    )
+    assert "quantileExactOrNullIf(" in fake_client.calls[0][0]
+    assert "quantileTDigestOrNullIf(" not in fake_client.calls[0][0]
+
+
+def test_enrich_paginated_sessions_uses_tdigest_on_real_ch_and_median_otherwise() -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    row = {
+        "ip": "203.0.113.10",
+        "ja4": "t13d",
+        "session_start": "2026-09-15T00:00:00Z",
+        "session_end": "2026-09-15T00:01:00Z",
+        "req_count": 3,
+    }
+    real_client = FakeRealCHClient(lambda _sql, _p: [])
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-rtt", client=real_client),  # type: ignore[arg-type]
+        [dict(row)],
+        "service_id={service_id:String}",
+        {"service_id": "svc-rtt"},
+    )
+    real_sql = real_client.calls[0][0]
+    assert "quantileTDigest(0.5)(toFloat64OrNull(custom_fields['tcp_rtt'])) / 1000.0 AS en_median_rtt_ms" in real_sql
+    assert "median(toFloat64OrNull(custom_fields['tcp_rtt']))" not in real_sql
+
+    fake_client = _PredicateClient(lambda _sql, _p: [])
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-rtt", client=fake_client),  # type: ignore[arg-type]
+        [dict(row)],
+        "service_id={service_id:String}",
+        {"service_id": "svc-rtt"},
+    )
+    fake_sql = fake_client.calls[0][0]
+    assert "median(toFloat64OrNull(custom_fields['tcp_rtt'])) / 1000.0 AS en_median_rtt_ms" in fake_sql
+    assert "quantileTDigest(0.5)(" not in fake_sql

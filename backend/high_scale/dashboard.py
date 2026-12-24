@@ -774,7 +774,7 @@ _STATIC_METRIC_SQL: dict[str, str] = {
 }
 
 
-def _facts_time_series_exprs(norm_interval: str, metric: str) -> tuple[str, str]:
+def _facts_time_series_exprs(norm_interval: str, metric: str, *, is_real_ch: bool = False) -> tuple[str, str]:
     interval_sql = "toStartOfMinute(event_timestamp)"
     if norm_interval == "1 second":
         interval_sql = "toStartOfSecond(event_timestamp)"
@@ -793,6 +793,8 @@ def _facts_time_series_exprs(norm_interval: str, metric: str) -> tuple[str, str]
         )
     else:
         metric_sql = _STATIC_METRIC_SQL.get(metric, "count()")
+        if is_real_ch:
+            metric_sql = metric_sql.replace("quantileExactOrNullIf", "quantileTDigestOrNullIf")
     if metric in ("ttfb", "ttfb_ms", "req_size"):
         required = capture_mask("req_bytes", "req_header_bytes") if metric == "req_size" else capture_mask("ttfb")
         metric_sql = f"if(bitAnd(groupBitAnd(capture_v1), {required}) = {required}, {metric_sql}, NULL)"
@@ -808,7 +810,9 @@ def _facts_time_series(
     where_clause: str,
     params: dict[str, Any],
 ) -> list[TimeSeriesPoint]:
-    interval_sql, metric_sql = _facts_time_series_exprs(norm_interval, metric)
+    interval_sql, metric_sql = _facts_time_series_exprs(
+        norm_interval, metric, is_real_ch=is_real_clickhouse_client(service.client)
+    )
     ts_rows = service.client.execute(
         f"SELECT {interval_sql} AS bucket_start, {metric_sql} AS value FROM request_facts "
         f"WHERE {where_clause} GROUP BY bucket_start ORDER BY bucket_start",
@@ -835,7 +839,9 @@ def _facts_time_series_with_count(
     *,
     weighted: bool = False,
 ) -> tuple[list[TimeSeriesPoint], int]:
-    interval_sql, metric_sql = _facts_time_series_exprs(norm_interval, metric)
+    interval_sql, metric_sql = _facts_time_series_exprs(
+        norm_interval, metric, is_real_ch=is_real_clickhouse_client(service.client)
+    )
     if weighted and metric == "requests":
         metric_sql = _weighted_count()
     bucket_count = _weighted_count() if weighted else "count()"
@@ -1453,32 +1459,61 @@ def dashboard_aggregates(
             fact_clauses.append(fence)
             fact_where = " AND ".join(fact_clauses)
             custom_fields = (f for f in extra_fact_fields if f not in _VIRTUAL_CSV_COLUMNS)
-            for idx, chunk in enumerate(batched(custom_fields, _CUSTOM_CARD_BATCH_SIZE)):
-                sql = _exact_card_sql(chunk, fact_where, limit=10, prewhere=True, include_totals=True)
-                try:
-                    rows = trace.run(
-                        f"custom_cards.{idx}", partial(service.client.execute, sql, extra_params), source="fact"
-                    )
-                except ClickHouseError:
-                    continue
-                for row in rows:
-                    entries, _ = extra_responses.setdefault(str(row["field_name"]), ([], int(row["nn_total"])))
-                    entries.append((str(row["v"]), int(row["c"])))
-            for ef, bkey in _VIRTUAL_CSV_COLUMNS.items():
-                if ef not in extra_fact_fields:
-                    continue
-                sql = (
+            card_tasks = [
+                (
+                    f"custom_cards.{idx}",
+                    _exact_card_sql(chunk, fact_where, limit=10, prewhere=True, include_totals=True),
+                )
+                for idx, chunk in enumerate(batched(custom_fields, _CUSTOM_CARD_BATCH_SIZE))
+            ]
+            virtual_tasks = [
+                (
+                    ef,
+                    f"{ef}_fallback",
                     f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
                     f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
                     f"PREWHERE {fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
-                    "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100"
+                    "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
                 )
+                for ef, bkey in _VIRTUAL_CSV_COLUMNS.items()
+                if ef in extra_fact_fields
+            ]
+            all_extra = [*card_tasks, *((name, sql) for _, name, sql in virtual_tasks)]
+            extra_results: dict[str, list[dict[str, Any]]] = {}
+            if len(all_extra) == 1:
+                name, sql = all_extra[0]
                 try:
-                    fb_rows = trace.run(
-                        f"{ef}_fallback", partial(service.client.execute, sql, extra_params), source="fact"
+                    extra_results[name] = trace.run(
+                        name, partial(service.client.execute, sql, extra_params), source="fact"
                     )
                 except ClickHouseError:
+                    pass
+            elif all_extra:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(8, len(all_extra)), thread_name_prefix="hs-custom-cards"
+                ) as ex:
+                    extra_futs = [
+                        (
+                            name,
+                            trace.submit(ex, name, partial(service.client.execute, sql, extra_params), source="fact"),
+                        )
+                        for name, sql in all_extra
+                    ]
+                    for name, fut in extra_futs:
+                        try:
+                            extra_results[name] = fut.result()
+                        except ClickHouseError:
+                            continue
+            for name, _ in card_tasks:
+                if name not in extra_results:
                     continue
+                for row in extra_results[name]:
+                    entries, _ = extra_responses.setdefault(str(row["field_name"]), ([], int(row["nn_total"])))
+                    entries.append((str(row["v"]), int(row["c"])))
+            for ef, name, _ in virtual_tasks:
+                if name not in extra_results:
+                    continue
+                fb_rows = extra_results[name]
                 ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
                 ef_total = int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
                 extra_responses[ef] = (ef_entries, ef_total)
