@@ -115,14 +115,12 @@ def _load_library() -> ctypes.CDLL | None:
         lib = ctypes.CDLL(str(path))
         lib.hs_fast_version.argtypes = []
         lib.hs_fast_version.restype = ctypes.c_uint32
-        if lib.hs_fast_version() != 1:
+        if lib.hs_fast_version() != 2:
             logger.warning("hs_fast library %s has unsupported ABI version", path)
             return None
         lib.hs_fast_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.hs_fast_free.restype = None
         lib.hs_fast_encode_request_facts_rb_zstd.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
             ctypes.c_char_p,
             ctypes.c_size_t,
             ctypes.c_char_p,
@@ -293,7 +291,6 @@ def encode_request_facts_rb_zstd(
                 payload_row,
                 cmcd_pairs,
                 retrans_verified,
-                None,
             ]
         )
 
@@ -320,8 +317,6 @@ def encode_request_facts_rb_zstd(
     rc = lib.hs_fast_encode_request_facts_rb_zstd(
         cfg_bytes,
         len(cfg_bytes),
-        b"",
-        0,
         meta_bytes,
         len(meta_bytes),
         ctypes.byref(out_ptr),
