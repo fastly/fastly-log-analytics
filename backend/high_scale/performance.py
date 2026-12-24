@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from backend.core.cache_state import Outcome
@@ -50,12 +50,15 @@ from backend.high_scale.origin import (
     _covers_full_window,
     _safe_float_expr,
     _utc_minute_bound,
+    _valid_utc_range,
+    _watermark_epoch,
 )
 from backend.models.analytics import PerformanceAggregatesResponse, ValueSummaryResponse
 from backend.repositories.utils.filters import iter_filter_specs, normalize_filter_key
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     client_cache_token,
+    register_service_cache_invalidator,
     serialize_filters_for_key,
     service_digest_key,
 )
@@ -67,7 +70,7 @@ from backend.repositories.utils.response_shaping import (
     shape_performance_asn_rows,
     shape_waterfall_avg,
 )
-from backend.utils.bounded_cache import CacheRegistry
+from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
@@ -77,6 +80,26 @@ SCATTER_SAMPLE_SIZE = 300
 SCATTER_SEMANTIC_VERSION = 2
 WATERFALL_SEMANTIC_VERSION = 3
 TTL_SEMANTIC_VERSION = 1
+_LEGACY_PRECHECK_TTL = 120.0
+_perf_legacy_precheck_cache: BoundedTTLCache[str, tuple[tuple[datetime, datetime], ...]] = BoundedTTLCache(
+    maxsize=512, ttl_seconds=_LEGACY_PRECHECK_TTL, name="high_scale.performance.legacy_dim_windows"
+)
+CacheRegistry.register("high_scale.performance.legacy_dim_windows", _perf_legacy_precheck_cache)
+
+
+def _invalidate_perf_legacy_precheck_cache(service_id: str) -> int:
+    if not service_id:
+        cleared = len(_perf_legacy_precheck_cache)
+        _perf_legacy_precheck_cache.clear()
+        return cleared
+    prefix = f"{service_id}:"
+    keys = [k for k in _perf_legacy_precheck_cache.keys() if k.startswith(prefix)]
+    for k in keys:
+        _perf_legacy_precheck_cache.pop(k, None)
+    return len(keys)
+
+
+register_service_cache_invalidator(_invalidate_perf_legacy_precheck_cache, on_ingest=False)
 
 
 @dataclass(frozen=True)
@@ -478,6 +501,88 @@ def _hybrid_facts_where(
     time_sql = time_preds[0] if len(time_preds) == 1 else f"({' OR '.join(time_preds)})"
     params = {**base_params, **(edges.params if edges is not None else {})}
     return f"{base_where} AND {time_sql}", params
+
+
+def _legacy_dim_windows_cached(
+    service: HighScaleService,
+    start_time: str,
+    end_time: str,
+    *,
+    dimensions: Sequence[str],
+    edges: _MinuteEdges | None = None,
+    trace: HighScaleSections | None = None,
+) -> dict[str, list[tuple[datetime, datetime]]]:
+    """Return cached per-dimension ``[lo, hi)`` UTC spans with ``semantic_version < DIMENSIONS_SEMANTIC_VERSION``."""
+    eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
+    if _valid_utc_range(eff_start, eff_end) is None or not dimensions:
+        return {d: [] for d in dimensions}
+    perf_table = performance_dimensions_read_table()
+    wm_ep = _watermark_epoch(service)
+    cid = client_cache_token(service.client)
+    norm_s = normalize_cache_bound(eff_start)
+    norm_e = normalize_cache_bound(eff_end)
+    results: dict[str, list[tuple[datetime, datetime]]] = {}
+    missing: list[tuple[str, str]] = []
+    for dim in dimensions:
+        key = service_digest_key(
+            service.service_id,
+            {
+                "ep": "hs_perf_legacy_dim_windows",
+                "tbl": perf_table,
+                "dim": dim,
+                "cid": cid,
+                "wm_ep": wm_ep,
+                "s": norm_s,
+                "e": norm_e,
+            },
+        )
+        cached = _perf_legacy_precheck_cache.get(key)
+        if cached is not None:
+            results[dim] = list(cached)
+        else:
+            missing.append((dim, key))
+    if missing:
+        missing_dims = [dim for dim, _ in missing]
+        if len(missing_dims) == 1:
+            where, params = _where(
+                service.service_id, "performance_dimensions", start_time, end_time, dimension=missing_dims[0]
+            )
+        else:
+            where, params = _where(service.service_id, "performance_dimensions", start_time, end_time)
+            placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(missing_dims)))
+            where = f"{where} AND dimension IN ({placeholders})"
+            params.update({f"dim_{i}": d for i, d in enumerate(missing_dims)})
+        if edges is not None:
+            params.update(edges.params)
+        params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
+        sql = (
+            "/* perf:legacy_precheck */ "
+            "SELECT dimension, toStartOfHour(bucket_start) AS hr, min(bucket_start) AS lo, max(bucket_start) AS hi "
+            f"FROM {perf_table} WHERE {where} "
+            "AND semantic_version < {dimensions_semantic_version:UInt8} GROUP BY dimension, hr"
+        )
+        rows = (
+            trace.run(
+                "legacy_precheck",
+                lambda: service.client.execute(sql, params),
+                source="projection",
+                activity="overhead",
+            )
+            if trace is not None
+            else service.client.execute(sql, params)
+        )
+        range_start = ensure_utc(params["start"]) if "start" in params else None
+        range_end = ensure_utc(params["end"]) if "end" in params else None
+        spans_by_dim: dict[str, list[tuple[datetime, datetime]]] = {d: [] for d in missing_dims}
+        for row in rows:
+            dim = str(row.get("dimension") or "")
+            if dim in spans_by_dim:
+                _append_clipped_span(spans_by_dim[dim], row.get("lo"), row.get("hi"), range_start, range_end)
+        for dim, key in missing:
+            collapsed = tuple(_collapse_legacy_windows(spans_by_dim[dim]))
+            _perf_legacy_precheck_cache.set(key, collapsed)
+            results[dim] = list(collapsed)
+    return results
 
 
 def _legacy_dim_windows(
@@ -2055,8 +2160,35 @@ def performance_aggregates(
             facts_where_params = _facts_where(service.service_id, start_time, end_time, filters, end_inclusive=False)
         trace = HighScaleSections(service.service_id, "performance")
         tasks: list[tuple[str, Any]] = []
+        task_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
+        default_src: Literal["fact", "projection", "projected_fact", "mixed", "unknown"] = (
+            "fact" if facts_filters is not None else "mixed" if edges else "projection"
+        )
+        dim_wanted = [d for d, sec in (("url", "top_urls"), ("asn", "top_asns")) if sec in wanted]
+        eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
+        pre_dim_windows: dict[str, list[tuple[datetime, datetime]]] = {}
+        if (
+            is_real_ch
+            and facts_where_params is None
+            and dim_wanted
+            and start_time is not None
+            and end_time is not None
+            and _valid_utc_range(eff_start, eff_end) is not None
+        ):
+            pre_dim_windows = _legacy_dim_windows_cached(
+                service, start_time, end_time, dimensions=dim_wanted, edges=edges, trace=trace
+            )
+        legacy_pre_dims = [d for d in dim_wanted if pre_dim_windows.get(d)]
         batch_top_facts = is_real_ch and facts_where_params is not None and {"top_urls", "top_asns"} <= wanted
-        batch_top_proj = is_real_ch and facts_where_params is None and {"top_urls", "top_asns"} <= wanted
+        batch_top_proj = (
+            is_real_ch and facts_where_params is None and {"top_urls", "top_asns"} <= wanted and not legacy_pre_dims
+        )
+        batch_top_legacy = (
+            is_real_ch
+            and facts_where_params is None
+            and {"top_urls", "top_asns"} <= wanted
+            and legacy_pre_dims == ["url", "asn"]
+        )
         batch_ttl_wf = is_real_ch and {"ttl_dist", "waterfall"} <= wanted
         if batch_top_facts and facts_where_params is not None:
             where, params = facts_where_params
@@ -2072,6 +2204,38 @@ def performance_aggregates(
                     ),
                 )
             )
+            task_sources["top_dims"] = "fact"
+        elif batch_top_legacy:
+            combined_wins = _collapse_legacy_windows([*pre_dim_windows["url"], *pre_dim_windows["asn"]])
+            use_hybrid_batch = bool(combined_wins) and not _covers_full_window(combined_wins, eff_start, eff_end)
+            epoch_pairs_batch = (
+                [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in combined_wins] if use_hybrid_batch else []
+            )
+            tasks.append(
+                (
+                    "top_dims_fallback",
+                    lambda: (
+                        _hybrid_dim_percentile_batch(
+                            service,
+                            dimensions=["url", "asn"],
+                            start_time=start_time,
+                            end_time=end_time,
+                            sort_column=sort_column,
+                            epoch_pairs=epoch_pairs_batch,
+                            edges=edges,
+                        )
+                        if use_hybrid_batch
+                        else _facts_histogram_percentile_batch(
+                            service,
+                            dimensions=["url", "asn"],
+                            start_time=start_time,
+                            end_time=end_time,
+                            sort_column=sort_column,
+                        )
+                    ),
+                )
+            )
+            task_sources["top_dims_fallback"] = "fact"
         elif batch_top_proj:
             tasks.append(
                 (
@@ -2088,8 +2252,9 @@ def performance_aggregates(
             )
         else:
             if "top_urls" in wanted:
+                url_pre_wins = pre_dim_windows.get("url") or []
 
-                def _fetch_top_urls() -> list[dict[str, Any]]:
+                def _fetch_top_urls(pre_wins: list[tuple[datetime, datetime]] = url_pre_wins) -> list[dict[str, Any]]:
                     if facts_where_params is not None:
                         where, params = facts_where_params
                         rows = _facts_percentile_rows(
@@ -2100,6 +2265,32 @@ def performance_aggregates(
                             params=params,
                             sort_column=sort_column,
                             min_requests=_MIN_URL_REQUESTS,
+                        )
+                        return [shape_perf_top_url_row(row, normalize_float=True, ndigits=2) for row in rows]
+                    if pre_wins:
+                        use_hybrid = not _covers_full_window(pre_wins, eff_start, eff_end)
+                        rows = (
+                            _hybrid_dim_percentile_rows(
+                                service,
+                                marker="top_urls_fallback",
+                                dimension="url",
+                                start_time=start_time,
+                                end_time=end_time,
+                                sort_column=sort_column,
+                                min_requests=_MIN_URL_REQUESTS,
+                                epoch_pairs=[(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in pre_wins],
+                                edges=edges,
+                            )
+                            if use_hybrid
+                            else _facts_histogram_percentile_rows(
+                                service,
+                                marker="top_urls_fallback",
+                                dimension="url",
+                                start_time=start_time,
+                                end_time=end_time,
+                                sort_column=sort_column,
+                                min_requests=_MIN_URL_REQUESTS,
+                            )
                         )
                         return [shape_perf_top_url_row(row, normalize_float=True, ndigits=2) for row in rows]
                     rows = _projection_percentile_rows(
@@ -2118,9 +2309,12 @@ def performance_aggregates(
                     return [shape_perf_top_url_row(row, normalize_float=True, ndigits=2) for row in rows]
 
                 tasks.append(("top_urls", _fetch_top_urls))
+                if url_pre_wins:
+                    task_sources["top_urls"] = "fact"
             if "top_asns" in wanted:
+                asn_pre_wins = pre_dim_windows.get("asn") or []
 
-                def _fetch_top_asns() -> list[dict[str, Any]]:
+                def _fetch_top_asns(pre_wins: list[tuple[datetime, datetime]] = asn_pre_wins) -> list[dict[str, Any]]:
                     if facts_where_params is not None:
                         where, params = facts_where_params
                         return _facts_percentile_rows(
@@ -2131,6 +2325,31 @@ def performance_aggregates(
                             params=params,
                             sort_column=sort_column,
                             min_requests=_MIN_ASN_REQUESTS,
+                        )
+                    if pre_wins:
+                        use_hybrid = not _covers_full_window(pre_wins, eff_start, eff_end)
+                        return (
+                            _hybrid_dim_percentile_rows(
+                                service,
+                                marker="top_asns_fallback",
+                                dimension="asn",
+                                start_time=start_time,
+                                end_time=end_time,
+                                sort_column=sort_column,
+                                min_requests=_MIN_ASN_REQUESTS,
+                                epoch_pairs=[(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in pre_wins],
+                                edges=edges,
+                            )
+                            if use_hybrid
+                            else _facts_histogram_percentile_rows(
+                                service,
+                                marker="top_asns_fallback",
+                                dimension="asn",
+                                start_time=start_time,
+                                end_time=end_time,
+                                sort_column=sort_column,
+                                min_requests=_MIN_ASN_REQUESTS,
+                            )
                         )
                     return _projection_percentile_rows(
                         service,
@@ -2145,6 +2364,8 @@ def performance_aggregates(
                     )
 
                 tasks.append(("top_asns", _fetch_top_asns))
+                if asn_pre_wins:
+                    task_sources["top_asns"] = "fact"
         if batch_ttl_wf:
             tasks.append(
                 (
@@ -2163,12 +2384,16 @@ def performance_aggregates(
             result_has_scatter = True
         else:
             result_has_scatter = False
-        result = trace.run_parallel(
-            tasks, source="fact" if facts_filters is not None else "mixed" if edges else "projection"
-        )
+        result = trace.run_parallel(tasks, source=lambda key: task_sources.get(key, default_src))
         if result_has_scatter:
             result["scatter"] = []
-        if batch_top_facts and "top_dims" in result:
+        if batch_top_legacy and "top_dims_fallback" in result:
+            grouped = result.pop("top_dims_fallback")
+            result["top_urls"] = [
+                shape_perf_top_url_row(row, normalize_float=True, ndigits=2) for row in grouped.get("url", [])
+            ]
+            result["top_asns"] = grouped.get("asn", [])
+        elif batch_top_facts and "top_dims" in result:
             grouped = result.pop("top_dims")
             result["top_urls"] = [
                 shape_perf_top_url_row(row, normalize_float=True, ndigits=2) for row in grouped.get("url", [])

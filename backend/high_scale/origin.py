@@ -6,7 +6,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from backend.high_scale._common import (
     bucket as _bucket,
@@ -51,6 +51,7 @@ from backend.high_scale.capture import ALL_CAPTURED, captured_sources, covers
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     client_cache_token,
+    register_service_cache_invalidator,
     serialize_filters_for_key,
     service_digest_key,
 )
@@ -69,11 +70,50 @@ from backend.repositories.utils.response_shaping import (
     shape_status_code_rows,
     us_to_ms,
 )
-from backend.utils.bounded_cache import CacheRegistry
+from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import ensure_utc, safe_iso
 
 _origin_memo = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("high_scale.origin", _origin_memo.cache)
+_LEGACY_PRECHECK_TTL = 120.0
+_legacy_precheck_cache: BoundedTTLCache[str, tuple[tuple[datetime, datetime], ...]] = BoundedTTLCache(
+    maxsize=512, ttl_seconds=_LEGACY_PRECHECK_TTL, name="high_scale.origin.legacy_windows"
+)
+CacheRegistry.register("high_scale.origin.legacy_windows", _legacy_precheck_cache)
+
+
+def _invalidate_legacy_precheck_cache(service_id: str) -> int:
+    if not service_id:
+        cleared = len(_legacy_precheck_cache)
+        _legacy_precheck_cache.clear()
+        return cleared
+    prefix = f"{service_id}:"
+    keys = [k for k in _legacy_precheck_cache.keys() if k.startswith(prefix)]
+    for k in keys:
+        _legacy_precheck_cache.pop(k, None)
+    return len(keys)
+
+
+register_service_cache_invalidator(_invalidate_legacy_precheck_cache, on_ingest=False)
+
+
+def _watermark_epoch(service: HighScaleService) -> Any:
+    wm_raw = getattr(service, "request_watermark", None)
+    # Real ClickHouse supplies a lazy callable; skip resolving it to avoid an extra query.
+    if wm_raw is None or callable(wm_raw):
+        return None
+    return getattr(wm_raw, "owner_epoch", None)
+
+
+def _valid_utc_range(start_time: str | None, end_time: str | None) -> tuple[datetime, datetime] | None:
+    if start_time is None or end_time is None:
+        return None
+    rs = range_value(start_time)
+    re = range_value(end_time)
+    if rs is None or re is None:
+        return None
+    start_dt, end_dt = ensure_utc(rs), ensure_utc(re)
+    return (start_dt, end_dt) if start_dt < end_dt else None
 
 
 _EMPTY = empty_origin_aggregates(include_has_data=False)
@@ -312,6 +352,108 @@ def _legacy_windows(
         if lo < hi:
             spans.append((lo, hi))
     return _collapse_legacy_windows(spans)
+
+
+def _legacy_windows_cached(
+    service: HighScaleService,
+    start_time: str,
+    end_time: str,
+    *,
+    include_summary: bool,
+    include_dimensions: bool,
+    trace: HighScaleSections | None = None,
+) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]]]:
+    """Return cached per-table ``[lo, hi)`` UTC spans with ``semantic_version < ORIGIN_SEMANTIC_VERSION``."""
+    bounds = _valid_utc_range(start_time, end_time)
+    if bounds is None or (not include_summary and not include_dimensions):
+        return [], []
+    range_start, range_end = bounds
+    requested: list[tuple[str, str]] = []
+    if include_summary:
+        requested.append(("summary", "origin_minute_summary"))
+    if include_dimensions:
+        requested.append(("dimensions", "origin_minute_dimensions"))
+    results: dict[str, list[tuple[datetime, datetime]]] = {}
+    missing: list[tuple[str, str, str]] = []
+    wm_ep = _watermark_epoch(service)
+    cid = client_cache_token(service.client)
+    norm_s = normalize_cache_bound(start_time)
+    norm_e = normalize_cache_bound(end_time)
+    for label, table in requested:
+        key = service_digest_key(
+            service.service_id,
+            {
+                "ep": "hs_origin_legacy_windows",
+                "tbl": table,
+                "cid": cid,
+                "wm_ep": wm_ep,
+                "s": norm_s,
+                "e": norm_e,
+            },
+        )
+        cached = _legacy_precheck_cache.get(key)
+        if cached is not None:
+            results[label] = list(cached)
+        else:
+            missing.append((label, table, key))
+    if missing:
+        branches: list[str] = []
+        params: dict[str, Any] = {"origin_semantic_version": ORIGIN_SEMANTIC_VERSION}
+        missing_labels = {label for label, _, _ in missing}
+        if "summary" in missing_labels:
+            summary_where, summary_params = _where(service.service_id, "origin_summary", start_time, end_time)
+            params.update(summary_params)
+            branches.append(
+                "SELECT 'summary' AS tbl, toStartOfHour(bucket_start) AS hr, "
+                "min(bucket_start) AS lo, max(bucket_start) AS hi "
+                f"FROM origin_minute_summary WHERE {summary_where} "
+                "AND semantic_version < {origin_semantic_version:UInt8} GROUP BY hr"
+            )
+        if "dimensions" in missing_labels:
+            dimension_where, dimension_params = _where(service.service_id, "origin_dimensions", start_time, end_time)
+            if "summary" in missing_labels:
+                dimension_where = dimension_where.replace(
+                    "{publication_domain:String}", "{dimension_publication_domain:String}"
+                )
+                params["dimension_publication_domain"] = dimension_params["publication_domain"]
+            else:
+                params.update(dimension_params)
+            branches.append(
+                "SELECT 'dimensions' AS tbl, toStartOfHour(bucket_start) AS hr, "
+                "min(bucket_start) AS lo, max(bucket_start) AS hi "
+                f"FROM origin_minute_dimensions WHERE {dimension_where} "
+                "AND semantic_version < {origin_semantic_version:UInt8} GROUP BY hr"
+            )
+        sql = f"/* origin:legacy_precheck */ {' UNION ALL '.join(branches)}"
+        rows = (
+            trace.run(
+                "legacy_precheck",
+                lambda: service.client.execute(sql, params),
+                source="projection",
+                activity="overhead",
+            )
+            if trace is not None
+            else service.client.execute(sql, params)
+        )
+        spans_by_label: dict[str, list[tuple[datetime, datetime]]] = {label: [] for label, _, _ in missing}
+        for row in rows:
+            tbl_label = str(row.get("tbl") or "")
+            if tbl_label not in spans_by_label:
+                continue
+            lo = _utc_minute_bound(row.get("lo"))
+            hi_bucket = _utc_minute_bound(row.get("hi"))
+            if lo is None or hi_bucket is None:
+                continue
+            hi = hi_bucket + timedelta(minutes=1)
+            lo = max(lo, range_start)
+            hi = min(hi, range_end)
+            if lo < hi:
+                spans_by_label[tbl_label].append((lo, hi))
+        for label, _, key in missing:
+            collapsed = tuple(_collapse_legacy_windows(spans_by_label[label]))
+            _legacy_precheck_cache.set(key, collapsed)
+            results[label] = list(collapsed)
+    return results.get("summary", []), results.get("dimensions", [])
 
 
 def _covers_full_window(windows: list[tuple[datetime, datetime]], start_time: str | None, end_time: str | None) -> bool:
@@ -1930,44 +2072,136 @@ def origin_aggregates(
                 _shape_dim_batch(res, approx_flags, facts_mode=facts_mode)
             return inline_sum_spans, inline_dims_spans
 
+        def _use_full_facts(group_windows: list[tuple[datetime, datetime]]) -> bool:
+            return (
+                not group_windows
+                or _covers_full_window(group_windows, start_time, end_time)
+                or _is_majority_legacy(group_windows, start_time, end_time)
+            )
+
         approx = _APPROX if facts is None else _NOT_APPROX
         summary_legacy_event = threading.Event() if facts is None else None
         dims_legacy_event = threading.Event() if facts is None else None
-        tasks, use_dim_batch, use_fact_summary_ts, use_proj_summary_ts = _build_tasks(
-            facts, approx, summary_legacy_event, dims_legacy_event
-        )
+        sum_secs_all = sections & _SUMMARY_SECTIONS
+        dim_secs_all = sections & _DIM_SECTIONS
+        sum_mode = "proj"
+        dim_mode = "proj"
+        pre_sum_windows: list[tuple[datetime, datetime]] = []
+        pre_dims_windows: list[tuple[datetime, datetime]] = []
+        if (
+            facts is None
+            and is_real_ch
+            and start_time is not None
+            and end_time is not None
+            and _valid_utc_range(start_time, end_time) is not None
+        ):
+            pre_sum_windows, pre_dims_windows = _legacy_windows_cached(
+                service,
+                start_time,
+                end_time,
+                include_summary=bool(sum_secs_all),
+                include_dimensions=bool(dim_secs_all),
+                trace=trace,
+            )
+            if sum_secs_all and pre_sum_windows:
+                sum_mode = "full_facts" if _use_full_facts(pre_sum_windows) else "hybrid"
+            if dim_secs_all and pre_dims_windows:
+                dim_mode = "full_facts" if _use_full_facts(pre_dims_windows) else "hybrid"
+
         if facts is None:
-            leg_where, leg_params = build_published_facts_where(
-                service.service_id, start_time, end_time, end_inclusive=False
+            tasks: list[tuple[str, Any]] = []
+            task_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
+            wave1_meta: list[tuple[bool, bool, bool, bool]] = []
+
+            def _queue_wave1_group(g_secs: set[str], g_mode: str, g_wins: list[tuple[datetime, datetime]]) -> None:
+                if not g_secs:
+                    return
+                g_summary_only = g_secs <= _SUMMARY_SECTIONS
+                g_src: Literal["fact", "projection", "projected_fact", "mixed", "unknown"]
+                if g_mode == "full_facts":
+                    g_facts = _facts_scope(service, start_time, end_time, req.filters, summary_only=g_summary_only)
+                    g_tasks, g_db, g_fst, g_pst = _build_tasks(
+                        g_facts, _NOT_APPROX, None, None, include_sections=g_secs
+                    )
+                    g_src, g_fm = "fact", True
+                elif g_mode == "hybrid":
+                    g_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in g_wins]
+                    g_hf = _legacy_facts_scope(
+                        service, start_time, end_time, req.filters, g_pairs, summary_only=g_summary_only
+                    )
+                    g_tasks, g_db, g_fst, g_pst = _build_tasks(
+                        None, _APPROX, None, None, hybrid=(g_hf, g_pairs), include_sections=g_secs
+                    )
+                    g_src, g_fm = "fact", False
+                else:
+                    g_tasks, g_db, g_fst, g_pst = _build_tasks(
+                        None, _APPROX, summary_legacy_event, dims_legacy_event, include_sections=g_secs
+                    )
+                    g_src, g_fm = "projection", False
+                tasks.extend(g_tasks)
+                for key, _ in g_tasks:
+                    task_sources[key] = g_src
+                wave1_meta.append((g_db, g_fst, g_pst, g_fm))
+
+            if sum_mode == dim_mode and (sum_mode != "hybrid" or pre_sum_windows == pre_dims_windows):
+                _queue_wave1_group(sum_secs_all | dim_secs_all, sum_mode, pre_sum_windows)
+            else:
+                _queue_wave1_group(sum_secs_all, sum_mode, pre_sum_windows)
+                _queue_wave1_group(dim_secs_all, dim_mode, pre_dims_windows)
+
+            need_legacy_requests = (bool(sum_secs_all) and sum_mode != "full_facts") or (
+                bool(dim_secs_all) and dim_mode != "full_facts"
             )
-            tasks.append(
-                (
-                    "legacy_requests",
-                    lambda: service.client.execute(
-                        "/* origin:legacy_requests */ SELECT 1 AS legacy FROM request_facts "
-                        f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
-                        leg_params,
-                    ),
+            if need_legacy_requests:
+                leg_where, leg_params = build_published_facts_where(
+                    service.service_id, start_time, end_time, end_inclusive=False
                 )
-            )
+                tasks.append(
+                    (
+                        "legacy_requests",
+                        lambda: service.client.execute(
+                            "/* origin:legacy_requests */ SELECT 1 AS legacy FROM request_facts "
+                            f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
+                            leg_params,
+                        ),
+                    )
+                )
+                task_sources["legacy_requests"] = "fact"
             result = trace.run_parallel(
                 tasks,
-                source=lambda key: "fact" if key == "legacy_requests" else "projection",
+                source=lambda key: task_sources[key],
                 activity=lambda key: "overhead" if key == "legacy_requests" else "compute",
             )
+            legacy_requests = result.pop("legacy_requests", None)
+            inline_sum_spans: list[tuple[datetime, datetime]] | None = None
+            inline_dims_spans: list[tuple[datetime, datetime]] | None = None
+            for g_db, g_fst, g_pst, g_fm in wave1_meta:
+                s_sp, d_sp = _unpack_batched(
+                    result,
+                    _NOT_APPROX if g_fm else _APPROX,
+                    dim_batch=g_db,
+                    summary_ts=g_fst,
+                    proj_summary_ts=g_pst,
+                    facts_mode=g_fm,
+                )
+                if s_sp is not None:
+                    inline_sum_spans = s_sp
+                if d_sp is not None:
+                    inline_dims_spans = d_sp
         else:
+            tasks, use_dim_batch, use_fact_summary_ts, use_proj_summary_ts = _build_tasks(facts, approx, None, None)
             result = trace.run_parallel(tasks, source="fact")
+            legacy_requests = None
+            inline_sum_spans, inline_dims_spans = _unpack_batched(
+                result,
+                approx,
+                dim_batch=use_dim_batch,
+                summary_ts=use_fact_summary_ts,
+                proj_summary_ts=use_proj_summary_ts,
+                facts_mode=True,
+            )
 
-        legacy_requests = result.pop("legacy_requests", None)
-        inline_sum_spans, inline_dims_spans = _unpack_batched(
-            result,
-            approx,
-            dim_batch=use_dim_batch,
-            summary_ts=use_fact_summary_ts,
-            proj_summary_ts=use_proj_summary_ts,
-            facts_mode=facts is not None,
-        )
-
+        pre_hybrid = (bool(sum_secs_all) and sum_mode == "hybrid") or (bool(dim_secs_all) and dim_mode == "hybrid")
         sum_is_legacy = facts is None and summary_legacy_event is not None and summary_legacy_event.is_set()
         dims_is_legacy = facts is None and dims_legacy_event is not None and dims_legacy_event.is_set()
         if sum_is_legacy or dims_is_legacy:
@@ -1996,13 +2230,6 @@ def origin_aggregates(
                     sum_windows = fetched_windows
                 if need_dims_windows:
                     dims_windows = fetched_windows
-
-            def _use_full_facts(group_windows: list[tuple[datetime, datetime]]) -> bool:
-                return (
-                    not group_windows
-                    or _covers_full_window(group_windows, start_time, end_time)
-                    or _is_majority_legacy(group_windows, start_time, end_time)
-                )
 
             def _run_group(group_sections: set[str], group_windows: list[tuple[datetime, datetime]]) -> bool:
                 if not group_sections:
@@ -2091,7 +2318,14 @@ def origin_aggregates(
                     used_hybrid = _run_group(sum_secs, sum_windows) or used_hybrid
                 if dim_secs:
                     used_hybrid = _run_group(dim_secs, dims_windows) or used_hybrid
-            if used_hybrid and legacy_requests and any(section.get("has_data") for section in result.values()):
+            remaining_proj = (bool(sum_secs_all) and sum_mode == "proj" and not sum_is_legacy) or (
+                bool(dim_secs_all) and dim_mode == "proj" and not dims_is_legacy
+            )
+            if (
+                (used_hybrid or pre_hybrid or remaining_proj)
+                and legacy_requests
+                and any(section.get("has_data") for section in result.values())
+            ):
                 empty = empty_origin_aggregates(include_has_data=False)
                 empty["summary"] = empty_origin_summary()
                 result = {section: empty[section] for section in result}

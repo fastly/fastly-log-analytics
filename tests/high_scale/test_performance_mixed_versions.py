@@ -469,6 +469,8 @@ def test_performance_mixed_legacy_and_current_30d_scopes_facts_and_matches_pure(
     assert all("performance_minute_" in sql for sql in hybrid_sqls)
     if real_ch:
         assert not any("perf:legacy_windows" in sql for sql in mixed_client.calls)
+        assert not any("perf:top_dims */" in sql for sql in mixed_client.calls)
+        assert any("perf:legacy_precheck" in sql for sql in mixed_client.calls)
         assert len(mixed_client.calls) == 4
     else:
         assert any("perf:legacy_windows" in sql for sql in mixed_client.calls)
@@ -904,7 +906,38 @@ def test_performance_top_dims_inlines_low_count_legacy_and_edge_spans(tmp_path: 
     assert [r.url for r in r_mix.top_urls] == ["/hi"]
     assert [r.asn for r in r_mix.top_asns] == [64500]
     assert not any("perf:legacy_windows" in s for s in c_mix.calls)
-    top_dims_sql = next(s for s in c_mix.calls if "perf:top_dims */" in s)
+    assert not any("perf:top_dims */" in s for s in c_mix.calls)
+    assert any("perf:legacy_precheck" in s for s in c_mix.calls)
+    fb = [s for s in c_mix.calls if "perf:top_dims_fallback" in s]
+    assert len(fb) == 1
+    win = [(int(m_leg.timestamp()), int((m_leg + timedelta(minutes=1)).timestamp()))]
+    assert pk_range_or_expr(win, column="event_timestamp") in fb[0]
+
+    # Verify _projection_percentile_batch still emits inline legacy-span SQL when invoked directly.
+    db_direct = _init_db(tmp_path / "low-cnt-perf-direct")
+    try:
+        _seed_dataset(
+            db_direct,
+            "svc-low",
+            rows,
+            legacy_dim_minutes={(m_leg, "url"), (m_leg, "asn")},
+            skip_projection_minutes={base},
+        )
+        db_direct.query(
+            "ALTER TABLE performance_minute_dimensions UPDATE semantic_version = 2 "
+            "WHERE service_id = 'svc-low' AND NOT (value IN ('/tiny-leg', '64599'))"
+        )
+        c_direct = _RecordingClient(db_direct, real_ch=True)
+        _projection_percentile_batch(
+            make_ch_test_service(c_direct, "svc-low", b""),
+            dimensions=["url", "asn"],
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+        )
+    finally:
+        db_direct.close()
+    top_dims_sql = next(s for s in c_direct.calls if "perf:top_dims */" in s)
     assert "PREWHERE service_id={service_id:String}" in top_dims_sql
     assert "dimension IN (" in top_dims_sql
     assert "eligible AS (" in top_dims_sql
@@ -913,10 +946,6 @@ def test_performance_top_dims_inlines_low_count_legacy_and_edge_spans(tmp_path: 
     assert "FULL OUTER JOIN leg USING (dimension)" in top_dims_sql
     assert "minMap(" in top_dims_sql
     assert "minMapIf(" not in top_dims_sql
-    fb = [s for s in c_mix.calls if "perf:top_dims_fallback" in s]
-    assert len(fb) == 1
-    win = [(int(m_leg.timestamp()), int((m_leg + timedelta(minutes=1)).timestamp()))]
-    assert pk_range_or_expr(win, column="event_timestamp") in fb[0]
 
 
 def test_performance_top_dims_empty_eligible_with_legacy_rows(tmp_path: Path) -> None:
@@ -985,3 +1014,130 @@ def test_performance_top_dims_empty_eligible_with_legacy_rows(tmp_path: Path) ->
     assert len(fb) == 1
     win = [(int(m_leg.timestamp()), int((m_leg + timedelta(minutes=1)).timestamp()))]
     assert pk_range_or_expr(win, column="event_timestamp") in fb[0]
+
+
+def test_performance_legacy_precheck_skips_dims_scan_and_caches_per_dim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale import performance as hs_perf
+    from backend.high_scale.performance import _perf_legacy_precheck_cache
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    _perf_memo.cache.clear()
+    _perf_legacy_precheck_cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(hours=4)
+    # 75% legacy (still partial, NOT full window): performance has no majority-legacy threshold, so hybrid applies.
+    leg_most = {
+        base,
+        base + timedelta(minutes=59),
+        base + timedelta(hours=1),
+        base + timedelta(hours=2, minutes=59),
+    }
+    rows = [
+        *[_event(base + timedelta(minutes=i * 30), "/most", asn="64500", elapsed=20_000.0 + i * 500) for i in range(8)],
+        *[
+            _event(base + timedelta(hours=2, minutes=59, seconds=i), "/most", asn="64500", elapsed=30_000.0 + i * 100)
+            for i in range(4)
+        ],
+    ]
+    db = _init_db(tmp_path / "precheck-perf")
+    try:
+        _seed_dataset(
+            db,
+            "svc-most",
+            rows,
+            legacy_dim_minutes={(m, "url") for m in leg_most} | {(m, "asn") for m in leg_most},
+        )
+        _seed_dataset(db, "svc-v2", rows)
+        req = PerformanceRequest(sort_by="p95")
+
+        c_most = _RecordingClient(db, real_ch=True)
+        r_most = performance_aggregates(
+            make_ch_test_service(c_most, "svc-most", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"top_urls", "top_asns"},
+        )
+        assert not any("perf:top_dims */" in s for s in c_most.calls)
+        fb_calls = [s for s in c_most.calls if "perf:top_dims_fallback" in s]
+        assert len(fb_calls) == 1
+        assert "performance_minute_dimensions" in fb_calls[0]
+        assert [r.url for r in r_most.top_urls] == ["/most"]
+        assert [r.asn for r in r_most.top_asns] == [64500]
+
+        # All-v2 caches probe per dimension, handles callable watermark, respects table/owner_epoch/client isolation,
+        # survives scope="ingest", and clears on scope="all".
+        c_v2 = _RecordingClient(db, real_ch=True)
+        svc_v2_cb = SimpleNamespace(
+            service_id="svc-v2", client=c_v2, request_watermark=lambda: SimpleNamespace(owner_epoch=7)
+        )
+        r_v2_1 = performance_aggregates(
+            svc_v2_cb, req, base.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"}
+        )
+        assert sum("perf:legacy_precheck" in s for s in c_v2.calls) == 1
+        _perf_memo.cache.clear()
+        r_v2_2 = performance_aggregates(
+            svc_v2_cb, req, base.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"}
+        )
+        assert sum("perf:legacy_precheck" in s for s in c_v2.calls) == 1
+        assert _strip_meta(r_v2_1.model_dump()) == _strip_meta(r_v2_2.model_dump())
+
+        _perf_memo.cache.clear()
+        invalidate_service_cache("svc-v2", scope="ingest")
+        performance_aggregates(svc_v2_cb, req, base.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"})
+        assert sum("perf:legacy_precheck" in s for s in c_v2.calls) == 1
+
+        _perf_memo.cache.clear()
+        svc_v2_wm1 = SimpleNamespace(service_id="svc-v2", client=c_v2, request_watermark=SimpleNamespace(owner_epoch=1))
+        performance_aggregates(svc_v2_wm1, req, base.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"})
+        assert sum("perf:legacy_precheck" in s for s in c_v2.calls) == 2
+
+        # Different read table misses cache on the same client.
+        _perf_memo.cache.clear()
+        tbl_spy_calls: list[str] = []
+
+        class _TableSpy:
+            _http = SimpleNamespace(_transport=object())
+
+            def execute(
+                self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+            ) -> list[dict[str, Any]]:
+                tbl_spy_calls.append(sql)
+                return []
+
+        spy_client = _TableSpy()
+        svc_tbl_spy = SimpleNamespace(
+            service_id="svc-v2", client=spy_client, request_watermark=SimpleNamespace(owner_epoch=1)
+        )
+        orig_read_table = hs_perf.performance_dimensions_read_table
+        monkeypatch.setattr(hs_perf, "performance_dimensions_read_table", lambda: "performance_minute_dimensions")
+        performance_aggregates(svc_tbl_spy, req, base.isoformat(), end.isoformat(), sections={"top_urls"})
+        assert sum("perf:legacy_precheck" in s for s in tbl_spy_calls) == 1
+        _perf_memo.cache.clear()
+        monkeypatch.setattr(hs_perf, "performance_dimensions_read_table", lambda: "performance_minute_dimensions_v2")
+        performance_aggregates(svc_tbl_spy, req, base.isoformat(), end.isoformat(), sections={"top_urls"})
+        assert sum("perf:legacy_precheck" in s for s in tbl_spy_calls) == 2
+        assert "performance_minute_dimensions_v2" in next(
+            s for s in reversed(tbl_spy_calls) if "perf:legacy_precheck" in s
+        )
+        _perf_memo.cache.clear()
+        performance_aggregates(svc_tbl_spy, req, base.isoformat(), end.isoformat(), sections={"top_urls"})
+        assert sum("perf:legacy_precheck" in s for s in tbl_spy_calls) == 2
+        monkeypatch.setattr(hs_perf, "performance_dimensions_read_table", orig_read_table)
+
+        # Different client token misses cache.
+        c_v2_other = _RecordingClient(db, real_ch=True)
+        svc_v2_other = SimpleNamespace(
+            service_id="svc-v2", client=c_v2_other, request_watermark=SimpleNamespace(owner_epoch=1)
+        )
+        performance_aggregates(svc_v2_other, req, base.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"})
+        assert sum("perf:legacy_precheck" in s for s in c_v2_other.calls) == 1
+
+        _perf_memo.cache.clear()
+        invalidate_service_cache("svc-v2", scope="all")
+        performance_aggregates(svc_v2_wm1, req, base.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"})
+        assert sum("perf:legacy_precheck" in s for s in c_v2.calls) == 3
+    finally:
+        db.close()
