@@ -116,14 +116,17 @@ function InsightsBody({
     queryFn: async ({ signal }) => {
       // Cloud skips a redundant /api/log-extents lookup when bounds are passed;
       // High-Scale omits them so admin requests hit the shared prewarmer cache.
-      const body: components['schemas']['InsightsRequest'] & { earliest_log_at?: string | null } = {
+      const body: components['schemas']['InsightsRequest'] & {
+        earliest_log_at?: string | null
+        clamp_end?: string | null
+      } = {
         window_size_hrs: parseFloat(windowHours),
         baseline_hours: parseFloat(baselineHours),
         filters: filterPayload ?? {},
         force_refresh: false,
         ...(cloudMode && hasLogExtents
           ? {
-              ...(latestLogAt ? { end_time: latestLogAt } : {}),
+              ...(latestLogAt ? { clamp_end: latestLogAt } : {}),
               earliest_log_at: earliestLogAt,
             }
           : {}),
@@ -190,14 +193,17 @@ function InsightsBody({
     void queryClient.prefetchQuery({
       queryKey: queryKeys.insights.window(activeServiceId, '24', '720'),
       queryFn: async ({ signal }) => {
-        const body: components['schemas']['InsightsRequest'] & { earliest_log_at?: string | null } = {
+        const body: components['schemas']['InsightsRequest'] & {
+          earliest_log_at?: string | null
+          clamp_end?: string | null
+        } = {
           window_size_hrs: 24,
           baseline_hours: 720,
           filters: {},
           force_refresh: false,
           ...(cloudMode && hasLogExtents
             ? {
-                ...(latestLogAt ? { end_time: latestLogAt } : {}),
+                ...(latestLogAt ? { clamp_end: latestLogAt } : {}),
                 earliest_log_at: earliestLogAt,
               }
             : {}),

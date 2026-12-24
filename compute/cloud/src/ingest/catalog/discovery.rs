@@ -2,8 +2,7 @@ use super::{
     admitted, already_sent,
     bundles::{self, COVERAGE_LIMIT},
     day_start, decode_i64_le_hex, decode_object, file_bounds, file_hour, head, is_day_compact,
-    validate_day,
-    Block, Day, Head, Prefetched, Reference, MANIFEST_LIMIT, VERSION,
+    validate_day, Block, Day, Head, Prefetched, Reference, MANIFEST_LIMIT, VERSION,
 };
 use crate::{
     ingest::{
@@ -1178,6 +1177,8 @@ const MAX_HOUR_FORKS: usize = 8;
 /// and one parallel FOS batch; ranges at or below this floor walk inline in one
 /// request instead of paying fork setup + parallel round-trip overhead.
 const MIN_HOURS_PER_FORK: usize = 8;
+/// Fewest hours per fork for `view=summary`, where bundled hours take one coverage read each.
+const SUMMARY_MIN_HOURS_PER_FORK: usize = 16;
 /// Most day indexes a fork setup reads to split the range by hour; a longer range splits by day.
 const FORK_DAY_INDEXES: usize = 12;
 /// Ranges this short list in one page, so forking would only add a round trip.
@@ -1333,8 +1334,13 @@ fn forked_page_with_mode<R: Runtime>(
                 days.push(state);
             }
         }
+        let min_hours = if summary {
+            SUMMARY_MIN_HOURS_PER_FORK
+        } else {
+            MIN_HOURS_PER_FORK
+        };
         let total: usize = days.iter().map(|day| day.hours.len()).sum();
-        if total <= MIN_HOURS_PER_FORK {
+        if total <= min_hours {
             if days.len() <= 1 {
                 let state = days.pop().unwrap_or(State {
                     days: Vec::new(),
@@ -1368,48 +1374,111 @@ fn forked_page_with_mode<R: Runtime>(
             .map(Start::Page);
         }
         drop(day_bytes);
-        let max_forks = MAX_HOUR_FORKS.max(days.len());
-        let mut size = total.div_ceil(max_forks).max(MIN_HOURS_PER_FORK);
-        while days
-            .iter()
-            .map(|day| {
-                day.hours
-                    .len()
-                    .div_ceil(size)
-                    .max(usize::from(!day.day_compacts.is_empty()))
-            })
-            .sum::<usize>()
-            > max_forks
-        {
-            size += 1;
-        }
-        for mut day in days {
-            let day_hours = std::mem::take(&mut day.hours);
-            if day_hours.is_empty() {
-                day.current = None;
-                day.day_bundles.clear();
-                day.empty_raw_hours.clear();
-                shards.push(day);
-                continue;
-            }
-            let parts = day_hours.len().div_ceil(size);
-            let chunk = day_hours.len().div_ceil(parts);
-            for (n, hours) in day_hours.chunks(chunk).enumerate() {
-                let mut shard = day.clone();
-                shard.hours = hours.to_vec();
-                shard.current = hours.first().map(|(_, r)| r.clone());
-                shard.day_bundle_listed = n > 0;
-                if n > 0 {
-                    shard.day_compacts.clear();
-                    shard.day_compact_committed_at.clear();
+        if summary {
+            let mut bundled_days = Vec::new();
+            let mut unbundled = base.clone();
+            unbundled.days = Vec::new();
+            unbundled.day = 0;
+            unbundled.day_bundle = None;
+            unbundled.day_bundle_ready = true;
+            unbundled.day_bundle_listed = false;
+            unbundled.day_bundles.clear();
+            unbundled.day_hours.clear();
+            unbundled.hour_bundles.clear();
+            unbundled.open_bundles.clear();
+            unbundled.summary_counts.clear();
+            unbundled.empty_raw_hours.clear();
+            unbundled.skip_hours.clear();
+            unbundled.hours.clear();
+            for day in days {
+                if day.day_bundle.is_some() {
+                    bundled_days.push(day);
+                } else {
+                    unbundled.hours.extend(day.hours);
+                    unbundled.hour_bundles.extend(day.hour_bundles);
+                    unbundled.open_bundles.extend(day.open_bundles);
+                    unbundled.summary_counts.extend(day.summary_counts);
+                    unbundled.empty_raw_hours.extend(day.empty_raw_hours);
+                    unbundled.skip_hours.extend(day.skip_hours);
                 }
-                let held = |hour: &i64| hours.iter().any(|(h, _)| h == hour);
-                shard.hour_bundles.retain(|hour, _| held(hour));
-                shard.open_bundles.retain(|hour, _| held(hour));
-                shard.summary_counts.retain(|hour, _| held(hour));
-                shard.empty_raw_hours.retain(|hour| held(hour));
-                shard.day_bundles.clear();
-                shards.push(shard);
+            }
+            let unbundled_hours = std::mem::take(&mut unbundled.hours);
+            if !unbundled_hours.is_empty() {
+                let max_forks = MAX_HOUR_FORKS.max(bundled_days.len() + 1);
+                let remaining_forks = max_forks.saturating_sub(bundled_days.len()).max(1);
+                let size = unbundled_hours
+                    .len()
+                    .div_ceil(remaining_forks)
+                    .max(min_hours);
+                let parts = unbundled_hours.len().div_ceil(size);
+                let chunk = unbundled_hours.len().div_ceil(parts);
+                for hours in unbundled_hours.chunks(chunk) {
+                    let mut shard = unbundled.clone();
+                    shard.hours = hours.to_vec();
+                    shard.current = hours.first().map(|(_, r)| r.clone());
+                    shard.current_day = hours.first().map(|(h, _)| day_start(*h));
+                    let held: BTreeSet<i64> = hours.iter().map(|(h, _)| *h).collect();
+                    shard.hour_bundles.retain(|hour, _| held.contains(hour));
+                    shard.open_bundles.retain(|hour, _| held.contains(hour));
+                    shard.summary_counts.retain(|hour, _| held.contains(hour));
+                    shard.empty_raw_hours.retain(|hour| held.contains(hour));
+                    shard.skip_hours.retain(|hour, _| held.contains(hour));
+                    shards.push(shard);
+                }
+            }
+            shards.extend(bundled_days);
+            shards.sort_by_key(|shard| {
+                shard
+                    .hours
+                    .first()
+                    .map(|(h, _)| *h)
+                    .or(shard.current_day)
+                    .unwrap_or(i64::MAX)
+            });
+        } else {
+            let max_forks = MAX_HOUR_FORKS.max(days.len());
+            let mut size = total.div_ceil(max_forks).max(min_hours);
+            while days
+                .iter()
+                .map(|day| {
+                    day.hours
+                        .len()
+                        .div_ceil(size)
+                        .max(usize::from(!day.day_compacts.is_empty()))
+                })
+                .sum::<usize>()
+                > max_forks
+            {
+                size += 1;
+            }
+            for mut day in days {
+                let day_hours = std::mem::take(&mut day.hours);
+                if day_hours.is_empty() {
+                    day.current = None;
+                    day.day_bundles.clear();
+                    day.empty_raw_hours.clear();
+                    shards.push(day);
+                    continue;
+                }
+                let parts = day_hours.len().div_ceil(size);
+                let chunk = day_hours.len().div_ceil(parts);
+                for (n, hours) in day_hours.chunks(chunk).enumerate() {
+                    let mut shard = day.clone();
+                    shard.hours = hours.to_vec();
+                    shard.current = hours.first().map(|(_, r)| r.clone());
+                    shard.day_bundle_listed = n > 0;
+                    if n > 0 {
+                        shard.day_compacts.clear();
+                        shard.day_compact_committed_at.clear();
+                    }
+                    let held = |hour: &i64| hours.iter().any(|(h, _)| h == hour);
+                    shard.hour_bundles.retain(|hour, _| held(hour));
+                    shard.open_bundles.retain(|hour, _| held(hour));
+                    shard.summary_counts.retain(|hour, _| held(hour));
+                    shard.empty_raw_hours.retain(|hour| held(hour));
+                    shard.day_bundles.clear();
+                    shards.push(shard);
+                }
             }
         }
     }
@@ -4177,5 +4246,238 @@ mod tests {
         assert!(!state.summary_counts.contains_key(&h0) && state.summary_counts.contains_key(&h1));
         assert!(!state.skip_hours.contains_key(&h0) && state.skip_hours.contains_key(&h1));
         assert!(!state.empty_raw_hours.contains(&h0) && state.empty_raw_hours.contains(&h1));
+    }
+
+    #[test]
+    fn summary_fork_packs_unbundled_days_and_keeps_day_bundles_unsplit() {
+        let svc = test_service();
+        let day0 = day_start(BASE);
+        let day1 = day0 + 86_400;
+        let day2 = day0 + 2 * 86_400;
+
+        let make_day = |day: i64, hrs: std::ops::Range<i64>| {
+            let mut hours = BTreeMap::new();
+            let mut summary_counts = BTreeMap::new();
+            let mut hour_bundles = BTreeMap::new();
+            let mut objects = BTreeMap::new();
+            for h in hrs {
+                let hour = day + h * 3600;
+                let win_key = format!(
+                    "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+                    crate::ingest::hour_dir(hour),
+                    hour,
+                    hour + 60
+                );
+                let hb_key = format!(
+                    "processed/summary_bundle/request/{}hour_bundle={h:02}-c1-n10-h{:016x}.parquet",
+                    crate::ingest::day_dir(day),
+                    hour
+                );
+                let cov = bundles::Coverage {
+                    file: Output {
+                        key: hb_key,
+                        rows: 10,
+                        bytes: 512,
+                        ..Default::default()
+                    },
+                    start: hour,
+                    end: hour + 3600,
+                    windows: BTreeSet::from([win_key]),
+                    hours: BTreeMap::new(),
+                    built_generation: 1,
+                };
+                let cov_key = format!("processed/_catalog/hb-{day}-{h:02}.json");
+                objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
+                hours.insert(
+                    hour,
+                    Reference {
+                        key: format!("processed/_catalog/blk-{day}-{h:02}.json"),
+                        generation: 1,
+                    },
+                );
+                summary_counts.insert(hour, 1);
+                hour_bundles.insert(
+                    hour,
+                    Reference {
+                        key: cov_key,
+                        generation: 1,
+                    },
+                );
+            }
+            let day_index = Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours,
+                summary_counts,
+                ..Default::default()
+            };
+            let day_key = format!("processed/_catalog/day-{day}.json");
+            objects.insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+            (day_key, hour_bundles, objects)
+        };
+
+        // 1) Cross-day 24h window (1h + 23h) without day bundles packs into 2 balanced 12h shards.
+        let (k0, hb0, o0) = make_day(day0, 23..24);
+        let (k1, hb1, o1) = make_day(day1, 0..23);
+        let mut objects = o0;
+        objects.extend(o1);
+        let mut hour_bundles = hb0;
+        hour_bundles.extend(hb1);
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day0, k0.clone()), (day1, k1.clone())]),
+            hour_bundles,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt = MockRt {
+            now: (day2 + 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": head }),
+            )])),
+            objects: RefCell::new(objects),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks { tokens, .. } = forked_page(
+            &store,
+            day0 + 23 * 3600,
+            day1 + 23 * 3600,
+            true,
+            false,
+            (day0 + 23 * 3600, day1 + 23 * 3600),
+        )
+        .unwrap() else {
+            panic!("expected Start::Forks for 24h unbundled summary window");
+        };
+        assert_eq!(tokens.len(), 2);
+        let forks_key = tokens[0].split('#').next().unwrap();
+        let shards: Vec<State> = serde_json::from_slice(&rt.objects.borrow()[forks_key]).unwrap();
+        assert_eq!(shards[0].hours.len(), 12);
+        assert_eq!(shards[1].hours.len(), 12);
+        assert_eq!(shards[0].hours[0].0, day0 + 23 * 3600);
+        assert_eq!(shards[1].hours[11].0, day1 + 22 * 3600);
+        for shard in &shards {
+            let held: BTreeSet<i64> = shard.hours.iter().map(|(h, _)| *h).collect();
+            assert!(shard.hour_bundles.keys().all(|h| held.contains(h)));
+            assert!(shard.summary_counts.keys().all(|h| held.contains(h)));
+            assert!(shard.day_bundle.is_none());
+        }
+
+        // 2) Day-bundled + unbundled days keep each day-bundled day as one unsplit shard
+        //    and pack the unbundled hours into balanced shards.
+        let mut day_bundles = BTreeMap::new();
+        let mut bundled_days_map = BTreeMap::new();
+        let mut bundled_objects = BTreeMap::new();
+        for day in [day0, day1] {
+            let (dk, hb, mut objs) = make_day(day, 0..24);
+            let db_hours: BTreeMap<i64, Reference> = (0..24i64)
+                .map(|h| (day + h * 3600, hb[&(day + h * 3600)].clone()))
+                .collect();
+            let db_key = format!("processed/_catalog/db-{day}.json");
+            let db_cov = bundles::Coverage {
+                file: Output {
+                    key: format!(
+                        "processed/summary_bundle/request/{}day_bundle={}-c24-n240-h{:016x}.parquet",
+                        crate::ingest::day_dir(day),
+                        day,
+                        day
+                    ),
+                    rows: 240,
+                    bytes: 4096,
+                    ..Default::default()
+                },
+                start: day,
+                end: day + 86_400,
+                windows: BTreeSet::new(),
+                hours: db_hours,
+                built_generation: 1,
+            };
+            objs.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
+            bundled_objects.extend(objs);
+            bundled_days_map.insert(day, dk);
+            day_bundles.insert(
+                day,
+                Reference {
+                    key: db_key,
+                    generation: 1,
+                },
+            );
+        }
+        let (k2, hb2, o2) = make_day(day2, 0..23);
+        let mut mixed_objects = bundled_objects;
+        mixed_objects.extend(o2);
+        let mut mixed_days = bundled_days_map;
+        mixed_days.insert(day2, k2);
+        let mixed_head = Head {
+            version: VERSION,
+            generation: 1,
+            days: mixed_days,
+            day_bundles,
+            hour_bundles: hb2,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt_mixed = MockRt {
+            now: (day2 + 24 * 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": mixed_head }),
+            )])),
+            objects: RefCell::new(mixed_objects),
+        };
+        let store_mixed = Store {
+            runtime: &rt_mixed,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks {
+            tokens: mixed_tokens,
+            ..
+        } = forked_page(
+            &store_mixed,
+            day0,
+            day2 + 23 * 3600,
+            true,
+            false,
+            (day0, day2 + 23 * 3600),
+        )
+        .unwrap()
+        else {
+            panic!("expected Start::Forks for mixed bundled + unbundled days");
+        };
+        assert_eq!(mixed_tokens.len(), 4);
+        let mixed_key = mixed_tokens[0].split('#').next().unwrap();
+        let mixed_shards: Vec<State> =
+            serde_json::from_slice(&rt_mixed.objects.borrow()[mixed_key]).unwrap();
+        assert!(mixed_shards[0].day_bundle.is_some());
+        assert!(!mixed_shards[0].day_bundle_listed);
+        assert!(mixed_shards[1].day_bundle.is_some());
+        assert!(!mixed_shards[1].day_bundle_listed);
+        assert_eq!(mixed_shards[2].hours.len(), 12);
+        assert_eq!(mixed_shards[3].hours.len(), 11);
+        assert!(mixed_shards[2].day_bundle.is_none());
+        assert!(mixed_shards[3].day_bundle.is_none());
     }
 }

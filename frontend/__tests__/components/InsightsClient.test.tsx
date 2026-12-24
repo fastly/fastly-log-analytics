@@ -153,9 +153,10 @@ describe('InsightsClient first load', () => {
     expect(cloudBodies[0]).toMatchObject({
       window_size_hrs: 24,
       baseline_hours: 24,
-      end_time: latest,
+      clamp_end: latest,
       earliest_log_at: earliest,
     })
+    expect(cloudBodies[0]).not.toHaveProperty('end_time')
     expect(cloudBodies[1]).toMatchObject({
       detectors: ['slow'],
       end_time: windowEnd,
@@ -166,7 +167,7 @@ describe('InsightsClient first load', () => {
     getSpy.mockRestore()
   })
 
-  it('omits end_time and passes earliest_log_at: null in Cloud mode when log extents are empty', async () => {
+  it('omits end_time and clamp_end and passes earliest_log_at: null in Cloud mode when log extents are empty', async () => {
     setCloudModeRuntime(true)
     vi.spyOn(client, 'GET').mockImplementation(async (path: string) => {
       if (path === '/api/log-extents') {
@@ -193,6 +194,7 @@ describe('InsightsClient first load', () => {
     renderWithQuery(<InsightsClient />, { withNuqs: true })
     await waitFor(() => expect(cloudBodies).toHaveLength(1))
     expect(cloudBodies[0]).not.toHaveProperty('end_time')
+    expect(cloudBodies[0]).not.toHaveProperty('clamp_end')
     expect(cloudBodies[0]).toHaveProperty('earliest_log_at', null)
   })
 })
