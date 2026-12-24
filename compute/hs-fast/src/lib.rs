@@ -5,7 +5,6 @@ mod sha1;
 use ahash::AHashMap;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::borrow::Cow;
 use std::slice;
 
 #[derive(Deserialize)]
@@ -28,20 +27,20 @@ struct Config {
 
 #[derive(Deserialize)]
 struct RowMeta(
-    String,                               // 0: event_id
-    i64,                                  // 1: event_timestamp ms
-    i64,                                  // 2: ingest_timestamp ms
-    String,                               // 3: source_object_key
-    String,                               // 4: source_object_version
-    u64,                                  // 5: line_ordinal
-    String,                               // 6: transform_version
-    String,                               // 7: country
-    String,                               // 8: client_ip
-    String,                               // 9: url
-    Option<Map<String, Value>>,           // 10: extra_overrides (non-raw fields)
-    Option<Vec<(String, String)>>,        // 11: normalized cmcd map pairs
-    bool,                                 // 12: has_retrans_in_row
-    Option<String>,                       // 13: retrans_val_str (when verified from row)
+    String,                        // 0: event_id
+    i64,                           // 1: event_timestamp ms
+    i64,                           // 2: ingest_timestamp ms
+    String,                        // 3: source_object_key
+    String,                        // 4: source_object_version
+    u64,                           // 5: line_ordinal
+    String,                        // 6: transform_version
+    String,                        // 7: country
+    String,                        // 8: client_ip
+    String,                        // 9: url
+    Option<Map<String, Value>>,    // 10: extra_overrides (non-raw fields)
+    Option<Vec<(String, String)>>, // 11: normalized cmcd map pairs
+    bool,                          // 12: has_retrans_in_row
+    Option<String>,                // 13: retrans_val_str (when verified from row)
 );
 
 #[inline]
@@ -63,22 +62,87 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn value_to_py_str<'a>(v: &'a Value) -> Result<Option<Cow<'a, str>>, &'static str> {
+#[derive(Clone)]
+enum FieldVal<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+    Int(i64),
+    Uint(u64),
+}
+
+impl FieldVal<'_> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Borrowed(s) => s.is_empty(),
+            Self::Owned(s) => s.is_empty(),
+            Self::Int(_) | Self::Uint(_) => false,
+        }
+    }
+}
+
+#[inline]
+fn format_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut i = 20;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
+}
+
+#[inline]
+fn format_i64_stack(n: i64, buf: &mut [u8; 20]) -> &[u8] {
+    if n >= 0 {
+        return format_u64_stack(n as u64, buf);
+    }
+    let digits_len = format_u64_stack(n.unsigned_abs(), buf).len();
+    let start = 20 - digits_len - 1;
+    buf[start] = b'-';
+    &buf[start..]
+}
+
+#[inline]
+fn write_field_val(out: &mut Vec<u8>, v: &FieldVal<'_>) {
+    match v {
+        FieldVal::Borrowed(s) => write_str(out, s),
+        FieldVal::Owned(s) => write_str(out, s),
+        FieldVal::Int(i) => {
+            let mut buf = [0u8; 20];
+            let b = format_i64_stack(*i, &mut buf);
+            out.push(b.len() as u8);
+            out.extend_from_slice(b);
+        }
+        FieldVal::Uint(u) => {
+            let mut buf = [0u8; 20];
+            let b = format_u64_stack(*u, &mut buf);
+            out.push(b.len() as u8);
+            out.extend_from_slice(b);
+        }
+    }
+}
+
+fn value_to_field_val<'a>(v: &'a Value) -> Result<Option<FieldVal<'a>>, &'static str> {
     match v {
         Value::Null => Ok(None),
-        Value::String(s) => Ok(Some(Cow::Borrowed(s.as_str()))),
-        Value::Bool(b) => Ok(Some(Cow::Borrowed(if *b { "True" } else { "False" }))),
+        Value::String(s) => Ok(Some(FieldVal::Borrowed(s.as_str()))),
+        Value::Bool(b) => Ok(Some(FieldVal::Borrowed(if *b { "True" } else { "False" }))),
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                Ok(Some(Cow::Owned(i.to_string())))
+                Ok(Some(FieldVal::Int(i)))
             } else if let Some(u) = n.as_u64() {
-                Ok(Some(Cow::Owned(u.to_string())))
+                Ok(Some(FieldVal::Uint(u)))
             } else if let Some(f) = n.as_f64() {
                 if !f.is_finite() {
                     return Err("non_finite");
                 }
                 if f == 0.0 {
-                    return Ok(Some(Cow::Borrowed(if f.is_sign_negative() {
+                    return Ok(Some(FieldVal::Borrowed(if f.is_sign_negative() {
                         "-0.0"
                     } else {
                         "0.0"
@@ -86,9 +150,9 @@ fn value_to_py_str<'a>(v: &'a Value) -> Result<Option<Cow<'a, str>>, &'static st
                 }
                 let s = f.to_string();
                 if s.contains('.') || s.contains('e') || s.contains('E') {
-                    Ok(Some(Cow::Owned(s)))
+                    Ok(Some(FieldVal::Owned(s)))
                 } else {
-                    Ok(Some(Cow::Owned(format!("{s}.0"))))
+                    Ok(Some(FieldVal::Owned(format!("{s}.0"))))
                 }
             } else {
                 Err("bad_num")
@@ -220,7 +284,11 @@ fn is_cmcd_key(k: &str) -> bool {
 
 fn build_key_meta_table(cfg: &Config) -> AHashMap<&str, KeyMeta> {
     let mut table: AHashMap<&str, KeyMeta> = AHashMap::with_capacity(
-        cfg.promoted_keys.len() + cfg.presence_bits.len() + cfg.insight_bits.len() + cfg.core_keys.len() + 8,
+        cfg.promoted_keys.len()
+            + cfg.presence_bits.len()
+            + cfg.insight_bits.len()
+            + cfg.core_keys.len()
+            + 8,
     );
     for (i, k) in cfg.promoted_keys.iter().enumerate() {
         table.entry(k.as_str()).or_default().promoted_idx = i as u32;
@@ -262,8 +330,8 @@ fn write_request_row<'a>(
     meta: &RowMeta,
     mask: u32,
     insight_mask: u32,
-    promoted_vals: &mut [Option<Cow<'a, str>>],
-    unknown_map: &mut AHashMap<&'a str, Cow<'a, str>>,
+    promoted_vals: &mut [Option<FieldVal<'a>>],
+    unknown_map: &mut AHashMap<&'a str, FieldVal<'a>>,
     keys_buf: &mut Vec<&'a str>,
     insight_slots: &[(&str, Option<usize>, u32)],
     enc_idx: Option<usize>,
@@ -295,9 +363,9 @@ fn write_request_row<'a>(
     }
     if (mask & cfg.encoding_bit) != 0 {
         if let Some(i) = enc_captured_idx {
-            promoted_vals[i] = Some(Cow::Borrowed("1"));
+            promoted_vals[i] = Some(FieldVal::Borrowed("1"));
         } else {
-            unknown_map.insert("_fla_encoding_captured_v1", Cow::Borrowed("1"));
+            unknown_map.insert("_fla_encoding_captured_v1", FieldVal::Borrowed("1"));
         }
     }
     if insight_mask != 0 {
@@ -320,7 +388,7 @@ fn write_request_row<'a>(
         }
         let stored = insight_mask & present_insight;
         if stored != 0 {
-            let s = Cow::Owned(stored.to_string());
+            let s = FieldVal::Uint(stored as u64);
             if let Some(i) = insight_captured_idx {
                 promoted_vals[i] = Some(s);
             } else {
@@ -352,12 +420,12 @@ fn write_request_row<'a>(
         keys_buf.sort_unstable();
         for &k in keys_buf.iter() {
             write_str(rb, k);
-            write_str(rb, unknown_map[k].as_ref());
+            write_field_val(rb, &unknown_map[k]);
         }
     } else {
         for (&k, v) in unknown_map.iter() {
             write_str(rb, k);
-            write_str(rb, v.as_ref());
+            write_field_val(rb, v);
         }
     }
 
@@ -373,14 +441,18 @@ fn write_request_row<'a>(
 
     for slot in promoted_vals.iter() {
         if let Some(s) = slot {
-            write_str(rb, s.as_ref());
+            write_field_val(rb, s);
         } else {
             rb.push(0u8);
         }
     }
 }
 
-fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn encode_impl(
+    cfg_bytes: &[u8],
+    raw_lines: &[u8],
+    meta_bytes: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     let cfg: Config = serde_json::from_slice(cfg_bytes).map_err(|_| "bad_config")?;
     let metas: Vec<RowMeta> = serde_json::from_slice(meta_bytes).map_err(|_| "bad_meta")?;
     let batch_uuid_raw = sha1::hex_to_16(&cfg.batch_uuid_hex).ok_or("bad_batch_uuid")?;
@@ -405,13 +477,14 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
     let n_promoted = cfg.promoted_keys.len();
 
     let mut rb = Vec::with_capacity(metas.len() * 640);
-    let mut compressor = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
+    let mut compressor =
+        zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
     let mut zstd_out = Vec::with_capacity(metas.len() * 64 + 1024);
 
     if raw_lines.is_empty() {
         // Single-parse fast path: Python verified `retrans` and sent the row once in meta.10.
-        let mut promoted_vals: Vec<Option<Cow<'_, str>>> = vec![None; n_promoted];
-        let mut unknown_map: AHashMap<&str, Cow<'_, str>> = AHashMap::with_capacity(16);
+        let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
+        let mut unknown_map: AHashMap<&str, FieldVal<'_>> = AHashMap::with_capacity(16);
         let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
         for meta in &metas {
             if meta.0.is_empty() {
@@ -453,13 +526,14 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
                     if km.flags & FLAG_IGNORE_NESTED != 0 {
                         continue;
                     }
-                    match value_to_py_str(v)? {
+                    match value_to_field_val(v)? {
                         None => {
                             if km.flags & FLAG_WAF == 0 {
                                 if km.promoted_idx != NO_PROMOTED {
-                                    promoted_vals[km.promoted_idx as usize] = Some(Cow::Borrowed(""));
+                                    promoted_vals[km.promoted_idx as usize] =
+                                        Some(FieldVal::Borrowed(""));
                                 } else if !is_cmcd_key(ks) {
-                                    unknown_map.insert(ks, Cow::Borrowed(""));
+                                    unknown_map.insert(ks, FieldVal::Borrowed(""));
                                 }
                             }
                         }
@@ -499,13 +573,14 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
                 if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
                     continue;
                 }
-                match value_to_py_str(v)? {
+                match value_to_field_val(v)? {
                     None => {
                         if km.flags & FLAG_WAF == 0 && km.insight_bit != 0 {
                             if km.promoted_idx != NO_PROMOTED {
-                                promoted_vals[km.promoted_idx as usize] = Some(Cow::Borrowed(""));
+                                promoted_vals[km.promoted_idx as usize] =
+                                    Some(FieldVal::Borrowed(""));
                             } else if !is_cmcd_key(ks) {
-                                unknown_map.insert(ks, Cow::Borrowed(""));
+                                unknown_map.insert(ks, FieldVal::Borrowed(""));
                             }
                         }
                     }
@@ -519,7 +594,11 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
                 }
             }
 
-            if if top_has_ptype { top_ptype_str } else { nested_ptype_str } {
+            if if top_has_ptype {
+                top_ptype_str
+            } else {
+                nested_ptype_str
+            } {
                 insight_mask |= cfg.proxy_type_bit;
             }
             if insight_mask != 0 {
@@ -645,8 +724,8 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
                 }
             }
 
-            let mut promoted_vals: Vec<Option<Cow<'_, str>>> = vec![None; n_promoted];
-            let mut unknown_map: AHashMap<&str, Cow<'_, str>> = AHashMap::new();
+            let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
+            let mut unknown_map: AHashMap<&str, FieldVal<'_>> = AHashMap::new();
             if let Some(no) = nested_obj {
                 for (k, v) in no {
                     let ks = k.as_str();
@@ -654,13 +733,14 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
                     if km.flags & FLAG_IGNORE_NESTED != 0 {
                         continue;
                     }
-                    match value_to_py_str(v)? {
+                    match value_to_field_val(v)? {
                         None => {
                             if km.flags & FLAG_WAF == 0 {
                                 if km.promoted_idx != NO_PROMOTED {
-                                    promoted_vals[km.promoted_idx as usize] = Some(Cow::Borrowed(""));
+                                    promoted_vals[km.promoted_idx as usize] =
+                                        Some(FieldVal::Borrowed(""));
                                 } else if !is_cmcd_key(ks) {
-                                    unknown_map.insert(ks, Cow::Borrowed(""));
+                                    unknown_map.insert(ks, FieldVal::Borrowed(""));
                                 }
                             }
                         }
@@ -682,14 +762,15 @@ fn encode_impl(cfg_bytes: &[u8], raw_lines: &[u8], meta_bytes: &[u8]) -> Result<
                         if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
                             continue;
                         }
-                        match value_to_py_str(v)? {
+                        match value_to_field_val(v)? {
                             None => {
-                                if km.flags & FLAG_WAF == 0 && (insight_mask & km.insight_bit) != 0 {
+                                if km.flags & FLAG_WAF == 0 && (insight_mask & km.insight_bit) != 0
+                                {
                                     if km.promoted_idx != NO_PROMOTED {
                                         promoted_vals[km.promoted_idx as usize] =
-                                            Some(Cow::Borrowed(""));
+                                            Some(FieldVal::Borrowed(""));
                                     } else if !is_cmcd_key(ks) {
-                                        unknown_map.insert(ks, Cow::Borrowed(""));
+                                        unknown_map.insert(ks, FieldVal::Borrowed(""));
                                     }
                                 }
                             }
@@ -802,8 +883,8 @@ mod tests {
     fn sha1_matches_rfc_6234_abc() {
         let d = sha1::sha1(b"abc");
         let expected = [
-            0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
-            0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
+            0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+            0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
         ];
         assert_eq!(d, expected);
     }
@@ -815,5 +896,39 @@ mod tests {
         assert_eq!(parse_retrans_counter_str("1.5"), None);
         assert_eq!(parse_retrans_counter_str("-1"), None);
         assert_eq!(parse_retrans_counter_str(""), None);
+    }
+
+    #[test]
+    fn stack_integer_formatters_match_std() {
+        let mut buf = [0u8; 20];
+        for n in [0u64, 1, 9, 10, 99, 100, 123_456_789, u64::MAX] {
+            assert_eq!(format_u64_stack(n, &mut buf), n.to_string().as_bytes());
+        }
+        for n in [
+            i64::MIN,
+            i64::MIN + 1,
+            -1_000_000,
+            -10,
+            -1,
+            0,
+            1,
+            42,
+            i64::MAX,
+        ] {
+            assert_eq!(format_i64_stack(n, &mut buf), n.to_string().as_bytes());
+        }
+    }
+
+    #[test]
+    fn write_field_val_encodes_int_and_uint_with_varuint_len() {
+        let mut out = Vec::new();
+        write_field_val(&mut out, &FieldVal::Int(i64::MIN));
+        assert_eq!(out[0], 20);
+        assert_eq!(&out[1..], i64::MIN.to_string().as_bytes());
+
+        out.clear();
+        write_field_val(&mut out, &FieldVal::Uint(u64::MAX));
+        assert_eq!(out[0], 20);
+        assert_eq!(&out[1..], u64::MAX.to_string().as_bytes());
     }
 }
