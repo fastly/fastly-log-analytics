@@ -52,6 +52,15 @@ sub vcl_recv {
     unset req.http.x-fla-fos-bucket;
     unset req.http.x-fla-fos-region;
     unset req.http.x-fla-shell;
+    unset req.http.X-Freetls-Location;
+    if (
+      req.url ~ "^/" &&
+      req.url.path !~ "^/_(tick|flush|clock)$" &&
+      tls.client.servername ~ "(?i)^([^.]+)\.global\.ssl\.fastly\.net$"
+    ) {
+      set req.http.X-Freetls-Location = "https://" re.group.1 ".freetls.fastly.net/" regsub(req.url, "^[/\\\\]+", "");
+      error 809 "Redirect to freetls";
+    }
     if (!req.is_ssl || (req.url.path != "/_tick" && req.url.path != "/_flush")) {
       unset req.http.x-fla-continue;
     }
@@ -1028,6 +1037,19 @@ sub vcl_error {
     set obj.http.Location = "https://" req.http.Host "/" regsub(req.url, "^[/\\\\]+", "");
     set obj.status = 308;
     set obj.response = "Permanent Redirect";
+    synthetic {""};
+    return(deliver);
+  }
+  if (obj.status == 809) {
+    if (req.method == "GET" || req.method == "HEAD") {
+      set obj.status = 301;
+      set obj.response = "Moved Permanently";
+    } else {
+      set obj.status = 308;
+      set obj.response = "Permanent Redirect";
+    }
+    set obj.http.Location = req.http.X-Freetls-Location;
+    unset req.http.X-Freetls-Location;
     synthetic {""};
     return(deliver);
   }

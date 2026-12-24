@@ -884,6 +884,8 @@ def test_deploy_and_delete_remote_frontend_variants():
         {"name": "gce_vm_origin"},
         {"id": "snippet1"},
         {"id": "snippet2"},
+        {"id": "snippet3"},
+        {"id": "snippet4"},
         {"number": 1, "active": True},
     ]
     calls: list[tuple] = []
@@ -909,9 +911,32 @@ def test_deploy_and_delete_remote_frontend_variants():
         and b == {"name": "test-domain.global.ssl.fastly.net"}
         for m, p, b in calls
     )
-    assert len(calls) == 7
+    snippets_by_name = {
+        b["name"]: b for m, p, b in calls if m == "POST" and p == "/service/service123/version/1/snippet"
+    }
+    assert set(snippets_by_name) == {
+        "fla_remote_frontend_strip_headers",
+        "fla_remote_frontend_stream_and_compress",
+        "freetls_redirect_recv",
+        "freetls_redirect_error",
+    }
+    recv_snippet = snippets_by_name["freetls_redirect_recv"]
+    assert recv_snippet["type"] == "recv"
+    assert recv_snippet["dynamic"] == 0
+    assert recv_snippet["priority"] == 5
+    assert "tls.client.servername" in recv_snippet["content"]
+    assert "error 809" in recv_snippet["content"]
+    assert ".freetls.fastly.net/" in recv_snippet["content"]
+    error_snippet = snippets_by_name["freetls_redirect_error"]
+    assert error_snippet["type"] == "error"
+    assert error_snippet["dynamic"] == 0
+    assert error_snippet["priority"] == 5
+    assert "obj.status == 809" in error_snippet["content"]
+    assert "obj.status = 301" in error_snippet["content"]
+    assert "obj.status = 308" in error_snippet["content"]
+    assert len(calls) == 9
 
-    responses_ssl = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]
+    responses_ssl = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {}, {}, {"active": True}]
     calls_ssl: list[tuple] = []
 
     def _record_ssl_call(method, path, body=None, **kw):
@@ -1004,11 +1029,21 @@ def test_deploy_and_delete_remote_frontend_variants():
             "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
             "Attach Performance Snippet",
         ),
-        (6, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
+        (
+            6,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Freetls Redirect Recv Snippet",
+        ),
+        (
+            7,
+            "HTTP 400 POST /service/service123/version/1/snippet\n    Invalid snippet",
+            "Attach Freetls Redirect Error Snippet",
+        ),
+        (8, "HTTP 500 PUT /service/service123/version/1/activate\n    Could not activate", "Activate Version"),
     ],
 )
 def test_deploy_remote_frontend_failures(step_fail, client_err, expected_step):
-    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]
+    ok_responses = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {}, {}, {"active": True}]
     state = {"i": 0}
 
     def fake_fastly(method, path, body=None, *, token, **kwargs):

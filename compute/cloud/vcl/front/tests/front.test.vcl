@@ -2107,3 +2107,110 @@ sub api_cache_bootstrap_shared_and_realtime_tick_fetch {
   assert.false(beresp.cacheable);
   assert.state(pass);
 }
+
+
+// @scope: recv
+sub freetls_redirect_fires_on_global_ssl_sni {
+  testing.inject_variable("req.is_ssl", true);
+  testing.inject_variable("tls.client.servername", "fla-abc.global.ssl.fastly.net");
+  set req.method = "GET";
+  set req.url = "/dashboard?x=1";
+  set req.http.Host = "fla-abc.global.ssl.fastly.net";
+  testing.call_subroutine("vcl_recv");
+  assert.error(809);
+  assert.equal(req.http.X-Freetls-Location, "https://fla-abc.freetls.fastly.net/dashboard?x=1");
+
+  set req.method = "POST";
+  set req.url = "/api/auth/login/options";
+  testing.call_subroutine("vcl_recv");
+  assert.error(809);
+  assert.equal(req.http.X-Freetls-Location, "https://fla-abc.freetls.fastly.net/api/auth/login/options");
+
+  set req.method = "GET";
+  set req.url = "///evil.example/path";
+  testing.call_subroutine("vcl_recv");
+  assert.error(809);
+  assert.equal(req.http.X-Freetls-Location, "https://fla-abc.freetls.fastly.net/evil.example/path");
+
+  set req.method = "GET";
+  set req.url = "/\evil.example/path";
+  testing.call_subroutine("vcl_recv");
+  assert.error(809);
+  assert.equal(req.http.X-Freetls-Location, "https://fla-abc.freetls.fastly.net/evil.example/path");
+}
+
+
+// @scope: error
+sub freetls_redirect_uses_301_for_get_head_and_308_for_post {
+  set obj.status = 809;
+  set req.method = "GET";
+  set req.http.X-Freetls-Location = "https://fla-abc.freetls.fastly.net/dashboard?x=1";
+  testing.call_subroutine("vcl_error");
+  assert.equal(obj.status, 301);
+  assert.equal(obj.response, "Moved Permanently");
+  assert.equal(obj.http.Location, "https://fla-abc.freetls.fastly.net/dashboard?x=1");
+  assert.is_notset(req.http.X-Freetls-Location);
+  assert.state(deliver);
+
+  unset obj.http.Location;
+  set obj.status = 809;
+  set req.method = "HEAD";
+  set req.http.X-Freetls-Location = "https://fla-abc.freetls.fastly.net/dashboard?x=1";
+  testing.call_subroutine("vcl_error");
+  assert.equal(obj.status, 301);
+  assert.equal(obj.response, "Moved Permanently");
+  assert.equal(obj.http.Location, "https://fla-abc.freetls.fastly.net/dashboard?x=1");
+  assert.is_notset(req.http.X-Freetls-Location);
+  assert.state(deliver);
+
+  unset obj.http.Location;
+  set obj.status = 809;
+  set req.method = "POST";
+  set req.http.X-Freetls-Location = "https://fla-abc.freetls.fastly.net/api/auth/login/options";
+  testing.call_subroutine("vcl_error");
+  assert.equal(obj.status, 308);
+  assert.equal(obj.response, "Permanent Redirect");
+  assert.equal(obj.http.Location, "https://fla-abc.freetls.fastly.net/api/auth/login/options");
+  assert.is_notset(req.http.X-Freetls-Location);
+  assert.state(deliver);
+}
+
+
+// @scope: recv
+sub freetls_redirect_skips_freetls_sni_even_when_host_is_global_ssl {
+  testing.inject_variable("req.is_ssl", true);
+  testing.inject_variable("tls.client.servername", "fla-abc.freetls.fastly.net");
+  set req.method = "GET";
+  set req.url = "/dashboard?x=1";
+  set req.http.Host = "fla-abc.global.ssl.fastly.net";
+  set req.http.X-Freetls-Location = "https://evil.example/spoofed";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.is_notset(req.http.X-Freetls-Location);
+  assert.state(lookup);
+}
+
+
+// @scope: recv
+sub freetls_redirect_exempts_internal_clock_paths {
+  testing.inject_variable("req.is_ssl", true);
+  testing.inject_variable("tls.client.servername", "fla-abc.global.ssl.fastly.net");
+  set req.method = "GET";
+
+  set req.url = "/_tick";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.is_notset(req.http.X-Freetls-Location);
+  assert.state(lookup);
+
+  set req.url = "/_flush";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.is_notset(req.http.X-Freetls-Location);
+  assert.state(lookup);
+
+  set req.url = "/_clock";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.is_notset(req.http.X-Freetls-Location);
+}

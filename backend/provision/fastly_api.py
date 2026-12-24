@@ -1101,6 +1101,37 @@ def _fastly_api_request(method: str, path: str, *, token: str, json_data: Any = 
         raise RuntimeError(f"Fastly API error during {step}: {exc}") from exc
 
 
+_REMOTE_FRONTEND_FREETLS_RECV_SNIPPET_NAME = "freetls_redirect_recv"
+_REMOTE_FRONTEND_FREETLS_RECV_SNIPPET = r"""if (req.restarts == 0 && fastly.ff.visits_this_service == 0) {
+  unset req.http.X-Freetls-Location;
+  if (
+    req.url ~ "^/" &&
+    req.url.path !~ "^/_(tick|flush|clock)$" &&
+    tls.client.servername ~ "(?i)^([^.]+)\.global\.ssl\.fastly\.net$"
+  ) {
+    set req.http.X-Freetls-Location = "https://" re.group.1 ".freetls.fastly.net/" regsub(req.url, "^[/\\\\]+", "");
+    error 809 "Redirect to freetls";
+  }
+}
+"""
+
+_REMOTE_FRONTEND_FREETLS_ERROR_SNIPPET_NAME = "freetls_redirect_error"
+_REMOTE_FRONTEND_FREETLS_ERROR_SNIPPET = """\
+if (obj.status == 809) {
+  if (req.method == "GET" || req.method == "HEAD") {
+    set obj.status = 301;
+    set obj.response = "Moved Permanently";
+  } else {
+    set obj.status = 308;
+    set obj.response = "Permanent Redirect";
+  }
+  set obj.http.Location = req.http.X-Freetls-Location;
+  unset req.http.X-Freetls-Location;
+  synthetic {""};
+  return(deliver);
+}
+"""
+
 _REMOTE_FRONTEND_DELIVER_SNIPPET_NAME = "fla_remote_frontend_strip_headers"
 _REMOTE_FRONTEND_DELIVER_SNIPPET = """\
 unset resp.http.X-Service-Id;
@@ -1253,6 +1284,32 @@ def deploy_remote_frontend(
             "content": _REMOTE_FRONTEND_FETCH_SNIPPET,
         },
         step="Attach Performance Snippet",
+    )
+    _fastly_api_request(
+        "POST",
+        f"/service/{service_id}/version/{version}/snippet",
+        token=token,
+        json_data={
+            "name": _REMOTE_FRONTEND_FREETLS_RECV_SNIPPET_NAME,
+            "type": "recv",
+            "dynamic": 0,
+            "priority": 5,
+            "content": _REMOTE_FRONTEND_FREETLS_RECV_SNIPPET,
+        },
+        step="Attach Freetls Redirect Recv Snippet",
+    )
+    _fastly_api_request(
+        "POST",
+        f"/service/{service_id}/version/{version}/snippet",
+        token=token,
+        json_data={
+            "name": _REMOTE_FRONTEND_FREETLS_ERROR_SNIPPET_NAME,
+            "type": "error",
+            "dynamic": 0,
+            "priority": 5,
+            "content": _REMOTE_FRONTEND_FREETLS_ERROR_SNIPPET,
+        },
+        step="Attach Freetls Redirect Error Snippet",
     )
     _fastly_api_request(
         "PUT", f"/service/{service_id}/version/{version}/activate", token=token, step="Activate Version"
