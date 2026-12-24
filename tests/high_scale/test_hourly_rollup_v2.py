@@ -82,6 +82,26 @@ def test_mark_batch_hours_dirty_uses_rollup_hour_dimensions() -> None:
 
 
 @pytest.mark.no_postgres
+def test_mark_batch_hours_dirty_supports_request_aggregates_v2() -> None:
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    hour = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    batch_id = "123e4567-e89b-12d3-a456-426614174000"
+
+    def handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        assert "FROM request_aggregates_v2" in sql
+        assert "dimension IN ('cache', 'status')" in sql
+        assert params["batch_id"] == batch_id
+        return [{"service_id": "svc-1", "hour": hour}]
+
+    client = _FakeClient(handler)
+    marked = hr.mark_batch_hours_dirty(client, "request_aggregates_v2", batch_id, now=now)
+
+    assert marked == [("svc-1", hour)]
+    assert client.inserted[0][0] == hr.HOURLY_V2_DIRTY_TABLE
+    assert hr.mark_batch_hours_dirty(client, "request_aggregates_v3", batch_id, now=now) == []
+
+
+@pytest.mark.no_postgres
 def test_build_hour_guards_ttl_settle_grace_and_unpublished_batches() -> None:
     now = datetime(2026, 12, 23, 12, 2, tzinfo=UTC)
     old_client = _FakeClient()

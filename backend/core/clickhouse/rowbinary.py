@@ -200,17 +200,20 @@ _REQUEST_FACTS_TYPES: dict[str, _Encoder] = {
     **dict.fromkeys(PROMOTED_CF_COLUMNS, _enc_str),
 }
 
+_REQUEST_AGGREGATES_TYPES: dict[str, _Encoder] = {
+    "service_id": _enc_str,
+    "bucket_start": _enc_dt_s,
+    "dimension": _enc_str,
+    "value": _enc_str,
+    "request_count": _enc_u64,
+    "batch_id": _enc_uuid,
+    "publication_state": _enc_pub_state,
+}
+
 _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
     "request_facts": _REQUEST_FACTS_TYPES,
-    "request_aggregates": {
-        "service_id": _enc_str,
-        "bucket_start": _enc_dt_s,
-        "dimension": _enc_str,
-        "value": _enc_str,
-        "request_count": _enc_u64,
-        "batch_id": _enc_uuid,
-        "publication_state": _enc_pub_state,
-    },
+    "request_aggregates": _REQUEST_AGGREGATES_TYPES,
+    "request_aggregates_v2": _REQUEST_AGGREGATES_TYPES,
     "cmcd_projection_facts": {
         "service_id": _enc_str,
         "projection_key": _enc_uuid,

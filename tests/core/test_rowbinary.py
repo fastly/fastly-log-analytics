@@ -152,3 +152,22 @@ def test_performance_summary_ttl_columns_rowbinary_encoding() -> None:
         encode_rowbinary("performance_minute_summary", ["ttl_semantic_version"], [(256,)])
     with pytest.raises(ValueError):
         encode_rowbinary("performance_minute_summary", ["ttl_gt_1d"], [(True,)])
+
+
+def test_request_aggregates_v2_encodes_identically_to_v1() -> None:
+    cols = ["service_id", "bucket_start", "dimension", "value", "request_count", "batch_id", "publication_state"]
+    rows = [
+        (
+            "svc",
+            datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+            "status",
+            "200",
+            42,
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+            "visible",
+        )
+    ]
+    assert can_encode_rowbinary("request_aggregates_v2", cols)
+    assert encode_rowbinary("request_aggregates_v2", cols, rows) == encode_rowbinary("request_aggregates", cols, rows)
+    with pytest.raises(ValueError):
+        encode_rowbinary("request_aggregates_v2", ["request_count"], [(-1,)])

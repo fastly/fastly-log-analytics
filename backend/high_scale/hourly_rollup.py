@@ -155,13 +155,13 @@ def mark_batch_hours_dirty(
     *,
     now: datetime | None = None,
 ) -> list[tuple[str, datetime]]:
-    """Find hours a ``request_aggregates`` batch touches and mark them dirty before deletion."""
-    if source_table != "request_aggregates":
+    """Find hours a ``request_aggregates`` or ``request_aggregates_v2`` batch touches and mark them dirty before deletion."""
+    if source_table not in {"request_aggregates", "request_aggregates_v2"}:
         return []
     rows = (
         client.execute(
             "SELECT DISTINCT service_id, toStartOfHour(bucket_start) AS hour "
-            "FROM request_aggregates "
+            f"FROM {source_table} "
             f"WHERE batch_id={{batch_id:UUID}} AND dimension IN {ROLLUP_HOUR_DIMENSIONS}",
             {"batch_id": batch_id},
         )

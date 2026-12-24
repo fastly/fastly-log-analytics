@@ -304,7 +304,7 @@ class ClickHouseClient:
                     for tbl in tables:
                         prewhere = (
                             f"PREWHERE dimension = 'status' AND batch_id IN ({quoted})"
-                            if tbl == "request_aggregates"
+                            if tbl in {"request_aggregates", "request_aggregates_v2"}
                             else f"PREWHERE batch_id IN ({quoted})"
                         )
                         rows = self._request(
@@ -976,7 +976,7 @@ class ClickHouseClient:
         """Synchronously remove a failed high-scale batch before a retry."""
         if table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
-        if table == "request_aggregates":
+        if table in {"request_aggregates", "request_aggregates_v2"}:
             from backend.high_scale.hourly_rollup import mark_batch_hours_dirty
 
             mark_batch_hours_dirty(self, table, batch_id)

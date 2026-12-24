@@ -2063,6 +2063,58 @@ def test_filter_empty_stale_batches_chunks_large_uuid_sets(settings, monkeypatch
         c.close()
 
 
+@pytest.mark.no_postgres
+def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings, monkeypatch) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    probe_sqls: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        probe_sqls.append(data["query"])
+        return []
+
+    monkeypatch.setattr(
+        ch,
+        "_DOMAIN_TABLES",
+        {**ch._DOMAIN_TABLES, "request_aggregate": ("request_aggregates", "request_aggregates_v2")},
+    )
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        assert c._filter_empty_stale_batches("svc_alpha", "request_aggregate", {bid: 1}) == {bid}
+    finally:
+        c.close()
+
+    assert len(probe_sqls) == 2
+    assert all(f"PREWHERE dimension = 'status' AND batch_id IN (toUUID('{bid}'))" in sql for sql in probe_sqls)
+    assert any("FROM `request_aggregates` " in sql for sql in probe_sqls)
+    assert any("FROM `request_aggregates_v2` " in sql for sql in probe_sqls)
+
+    seen: list[str] = []
+    recent_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _delete_handler(req: httpx.Request) -> httpx.Response:
+        sql = req.url.params.get("query") or query_form(req)["query"][0]
+        if "SELECT DISTINCT service_id" in sql:
+            assert "FROM request_aggregates_v2 " in sql
+            seen.append("select_hours_v2")
+            return httpx.Response(200, json={"data": [{"service_id": "svc-1", "hour": recent_hour}]})
+        if "INSERT INTO" in sql and "request_aggregates_1h_v2_dirty" in sql:
+            seen.append("mark_dirty")
+            return httpx.Response(200, content=b"")
+        if "DELETE WHERE" in sql:
+            seen.append(f"delete:{sql.split('`')[1]}")
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, content=b"")
+
+    del_client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_delete_handler))
+    try:
+        del_client.delete_batch_rows("request_aggregates_v2", bid)
+    finally:
+        del_client.close()
+
+    assert seen == ["select_hours_v2", "mark_dirty", "delete:request_aggregates_v2"]
+
+
 _FENCE_SNAPSHOT_AT = datetime(2026, 12, 14, 10, 0, 0, 250000, tzinfo=UTC)
 _BATCH_A = str(UUID(int=1))
 _BATCH_B = str(UUID(int=2))
