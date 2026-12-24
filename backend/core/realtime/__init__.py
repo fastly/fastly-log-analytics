@@ -559,6 +559,7 @@ else:
 
 RT_BASE = "https://rt.fastly.com"
 POLL_INTERVAL = 1
+IDLE_GRACE_CYCLES = 15
 
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
@@ -637,7 +638,7 @@ class RealtimePoller:
                 try:
                     if publisher.subscriber_count(service_id) == 0:
                         idle_cycles += 1
-                        if idle_cycles > 1:
+                        if idle_cycles > IDLE_GRACE_CYCLES:
                             with self._lock:
                                 if publisher.subscriber_count(service_id) == 0:
                                     logger.debug("RT poller suspending for %s (no subscribers)", service_id)

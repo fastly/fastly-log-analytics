@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from collections import deque
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -44,6 +46,7 @@ from backend.repositories.control_room import (
     recent_high_scale_error_events,
 )
 from backend.utils.auth import mask_ips_for
+from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.date_utils import parse_iso_utc
 from backend.utils.http_cache import NO_STORE_CACHE_CONTROL, REALTIME_SEED_CACHE_CONTROL, is_fresh_request
 from backend.utils.router_utils import make_error, query_errors
@@ -55,6 +58,34 @@ router = APIRouter(prefix="/api", tags=["control-room"], responses=DEFAULT_ERROR
 control_room_router = router
 
 
+_SEED_CACHE_TTL_S = 8.0
+_SEED_CACHE_MAX_ENTRIES = 128
+
+
+@dataclass
+class _InflightSeed:
+    event: threading.Event = field(default_factory=threading.Event)
+    ticks: list[dict[str, Any]] | None = None
+
+
+_seed_cache: BoundedTTLCache[tuple[str, str], list[dict[str, Any]]] = BoundedTTLCache(
+    maxsize=_SEED_CACHE_MAX_ENTRIES,
+    ttl_seconds=_SEED_CACHE_TTL_S,
+    name="realtime_seed_ticks",
+)
+_seed_inflight_lock = threading.Lock()
+_seed_inflight: dict[tuple[str, str], _InflightSeed] = {}
+_seed_cache_gen = 0
+
+
+def clear_seed_cache() -> None:
+    """Drop cached real-time seed ticks (prevents pre-clear in-flight writes)."""
+    global _seed_cache_gen
+    with _seed_inflight_lock:
+        _seed_cache_gen += 1
+        _seed_cache.clear()
+
+
 def _fetch_seed_ticks(service_id: str, count: int = 60) -> list[dict[str, Any]]:
     from backend import config
     from backend.core.realtime import transform_single_second
@@ -64,29 +95,56 @@ def _fetch_seed_ticks(service_id: str, count: int = 60) -> list[dict[str, Any]]:
     if not api_key or not fastly_service_id:
         return []
 
-    from backend.core.fastly.client import fastly_rt
+    cache_key = (service_id, fastly_service_id)
+    with _seed_inflight_lock:
+        cached = _seed_cache.get(cache_key)
+        if cached is not None:
+            return [dict(t) for t in cached[-count:]] if count > 0 else []
+        flight = _seed_inflight.get(cache_key)
+        leader = flight is None
+        if flight is None:
+            flight = _InflightSeed()
+            _seed_inflight[cache_key] = flight
+            gen = _seed_cache_gen
 
-    try:
-        rt_json = fastly_rt(f"/v1/channel/{fastly_service_id}/ts/h/limit/120", token=api_key)
-    except Exception:
-        logger.warning("RT seed fetch failed for %s", service_id)
-        return []
+    if not leader:
+        flight.event.wait(timeout=15.0)
+        ticks = flight.ticks or []
+        return [dict(t) for t in ticks[-count:]] if count > 0 else []
 
-    data_points = rt_json.get("Data") or []
-    if not data_points:
-        return []
-
-    cursor = rt_json.get("Timestamp", 0)
-    base_ts = cursor - len(data_points)
     ticks = []
-    for i, point in enumerate(data_points):
-        try:
-            ts = datetime.fromtimestamp(base_ts + i, tz=UTC).isoformat()
-            ticks.append(transform_single_second(point, ts))
-        except Exception:
-            continue
+    try:
+        from backend.core.fastly.client import fastly_rt
 
-    return ticks[-count:]
+        try:
+            rt_json = fastly_rt(f"/v1/channel/{fastly_service_id}/ts/h/limit/60", token=api_key)
+        except Exception:
+            logger.warning("RT seed fetch failed for %s", service_id)
+            return []
+
+        data_points = rt_json.get("Data") or []
+        if not data_points:
+            return []
+
+        cursor = rt_json.get("Timestamp", 0)
+        base_ts = cursor - len(data_points)
+        for i, point in enumerate(data_points):
+            try:
+                ts = datetime.fromtimestamp(base_ts + i, tz=UTC).isoformat()
+                ticks.append(transform_single_second(point, ts))
+            except Exception:
+                continue
+
+        if ticks:
+            with _seed_inflight_lock:
+                if _seed_cache_gen == gen:
+                    _seed_cache[cache_key] = [dict(t) for t in ticks]
+        return [dict(t) for t in ticks[-count:]] if count > 0 else []
+    finally:
+        flight.ticks = ticks
+        with _seed_inflight_lock:
+            _seed_inflight.pop(cache_key, None)
+        flight.event.set()
 
 
 def _parse_session_bound_utc(raw: str | None) -> datetime | None:

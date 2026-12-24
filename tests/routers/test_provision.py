@@ -884,19 +884,22 @@ def test_ngwaf_workspaces_listing_variants():
         assert r_no_tok.status_code == 401
         assert r_no_tok.json()["detail"]["error"] == "token_required"
 
-    def _mock_resp(payload: bytes):
-        m = MagicMock()
-        m.read.return_value = payload
-        m.status = 200
-        m.__enter__ = lambda s: s
-        m.__exit__ = MagicMock(return_value=False)
-        return m
+    import httpx
+
+    def _mock_client(body: bytes, status_code: int = 200) -> MagicMock:
+        client = MagicMock()
+        client.request.return_value = httpx.Response(
+            status_code,
+            content=body,
+            request=httpx.Request("GET", "https://api.fastly.com/ngwaf/v1/workspaces"),
+        )
+        return client
 
     with (
         patch("backend.config.get_fastly_api_key", return_value="tok"),
         patch(
-            "urllib.request.urlopen",
-            return_value=_mock_resp(b'{"data": [{"id": "ws-1", "name": "Prod"}, {"id": "ws-2", "name": "Staging"}]}'),
+            "backend.core.fastly.client._get_http_client",
+            return_value=_mock_client(b'{"data": [{"id": "ws-1", "name": "Prod"}, {"id": "ws-2", "name": "Staging"}]}'),
         ),
         patch("backend.core.log_fields.validate_destructive_token") as mock_val,
     ):
@@ -920,8 +923,8 @@ def test_ngwaf_workspaces_listing_variants():
     with (
         patch("backend.config.get_fastly_api_key", return_value="tok"),
         patch(
-            "urllib.request.urlopen",
-            return_value=_mock_resp(b'{"workspaces": [{"id": "ws-old", "attributes": {"name": "OldShape"}}]}'),
+            "backend.core.fastly.client._get_http_client",
+            return_value=_mock_client(b'{"workspaces": [{"id": "ws-old", "attributes": {"name": "OldShape"}}]}'),
         ),
         patch("backend.core.log_fields.validate_destructive_token"),
     ):
@@ -934,7 +937,7 @@ def test_ngwaf_workspaces_listing_variants():
 
     with (
         patch("backend.config.get_fastly_api_key", return_value="tok"),
-        patch("urllib.request.urlopen", return_value=_mock_resp(b'{"data": []}')),
+        patch("backend.core.fastly.client._get_http_client", return_value=_mock_client(b'{"data": []}')),
         patch("backend.provision.fastly", return_value={"id": "tok-id", "name": "automation"}),
         patch("backend.core.log_fields.validate_destructive_token"),
     ):
@@ -946,16 +949,12 @@ def test_ngwaf_workspaces_listing_variants():
         assert r_empty.json()["workspaces"] == []
         assert "automation" in r_empty.json()["error_hint"].lower()
 
-    err_401 = urllib.error.HTTPError(
-        url="https://api.fastly.com/ngwaf/v1/workspaces",
-        code=401,
-        msg="unauthorized",
-        hdrs={},  # type: ignore[arg-type]
-        fp=BytesIO(b"unauthorized"),
-    )
     with (
         patch("backend.config.get_fastly_api_key", return_value="bad-tok"),
-        patch("urllib.request.urlopen", side_effect=err_401),
+        patch(
+            "backend.core.fastly.client._get_http_client",
+            return_value=_mock_client(b"unauthorized", status_code=401),
+        ),
         patch("backend.core.log_fields.validate_destructive_token"),
     ):
         r_401 = _client().get(

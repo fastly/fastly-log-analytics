@@ -498,21 +498,26 @@ def test_reconcile_gate_recent_vs_old_vs_none(_key, _enabled):
     )
     src = {"name": service_id, "logging_service_id": "logsvc"}
 
-    with patch("urllib.request.urlopen", side_effect=RuntimeError("called!")) as urlopen:
+    failing_client = MagicMock()
+    failing_client.request.side_effect = RuntimeError("called!")
+    with patch("backend.core.fastly.client._get_http_client", return_value=failing_client):
         fos_mod.reconcile_fastly_stats(src)
-        assert urlopen.called
+        assert failing_client.request.called
 
     old = (datetime.now(UTC) - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     _seed_reconciliation_row(service_id, old)
-    with patch("urllib.request.urlopen", side_effect=RuntimeError("called!")) as urlopen:
+    failing_client = MagicMock()
+    failing_client.request.side_effect = RuntimeError("called!")
+    with patch("backend.core.fastly.client._get_http_client", return_value=failing_client):
         fos_mod.reconcile_fastly_stats(src)
-        assert urlopen.called
+        assert failing_client.request.called
 
     recent = (datetime.now(UTC) - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     _seed_reconciliation_row(service_id, recent)
-    with patch("urllib.request.urlopen") as urlopen:
+    idle_client = MagicMock()
+    with patch("backend.core.fastly.client._get_http_client", return_value=idle_client):
         assert fos_mod.reconcile_fastly_stats(src) == 0
-        assert not urlopen.called
+        assert not idle_client.request.called
 
 
 def test_microsecond_precision_for_elapsed_ottfb_round_trip_via_parquet(tmp_path):

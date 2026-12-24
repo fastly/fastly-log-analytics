@@ -868,6 +868,7 @@ def test_openapi_has_control_room_endpoints():
 
 
 def test_realtime_seed_without_credentials_skips_network(monkeypatch):
+    cr_mod.clear_seed_cache()
     monkeypatch.setattr(svcconfig, "get_fastly_api_key", lambda service_id: None)
     monkeypatch.setattr(svcconfig, "get_fastly_logging_service_id", lambda service_id: None)
 
@@ -880,6 +881,7 @@ def test_realtime_seed_without_credentials_skips_network(monkeypatch):
 
 
 def test_fetch_seed_ticks_goes_through_fastly_rt_client(monkeypatch):
+    cr_mod.clear_seed_cache()
     monkeypatch.setattr(svcconfig, "get_fastly_api_key", lambda service_id: "tok")
     monkeypatch.setattr(svcconfig, "get_fastly_service_id", lambda service_id: "cdn123")
     calls = []
@@ -891,10 +893,12 @@ def test_fetch_seed_ticks_goes_through_fastly_rt_client(monkeypatch):
     monkeypatch.setattr("backend.core.fastly.client.fastly_rt", _fake_rt)
     monkeypatch.setattr("backend.core.realtime.transform_single_second", lambda point, ts: {"ts": ts})
     ticks = cr_mod._fetch_seed_ticks(MOCK_SERVICE_ID, count=5)
-    assert calls == [("/v1/channel/cdn123/ts/h/limit/120", "tok")] and len(ticks) == 1
+    assert calls == [("/v1/channel/cdn123/ts/h/limit/60", "tok")] and len(ticks) == 1
+    cr_mod.clear_seed_cache()
 
 
 def test_fetch_seed_ticks_returns_empty_when_rt_fetch_fails(monkeypatch):
+    cr_mod.clear_seed_cache()
     monkeypatch.setattr(svcconfig, "get_fastly_api_key", lambda service_id: "tok")
     monkeypatch.setattr(svcconfig, "get_fastly_service_id", lambda service_id: "cdn123")
 
