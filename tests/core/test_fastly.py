@@ -18,14 +18,12 @@ The interesting branches:
 
 from __future__ import annotations
 
-import email.message
-import io
 import json
 import os
-import urllib.error
 import urllib.parse
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import vcr
 
@@ -42,20 +40,33 @@ _my_vcr = vcr.VCR(
 )
 
 
-class _Resp(io.BytesIO):
-    def __enter__(self):
-        return self
+def _fake_resp(
+    body: bytes = b'{"ok": true}',
+    *,
+    status_code: int = 200,
+    headers: dict[str, str] | None = None,
+    method: str = "GET",
+    url: str = "https://api.fastly.com/x",
+) -> httpx.Response:
+    return httpx.Response(
+        status_code,
+        content=body,
+        headers=headers,
+        request=httpx.Request(method, url),
+    )
 
-    def __exit__(self, *exc):
-        return False
 
-
-def _fake_resp(body: bytes = b'{"ok": true}') -> MagicMock:
-    resp = MagicMock()
-    resp.read.return_value = body
-    resp.__enter__ = lambda s: s
-    resp.__exit__ = MagicMock(return_value=False)
-    return resp
+def _fake_client(
+    *,
+    return_value: httpx.Response | None = None,
+    side_effect=None,
+) -> MagicMock:
+    client = MagicMock()
+    if side_effect is not None:
+        client.request.side_effect = side_effect
+    elif return_value is not None:
+        client.request.return_value = return_value
+    return client
 
 
 @pytest.mark.parametrize(
@@ -432,7 +443,8 @@ def test_platform_metrics_bounds_unique_cursor_pages(monkeypatch):
 
 
 def test_fastly_returns_parsed_json_on_success():
-    with patch("urllib.request.urlopen", return_value=_fake_resp(b'{"data": [1, 2]}')):
+    client = _fake_client(return_value=_fake_resp(b'{"data": [1, 2]}'))
+    with patch.object(fastly_client, "_get_http_client", return_value=client):
         out = fastly_client.fastly("GET", "/services", token="tkn")
 
     assert out == {"data": [1, 2]}
@@ -442,12 +454,13 @@ def test_fastly_includes_fastly_key_and_accept_headers():
     """The ``Fastly-Key`` header is what authenticates the request —
     losing it would 401 every call. Pinned alongside Accept so a
     refactor that changes header construction is forced through tests."""
-    with patch("urllib.request.urlopen", return_value=_fake_resp()) as mock_open:
+    client = _fake_client(return_value=_fake_resp())
+    with patch.object(fastly_client, "_get_http_client", return_value=client):
         fastly_client.fastly("GET", "/service/foo", token="my-token")
 
-    req = mock_open.call_args[0][0]
-    assert req.get_header("Fastly-key") == "my-token"
-    assert req.get_header("Accept") == "application/json"
+    headers = client.request.call_args.kwargs["headers"]
+    assert headers["Fastly-Key"] == "my-token"
+    assert headers["Accept"] == "application/json"
 
 
 def test_fastly_serialises_body_to_json_and_adds_content_type():
@@ -456,12 +469,12 @@ def test_fastly_serialises_body_to_json_and_adds_content_type():
     rejects POST/PATCH without ``application/json``."""
     captured: dict = {}
 
-    def _capture(req, timeout):
-        captured["data"] = req.data
-        captured["content_type"] = req.get_header("Content-type")
+    def _capture(method, url, *, content=None, headers=None, timeout=None):
+        captured["data"] = content
+        captured["content_type"] = (headers or {}).get("Content-Type")
         return _fake_resp()
 
-    with patch("urllib.request.urlopen", side_effect=_capture):
+    with patch.object(fastly_client, "_get_http_client", return_value=_fake_client(side_effect=_capture)):
         fastly_client.fastly("POST", "/services", body={"name": "new-svc"}, token="t")
 
     assert captured["data"] == json.dumps({"name": "new-svc"}).encode()
@@ -474,12 +487,12 @@ def test_fastly_omits_content_type_when_no_body():
     Fastly's API gateway to log a warning."""
     captured: dict = {}
 
-    def _capture(req, timeout):
-        captured["data"] = req.data
-        captured["content_type"] = req.get_header("Content-type")
+    def _capture(method, url, *, content=None, headers=None, timeout=None):
+        captured["data"] = content
+        captured["content_type"] = (headers or {}).get("Content-Type")
         return _fake_resp()
 
-    with patch("urllib.request.urlopen", side_effect=_capture):
+    with patch.object(fastly_client, "_get_http_client", return_value=_fake_client(side_effect=_capture)):
         fastly_client.fastly("GET", "/service/foo", token="t")
 
     assert captured["data"] is None
@@ -490,7 +503,8 @@ def test_fastly_returns_empty_dict_when_expect_empty_is_true():
     """``expect_empty=True`` skips JSON parsing — used for DELETE
     endpoints that return 204 with an empty body. Pinned because
     json.loads('') raises and would crash every DELETE call."""
-    with patch("urllib.request.urlopen", return_value=_fake_resp(b'{"trailing": "ignored"}')):
+    client = _fake_client(return_value=_fake_resp(b'{"trailing": "ignored"}'))
+    with patch.object(fastly_client, "_get_http_client", return_value=client):
         out = fastly_client.fastly("DELETE", "/x", token="t", expect_empty=True)
     assert out == {}
 
@@ -498,7 +512,8 @@ def test_fastly_returns_empty_dict_when_expect_empty_is_true():
 def test_fastly_returns_empty_dict_when_response_body_is_blank():
     """Whitespace-only response → {}, not a JSON parse error.
     Pinned because some Fastly endpoints return ``\\n`` on success."""
-    with patch("urllib.request.urlopen", return_value=_fake_resp(b"  \n  ")):
+    client = _fake_client(return_value=_fake_resp(b"  \n  "))
+    with patch.object(fastly_client, "_get_http_client", return_value=client):
         out = fastly_client.fastly("PATCH", "/x", token="t")
     assert out == {}
 
@@ -507,16 +522,8 @@ def test_fastly_raises_runtime_error_on_4xx_with_body_message():
     """Non-retryable HTTP error (400, 401, 403, 404) → RuntimeError
     with status code and response body. Pinned because the provision
     wizard renders this exact string in its error pane."""
-    error = urllib.error.HTTPError(
-        url="https://api.fastly.com/x",
-        code=403,
-        msg="Forbidden",
-        hdrs=None,  # type: ignore[arg-type]
-        fp=None,
-    )
-    error.read = lambda: b'{"msg": "bad token"}'
-
-    with patch("urllib.request.urlopen", side_effect=error):
+    resp = _fake_resp(b'{"msg": "bad token"}', status_code=403)
+    with patch.object(fastly_client, "_get_http_client", return_value=_fake_client(return_value=resp)):
         with pytest.raises(RuntimeError, match="HTTP 403"):
             fastly_client.fastly("GET", "/x", token="t")
 
@@ -526,16 +533,13 @@ def test_fastly_includes_path_and_method_in_error_message():
     can correlate it with a specific call site. Pinned because losing
     either of these would make wizard error messages much harder to
     debug."""
-    error = urllib.error.HTTPError(
+    resp = _fake_resp(
+        b"service not found",
+        status_code=404,
+        method="DELETE",
         url="https://api.fastly.com/services/abc",
-        code=404,
-        msg="Not Found",
-        hdrs=None,  # type: ignore[arg-type]
-        fp=None,
     )
-    error.read = lambda: b"service not found"
-
-    with patch("urllib.request.urlopen", side_effect=error):
+    with patch.object(fastly_client, "_get_http_client", return_value=_fake_client(return_value=resp)):
         with pytest.raises(RuntimeError) as exc:
             fastly_client.fastly("DELETE", "/services/abc", token="t")
 
@@ -549,27 +553,20 @@ def test_fastly_retries_on_retryable_status_codes(retry_code):
     code so a refactor that flattens the list (e.g. drops 502) is
     caught — losing 502 retries would manifest as wizard failures
     during Fastly's edge maintenance windows."""
+    attempts = [
+        _fake_resp(b"", status_code=retry_code),
+        _fake_resp(b"", status_code=retry_code),
+        _fake_resp(b'{"ok": true}'),
+    ]
 
-    def _flaky():
-        error = urllib.error.HTTPError(
-            url="x",
-            code=retry_code,
-            msg="x",
-            hdrs=None,
-            fp=None,  # type: ignore[arg-type]
-        )
-        error.read = lambda: b""
-        return error
-
-    attempts = [_flaky(), _flaky(), _fake_resp(b'{"ok": true}')]
-
-    def _side_effect(req, timeout):
-        result = attempts.pop(0)
-        if isinstance(result, urllib.error.HTTPError):
-            raise result
-        return result
-
-    with patch("urllib.request.urlopen", side_effect=_side_effect), patch("time.sleep"):
+    with (
+        patch.object(
+            fastly_client,
+            "_get_http_client",
+            return_value=_fake_client(side_effect=lambda *args, **kwargs: attempts.pop(0)),
+        ),
+        patch("time.sleep"),
+    ):
         out = fastly_client.fastly("GET", "/x", token="t")
 
     assert out == {"ok": True}
@@ -580,30 +577,22 @@ def test_fastly_does_not_retry_on_non_retryable_status():
     """A 400 (validation error) shouldn't retry — pinned because
     retrying validation errors wastes time and could rate-limit the
     legitimate request that follows."""
-    error = urllib.error.HTTPError(url="x", code=400, msg="Bad Request", hdrs=None, fp=None)  # type: ignore[arg-type]
-    error.read = lambda: b"validation failed"
+    resp = _fake_resp(b"validation failed", status_code=400, method="POST")
+    client = _fake_client(return_value=resp)
 
-    with patch("urllib.request.urlopen", side_effect=error) as mock_open, patch("time.sleep"):
+    with patch.object(fastly_client, "_get_http_client", return_value=client), patch("time.sleep"):
         with pytest.raises(RuntimeError):
             fastly_client.fastly("POST", "/x", token="t")
 
-    assert mock_open.call_count == 1
+    assert client.request.call_count == 1
 
 
 def test_fastly_gives_up_after_max_retries_on_5xx():
     """After ``max_retries+1`` attempts, a persistent 5xx raises
     RuntimeError with the last response's body. Pinned because
     infinite retries would hang the wizard."""
-
-    def _always_500():
-        e = urllib.error.HTTPError(url="x", code=503, msg="Service Unavailable", hdrs=None, fp=None)  # type: ignore[arg-type]
-        e.read = lambda: b"still down"
-        return e
-
-    with (
-        patch("urllib.request.urlopen", side_effect=lambda req, timeout: (_ for _ in ()).throw(_always_500())),
-        patch("time.sleep"),
-    ):
+    client = _fake_client(side_effect=lambda *args, **kwargs: _fake_resp(b"still down", status_code=503))
+    with patch.object(fastly_client, "_get_http_client", return_value=client), patch("time.sleep"):
         with pytest.raises(RuntimeError, match="HTTP 503"):
             fastly_client.fastly("GET", "/x", token="t", max_retries=2)
 
@@ -617,15 +606,13 @@ def test_fastly_uses_exponential_backoff_between_retries():
     rate-limit ceiling."""
     sleeps: list[float] = []
 
-    def _flaky(req, timeout):
+    def _flaky(method, url, **kwargs):
         if len(sleeps) < 2:
-            e = urllib.error.HTTPError(url="x", code=500, msg="x", hdrs=None, fp=None)  # type: ignore[arg-type]
-            e.read = lambda: b""
-            raise e
+            return _fake_resp(b"", status_code=500)
         return _fake_resp()
 
     with (
-        patch("urllib.request.urlopen", side_effect=_flaky),
+        patch.object(fastly_client, "_get_http_client", return_value=_fake_client(side_effect=_flaky)),
         patch("time.sleep", side_effect=sleeps.append),
     ):
         fastly_client.fastly("GET", "/x", token="t")
@@ -635,20 +622,23 @@ def test_fastly_uses_exponential_backoff_between_retries():
     assert 2.0 <= sleeps[1] < 4.0, f"second sleep {sleeps[1]} out of [2, 4)"
 
 
-def test_fastly_retries_on_url_error():
-    """``URLError`` (DNS failures, connection refused) → retry.
+def test_fastly_retries_on_transport_error():
+    """``httpx.TransportError`` (DNS failures, connection refused) → retry.
     Pinned because DNS flaps and TCP RST are common during cluster
     maintenance and the wizard should tolerate them."""
-    err = urllib.error.URLError("connection refused")
+    err = httpx.ConnectError("connection refused")
     attempts = [err, _fake_resp(b'{"ok": true}')]
 
-    def _side_effect(req, timeout):
+    def _side_effect(method, url, **kwargs):
         x = attempts.pop(0)
         if isinstance(x, Exception):
             raise x
         return x
 
-    with patch("urllib.request.urlopen", side_effect=_side_effect), patch("time.sleep"):
+    with (
+        patch.object(fastly_client, "_get_http_client", return_value=_fake_client(side_effect=_side_effect)),
+        patch("time.sleep"),
+    ):
         out = fastly_client.fastly("GET", "/x", token="t")
 
     assert out == {"ok": True}
@@ -658,31 +648,35 @@ def test_fastly_retries_on_url_error():
 def test_fastly_retries_on_timeout_and_connection_errors(exc):
     attempts = [exc, _fake_resp()]
 
-    def _side_effect(req, timeout):
+    def _side_effect(method, url, **kwargs):
         x = attempts.pop(0)
         if isinstance(x, Exception):
             raise x
         return x
 
+    client = _fake_client(side_effect=_side_effect)
     with (
-        patch("urllib.request.urlopen", side_effect=_side_effect) as mock_urlopen,
+        patch.object(fastly_client, "_get_http_client", return_value=client),
         patch("time.sleep") as mock_sleep,
     ):
         fastly_client.fastly("GET", "/x", token="t")
 
-    assert mock_urlopen.call_count == 2
+    assert client.request.call_count == 2
     mock_sleep.assert_called_once()
 
 
 def test_fastly_raises_runtime_error_after_max_network_retries():
     """Persistent network failure → RuntimeError with the underlying
     cause. Pinned because losing the wrapping would leave the
-    wizard to handle URLError directly (which it doesn't catch)."""
+    wizard to handle TransportError directly (which it doesn't catch)."""
 
-    def _always_fail(req, timeout):
-        raise urllib.error.URLError("network unreachable")
+    def _always_fail(method, url, **kwargs):
+        raise httpx.ConnectError("network unreachable")
 
-    with patch("urllib.request.urlopen", side_effect=_always_fail), patch("time.sleep"):
+    with (
+        patch.object(fastly_client, "_get_http_client", return_value=_fake_client(side_effect=_always_fail)),
+        patch("time.sleep"),
+    ):
         with pytest.raises(RuntimeError, match="Network error"):
             fastly_client.fastly("GET", "/x", token="t", max_retries=1)
 
@@ -694,7 +688,7 @@ def test_fastly_wraps_call_in_telemetry_context_when_available():
 
     with (
         patch("backend.utils.telemetry.tracked_call", return_value=fake_ctx) as mock_tracker,
-        patch("urllib.request.urlopen", return_value=_fake_resp()),
+        patch.object(fastly_client, "_get_http_client", return_value=_fake_client(return_value=_fake_resp())),
     ):
         fastly_client.fastly("GET", "/services/abc", token="t")
 
@@ -711,13 +705,13 @@ def test_fastly_rt_targets_rt_host_with_token(monkeypatch):
     monkeypatch.delenv("FASTLY_MOCK_MODE", raising=False)
     seen = {}
 
-    def _urlopen(req, timeout):
-        seen["url"] = req.full_url
-        seen["key"] = req.get_header("Fastly-key")
+    def _request(method, url, *, content=None, headers=None, timeout=None):
+        seen["url"] = url
+        seen["key"] = (headers or {}).get("Fastly-Key")
         seen["timeout"] = timeout
-        return _Resp(json.dumps({"Data": []}).encode())
+        return _fake_resp(json.dumps({"Data": []}).encode(), url=url)
 
-    with patch("urllib.request.urlopen", side_effect=_urlopen):
+    with patch.object(fastly_client, "_get_http_client", return_value=_fake_client(side_effect=_request)):
         out = fastly_client.fastly_rt("/v1/channel/abc/ts/h/limit/120", token="tok")
 
     assert out == {"Data": []}
@@ -726,15 +720,50 @@ def test_fastly_rt_targets_rt_host_with_token(monkeypatch):
 
 def test_fastly_rt_raises_runtime_error_on_http_error(monkeypatch):
     monkeypatch.delenv("FASTLY_MOCK_MODE", raising=False)
-    err = urllib.error.HTTPError("https://rt.fastly.com/x", 403, "no", {}, io.BytesIO(b"denied"))
-    with patch("urllib.request.urlopen", side_effect=err), pytest.raises(RuntimeError, match="HTTP 403 GET /x"):
+    resp = _fake_resp(b"denied", status_code=403, url="https://rt.fastly.com/x")
+    with (
+        patch.object(fastly_client, "_get_http_client", return_value=_fake_client(return_value=resp)),
+        pytest.raises(RuntimeError, match="HTTP 403 GET /x"),
+    ):
         fastly_client.fastly_rt("/x", token="tok")
 
 
 def test_fastly_rt_mock_mode_skips_network(monkeypatch):
     monkeypatch.setenv("FASTLY_MOCK_MODE", "1")
-    with patch("urllib.request.urlopen", side_effect=AssertionError("network")):
+    with patch.object(fastly_client, "_get_http_client", side_effect=AssertionError("network")):
         assert fastly_client.fastly_rt("/v1/channel/abc/ts/h", token="tok") == {"ok": True}
+
+
+def test_fastly_http_client_reuses_pool_isolates_cookies_and_closes():
+    fastly_client.close_http_client()
+    try:
+        c1 = fastly_client._get_http_client()
+        c2 = fastly_client._get_http_client()
+        assert c1 is c2
+        assert c1.follow_redirects is True
+        assert c1.trust_env is True
+        assert c1._transport._pool._keepalive_expiry == 60.0
+
+        seen_cookies: list[str | None] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            seen_cookies.append(request.headers.get("cookie"))
+            return httpx.Response(200, json={"ok": True}, headers={"Set-Cookie": "sid=secret; Path=/"})
+
+        c1._transport = httpx.MockTransport(_handler)
+        assert fastly_client.fastly("GET", "/a", token="tok-a") == {"ok": True}
+        assert fastly_client.fastly("GET", "/b", token="tok-b") == {"ok": True}
+        assert seen_cookies == [None, None]
+        assert list(c1.cookies) == []
+    finally:
+        fastly_client.close_http_client()
+
+    assert c1.is_closed
+    c3 = fastly_client._get_http_client()
+    try:
+        assert c3 is not c1
+    finally:
+        fastly_client.close_http_client()
 
 
 def test_get_service_returns_parsed_json():
@@ -907,11 +936,9 @@ def test_unbackfilled_lookup_scopes_usage_log_to_candidate_files(seeded_metadata
     assert fetched and sum(fetched) == 0
 
 
-def _http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
-    hdrs = email.message.Message()
-    if retry_after is not None:
-        hdrs["Retry-After"] = retry_after
-    return urllib.error.HTTPError("https://api.fastly.com/x", code, "err", hdrs, io.BytesIO(b"{}"))
+def _http_error(code: int, retry_after: str | None = None) -> httpx.Response:
+    headers = {"Retry-After": retry_after} if retry_after is not None else None
+    return _fake_resp(b"{}", status_code=code, headers=headers)
 
 
 @pytest.mark.parametrize(
@@ -935,13 +962,14 @@ def test_parse_retry_after(raw, expected):
 def test_get_429_sleeps_for_retry_after_seconds():
     attempts = [_http_error(429, "7"), _fake_resp()]
 
-    def _side_effect(req, timeout):
-        x = attempts.pop(0)
-        if isinstance(x, Exception):
-            raise x
-        return x
-
-    with patch("urllib.request.urlopen", side_effect=_side_effect), patch("time.sleep") as sleep:
+    with (
+        patch.object(
+            fastly_client,
+            "_get_http_client",
+            return_value=_fake_client(side_effect=lambda *args, **kwargs: attempts.pop(0)),
+        ),
+        patch("time.sleep") as sleep,
+    ):
         assert fastly_client.fastly("GET", "/x", token="t") == {"ok": True}
 
     sleep.assert_called_once_with(7.0)
@@ -950,13 +978,14 @@ def test_get_429_sleeps_for_retry_after_seconds():
 def test_get_429_retry_after_is_capped():
     attempts = [_http_error(429, "3600"), _fake_resp()]
 
-    def _side_effect(req, timeout):
-        x = attempts.pop(0)
-        if isinstance(x, Exception):
-            raise x
-        return x
-
-    with patch("urllib.request.urlopen", side_effect=_side_effect), patch("time.sleep") as sleep:
+    with (
+        patch.object(
+            fastly_client,
+            "_get_http_client",
+            return_value=_fake_client(side_effect=lambda *args, **kwargs: attempts.pop(0)),
+        ),
+        patch("time.sleep") as sleep,
+    ):
         fastly_client.fastly("GET", "/x", token="t")
 
     sleep.assert_called_once_with(fastly_client.RETRY_AFTER_CAP_S)
@@ -965,13 +994,14 @@ def test_get_429_retry_after_is_capped():
 def test_get_429_without_header_uses_default_backoff():
     attempts = [_http_error(429), _fake_resp()]
 
-    def _side_effect(req, timeout):
-        x = attempts.pop(0)
-        if isinstance(x, Exception):
-            raise x
-        return x
-
-    with patch("urllib.request.urlopen", side_effect=_side_effect), patch("time.sleep") as sleep:
+    with (
+        patch.object(
+            fastly_client,
+            "_get_http_client",
+            return_value=_fake_client(side_effect=lambda *args, **kwargs: attempts.pop(0)),
+        ),
+        patch("time.sleep") as sleep,
+    ):
         fastly_client.fastly("GET", "/x", token="t")
 
     (waited,) = sleep.call_args[0]
@@ -981,13 +1011,14 @@ def test_get_429_without_header_uses_default_backoff():
 def test_mutation_429_ignores_retry_after():
     attempts = [_http_error(429, "25"), _fake_resp()]
 
-    def _side_effect(req, timeout):
-        x = attempts.pop(0)
-        if isinstance(x, Exception):
-            raise x
-        return x
-
-    with patch("urllib.request.urlopen", side_effect=_side_effect), patch("time.sleep") as sleep:
+    with (
+        patch.object(
+            fastly_client,
+            "_get_http_client",
+            return_value=_fake_client(side_effect=lambda *args, **kwargs: attempts.pop(0)),
+        ),
+        patch("time.sleep") as sleep,
+    ):
         fastly_client.fastly("POST", "/x", {"a": 1}, token="t")
 
     (waited,) = sleep.call_args[0]
@@ -1092,9 +1123,9 @@ def test_link_style_refuses_off_host_link():
 
 def test_mock_mode_makes_no_network_calls(monkeypatch):
     monkeypatch.setenv("FASTLY_MOCK_MODE", "1")
-    with patch("urllib.request.urlopen") as urlopen:
+    with patch.object(fastly_client, "_get_http_client") as get_client:
         pages = list(fastly_client.fastly_paginate("/services", token="t", max_pages=5))
-    urlopen.assert_not_called()
+    get_client.assert_not_called()
     assert 1 <= len(pages) <= 5
 
 
@@ -2004,6 +2035,39 @@ def test_realtime_publisher_expires_stale_history(monkeypatch):
 
     now_mono[0] = 120.0
     assert pub.get_recent_ticks("svc-ttl") == []
+
+
+@pytest.mark.asyncio
+async def test_poller_keeps_history_during_idle_grace_before_suspending(monkeypatch):
+    import backend.core.realtime as poller_mod
+    from backend.core.realtime import RealtimeMetricsPublisher
+
+    monkeypatch.setattr("backend.config.SSE_BACKPLANE", "memory")
+    test_publisher = RealtimeMetricsPublisher(history_ttl_seconds=60.0)
+    test_publisher.bind_loop(asyncio.get_running_loop())
+    monkeypatch.setattr(poller_mod, "publisher", test_publisher)
+    monkeypatch.setattr(poller_mod, "POLL_INTERVAL", 0)
+    monkeypatch.setattr(poller_mod, "IDLE_GRACE_CYCLES", 3)
+
+    history_counts: list[int] = []
+
+    def _fake_fetch(self, session, service_id, cursor):
+        history_counts.append(len(test_publisher.get_recent_ticks(service_id)))
+        return _test_mock_rt_response()
+
+    monkeypatch.setattr(poller_mod.RealtimePoller, "_fetch_realtime", _fake_fetch)
+
+    p = poller_mod.RealtimePoller()
+    p.ensure_polling("grace-svc")
+    state = p._services["grace-svc"]
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if state.thread is None:
+            break
+    assert state.thread is None
+    assert len(history_counts) == 3
+    assert history_counts[1] >= 1 and history_counts[2] >= 1
+    assert test_publisher.get_recent_ticks("grace-svc") == []
 
 
 FULL_AGG = {

@@ -45,6 +45,7 @@ import {
   loadIngestFileFold,
   loadOpsManifestCached,
   setCachedIngestFold,
+  sliceManifestFiles,
 } from "./decoded-cache";
 import {
   FOS_DELETION_COLUMNS,
@@ -934,6 +935,8 @@ export interface ReadIngestLifecycleOptions {
 export interface ReadFosDeletionsOptions {
   from: string;
   to: string;
+  /** Optional upper bound widening only the ops manifest listing for cache reuse. */
+  manifestTo?: string;
   signal?: AbortSignal;
   onProgress?: (p: RunProgress) => void;
 }
@@ -1035,7 +1038,13 @@ async function readCompactedOpsFold<
   TFold extends { rowCount: number; minTs: number; maxTs: number },
 >(
   source: OpsSource,
-  options: { from: string; to: string; signal?: AbortSignal; onProgress?: (p: RunProgress) => void },
+  options: {
+    from: string;
+    to: string;
+    manifestTo?: string;
+    signal?: AbortSignal;
+    onProgress?: (p: RunProgress) => void;
+  },
   spec: FoldedOpsReadSpec<TFold>,
 ): Promise<{
   fold: TFold;
@@ -1045,6 +1054,14 @@ async function readCompactedOpsFold<
   const { from, to, signal, onProgress } = options;
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
+  const requestedManifestToMs =
+    options.manifestTo !== undefined ? Date.parse(options.manifestTo) : Number.NaN;
+  const widenManifest =
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    Number.isFinite(requestedManifestToMs) &&
+    requestedManifestToMs > toMs;
+  const manifestTo = widenManifest ? options.manifestTo! : to;
   const progress: RunProgress = {
     phase: "cache",
     cached: 0,
@@ -1065,9 +1082,9 @@ async function readCompactedOpsFold<
     liveRows: 0,
   };
 
-  const [live, manifest, cachedKeyList, summaryListing] = await Promise.all([
+  const [live, rawManifest, cachedKeyList, summaryListing] = await Promise.all([
     readLive(source, spec.kind, fromMs, signal),
-    fetchOpsManifest(source.fetchJson, spec.kind, from, to, signal, source.cacheScope),
+    fetchOpsManifest(source.fetchJson, spec.kind, from, manifestTo, signal, source.cacheScope),
     source.cachedKeys(),
     spec.summaries
       ? fetchOpsManifest(source.fetchJson, spec.summaries.dataset, from, to, signal, source.cacheScope)
@@ -1079,11 +1096,17 @@ async function readCompactedOpsFold<
           })
       : Promise.resolve(null),
   ]);
-  if (!manifest.complete) {
+  if (!rawManifest.complete) {
     throw new Error(
       "The file manifest for this range is incomplete; choose a shorter range.",
     );
   }
+  const manifest = widenManifest
+    ? {
+        files: sliceManifestFiles(rawManifest.files, fromMs, toMs),
+        complete: rawManifest.complete,
+      }
+    : rawManifest;
   stats.listed = manifest.files.length;
 
   const summaryFiles = summaryListing ?? [];

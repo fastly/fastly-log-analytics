@@ -597,9 +597,12 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_exact_caches(
     dim_calls = [
         (sql, params)
         for sql, params in client.calls
-        if "FROM origin_minute_dimensions" in sql and "origin:semantic_versions" not in sql
+        if "FROM origin_minute_dimensions" in sql
+        and "origin:semantic_versions" not in sql
+        and "origin:legacy_precheck" not in sql
     ]
     assert len(dim_calls) == 1
+    assert any("origin:legacy_precheck" in sql for sql, _ in client.calls)
     dim_sql, dim_params = dim_calls[0]
     assert "origin:dimensions_batch" in dim_sql
     assert "Array(String)" not in dim_sql
@@ -621,7 +624,7 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_exact_caches(
     res_hit = origin_aggregates(svc, req, "2026-11-24T10:57:00Z", "2026-11-25T10:57:00Z", sections=sections)
     assert len(client.calls) == calls_before
     assert res_hit["is_cached"] is True
-    assert calls_before == 3
+    assert calls_before == 4
     for suffix in ("10.100", "45.900", "45.900"):
         origin_aggregates(svc, req, f"2026-11-24T10:57:{suffix}Z", "2026-11-25T10:57:00Z", sections={"summary"})
     assert len(client.calls) == calls_before + 2

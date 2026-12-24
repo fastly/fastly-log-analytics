@@ -22,7 +22,7 @@ from backend.core.clickhouse.constants import (
 from backend.core.clickhouse.params import _date_value
 from backend.high_scale.archive import HighScaleBatch, InMemoryBatchManifestStore, build_batch_id_from_manifest_id
 from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields, prepare_schema_sql
-from backend.high_scale.capture import capture_masks
+from backend.high_scale.capture import ALL_CAPTURED, capture_masks
 from backend.high_scale.ingest_controller import service as hs_service
 from backend.high_scale.ingest_controller.batch_coordinator import HighScaleIngestController
 from backend.high_scale.postgres_control.control_plane import _PUBLICATION_PARENT_DOMAINS
@@ -437,6 +437,58 @@ def test_assets_rollup_flags_default_off_and_domain_wiring(monkeypatch: pytest.M
     assert neg_proj.assets.dimension_rows[0]["bytes"] == 0
     assert neg_proj.assets.hotspot_rows[0]["bytes"] == 0
 
+    empty_url_proj = build_request_projections(
+        (
+            {
+                "timestamp": "2026-12-20T10:04:10Z",
+                "url": "",
+                "cache": "MISS",
+                "status": "200",
+                "resp_bytes": "500",
+            },
+            {
+                "timestamp": "2026-12-20T10:05:10Z",
+                "url": "",
+                "cache": "MISS",
+                "status": "200",
+                "resp_bytes": "500",
+            },
+            {
+                "timestamp": "2026-12-20T10:05:20Z",
+                "url": "/assets/ok.js",
+                "cache": "MISS",
+                "status": "200",
+                "resp_bytes": "100",
+            },
+        )
+    )
+    assert not any(r["bucket_start"].startswith("2026-12-20T10:04") for r in empty_url_proj.assets.hotspot_rows)
+    assert all(r["url"] == "/assets/ok.js" for r in empty_url_proj.assets.hotspot_rows)
+    assert len(empty_url_proj.assets.dimension_rows) == 2
+    sentinel_rows = [
+        r for r in empty_url_proj.assets.dimension_rows if r["bucket_start"].startswith("2026-12-20T10:04")
+    ]
+    assert sentinel_rows == [
+        {
+            "bucket_start": "2026-12-20T10:04:00+00:00",
+            "asset_type": "",
+            "cache_status": "",
+            "content_encoding_norm": "",
+            "is_compressed": 0,
+            "is_compressible": 0,
+            "requests": 0,
+            "bytes": 0,
+            "missing_ttl": 0,
+            "missing_encoding": 0,
+            "capture_v1": ALL_CAPTURED,
+            "semantic_version": hs_service.ASSETS_ROLLUP_SEMANTIC_VERSION,
+        }
+    ]
+    mixed_rows = [r for r in empty_url_proj.assets.dimension_rows if r["bucket_start"].startswith("2026-12-20T10:05")]
+    assert len(mixed_rows) == 1
+    assert mixed_rows[0]["asset_type"] == "JavaScript/CSS"
+    assert mixed_rows[0]["requests"] == 1
+
 
 def test_batch_coordinator_publishes_assets_only_when_write_flag_on(monkeypatch: pytest.MonkeyPatch) -> None:
     published: list[HighScaleBatch] = []
@@ -501,8 +553,20 @@ def test_assets_memo_key_separates_flag_state(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "true")
     hs_service.assets_aggregates(svc, req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z")
-    assert any("assets:rollup_coverage" in s for s in calls)
-    assert any("assets:rollup_combined" in s for s in calls)
+    cov_calls = [s for s in calls if "assets:rollup_coverage" in s]
+    combined_calls = [s for s in calls if "assets:rollup_combined" in s]
+    assert len(cov_calls) == 1
+    assert len(combined_calls) == 1
+    cov_sql = cov_calls[0]
+    assert cov_sql.count(ASSETS_DIMS_TABLE) == 1
+    assert cov_sql.count("request_aggregates") == 1
+    assert cov_sql.count("high_scale_batch_publications") == 4
+    assert "LIMIT 1" in cov_sql
+    assert "kind = 'dim' AND out_requests > 0" in combined_calls[0]
+    assert hs_service.visible_publication_fence_sql("assets_dims") in cov_sql
+    assert hs_service.visible_publication_fence_sql("assets_hotspots") in cov_sql
+    assert hs_service.visible_publication_fence_sql("request_aggregate") in cov_sql
+    assert "bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}" in cov_sql
 
 
 def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -585,7 +649,7 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
     assert any("assets:combined" in s for s in client.calls)
 
-    # Recent pending assets_hotspots batch forces fallback even when dims are clean.
+    # Pending assets_hotspots batches outside the query window (or with no rows in window) stay on rollup.
     for tbl in (
         "high_scale_batch_publications",
         "request_facts",
@@ -595,14 +659,97 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     ):
         sess.query(f"TRUNCATE TABLE {tbl}")
     _seed_chdb(sess, _sample_events())
+    unrelated_hs_bid = str(uuid4())
     sess.query(
-        f"INSERT INTO high_scale_batch_publications VALUES ('{uuid4()}', '{_SVC}', 'assets_hotspots', "
+        f"INSERT INTO high_scale_batch_publications VALUES ('{unrelated_hs_bid}', '{_SVC}', 'assets_hotspots', "
         "'1', 'dg', 1, 0, 0, 'pending', 1, now())"
+    )
+    sess.query(
+        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
+        f"'large', '/outside.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{unrelated_hs_bid}', 'visible')"
+    )
+    _clear_assets_memo()
+    client.calls.clear()
+    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
+    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert not any("assets:combined" in s for s in client.calls)
+
+    # Recent pending assets_hotspots batch with rows in the query window forces fallback.
+    in_window_hs_bid = str(uuid4())
+    sess.query(
+        f"INSERT INTO high_scale_batch_publications VALUES ('{in_window_hs_bid}', '{_SVC}', 'assets_hotspots', "
+        "'1', 'dg', 1, 0, 0, 'pending', 1, now())"
+    )
+    sess.query(
+        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        f"'large', '/inflight.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{in_window_hs_bid}', 'visible')"
     )
     _clear_assets_memo()
     client.calls.clear()
     hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
     assert any("assets:combined" in s for s in client.calls)
+
+    # Stale abandoned pending assets_hotspots batch in window ages out without exposing its rows.
+    sess.query("TRUNCATE TABLE high_scale_batch_publications")
+    for tbl in ("request_facts", "request_aggregates", "assets_minute_dims", "assets_minute_hotspots"):
+        sess.query(f"TRUNCATE TABLE {tbl}")
+    _seed_chdb(sess, _sample_events())
+    stale_hs_bid = str(uuid4())
+    sess.query(
+        f"INSERT INTO high_scale_batch_publications VALUES ('{stale_hs_bid}', '{_SVC}', 'assets_hotspots', "
+        "'1', 'dg', 1, 0, 0, 'pending', 1, now() - INTERVAL 600 SECOND)"
+    )
+    sess.query(
+        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        f"'large', '/abandoned.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{stale_hs_bid}', 'visible')"
+    )
+    _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_stale = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    client.calls.clear()
+    rollup_stale = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert _normalized_payload(rollup_stale) == _normalized_payload(raw_stale)
+
+    # Empty-URL-only minute stays on rollup with exact parity (no sentinel leak).
+    empty_url_events = (
+        *_sample_events(),
+        {
+            "timestamp": "2026-12-20T10:04:15Z",
+            "url": "",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "5000",
+            "resp_header_content_encoding": "",
+            "ttl": "10",
+            "pop": "SFO",
+            "country": "US",
+        },
+    )
+    sess.query("TRUNCATE TABLE high_scale_batch_publications")
+    for tbl in ("request_facts", "request_aggregates", "assets_minute_dims", "assets_minute_hotspots"):
+        sess.query(f"TRUNCATE TABLE {tbl}")
+    _seed_chdb(sess, empty_url_events)
+    for s_ts, e_ts in (
+        ("2026-12-20T10:01:00Z", "2026-12-20T10:05:00Z"),
+        ("2026-12-20T10:04:00Z", "2026-12-20T10:05:00Z"),
+    ):
+        _clear_assets_memo()
+        monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+        raw_eu = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), s_ts, e_ts)
+        _clear_assets_memo()
+        monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+        client.calls.clear()
+        rollup_eu = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), s_ts, e_ts)
+        assert any("assets:rollup_combined" in s for s in client.calls)
+        assert not any("assets:combined" in s for s in client.calls)
+        assert _normalized_payload(rollup_eu) == _normalized_payload(raw_eu)
 
     # Legacy semantic_version row in assets_minute_hotspots forces fallback.
     sess.query("TRUNCATE TABLE high_scale_batch_publications")

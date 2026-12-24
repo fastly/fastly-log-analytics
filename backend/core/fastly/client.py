@@ -1,21 +1,25 @@
 from __future__ import annotations
 
+import atexit
+import http.cookiejar
 import json
 import logging
+import os
 import re
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
+import httpx
 import tenacity
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from backend.core.catalog import _VCL_ID_BOUNDARY, _opt_int, validate_vcl_custom_condition
 from backend.utils.date_utils import parse_iso_utc
+from backend.utils.http import make_client
 from backend.utils.runtime_modes import mock_mode_enabled
 
 logger = logging.getLogger(__name__)
@@ -902,12 +906,59 @@ RT_BASE = "https://rt.fastly.com"
 
 _RETRYABLE_HTTP_CODES = (429, 500, 502, 503, 504)
 RETRY_AFTER_CAP_S = 30.0
+_HTTP_LIMITS = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
+_CLIENT_LOCK = threading.Lock()
+_HTTP_CLIENT: httpx.Client | None = None
+_HTTP_CLIENT_PID: int | None = None
+_ATEXIT_REGISTERED = False
+
+
+class _NoCookiesPolicy(http.cookiejar.DefaultCookiePolicy):
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+    def return_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+
+def _get_http_client() -> httpx.Client:
+    global _HTTP_CLIENT, _HTTP_CLIENT_PID, _ATEXIT_REGISTERED
+    pid = os.getpid()
+    with _CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed or _HTTP_CLIENT_PID != pid:
+            if _HTTP_CLIENT is not None and not _HTTP_CLIENT.is_closed and _HTTP_CLIENT_PID == pid:
+                _HTTP_CLIENT.close()
+            _HTTP_CLIENT = make_client(
+                timeout=30.0,
+                follow_redirects=True,
+                trust_env=True,
+                verify=True,
+                limits=_HTTP_LIMITS,
+                # Keep requests stateless like urllib so cookies never cross tokens/tenants.
+                cookies=http.cookiejar.CookieJar(policy=_NoCookiesPolicy()),
+            )
+            _HTTP_CLIENT_PID = pid
+        if not _ATEXIT_REGISTERED:
+            atexit.register(close_http_client)
+            _ATEXIT_REGISTERED = True
+        return _HTTP_CLIENT
+
+
+def close_http_client() -> None:
+    """Close and clear the shared Fastly API HTTP client."""
+    global _HTTP_CLIENT, _HTTP_CLIENT_PID
+    with _CLIENT_LOCK:
+        client = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+        _HTTP_CLIENT_PID = None
+    if client is not None and not client.is_closed:
+        client.close()
 
 
 def _is_retryable_fastly_error(exc: BaseException) -> bool:
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code in _RETRYABLE_HTTP_CODES
-    return isinstance(exc, (urllib.error.URLError, ConnectionError, TimeoutError))
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _RETRYABLE_HTTP_CODES
+    return isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError))
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -930,8 +981,8 @@ def _wait_strategy(method: str) -> Callable[[tenacity.RetryCallState], float]:
     def _wait(retry_state: tenacity.RetryCallState) -> float:
         if method.upper() == "GET" and retry_state.outcome is not None:
             exc = retry_state.outcome.exception()
-            if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
-                hinted = parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503):
+                hinted = parse_retry_after(exc.response.headers.get("Retry-After"))
                 if hinted is not None:
                     return hinted
         return default(retry_state)
@@ -959,16 +1010,17 @@ def _request(method, path, *, data, headers, expect_empty, max_retries, timeout,
                 reraise=True,
             ):
                 with attempt:
-                    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
-                        raw = resp.read().decode()
-                        if expect_empty or not raw.strip():
-                            return {}
-                        return json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            body_text = exc.read().decode(errors="replace")
-            raise RuntimeError(f"HTTP {exc.code} {method} {path}\n    {body_text}") from exc
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+                    client = _get_http_client()
+                    resp = client.request(method, url, content=data, headers=headers, timeout=timeout)
+                    resp.raise_for_status()
+                    raw = resp.content.decode()
+                    if expect_empty or not raw.strip():
+                        return {}
+                    return json.loads(raw)
+        except httpx.HTTPStatusError as exc:
+            body_text = exc.response.content.decode(errors="replace")
+            raise RuntimeError(f"HTTP {exc.response.status_code} {method} {path}\n    {body_text}") from exc
+        except (httpx.TransportError, ConnectionError, TimeoutError) as exc:
             raise RuntimeError(f"Network error on {method} {path}: {exc}") from exc
 
     if telemetry_context:

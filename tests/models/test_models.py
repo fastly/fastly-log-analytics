@@ -1149,18 +1149,27 @@ def test_config_to_source_field_mappings():
 
 
 def test_fetch_service_name():
-    def _mock_resp(payload: bytes):
-        r = MagicMock()
-        r.read.return_value = payload
-        r.__enter__ = lambda s: s
-        r.__exit__ = MagicMock(return_value=False)
-        return r
+    import httpx
 
-    with patch("urllib.request.urlopen", return_value=_mock_resp(b'{"name": "Production CDN"}')):
+    def _mock_client(payload: bytes):
+        c = MagicMock()
+        c.request.return_value = httpx.Response(
+            200,
+            content=payload,
+            request=httpx.Request("GET", "https://api.fastly.com/service/svc-1"),
+        )
+        return c
+
+    def _failing_client():
+        c = MagicMock()
+        c.request.side_effect = OSError("DNS")
+        return c
+
+    with patch("backend.core.fastly.client._get_http_client", return_value=_mock_client(b'{"name": "Production CDN"}')):
         assert svcconfig.fetch_service_name("svc-1", "key") == "Production CDN"
-    with patch("urllib.request.urlopen", side_effect=OSError("DNS")):
+    with patch("backend.core.fastly.client._get_http_client", return_value=_failing_client()):
         assert svcconfig.fetch_service_name("svc-1", "key") is None
-    with patch("urllib.request.urlopen", return_value=_mock_resp(b'{"other_field": "value"}')):
+    with patch("backend.core.fastly.client._get_http_client", return_value=_mock_client(b'{"other_field": "value"}')):
         assert svcconfig.fetch_service_name("svc-1", "key") is None
 
 

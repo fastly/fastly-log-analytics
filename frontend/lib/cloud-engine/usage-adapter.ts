@@ -149,7 +149,7 @@ async function storageBillingIntervals(
           identity,
           undefined,
           speculativeController.signal,
-          { deletionsOnly: true },
+          { deletionsOnly: true, manifestTo: new Date(toMs).toISOString() },
         );
   speculativeFosRead?.catch(() => {});
 
@@ -216,7 +216,7 @@ async function storageBillingIntervals(
             identity,
             undefined,
             signal,
-            { deletionsOnly: true },
+            { deletionsOnly: true, manifestTo: new Date(toMs).toISOString() },
           );
     const summaryFosRead = !needsSummaryFos
       ? null

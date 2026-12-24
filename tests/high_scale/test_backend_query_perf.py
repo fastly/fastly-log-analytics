@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -260,6 +260,9 @@ def test_rollup_table_wired_into_billing_storage_window_and_activity_queries() -
     for sql, _params in executed:
         assert "high_scale_source_deleted_rollups" in sql
         assert sql.count("%s") == len(_params)
+    assert "to_char(" not in executed[1][0]
+    assert "date_trunc(%s, discovered_at AT TIME ZONE 'UTC')" in executed[1][0]
+    assert "date_trunc(%s, discovered_minute AT TIME ZONE 'UTC')" in executed[1][0]
 
     multi_executed: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -352,6 +355,66 @@ def test_lifespan_usage_storage_refresher_runs_periodically_and_stops_on_event()
     assert not thread.is_alive()
     assert elapsed < 0.5
     assert len(calls) >= 2
+
+
+def test_source_activity_typed_bucket_formatting_and_backfill_guards() -> None:
+    naive_utc = datetime(2026, 11, 7, 10, 59, 42)
+    aware_utc = datetime(2026, 11, 7, 10, 59, 42, tzinfo=UTC)
+    aware_offset = datetime(2026, 11, 7, 5, 59, 42, tzinfo=timezone(timedelta(hours=-5)))
+    for dt in (naive_utc, aware_utc, aware_offset):
+        assert cp_mod._format_activity_bucket(dt, cp_mod._ACTIVITY_BUCKET_LABELS["minute"]) == "2026-11-07T10:59"
+        assert cp_mod._format_activity_bucket(dt, cp_mod._ACTIVITY_BUCKET_LABELS["second"]) == "2026-11-07T10:59:42"
+
+    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    missing_hour = now - timedelta(hours=3)
+    calls = {"finish": 0, "ledger_ro": 0}
+
+    class _EmptyCur:
+        def fetchall(self) -> list[Any]:
+            return []
+
+    class _ReadOnlyConn:
+        def execute(self, sql: str, params: Any = None) -> _EmptyCur:
+            return _EmptyCur()
+
+    class _GuardedControl:
+        @contextmanager
+        def transaction(self, read_only: bool = False):
+            assert read_only is True
+            yield _ReadOnlyConn()
+
+        def _ledger_activity_hours(
+            self, connection: Any, service_id: str, start: datetime, end: datetime, until: str
+        ) -> dict[datetime, tuple[int, int, int]]:
+            if until == "<" and start == missing_hour and end == missing_hour + timedelta(hours=1):
+                calls["ledger_ro"] += 1
+            return {missing_hour: (1, 5, 50)}
+
+        def _finish_activity_hours(
+            self, service_id: str, hours: list[datetime]
+        ) -> dict[datetime, tuple[int, int, int]]:
+            calls["finish"] += 1
+            return {hours[0]: (1, 5, 50)}
+
+        _source_activity_by_hours = cp_mod.PostgresControlPlane._source_activity_by_hours
+
+    sid = "svc-guard-test"
+    ctrl = _GuardedControl()
+    start = missing_hour
+    end = missing_hour + timedelta(hours=1)
+    try:
+        assert cp_mod._try_acquire_activity_backfill(sid) is True
+        ctrl._source_activity_by_hours(sid, start, end, "%Y-%m-%dT%H:00")
+        assert calls == {"finish": 0, "ledger_ro": 1}
+
+        cp_mod._release_activity_backfill(sid)
+        ctrl._source_activity_by_hours(sid, start, end, "%Y-%m-%dT%H:00")
+        assert calls == {"finish": 1, "ledger_ro": 1}
+
+        ctrl._source_activity_by_hours(sid, start, end, "%Y-%m-%dT%H:00")
+        assert calls == {"finish": 2, "ledger_ro": 1}
+    finally:
+        cp_mod._release_activity_backfill(sid)
 
 
 def test_crawler_disparity_uses_prewhere_single_regex_stem_and_ua_prefilter() -> None:

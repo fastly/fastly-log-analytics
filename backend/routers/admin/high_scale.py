@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime
 from typing import Any
 
@@ -17,6 +18,7 @@ from backend.core.share_db import (
     scrub_ip_text,
 )
 from backend.high_scale import cold_start_restore
+from backend.high_scale._common import normalize_cache_bound
 from backend.high_scale.ingest_controller import (
     HighScaleServiceRegistryProtocol,
     get_high_scale_service_registry,
@@ -31,6 +33,7 @@ from backend.models.admin import (
     ServingWatermarkResponse,
 )
 from backend.models.common import DEFAULT_ERROR_RESPONSES, ErrorEnvelope
+from backend.repositories.utils.response_cache import ResponseMemo, client_cache_token, service_digest_key
 from backend.utils.auth import mask_ips_for
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import parse_iso_utc
@@ -38,7 +41,8 @@ from backend.utils.router_utils import make_error, query_errors
 
 high_scale_router = APIRouter(prefix="/api/high-scale", tags=["high-scale"], responses=DEFAULT_ERROR_RESPONSES)
 
-_REQUEST_FACTS_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=15.0)
+_request_facts_memo = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False, invalidate_on_ingest=True)
+_REQUEST_FACTS_CACHE: BoundedTTLCache = _request_facts_memo.cache
 CacheRegistry.register("high_scale._REQUEST_FACTS_CACHE", _REQUEST_FACTS_CACHE)
 
 
@@ -89,10 +93,6 @@ def _execute_request_facts_query(
             ),
         )
 
-    import os
-
-    from backend.repositories.utils.response_cache import coalesce
-
     filters = {"host": req.domain, "pop": req.pop, "country": req.country}
     requested = {field for field, value in filters.items() if value and value.strip()}
     if requested and (missing := requested.difference(svcconfig.active_log_field_ids(ctx.source))):
@@ -101,28 +101,30 @@ def _execute_request_facts_query(
         )
 
     use_cache = "PYTEST_CURRENT_TEST" not in os.environ
-    cache_key = (
+    cache_key = service_digest_key(
         ctx.service_id,
-        start.isoformat(),
-        end.isoformat(),
-        int(req.limit),
-        req.cursor or "",
-        str(req.status if req.status is not None else ""),
-        str(req.domain or "").strip(),
-        str(req.pop or "").strip(),
-        str(req.country or "").strip(),
-        str(req.batch_id or "").strip(),
-        bool(mask_ips_for(ctx.analyst_session)),
-        "clickhouse",
+        {
+            "ep": "hs_request_facts",
+            "cid": client_cache_token(service.client),
+            "s": normalize_cache_bound(start),
+            "e": normalize_cache_bound(end),
+            "limit": int(req.limit),
+            "cursor": req.cursor or "",
+            "status": str(req.status if req.status is not None else ""),
+            "domain": str(req.domain or "").strip(),
+            "pop": str(req.pop or "").strip(),
+            "country": str(req.country or "").strip(),
+            "batch_id": str(req.batch_id or "").strip(),
+            "mask_ips": bool(mask_ips_for(ctx.analyst_session)),
+            "mode": "clickhouse",
+        },
     )
-    if use_cache:
-        cached_resp = _REQUEST_FACTS_CACHE.get(cache_key)
-        if cached_resp is not None:
-            return cached_resp.model_copy(update={"is_cached": True})
+    if use_cache and (cached := _request_facts_memo.get_with_telemetry(cache_key)) is not None:
+        return HighScaleRequestFactResponse.with_telemetry(**cached)
 
-    def _compute_ch() -> HighScaleRequestFactResponse:
-        if use_cache and (cached_inner := _REQUEST_FACTS_CACHE.get(cache_key)) is not None:
-            return cached_inner.model_copy(update={"is_cached": True})
+    def _compute_ch() -> dict[str, Any]:
+        if use_cache and (cached_inner := _request_facts_memo.get_with_telemetry(cache_key)) is not None:
+            return cached_inner
         page = query_request_facts(
             service.client,
             service_id=ctx.service_id,
@@ -147,22 +149,20 @@ def _execute_request_facts_query(
                         row[k] = cf[k]
         _mask_client_ip_rows(rows, ctx)
 
-        meta = page.metadata
-        resp_out: HighScaleRequestFactResponse = HighScaleRequestFactResponse.with_telemetry(
-            rows=rows,
-            next_cursor=page.next_cursor,
-            metadata=_build_query_metadata_response(meta, mode="clickhouse"),
-        )
+        payload: dict[str, Any] = {
+            "rows": rows,
+            "next_cursor": page.next_cursor,
+            "metadata": _build_query_metadata_response(page.metadata, mode="clickhouse"),
+        }
         if use_cache:
-            _REQUEST_FACTS_CACHE[cache_key] = resp_out
-        return resp_out
+            _request_facts_memo.put(cache_key, payload)
+        return payload
 
     if use_cache:
-        resp_final, is_leader = coalesce(f"hs_req_facts:{cache_key}", _compute_ch)
-        if not is_leader:
-            return resp_final.model_copy(update={"is_cached": True})
-        return resp_final
-    return _compute_ch()
+        return HighScaleRequestFactResponse.with_telemetry(
+            **_request_facts_memo.coalesce(f"hs_req_facts:{cache_key}", _compute_ch)
+        )
+    return HighScaleRequestFactResponse.with_telemetry(**_request_facts_memo.result(_compute_ch(), state="bypass"))
 
 
 @high_scale_router.post(

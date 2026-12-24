@@ -438,9 +438,15 @@ def test_origin_mixed_legacy_and_v2_30d_scopes_facts_scan_and_matches_full_v2(tm
         assert f"NOT ({pk_range_or_expr(wins, column='bucket_start')})" in sql
     if real_ch:
         assert not any("origin:legacy_windows" in sql for sql in mixed_client.calls)
-        assert len(pure_client.calls) == 3
+        assert len(pure_client.calls) == 4
+        assert any("origin:legacy_precheck" in sql for sql in pure_client.calls)
         assert any("origin:summary_ts" in sql for sql in pure_client.calls)
-        assert len(mixed_client.calls) == 5
+        assert len(mixed_client.calls) == 4
+        assert any("origin:legacy_precheck" in sql for sql in mixed_client.calls)
+        assert not any(
+            "origin_minute_" in sql and "request_facts" not in sql and "origin:legacy_precheck" not in sql
+            for sql in mixed_client.calls
+        )
         sum_ts_sqls = [sql for sql in fact_section_sqls if "origin:summary_ts" in sql]
         assert len(sum_ts_sqls) == 1
         assert "value_sk_v" not in sum_ts_sqls[0]
@@ -1041,5 +1047,108 @@ def test_origin_facts_dimensions_batch_grouping_sets_without_empty_set_parity(tm
             assert "ARRAY JOIN" not in sql
             assert "GROUP BY GROUPING SETS (" in sql
             assert ", ()" not in sql
+    finally:
+        db.close()
+
+
+def test_origin_legacy_precheck_skips_projection_and_caches_per_table(tmp_path: Path) -> None:
+    from backend.high_scale.origin import _legacy_precheck_cache
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    _origin_memo.cache.clear()
+    _legacy_precheck_cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(hours=4)
+    # 2h of legacy rows = 50% of 4h window (majority-legacy cutoff).
+    leg_maj = {base, base + timedelta(minutes=59), base + timedelta(hours=1), base + timedelta(hours=1, minutes=59)}
+    rows = [
+        _event(base + timedelta(minutes=i * 30), "/maj", ottfb=10_000.0 + i * 5_000.0, ost=200) for i in range(8)
+    ] + [
+        _event(base + timedelta(minutes=59), "/maj", ottfb=40_000.0),
+        _event(base + timedelta(hours=1, minutes=59), "/maj", ottfb=45_000.0),
+    ]
+    db = _init_db(tmp_path / "precheck-origin", "svc-maj")
+    try:
+        _seed_dataset(db, "svc-maj", rows, legacy_summary_minutes=leg_maj, legacy_dim_minutes=leg_maj)
+        _seed_dataset(db, "svc-sum-only", rows, legacy_summary_minutes={base}, legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-v2", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        req = OriginAggregatesRequest(
+            bucket_minutes=60,
+            slow_urls_min_requests=1,
+            slow_urls_limit=20,
+            pop_latency_limit=20,
+            ip_health_limit=20,
+            timeseries_metric="ttfb",
+            timeseries_percentile="p95",
+        )
+
+        # Majority-legacy on both tables skips projection scans and legacy_requests.
+        c_maj = _RecordingClient(db, real_ch=True)
+        r_maj = origin_aggregates(
+            make_ch_test_service(c_maj, "svc-maj", b""), req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS
+        )
+        assert r_maj["summary"]["_approx"] is False
+        assert any("origin:legacy_precheck" in s for s in c_maj.calls)
+        assert not any("origin:legacy_requests" in s for s in c_maj.calls)
+        assert not any("origin_minute_" in s and "origin:legacy_precheck" not in s for s in c_maj.calls)
+        assert any("origin:facts_summary_ts" in s for s in c_maj.calls)
+        assert any("origin:facts_dimensions_batch" in s for s in c_maj.calls)
+
+        # Summary-only partial legacy skips summary projection scan while keeping dimensions on projection.
+        c_sum = _RecordingClient(db, real_ch=True)
+        r_sum = origin_aggregates(
+            make_ch_test_service(c_sum, "svc-sum-only", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        assert r_sum["summary"]["_approx"] is True
+        assert any("origin:summary_ts" in s and "request_facts" in s for s in c_sum.calls)
+        assert not any("origin:summary_ts" in s and "request_facts" not in s for s in c_sum.calls)
+        assert any("origin:dimensions_batch" in s and "request_facts" not in s for s in c_sum.calls)
+
+        # All-v2 caches the pre-check probe across response-memo clears, respects watermark/client isolation,
+        # survives scope="ingest", and clears on scope="all".
+        c_v2 = _RecordingClient(db, real_ch=True)
+        wm_callable = lambda: SimpleNamespace(owner_epoch=99)  # noqa: E731
+        svc_v2 = make_ch_test_service(c_v2, "svc-v2", b"")
+        svc_v2_cb = SimpleNamespace(service_id="svc-v2", client=c_v2, request_watermark=wm_callable)
+        r_v2_1 = origin_aggregates(svc_v2_cb, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert sum("origin:legacy_precheck" in s for s in c_v2.calls) == 1
+        _origin_memo.cache.clear()
+        r_v2_2 = origin_aggregates(svc_v2_cb, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert sum("origin:legacy_precheck" in s for s in c_v2.calls) == 1
+        assert _strip_timing(r_v2_1) == _strip_timing(r_v2_2)
+
+        # Ingest invalidation keeps pre-check cache warm.
+        _origin_memo.cache.clear()
+        invalidate_service_cache("svc-v2", scope="ingest")
+        origin_aggregates(svc_v2_cb, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert sum("origin:legacy_precheck" in s for s in c_v2.calls) == 1
+
+        # Different owner_epoch misses cache.
+        _origin_memo.cache.clear()
+        svc_v2_wm1 = SimpleNamespace(service_id="svc-v2", client=c_v2, request_watermark=SimpleNamespace(owner_epoch=1))
+        origin_aggregates(svc_v2_wm1, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert sum("origin:legacy_precheck" in s for s in c_v2.calls) == 2
+
+        # Different client token misses cache.
+        c_v2_other = _RecordingClient(db, real_ch=True)
+        svc_v2_other = SimpleNamespace(
+            service_id="svc-v2", client=c_v2_other, request_watermark=SimpleNamespace(owner_epoch=1)
+        )
+        origin_aggregates(svc_v2_other, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert sum("origin:legacy_precheck" in s for s in c_v2_other.calls) == 1
+
+        # Explicit scope="all" clears pre-check cache.
+        _origin_memo.cache.clear()
+        invalidate_service_cache("svc-v2", scope="all")
+        origin_aggregates(svc_v2_wm1, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert sum("origin:legacy_precheck" in s for s in c_v2.calls) == 3
+
+        # Sanity: svc_v2 created via make_ch_test_service still returns clean v2 results.
+        r_san = origin_aggregates(svc_v2, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
+        assert r_san["summary"]["_approx"] is True
     finally:
         db.close()

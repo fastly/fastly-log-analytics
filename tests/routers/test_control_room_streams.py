@@ -224,3 +224,97 @@ async def test_control_room_correlate_splits_waf_sig_tokens() -> None:
         {"value": "SQLI", "count": 7},
         {"value": "XSS", "count": 4},
     ]
+
+
+def test_fetch_seed_ticks_uses_limit_60_caches_coalesces_and_isolates_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from backend import config as svcconfig
+    from backend.routers import control_room as cr_mod
+
+    cr_mod.clear_seed_cache()
+    monkeypatch.setattr(svcconfig, "get_fastly_api_key", lambda sid: f"tok-{sid}")
+    monkeypatch.setattr(
+        svcconfig, "get_fastly_service_id", lambda sid: "shared-fsid" if sid != "svc-c" else "other-fsid"
+    )
+    monkeypatch.setattr("backend.core.realtime.transform_single_second", lambda point, ts: {"ts": ts, "v": point["v"]})
+
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[tuple[str, str]] = []
+    calls_lock = threading.Lock()
+
+    def _fake_rt(path: str, *, token: str, **kwargs: object) -> dict[str, object]:
+        with calls_lock:
+            calls.append((path, token))
+        if len(calls) == 1:
+            started.set()
+            release.wait(timeout=5.0)
+        return {"Timestamp": 1002, "Data": [{"v": 1}, {"v": 2}]}
+
+    monkeypatch.setattr("backend.core.fastly.client.fastly_rt", _fake_rt)
+
+    results: list[list[dict[str, object]]] = []
+    t1 = threading.Thread(target=lambda: results.append(cr_mod._fetch_seed_ticks("svc-a", count=60)))
+    t1.start()
+    assert started.wait(timeout=2.0)
+
+    t2_ready = threading.Event()
+
+    def _run_t2() -> None:
+        t2_ready.set()
+        results.append(cr_mod._fetch_seed_ticks("svc-a", count=1))
+
+    # Second concurrent caller for the same (service_id, fastly_service_id) coalesces onto t1.
+    t2 = threading.Thread(target=_run_t2)
+    t2.start()
+    assert t2_ready.wait(timeout=2.0)
+    import time
+
+    time.sleep(0.02)
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+
+    assert calls == [("/v1/channel/shared-fsid/ts/h/limit/60", "tok-svc-a")]
+    assert sorted(len(r) for r in results) == [1, 2]
+
+    # Warm hit for same (service_id, fastly_service_id) does not call fastly_rt again.
+    warm = cr_mod._fetch_seed_ticks("svc-a", count=60)
+    assert len(warm) == 2
+    assert len(calls) == 1
+
+    # Different service_id sharing the same fastly_service_id must NOT share cached ticks.
+    other_tenant = cr_mod._fetch_seed_ticks("svc-b", count=60)
+    assert len(other_tenant) == 2
+    assert calls == [
+        ("/v1/channel/shared-fsid/ts/h/limit/60", "tok-svc-a"),
+        ("/v1/channel/shared-fsid/ts/h/limit/60", "tok-svc-b"),
+    ]
+
+    # Mutating a returned tick dict does not poison the cached entry.
+    warm[0]["v"] = 999
+    assert cr_mod._fetch_seed_ticks("svc-a", count=60)[0]["v"] == 1
+
+    # Missing API key never serves cached ticks.
+    monkeypatch.setattr(svcconfig, "get_fastly_api_key", lambda sid: None)
+    assert cr_mod._fetch_seed_ticks("svc-a", count=60) == []
+
+    # Failed fetch is not cached.
+    cr_mod.clear_seed_cache()
+    monkeypatch.setattr(svcconfig, "get_fastly_api_key", lambda sid: "tok-svc-c")
+
+    fail_calls = 0
+
+    def _flaky_rt(path: str, *, token: str, **kwargs: object) -> dict[str, object]:
+        nonlocal fail_calls
+        fail_calls += 1
+        if fail_calls == 1:
+            raise RuntimeError("HTTP 500")
+        return {"Timestamp": 1001, "Data": [{"v": 7}]}
+
+    monkeypatch.setattr("backend.core.fastly.client.fastly_rt", _flaky_rt)
+    assert cr_mod._fetch_seed_ticks("svc-c", count=60) == []
+    assert cr_mod._fetch_seed_ticks("svc-c", count=60)[0]["v"] == 7
+    assert fail_calls == 2
+    cr_mod.clear_seed_cache()

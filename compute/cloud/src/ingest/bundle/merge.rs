@@ -1803,22 +1803,24 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `filtered_value`, `ins_source`, `asset_urls`) stay isolated.
+/// `filtered_value`, `ins_source`, `asset_urls`) stay isolated. Ordered so `ins_source` sits
+/// next to `overview`/`field_totals`/`dims`, `origin` sits next to `urls`, `INSIGHTS_GROUPS`
+/// bridges `urls` to `shield_routes`, and `NETWORK_GROUPS` sits next to `shield_routes`.
 const GROUP_SECTIONS: &[&[&str]] = &[
+    &["ins_source"],
     &["dims"],
     &["series5"],
     &[MINUTE_GROUP],
-    BIN_ASSET_GROUPS,
     &["origin"],
     &["urls"],
-    NETWORK_GROUPS,
-    SECURITY_GROUPS,
-    &["value"],
     INSIGHTS_GROUPS,
     &["shield_routes"],
+    NETWORK_GROUPS,
+    &["value"],
+    BIN_ASSET_GROUPS,
+    SECURITY_GROUPS,
     &["filtered_rollups"],
     &["filtered_value"],
-    &["ins_source"],
     &["asset_urls"],
 ];
 
@@ -3991,6 +3993,29 @@ mod layout_tests {
                 _ => {}
             }
         }
+        let rg_index_of = |group: &str| {
+            rgs.iter()
+                .position(|names| names.iter().any(|n| n == group))
+                .unwrap_or_else(|| panic!("missing group {group}"))
+        };
+        let contiguous_runs = |spec_name: &str| {
+            let spec = specs
+                .iter()
+                .find(|s| s.name == spec_name)
+                .unwrap_or_else(|| panic!("missing spec {spec_name}"));
+            let mut idxs: Vec<usize> = spec
+                .groups
+                .iter()
+                .filter(|&&g| g != "dim_totals")
+                .map(|&g| rg_index_of(g))
+                .collect();
+            idxs.sort_unstable();
+            idxs.dedup();
+            idxs.windows(2).filter(|w| w[1] > w[0] + 1).count() + 1
+        };
+        assert_eq!(contiguous_runs("/origin"), 3);
+        assert_eq!(contiguous_runs("/network"), 2);
+        assert_eq!(contiguous_runs("/insights"), 3);
     }
 
     #[test]

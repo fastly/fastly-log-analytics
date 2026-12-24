@@ -171,7 +171,16 @@ def _accumulate_assets_row(
 def _finalize_assets_projection(
     dims: dict[tuple[datetime, str, str, str, int, int], _AssetsDimAccumulator],
     hotspots: dict[tuple[datetime, str, str, int, str], _AssetsHotspotAccumulator],
+    seen_buckets: set[datetime] | None = None,
 ) -> AssetsProjection:
+    missing_buckets = seen_buckets - {k[0] for k in dims} if seen_buckets else set()
+    if missing_buckets:
+        # Emit zero-request coverage sentinels for minutes where all rows had empty URLs.
+        entries = sorted(
+            (*dims.items(), *(((bkt, "", "", "", 0, 0), _AssetsDimAccumulator()) for bkt in missing_buckets))
+        )
+    else:
+        entries = sorted(dims.items())
     return AssetsProjection(
         dimension_rows=tuple(
             {
@@ -188,7 +197,7 @@ def _finalize_assets_projection(
                 "capture_v1": acc.capture_v1,
                 "semantic_version": ASSETS_ROLLUP_SEMANTIC_VERSION,
             }
-            for (bkt, asset_type, cache_status, enc_norm, is_compressed, is_compressible), acc in sorted(dims.items())
+            for (bkt, asset_type, cache_status, enc_norm, is_compressed, is_compressible), acc in entries
         ),
         hotspot_rows=tuple(
             {
@@ -235,6 +244,7 @@ def build_request_projections(rows: tuple[Mapping[str, Any], ...]) -> RequestPro
     assets_hotspots: dict[tuple[datetime, str, str, int, str], _AssetsHotspotAccumulator] | None = (
         defaultdict(_AssetsHotspotAccumulator) if write_assets else None
     )
+    assets_seen_buckets: set[datetime] | None = set() if write_assets else None
 
     for index, row in enumerate(rows):
         bkt = _bucket(row.get("timestamp"))
@@ -289,7 +299,8 @@ def build_request_projections(rows: tuple[Mapping[str, Any], ...]) -> RequestPro
         )
         _accumulate_security_row(sec_dimensions, row, bkt, ngwaf_bot=ngwaf_bot)
         _accumulate_network_row(net_dimensions, row, bkt, ttfb=ttfb, asn_text=net_asn, pop=pop)
-        if assets_dims is not None and assets_hotspots is not None:
+        if assets_dims is not None and assets_hotspots is not None and assets_seen_buckets is not None:
+            assets_seen_buckets.add(bkt)
             _accumulate_assets_row(assets_dims, assets_hotspots, row, bkt)
 
     return RequestProjections(
@@ -299,7 +310,7 @@ def build_request_projections(rows: tuple[Mapping[str, Any], ...]) -> RequestPro
         security=_finalize_security_projection(sec_dimensions),
         network=_finalize_network_projection(net_dimensions),
         assets=(
-            _finalize_assets_projection(assets_dims, assets_hotspots)
+            _finalize_assets_projection(assets_dims, assets_hotspots, seen_buckets=assets_seen_buckets)
             if assets_dims is not None and assets_hotspots is not None
             else AssetsProjection()
         ),

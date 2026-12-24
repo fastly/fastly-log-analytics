@@ -915,18 +915,16 @@ def log_accounting_client(log_accounting_source):
     app.dependency_overrides.clear()
 
 
-def _fake_urlopen(payload: dict):
-    class _Resp:
-        def __enter__(self):
-            return self
+def _fake_http_client(payload: dict):
+    import httpx
 
-        def __exit__(self, *_):
-            return False
-
-        def read(self):
-            return json.dumps(payload).encode()
-
-    return lambda req, timeout=30: _Resp()
+    client = MagicMock()
+    client.request.side_effect = lambda method, url, **kwargs: httpx.Response(
+        200,
+        content=json.dumps(payload).encode(),
+        request=httpx.Request(method, url),
+    )
+    return client
 
 
 def _complete_src(**overrides) -> dict:
@@ -951,7 +949,7 @@ def _run_log_accounting(log_accounting_client, svc_id: str, counts: list[tuple[i
     }
     with (
         patch("backend.config.get_fastly_api_key", return_value="fake-api-key"),
-        patch("urllib.request.urlopen", side_effect=_fake_urlopen(fastly_payload)),
+        patch("backend.core.fastly.client._get_http_client", return_value=_fake_http_client(fastly_payload)),
     ):
         return log_accounting_client.get(f"/api/admin/log-accounting?hours={hours}&by=hour")
 

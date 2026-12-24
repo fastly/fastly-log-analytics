@@ -44,6 +44,22 @@ class MockWorker {
         });
         return;
       }
+      if (op === "fosDeletions") {
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: {
+              id: message.id,
+              type: "result",
+              result: {
+                rows: [],
+                complete: true,
+                liveTruncated: false,
+              },
+            },
+          } as MessageEvent);
+        });
+        return;
+      }
       const opts = message.options as { kind: string; from: string; to: string };
       const rows =
         opts.kind === "storage_inventory"
@@ -368,5 +384,61 @@ describe("Cloud /usage ops deduplication and memoization", () => {
     expect(postedByKind.cron_runs.sort).toBe(false);
     expect(postedByKind.cron_runs.columns).toContain("started_at");
     expect(postedByKind.cron_runs.columns).not.toContain("tick_event_id");
+  });
+
+  it("threads manifestTo on speculative deletionsOnly fos_usage dispatched alongside fetchUsageSummary", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          enabled: true,
+          retention_days: 30,
+          min_billed_days: 30,
+          class_a_rate_per_1k: 0.0025,
+          class_b_rate_per_10k: 0.004,
+          cdn_egress_rate_per_gb: 0.12,
+          storage_rate_per_gb_month: 0.02,
+        }),
+      ),
+    );
+
+    const { fetchUsageKindWithCoverage } = await import("./summary");
+    const dayFrom = FLOOR_NOW - 86_400_000;
+    const deletionFrom = dayFrom - 30 * 86_400_000;
+    const manifestTo = new Date(FLOOR_NOW).toISOString();
+
+    const histFos = fetchUsageKindWithCoverage(
+      "fos_usage",
+      { from: deletionFrom, to: dayFrom },
+      undefined,
+      undefined,
+      undefined,
+      { deletionsOnly: true, manifestTo },
+    );
+    const summary = fetchUsageSummary({ from: dayFrom, to: FLOOR_NOW });
+
+    await Promise.all([histFos, summary]);
+
+    const worker = MockWorker.instances[0];
+    const jobs = worker.jobs();
+    expect(jobs.map((job) => job.kind)).toEqual([
+      "fos_deletions",
+      "api_telemetry",
+      "cron_runs",
+      "fos_usage",
+    ]);
+
+    const fosDeletionMsg = worker.posted.find((msg) => msg.op === "fosDeletions");
+    expect(fosDeletionMsg?.options).toMatchObject({
+      from: new Date(deletionFrom).toISOString(),
+      to: new Date(dayFrom).toISOString(),
+      manifestTo,
+    });
+    const fosSummaryJob = jobs.find((job) => job.kind === "fos_usage");
+    expect(fosSummaryJob).toEqual({
+      kind: "fos_usage",
+      from: new Date(dayFrom).toISOString(),
+      to: manifestTo,
+    });
   });
 });

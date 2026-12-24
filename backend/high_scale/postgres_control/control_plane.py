@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -52,15 +53,39 @@ _LOG_LINES = "coalesce(log_lines, accepted_rows + malformed_rows)"
 # Fastly names the minute partition and the basename from the same timestamp; the pad matches the legacy reader.
 _FLUSH_PARTITION_PAD = timedelta(hours=2)
 
-_ACTIVITY_BUCKET_FORMATS = {
-    "second": 'YYYY-MM-DD"T"HH24:MI:SS',
-    "minute": 'YYYY-MM-DD"T"HH24:MI',
-    "hour": 'YYYY-MM-DD"T"HH24:"00"',
-    "day": "YYYY-MM-DD",
+_ACTIVITY_BUCKET_LABELS = {
+    "second": "%Y-%m-%dT%H:%M:%S",
+    "minute": "%Y-%m-%dT%H:%M",
+    "hour": "%Y-%m-%dT%H:00",
+    "day": "%Y-%m-%d",
 }
 _ACTIVITY_HOUR_LABELS = {"hour": "%Y-%m-%dT%H:00", "day": "%Y-%m-%d"}
 # Hours counted and stored per transaction, so a first view cut short by a timeout keeps what it finished.
 _ACTIVITY_BACKFILL_HOURS = 72
+_ACTIVITY_BACKFILL_GUARD = threading.Lock()
+_ACTIVITY_BACKFILL_INFLIGHT: set[str] = set()
+
+
+def _format_activity_bucket(bucket: Any, label: str) -> str:
+    if isinstance(bucket, datetime):
+        if bucket.tzinfo is not None:
+            bucket = bucket.astimezone(UTC)
+        return bucket.strftime(label)
+    return str(bucket)
+
+
+def _try_acquire_activity_backfill(service_id: str) -> bool:
+    with _ACTIVITY_BACKFILL_GUARD:
+        if service_id in _ACTIVITY_BACKFILL_INFLIGHT:
+            return False
+        _ACTIVITY_BACKFILL_INFLIGHT.add(service_id)
+        return True
+
+
+def _release_activity_backfill(service_id: str) -> None:
+    with _ACTIVITY_BACKFILL_GUARD:
+        _ACTIVITY_BACKFILL_INFLIGHT.discard(service_id)
+
 
 # Advisory lock keys; 2080406 is the ClickHouse control schema lock in backend/core/clickhouse/health.py.
 SCHEMA_LOCK_KEY = 2080407
@@ -2673,38 +2698,28 @@ class PostgresControlPlane:
         Objects still ``discovered`` or ``claimed`` are not processed yet.
         """
         _require_text(service_id, "service_id")
-        if by not in _ACTIVITY_BUCKET_FORMATS:
+        if by not in _ACTIVITY_BUCKET_LABELS:
             raise ValueError(f"unsupported activity bucket: {by}")
         if by in _ACTIVITY_HOUR_LABELS:
             return self._source_activity_by_hours(service_id, start, end, _ACTIVITY_HOUR_LABELS[by])
+        label = _ACTIVITY_BUCKET_LABELS[by]
         with self.transaction(read_only=True) as connection:
             rows = connection.execute(
                 "SELECT bucket, coalesce(sum(lines), 0), coalesce(sum(size_bytes), 0) FROM ("
-                "SELECT to_char(date_trunc(%s, discovered_at AT TIME ZONE 'UTC'), %s) AS bucket, "
+                "SELECT date_trunc(%s, discovered_at AT TIME ZONE 'UTC') AS bucket, "
                 f"coalesce(sum({_LOG_LINES}), 0) AS lines, coalesce(sum(size_bytes), 0) AS size_bytes "
                 "FROM high_scale_source_objects "
                 "WHERE service_id=%s AND status NOT IN ('discovered', 'claimed') "
-                "AND discovered_at >= %s AND discovered_at <= %s GROUP BY bucket "
+                "AND discovered_at >= %s AND discovered_at <= %s GROUP BY 1 "
                 "UNION ALL "
-                "SELECT to_char(date_trunc(%s, discovered_minute AT TIME ZONE 'UTC'), %s) AS bucket, "
+                "SELECT date_trunc(%s, discovered_minute AT TIME ZONE 'UTC') AS bucket, "
                 "coalesce(sum(log_lines), 0) AS lines, coalesce(sum(size_bytes), 0) AS size_bytes "
                 "FROM high_scale_source_deleted_rollups "
-                "WHERE service_id=%s AND discovered_minute >= %s AND discovered_minute <= %s GROUP BY bucket"
+                "WHERE service_id=%s AND discovered_minute >= %s AND discovered_minute <= %s GROUP BY 1"
                 ") AS combined GROUP BY bucket ORDER BY bucket",
-                (
-                    by,
-                    _ACTIVITY_BUCKET_FORMATS[by],
-                    service_id,
-                    start,
-                    end,
-                    by,
-                    _ACTIVITY_BUCKET_FORMATS[by],
-                    service_id,
-                    start,
-                    end,
-                ),
+                (by, service_id, start, end, by, service_id, start, end),
             ).fetchall()
-        return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
+        return [(_format_activity_bucket(r[0], label), int(r[1]), int(r[2])) for r in rows]
 
     def _source_activity_by_hours(
         self, service_id: str, start: datetime, end: datetime, label: str
@@ -2755,8 +2770,18 @@ class PostgresControlPlane:
                 runs[-1].append(at)
             else:
                 runs.append([at])
-        for run in runs:
-            add(self._finish_activity_hours(service_id, run))
+        if runs:
+            acquired_backfill = _try_acquire_activity_backfill(service_id)
+            try:
+                for run in runs:
+                    if acquired_backfill:
+                        add(self._finish_activity_hours(service_id, run))
+                    else:
+                        with self.transaction(read_only=True) as connection:
+                            add(self._ledger_activity_hours(connection, service_id, run[0], run[-1] + hour, "<"))
+            finally:
+                if acquired_backfill:
+                    _release_activity_backfill(service_id)
         return [(bucket, lines, size) for bucket, (lines, size) in sorted(totals.items())]
 
     @staticmethod

@@ -321,6 +321,44 @@ def test_security_window_budget_memo_separates_v1_and_v2(monkeypatch: pytest.Mon
     assert len(client.calls) == 2
     assert "FROM request_aggregates " in client.calls[0][0]
     assert "FROM request_aggregates_v2 " in client.calls[1][0]
+    for sql, _ in client.calls:
+        assert "publication_state='visible'" in sql
+        assert "domain='request_aggregate'" in sql
+        assert "argMax(publication_state, manifest_version) = 'visible'" in sql
+        assert "AND bucket_start < {end:DateTime64(3)}" in sql
+        assert "toStartOfMinute({end:DateTime64(3)})" not in sql
+
+
+@pytest.mark.no_postgres
+def test_security_window_budget_fences_pending_and_uses_half_open_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    _clear_caches()
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    with chdb_session.Session(str(tmp_path / "budget")) as db:
+        _seed_chdb(db, populate_v1=False, populate_v2=True)
+        db.query(
+            "INSERT INTO request_aggregates_v2 VALUES "
+            f"('{_SERVICE_ID}', '2026-12-20 01:10:00', 'cache', 'HIT', 15, '{_BATCH_VISIBLE}', 'visible')"
+        )
+        client = _ChdbAggClient(db)
+        start = datetime(2026, 12, 20, 1, 0, 0, tzinfo=UTC)
+        on_minute_end = datetime(2026, 12, 20, 1, 10, 0, tzinfo=UTC)
+        mid_minute_end = datetime(2026, 12, 20, 1, 10, 30, tzinfo=UTC)
+
+        # On-minute end excludes bucket 01:10:00 (0 visible <= 20).
+        assert (
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, on_minute_end, max_rows=20) is False
+        )
+        # Mid-minute end includes bucket 01:10:00 (visible 25 > 20), excludes pending 99.
+        assert (
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, mid_minute_end, max_rows=20) is True
+        )
+        assert (
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, mid_minute_end, max_rows=25)
+            is False
+        )
 
 
 @pytest.mark.no_postgres
