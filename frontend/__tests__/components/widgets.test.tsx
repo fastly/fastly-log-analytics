@@ -922,6 +922,37 @@ describe('DebugPanel & DiagnosticsPanel', () => {
     expect(screen.getByText('19.75ms')).toBeInTheDocument()
   })
 
+  test('Cloud call panel renders CDN direct and Compute route badges and includes route in copy text', async () => {
+    setCloudModeRuntime(true)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const pageLoadId = getPageLoadId() ?? undefined
+    act(() => {
+      useDebugStore.setState({
+        apiCallsEnabled: true,
+        apiCalls: [
+          {
+            source: 'FOS S3', via: 'cdn', method: 'GET', path: '/fos/direct.parquet',
+            status: 200, duration_ms: 10, page_load_id: pageLoadId,
+          },
+          {
+            source: 'Compute API', via: 'compute', method: 'GET', path: '/api/files',
+            status: 200, duration_ms: 25, page_load_id: pageLoadId,
+          },
+        ],
+      })
+    })
+    renderDebugWith(makeDebugClient())
+    const user = userEvent.setup()
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    await user.click(await screen.findByRole('button', { name: /Show 2 calls/i }))
+    expect(screen.getByText('CDN direct')).toHaveAttribute('title', 'Bypassed Compute via front VCL')
+    expect(screen.getByText('Compute')).toHaveAttribute('title', 'Executed on Fastly Compute')
+    await user.click(screen.getByTitle('Copy for AI Analysis'))
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    expect(writeText.mock.calls[0][0]).toContain('[FOS S3 · CDN direct]')
+    expect(writeText.mock.calls[0][0]).toContain('[Compute API · Compute]')
+  })
+
   test('gates Postgres profiler UI and polling on bootstrap capabilities.sqlite_debug_profiler', async () => {
     setCloudModeRuntime(false)
     let recentCalls = 0

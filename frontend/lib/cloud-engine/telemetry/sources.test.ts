@@ -1094,3 +1094,103 @@ describe("browserOpsSource quota recovery", () => {
     expect(await readStoreError()).toBeNull();
   });
 });
+
+describe("browserOpsSource route via and server_timing telemetry", () => {
+  beforeEach(async () => {
+    installMemoryCaches();
+    await clearOpsCaches();
+    await syncOpsCacheForSession({ userId: "alice", role: "admin" });
+  });
+
+  afterEach(async () => {
+    await clearOpsCaches();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("stamps via and server_timing on fetchFile, fetchRange, and fetchJson", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const timing = "app;dur=3.5, cdn-cache;desc=HIT";
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const isRange = new Headers(init?.headers).get("range") !== null;
+      if (url.includes("/api/ops-manifest")) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json", "server-timing": timing, "x-fla-vcpu-ms": "9" },
+        });
+      }
+      if (url.includes("miss-no-vcpu")) {
+        return new Response(isRange ? payload.slice(0, 2) : payload, {
+          status: isRange ? 206 : 200,
+          headers: {
+            "x-fla-cdn-cache": "MISS",
+            "server-timing": timing,
+            ...(isRange ? { "content-range": "bytes 0-1/4", etag: "e1" } : {}),
+          },
+        });
+      }
+      if (url.includes("hit-no-vcpu")) {
+        return new Response(isRange ? payload.slice(0, 2) : payload, {
+          status: isRange ? 206 : 200,
+          headers: {
+            "x-fla-cdn-cache": "HIT",
+            "server-timing": timing,
+            ...(isRange ? { "content-range": "bytes 0-1/4", etag: "e1" } : {}),
+          },
+        });
+      }
+      return new Response(isRange ? payload.slice(0, 2) : payload, {
+        status: isRange ? 206 : 200,
+        headers: {
+          "x-fla-cdn-cache": "HIT",
+          "x-fla-vcpu-ms": "12",
+          "server-timing": timing,
+          ...(isRange ? { "content-range": "bytes 0-1/4", etag: "e1" } : {}),
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const src = browserOpsSource(
+      "http://localhost",
+      { user: "alice", role: "admin" },
+      { onApiCall: (call) => calls.push(call) },
+    );
+
+    await src.fetchFile("processed/ops/fos_usage/miss-no-vcpu.parquet");
+    await src.fetchFile("processed/ops/fos_usage/hit-no-vcpu.parquet");
+    await src.fetchFile("processed/ops/fos_usage/hit-with-vcpu.parquet");
+    await src.fetchRange!(
+      { key: "processed/ops/fos_usage/range-miss-no-vcpu.parquet", start: "", end: "", size: 4, rows: 1, etag: "e1" },
+      0,
+      2,
+    );
+    await src.fetchRange!(
+      { key: "processed/ops/fos_usage/range-hit-no-vcpu.parquet", start: "", end: "", size: 4, rows: 1, etag: "e1" },
+      0,
+      2,
+    );
+    await src.fetchRange!(
+      { key: "processed/ops/fos_usage/range-hit-with-vcpu.parquet", start: "", end: "", size: 4, rows: 1, etag: "e1" },
+      0,
+      2,
+    );
+    await src.fetchJson("/api/ops-manifest");
+
+    const expectedTiming = [
+      { name: "app", dur: 3.5 },
+      { name: "cdn-cache", desc: "HIT" },
+    ];
+    expect(calls).toMatchObject([
+      { source: "FOS S3", via: "cdn", server_timing: expectedTiming },
+      { source: "CDN Cache", via: "cdn", server_timing: expectedTiming },
+      { via: "compute", vcpu_ms: 12, server_timing: expectedTiming },
+      { source: "FOS S3", via: "cdn", server_timing: expectedTiming },
+      { source: "CDN Cache", via: "cdn", server_timing: expectedTiming },
+      { via: "compute", vcpu_ms: 12, server_timing: expectedTiming },
+      { source: "Compute API", via: "compute", vcpu_ms: 9, server_timing: expectedTiming },
+    ]);
+  });
+});

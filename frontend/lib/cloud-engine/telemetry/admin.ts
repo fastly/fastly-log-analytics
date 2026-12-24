@@ -97,6 +97,7 @@ export async function adminRequest<T>(
         const pathOnly = path.split("?")[0] ?? path;
         debugState.addApiCall({
           source: "Compute API",
+          via: "compute",
           method,
           path,
           endpoint: `${method} ${pathOnly}`,

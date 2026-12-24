@@ -3460,4 +3460,74 @@ describe("transient HTTP retries in fetchRange and fetchFile", () => {
     expect(fileAttempts).toBe(2);
     expect(cancelSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("stamps via on file, range, and manifest calls including Compute fallback hits", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const isRange = new Headers(init?.headers).get("range") !== null;
+      if (url.includes("/api/files")) {
+        return Response.json({ files: [], complete: true });
+      }
+      if (url.includes("miss-no-vcpu")) {
+        return new Response(isRange ? payload.slice(0, 2) : payload, {
+          status: isRange ? 206 : 200,
+          headers: {
+            "x-fla-cdn-cache": "MISS",
+            ...(isRange ? { "content-range": "bytes 0-1/4", etag: '"e1"' } : {}),
+          },
+        });
+      }
+      if (url.includes("hit-no-vcpu")) {
+        return new Response(isRange ? payload.slice(0, 2) : payload, {
+          status: isRange ? 206 : 200,
+          headers: {
+            "x-fla-cdn-cache": "HIT",
+            ...(isRange ? { "content-range": "bytes 0-1/4", etag: '"e1"' } : {}),
+          },
+        });
+      }
+      return new Response(isRange ? payload.slice(0, 2) : payload, {
+        status: isRange ? 206 : 200,
+        headers: {
+          "x-fla-cdn-cache": "HIT",
+          "x-fla-vcpu-ms": "12",
+          ...(isRange ? { "content-range": "bytes 0-1/4", etag: '"e1"' } : {}),
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const source = browserSource("", { onApiCall: (call) => calls.push(call) });
+    await source.fetchFile("miss-no-vcpu.parquet");
+    await source.fetchFile("hit-no-vcpu.parquet");
+    await source.fetchFile("hit-with-vcpu.parquet");
+    await source.fetchRange(
+      { key: "range-miss-no-vcpu.parquet", start: "", end: "", size: 4, rows: 1, etag: '"e1"' },
+      0,
+      2,
+    );
+    await source.fetchRange(
+      { key: "range-hit-no-vcpu.parquet", start: "", end: "", size: 4, rows: 1, etag: '"e1"' },
+      0,
+      2,
+    );
+    await source.fetchRange(
+      { key: "range-hit-with-vcpu.parquet", start: "", end: "", size: 4, rows: 1, etag: '"e1"' },
+      0,
+      2,
+    );
+    await source.fetchJson("/api/files?from=2026-11-01&to=2026-11-02");
+
+    expect(calls).toMatchObject([
+      { source: "FOS S3", via: "cdn" },
+      { source: "CDN Cache", via: "cdn" },
+      { via: "compute", vcpu_ms: 12 },
+      { source: "FOS S3", via: "cdn" },
+      { source: "CDN Cache", via: "cdn" },
+      { via: "compute", vcpu_ms: 12 },
+      { source: "Compute API", via: "compute" },
+    ]);
+  });
 });
