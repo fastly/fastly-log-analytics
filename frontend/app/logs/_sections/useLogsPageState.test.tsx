@@ -108,7 +108,7 @@ describe('useLogsPageState cron deduplication and invalidation', () => {
 
     const cronRunCalls = mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')
     expect(cronRunCalls).toHaveLength(1)
-    expect(cronRunCalls[0][1]?.params?.query).toMatchObject({ page: 1, per_page: 200 })
+    expect(cronRunCalls[0][1]?.params?.query).toMatchObject({ page: 1, per_page: 50 })
     expect(result.current.recentCrons?.entries).toHaveLength(3)
     expect(result.current.displayedJobs.some((j) => j.id === 12 && j.status === 'running')).toBe(true)
 

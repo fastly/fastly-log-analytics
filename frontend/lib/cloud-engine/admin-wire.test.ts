@@ -167,7 +167,34 @@ describe("Cloud administrative wire parity", () => {
     expect(runs.entries.every((row: { id: unknown }) => typeof row.id === "number")).toBe(true);
     expect(queryOpsLogs).toHaveBeenCalledWith("cron_runs", {
       from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z",
-    }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    }, expect.objectContaining({
+      signal: expect.any(AbortSignal),
+      columns: [
+        "timestamp",
+        "event_id",
+        "service_id",
+        "cron_kind",
+        "run_id",
+        "trigger",
+        "outcome",
+        "started_at",
+        "duration_ms",
+        "vcpu_ms",
+        "listed_files",
+        "converted_files",
+        "deleted_files",
+        "rows_written",
+        "bad_lines",
+        "parquet_files_written",
+        "backend_requests_used",
+        "kv_ops",
+        "more_pending",
+        "details_json",
+        "error",
+      ],
+    }));
+    const [, , options] = vi.mocked(queryOpsLogs).mock.calls[0];
+    expect(options?.sort).not.toBe(false);
   });
 
   it("uses native schedules without inventing runs for disabled or unseen tasks", async () => {
@@ -316,6 +343,57 @@ describe("Cloud administrative wire parity", () => {
     const [, range] = vi.mocked(queryOpsLogs).mock.calls[0];
     expect(Date.parse(range.to) - Date.parse(range.from)).toBe(3600_000);
     expect(body.history_from).toBe(range.from);
+  });
+
+  it("starts per_page=50 cron-runs reads with a 1h lookback and widens to 24h only when fewer than 50 rows exist", async () => {
+    const now = Date.now();
+    vi.mocked(adminRequest).mockResolvedValue({
+      configured: true, service_id: "fixture-service",
+      schedules: [],
+      runs: [],
+    });
+    const makeRows = (count: number, offsetMs: number, prefix: string) =>
+      Array.from({ length: count }, (_, idx) => ({
+        timestamp: now - offsetMs - idx * 1000,
+        event_id: `${prefix}-${idx}`,
+        run_id: `${prefix}-r-${idx}`,
+        cron_kind: "request_ingest",
+        service_id: "fixture-service",
+        started_at: now - offsetMs - idx * 1000,
+        duration_ms: 50,
+        outcome: "done",
+      }));
+
+    vi.mocked(queryOpsLogs).mockResolvedValueOnce({
+      kind: "cron_runs", from: "", to: "",
+      rows: makeRows(50, 20_000, "full"),
+      oldestLiveMs: null, status: null,
+      stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+    });
+    const full = await (await cloudAdminWire(request("/api/cron-runs?page=1&per_page=50")))!.json();
+    expect(full.entries).toHaveLength(50);
+    expect(queryOpsLogs).toHaveBeenCalledTimes(1);
+    const [, firstRange] = vi.mocked(queryOpsLogs).mock.calls[0];
+    expect(Date.parse(firstRange.to) - Date.parse(firstRange.from)).toBe(3600_000);
+
+    resetCronWireCache();
+    vi.mocked(queryOpsLogs).mockClear();
+    vi.mocked(queryOpsLogs).mockImplementation(async (_kind, range) => {
+      const span = Date.parse(range.to) - Date.parse(range.from);
+      const rows = span <= 3600_000
+        ? makeRows(49, 20_000, "short")
+        : [...makeRows(49, 20_000, "short"), ...makeRows(2, 7200_000, "older")];
+      return {
+        kind: "cron_runs", from: range.from, to: range.to, rows,
+        oldestLiveMs: null, status: null,
+        stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+      };
+    });
+    const widened = await (await cloudAdminWire(request("/api/cron-runs?page=1&per_page=50")))!.json();
+    expect(widened.entries).toHaveLength(50);
+    expect(queryOpsLogs).toHaveBeenCalledTimes(2);
+    const spans = vi.mocked(queryOpsLogs).mock.calls.map(([, r]) => Date.parse(r.to) - Date.parse(r.from));
+    expect(spans).toEqual([3600_000, 86400_000]);
   });
 
   it("defaults per_page=200 cron-runs reads to a 24h lookback without widening to 7d", async () => {

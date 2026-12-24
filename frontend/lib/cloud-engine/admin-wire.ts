@@ -82,6 +82,29 @@ function paginate(rows: Row[], params: URLSearchParams) {
 type OpsRead = Awaited<ReturnType<typeof queryOpsLogs>>;
 
 const CRON_WIRE_TTL_MS = 15_000;
+const CRON_RUN_LOGS_COLUMNS = [
+  "timestamp",
+  "event_id",
+  "service_id",
+  "cron_kind",
+  "run_id",
+  "trigger",
+  "outcome",
+  "started_at",
+  "duration_ms",
+  "vcpu_ms",
+  "listed_files",
+  "converted_files",
+  "deleted_files",
+  "rows_written",
+  "bad_lines",
+  "parquet_files_written",
+  "backend_requests_used",
+  "kv_ops",
+  "more_pending",
+  "details_json",
+  "error",
+] as const;
 
 interface InFlightCronNative {
   read: Promise<Row>;
@@ -255,7 +278,7 @@ async function cronHistory(
       scopeKey,
       fromMs,
       toMs,
-      read: queryOpsLogs("cron_runs", range, { signal: controller.signal })
+      read: queryOpsLogs("cron_runs", range, { signal: controller.signal, columns: CRON_RUN_LOGS_COLUMNS })
         .then((res) => {
           if (
             entryOpsEpoch === currentOpsCacheEpoch() &&

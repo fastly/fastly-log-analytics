@@ -118,7 +118,7 @@ export function useLogsPageState(initialTab?: string) {
 
   const { data: status } = useSyncStatus()
   const shareCronLogsAsRecent = activeTab === 'cron' && taskFilter === 'all' && statusFilter === 'all'
-  const cronPerPage = cronExpanded ? 500 : 200
+  const cronPerPage = cronExpanded ? 500 : 50
   const baseCronLogsKey = queryKeys.admin.cronLogs(activeServiceId, taskFilter, statusFilter)
   const cronLogsQueryKey = cronExpanded ? [...baseCronLogsKey, cronPerPage] : baseCronLogsKey
 
