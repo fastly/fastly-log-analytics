@@ -40,6 +40,10 @@ pub(super) const SUB_BUNDLE_MIN: usize = 32;
 /// re-encoding a large accumulator per 1–2 files.
 pub(super) const TREE_FOLD_SWITCH_PARTIAL_BYTES: u64 = 512 * 1024;
 pub(super) const SUB_CHUNK: usize = 16;
+/// Closed request days at or above this many hour bundles fold as a balanced tree of nodes,
+/// each over up to `DAY_SUB_CHUNK` hour bundles or nodes (a day has at most 24 hour bundles).
+pub(super) const DAY_SUB_BUNDLE_MIN: usize = 8;
+pub(super) const DAY_SUB_CHUNK: usize = 4;
 /// An hour is closed once ingest has listed raw objects this long past its end plus the log
 /// period, so its windows are all written (late ones are caught by the revisit).
 pub const CLOSE_SLACK_S: i64 = 600;
@@ -472,6 +476,20 @@ impl Unit {
         match self {
             Unit::Hour => "hour",
             Unit::Day => "day",
+        }
+    }
+
+    pub(super) fn sub_bundle_min(self) -> usize {
+        match self {
+            Unit::Hour => SUB_BUNDLE_MIN,
+            Unit::Day => DAY_SUB_BUNDLE_MIN,
+        }
+    }
+
+    pub(super) fn sub_chunk(self) -> usize {
+        match self {
+            Unit::Hour => SUB_CHUNK,
+            Unit::Day => DAY_SUB_CHUNK,
         }
     }
 }
