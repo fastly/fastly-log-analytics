@@ -70,6 +70,7 @@ export type LogsResult = {
   rows: LogRow[];
   oldestLiveMs: number | null;
   liveTruncated?: boolean;
+  liveTruncationReasons?: string[];
   status: LiveStatus | null;
   stats: LogsStats;
 };

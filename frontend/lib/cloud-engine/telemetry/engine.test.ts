@@ -211,6 +211,73 @@ describe("readLogs", () => {
     };
     const result = await readLogs(src, "fos_usage", range);
     expect(result.liveTruncated).toBe(true);
+    expect(result.liveTruncationReasons).toBeUndefined();
+  });
+
+  it("preserves cursor_unavailable in liveTruncationReasons while keeping liveTruncated true", async () => {
+    const { src } = source({
+      manifest: [{ files: [], next_cursor: null }],
+      files: {},
+    });
+    const manifest = src.fetchJson.bind(src);
+    src.fetchJson = async <T,>(url: string): Promise<T> => {
+      if (!url.startsWith("/api/logs/")) return (await manifest(url)) as T;
+      return {
+        rows: [row(9, "e9")],
+        next_cursor: null,
+        truncated: true,
+        truncation_reason: "cursor_unavailable",
+      } as T;
+    };
+    const result = await readLogs(src, "fos_usage", range);
+    expect(result.liveTruncated).toBe(true);
+    expect(result.liveTruncationReasons).toEqual(["cursor_unavailable"]);
+    expect(result.rows.map((r) => r.event_id)).toEqual(["e9"]);
+  });
+
+  it("accumulates unique non-empty truncation reasons across live pages", async () => {
+    const { src } = source({
+      manifest: [{ files: [], next_cursor: null }],
+      files: {},
+    });
+    const manifest = src.fetchJson.bind(src);
+    src.fetchJson = async <T,>(url: string): Promise<T> => {
+      if (!url.startsWith("/api/logs/")) return (await manifest(url)) as T;
+      const cursor = new URL(url, "http://x").searchParams.get("cursor");
+      if (cursor === "cache-v1") {
+        return {
+          rows: [row(9, "e9")],
+          next_cursor: "cache-v1:01",
+          truncated: true,
+          truncation_reason: "cursor_unavailable",
+        } as T;
+      }
+      if (cursor === "cache-v1:01") {
+        return {
+          rows: [row(8, "e8")],
+          next_cursor: "cache-v1:02",
+          truncated: true,
+          truncation_reason: "cursor_unavailable",
+        } as T;
+      }
+      if (cursor === "cache-v1:02") {
+        return {
+          rows: [row(7, "e7")],
+          next_cursor: "cache-v1:03",
+          truncated: false,
+          truncation_reason: "",
+        } as T;
+      }
+      return {
+        rows: [row(6, "e6")],
+        next_cursor: null,
+        truncated: true,
+        truncation_reason: "bytes_limit",
+      } as T;
+    };
+    const result = await readLogs(src, "fos_usage", range);
+    expect(result.liveTruncated).toBe(true);
+    expect(result.liveTruncationReasons).toEqual(["cursor_unavailable", "bytes_limit"]);
   });
 
   it("pages cache kinds through cache-v1 to avoid CACHE_OP_BUDGET truncation", async () => {
