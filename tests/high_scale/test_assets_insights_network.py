@@ -179,7 +179,7 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
     )
     hs_service.assets_aggregates(svc_real, req_filtered, "2026-11-25T10:05:00Z", "2026-11-25T11:05:00Z")
     filtered_dims_sql = next(sql for sql, _, _ in real_client.calls if "assets:summary_dims" in sql)
-    grouped_raw_sql = filtered_dims_sql.split("FROM request_facts PREWHERE ", 1)[1].split("GROUP BY ", 1)[0]
+    grouped_raw_sql = filtered_dims_sql.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" GROUP BY ", 1)[0]
     prewhere_part, where_part = grouped_raw_sql.rsplit(" WHERE ", 1)
     assert "url != ''" in prewhere_part
     assert "country" in where_part
