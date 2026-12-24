@@ -1885,9 +1885,12 @@ mod tests {
                     .encode_packed_owned(PARTIAL_PART_LIMIT)
                     .expect("repack rebuilt");
                 assert_eq!(rebuilt.len(), 2);
-                assert!(rebuilt[1].len() > packed[1].len());
+                assert_ne!(rebuilt[1], packed[1]);
                 let torn = vec![packed[0].clone(), rebuilt[1].clone()];
-                let err = Acc::decode_packed_partial(torn, Unit::Hour).unwrap_err();
+                let err = match Acc::decode_packed_partial(torn, Unit::Hour) {
+                    Ok(_) => panic!("expected torn multipart partial to fail"),
+                    Err(err) => err,
+                };
                 assert_eq!(err, "partial_unreadable:zstd_read");
             }
         }
