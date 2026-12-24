@@ -17,7 +17,14 @@ from backend.high_scale.insights.batches import (
     _build_latency_dim,
     _build_origin_perf,
 )
-from backend.high_scale.insights.sql_queries import DETECTIONS, _base_sql
+from backend.high_scale.insights.sql_queries import (
+    _CRAWLER_UA_NEEDLES,
+    _PROBE_PREWHERE,
+    COLUMNS,
+    DETECTIONS,
+    _base_sql,
+    crawler_disparity_site_total_sql,
+)
 from backend.high_scale.network import (
     _network_json_cache,
     _network_memo,
@@ -289,3 +296,79 @@ def test_network_prewhere_filtered_pop_sampling_and_bundle_concurrency(monkeypat
     scatter_sql = next(s for s, _, _ in client.calls if "AS ttfb_ms" in s)
     assert "custom_fields['tcp_rtt'] != '0'" in scatter_sql
     assert "custom_fields['ttfb'] != '0'" in scatter_sql
+
+
+def test_r26_crawler_request_size_and_low_and_slow_sql_optimizations() -> None:
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=24)
+    b_start = w_start - timedelta(hours=168)
+
+    crawler_sql = _base_sql(
+        DETECTIONS["crawler_disparity"],
+        "crawler_disparity",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    crawler_base = crawler_sql.split("base AS (", 1)[1].split("FROM request_facts", 1)[0]
+    crawler_prewhere = crawler_sql.split("PREWHERE ", 1)[1].split(", pre AS (", 1)[0]
+    crawler_pre = crawler_sql.split("pre AS (", 1)[1].split("tagged AS (", 1)[0]
+    crawler_tagged = crawler_sql.split("tagged AS (", 1)[1].split("classified AS (", 1)[0]
+
+    assert crawler_base.count(f"multiSearchAnyCaseInsensitive(custom_fields['ua'], {_CRAWLER_UA_NEEDLES})") == 1
+    assert "AS is_bot_ua" in crawler_base
+    assert (
+        "if(is_bot_ua AND custom_fields['resp_bytes'] != '', "
+        "coalesce(toInt64OrNull(custom_fields['resp_bytes']), toInt64(0)), toInt64(0)) AS bot_resp_bytes"
+        in crawler_base
+    )
+    assert crawler_pre.count("multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])") == 1
+    assert crawler_pre.count("multiSearchAnyCaseInsensitive(") == 1
+    assert "positionCaseInsensitive(" not in crawler_pre
+    assert "positionCaseInsensitive(custom_fields['ua'], '-user')" not in crawler_prewhere
+    assert "positionCaseInsensitive(custom_fields['ua'], '-externalfetcher')" not in crawler_prewhere
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher'])" in crawler_prewhere
+    assert "if(is_bot_ua, lower(ua), '') AS ua_lower" in crawler_tagged
+    assert "extract(ua_lower," in crawler_tagged
+    assert "position(ua_lower, 'http') > 0" in crawler_tagged
+    assert "extract(lower(ua)," not in crawler_tagged
+    assert "toInt64OrZero(custom_fields['resp_bytes'])" in crawler_disparity_site_total_sql()
+
+    assert COLUMNS["req_header_bytes"] == "toInt64OrZero(custom_fields['req_header_bytes'])"
+    req_sql = _base_sql(
+        DETECTIONS["request_size_anomaly"],
+        "request_size_anomaly",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    req_prewhere = req_sql.split("PREWHERE ", 1)[1].split(" WHERE (req_header_bytes > 0)", 1)[0]
+    det_pre = f"AND ({DETECTIONS['request_size_anomaly'].prewhere})"
+    assert det_pre in req_prewhere and "AND client_ip IN (" in req_prewhere
+    assert req_prewhere.index(det_pre) < req_prewhere.index("AND client_ip IN (")
+    assert "toInt64OrZero(custom_fields['req_header_bytes'])" in req_sql
+    assert "toInt64OrNull(custom_fields['req_header_bytes'])" not in req_sql
+
+    ls_sql = _base_sql(
+        DETECTIONS["low_and_slow"],
+        "low_and_slow",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    ls_prewhere = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert ls_prewhere == _PROBE_PREWHERE
+    assert "toUnixTimestamp(event_timestamp) AS sec" in ls_sql
+    assert "toInt64(toUnixTimestamp(event_timestamp))" not in ls_sql
+    assert "toInt64(max(sec) - min(sec)) AS span_s" in ls_sql
+    assert "nullIf(toInt64(max(sec) - min(sec)), 0)" in ls_sql
+    assert (
+        "HAVING hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND count() * 1.0 / nullIf(span_s, 0) < 0.2"
+        in ls_sql
+    )
