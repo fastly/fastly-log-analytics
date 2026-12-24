@@ -20,6 +20,9 @@ import {
   _coalesced_crawler_disparity_aggregates,
   _coalesced_impossible_distance_aggregates,
   _coalesced_cadence_aggregates,
+  _coalesced_vary_fragmentation_aggregates,
+  _coalesced_ddos_events_aggregates,
+  _coalesced_fastly_error_aggregates,
   handleInsights,
   handleInsightAvailability,
   handleCacheCollapseDetail,
@@ -95,6 +98,7 @@ export const INSIGHT_SCAN_COLUMNS = [
   "ttl", "hits", "age", "oretries", "resp_header_content_encoding", "req_header_bytes", "req_bytes",
   "oconnect_ms", "ploss", "rtt_var", "retrans", "ttfb",
   "conn_requests", "edge_sid", "delivery_rate", "c_type", "c_speed", "tcp_rtt", "lat", "lon", "is_shield",
+  "resp_vary", "ddos_detected", "fastly_error",
   "_fla_source_fields_v1",
 ] as const;
 
@@ -184,6 +188,21 @@ const INSIGHT_SCANS = {
     columns: ["ja4", "ja3", "ip", "ua"],
     ids: ["repeated_patterns_fp"],
   },
+  varyFragmentation: {
+    build: (t: string, s: string) => _coalesced_vary_fragmentation_aggregates(t, s),
+    columns: ["url", "resp_vary", "cache"],
+    ids: ["vary_fragmentation"],
+  },
+  ddosDetectionEvents: {
+    build: (t: string, s: string) => _coalesced_ddos_events_aggregates(t, s),
+    columns: ["ddos_detected"],
+    ids: ["ddos_detection_events"],
+  },
+  fastlyErrorSpike: {
+    build: (t: string, s: string) => _coalesced_fastly_error_aggregates(t, s),
+    columns: ["fastly_error"],
+    ids: ["fastly_error_spike"],
+  },
 } as const;
 
 /** Per-detector column sets so follow-ups project only the columns their detectors read. */
@@ -239,6 +258,9 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
   impossible_distance: ["ja4", "ja3", "ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", "is_shield", "edge"],
   repeated_patterns: ["ip", "ua"],
   repeated_patterns_fp: ["ja4", "ja3", "ip", "ua"],
+  vary_fragmentation: ["url", "resp_vary", "cache"],
+  ddos_detection_events: ["ddos_detected"],
+  fastly_error_spike: ["fastly_error"],
 };
 
 function isRawFingerprintBaselineDetector(id: string): boolean {
@@ -602,6 +624,7 @@ export async function queryCloudInsights(
   const [
     urlRows, ipRows, fpRows, wafRows, ostRows, oipRows, shieldRows, cityRows, dimensionRows, asnRows, geoRows, scalarRows,
     asnMetroRows, staleBrowserRows, crawlerDisparityRows, impossibleDistanceRows, repeatedPatternsRows, repeatedPatternsFpRows,
+    varyFragmentationRows, ddosDetectionEventsRows, fastlyErrorRows,
     alternativeFpRows,
   ] = await Promise.all([
     scan(INSIGHT_SCANS.url),
@@ -626,6 +649,9 @@ export async function queryCloudInsights(
     needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, selectedInputs.repeated_patterns_fp ?? fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
       : Promise.resolve([]),
+    scan(INSIGHT_SCANS.varyFragmentation, false),
+    scan(INSIGHT_SCANS.ddosDetectionEvents, false),
+    scan(INSIGHT_SCANS.fastlyErrorSpike, false),
     INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] && selectedInputs[id] !== fpCol && needsRun([id]))
       ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, "ja3", colArg))})`, [], options.signal)
       : Promise.resolve([]),
@@ -668,6 +694,9 @@ export async function queryCloudInsights(
     impossibleDistanceRows,
     repeatedPatternsRows,
     repeatedPatternsFpRows,
+    varyFragmentationRows,
+    ddosDetectionEventsRows,
+    fastlyErrorRows,
     windowTotalRequests: Number(totals[0]?.[sampled && !windowSamplingUnknown ? "requests" : "observed_requests"] ?? 0),
     baselineTotalRequests: summarized?.baselineRequests ?? Number(totals[0]?.[sampled && !baselineSamplingUnknown ? "baseline_requests" : "baseline_observed_requests"] ?? 0),
     ...(sampled ? { sampling: { weighted: true, min_sample_prob: Math.min(windowMin, baselineSamplingUnknown ? 1 : baselineMin) } } : {}),

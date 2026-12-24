@@ -47,11 +47,39 @@ def test_registry_invariants_and_parity() -> None:
         == {entry["id"] for entry in LOG_FIELD_CATALOG if entry.get("default_off")}
         == DEFAULT_OFF_FIELD_IDS
     )
-    assert default_off_codes == {"trace_id", "span_id", "sample_prob", "tls_cipher"}
+    assert default_off_codes == {
+        "trace_id",
+        "span_id",
+        "sample_prob",
+        "tls_cipher",
+        "content_type",
+        "fastly_error",
+        "resp_vary",
+        "cc_flags",
+        "ddos_detected",
+        "req_is_range",
+        "vcl_generation",
+    }
     assert fr.get("tls_cipher").group == "H"
     assert fr.get("tls_cipher").individually_toggleable is True
     assert fr.get("tls_cipher").default_off is True
     assert "cookie_session" not in BY_CODE
+
+    for fid in ("waf", "waf_resp", "waf_ms"):
+        vcl = fr.get(fid).vcl or ""
+        assert 'waf.inspection.verdict !~ "(?i)^(none)?$"' in vcl
+    for fid in (
+        "content_type",
+        "fastly_error",
+        "resp_vary",
+        "cc_flags",
+        "ddos_detected",
+        "req_is_range",
+        "vcl_generation",
+    ):
+        entry = fr.get(fid)
+        assert entry.default_off is True
+        assert entry.individually_toggleable is True
 
     seen: set[str] = set()
     for group, fields in BY_GROUP.items():

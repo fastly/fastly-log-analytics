@@ -77,6 +77,7 @@ export const CLOUD_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "connection_abuse", "crawler_disparity", "impossible_distance",
   "low_and_slow", "orphaned_deep_crawl", "repeated_patterns",
   "repeated_patterns_fp", "residential_fingerprint_dispersion", "session_harvesting",
+  "vary_fragmentation", "ddos_detection_events", "fastly_error_spike",
 ]);
 
 export const SELECTABLE_FINGERPRINT_INPUT_DETECTORS: ReadonlySet<string> = new Set([
@@ -105,6 +106,8 @@ export const CURRENT_WINDOW_INSIGHT_DETECTORS: ReadonlySet<string> = new Set([
   "impossible_distance",
   "repeated_patterns",
   "repeated_patterns_fp",
+  "vary_fragmentation",
+  "ddos_detection_events",
 ]);
 
 export function _coalesced_city_aggregates(
@@ -405,6 +408,74 @@ export function filterWafAttackSignals(rawTags: string): string[] {
     .split(",")
     .map((tag) => tag.trim())
     .filter((tag) => !isExcludedWafSignal(tag));
+}
+
+export function _coalesced_vary_fragmentation_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+): string {
+  const tbl = requireSafeIdent(tableName, "tableName");
+  const wEsc = escapeSqlLiteral(windowStartIso);
+  return `
+    SELECT
+      "url",
+      "resp_vary",
+      COUNT(*) AS total,
+      COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("cache", ["hit"])}) AS hits,
+      COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("cache", ["hit", "miss"])}) AS cacheable
+    FROM ${tbl}
+    WHERE timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)
+      AND "resp_vary" IS NOT NULL AND "resp_vary" != ''
+      AND (
+        "resp_vary" = '*'
+        OR LOWER("resp_vary") LIKE '%cookie%'
+        OR LOWER("resp_vary") LIKE '%user-agent%'
+      )
+    GROUP BY "url", "resp_vary"
+    HAVING COUNT(*) >= 20
+    ORDER BY total DESC
+    LIMIT 15
+  `;
+}
+
+export function _coalesced_ddos_events_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+): string {
+  const tbl = requireSafeIdent(tableName, "tableName");
+  const wEsc = escapeSqlLiteral(windowStartIso);
+  return `
+    SELECT
+      strftime(epoch_ms(CAST(FLOOR(epoch_ms(timestamp) / 300000) * 300000 AS BIGINT)), '%Y-%m-%dT%H:%M:%SZ') AS bucket,
+      COUNT(*) FILTER (WHERE "ddos_detected" = TRUE) AS ddos_reqs,
+      COUNT(*) AS total
+    FROM ${tbl}
+    WHERE timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)
+    GROUP BY bucket
+    HAVING COUNT(*) FILTER (WHERE "ddos_detected" = TRUE) >= 1
+    ORDER BY ddos_reqs DESC
+    LIMIT 15
+  `;
+}
+
+export function _coalesced_fastly_error_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+): string {
+  const tbl = requireSafeIdent(tableName, "tableName");
+  const wEsc = escapeSqlLiteral(windowStartIso);
+  return `
+    SELECT
+      "fastly_error",
+      COUNT(*) FILTER (WHERE timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS w_cnt,
+      COUNT(*) FILTER (WHERE timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS b_cnt
+    FROM ${tbl}
+    WHERE "fastly_error" IS NOT NULL AND "fastly_error" != ''
+    GROUP BY "fastly_error"
+    HAVING COUNT(*) FILTER (WHERE timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) >= 5
+    ORDER BY w_cnt DESC
+    LIMIT 15
+  `;
 }
 
 export function _coalesced_origin_status_aggregates(
@@ -1252,6 +1323,9 @@ export interface CloudInsightsContext {
   impossibleDistanceRows?: Record<string, unknown>[];
   repeatedPatternsRows?: Record<string, unknown>[];
   repeatedPatternsFpRows?: Record<string, unknown>[];
+  varyFragmentationRows?: Record<string, unknown>[];
+  ddosDetectionEventsRows?: Record<string, unknown>[];
+  fastlyErrorRows?: Record<string, unknown>[];
   windowTotalRequests?: number;
   baselineTotalRequests?: number;
   sampling?: InsightsEnvelope["sampling"];
@@ -1870,6 +1944,37 @@ export async function handleInsights(
         }
         break;
       }
+      case "vary_fragmentation":
+        for (const r of scan(ctx.varyFragmentationRows)) {
+          const url = String(r.url ?? "(unknown)");
+          const vary = String(r.resp_vary ?? "");
+          const total = n(r, "total"), hits = n(r, "hits"), cacheable = n(r, "cacheable");
+          if (total < 20) continue;
+          const hitPct = cacheable > 0 ? Math.round((hits * 1000) / cacheable) / 10 : 0;
+          const sev = vary.trim() === "*" || (cacheable > 0 && hitPct < 20) ? "critical" : "warning";
+          add(url, hitPct, null, "% HIT", { vary, requests: total, hits, cacheable, filters: { url, resp_vary: vary } }, sev);
+        }
+        break;
+      case "ddos_detection_events":
+        for (const r of scan(ctx.ddosDetectionEventsRows)) {
+          const bucket = String(r.bucket ?? "(unknown)");
+          const ddosReqs = n(r, "ddos_reqs"), total = n(r, "total");
+          if (ddosReqs < 1) continue;
+          const ddosPct = total > 0 ? Math.round((ddosReqs * 1000) / total) / 10 : 0;
+          const sev = ddosPct >= 10 || ddosReqs >= 100 ? "critical" : "warning";
+          add(bucket, ddosReqs, null, "reqs", { requests: total, ddos_pct: ddosPct, filters: { ddos_detected: "true" } }, sev);
+        }
+        break;
+      case "fastly_error_spike":
+        for (const r of scan(ctx.fastlyErrorRows)) {
+          const code = String(r.fastly_error ?? "");
+          const wCnt = n(r, "w_cnt"), bCnt = n(r, "b_cnt");
+          const bScaled = scaled(bCnt);
+          if (!code || wCnt < 5 || (bCnt > 0 && wCnt <= bScaled * 2)) continue;
+          const sev = wCnt >= 50 || (bCnt === 0 && wCnt >= 20) ? "critical" : "warning";
+          add(code, wCnt, bScaled, "errors", { baseline_errors: bCnt, filters: { fastly_error: code } }, sev);
+        }
+        break;
       case "waf_signal_spikes": {
         for (const r of scan(ctx.wafSignalRows)) {
           const signal = typeof r.signal === "string" ? r.signal.trim() : "";

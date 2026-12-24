@@ -13,7 +13,7 @@ use crate::ingest::{
 };
 use std::collections::{btree_map::Entry, BTreeMap};
 
-pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0a";
+pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0b";
 /// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE) and the raw length (u64 LE),
 /// then the first slice of the zstd-compressed [`PARTIAL_MAGIC`] body; the rest follows in
 /// [`part_key`] objects, each at most the CDN read limit.
@@ -331,7 +331,7 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 10;
+pub(super) const PARTIAL_VERSION: u32 = 11;
 
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {

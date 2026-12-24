@@ -340,6 +340,36 @@ _reg(
 )
 
 
+def ddos_detection_events_processor(row: tuple, definition: InsightDefinition, context: dict) -> dict:
+    bucket = str(row[0] or "(unknown)")
+    ddos_reqs = int(row[1] or 0)
+    total = int(row[2] or 0)
+    ddos_pct = round(ddos_reqs * 100.0 / total, 1) if total > 0 else 0.0
+    severity = "critical" if ddos_pct >= 10.0 or ddos_reqs >= 100 else "warning"
+    return _item(
+        bucket,
+        ddos_reqs,
+        None,
+        "reqs",
+        {
+            "requests": total,
+            "ddos_pct": ddos_pct,
+            "filters": {"ddos_detected": "true"},
+        },
+        severity,
+    )
+
+
+_reg(
+    id="ddos_detection_events",
+    category=InsightCategory.security,
+    title="DDoS Detection Events",
+    description="Time windows where Fastly DDoS detection flagged requests (fastly.ddos_detected)",
+    required_fields=["ddos_detected", "timestamp"],
+    row_processor=ddos_detection_events_processor,
+)
+
+
 def crawler_disparity_processor(row: tuple, definition: InsightDefinition, context: dict) -> dict:
     from backend.utils.bot_sources import resolve_bot_display_name
 

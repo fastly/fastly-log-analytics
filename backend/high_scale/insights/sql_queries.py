@@ -1032,6 +1032,48 @@ DETECTIONS: dict[str, Detection] = {
         ),
         row_filter="ja4 != '' AND p_type != 'hosting'",
     ),
+    "vary_fragmentation": Detection(
+        ("url", "resp_vary", "cache"),
+        _base_group_sql(
+            f"url, resp_vary, count() AS total, countIf({_HIT}) AS hits, countIf({_CACHEABLE}) AS cacheable",
+            "url, resp_vary",
+            having="total >= 20",
+            order_by="total DESC",
+            limit=insight_result_limit("vary_fragmentation"),
+        ),
+        row_filter=(
+            "resp_vary != '' AND (resp_vary = '*' "
+            "OR positionCaseInsensitive(resp_vary, 'cookie') > 0 "
+            "OR positionCaseInsensitive(resp_vary, 'user-agent') > 0)"
+        ),
+        window_only=True,
+    ),
+    "ddos_detection_events": Detection(
+        ("timestamp", "ddos_detected"),
+        """ SELECT formatDateTime(toStartOfFiveMinutes(timestamp), '%Y-%m-%dT%H:%i:%SZ') AS bucket,
+            countIf(ddos_detected IN ('1', 'true', 'True', 'TRUE')) AS ddos_reqs,
+            count() AS total
+            FROM base
+            GROUP BY bucket
+            HAVING ddos_reqs >= 1
+            ORDER BY ddos_reqs DESC
+            LIMIT 15 """,
+        window_only=True,
+    ),
+    "fastly_error_spike": Detection(
+        ("fastly_error",),
+        _base_group_sql(
+            "fastly_error, countIf(is_w) AS w_cnt, countIf(is_b) AS b_cnt",
+            "fastly_error",
+            having=(
+                "w_cnt >= 5 AND (b_cnt = 0 OR "
+                "w_cnt > b_cnt / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2)"
+            ),
+            order_by="w_cnt DESC",
+            limit=insight_result_limit("fastly_error_spike"),
+        ),
+        row_filter="fastly_error != ''",
+    ),
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
         f""" , pre AS (SELECT ua, referer, ip, resp_bytes, _sample_weight, is_w, is_b,

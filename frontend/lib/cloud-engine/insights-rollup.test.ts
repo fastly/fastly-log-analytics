@@ -751,6 +751,9 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       "stale_browser_version",
       "orphaned_deep_crawl",
       "residential_fingerprint_dispersion",
+      "vary_fragmentation",
+      "ddos_detection_events",
+      "fastly_error_spike",
     ]);
     expect([...schemaUnevaluatedSet]).toEqual(["shield_path_degradation", "botnet_grouping"]);
     expect(rolled.deferred_detectors).toEqual(ids.filter((id) =>
@@ -1571,6 +1574,9 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
         "stale_browser_version",
         "orphaned_deep_crawl",
         "residential_fingerprint_dispersion",
+        "vary_fragmentation",
+        "ddos_detection_events",
+        "fastly_error_spike",
       ]);
       expect((rolled as { unevaluated_detectors?: unknown }).unevaluated_detectors).toEqual([
         { id: "shield_path_degradation", reason: "summary_schema" },
@@ -1823,6 +1829,9 @@ describe("IP detectors from the window's ins_ip", () => {
     "payload_compression_regression", "session_harvesting", "timeout_split",
     ...(crawler ? ["crawler_disparity"] : []),
     "residential_fingerprint_dispersion",
+    "vary_fragmentation",
+    "ddos_detection_events",
+    "fastly_error_spike",
   ];
 
   it.each([19, 0])("evaluates them clean without the raw follow-up when no IP reaches 20 (%i 404s)", async (n404) => {
@@ -2838,6 +2847,9 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         "crawler_disparity",
         "orphaned_deep_crawl",
         "residential_fingerprint_dispersion",
+        "vary_fragmentation",
+        "ddos_detection_events",
+        "fastly_error_spike",
       ]);
       const cred = res.insights.find((c) => c.id === "credential_enumeration")!;
       expect(cred.placeholder).toBeFalsy();
@@ -3007,6 +3019,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     "metro_delivery_degradation", "connection_type_mix", "pop_latency_regression", "http3_fallback",
     "cache_hit_cliff", "payload_compression_regression", "session_harvesting", "timeout_split",
     "crawler_disparity", "orphaned_deep_crawl", "residential_fingerprint_dispersion",
+    "vary_fragmentation", "ddos_detection_events", "fastly_error_spike",
   ];
 
   it("defers botnet and preserves the shield schema fallback when source provenance is unavailable", async () => {

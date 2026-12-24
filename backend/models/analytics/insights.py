@@ -346,6 +346,22 @@ class HighScale5xxMeta(WireSafeModel):
     pass
 
 
+class VaryFragmentationMeta(_FiltersOnlyBaseMeta):
+    vary: str
+    requests: int
+    hits: int
+    cacheable: int
+
+
+class DdosDetectionEventsMeta(_FiltersOnlyBaseMeta):
+    requests: int
+    ddos_pct: float
+
+
+class FastlyErrorSpikeMeta(_FiltersOnlyBaseMeta):
+    baseline_errors: int
+
+
 class _WindowBaselineHoursMixin(BaseModel):
     window_size_hrs: float = Field(default=24.0, gt=0, le=168)
     baseline_hours: float = Field(default=168.0, gt=0, le=2160)
@@ -619,6 +635,18 @@ class HighScale5xxInsightCard(InsightCardBase[HighScale5xxMeta]):
     id: Literal["high_scale_5xx"]
 
 
+class VaryFragmentationInsightCard(InsightCardBase[VaryFragmentationMeta]):
+    id: Literal["vary_fragmentation"]
+
+
+class DdosDetectionEventsInsightCard(InsightCardBase[DdosDetectionEventsMeta]):
+    id: Literal["ddos_detection_events"]
+
+
+class FastlyErrorSpikeInsightCard(InsightCardBase[FastlyErrorSpikeMeta]):
+    id: Literal["fastly_error_spike"]
+
+
 InsightCard = Annotated[
     ErrorSpikesInsightCard
     | BotnetGroupingInsightCard
@@ -671,7 +699,10 @@ InsightCard = Annotated[
     | StaleBrowserVersionInsightCard
     | OrphanedDeepCrawlInsightCard
     | ResidentialFingerprintDispersionInsightCard
-    | HighScale5xxInsightCard,
+    | HighScale5xxInsightCard
+    | VaryFragmentationInsightCard
+    | DdosDetectionEventsInsightCard
+    | FastlyErrorSpikeInsightCard,
     Field(discriminator="id"),
 ]
 

@@ -911,6 +911,57 @@
         ],
         "initially_deferred": true
       }
+    },
+    {
+      "id": "vary_fragmentation",
+      "category": "edge",
+      "title": "Vary Cache Fragmentation",
+      "description": "URLs returning high-cardinality Vary headers (Cookie, User-Agent, or *) that fragment cache keys and reduce hit ratio",
+      "required_fields": [
+        "resp_vary",
+        "url",
+        "cache"
+      ],
+      "required_groups": [
+        "A",
+        "B"
+      ],
+      "result_limit": 15,
+      "cloud_rollup": {
+        "raw_only": true
+      }
+    },
+    {
+      "id": "ddos_detection_events",
+      "category": "security",
+      "title": "DDoS Detection Events",
+      "description": "Time windows where Fastly DDoS detection flagged requests (fastly.ddos_detected)",
+      "required_fields": [
+        "ddos_detected"
+      ],
+      "required_groups": [
+        "C"
+      ],
+      "result_limit": 15,
+      "cloud_rollup": {
+        "raw_only": true
+      }
+    },
+    {
+      "id": "fastly_error_spike",
+      "category": "origin",
+      "title": "Fastly Error Code Spikes",
+      "description": "Non-empty Fastly VCL error codes (fastly.error) spiking in the current window vs. baseline",
+      "required_fields": [
+        "fastly_error"
+      ],
+      "required_groups": [
+        "C"
+      ],
+      "result_limit": 15,
+      "cloud_rollup": {
+        "raw_only": true
+      }
     }
   ],
   "query_presets": [

@@ -515,6 +515,26 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
       "p_type",
       "timestamp"
     ]
+  },
+  "vary_fragmentation": {
+    "raw_only": true,
+    "required_fields": [
+      "resp_vary",
+      "url",
+      "cache"
+    ]
+  },
+  "ddos_detection_events": {
+    "raw_only": true,
+    "required_fields": [
+      "ddos_detected"
+    ]
+  },
+  "fastly_error_spike": {
+    "raw_only": true,
+    "required_fields": [
+      "fastly_error"
+    ]
   }
 };
 
@@ -595,7 +615,14 @@ export const GENERATED_CLOUD_WIRE_SLOTS: Record<string, number> = {
   "sample_prob": 73,
   "trace_id": 74,
   "span_id": 75,
-  "tls_cipher": 76
+  "tls_cipher": 76,
+  "content_type": 77,
+  "fastly_error": 78,
+  "resp_vary": 79,
+  "cc_flags": 80,
+  "ddos_detected": 81,
+  "req_is_range": 82,
+  "vcl_generation": 83
 };
 export const GENERATED_SOURCE_MARKER_COMPLETE_PROBABILITY_V2_BIT = 255;
 
@@ -642,7 +669,8 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "proto",
       "ua",
       "referer",
-      "resp_header_content_encoding"
+      "resp_header_content_encoding",
+      "req_is_range"
     ],
     "tint": {
       "bg": "bg-blue-50/60 dark:bg-blue-950/40",
@@ -654,7 +682,10 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
     "id": "cache",
     "label": "Cache",
     "cardIds": [
-      "digest"
+      "digest",
+      "content_type",
+      "resp_vary",
+      "cc_flags"
     ],
     "tint": {
       "bg": "bg-amber-50/60 dark:bg-amber-950/40",
@@ -707,7 +738,10 @@ export const GENERATED_UI_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "edge",
       "server_region",
       "tls",
-      "is_ipv6"
+      "is_ipv6",
+      "fastly_error",
+      "ddos_detected",
+      "vcl_generation"
     ],
     "tint": {
       "bg": "bg-violet-50/60 dark:bg-violet-950/40",
@@ -803,7 +837,8 @@ export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "proto",
       "ua",
       "referer",
-      "resp_header_content_encoding"
+      "resp_header_content_encoding",
+      "req_is_range"
     ],
     "tint": {
       "bg": "bg-blue-50/60 dark:bg-blue-950/40",
@@ -815,7 +850,10 @@ export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
     "id": "cache",
     "label": "Cache",
     "cardIds": [
-      "digest"
+      "digest",
+      "content_type",
+      "resp_vary",
+      "cc_flags"
     ],
     "tint": {
       "bg": "bg-amber-50/60 dark:bg-amber-950/40",
@@ -861,7 +899,10 @@ export const GENERATED_CLOUD_CARD_CATEGORIES: GeneratedCardCategory[] = [
       "edge",
       "server_region",
       "tls",
-      "is_ipv6"
+      "is_ipv6",
+      "fastly_error",
+      "ddos_detected",
+      "vcl_generation"
     ],
     "tint": {
       "bg": "bg-violet-50/60 dark:bg-violet-950/40",
@@ -917,7 +958,11 @@ export const GENERATED_CARD_LABELS: Record<string, string> = {
   "ua": "User-Agent",
   "referer": "Referer",
   "resp_header_content_encoding": "Response Content-Encoding",
+  "req_is_range": "Range Request",
   "digest": "Content Digest",
+  "content_type": "Content Type",
+  "resp_vary": "Response Vary",
+  "cc_flags": "Cache-Control Flags",
   "city": "City",
   "region": "Region",
   "country": "Country",
@@ -931,6 +976,9 @@ export const GENERATED_CARD_LABELS: Record<string, string> = {
   "server_region": "Server Region",
   "tls": "TLS Version",
   "is_ipv6": "IPv6",
+  "fastly_error": "Fastly Error Code",
+  "ddos_detected": "DDoS Detected",
+  "vcl_generation": "VCL Generation",
   "waf_sig_ind": "NGWAF Signals",
   "edge_score_reason_ind": "Score Reasons",
   "waf": "WAF Executed",
@@ -957,7 +1005,11 @@ export const GENERATED_CARD_FIELDS: string[] = [
   "ua",
   "referer",
   "resp_header_content_encoding",
+  "req_is_range",
   "digest",
+  "content_type",
+  "resp_vary",
+  "cc_flags",
   "city",
   "region",
   "country",
@@ -971,6 +1023,9 @@ export const GENERATED_CARD_FIELDS: string[] = [
   "server_region",
   "tls",
   "is_ipv6",
+  "fastly_error",
+  "ddos_detected",
+  "vcl_generation",
   "waf_sig_ind",
   "edge_score_reason_ind",
   "waf",
@@ -1021,8 +1076,10 @@ export const GENERATED_EXCLUDED_FILTER_PICKER_FIELD_IDS: string[] = [
 ];
 
 export const GENERATED_BOOLEAN_CARD_FIELDS: string[] = [
+  "req_is_range",
   "edge",
   "is_ipv6",
+  "ddos_detected",
   "waf"
 ];
 
@@ -1030,6 +1087,7 @@ export const GENERATED_NUMBER_CARD_FIELDS: string[] = [
   "asn",
   "status",
   "metro",
+  "vcl_generation",
   "waf_resp"
 ];
 
@@ -1108,7 +1166,14 @@ export const GENERATED_CATALOG_DUCKDB_TYPES: Record<string, GeneratedDuckDBColum
   "sample_prob": "DOUBLE",
   "trace_id": "VARCHAR",
   "span_id": "VARCHAR",
-  "tls_cipher": "VARCHAR"
+  "tls_cipher": "VARCHAR",
+  "content_type": "VARCHAR",
+  "fastly_error": "VARCHAR",
+  "resp_vary": "VARCHAR",
+  "cc_flags": "VARCHAR",
+  "ddos_detected": "BOOLEAN",
+  "req_is_range": "BOOLEAN",
+  "vcl_generation": "BIGINT"
 };
 
 export const GENERATED_CLOUD_REQUEST_DUCKDB_TYPES: Record<string, GeneratedDuckDBColumnType> = {
@@ -1165,6 +1230,12 @@ export const GENERATED_CLOUD_REQUEST_DUCKDB_TYPES: Record<string, GeneratedDuckD
   "ja4": "VARCHAR",
   "tls_ciphers_sha": "VARCHAR",
   "tls_cipher": "VARCHAR",
+  "fastly_error": "VARCHAR",
+  "resp_vary": "VARCHAR",
+  "cc_flags": "VARCHAR",
+  "ddos_detected": "BOOLEAN",
+  "req_is_range": "BOOLEAN",
+  "vcl_generation": "BIGINT",
   "backend": "VARCHAR",
   "digest": "VARCHAR",
   "edge": "BOOLEAN",
@@ -1297,7 +1368,11 @@ export const GENERATED_CLOUD_SUMMARY_FIELDS: string[] = [
   "ua",
   "referer",
   "resp_header_content_encoding",
+  "req_is_range",
   "digest",
+  "content_type",
+  "resp_vary",
+  "cc_flags",
   "city",
   "region",
   "country",
@@ -1311,6 +1386,9 @@ export const GENERATED_CLOUD_SUMMARY_FIELDS: string[] = [
   "server_region",
   "tls",
   "is_ipv6",
+  "fastly_error",
+  "ddos_detected",
+  "vcl_generation",
   "waf_sig_ind",
   "edge_score_reason_ind",
   "waf",
@@ -1629,7 +1707,11 @@ export const GENERATED_TOP_N_CARD_IDS: string[] = [
   "ua",
   "referer",
   "resp_header_content_encoding",
+  "req_is_range",
   "digest",
+  "content_type",
+  "resp_vary",
+  "cc_flags",
   "city",
   "region",
   "country",
@@ -1643,6 +1725,9 @@ export const GENERATED_TOP_N_CARD_IDS: string[] = [
   "server_region",
   "tls",
   "is_ipv6",
+  "fastly_error",
+  "ddos_detected",
+  "vcl_generation",
   "waf_sig_ind",
   "edge_score_reason_ind",
   "waf",
@@ -1663,7 +1748,14 @@ export const GENERATED_DEFAULT_OFF_FIELD_IDS: string[] = [
   "sample_prob",
   "trace_id",
   "span_id",
-  "tls_cipher"
+  "tls_cipher",
+  "content_type",
+  "fastly_error",
+  "resp_vary",
+  "cc_flags",
+  "ddos_detected",
+  "req_is_range",
+  "vcl_generation"
 ];
 
 export const GENERATED_NUMERIC_QUERY_COLUMNS: string[] = [
@@ -1723,6 +1815,7 @@ export const GENERATED_NUMERIC_QUERY_COLUMNS: string[] = [
   "ts_ms",
   "ttfb",
   "ttl",
+  "vcl_generation",
   "waf_ms",
   "waf_resp"
 ];
