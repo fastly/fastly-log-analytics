@@ -635,6 +635,9 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(8), 1_650_000, Math.ceil(1_650_000 * 0.45))).toBe(true);
     expect(shouldFallbackToWhole(planWith(10), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(true);
     expect(shouldFallbackToWhole(planWith(7), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(false);
+    // High/extreme fan-out size fallbacks require planned bytes >= 20% so narrow projections stay ranged.
+    expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.19))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(16), 7 * 1024 * 1024, Math.floor(7 * 1024 * 1024 * 0.05))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.25))).toBe(true);
     const eightMibFile = 8 * 1024 * 1024;
     const mediumLargeFile = 12 * 1024 * 1024;
@@ -643,10 +646,39 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(12), mediumLargeFile, Math.floor(mediumLargeFile * 0.35))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), largeFile, Math.ceil(largeFile * 0.45))).toBe(true);
     expect(shouldFallbackToWhole(planWith(16), largeFile, Math.floor(largeFile * 0.35))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.20))).toBe(true);
-    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.20))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.19))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.ceil(eightMibFile * 0.20))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.19))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.ceil(mediumLargeFile * 0.20))).toBe(true);
     expect(shouldFallbackToWhole(planWith(24), largeFile, Math.ceil(largeFile * 0.30))).toBe(true);
     expect(shouldFallbackToWhole(planWith(24), largeFile, Math.floor(largeFile * 0.20))).toBe(false);
+  });
+
+  it("keeps a narrow multi-cluster compact ranged instead of inflating past the fallback threshold in Pass 2", async () => {
+    const rgRows = 500;
+    const rowGroups = 20;
+    const totalRows = rgRows * rowGroups;
+    const startMs = Date.parse("2026-12-24T04:00:00Z");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+        { name: "cache", type: "STRING", data: Array.from({ length: totalRows }, () => "HIT") },
+        { name: "wide0", type: "STRING", data: Array.from({ length: totalRows }, () => noise(250)) },
+        { name: "proto", type: "STRING", data: Array.from({ length: totalRows }, () => "HTTP/2") },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, () => true) },
+        { name: "wide1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(250)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    expect(bytes.byteLength).toBeLessThan(8 * 1024 * 1024);
+    const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
+    const plan = planParquetProjection(footer, new Set(["timestamp", "status", "cache", "proto", "edge"]));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plannedBytes).toBeLessThan(bytes.byteLength * 0.20);
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
   });
 
   it("falls back to shared whole-file fetch in projectedReader on high-fan-out multi-row-group compacts", async () => {
@@ -679,6 +711,7 @@ describe("query schemas from footers", () => {
     let dataRangeCalls = 0;
     const source = {
       cacheScope: "fixture-session:svc-sec",
+      hasFile: async (_key: string, mode?: { identity?: string }) => wholeCache.has(mode?.identity ?? ""),
       fetchRange: async (_file: unknown, start: number, end: number) => {
         if (end < bytes.byteLength) dataRangeCalls++;
         return bytes.slice(start, end);

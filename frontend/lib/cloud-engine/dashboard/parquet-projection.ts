@@ -90,6 +90,8 @@ export const WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES = 8 * 1024 * 1024;
 export const WHOLE_FALLBACK_EXTREME_FANOUT_MIN = 24;
 export const WHOLE_FALLBACK_EXTREME_FANOUT_RATIO = 0.30;
 export const WHOLE_FALLBACK_EXTREME_FANOUT_MAX_BYTES = 16 * 1024 * 1024;
+/** Narrow projections below this share of file size stay ranged even at high range counts. */
+export const WHOLE_FALLBACK_FANOUT_MIN_RATIO = 0.20;
 
 /**
  * Whether a post-footer projection plan should fall back to a single shared whole-file fetch
@@ -109,14 +111,15 @@ export function shouldFallbackToWhole(
         && plannedRangeBytes >= fileSize * WHOLE_FALLBACK_MANY_RANGES_SMALL_FILE_RATIO))) {
     return true;
   }
+  const meetsFanoutFloor = plannedRangeBytes >= fileSize * WHOLE_FALLBACK_FANOUT_MIN_RATIO;
   if (plan.ranges.length >= WHOLE_FALLBACK_EXTREME_FANOUT_MIN
     && (plannedRangeBytes >= fileSize * WHOLE_FALLBACK_EXTREME_FANOUT_RATIO
-      || fileSize <= WHOLE_FALLBACK_EXTREME_FANOUT_MAX_BYTES)) {
+      || (fileSize <= WHOLE_FALLBACK_EXTREME_FANOUT_MAX_BYTES && meetsFanoutFloor))) {
     return true;
   }
   return plan.ranges.length >= WHOLE_FALLBACK_HIGH_FANOUT_MIN
     && (plannedRangeBytes >= fileSize * WHOLE_FALLBACK_HIGH_FANOUT_RATIO
-      || fileSize <= WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES);
+      || (fileSize <= WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES && meetsFanoutFloor));
 }
 
 /** Canonical derived-footer cache identity shared across projectedReader, readSummaryProjection, and range-loader. */
@@ -560,8 +563,11 @@ function coalesceRanges(
     }
   }
   let totalBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+  const pass1Ranges = options ? null : ranges.map((r) => ({ ...r }));
+  const pass1Bytes = totalBytes;
   const maxSoftBytes = Math.floor(fileSize * softMergeMaxFileRatio);
   const maxSmallFootprintBytes = Math.floor(fileSize * SMALL_FOOTPRINT_MERGE_FILE_RATIO);
+  const maxFanoutFloorBytes = Math.floor(fileSize * WHOLE_FALLBACK_FANOUT_MIN_RATIO);
   // Pass 2 (soft target): while above targetRanges, merge the smallest
   // remaining gap as long as it stays <= softMergeMaxGap and planned bytes stay
   // within softMergeMaxFileRatio of the file size. Below targetRanges, continue
@@ -582,6 +588,21 @@ function coalesceRanges(
     ranges[minIndex].end = ranges[minIndex + 1].end;
     ranges.splice(minIndex + 1, 1);
     totalBytes += minGap;
+  }
+  // If Pass 2 could not reduce high fan-out below the fallback threshold and instead
+  // inflated a narrow Pass 1 plan past the floor (or into whole-file fallback), keep Pass 1.
+  if (
+    pass1Ranges
+    && pass1Ranges.length <= MAX_RANGES_PER_FILE
+    && (
+      (pass1Bytes < maxFanoutFloorBytes
+        && ranges.length >= WHOLE_FALLBACK_HIGH_FANOUT_MIN
+        && totalBytes >= maxFanoutFloorBytes)
+      || (shouldFallbackToWhole({ ranges }, fileSize, totalBytes)
+        && !shouldFallbackToWhole({ ranges: pass1Ranges }, fileSize, pass1Bytes))
+    )
+  ) {
+    ranges.splice(0, ranges.length, ...pass1Ranges);
   }
   // Pass 3 (hard cap): if still above MAX_RANGES_PER_FILE, greedily merge only the
   // smallest remaining gap. This avoids the power-of-2 cliff that collapses uniform
