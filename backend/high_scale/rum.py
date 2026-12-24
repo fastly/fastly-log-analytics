@@ -38,7 +38,11 @@ if TYPE_CHECKING:
 
 _HS_RUM_CACHE_TTL = float(os.getenv("HIGH_SCALE_RUM_CACHE_TTL_SECONDS", "30"))
 _rum_memo = ResponseMemo(ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer=False, invalidate_on_ingest=False)
+_rum_probe_memo = ResponseMemo(
+    ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer=False, invalidate_on_ingest=False
+)
 CacheRegistry.register("high_scale.rum._rum_memo", _rum_memo.cache)
+CacheRegistry.register("high_scale.rum._rum_probe_memo", _rum_probe_memo.cache)
 
 _iso = format_iso_utc_or_empty
 # TTL of rum_vitals_facts and rum_error_facts (sql/rum_schema.sql).
@@ -466,9 +470,44 @@ def _rum_analytics_compute(
             f"UNION ALL SELECT 'errors' AS kind, {by_day} "
             f"FROM rum_error_facts PREWHERE {prewhere_scope('rum_errors')} GROUP BY kind, day"
         )
+        probe_params = {"service_id": service.service_id, "start": start, "end": end}
+        if _HS_RUM_CACHE_TTL > 0:
+            wm = getattr(service, "request_watermark", None)
+            wm_key = (
+                (
+                    wm.owner_epoch,
+                    normalize_cache_bound(wm.coverage_start),
+                    normalize_cache_bound(wm.coverage_end),
+                    wm.last_accepted_cursor,
+                    wm.last_archived_event_id,
+                    wm.last_visible_event_id,
+                    wm.exact,
+                )
+                if wm is not None
+                else None
+            )
+            probe_digest = digest_cache_key(
+                {
+                    "ep": "hs_rum_sample_probe",
+                    "cid": client_cache_token(service.client),
+                    "wm": wm_key,
+                    "s": normalize_cache_bound(start),
+                    "e": normalize_cache_bound(end),
+                    "st": rum_stride,
+                },
+                {"name": service.service_id, "service_id": service.service_id},
+            )
+            probe_key = f"{service.service_id}:{probe_digest}"
+            probe_rows = _rum_probe_memo.get_or_build(
+                probe_key,
+                "hs_rum_sample_probe",
+                lambda: {"rows": [dict(r) for r in (service.client.execute(probe_sql, probe_params) or ())]},
+            ).get("rows", [])
+        else:
+            probe_rows = service.client.execute(probe_sql, probe_params) or ()
         rows_by_kind: dict[str, dict[int, tuple[int, int]]] = {"vitals": {}, "ttlb": {}, "errors": {}}
         sub_sampled_by_kind: dict[str, int] = {"vitals": 0, "ttlb": 0, "errors": 0}
-        for row in service.client.execute(probe_sql, params):
+        for row in probe_rows:
             kind = row["kind"]
             rows_by_kind[kind][int(row["day"])] = (int(row["total"]), int(row["in_sample"]))
             sub_sampled_by_kind[kind] += int(row.get("sub_sampled") or 0)
@@ -643,10 +682,14 @@ def _rum_analytics_compute(
         f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
         f"{req_edge_cte}, "
         f"ttlb_joined AS ("
+        f"SELECT resource_url, "
+        f"if(startsWith(raw_asn, 'AS'), substring(raw_asn, 3), raw_asn) AS asn_key, "
+        f"metric_value, w, edge_ms "
+        f"FROM ("
         f"SELECT v.resource_url AS resource_url, "
-        f"replaceRegexpOne(coalesce(nullIf(v.asn, ''), r.req_asn), '^AS', '') AS asn_key, "
+        f"if(v.asn != '', v.asn, ifNull(r.req_asn, '')) AS raw_asn, "
         f"v.metric_value AS metric_value, v.w AS w, r.edge_ms AS edge_ms "
-        f"FROM ttlb_rows AS v LEFT JOIN req_edge AS r ON v.req_id != '' AND r.rid = v.req_id) "
+        f"FROM ttlb_rows AS v LEFT JOIN req_edge AS r ON v.req_id != '' AND r.rid = v.req_id)) "
         f"SELECT kind_k.1 AS kind, kind_k.2 AS k, {slowest_agg_select} "
         f"FROM ttlb_joined "
         f"ARRAY JOIN [('url', if(resource_url != '', resource_url, '')), "

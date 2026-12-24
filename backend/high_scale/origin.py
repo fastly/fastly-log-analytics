@@ -28,9 +28,10 @@ if TYPE_CHECKING:
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
 
-from backend.core.cache_state import ch_origin_is, ch_outcome_in
+from backend.core import cache_state as _cache_state
 from backend.core.cache_state import classify as classify_cache_state
 from backend.core.request_telemetry import HighScaleSections
+from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (
     _TIMESERIES_METRICS,
     HIST_BOUNDS_SQL,
@@ -41,6 +42,7 @@ from backend.high_scale._common import (
     normalize_cache_bound,
     pk_range_or_expr,
     range_value,
+    visible_publication_fence_sql,
 )
 from backend.high_scale._common import build_published_projection_where as _where
 from backend.high_scale._common import optional_int as _integer
@@ -88,9 +90,32 @@ ORIGIN_SEMANTIC_VERSION = 2
 _LEGACY_MAX_WINDOWS = 32
 _SUMMARY_SECTIONS = frozenset({"summary", "timeseries"})
 _DIM_SECTIONS = frozenset({"slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"})
+
+
+def _ch_base_in_expr(base_col: str, wanted: Any) -> str:
+    exact = [s for s, v in _cache_state._BASE_STATES.items() if wanted(*v)]
+    has_prefix = any(wanted(*v) for v in _cache_state._BASE_PREFIXES.values())
+    if not has_prefix and exact:
+        if len(exact) == 1:
+            return f"{base_col} = '{escape_sql_literal(exact[0])}'"
+        quoted = ", ".join(f"'{escape_sql_literal(s)}'" for s in exact)
+        return f"{base_col} IN ({quoted})"
+    regex = _cache_state._base_regex(wanted)
+    return f"match({base_col}, '{escape_sql_literal(regex)}')" if regex else "0"
+
+
+_CACHE_SUFFIX_RUN_SQL = escape_sql_literal(_cache_state._SUFFIX_RUN)
+_CACHE_NORM_EXPR = f"upper(trim(BOTH {_cache_state._CH_WHITESPACE} FROM custom_fields['cache'])) AS _cache_norm"
+_CACHE_BASE_EXPR = f"replaceRegexpOne(_cache_norm, '{_CACHE_SUFFIX_RUN_SQL}+$', '') AS _cache_base"
+_CACHE_ORIGIN_NONE_EXPR = (
+    f"({_ch_base_in_expr('_cache_base', lambda _, o: o == 'none')} "
+    f"AND NOT match(_cache_norm, '-{_cache_state._REFRESH_SUFFIX}{_CACHE_SUFFIX_RUN_SQL}*$'))"
+)
+_CACHE_MISS_EXPR = _ch_base_in_expr("_cache_base", lambda outcome, _: outcome == "miss")
+_CACHE_PASS_EXPR = _ch_base_in_expr("_cache_base", lambda outcome, _: outcome == "pass")
 _LATENCY_US_EXPR = (
     "multiIf(_ottfb_us IS NOT NULL, _ottfb_us, "
-    f"NOT {ch_origin_is('cache_state', 'none')}, "
+    f"NOT {_CACHE_ORIGIN_NONE_EXPR}, "
     "toFloat64OrNull(_ttfb_s) * 1000000.0, CAST(NULL, 'Nullable(Float64)')) "
     "AS latency_us"
 )
@@ -99,7 +124,7 @@ _SUMMARY_INNER_COLUMNS = (
     "toFloat64OrNull(custom_fields['ottfb']) AS _ottfb_us, "
     "custom_fields['ttfb'] AS _ttfb_s, "
     "toInt32OrNull(custom_fields['ost']) AS status, "
-    "custom_fields['cache'] AS cache_state, "
+    f"{_CACHE_NORM_EXPR}, {_CACHE_BASE_EXPR}, "
     "toFloat64OrNull(custom_fields['ottlb']) AS ottlb_us, "
     "toFloat64OrNull(custom_fields['elapsed']) AS elapsed_us, "
     "toInt64OrNull(custom_fields['obytes']) AS obytes"
@@ -112,7 +137,7 @@ _BASE_INNER_COLUMNS = (
     "custom_fields['oip'] AS oip"
 )
 _SUMMARY_BASE_COLUMNS = (
-    f"event_timestamp, capture_v1, {_LATENCY_US_EXPR}, status, cache_state, ottlb_us, elapsed_us, obytes"
+    f"event_timestamp, capture_v1, {_LATENCY_US_EXPR}, status, _cache_base, ottlb_us, elapsed_us, obytes"
 )
 _BASE_COLUMNS = f"{_SUMMARY_BASE_COLUMNS}, url, pop, edge_s, oip"
 _ORDER_BY_P95 = "ifNotFinite(latency_q[2], -1.0) DESC"
@@ -138,6 +163,36 @@ class FactsScope:
     params: dict[str, Any]
 
 
+def _facts_scope_sql(
+    service: HighScaleService,
+    start_time: str | None,
+    end_time: str | None,
+    filters: Mapping[str, Any] | None,
+    *,
+    extra_prewhere: tuple[str, ...] = (),
+    summary_only: bool = False,
+) -> FactsScope:
+    filter_sql, filter_params = build_clickhouse_filters(filters, service_id=service.service_id)
+    prewhere_clauses = ["service_id={service_id:String}", visible_publication_fence_sql("request")]
+    params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
+    start, end = range_value(start_time), range_value(end_time)
+    if start is not None:
+        prewhere_clauses.append("event_timestamp >= {start:DateTime64(3)}")
+        params["start"] = start
+    if end is not None:
+        prewhere_clauses.append("event_timestamp < {end:DateTime64(3)}")
+        params["end"] = end
+    prewhere_clauses.extend(extra_prewhere)
+    where_clause = f" WHERE {filter_sql}" if filter_sql != "1=1" else ""
+    inner_cols = _SUMMARY_INNER_COLUMNS if summary_only else _BASE_INNER_COLUMNS
+    outer_cols = _SUMMARY_BASE_COLUMNS if summary_only else _BASE_COLUMNS
+    return FactsScope(
+        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM request_facts "
+        f"PREWHERE {' AND '.join(prewhere_clauses)}{where_clause}))",
+        params,
+    )
+
+
 def _facts_scope(
     service: HighScaleService,
     start_time: str | None,
@@ -146,15 +201,7 @@ def _facts_scope(
     *,
     summary_only: bool = False,
 ) -> FactsScope:
-    where_sql, params = build_published_facts_where(
-        service.service_id, start_time, end_time, filters, end_inclusive=False
-    )
-    inner_cols = _SUMMARY_INNER_COLUMNS if summary_only else _BASE_INNER_COLUMNS
-    outer_cols = _SUMMARY_BASE_COLUMNS if summary_only else _BASE_COLUMNS
-    return FactsScope(
-        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM request_facts WHERE {where_sql}))",
-        params,
-    )
+    return _facts_scope_sql(service, start_time, end_time, filters, summary_only=summary_only)
 
 
 def _legacy_projection_rows(service: HighScaleService, start_time: str | None, end_time: str | None) -> int:
@@ -307,15 +354,9 @@ def _legacy_facts_scope(
     *,
     summary_only: bool = False,
 ) -> FactsScope:
-    where_sql, params = build_published_facts_where(
-        service.service_id, start_time, end_time, filters, end_inclusive=False
-    )
     win_sql = pk_range_or_expr(epoch_pairs, column="event_timestamp")
-    inner_cols = _SUMMARY_INNER_COLUMNS if summary_only else _BASE_INNER_COLUMNS
-    outer_cols = _SUMMARY_BASE_COLUMNS if summary_only else _BASE_COLUMNS
-    return FactsScope(
-        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM request_facts WHERE {where_sql} AND {win_sql}))",
-        params,
+    return _facts_scope_sql(
+        service, start_time, end_time, filters, extra_prewhere=(win_sql,), summary_only=summary_only
     )
 
 
@@ -579,8 +620,8 @@ def _hybrid_summary_and_timeseries(
         "groupBitAnd(capture_v1) AS capture_v1, "
         "toDateTime(toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})), 'UTC') AS time, "
         "countIf(latency_us IS NOT NULL) AS requests, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_PASS_EXPR}) AS passes, "
         "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
         "sumMapIf([lat_c], [toUInt64(1)], lat_ok) AS lat_m, "
@@ -589,13 +630,13 @@ def _hybrid_summary_and_timeseries(
         "sumMapIf([byt_c], [toUInt64(1)], byt_ok) AS byt_m "
         "FROM ("
         f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
-        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, lat_ok, ttlb_ok, ovh_ok, byt_ok, "
+        "SELECT event_timestamp, capture_v1, latency_us, status, _cache_base, lat_ok, ttlb_ok, ovh_ok, byt_ok, "
         f"{_centroid_expr('lat_v')} AS lat_c, "
         f"{_centroid_expr('ttlb_v')} AS ttlb_c, "
         f"{_centroid_expr('ovh_v')} AS ovh_c, "
         f"{_centroid_expr('byt_v')} AS byt_c "
         "FROM ("
-        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, "
+        "SELECT event_timestamp, capture_v1, latency_us, status, _cache_base, "
         "latency_us IS NOT NULL AND isFinite(ifNull(latency_us, 0.0)) AS lat_ok, "
         "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND isFinite(ifNull(ottlb_us, 0.0)) AS ttlb_ok, "
         "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL "
@@ -695,8 +736,8 @@ def _hybrid_summary(
         "SELECT "
         "groupBitAnd(capture_v1) AS capture_v1, "
         "countIf(latency_us IS NOT NULL) AS requests, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_PASS_EXPR}) AS passes, "
         "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
         "sumMapIf([lat_c], [toUInt64(1)], lat_ok) AS lat_m, "
@@ -705,13 +746,13 @@ def _hybrid_summary(
         "sumMapIf([byt_c], [toUInt64(1)], byt_ok) AS byt_m "
         "FROM ("
         f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
-        "SELECT capture_v1, latency_us, status, cache_state, lat_ok, ttlb_ok, ovh_ok, byt_ok, "
+        "SELECT capture_v1, latency_us, status, _cache_base, lat_ok, ttlb_ok, ovh_ok, byt_ok, "
         f"{_centroid_expr('lat_v')} AS lat_c, "
         f"{_centroid_expr('ttlb_v')} AS ttlb_c, "
         f"{_centroid_expr('ovh_v')} AS ovh_c, "
         f"{_centroid_expr('byt_v')} AS byt_c "
         "FROM ("
-        "SELECT capture_v1, latency_us, status, cache_state, "
+        "SELECT capture_v1, latency_us, status, _cache_base, "
         "latency_us IS NOT NULL AND isFinite(ifNull(latency_us, 0.0)) AS lat_ok, "
         "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND isFinite(ifNull(ottlb_us, 0.0)) AS ttlb_ok, "
         "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL "
@@ -835,14 +876,14 @@ def _hybrid_timeseries(
         "SELECT "
         "groupBitAnd(capture_v1) AS capture_v1, "
         "toDateTime(toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})), 'UTC') AS time, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS miss_count, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS miss_count, "
         "sumMapIf([val_c], [toUInt64(1)], val_ok) AS val_m "
         "FROM ("
         f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
-        "SELECT event_timestamp, capture_v1, latency_us, cache_state, val_ok, "
+        "SELECT event_timestamp, capture_v1, latency_us, _cache_base, val_ok, "
         f"{_centroid_expr('val_v')} AS val_c "
         "FROM ("
-        "SELECT event_timestamp, capture_v1, latency_us, cache_state, "
+        "SELECT event_timestamp, capture_v1, latency_us, _cache_base, "
         f"latency_us IS NOT NULL AND {fact_col} IS NOT NULL AND isFinite(ifNull({fact_col}, 0.0)) AS val_ok, "
         f"{_safe_float_expr(fact_col)} AS val_v "
         f"FROM {facts.base}"
@@ -930,8 +971,8 @@ def _facts_summary(service: HighScaleService, facts: FactsScope) -> dict[str, An
         "/* origin:facts_summary */ SELECT "
         "groupBitAnd(capture_v1) AS captured, "
         "countIf(latency_us IS NOT NULL) AS requests, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_PASS_EXPR}) AS passes, "
         "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
         "quantilesExact(0.5, 0.75, 0.95, 0.99)(latency_us) AS latency_q, "
@@ -954,7 +995,7 @@ def _facts_timeseries(service: HighScaleService, facts: FactsScope, req: Any) ->
         "/* origin:facts_timeseries */ SELECT "
         f"{_RANGE_CAPTURE}, "
         "toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})) AS time, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS miss_count, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS miss_count, "
         f"countIf(latency_us IS NOT NULL AND {column} IS NOT NULL) AS value_n, "
         f"quantileExactIf({level})({column}, latency_us IS NOT NULL) AS value "
         f"FROM {facts.base} GROUP BY time QUALIFY value_n > 0 ORDER BY time",
@@ -994,8 +1035,8 @@ def _facts_summary_and_timeseries(
         "ts_bucket AS out_time, "
         "groupBitAnd(capture_v1) AS captured, "
         "countIf(latency_us IS NOT NULL) AS requests, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_PASS_EXPR}) AS passes, "
         "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
         f"quantilesExact({lat_levels_sql})(latency_us) AS latency_q, "
@@ -1007,7 +1048,7 @@ def _facts_summary_and_timeseries(
         "countIf(latency_us IS NOT NULL AND obytes >= 0) AS bytes_n, "
         "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q "
         "FROM ("
-        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, ottlb_us, elapsed_us, obytes, "
+        "SELECT event_timestamp, capture_v1, latency_us, status, _cache_base, ottlb_us, elapsed_us, obytes, "
         "toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})) AS ts_bucket "
         f"FROM {facts.base}"
         ") GROUP BY GROUPING SETS ((ts_bucket), ()) "
@@ -1051,17 +1092,37 @@ def _facts_dimensions_batch(
     if not dimensions:
         return {}
     key_projections = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in dimensions]
-    gsets = [f"({_FACTS_DIM_SPECS[dim][0]})" for dim in dimensions] + ["()"]
-    dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, '{dim}'" for dim in dimensions)
-    val_arms = ", ".join(
-        f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, "
-        + (f"toString({_FACTS_DIM_SPECS[dim][0]})" if dim == "status" else _FACTS_DIM_SPECS[dim][0])
-        for dim in dimensions
+    latency_dims = [dim for dim in dimensions if dim != "status"]
+    latency_count = len(latency_dims)
+    has_status = "status" in dimensions
+    status_code = latency_count + 1 if has_status else 0
+    capture_code = latency_count + (2 if has_status else 1)
+    dim_codes = {dim: idx for idx, dim in enumerate(latency_dims, start=1)}
+    array_items = [f"(toUInt8({dim_codes[dim]}), {_FACTS_DIM_SPECS[dim][0]}, toInt32(0))" for dim in latency_dims]
+    if has_status:
+        array_items.append(f"(toUInt8({status_code}), '', status_key)")
+    array_items.append(f"(toUInt8({capture_code}), '', toInt32(0))")
+    where_arms = [f"dim_pair.1 = {capture_code}"]
+    if has_status:
+        where_arms.append(f"(dim_pair.1 = {status_code} AND dim_pair.3 != -2)")
+    if latency_count:
+        where_arms.append(f"(dim_pair.1 <= {latency_count} AND dim_pair.2 != '')")
+    dim_arms = ", ".join(
+        [f"d = {dim_codes[dim]}, '{dim}'" for dim in latency_dims]
+        + ([f"d = {status_code}, 'status'"] if has_status else [])
     )
-    having_clauses = [
-        f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0 AND {_FACTS_DIM_SPECS[dim][2]})" for dim in dimensions
-    ]
-    having_clauses.append("(" + " AND ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 1" for dim in dimensions) + ")")
+    val_expr = f"if(d = {status_code}, toString(iv), sv)" if has_status else "sv"
+    having_clauses: list[str] = []
+    if "url" in dim_codes:
+        having_clauses.append(f"(d != {dim_codes['url']} OR count() >= {{min_requests:UInt64}})")
+    if "oip" in dim_codes:
+        having_clauses.append(f"(d != {dim_codes['oip']} OR count() >= 10)")
+    having_sql = f" HAVING {' AND '.join(having_clauses)}" if having_clauses else ""
+    quantiles_expr = (
+        f"quantilesExactIf(0.5, 0.95, 0.99)(latency_us, dim_pair.1 <= {latency_count}) AS latency_q"
+        if latency_count
+        else "CAST([], 'Array(Nullable(Float64))') AS latency_q"
+    )
     limit_clauses = ["out_dim = '_capture'"]
     params: dict[str, Any] = {**facts.params, "min_requests": int(min_requests)}
     for dim in dimensions:
@@ -1096,17 +1157,22 @@ def _facts_dimensions_batch(
         f"row_number() OVER (PARTITION BY out_dim ORDER BY {rank_expr} DESC, requests DESC, out_val ASC) AS rn "
         "FROM ("
         f"SELECT multiIf({dim_arms}, '_capture') AS out_dim, "
-        f"multiIf({val_arms}, '') AS out_val, "
+        f"{val_expr} AS out_val, "
+        "requests, origin_5xx, latency_n, latency_q, captured "
+        "FROM ("
+        "SELECT dim_pair.1 AS d, dim_pair.2 AS sv, dim_pair.3 AS iv, "
         "count() AS requests, "
         "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL) AS latency_n, "
-        "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+        f"{quantiles_expr}, "
         "groupBitAnd(capture_v1) AS captured "
         "FROM ("
         f"SELECT capture_v1, latency_us, status, {', '.join(key_projections)} FROM {facts.base}"
         ") "
-        f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-        f"HAVING {' OR '.join(having_clauses)}"
+        f"ARRAY JOIN [{', '.join(array_items)}] AS dim_pair "
+        f"WHERE {' OR '.join(where_arms)} "
+        f"GROUP BY d, sv, iv{having_sql}"
+        ")"
         ")"
         ") "
         f"WHERE {' OR '.join(limit_clauses)} "
