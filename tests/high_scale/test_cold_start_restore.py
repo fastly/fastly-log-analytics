@@ -236,7 +236,7 @@ def _sample_dr_state(service_id: str = "svc_prod") -> dict[str, Any]:
             "log_period": 10,
             "log_retention_days": 30,
             "rum_enabled": True,
-            "cdn_url": "https://dr-cdn.global.ssl.fastly.net",
+            "cdn_url": "https://dr-cdn.freetls.fastly.net",
             "provisioning": {
                 "cron_sync": {
                     "snapshot_interval_minutes": 15,
@@ -683,7 +683,7 @@ def test_reconstruct_service_config_clears_cdn_url_without_cdn_secret() -> None:
         prefix="p1/",
         fos_access_key="ak",
         fos_secret_key="sk",
-        dr_service_config={"cdn_url": "https://dr-cdn.global.ssl.fastly.net", "name": "My Site"},
+        dr_service_config={"cdn_url": "https://dr-cdn.freetls.fastly.net", "name": "My Site"},
     )
     assert cfg["cdn_url"] == ""
     assert cfg["fos_prefix"] == "p1"
@@ -2086,9 +2086,9 @@ def test_restore_rejects_ssrf_webhook_urls_and_ssrf_cdn_urls(monkeypatch: pytest
         prefix="",
         fos_access_key="ak",
         fos_secret_key="sk",
-        dr_service_config={"cdn_url": "https://fos-cdn-test.global.ssl.fastly.net", "cdn_secret": "sec"},
+        dr_service_config={"cdn_url": "https://fos-cdn-test.freetls.fastly.net", "cdn_secret": "sec"},
     )
-    assert ok_fastly_cfg["cdn_url"] == "https://fos-cdn-test.global.ssl.fastly.net"
+    assert ok_fastly_cfg["cdn_url"] == "https://fos-cdn-test.freetls.fastly.net"
 
     custom_domain_cfg = reconstruct_service_config(
         service_id="svc_cdn_custom",

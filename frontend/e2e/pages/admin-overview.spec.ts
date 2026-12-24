@@ -54,7 +54,7 @@ function buildProvisionPayload(sid: string, label: string, prefix: string) {
     token: 'mock-fastly-token', service_id: sid, service_name: `${label} ${sid}`, endpoint_name: `${prefix} Logger`,
     fos_region: 'us-east-1', fos_bucket_name: '', bucket_generated: true, fos_prefix: '', sample_rate: '100',
     edge_only: true, custom_condition: '', log_period: '60', cdn_service_name: `${prefix} CDN`,
-    cdn_url: `https://${slug}-${ts}.global.ssl.fastly.net`, cdn_shield: 'none', enable_cron_sync: false, delete_after: true,
+    cdn_url: `https://${slug}-${ts}.freetls.fastly.net`, cdn_shield: 'none', enable_cron_sync: false, delete_after: true,
     log_retention_days: 30, log_fields: null,
   }
 }

@@ -356,7 +356,7 @@ def test_reconcile_cdn_service_state_missing_and_dry_run_create(
         SID,
         {
             "service_id": SID,
-            "fos_proxy": {"domain": "https://cdn-test.global.ssl.fastly.net"},
+            "fos_proxy": {"domain": "https://cdn-test.freetls.fastly.net"},
         },
     )
     msgs: list[str] = []
@@ -371,7 +371,7 @@ def test_reconcile_cdn_service_state_missing_and_dry_run_create(
         {
             "service_id": SID,
             "_system_generated_cdn_domain": True,
-            "fos_proxy": {"domain": "https://cdn-taken.global.ssl.fastly.net"},
+            "fos_proxy": {"domain": "https://cdn-taken.freetls.fastly.net"},
         },
     )
     created: list[str] = []

@@ -105,7 +105,7 @@ def test_put_object_is_signed_without_a_checksum_trailer():
 
 def test_reads_go_to_the_cdn_unsigned_with_the_cdn_key_and_everything_else_goes_native():
     shim = fos_client._get_fos_client(
-        _source(cdn_url="https://logs-cdn.global.ssl.fastly.net/", cdn_secret="sentinel-cdn-key")
+        _source(cdn_url="https://logs-cdn.freetls.fastly.net/", cdn_secret="sentinel-cdn-key")
     )
     sent = _capture_requests(shim)
     for call in (
@@ -118,7 +118,7 @@ def test_reads_go_to_the_cdn_unsigned_with_the_cdn_key_and_everything_else_goes_
         with pytest.raises(_Sent):
             call()
     hosts = [r.url.split("/")[2] for r in sent]
-    assert hosts == ["logs-cdn.global.ssl.fastly.net"] * 2 + ["us-east-1.object.fastlystorage.app"] * 3
+    assert hosts == ["logs-cdn.freetls.fastly.net"] * 2 + ["us-east-1.object.fastlystorage.app"] * 3
     for request in sent[:2]:
         headers = {k.lower(): v for k, v in request.headers.items()}
         assert headers["x-fastly-key"] == "sentinel-cdn-key" and "authorization" not in headers
@@ -129,12 +129,12 @@ def test_reads_go_to_the_cdn_unsigned_with_the_cdn_key_and_everything_else_goes_
 @pytest.mark.parametrize("edge_only_field", ["provisioning", "top_level"])
 def test_edge_only_false_still_routes_reads_through_cdn(edge_only_field):
     overrides = {"provisioning": {"edge_only": False}} if edge_only_field == "provisioning" else {"edge_only": False}
-    shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.global.ssl.fastly.net", **overrides))
+    shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.freetls.fastly.net", **overrides))
     assert shim._cdn is not None
     sent = _capture_requests(shim)
     with pytest.raises(_Sent):
         shim.get_object(Bucket=BUCKET, Key="k")
-    assert sent[0].url.split("/")[2] == "logs-cdn.global.ssl.fastly.net"
+    assert sent[0].url.split("/")[2] == "logs-cdn.freetls.fastly.net"
 
 
 def test_source_without_credentials_is_sent_unsigned_even_with_ambient_aws_credentials(monkeypatch):
@@ -149,12 +149,12 @@ def test_source_without_credentials_is_sent_unsigned_even_with_ambient_aws_crede
 
 
 def test_a_cdn_error_is_caught_by_the_shims_exception_classes():
-    shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.global.ssl.fastly.net"))
+    shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.freetls.fastly.net"))
     assert shim._cdn.exceptions.NoSuchKey is shim.exceptions.NoSuchKey
 
 
 def test_close_closes_both_clients():
-    shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.global.ssl.fastly.net"))
+    shim = fos_client._get_fos_client(_source(cdn_url="https://logs-cdn.freetls.fastly.net"))
     with patch.object(shim._native, "close") as native_close, patch.object(shim._cdn, "close") as cdn_close:
         shim.close()
     native_close.assert_called_once_with()

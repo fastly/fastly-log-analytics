@@ -95,7 +95,7 @@ def test_archive_view_cte_passes_params_not_settings_and_redacts_ips(monkeypatch
     monkeypatch.setattr(
         "backend.core.fos_client.get_source_for_service",
         lambda sid: {
-            "endpoint": "shield.global.ssl.fastly.net",
+            "endpoint": "shield.freetls.fastly.net",
             "fos_native_endpoint": "us-east-1.object.fastlystorage.app",
             "bucket": "my-fos-bucket",
             "prefix": "tenant-a",
@@ -129,7 +129,7 @@ def test_archive_view_cte_passes_params_not_settings_and_redacts_ips(monkeypatch
     assert "archive_start" in captured["params"] and "archive_end" in captured["params"]
     assert "SK_SUPER_SECRET_VALUE" not in captured["sql"]
     assert captured["params"]["archive_url"].startswith("https://us-east-1.object.fastlystorage.app/")
-    assert "shield.global.ssl.fastly.net" not in captured["params"]["archive_url"]
+    assert "shield.freetls.fastly.net" not in captured["params"]["archive_url"]
     assert "service_id Nullable(String)" in captured["params"]["archive_structure"]
     assert "ip Nullable(String)" in captured["params"]["archive_structure"]
     assert "client_ip Nullable(String)" in captured["params"]["archive_structure"]
