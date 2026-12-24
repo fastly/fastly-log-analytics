@@ -8,7 +8,7 @@ use super::{
 };
 use crate::ingest::{
     convert::FastMap,
-    hist::Hist,
+    hist::{DecodedHist, Hist},
     summary::{self, Hll},
 };
 use std::collections::{btree_map::Entry, BTreeMap};
@@ -709,15 +709,17 @@ impl Acc {
             .map_err(|_| "partial_unreadable:raw_len_overflow".to_string())?;
         let decoder = zstd::stream::read::Decoder::new(ChunkedVecReader::new(objects))
             .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
-        self.absorb_reader(
-            std::io::BufReader::with_capacity(16 * 1024, decoder),
-            raw_len,
-        )
+        self.absorb_reader(decoder, raw_len)
     }
 
     fn absorb_reader<R: std::io::Read>(&mut self, reader: R, raw_len: usize) -> Result<(), String> {
+        const STREAM_BUF_CAP: usize = 32 * 1024;
+
         struct StreamCur<R> {
             reader: R,
+            buf: Vec<u8>,
+            pos: usize,
+            filled: usize,
             remaining: usize,
             scratch: Vec<u8>,
         }
@@ -725,55 +727,103 @@ impl Acc {
             fn new(reader: R, remaining: usize) -> Self {
                 Self {
                     reader,
+                    buf: vec![0u8; remaining.clamp(1, STREAM_BUF_CAP)],
+                    pos: 0,
+                    filled: 0,
                     remaining,
                     scratch: Vec::new(),
                 }
             }
-            fn read_exact_slice(&mut self, dst: &mut [u8]) -> Result<(), String> {
+            fn refill(&mut self) -> Result<usize, String> {
+                self.pos = 0;
+                self.filled = 0;
+                loop {
+                    match self.reader.read(&mut self.buf) {
+                        Ok(n) => {
+                            self.filled = n;
+                            return Ok(n);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err("partial_unreadable:eof".to_string()),
+                    }
+                }
+            }
+            fn read_exact_slice(&mut self, mut dst: &mut [u8]) -> Result<(), String> {
                 if self.remaining < dst.len() {
                     return Err("partial_unreadable:eof".to_string());
                 }
-                self.reader
-                    .read_exact(dst)
-                    .map_err(|_| "partial_unreadable:eof".to_string())?;
-                self.remaining -= dst.len();
+                let need = dst.len();
+                while !dst.is_empty() {
+                    let avail = self.filled - self.pos;
+                    if avail > 0 {
+                        let take = avail.min(dst.len());
+                        dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                        self.pos += take;
+                        dst = &mut dst[take..];
+                    } else if dst.len() >= self.buf.len() {
+                        match self.reader.read(dst) {
+                            Ok(0) => return Err("partial_unreadable:eof".to_string()),
+                            Ok(n) => dst = &mut dst[n..],
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => return Err("partial_unreadable:eof".to_string()),
+                        }
+                    } else if self.refill()? == 0 {
+                        return Err("partial_unreadable:eof".to_string());
+                    }
+                }
+                self.remaining -= need;
                 Ok(())
+            }
+            #[inline]
+            fn read_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+                if self.remaining < N {
+                    return Err("partial_unreadable:eof".to_string());
+                }
+                if let Some(&bytes) = self.buf[self.pos..self.filled].first_chunk::<N>() {
+                    self.pos += N;
+                    self.remaining -= N;
+                    return Ok(bytes);
+                }
+                let mut b = [0u8; N];
+                self.read_exact_slice(&mut b)?;
+                Ok(b)
             }
             fn read_temp(&mut self, n: usize) -> Result<&[u8], String> {
                 if n > self.remaining {
                     return Err("partial_unreadable:eof".to_string());
                 }
-                self.scratch.resize(n, 0);
-                self.reader
-                    .read_exact(&mut self.scratch[..n])
-                    .map_err(|_| "partial_unreadable:eof".to_string())?;
-                self.remaining -= n;
+                if self.filled - self.pos >= n {
+                    let start = self.pos;
+                    self.pos += n;
+                    self.remaining -= n;
+                    return Ok(&self.buf[start..self.pos]);
+                }
+                let mut scratch = std::mem::take(&mut self.scratch);
+                scratch.resize(n, 0);
+                let res = self.read_exact_slice(&mut scratch[..n]);
+                self.scratch = scratch;
+                res?;
                 Ok(&self.scratch[..n])
             }
+            #[inline]
             fn u8(&mut self) -> Result<u8, String> {
-                let mut b = [0u8; 1];
-                self.read_exact_slice(&mut b)?;
-                Ok(b[0])
+                Ok(self.read_array::<1>()?[0])
             }
+            #[inline]
             fn u32(&mut self) -> Result<u32, String> {
-                let mut b = [0u8; 4];
-                self.read_exact_slice(&mut b)?;
-                Ok(u32::from_le_bytes(b))
+                Ok(u32::from_le_bytes(self.read_array()?))
             }
+            #[inline]
             fn u64(&mut self) -> Result<u64, String> {
-                let mut b = [0u8; 8];
-                self.read_exact_slice(&mut b)?;
-                Ok(u64::from_le_bytes(b))
+                Ok(u64::from_le_bytes(self.read_array()?))
             }
+            #[inline]
             fn i64(&mut self) -> Result<i64, String> {
-                let mut b = [0u8; 8];
-                self.read_exact_slice(&mut b)?;
-                Ok(i64::from_le_bytes(b))
+                Ok(i64::from_le_bytes(self.read_array()?))
             }
+            #[inline]
             fn f64(&mut self) -> Result<f64, String> {
-                let mut b = [0u8; 8];
-                self.read_exact_slice(&mut b)?;
-                Ok(f64::from_le_bytes(b))
+                Ok(f64::from_le_bytes(self.read_array()?))
             }
             fn str(&mut self) -> Result<String, String> {
                 let mut out = String::new();
@@ -791,12 +841,13 @@ impl Acc {
                 );
                 Ok(())
             }
-            fn cells(&mut self) -> Result<Vec<Cell>, String> {
+            fn cells_into(&mut self, out: &mut Vec<Cell>) -> Result<(), String> {
+                out.clear();
                 let len = self.u32()? as usize;
                 if len > self.remaining {
                     return Err("partial_unreadable:cells_len".to_string());
                 }
-                let mut out = Vec::with_capacity(len.min(64));
+                out.reserve(len.min(64));
                 for _ in 0..len {
                     let cell = match self.u8()? {
                         0 => Cell::Null,
@@ -806,13 +857,11 @@ impl Acc {
                         4 => {
                             let len = self.u32()? as usize;
                             let bytes = self.read_temp(len)?;
-                            if Hist::can_forward(bytes) {
-                                Cell::PackedHist(bytes.into())
-                            } else {
-                                Cell::H(Box::new(
-                                    Hist::from_bytes(bytes)
-                                        .ok_or_else(|| "partial_unreadable:hist".to_string())?,
-                                ))
+                            match Hist::decode_or_forward(bytes)
+                                .ok_or_else(|| "partial_unreadable:hist".to_string())?
+                            {
+                                DecodedHist::Forward(raw) => Cell::PackedHist(raw.into()),
+                                DecodedHist::Decoded(hist) => Cell::H(Box::new(hist)),
                             }
                         }
                         5 => Cell::Sketch(Box::new(self.hll()?)),
@@ -820,7 +869,7 @@ impl Acc {
                     };
                     out.push(cell);
                 }
-                Ok(out)
+                Ok(())
             }
             fn hll(&mut self) -> Result<Hll, String> {
                 let len = self.u32()? as usize;
@@ -847,6 +896,23 @@ impl Acc {
                 }
                 Ok(windows)
             }
+            fn finish(&mut self) -> Result<(), String> {
+                if self.remaining != 0 {
+                    return Err("partial_unreadable:remaining".to_string());
+                }
+                if self.pos < self.filled {
+                    return Err("partial_unreadable:trailing".to_string());
+                }
+                let mut trailing = [0u8; 1];
+                loop {
+                    match self.reader.read(&mut trailing) {
+                        Ok(0) => return Ok(()),
+                        Ok(_) => return Err("partial_unreadable:trailing".to_string()),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err("partial_unreadable:trailing".to_string()),
+                    }
+                }
+            }
         }
 
         let mut cur = StreamCur::new(reader, raw_len);
@@ -861,6 +927,7 @@ impl Acc {
             return Err("partial_unreadable:sources".to_string());
         }
         let mut val = String::new();
+        let mut row_cells = Vec::new();
 
         let ov_len = cur.u32()? as usize;
         if ov_len > cur.remaining / 16 {
@@ -868,20 +935,20 @@ impl Acc {
         }
         for _ in 0..ov_len {
             let hour = cur.i64()?;
-            let mut cells = cur.cells()?;
-            if cells.len() > OV_COLS.len() {
+            cur.cells_into(&mut row_cells)?;
+            if row_cells.len() > OV_COLS.len() {
                 return Err("partial_unreadable:overview".into());
             }
-            cells.resize(OV_COLS.len(), Cell::Null);
             let hll = cur.hll()?;
             let capped = cur.u8()? != 0;
             match self.overview.entry(hour) {
                 Entry::Vacant(slot) => {
-                    slot.insert((cells, hll, capped));
+                    row_cells.resize(OV_COLS.len(), Cell::Null);
+                    slot.insert((std::mem::take(&mut row_cells), hll, capped));
                 }
                 Entry::Occupied(mut held) => {
                     let held = held.get_mut();
-                    merge_cells(&mut held.0, cells, OV_COLS);
+                    merge_cells(&mut held.0, &mut row_cells, OV_COLS);
                     held.1.merge(&hll);
                     held.2 |= capped;
                 }
@@ -894,7 +961,8 @@ impl Acc {
         }
         for _ in 0..min_len {
             let minute = cur.i64()?;
-            merge_row(&mut self.minutes, minute, cur.cells()?, TS_COLS);
+            cur.cells_into(&mut row_cells)?;
+            merge_row(&mut self.minutes, minute, &mut row_cells, TS_COLS);
         }
 
         let fld_len = cur.u32()? as usize;
@@ -963,13 +1031,13 @@ impl Acc {
             } else {
                 None
             };
-            let cells = cur.cells()?;
+            cur.cells_into(&mut row_cells)?;
             match self.sessions.entry((ip, ja4)) {
                 std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(cells);
+                    slot.insert(std::mem::take(&mut row_cells));
                 }
                 std::collections::hash_map::Entry::Occupied(mut held) => {
-                    merge_cells(held.get_mut(), cells, SESSION_COLS);
+                    merge_cells(held.get_mut(), &mut row_cells, SESSION_COLS);
                 }
             }
         }
@@ -1003,7 +1071,8 @@ impl Acc {
                     let rows = acc.values.get_mut(val.as_str()).expect("inserted");
                     for _ in 0..r_len {
                         let bucket = cur.i64()?;
-                        merge_row(rows, bucket, cur.cells()?, group.cols);
+                        cur.cells_into(&mut row_cells)?;
+                        merge_row(rows, bucket, &mut row_cells, group.cols);
                     }
                 }
             }
@@ -1016,7 +1085,8 @@ impl Acc {
         for _ in 0..s_len {
             let key = cur.i64()?;
             let ts = cur.i64()?;
-            self.sample.push((key, ts, cur.cells()?));
+            cur.cells_into(&mut row_cells)?;
+            self.sample.push((key, ts, std::mem::take(&mut row_cells)));
         }
 
         let p_len = cur.u32()? as usize;
@@ -1045,7 +1115,8 @@ impl Acc {
                 }
                 for _ in 0..m_len {
                     let minute = cur.i64()?;
-                    merge_row(&mut slice.minutes, minute, cur.cells()?, TS_COLS);
+                    cur.cells_into(&mut row_cells)?;
+                    merge_row(&mut slice.minutes, minute, &mut row_cells, TS_COLS);
                 }
                 let f_len = cur.u32()? as usize;
                 if f_len > cur.remaining / 5 {
@@ -1133,14 +1204,7 @@ impl Acc {
             _ => return Err("partial_unreadable:shield_join_tag".to_string()),
         };
         let foreign = cur.u8()? != 0;
-        if cur.remaining != 0 {
-            return Err("partial_unreadable:remaining".to_string());
-        }
-        let mut trailing = [0u8; 1];
-        match cur.reader.read(&mut trailing) {
-            Ok(0) => {}
-            _ => return Err("partial_unreadable:trailing".to_string()),
-        }
+        cur.finish()?;
 
         self.shield_join = if self.sources == 0 {
             join
@@ -1164,19 +1228,390 @@ impl Acc {
 fn merge_row(
     rows: &mut BTreeMap<i64, Vec<Cell>>,
     key: i64,
-    cells: Vec<Cell>,
+    cells: &mut Vec<Cell>,
     cols: &[(summary::C, Op)],
 ) {
     match rows.entry(key) {
         Entry::Vacant(slot) => {
-            slot.insert(cells);
+            slot.insert(std::mem::take(cells));
         }
         Entry::Occupied(mut held) => merge_cells(held.get_mut(), cells, cols),
     }
 }
 
-fn merge_cells(into: &mut [Cell], from: Vec<Cell>, cols: &[(summary::C, Op)]) {
-    for ((held, cell), (_, op)) in into.iter_mut().zip(from).zip(cols) {
+fn merge_cells(into: &mut [Cell], from: &mut Vec<Cell>, cols: &[(summary::C, Op)]) {
+    for ((held, cell), (_, op)) in into.iter_mut().zip(from.drain(..)).zip(cols) {
         merge_cell(held, cell, *op);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::hist::{Bucket, VERSION, VERSION_V3};
+    use std::io::{self, Read};
+    use std::time::Instant;
+
+    struct ShortInterruptedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        chunk: usize,
+        step: usize,
+    }
+
+    impl<'a> Read for ShortInterruptedReader<'a> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.step += 1;
+            if self.step.is_multiple_of(5) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let rem = self.data.len() - self.pos;
+            if rem == 0 {
+                return Ok(0);
+            }
+            let n = rem.min(self.chunk).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn make_hist(seed: i64, buckets: i16) -> Hist {
+        let mut h = Hist::default();
+        h.min = 120 + seed;
+        h.max = 250_000 + seed * 10;
+        h.under = (seed % 3) as u64;
+        h.over = (seed % 2) as u64;
+        let start = 20 + (seed % 100) as i16;
+        h.buckets = (0..buckets)
+            .map(|i| Bucket::new(start + i * 3, (seed as u64 % 50) + i as u64 + 1))
+            .collect();
+        h
+    }
+
+    fn make_synthetic_acc(session_rows: usize, asn_count: usize, ts_per_asn: usize) -> Acc {
+        let start = 1_799_971_200_i64 * 1000;
+        let mut acc = Acc::new(Unit::Day);
+        acc.sources = 12;
+        for h in 0..24_i64 {
+            let mut cells = vec![Cell::Null; OV_COLS.len()];
+            for (cell, (_, op)) in cells.iter_mut().zip(OV_COLS) {
+                *cell = match op {
+                    Op::Merge => Cell::H(Box::new(make_hist(h, 24))),
+                    Op::Sum => Cell::I(1000 + h * 13),
+                    _ => Cell::Null,
+                };
+            }
+            acc.overview
+                .insert(start + h * 3_600_000, (cells, Hll::default(), false));
+        }
+        for m in 0..1440_i64 {
+            let cells: Vec<Cell> = TS_COLS
+                .iter()
+                .enumerate()
+                .map(|(i, _)| Cell::I(m * 7 + i as i64))
+                .collect();
+            acc.minutes.insert(start + m * 60_000, cells);
+        }
+        for s in 0..session_rows {
+            let mut cells = vec![Cell::Null; SESSION_COLS.len()];
+            for (i, (cell, (_, op))) in cells.iter_mut().zip(SESSION_COLS).enumerate() {
+                *cell = match (i, op) {
+                    (3, _) => Cell::S("US".to_owned()),
+                    (4, _) => Cell::S(format!("AS{}", 64500 + (s % 20))),
+                    (12, _) => Cell::S("Mozilla/5.0 synthetic".to_owned()),
+                    (_, Op::Min) => Cell::I(start + s as i64),
+                    (_, Op::Max) => Cell::I(start + s as i64 + 500),
+                    _ => Cell::I((s * 3 + i) as i64),
+                };
+            }
+            acc.sessions.insert(
+                (
+                    format!("198.51.100.{}", s % 256),
+                    Some(format!("t13d{:08x}", s)),
+                ),
+                cells,
+            );
+        }
+        let series = group_index("series5").expect("series5 group");
+        let cols = GROUPS[series].cols;
+        let group = acc.group_acc(series, "asn");
+        group.sources = 12;
+        for a in 0..asn_count {
+            let rows = group.values.entry(format!("{}", 64500 + a)).or_default();
+            for t in 0..ts_per_asn {
+                let mut cells = vec![Cell::Null; cols.len()];
+                for (i, (cell, (_, op))) in cells.iter_mut().zip(cols).enumerate() {
+                    *cell = match (i, op) {
+                        (6, _) => Cell::F(0.01 * (t % 10) as f64),
+                        (8, _) => Cell::F(37.7749),
+                        (9, _) => Cell::F(-122.4194),
+                        (11, _) => Cell::S(format!("asn-label-{a}")),
+                        (_, Op::Merge) => Cell::H(Box::new(make_hist((a * 31 + t + i) as i64, 24))),
+                        _ => Cell::I((a * 100 + t + i) as i64),
+                    };
+                }
+                rows.insert(start + t as i64 * 300_000, cells);
+            }
+        }
+        acc
+    }
+
+    fn hist_count(cell: &Cell) -> u64 {
+        match cell {
+            Cell::H(h) => h.count(),
+            Cell::PackedHist(bytes) => Hist::from_bytes(bytes).expect("valid hist").count(),
+            _ => 0,
+        }
+    }
+
+    fn total_series_hist_count(acc: &Acc) -> u64 {
+        let series = group_index("series5").expect("series5 group");
+        acc.groups[series]["asn"]
+            .values
+            .values()
+            .flat_map(|rows| rows.values())
+            .flatten()
+            .map(hist_count)
+            .sum()
+    }
+
+    fn encode_acc_with_cell(hist_blob: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PARTIAL_MAGIC);
+        raw.extend_from_slice(&1u64.to_le_bytes()); // sources
+        raw.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
+        raw.extend_from_slice(&0u32.to_le_bytes()); // overview
+        raw.extend_from_slice(&1u32.to_le_bytes()); // minutes len
+        raw.extend_from_slice(&1_000i64.to_le_bytes()); // minute key
+        raw.extend_from_slice(&1u32.to_le_bytes()); // cells len
+        raw.push(4); // hist tag
+        raw.extend_from_slice(&(hist_blob.len() as u32).to_le_bytes());
+        raw.extend_from_slice(hist_blob);
+        raw.extend_from_slice(&0u32.to_le_bytes()); // fields
+        raw.extend_from_slice(&0u32.to_le_bytes()); // sessions
+        for _ in 0..GROUPS.len() {
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u32.to_le_bytes()); // sample
+        raw.extend_from_slice(&0u32.to_le_bytes()); // pivots
+        raw.extend_from_slice(&0u32.to_le_bytes()); // field_ip_sources
+        raw.push(0); // shield_join = None
+        raw.push(0); // foreign = false
+        raw
+    }
+
+    fn encode_raw_with_session_str(s_len: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PARTIAL_MAGIC);
+        raw.extend_from_slice(&1u64.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes()); // overview
+        raw.extend_from_slice(&0u32.to_le_bytes()); // minutes
+        raw.extend_from_slice(&0u32.to_le_bytes()); // fields
+        raw.extend_from_slice(&1u32.to_le_bytes()); // sessions len
+        raw.extend_from_slice(&(s_len as u32).to_le_bytes());
+        raw.resize(raw.len() + s_len, b'a');
+        raw.push(0); // ja4 = None
+        raw.extend_from_slice(&0u32.to_le_bytes()); // cells len
+        for _ in 0..GROUPS.len() {
+            raw.extend_from_slice(&0u32.to_le_bytes());
+        }
+        raw.extend_from_slice(&0u32.to_le_bytes()); // sample
+        raw.extend_from_slice(&0u32.to_le_bytes()); // pivots
+        raw.extend_from_slice(&0u32.to_le_bytes()); // field_ip_sources
+        raw.push(0); // shield_join = None
+        raw.push(0); // foreign = false
+        raw
+    }
+
+    #[test]
+    fn benchmark_decode_and_absorb_packed_v3_partial() {
+        let acc = make_synthetic_acc(2000, 30, 40);
+        let raw = acc.encode_partial();
+        let packed = acc.encode_packed_ref(PARTIAL_PART_LIMIT).expect("pack");
+        let packed_bytes: usize = packed.iter().map(Vec::len).sum();
+        let expected_hists = total_series_hist_count(&acc);
+
+        let mut decode_ms = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let decoded =
+                Acc::decode_packed_partial(packed.clone(), Unit::Day).expect("decode packed");
+            decode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(decoded.overview.len(), 24);
+            assert_eq!(decoded.minutes.len(), 1440);
+            assert_eq!(decoded.sessions.len(), 2000);
+            assert_eq!(total_series_hist_count(&decoded), expected_hists);
+        }
+
+        let mut absorb_ms = Vec::new();
+        for _ in 0..5 {
+            let mut target =
+                Acc::decode_packed_partial(packed.clone(), Unit::Day).expect("seed target");
+            let t0 = Instant::now();
+            target
+                .absorb_packed(packed.clone())
+                .expect("absorb occupied");
+            absorb_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(total_series_hist_count(&target), expected_hists * 2);
+        }
+        decode_ms.sort_by(f64::total_cmp);
+        absorb_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "partial_io bench: raw={}B packed={}B decode_med={:.2}ms (min={:.2}ms) absorb_occupied_med={:.2}ms (min={:.2}ms)",
+            raw.len(),
+            packed_bytes,
+            decode_ms[decode_ms.len() / 2],
+            decode_ms[0],
+            absorb_ms[absorb_ms.len() / 2],
+            absorb_ms[0],
+        );
+    }
+
+    #[test]
+    fn short_reads_and_interrupted_decode_identically() {
+        let acc = make_synthetic_acc(16, 4, 8);
+        let raw = acc.encode_partial();
+        let expected_hists = total_series_hist_count(&acc);
+        for chunk in [1, 7, 1024] {
+            let reader = ShortInterruptedReader {
+                data: &raw,
+                pos: 0,
+                chunk,
+                step: 0,
+            };
+            let mut decoded = Acc::new(Unit::Day);
+            decoded
+                .absorb_reader(reader, raw.len())
+                .expect("short read decode");
+            assert_eq!(decoded.overview.len(), 24);
+            assert_eq!(decoded.minutes.len(), 1440);
+            assert_eq!(decoded.sessions.len(), 16);
+            assert_eq!(total_series_hist_count(&decoded), expected_hists);
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_and_trailing_bytes_across_buffer_boundaries() {
+        let base_overhead = encode_raw_with_session_str(0).len();
+        for target_len in [base_overhead + 10, 32 * 1024, 32 * 1024 + 17] {
+            let raw = encode_raw_with_session_str(target_len - base_overhead);
+            assert_eq!(raw.len(), target_len);
+
+            let mut ok = Acc::new(Unit::Day);
+            ok.absorb_reader(io::Cursor::new(&raw), raw.len())
+                .expect("exact length");
+
+            let mut truncated = Acc::new(Unit::Day);
+            let err = truncated
+                .absorb_reader(io::Cursor::new(&raw[..raw.len() - 1]), raw.len())
+                .unwrap_err();
+            assert_eq!(err, "partial_unreadable:eof");
+
+            let mut short_declared = Acc::new(Unit::Day);
+            let err = short_declared
+                .absorb_reader(io::Cursor::new(&raw), raw.len() - 1)
+                .unwrap_err();
+            assert!(is_partial_unreadable(&err), "{err}");
+
+            let mut with_trailing = raw.clone();
+            with_trailing.push(0x42);
+            let mut trailing = Acc::new(Unit::Day);
+            let err = trailing
+                .absorb_reader(io::Cursor::new(&with_trailing), raw.len())
+                .unwrap_err();
+            assert_eq!(err, "partial_unreadable:trailing");
+        }
+    }
+
+    #[test]
+    fn handles_noncanonical_legacy_and_corrupt_hist_cells() {
+        let canonical = [VERSION_V3, 0, 0, 200, 1, 200, 1, 0, 1];
+        let mut noncanonical = canonical[..8].to_vec();
+        noncanonical.extend_from_slice(&[0x81, 0x00]); // non-canonical count = 1
+        let v2 = [VERSION, 0, 0, 200, 1, 200, 1, 0, 1];
+
+        let mut acc_canon = Acc::new(Unit::Day);
+        let raw_canon = encode_acc_with_cell(&canonical);
+        acc_canon
+            .absorb_reader(io::Cursor::new(&raw_canon), raw_canon.len())
+            .expect("canonical v3");
+        assert!(matches!(acc_canon.minutes[&1_000][0], Cell::PackedHist(_)));
+
+        let mut acc_noncanon = Acc::new(Unit::Day);
+        let raw_noncanon = encode_acc_with_cell(&noncanonical);
+        acc_noncanon
+            .absorb_reader(io::Cursor::new(&raw_noncanon), raw_noncanon.len())
+            .expect("noncanonical v3");
+        assert!(matches!(acc_noncanon.minutes[&1_000][0], Cell::H(_)));
+        assert_eq!(
+            hist_count(&acc_noncanon.minutes[&1_000][0]),
+            hist_count(&acc_canon.minutes[&1_000][0])
+        );
+
+        let mut acc_v2 = Acc::new(Unit::Day);
+        let raw_v2 = encode_acc_with_cell(&v2);
+        acc_v2
+            .absorb_reader(io::Cursor::new(&raw_v2), raw_v2.len())
+            .expect("v2");
+        assert!(matches!(acc_v2.minutes[&1_000][0], Cell::H(_)));
+        assert_eq!(
+            hist_count(&acc_v2.minutes[&1_000][0]),
+            hist_count(&acc_canon.minutes[&1_000][0])
+        );
+
+        let mut straddle = Vec::new();
+        let hist_blob = make_hist(7, 24).to_bytes().expect("encode hist");
+        straddle.extend_from_slice(PARTIAL_MAGIC);
+        straddle.extend_from_slice(&1u64.to_le_bytes());
+        straddle.extend_from_slice(&0u64.to_le_bytes());
+        straddle.extend_from_slice(&0u32.to_le_bytes());
+        straddle.extend_from_slice(&1u32.to_le_bytes());
+        straddle.extend_from_slice(&1_000i64.to_le_bytes());
+        straddle.extend_from_slice(&2u32.to_le_bytes());
+        straddle.push(3);
+        let pad_len = 32 * 1024 - (straddle.len() + 4 + 1 + 4 + 3);
+        straddle.extend_from_slice(&(pad_len as u32).to_le_bytes());
+        straddle.resize(straddle.len() + pad_len, b'x');
+        straddle.push(4);
+        straddle.extend_from_slice(&(hist_blob.len() as u32).to_le_bytes());
+        straddle.extend_from_slice(&hist_blob);
+        straddle.extend_from_slice(&0u32.to_le_bytes());
+        straddle.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..GROUPS.len() {
+            straddle.extend_from_slice(&0u32.to_le_bytes());
+        }
+        straddle.extend_from_slice(&0u32.to_le_bytes());
+        straddle.extend_from_slice(&0u32.to_le_bytes());
+        straddle.extend_from_slice(&0u32.to_le_bytes());
+        straddle.push(0);
+        straddle.push(0);
+        let mut acc_straddle = Acc::new(Unit::Day);
+        acc_straddle
+            .absorb_reader(io::Cursor::new(&straddle), straddle.len())
+            .expect("hist straddling 32 KiB buffer boundary");
+        assert!(matches!(
+            acc_straddle.minutes[&1_000][1],
+            Cell::PackedHist(_)
+        ));
+        assert_eq!(
+            hist_count(&acc_straddle.minutes[&1_000][1]),
+            make_hist(7, 24).count()
+        );
+
+        for corrupt in [
+            &[][..],
+            &[0xff][..],
+            &[VERSION_V3, 0, 0, 200, 1][..],
+            &[VERSION_V3, 0, 0, 200, 1, 200, 1, 0, 0][..],
+        ] {
+            let raw_bad = encode_acc_with_cell(corrupt);
+            let mut acc_bad = Acc::new(Unit::Day);
+            let err = acc_bad
+                .absorb_reader(io::Cursor::new(&raw_bad), raw_bad.len())
+                .unwrap_err();
+            assert_eq!(err, "partial_unreadable:hist");
+        }
     }
 }

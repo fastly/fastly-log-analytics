@@ -187,6 +187,11 @@ fn grow_buckets(buckets: &mut Vec<Bucket>, min_cap: usize) {
     }
 }
 
+pub(super) enum DecodedHist<'a> {
+    Forward(&'a [u8]),
+    Decoded(Hist),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hist {
     pub under: u64,
@@ -290,11 +295,113 @@ fn parse(
     Some((counts, range, n))
 }
 
+#[inline]
+fn read_varint_with_canonical(blob: &[u8], at: &mut usize) -> Option<(u64, bool)> {
+    if let Some(&b) = blob.get(*at).filter(|&&b| b < 0x80) {
+        *at += 1;
+        return Some((u64::from(b), true));
+    }
+    let start = *at;
+    let v = varint::get(blob, at, false)?;
+    let bytes = &blob[start..*at];
+    let last = *bytes.last()?;
+    let canonical = last != 0 && (bytes.len() < 10 || last <= 1);
+    Some((v, canonical))
+}
+
+fn backfill_v3_buckets(slice: &[u8], count: usize) -> Option<Vec<Bucket>> {
+    let mut decoded = Vec::with_capacity(count + 1);
+    let mut at = 0;
+    while at < slice.len() {
+        let raw_s = varint::get(slice, &mut at, false)?;
+        let c = varint::get(slice, &mut at, false)?;
+        let s = i16::try_from(unzigzag(raw_s)).ok()?;
+        decoded.push(Bucket::new(s, c));
+    }
+    Some(decoded)
+}
+
 impl Hist {
     /// Only current, non-empty histograms can be forwarded without remapping or saturation.
     pub(super) fn can_forward(blob: &[u8]) -> bool {
         blob.first() == Some(&VERSION_V3)
             && parse(blob, None).is_some_and(|(counts, _, n)| n > 0 || counts != [0, 0])
+    }
+
+    /// Validates a histogram blob in one pass, returning canonical non-empty v3 bytes for
+    /// forwarding or a decoded [`Hist`] without calling `shrink_to_fit`.
+    pub(super) fn decode_or_forward(blob: &[u8]) -> Option<DecodedHist<'_>> {
+        let ver = *blob.first()?;
+        if ver != VERSION_V3 {
+            if ver != VERSION && ver != VERSION_V1 {
+                return None;
+            }
+            let mut buckets = Vec::new();
+            let ([under, over], [min, max], _) = parse(blob, Some(&mut buckets))?;
+            return Some(DecodedHist::Decoded(Hist {
+                under,
+                over,
+                min,
+                max,
+                buckets,
+            }));
+        }
+        let mut at = 1;
+        let (under, c0) = read_varint_with_canonical(blob, &mut at)?;
+        let (over, c1) = read_varint_with_canonical(blob, &mut at)?;
+        let (min_zz, c2) = read_varint_with_canonical(blob, &mut at)?;
+        let (max_zz, c3) = read_varint_with_canonical(blob, &mut at)?;
+        let min = unzigzag(min_zz);
+        let max = unzigzag(max_zz);
+        let mut forward = c0 && c1 && c2 && c3;
+        let body_start = at;
+        let mut buckets = (!forward).then(Vec::new);
+        let mut n = 0usize;
+        let mut prev_slot: Option<i16> = None;
+        while at < blob.len() {
+            let entry_start = at;
+            let (raw_s, cs) = if forward {
+                read_varint_with_canonical(blob, &mut at)?
+            } else {
+                (varint::get(blob, &mut at, false)?, false)
+            };
+            let (c, cc) = if forward {
+                read_varint_with_canonical(blob, &mut at)?
+            } else {
+                (varint::get(blob, &mut at, false)?, false)
+            };
+            if c == 0 {
+                return None;
+            }
+            let s = i16::try_from(unzigzag(raw_s)).ok()?;
+            if s >= UNDER || prev_slot.is_some_and(|p| p >= s) {
+                return None;
+            }
+            if forward && (!cs || !cc || c > MAX_BUCKET_COUNT) {
+                forward = false;
+                let mut decoded = if n > 0 {
+                    backfill_v3_buckets(&blob[body_start..entry_start], n)?
+                } else {
+                    Vec::new()
+                };
+                decoded.push(Bucket::new(s, c));
+                buckets = Some(decoded);
+            } else if let Some(decoded) = &mut buckets {
+                decoded.push(Bucket::new(s, c));
+            }
+            n += 1;
+            prev_slot = Some(s);
+        }
+        if forward && (n > 0 || under != 0 || over != 0) {
+            return Some(DecodedHist::Forward(blob));
+        }
+        Some(DecodedHist::Decoded(Hist {
+            under,
+            over,
+            min,
+            max,
+            buckets: buckets.unwrap_or_default(),
+        }))
     }
 
     pub fn add(&mut self, v: i64) {
@@ -554,5 +661,160 @@ mod tests {
         assert_eq!(Hist::packed_max(&encoded), Some(7_500_000));
         assert_eq!(Hist::packed_max(&[]), None);
         assert_eq!(Hist::packed_max(&[VERSION, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn decode_or_forward_forwards_canonical_non_empty_v3() {
+        let with_bucket = [VERSION_V3, 0, 0, 200, 1, 200, 1, 0, 1];
+        assert!(matches!(
+            Hist::decode_or_forward(&with_bucket),
+            Some(DecodedHist::Forward(b)) if b == with_bucket
+        ));
+        let under_only = [VERSION_V3, 1, 0, 0, 0];
+        assert!(matches!(
+            Hist::decode_or_forward(&under_only),
+            Some(DecodedHist::Forward(b)) if b == under_only
+        ));
+        let over_only = [VERSION_V3, 0, 1, 0, 0];
+        assert!(matches!(
+            Hist::decode_or_forward(&over_only),
+            Some(DecodedHist::Forward(b)) if b == over_only
+        ));
+    }
+
+    #[test]
+    fn decode_or_forward_decodes_empty_v3_and_legacy_v1_v2() {
+        let empty_v3 = [VERSION_V3, 0, 0, 0, 0];
+        assert!(matches!(
+            Hist::decode_or_forward(&empty_v3),
+            Some(DecodedHist::Decoded(h)) if h.is_empty()
+        ));
+
+        let v2 = [VERSION, 1, 2, 200, 1, 200, 1, 5, 3];
+        let expected_v2 = Hist::from_bytes(&v2).unwrap();
+        assert!(matches!(
+            Hist::decode_or_forward(&v2),
+            Some(DecodedHist::Decoded(h)) if h == expected_v2
+        ));
+
+        let v1 = [VERSION_V1, 0, 0, 200, 1, 200, 1, 0, 2, 1, 4];
+        let expected_v1 = Hist::from_bytes(&v1).unwrap();
+        assert!(matches!(
+            Hist::decode_or_forward(&v1),
+            Some(DecodedHist::Decoded(h)) if h == expected_v1
+        ));
+    }
+
+    #[test]
+    fn decode_or_forward_decodes_noncanonical_and_saturating_v3() {
+        let mut header_noncanon = vec![VERSION_V3, 0x80, 0x00, 0, 200, 1, 200, 1, 0, 1, 2, 3];
+        let expected_header = Hist::from_bytes(&header_noncanon).unwrap();
+        assert!(matches!(
+            Hist::decode_or_forward(&header_noncanon),
+            Some(DecodedHist::Decoded(h)) if h == expected_header
+        ));
+
+        let mut mid_noncanon_count = vec![VERSION_V3, 0, 0, 200, 1, 200, 1];
+        mid_noncanon_count.extend_from_slice(&[0, 5, 2, 0x81, 0x00, 4, 7]);
+        let expected_count = Hist::from_bytes(&mid_noncanon_count).unwrap();
+        assert!(matches!(
+            Hist::decode_or_forward(&mid_noncanon_count),
+            Some(DecodedHist::Decoded(h)) if h == expected_count
+        ));
+
+        let mut mid_noncanon_slot = vec![VERSION_V3, 0, 0, 200, 1, 200, 1];
+        mid_noncanon_slot.extend_from_slice(&[0, 5, 0x82, 0x00, 3, 4, 7]);
+        let expected_slot = Hist::from_bytes(&mid_noncanon_slot).unwrap();
+        assert!(matches!(
+            Hist::decode_or_forward(&mid_noncanon_slot),
+            Some(DecodedHist::Decoded(h)) if h == expected_slot
+        ));
+
+        let mut noncanon_10byte = vec![VERSION_V3, 0, 0, 200, 1, 200, 1, 0];
+        noncanon_10byte.extend_from_slice(&[0xff; 9]);
+        noncanon_10byte.push(0x7f);
+        let expected_10byte = Hist::from_bytes(&noncanon_10byte).unwrap();
+        assert_eq!(expected_10byte.buckets[0].count(), MAX_BUCKET_COUNT);
+        assert!(matches!(
+            Hist::decode_or_forward(&noncanon_10byte),
+            Some(DecodedHist::Decoded(h)) if h == expected_10byte
+        ));
+
+        let mut over_max = vec![VERSION_V3, 0, 0, 200, 1, 200, 1, 0, 2, 2];
+        varint::put(&mut over_max, MAX_BUCKET_COUNT + 1);
+        over_max.extend_from_slice(&[4, 9]);
+        let expected_over = Hist::from_bytes(&over_max).unwrap();
+        assert_eq!(expected_over.buckets[1].count(), MAX_BUCKET_COUNT);
+        assert!(matches!(
+            Hist::decode_or_forward(&over_max),
+            Some(DecodedHist::Decoded(h)) if h == expected_over
+        ));
+
+        let mut first_over_max = vec![VERSION_V3, 0, 0, 200, 1, 200, 1, 0];
+        varint::put(&mut first_over_max, MAX_BUCKET_COUNT + 5);
+        let expected_first = Hist::from_bytes(&first_over_max).unwrap();
+        assert_eq!(expected_first.buckets[0].count(), MAX_BUCKET_COUNT);
+        assert!(matches!(
+            Hist::decode_or_forward(&first_over_max),
+            Some(DecodedHist::Decoded(h)) if h == expected_first
+        ));
+
+        header_noncanon.extend_from_slice(&[2, 0]);
+        assert!(Hist::decode_or_forward(&header_noncanon).is_none());
+    }
+
+    #[test]
+    fn decode_or_forward_rejects_corrupt_and_truncated_blobs() {
+        let mut under_slot = vec![VERSION_V3, 0, 0, 0, 0];
+        varint::put(&mut under_slot, zigzag(i64::from(UNDER)));
+        under_slot.push(1);
+
+        let mut over_slot = vec![VERSION_V3, 0, 0, 0, 0];
+        varint::put(&mut over_slot, zigzag(i64::from(OVER)));
+        over_slot.push(1);
+
+        let mut slot_overflow = vec![VERSION_V3, 0, 0, 0, 0];
+        varint::put(&mut slot_overflow, zigzag(i64::from(i16::MAX) + 1));
+        slot_overflow.push(1);
+
+        let mut eleven_byte = vec![VERSION_V3, 0, 0, 0, 0, 0];
+        eleven_byte.extend(std::iter::repeat_n(0x80, 10));
+        eleven_byte.push(0x00);
+
+        let mut bad_after_fallback = vec![VERSION_V3, 0, 0, 0, 0];
+        bad_after_fallback.extend_from_slice(&[0, 1, 2, 0x81, 0x00, 2, 1]);
+
+        let mut bad_v2 = vec![VERSION, 0, 0, 0, 0];
+        varint::put(&mut bad_v2, BUCKETS as u64);
+        bad_v2.push(1);
+
+        let mut bad_v1 = vec![VERSION_V1, 0, 0, 0, 0, BUCKETS_V1 as u8, 1];
+        let cases: [&[u8]; 15] = [
+            &[],
+            &[0],
+            &[4, 0, 0, 0, 0],
+            &[VERSION_V3, 0, 0, 0],
+            &[VERSION_V3, 0, 0, 200, 1, 200, 1, 0],
+            &[VERSION_V3, 0, 0, 0, 0, 0, 0],
+            &[VERSION_V3, 0, 0, 0, 0, 4, 1, 2, 1],
+            &[VERSION_V3, 0, 0, 0, 0, 4, 1, 4, 1],
+            &[VERSION_V3, 0x80, 0x00, 0, 0, 0, 4, 1, 2, 1],
+            &under_slot,
+            &over_slot,
+            &slot_overflow,
+            &eleven_byte,
+            &bad_after_fallback,
+            &bad_v2,
+        ];
+        for blob in cases {
+            assert!(Hist::decode_or_forward(blob).is_none(), "{blob:?}");
+            assert!(Hist::from_bytes(blob).is_none(), "{blob:?}");
+        }
+        assert!(Hist::decode_or_forward(&bad_v1).is_none());
+        assert!(Hist::from_bytes(&bad_v1).is_none());
+        bad_v1[5] = 0;
+        bad_v1[6] = 0;
+        assert!(Hist::decode_or_forward(&bad_v1).is_none());
+        assert!(Hist::from_bytes(&bad_v1).is_none());
     }
 }
