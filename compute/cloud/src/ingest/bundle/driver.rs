@@ -6957,21 +6957,22 @@ mod tests {
 
         // Rebuild the exact same head_key with a new incompatible part stream, but fail put(head).
         *rt.fail_head_key.borrow_mut() = Some(head_key.clone());
-        let err = ctx
-            .build_with_sizes::<MultiPartFold>(
-                Job {
-                    sources: sources[..2].to_vec(),
-                    partials: Vec::new(),
-                    final_key: None,
-                    folder: folder.clone(),
-                    start: HOUR,
-                    unit: Unit::Hour,
-                    coverage: None,
-                },
-                None,
-                &BTreeMap::new(),
-            )
-            .unwrap_err();
+        let err = match ctx.build_with_sizes::<MultiPartFold>(
+            Job {
+                sources: sources[..2].to_vec(),
+                partials: Vec::new(),
+                final_key: None,
+                folder: folder.clone(),
+                start: HOUR,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+            &BTreeMap::new(),
+        ) {
+            Ok(_) => panic!("expected put(head) failure"),
+            Err(err) => err,
+        };
         assert_eq!(err, "put_http_500");
 
         let tag2_parts: Vec<String> = rt
@@ -7005,21 +7006,22 @@ mod tests {
         // ETag mismatch on continuation part aborts before touching head.
         *rt.fail_head_key.borrow_mut() = None;
         rt.bad_etag_part.set(true);
-        let etag_err = ctx
-            .build_with_sizes::<MultiPartFold>(
-                Job {
-                    sources: sources[..2].to_vec(),
-                    partials: Vec::new(),
-                    final_key: None,
-                    folder: folder.clone(),
-                    start: HOUR,
-                    unit: Unit::Hour,
-                    coverage: None,
-                },
-                None,
-                &BTreeMap::new(),
-            )
-            .unwrap_err();
+        let etag_err = match ctx.build_with_sizes::<MultiPartFold>(
+            Job {
+                sources: sources[..2].to_vec(),
+                partials: Vec::new(),
+                final_key: None,
+                folder: folder.clone(),
+                start: HOUR,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            None,
+            &BTreeMap::new(),
+        ) {
+            Ok(_) => panic!("expected continuation part etag mismatch"),
+            Err(err) => err,
+        };
         assert_eq!(etag_err, "etag_mismatch");
         assert_eq!(rt.inner.objects.borrow()[&head_key], head1);
 

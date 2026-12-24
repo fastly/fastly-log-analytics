@@ -1046,7 +1046,10 @@ impl Acc {
                         Ok(0) => return Ok(()),
                         Ok(_) => return Err("partial_unreadable:trailing".to_string()),
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(e) => return Err(Self::read_error(&e)),
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return Err("partial_unreadable:eof".to_string())
+                        }
+                        Err(_) => return Err("partial_unreadable:trailing".to_string()),
                     }
                 }
             }
@@ -1929,14 +1932,18 @@ mod tests {
         let small = encode_raw_with_session_str(16);
         let large = encode_raw_with_session_str(40 * 1024);
         let header_to_session_str = PARTIAL_MAGIC.len() + 8 + 8 + 4 + 4 + 4 + 4 + 4;
-        for (raw, limit) in [
-            (&small, 10),
-            (&large, header_to_session_str),
-            (&small, small.len()),
+        for (raw, limit, non_eof_expected) in [
+            (&small, 10, "partial_unreadable:zstd_read"),
+            (
+                &large,
+                header_to_session_str,
+                "partial_unreadable:zstd_read",
+            ),
+            (&small, small.len(), "partial_unreadable:trailing"),
         ] {
             for (kind, expected) in [
                 (io::ErrorKind::UnexpectedEof, "partial_unreadable:eof"),
-                (io::ErrorKind::Other, "partial_unreadable:zstd_read"),
+                (io::ErrorKind::Other, non_eof_expected),
             ] {
                 let mut acc = Acc::new(Unit::Day);
                 let reader = ErrorAfterPrefixReader {
