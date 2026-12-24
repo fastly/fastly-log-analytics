@@ -1340,6 +1340,149 @@ fn read_live_reports_cache_budget_bytes_limit_and_bucket_limit_reasons() {
 }
 
 #[test]
+fn read_live_cache_falls_back_on_stale_cursor_confirmation() {
+    struct CursorErrRt {
+        inner: Rt,
+        cache_ops: Cell<u32>,
+        cursor_error: Cell<&'static str>,
+    }
+    impl SetupStores for CursorErrRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for CursorErrRt {
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.config(name)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.secret(name)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, live: bool) -> Result<Value, String> {
+            self.inner.checks(live)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn cache_ops(&self) -> u32 {
+            self.cache_ops.get()
+        }
+        fn kv_ops(&self) -> u32 {
+            self.inner.kv_ops()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key.starts_with("logs:cursor:") {
+                self.inner
+                    .cursor_reads
+                    .set(self.inner.cursor_reads.get() + 1);
+                return Err(self.cursor_error.get().into());
+            }
+            self.inner.admin_get(key)
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.cache_ops.set(self.cache_ops.get() + 1);
+            self.inner.core_cache_lookup(key)
+        }
+    }
+
+    let rt = CursorErrRt {
+        inner: Rt::on_shield(),
+        cache_ops: Cell::new(0),
+        cursor_error: Cell::new("admin_state_confirmation_stale"),
+    };
+    let expected_row = json!({"timestamp": (NOW_MIN * 60_000) as i64, "event_id": "recent-1"});
+    let old_row =
+        json!({"timestamp": ((NOW_MIN - MAX_SCAN_MIN - 10) * 60_000) as i64, "event_id": "old-1"});
+    rt.inner
+        .put_bucket(LogKind::FosUsage, "global", NOW_MIN, 0, &[expected_row]);
+    rt.inner.put_bucket(
+        LogKind::FosUsage,
+        "global",
+        NOW_MIN - MAX_SCAN_MIN - 10,
+        0,
+        &[old_row],
+    );
+
+    let mut cursor = Some(LIVE_CACHE_CURSOR.to_owned());
+    let mut collected = BTreeSet::new();
+    let mut pages = 0;
+    while let Some(cur) = cursor.take() {
+        rt.cache_ops.set(0);
+        rt.inner.cursor_reads.set(0);
+        let page = read_live(
+            &rt,
+            "global",
+            LogKind::FosUsage,
+            None,
+            Some(MAX_PAGE),
+            Some(&cur),
+        )
+        .unwrap();
+        assert!(page.truncated, "page {pages} must report truncated");
+        assert_eq!(
+            page.truncation_reason,
+            Some("cursor_unavailable"),
+            "page {pages} must preserve cursor_unavailable"
+        );
+        if pages > 0 {
+            assert_eq!(rt.inner.cursor_reads.get(), 0);
+        }
+        collected.extend(
+            page.rows
+                .iter()
+                .map(|r| r["event_id"].as_str().unwrap().to_owned()),
+        );
+        cursor = page.next_cursor;
+        pages += 1;
+        assert!(pages <= 5);
+    }
+    assert!(pages > 1);
+    assert_eq!(collected, BTreeSet::from(["recent-1".to_owned()]));
+
+    rt.cache_ops.set(0);
+    let legacy = read_live(&rt, "global", LogKind::FosUsage, None, None, None).unwrap();
+    assert!(legacy.truncated);
+    assert_eq!(legacy.truncation_reason, Some("cursor_unavailable"));
+    assert_eq!(legacy.rows[0]["event_id"], "recent-1");
+
+    rt.cursor_error.set("admin_state_lookup_failed");
+    assert_eq!(
+        read_live(
+            &rt,
+            "global",
+            LogKind::FosUsage,
+            None,
+            None,
+            Some(LIVE_CACHE_CURSOR),
+        )
+        .unwrap_err(),
+        "admin_state_lookup_failed".into()
+    );
+    assert_eq!(
+        read_live(&rt, "global", LogKind::FosUsage, None, None, None).unwrap_err(),
+        "admin_state_lookup_failed".into()
+    );
+}
+
+#[test]
 fn redact_preserves_secstore_reads_counter_but_drops_secret_reads() {
     let cleaned = redact(json!({"kv_ops": 2, "secstore_reads": 3, "secret_reads": 3}));
     assert_eq!(cleaned, json!({"kv_ops": 2, "secstore_reads": 3}));
