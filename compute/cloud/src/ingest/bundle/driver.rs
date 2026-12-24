@@ -6068,7 +6068,7 @@ mod tests {
             "open_partials": { TABLE: { HOUR.to_string(): ["p1"] } },
             "closed_present": { TABLE: { (DAY - DAY_S).to_string(): [DAY - DAY_S] } },
             "idle_datasets": [TABLE],
-            "attempted_datasets": [CMCD_TABLE],
+            "attempted_datasets": [TABLE],
         });
         let resp = handle_authorized_worker(&rt, &make_req(body), Instant::now());
         assert_eq!(resp.status, 200);
@@ -6085,7 +6085,7 @@ mod tests {
         );
         assert_eq!(
             parsed["reports"]["attempted_datasets"],
-            serde_json::json!([CMCD_TABLE])
+            serde_json::json!([TABLE])
         );
     }
 

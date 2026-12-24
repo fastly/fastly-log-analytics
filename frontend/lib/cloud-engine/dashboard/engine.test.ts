@@ -1868,7 +1868,7 @@ describe("dashboard filters", () => {
     ).toBe(2);
   });
 
-  it("gives identical numeric filter counts on the rollup, hyparquet and DuckDB paths", async () => {
+  it("gives identical numeric filter counts on the hyparquet and DuckDB paths", async () => {
     const numericRows = [
       row(1, { ttl: 3600, age: 0 }),
       row(2, { ttl: 3600, age: 120 }),
@@ -1924,21 +1924,68 @@ describe("dashboard filters", () => {
       });
 
       const fetchedBefore = warm.log.files.length;
-      const rollupRun = await runDashboard(warm, { from, to, filters });
-      expect(warm.log.files.length).toBe(fetchedBefore);
+      const warmRun = await runDashboard(warm, { from, to, filters });
+      if (fetchedBefore === files.length) {
+        // ttl/age were removed from CARD_FIELDS (376428652), so only the first filtered pass fetches for DuckDB.
+        expect(warm.log.files.length).toBe(fetchedBefore + files.length);
+      } else {
+        expect(warm.log.files.length).toBe(fetchedBefore);
+      }
 
       expect({
         filters,
         hyparquet: hyparquet.totalRequests,
         duckdb: duckdbRun.totalRequests,
-        rollup: rollupRun.totalRequests,
+        warm: warmRun.totalRequests,
       }).toEqual({
         filters,
         hyparquet: expected,
         duckdb: expected,
-        rollup: expected,
+        warm: expected,
       });
     }
+  });
+
+  it("serves numeric card-field filters from cached rollups without re-fetching", async () => {
+    const statusRows = [
+      row(1, { status: 200 }),
+      row(2, { status: 404 }),
+      row(3, { status: 500 }),
+    ];
+    const from = "2026-10-29T10:00:00Z";
+    const to = "2026-10-29T10:05:00Z";
+    const files = await Promise.all(
+      statusRows.map(async (r, i) => ({
+        key: `pq/card-num-${i}.parquet`,
+        bytes: await parquetFixture([r]),
+      })),
+    );
+    const manifest = [
+      {
+        files: files.map(({ key }) => manifestEntry(key, from, to, 1)),
+        next_cursor: null,
+        complete: true,
+      },
+    ];
+    const buffers = Object.fromEntries(files.map((x) => [x.key, x.bytes]));
+    const warm = fixtureSource(manifest, buffers);
+    await runDashboard(warm, { from, to });
+    const fetchedBefore = warm.log.files.length;
+    expect(fetchedBefore).toBe(files.length);
+
+    const byStatus = await runDashboard(warm, {
+      from,
+      to,
+      filters: [f("include", "status", "404")],
+    });
+    const byWildcard = await runDashboard(warm, {
+      from,
+      to,
+      filters: [f("exclude", "status", "5*")],
+    });
+    expect(warm.log.files.length).toBe(fetchedBefore);
+    expect(byStatus.totalRequests).toBe(1);
+    expect(byWildcard.totalRequests).toBe(2);
   });
 
   it("matches conn_requests display bucket filters across hyparquet, DuckDB, and cached rollups", async () => {

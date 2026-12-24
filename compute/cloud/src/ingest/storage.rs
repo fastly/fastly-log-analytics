@@ -1113,19 +1113,21 @@ mod tests {
             remaining: Cell::new(remaining),
             calls: Cell::new(0),
         };
-        let store_for = |rt: &ReserveRt| Store {
-            runtime: rt,
-            service: &service,
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            started: Instant::now(),
-            vcpu_start: 0,
-        };
+        fn store_for<'a>(rt: &'a ReserveRt, svc: &'a Service) -> Store<'a, ReserveRt> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            }
+        }
 
         // 12 calls with reserve=11 cannot afford a retry (needs reserve + 2 = 13).
         let rt_low = make(12);
         assert_eq!(
-            store_for(&rt_low).get_direct_with_reserve("k", 16, 11),
+            store_for(&rt_low, &service).get_direct_with_reserve("k", 16, 11),
             Err("get_http_503".to_owned())
         );
         assert_eq!(rt_low.calls.get(), 1);
@@ -1134,7 +1136,7 @@ mod tests {
         // 13 calls with reserve=11 retries once and preserves the 11 reserved calls.
         let rt_ok = make(13);
         assert_eq!(
-            store_for(&rt_ok).get_direct_with_reserve("k", 16, 11),
+            store_for(&rt_ok, &service).get_direct_with_reserve("k", 16, 11),
             Ok(Some(b"ok".to_vec()))
         );
         assert_eq!(rt_ok.calls.get(), 2);
@@ -1143,7 +1145,7 @@ mod tests {
         // Default get_direct uses reserve=0 and retries with 2 calls remaining.
         let rt_default = make(2);
         assert_eq!(
-            store_for(&rt_default).get_direct("k", 16),
+            store_for(&rt_default, &service).get_direct("k", 16),
             Ok(Some(b"ok".to_vec()))
         );
         assert_eq!(rt_default.calls.get(), 2);

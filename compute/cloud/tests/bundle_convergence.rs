@@ -2059,8 +2059,51 @@ fn catalog_block_walk_records_inventory_blocks_for_worker_pass_continuation() {
     let fake = Fake::default();
     let svc = service_with_period(LIVE_PERIOD_S);
     let bodies = bodies();
-    for m in 0..22 {
-        commit_minute(&fake, &svc, BASE + m * 60, &bodies);
+    // Seed > MAX_BLOCK_ENTRIES (256) files in BASE so the hour spans multiple catalog blocks.
+    for batch in 0..3 {
+        let mut files = Vec::new();
+        let mut summaries = Vec::new();
+        for i in 0..90 {
+            let start = BASE + ((batch * 30 + i / 3) as i64 % 60) * 60;
+            let id = format!("b{batch}p{i}");
+            let key = summary::summary_key(WINDOWS, start, start + 60, &id, 4);
+            let body = bodies[(batch * 90 + i) % bodies.len()].clone();
+            summaries.push(Output {
+                key: key.clone(),
+                rows: 4,
+                bytes: body.len() as u64,
+                ..Default::default()
+            });
+            fake.bucket.borrow_mut().insert(key, body);
+            files.push(Output {
+                key: ingest::processed_key("processed/request/", start, start + 60, &id, 4),
+                rows: 4,
+                bytes: 1000,
+                ..Default::default()
+            });
+        }
+        fake.new_execution();
+        let record = fake.kv.borrow().get(ingest::WATERMARK_KEY).cloned();
+        let previous = record
+            .as_ref()
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| json!({}));
+        let mut value = catalog::prepare(
+            &store(&fake, &svc),
+            &previous,
+            "commit",
+            "schema",
+            &files,
+            &summaries,
+            &[],
+            &[],
+        )
+        .unwrap();
+        value["key"] = raw_key(BASE).into();
+        let generation = record.map_or(1, |(generation, _)| generation + 1);
+        fake.kv
+            .borrow_mut()
+            .insert(ingest::WATERMARK_KEY.into(), (generation, value));
     }
     fake.now.set(BASE + 2 * HOUR);
     let mut wm = fake.kv.borrow()[ingest::WATERMARK_KEY].1.clone();

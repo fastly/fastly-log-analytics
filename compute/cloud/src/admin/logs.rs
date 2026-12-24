@@ -2616,6 +2616,9 @@ fn bundle_stage<R: Runtime>(
                 if !pass_cache.idle_datasets.is_empty() {
                     body["idle_datasets"] = json!(&pass_cache.idle_datasets);
                 }
+                if !pass_cache.attempted_datasets.is_empty() {
+                    body["attempted_datasets"] = json!(&pass_cache.attempted_datasets);
+                }
                 let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
                 let reply = runtime
                     .worker_dispatch(&requests, wall + COMPACT_REPLY_MARGIN)
@@ -2658,6 +2661,7 @@ fn bundle_stage<R: Runtime>(
                 pass_cache.open_checks = next.open_checks;
                 pass_cache.open_partials = next.open_partials;
                 pass_cache.closed_present = next.closed_present;
+                pass_cache.attempted_datasets = next.attempted_datasets;
                 let mut progressed = false;
                 if let Some(res) = next.request {
                     match res {

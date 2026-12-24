@@ -389,7 +389,7 @@ impl FastlyRuntime {
             "api_fastly",
             STATE_CONFIRMATION_TIMEOUT,
         )?;
-        let status = response.get_status().as_u16();
+        let mut status = response.get_status().as_u16();
         let expected_ts = self.admin_writes.borrow().get(key).copied();
         self.admin_event(json!({
             "event": "admin.state.confirm",
@@ -425,9 +425,54 @@ impl FastlyRuntime {
             Some(crate::admin::Record { generation, value })
         };
         if status == 404 {
-            if alternate && compact {
+            if alternate && self.budget.remaining() > 1 {
+                let primary_path = format!(
+                    "/resources/stores/kv/{store}/keys/{}",
+                    crate::admin::transport::encode_kv_key(key)
+                );
+                let retry_started = Instant::now();
+                self.budget.charge()?;
+                self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+                self.record_kv_class(false);
+                let retry_resp = bounded_send_with_timeout(
+                    Request::get(format!("https://api.fastly.com{primary_path}"))
+                        .with_header("fastly-key", token)
+                        .with_header("cache-control", "no-cache, no-store, max-age=0")
+                        .with_header("pragma", "no-cache"),
+                    "api_fastly",
+                    STATE_CONFIRMATION_TIMEOUT,
+                )?;
+                let retry_status = retry_resp.get_status().as_u16();
+                self.admin_event(json!({
+                    "event": "admin.state.confirm",
+                    "alternate_path": false,
+                    "retry_after_alternate_404": true,
+                    "level": if retry_status == 200 { "info" } else { "error" },
+                    "status": retry_status,
+                    "duration_ms": retry_started.elapsed().as_millis(),
+                    "coordination_key": coordination_key_label(key),
+                    "generation": retry_resp.get_header_str("generation"),
+                    "expected_written_ms": expected_ts,
+                    "api_cache": retry_resp.get_header_str("x-cache"),
+                    "api_pop": retry_resp.get_header_str("x-served-by"),
+                    "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
+                    "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
+                }));
+                if retry_status == 200 {
+                    response = retry_resp;
+                    status = retry_status;
+                } else if retry_status == 404 {
+                    if coordinated {
+                        return Err("admin_state_confirmation_stale".into());
+                    }
+                } else {
+                    return Err("admin_state_confirmation_rejected".into());
+                }
+            } else if alternate && (compact || coordinated) {
                 return Err("admin_state_confirmation_stale".into());
             }
+        }
+        if status == 404 {
             if let Some(record) = min_expected_ts.and_then(|expected| {
                 read_local_kv().filter(|r| {
                     r.value["_kv_written_ms"]
@@ -1136,20 +1181,32 @@ impl Runtime for FastlyRuntime {
                                         generation: raw_gen,
                                         value: raw_val,
                                     };
-                                    if let Ok(Some(fresh)) = self.admin_get_fresh_with_local(
+                                    match self.admin_get_fresh_with_local(
                                         key,
                                         &token,
                                         Some(Some(local)),
                                     ) {
-                                        if crate::admin::transport::should_adopt_fresh_record(
-                                            &generation,
-                                            cur_is_dead,
-                                            &value,
-                                            &fresh,
-                                            Some(&coord),
-                                        ) {
-                                            return Ok(Some(fresh));
+                                        Ok(Some(fresh)) => {
+                                            if crate::admin::transport::should_adopt_fresh_record(
+                                                &generation,
+                                                cur_is_dead,
+                                                &value,
+                                                &fresh,
+                                                Some(&coord),
+                                            ) {
+                                                return Ok(Some(fresh));
+                                            }
+                                            if cur_is_dead {
+                                                return Err("admin_state_confirmation_stale".into());
+                                            }
                                         }
+                                        Ok(None) if cur_is_dead => {
+                                            return Err("admin_state_confirmation_stale".into());
+                                        }
+                                        Err(err) if cur_is_dead => {
+                                            return Err(err);
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }

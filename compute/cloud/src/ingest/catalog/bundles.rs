@@ -1062,14 +1062,16 @@ mod tests {
             }
             (objects, refs)
         };
-        let make_store = |rt: &MockRt| Store {
-            runtime: rt,
-            service: &svc,
-            access_key: "ak".into(),
-            secret_key: "sk".into(),
-            started: Instant::now(),
-            vcpu_start: 0,
-        };
+        fn make_store<'a>(rt: &'a MockRt, svc: &'a crate::admin::Service) -> Store<'a, MockRt> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            }
+        }
 
         // 1. Open hour closes at unchanged head mid-walk: keeps visited blocks and cursor.
         let (objects, refs) = make_chain(8);
@@ -1078,7 +1080,7 @@ mod tests {
             remaining: Cell::new(2),
             gets: Cell::new(0),
         };
-        let store = make_store(&rt);
+        let store = make_store(&rt, &svc);
         let mut inv = Inventory::new(hour, None, 4, Some(refs[3].clone()), false);
         assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 1)));
         assert_eq!(inv.visited_blocks, BTreeSet::from([refs[3].key.clone()]));
