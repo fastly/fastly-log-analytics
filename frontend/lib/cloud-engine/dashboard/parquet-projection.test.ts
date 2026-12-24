@@ -630,6 +630,11 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(8), fileSize, Math.ceil(fileSize * 0.60))).toBe(true);
     expect(shouldFallbackToWhole(planWith(8), fileSize, Math.floor(fileSize * 0.10))).toBe(false);
     expect(shouldFallbackToWhole(planWith(13), 1_650_000, Math.floor(1_650_000 * 0.37))).toBe(false);
+    // Sub-4 MiB compacts at 8–15 ranges fall back to whole GET at >= 45% to avoid high HTTP 206 fan-out.
+    expect(shouldFallbackToWhole(planWith(8), 1_650_000, Math.floor(1_650_000 * 0.44))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(8), 1_650_000, Math.ceil(1_650_000 * 0.45))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(10), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(7), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.25))).toBe(true);
     const eightMibFile = 8 * 1024 * 1024;
     const mediumLargeFile = 12 * 1024 * 1024;

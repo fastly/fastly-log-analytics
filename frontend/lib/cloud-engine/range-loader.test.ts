@@ -951,24 +951,25 @@ describe("Cloud first-page analytical range loading", () => {
   it("skips data fetches for files lacking all requireAnyColumns", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const withCmcd = parquetWriteBuffer({
-      codec: "SNAPPY",
+      codec: "UNCOMPRESSED",
       rowGroupSize: 500,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 1000 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
         { name: "status", type: "INT32", data: Array.from({ length: 1000 }, () => 200) },
-        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"x".repeat(200)}/${i}`) },
+        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"x".repeat(300)}/${i}`) },
         { name: "cmcd_sid", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `s${i % 3}`) },
       ],
     });
     const withoutCmcd = parquetWriteBuffer({
-      codec: "SNAPPY",
+      codec: "UNCOMPRESSED",
       rowGroupSize: 500,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 1000 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
         { name: "status", type: "INT32", data: Array.from({ length: 1000 }, () => 200) },
-        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/p/${i}`) },
+        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/p/${"y".repeat(300)}/${i}`) },
       ],
     });
+    expect(withoutCmcd.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
     const files = [
       { ...file, key: "processed/request/has-cmcd.parquet", size: withCmcd.byteLength, etag: '"c1"' },
       { ...file, key: "processed/request/no-cmcd.parquet", size: withoutCmcd.byteLength, etag: '"c2"' },
@@ -995,7 +996,7 @@ describe("Cloud first-page analytical range loading", () => {
         requireAnyColumns: ["cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot"],
       },
     });
-    // no-cmcd.parquet only gets a single footer probe, never a whole-file fetch or data ranges.
+    // no-cmcd.parquet (> anyUpToBytes) only gets a single footer probe, never a whole-file fetch or data ranges.
     expect(wholeKeys).not.toContain(files[1].key);
     expect(rangeKeys.filter((k) => k === files[1].key)).toHaveLength(1);
     const rows = await getDuckDBEngine().executeSql("SELECT count(*) AS count FROM requests");
@@ -1005,25 +1006,26 @@ describe("Cloud first-page analytical range loading", () => {
   it("prunes all-null row groups and files for requireAnyColumns via footer statistics without fetching data ranges", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const allNullScored = parquetWriteBuffer({
-      codec: "SNAPPY",
+      codec: "UNCOMPRESSED",
       rowGroupSize: 500,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 1000 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
         { name: "status", type: "INT32", data: Array.from({ length: 1000 }, () => 200) },
-        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"x".repeat(200)}/${i}`) },
+        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"x".repeat(300)}/${i}`) },
         { name: "edge_score", type: "INT32", data: Array.from({ length: 1000 }, () => null) },
       ],
     });
     const partialScored = parquetWriteBuffer({
-      codec: "SNAPPY",
+      codec: "UNCOMPRESSED",
       rowGroupSize: 500,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 1000 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
         { name: "status", type: "INT32", data: Array.from({ length: 1000 }, () => 200) },
-        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"y".repeat(200)}/${i}`) },
+        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"y".repeat(300)}/${i}`) },
         { name: "edge_score", type: "INT32", data: Array.from({ length: 1000 }, (_, i) => (i >= 500 ? 75 : null)) },
       ],
     });
+    expect(allNullScored.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
     const files = [
       { ...file, key: "processed/request/all-null-score.parquet", size: allNullScored.byteLength, etag: '"s1"' },
       { ...file, key: "processed/request/partial-score.parquet", size: partialScored.byteLength, etag: '"s2"' },
@@ -1051,11 +1053,159 @@ describe("Cloud first-page analytical range loading", () => {
         requireAnyColumns: ["edge_score"],
       },
     });
-    // all-null-score.parquet has edge_score in schema but 100% null across all RGs -> 1 footer probe, 0 data ranges, 0 whole fetches.
+    // all-null-score.parquet (> anyUpToBytes) has edge_score in schema but 100% null across all RGs -> 1 footer probe, 0 data ranges, 0 whole fetches.
     expect(wholeKeys).not.toContain(files[0].key);
     expect(rangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
     const rows = await getDuckDBEngine().executeSql("SELECT count(*) AS count FROM requests");
     expect(rows).toEqual([{ count: 500 }]);
+  });
+
+  it("reads files <= anyUpToBytes whole-first with requireAnyColumns while still pruning absent and larger files", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const tinyScored = parquetWriteBuffer({
+      codec: "SNAPPY",
+      rowGroupSize: 100,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 100 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "edge_score", type: "INT32", data: Array.from({ length: 100 }, () => 80) },
+      ],
+    });
+    const tinyUnscored = parquetWriteBuffer({
+      codec: "SNAPPY",
+      rowGroupSize: 100,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 100 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: 100 }, () => 200) },
+      ],
+    });
+    const largeUnscored = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 500,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 1000 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "url", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `/wide/${"z".repeat(300)}/${i}`) },
+      ],
+    });
+    expect(tinyScored.byteLength).toBeLessThanOrEqual(wholeReadLimits.anyUpToBytes);
+    expect(tinyUnscored.byteLength).toBeLessThanOrEqual(wholeReadLimits.anyUpToBytes);
+    expect(largeUnscored.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    const files = [
+      { ...file, key: "processed/request/window=tiny-scored.parquet", size: tinyScored.byteLength, etag: '"ts1"' },
+      { ...file, key: "processed/request/window=tiny-unscored.parquet", size: tinyUnscored.byteLength, etag: '"tu1"' },
+      { ...file, key: "processed/request/compact=large-unscored.parquet", size: largeUnscored.byteLength, etag: '"lu1"' },
+    ];
+    const buffers = new Map([
+      [files[0].key, tinyScored],
+      [files[1].key, tinyUnscored],
+      [files[2].key, largeUnscored],
+    ]);
+    vi.mocked(fetchManifest).mockResolvedValue({ complete: true, files });
+    const rangeKeys: string[] = [];
+    source.fetchRange.mockImplementation(async (entry: { key: string }, start: number, end: number) => {
+      rangeKeys.push(entry.key);
+      return buffers.get(entry.key)!.slice(start, end);
+    });
+    const wholeKeys: string[] = [];
+    source.fetchFile.mockImplementation(async (key: string) => {
+      wholeKeys.push(key);
+      return { bytes: buffers.get(key)!.slice(0), cached: false };
+    });
+    const read = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "edge_score"],
+        requireAnyColumns: ["edge_score"],
+      },
+    });
+    expect(wholeKeys).toContain(files[0].key);
+    expect(wholeKeys).toContain(files[1].key);
+    expect(wholeKeys).not.toContain(files[2].key);
+    expect(rangeKeys.filter((k) => k === files[0].key)).toHaveLength(0);
+    expect(rangeKeys.filter((k) => k === files[1].key)).toHaveLength(0);
+    expect(rangeKeys.filter((k) => k === files[2].key)).toHaveLength(1);
+    expect(await read.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: 100 }]);
+    read.release?.();
+  });
+
+  it("falls back to whole GET on sub-4 MiB requireAnyColumns compacts with 8+ ranges at 45-59% while skipping absent compacts", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const rgRows = 500;
+    const rowGroups = 10;
+    const totalRows = rgRows * rowGroups;
+    let seed = 31;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const scoredCompact = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "edge_sid", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(260)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(270)}`) },
+        { name: "edge_score", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => 50 + (i % 50)) },
+      ],
+    });
+    const absentCompact = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(270)}`) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+      ],
+    });
+    const plan = planParquetProjection(
+      await readWholeParquetFooter(scoredCompact),
+      new Set(["timestamp", "edge_sid", "edge_score"]),
+    );
+    const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    const ratio = plannedRangeBytes / scoredCompact.byteLength;
+    expect(scoredCompact.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(scoredCompact.byteLength).toBeLessThan(4 * 1024 * 1024);
+    expect(absentCompact.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(absentCompact.byteLength).toBeLessThan(4 * 1024 * 1024);
+    expect(plan.ranges.length).toBeGreaterThanOrEqual(8);
+    expect(ratio).toBeGreaterThanOrEqual(0.45);
+    expect(ratio).toBeLessThan(0.60);
+    const files = [
+      { ...file, key: "processed/request/compact=scored-mid.parquet", size: scoredCompact.byteLength, etag: '"sc1"' },
+      { ...file, key: "processed/request/compact=absent-mid.parquet", size: absentCompact.byteLength, etag: '"ac1"' },
+    ];
+    const buffers = new Map([
+      [files[0].key, scoredCompact],
+      [files[1].key, absentCompact],
+    ]);
+    vi.mocked(fetchManifest).mockResolvedValue({ complete: true, files });
+    const dataRangeKeys: string[] = [];
+    const footerRangeKeys: string[] = [];
+    source.fetchRange.mockImplementation(async (entry: { key: string }, start: number, end: number) => {
+      const buf = buffers.get(entry.key)!;
+      if (end === buf.byteLength) footerRangeKeys.push(entry.key);
+      else dataRangeKeys.push(entry.key);
+      return buf.slice(start, end);
+    });
+    const wholeKeys: string[] = [];
+    source.fetchFile.mockImplementation(async (key: string) => {
+      wholeKeys.push(key);
+      return { bytes: buffers.get(key)!.slice(0), cached: false };
+    });
+    const read = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "edge_sid", "edge_score"],
+        requireAnyColumns: ["edge_score"],
+      },
+    });
+    expect(footerRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
+    expect(wholeKeys).toContain(files[0].key);
+    expect(dataRangeKeys.filter((k) => k === files[0].key)).toHaveLength(0);
+    expect(footerRangeKeys.filter((k) => k === files[1].key)).toHaveLength(1);
+    expect(wholeKeys).not.toContain(files[1].key);
+    expect(dataRangeKeys.filter((k) => k === files[1].key)).toHaveLength(0);
+    expect(await read.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+    read.release?.();
   });
 
   it("removes replaced, retired and other-service rows before using a new manifest", async () => {

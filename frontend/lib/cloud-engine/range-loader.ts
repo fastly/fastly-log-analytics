@@ -13,7 +13,7 @@ import {
 import {
   assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, parquetFooterIdentity, planParquetProjection,
   readParquetFooter, readsWholeFirst, readWholeParquetFooter, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole,
-  timestampRowGroupFilter, type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
+  timestampRowGroupFilter, wholeReadLimits, type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
 import {
   effectiveProjectedColumnCount,
@@ -566,10 +566,14 @@ export async function ensureCloudRange(
         const EARLY_PROBE_BATCH = 16;
         const earlyAbortOnBudget =
           projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > EARLY_PROBE_BATCH;
-        // When `requireAnyColumns` or `earlyAbortOnBudget` is set, read footers first so files lacking
-        // required columns or exceeding budget abort before downloading whole files.
-        const candidates =
-          requiredAnyColumns || earlyAbortOnBudget ? [] : unknown.filter((file) => shouldReadWholeFirst(file, now));
+        // When `earlyAbortOnBudget` is set, read footers first so over-budget scans abort before
+        // downloading whole files. When `requireAnyColumns` is set, only files up to `anyUpToBytes`
+        // read whole-first so larger files lacking required columns still prune on footer probes.
+        const candidates = earlyAbortOnBudget
+          ? []
+          : requiredAnyColumns
+            ? unknown.filter((file) => Number.isSafeInteger(file.size) && file.size > 0 && file.size <= wholeReadLimits.anyUpToBytes)
+            : unknown.filter((file) => shouldReadWholeFirst(file, now));
         const hasWideProjectionFile =
           !requiredAnyColumns &&
           !earlyAbortOnBudget &&

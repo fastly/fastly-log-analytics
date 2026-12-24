@@ -82,6 +82,8 @@ export function readsWholeFirst(
 export const WHOLE_FALLBACK_RANGE_RATIO = 0.85;
 export const WHOLE_FALLBACK_MANY_RANGES_MIN = 8;
 export const WHOLE_FALLBACK_MANY_RANGES_RATIO = 0.60;
+export const WHOLE_FALLBACK_MANY_RANGES_SMALL_FILE_MAX_BYTES = 4 * 1024 * 1024;
+export const WHOLE_FALLBACK_MANY_RANGES_SMALL_FILE_RATIO = 0.45;
 export const WHOLE_FALLBACK_HIGH_FANOUT_MIN = 16;
 export const WHOLE_FALLBACK_HIGH_FANOUT_RATIO = 0.45;
 export const WHOLE_FALLBACK_HIGH_FANOUT_MAX_BYTES = 8 * 1024 * 1024;
@@ -102,7 +104,9 @@ export function shouldFallbackToWhole(
   if (plan.ranges.length === 0 || fileSize <= 0 || fileSize > maxFileBytes) return false;
   if (plannedRangeBytes >= fileSize * WHOLE_FALLBACK_RANGE_RATIO) return true;
   if (plan.ranges.length >= WHOLE_FALLBACK_MANY_RANGES_MIN
-    && plannedRangeBytes >= fileSize * WHOLE_FALLBACK_MANY_RANGES_RATIO) {
+    && (plannedRangeBytes >= fileSize * WHOLE_FALLBACK_MANY_RANGES_RATIO
+      || (fileSize < WHOLE_FALLBACK_MANY_RANGES_SMALL_FILE_MAX_BYTES
+        && plannedRangeBytes >= fileSize * WHOLE_FALLBACK_MANY_RANGES_SMALL_FILE_RATIO))) {
     return true;
   }
   if (plan.ranges.length >= WHOLE_FALLBACK_EXTREME_FANOUT_MIN
