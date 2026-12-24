@@ -4695,6 +4695,188 @@ def test_clickhouse_adapter_publication_versions_strictly_increase_across_retry_
     assert next(iter(client.publications.values()))["manifest_version"] == 4
 
 
+class _RowBinaryFakeClickHouse(FakeHttpClickHouse):
+    def __init__(self, *, fail_code_above_rows: tuple[int, int] | None = None, fail_all_code: int | None = None) -> None:
+        super().__init__()
+        self.rb_calls: list[int] = []
+        self.deleted_batches: list[tuple[str, str]] = []
+        self._fail_code_above_rows = fail_code_above_rows
+        self._fail_all_code = fail_all_code
+
+    def insert_rowbinary(
+        self,
+        table: str,
+        columns: list[str],
+        body: bytes,
+        rows_written: int,
+        *,
+        batch_ids: set[str] | None = None,
+        compressed: bool = False,
+    ) -> None:
+        self.rb_calls.append(rows_written)
+        if self._fail_all_code is not None:
+            raise ClickHouseError("server error", query_id="q-oom", status_code=500, ch_code=self._fail_all_code)
+        if self._fail_code_above_rows is not None:
+            limit_rows, ch_code = self._fail_code_above_rows
+            if rows_written > limit_rows:
+                raise ClickHouseError("server error", query_id="q-oom", status_code=500, ch_code=ch_code)
+        self.inserts.append((table, columns, [None] * rows_written))
+        if batch_ids:
+            self._count_by_batch = getattr(self, "_count_by_batch", {})
+            bid = next(iter(batch_ids))
+            self._count_by_batch[(table, bid)] = self._count_by_batch.get((table, bid), 0) + rows_written
+
+    def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+        if "SELECT count() AS row_count FROM `request_facts`" in sql and params:
+            bid = params["batch_id"]
+            return [{"row_count": getattr(self, "_count_by_batch", {}).get(("request_facts", bid), 0)}]
+        return super().execute(sql, params)
+
+    def delete_batch_rows(self, table: str, batch_id: str) -> None:
+        self.deleted_batches.append((table, batch_id))
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_caps_request_facts_native_chunks_by_uncompressed_bytes(monkeypatch) -> None:
+    import zstandard as zstd
+
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "50000")
+    monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", "4096")
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(10))
+    batch = HighScaleBatch("svc:request:byte-cap", "svc", "request", "4", rows)
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    encoded_sizes: list[int] = []
+
+    def _fake_encoder(chunk):
+        encoded_sizes.append(len(chunk))
+        # Simulate ~2000 uncompressed bytes per row so 4 rows (8000 B) > 4096 B, 2 rows (4000 B) <= 4096 B.
+        return compressor.compress(b"x" * (len(chunk) * 2000)), ts, ts
+
+    client = _RowBinaryFakeClickHouse()
+    adapter = ClickHouseBatchAdapter(client)
+    receipt = adapter._publish_table_rows(
+        table="request_facts",
+        columns=["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"],
+        mapped_rows=None,
+        batch=batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(batch),
+        native_rb_encoder=_fake_encoder,
+    )
+
+    assert receipt.rows_inserted == 10
+    # Initial cap is 4096 // 1024 = 4 rows; 4 rows = 8000 B > 4096 B so it splits to 2-row chunks without sending 4.
+    assert encoded_sizes[0] == 4
+    assert max(client.rb_calls) <= 2
+    assert sum(client.rb_calls) == 10
+    assert client.deleted_batches == []
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_splits_native_chunk_on_code_241_and_adapts_chunk_size(monkeypatch) -> None:
+    import zstandard as zstd
+
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "8")
+    monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(6 * 1024 * 1024))
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(16))
+    batch = HighScaleBatch("svc:request:oom-split", "svc", "request", "4", rows)
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+
+    client = _RowBinaryFakeClickHouse(fail_code_above_rows=(4, 241))
+    adapter = ClickHouseBatchAdapter(client)
+    receipt = adapter._publish_table_rows(
+        table="request_facts",
+        columns=["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"],
+        mapped_rows=None,
+        batch=batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(batch),
+        native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 100)), ts, ts),
+    )
+
+    assert receipt.rows_inserted == 16
+    assert client.rb_calls == [8, 4, 4, 4, 4]
+    assert client.deleted_batches == []
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_code_241_fails_fast_at_single_row_and_non_241_never_splits(monkeypatch) -> None:
+    import zstandard as zstd
+
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "8")
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(8))
+    batch = HighScaleBatch("svc:request:oom-single", "svc", "request", "4", rows)
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+
+    oom_client = _RowBinaryFakeClickHouse(fail_all_code=241)
+    with pytest.raises(ClickHouseError) as oom_exc:
+        ClickHouseBatchAdapter(oom_client)._publish_table_rows(
+            table="request_facts",
+            columns=["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"],
+            mapped_rows=None,
+            batch=batch,
+            batch_uuid=clickhouse_batch_module._batch_uuid(batch),
+            native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 100)), ts, ts),
+        )
+    assert oom_exc.value.ch_code == 241
+    assert oom_client.rb_calls == [8, 4, 2, 1]
+    assert oom_client.deleted_batches == []
+
+    other_client = _RowBinaryFakeClickHouse(fail_all_code=159)
+    with pytest.raises(ClickHouseError) as other_exc:
+        ClickHouseBatchAdapter(other_client)._publish_table_rows(
+            table="request_facts",
+            columns=["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"],
+            mapped_rows=None,
+            batch=HighScaleBatch("svc:request:non-oom", "svc", "request", "4", rows),
+            batch_uuid=clickhouse_batch_module._batch_uuid(HighScaleBatch("svc:request:non-oom", "svc", "request", "4", rows)),
+            native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 100)), ts, ts),
+        )
+    assert other_exc.value.ch_code == 159
+    assert other_client.rb_calls == [8]
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_splits_mapped_and_fallback_chunks_on_code_241(monkeypatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "4")
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-{i}", "line_ordinal": i} for i in range(6))
+
+    class _MappedOomClickHouse(FakeHttpClickHouse):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fact_calls: list[int] = []
+
+        def insert_rows(self, table: str, columns: list[str], chunk: list[tuple]) -> None:
+            if table == "request_facts":
+                self.fact_calls.append(len(chunk))
+                if len(chunk) > 2:
+                    raise ClickHouseError("server error", query_id="q-oom", status_code=500, ch_code=241)
+            super().insert_rows(table, columns, chunk)
+
+    mapped_client = _MappedOomClickHouse()
+    mapped_batch = HighScaleBatch("svc:request:mapped-oom", "svc", "request", "4", rows)
+    assert ClickHouseBatchAdapter(mapped_client).insert(mapped_batch).rows_inserted == 6
+    assert mapped_client.fact_calls == [4, 2, 2, 2]
+
+    fallback_client = _MappedOomClickHouse()
+    fallback_batch = HighScaleBatch("svc:request:fallback-oom", "svc", "request", "4", rows)
+    receipt = ClickHouseBatchAdapter(fallback_client)._publish_table_rows(
+        table="request_facts",
+        columns=list(clickhouse_batch_module._DOMAIN_COLUMNS["request"]),
+        mapped_rows=None,
+        batch=fallback_batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(fallback_batch),
+        native_rb_encoder=lambda _chunk: None,
+    )
+    assert receipt.rows_inserted == 6
+    assert fallback_client.fact_calls == [4, 2, 2, 2]
+
+
 def test_request_lister_backscans_current_minute_when_forward_terminal_cursor_is_empty() -> None:
     terminal_cursor = (
         f"{TERMINAL_SOURCE_CURSOR_PREFIX}"

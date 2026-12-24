@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import itertools
 import json
 import logging
 import math
@@ -21,6 +20,7 @@ from typing import Any, Protocol
 from uuid import UUID, uuid5
 
 import structlog
+import zstandard as zstd
 from cachetools import LRUCache
 
 from backend.core import json_compat
@@ -309,6 +309,39 @@ _PUBLICATION_COLUMNS = (
 _DEFAULT_TABLE_TTL_DAYS = 30
 _TABLE_TTL_DAYS: dict[str, int] = {"request_aggregates_1h_v2": 90}
 _TTL_BOUNDARY_GRACE = timedelta(minutes=10)
+# ClickHouse switches MergeTree parts from Compact to Wide at 10 MiB uncompressed; on wide request_facts
+# (113 columns) a Wide insert allocates ~460–500 MiB of per-file I/O buffers and trips the 512 MiB limit.
+_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 6 * 1024 * 1024
+_ESTIMATED_REQUEST_FACTS_ROW_BYTES = 1024
+_CH_MEMORY_LIMIT_EXCEEDED = 241
+
+
+def _is_memory_limit_error(exc: BaseException) -> bool:
+    return (
+        getattr(exc, "ch_code", None) == _CH_MEMORY_LIMIT_EXCEEDED
+        or getattr(exc, "code", None) == _CH_MEMORY_LIMIT_EXCEEDED
+    )
+
+
+def _zstd_content_size(payload: bytes) -> int | None:
+    try:
+        size = int(zstd.get_frame_parameters(payload).content_size)
+    except (zstd.ZstdError, ValueError, TypeError):
+        return None
+    if size <= 0 or size >= zstd.CONTENTSIZE_ERROR:
+        return None
+    return size
+
+
+def _insert_chunk_limits(table: str) -> tuple[int, int | None]:
+    chunk_rows = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
+    if table != "request_facts":
+        return chunk_rows, None
+    max_chunk_bytes = max(
+        1,
+        int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
+    )
+    return min(chunk_rows, max(1, max_chunk_bytes // _ESTIMATED_REQUEST_FACTS_ROW_BYTES)), max_chunk_bytes
 
 
 def _count_ttl_expired_rows(
@@ -432,36 +465,74 @@ class BaseClickHouseBatchAdapter:
                 last_publication_at = _monotonic()
                 self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
                 self._client.delete_derived_batch_rows(table, batch_uuid, service_id=batch.service_id)
-            chunk_size = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
+            effective_rows, max_chunk_bytes = _insert_chunk_limits(table)
             inserted_any = False
             ts_min: datetime | None = None
             ts_max: datetime | None = None
+
+            def _maybe_heartbeat() -> None:
+                nonlocal version, last_publication_at
+                # Readers' fence relies on: while a batch's fact rows are inserted, its newest publication
+                # row is non-visible and at most PUBLICATION_HEARTBEAT_S old (plus one chunk insert).
+                if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                    version += 1
+                    last_publication_at = _monotonic()
+                    self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
+
             try:
                 if native_rb_encoder is not None and mapped_rows is None:
                     insert_rb = getattr(self._client, "insert_rowbinary", None)
-                    chunks_iter: Any = itertools.batched(batch.rows, chunk_size) if batch.rows else ((),)
-                    for row_chunk in chunks_iter:
-                        if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
-                            version += 1
-                            last_publication_at = _monotonic()
-                            self._insert_publication(
-                                batch, batch_uuid, version=version, state="pending", visible_rows=0
-                            )
+                    pending_rows: list[Sequence[dict[str, Any]]] = [()] if not batch.rows else []
+                    offset = 0
+                    total_rows = len(batch.rows)
+                    while pending_rows or offset < total_rows:
+                        if pending_rows:
+                            row_chunk = pending_rows.pop()
+                        else:
+                            row_chunk = batch.rows[offset : offset + effective_rows]
+                            offset += len(row_chunk)
                         encoded = native_rb_encoder(row_chunk) if row_chunk else None
                         if encoded is not None and insert_rb is not None:
                             rb_zstd, chunk_min, chunk_max = encoded
+                            if max_chunk_bytes is not None and len(row_chunk) > 1:
+                                uncomp_bytes = _zstd_content_size(rb_zstd)
+                                if uncomp_bytes is not None and uncomp_bytes > max_chunk_bytes:
+                                    mid = len(row_chunk) // 2
+                                    est_rows = max(1, int(len(row_chunk) * max_chunk_bytes * 0.95 / uncomp_bytes))
+                                    effective_rows = min(effective_rows, est_rows)
+                                    pending_rows.append(row_chunk[mid:])
+                                    pending_rows.append(row_chunk[:mid])
+                                    continue
+                            _maybe_heartbeat()
+                            try:
+                                insert_rb(
+                                    table,
+                                    columns,
+                                    rb_zstd,
+                                    len(row_chunk),
+                                    batch_ids={batch_uuid},
+                                    compressed=True,
+                                )
+                            except Exception as exc:
+                                if _is_memory_limit_error(exc) and len(row_chunk) > 1:
+                                    mid = len(row_chunk) // 2
+                                    effective_rows = min(effective_rows, mid)
+                                    logger.warning(
+                                        "clickhouse.insert_chunk_split_oom",
+                                        table=table,
+                                        batch_id=batch.batch_id,
+                                        rows=len(row_chunk),
+                                        split_to=mid,
+                                    )
+                                    pending_rows.append(row_chunk[mid:])
+                                    pending_rows.append(row_chunk[:mid])
+                                    continue
+                                raise
                             if ts_min is None or chunk_min < ts_min:
                                 ts_min = chunk_min
                             if ts_max is None or chunk_max > ts_max:
                                 ts_max = chunk_max
-                            insert_rb(
-                                table,
-                                columns,
-                                rb_zstd,
-                                len(row_chunk),
-                                batch_ids={batch_uuid},
-                                compressed=True,
-                            )
+                            inserted_any = True
                         else:
                             fallback_rows = _rows_for_domain(
                                 HighScaleBatch(
@@ -470,6 +541,24 @@ class BaseClickHouseBatchAdapter:
                                 batch_uuid,
                                 direct_cf=True,
                             )
+                            _maybe_heartbeat()
+                            try:
+                                self._client.insert_rows(table, columns, fallback_rows)
+                            except Exception as exc:
+                                if _is_memory_limit_error(exc) and len(row_chunk) > 1:
+                                    mid = len(row_chunk) // 2
+                                    effective_rows = min(effective_rows, mid)
+                                    logger.warning(
+                                        "clickhouse.insert_chunk_split_oom",
+                                        table=table,
+                                        batch_id=batch.batch_id,
+                                        rows=len(row_chunk),
+                                        split_to=mid,
+                                    )
+                                    pending_rows.append(row_chunk[mid:])
+                                    pending_rows.append(row_chunk[:mid])
+                                    continue
+                                raise
                             if fallback_rows and "event_timestamp" in columns:
                                 ti = columns.index("event_timestamp")
                                 for r in fallback_rows:
@@ -478,21 +567,21 @@ class BaseClickHouseBatchAdapter:
                                             ts_min = r[ti]
                                         if ts_max is None or r[ti] > ts_max:
                                             ts_max = r[ti]
-                            self._client.insert_rows(table, columns, fallback_rows)
-                        inserted_any = True
+                            inserted_any = True
                 else:
                     all_mapped = _ensure_mapped()
-                    for chunk in itertools.batched(all_mapped, chunk_size) if all_mapped else ((),):
-                        # Readers' fence relies on: while a batch's fact rows are inserted, its newest publication
-                        # row is non-visible and at most PUBLICATION_HEARTBEAT_S old (plus one chunk insert).
-                        if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
-                            version += 1
-                            last_publication_at = _monotonic()
-                            self._insert_publication(
-                                batch, batch_uuid, version=version, state="pending", visible_rows=0
-                            )
-                        self._client.insert_rows(table, columns, list(chunk))
-                        inserted_any = True
+                    version, last_publication_at = self._insert_mapped_chunks(
+                        target_table=table,
+                        cleanup_table=table,
+                        columns=columns,
+                        mapped_rows=all_mapped,
+                        batch=batch,
+                        batch_uuid=batch_uuid,
+                        effective_rows=effective_rows,
+                        version=version,
+                        last_publication_at=last_publication_at,
+                    )
+                    inserted_any = True
             except Exception:
                 if inserted_any:
                     try:
@@ -579,6 +668,63 @@ class BaseClickHouseBatchAdapter:
             return True
         return False
 
+    def _insert_mapped_chunks(
+        self,
+        *,
+        target_table: str,
+        cleanup_table: str,
+        columns: list[str],
+        mapped_rows: Sequence[tuple[Any, ...]],
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        effective_rows: int,
+        version: int,
+        last_publication_at: float | None,
+    ) -> tuple[int, float | None]:
+        inserted_any = False
+        pending: list[Sequence[tuple[Any, ...]]] = [()] if not mapped_rows else []
+        offset = 0
+        total_rows = len(mapped_rows)
+        try:
+            while pending or offset < total_rows:
+                if pending:
+                    chunk = pending.pop()
+                else:
+                    chunk = mapped_rows[offset : offset + effective_rows]
+                    offset += len(chunk)
+                # Readers' fence relies on: while a batch's fact rows are inserted, its newest publication
+                # row is non-visible and at most PUBLICATION_HEARTBEAT_S old (plus one chunk insert).
+                if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                    version += 1
+                    last_publication_at = _monotonic()
+                    self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
+                try:
+                    self._client.insert_rows(target_table, columns, list(chunk))
+                except Exception as exc:
+                    if _is_memory_limit_error(exc) and len(chunk) > 1:
+                        mid = len(chunk) // 2
+                        effective_rows = min(effective_rows, mid)
+                        logger.warning(
+                            "clickhouse.insert_chunk_split_oom",
+                            table=target_table,
+                            batch_id=batch.batch_id,
+                            rows=len(chunk),
+                            split_to=mid,
+                        )
+                        pending.append(chunk[mid:])
+                        pending.append(chunk[:mid])
+                        continue
+                    raise
+                inserted_any = True
+        except Exception:
+            if inserted_any:
+                try:
+                    self._client.delete_batch_rows(cleanup_table, batch_uuid)
+                except Exception:
+                    logger.debug("cleanup after chunked insert failure failed", exc_info=True)
+            raise
+        return version, last_publication_at
+
     def _sync_secondary_tables(
         self,
         *,
@@ -593,7 +739,6 @@ class BaseClickHouseBatchAdapter:
         last_publication_at: float | None,
     ) -> tuple[int, float | None]:
         expected = len(batch.rows)
-        chunk_size = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
         for sec_table in secondary_tables:
             sec_existing = (
                 0
@@ -607,26 +752,18 @@ class BaseClickHouseBatchAdapter:
                     continue
                 self._client.delete_batch_rows(table, batch_uuid)
                 raise PartialInsert(sec_existing)
-            if last_publication_at is None:
-                version += 1
-                last_publication_at = _monotonic()
-                self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
-            inserted_any = False
-            try:
-                for chunk in itertools.batched(mapped_rows, chunk_size) if mapped_rows else ((),):
-                    if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
-                        version += 1
-                        last_publication_at = _monotonic()
-                        self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
-                    self._client.insert_rows(sec_table, columns, list(chunk))
-                    inserted_any = True
-            except Exception:
-                if inserted_any:
-                    try:
-                        self._client.delete_batch_rows(table, batch_uuid)
-                    except Exception:
-                        logger.debug("cleanup after secondary chunked insert failure failed", exc_info=True)
-                raise
+            effective_rows, _ = _insert_chunk_limits(sec_table)
+            version, last_publication_at = self._insert_mapped_chunks(
+                target_table=sec_table,
+                cleanup_table=table,
+                columns=columns,
+                mapped_rows=mapped_rows,
+                batch=batch,
+                batch_uuid=batch_uuid,
+                effective_rows=effective_rows,
+                version=version,
+                last_publication_at=last_publication_at,
+            )
             sec_existing = self._count_rows(sec_table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
             if sec_existing != expected and not self._accept_secondary_ttl_eviction(
                 sec_table, columns, mapped_rows, batch, sec_existing
