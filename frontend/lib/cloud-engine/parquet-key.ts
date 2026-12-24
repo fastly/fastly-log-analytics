@@ -4,6 +4,7 @@ const MASK64 = BigInt("0xffffffffffffffff");
 
 const FNV32_OFFSET = 0x811c9dc5;
 const FNV32_PRIME = 0x01000193;
+const UTF8 = new TextEncoder();
 
 export function fnv1a32(text: string): number;
 export function fnv1a32(fields: readonly string[], semantics?: string): string;
@@ -30,10 +31,9 @@ export function fnv1a32(
  * 64-bit FNV-1a over each name followed by `\n` (`compute/cloud/src/ingest/bundle.rs` `fingerprint`).
  */
 export function fnv1a64(names: readonly string[]): bigint {
-  const encoder = new TextEncoder();
   let h = FNV64_OFFSET;
   for (const name of names) {
-    for (const b of encoder.encode(`${name}\n`)) {
+    for (const b of UTF8.encode(`${name}\n`)) {
       h = ((h ^ BigInt(b)) * FNV64_PRIME) & MASK64;
     }
   }

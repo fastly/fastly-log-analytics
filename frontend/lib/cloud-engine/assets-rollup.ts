@@ -222,6 +222,13 @@ export async function assetsFromRollup(
     ASSET_SOURCES.some((field) => part.present?.has(`ins_source/${field}`) === true);
   const acceptCapturedSource = (part: RollupResult["rollup"]) =>
     (isStatusFilter ? currentAssetStatusRecipe(part) : currentAssetRecipe(part)) && hasSourceCoverage(part);
+  const describeCapturedSourceRejection = (part: RollupResult["rollup"]) => {
+    if (!(isStatusFilter ? currentAssetStatusRecipe(part) : currentAssetRecipe(part))) {
+      return "asset_recipe" as const;
+    }
+    if (!hasSourceCoverage(part)) return "source_coverage" as const;
+    return null;
+  };
   const acceptPartId = isStatusFilter
     ? "assets-v3:status"
     : strictFirstPass
@@ -235,6 +242,8 @@ export async function assetsFromRollup(
     if (recipeOk && !hasSourceCoverage(part)) firstPassLackedSourceCoverage = true;
     return recipeOk;
   };
+  const describeFirstPassRejection = (part: RollupResult["rollup"]) =>
+    currentAssetRecipe(part) ? null : ("asset_recipe" as const);
   let result = await queryRollup(source, {
     fromMs,
     toMs,
@@ -243,6 +252,7 @@ export async function assetsFromRollup(
     residual: ASSETS_RESIDUAL,
     acceptPartId,
     acceptPart: strictFirstPass ? acceptCapturedSource : acceptFirstPass,
+    describeRejection: strictFirstPass ? describeCapturedSourceRejection : describeFirstPassRejection,
     ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
   });
   const hasFullSourceProof =
@@ -263,6 +273,7 @@ export async function assetsFromRollup(
       residual: ASSETS_RESIDUAL,
       acceptPartId: "assets-v3:strict-src",
       acceptPart: acceptCapturedSource,
+      describeRejection: describeCapturedSourceRejection,
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     });
   }

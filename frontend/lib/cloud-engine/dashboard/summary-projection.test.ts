@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { parquetMetadata } from "hyparquet";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ManifestFile } from "./manifest";
+import * as parquetMod from "./parquet";
 import { readColumns } from "./parquet";
 import { loadSummaryFixtures } from "./summary-fixtures";
 import { LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
@@ -517,5 +518,71 @@ describe("summary footer probe sizing", () => {
     const bundled = fakeSized(bundleKey, size);
     await readSummaryProjection(bundled.src, { ...manifestFile(layoutBytes), key: bundleKey, size }, HEAD).catch(() => {});
     expect(bundled.probeSizes[0]).toBe(FOOTER_PROBE_BYTES);
+  });
+});
+
+describe("readSummaryColumns binaryColumns", () => {
+  it("decodes text columns as UTF-8 and binaryColumns as raw bytes in a single readColumns pass", async () => {
+    const spec = defineSummarySpec({
+      groups: ["overview", "dims", "dim_totals"],
+      columns: ["requests", "ip_sketch"],
+      only: { ip_sketch: ["overview"] },
+    });
+    const textCols = ["bundle", "field", "value", "requests"];
+    const binaryCols = ["ip_sketch"];
+    const [expectedText, expectedBinary] = await Promise.all([
+      readSummaryColumns([layoutBytes], textCols, true, spec),
+      readSummaryColumns([layoutBytes], binaryCols, false, spec),
+    ]);
+    const spy = vi.spyOn(parquetMod, "readColumns");
+    try {
+      const combined = await readSummaryColumns(
+        [layoutBytes],
+        [...textCols, ...binaryCols],
+        true,
+        spec,
+        undefined,
+        new Set(binaryCols),
+      );
+      expect(combined.rows).toBe(expectedText.rows);
+      expect(spy).toHaveBeenCalledTimes(2);
+      for (const call of spy.mock.calls) {
+        expect(call[3]?.binaryColumns).toEqual(new Set(binaryCols));
+      }
+      for (const name of textCols) {
+        expect(combined.columns.get(name)).toEqual(expectedText.columns.get(name));
+      }
+      expect(combined.columns.get("ip_sketch")).toEqual(expectedBinary.columns.get("ip_sketch"));
+      const sketches = Array.from(combined.columns.get("ip_sketch") ?? []).filter((v) => v != null);
+      expect(sketches.length).toBeGreaterThan(0);
+      expect(sketches.every((v) => v instanceof Uint8Array)).toBe(true);
+      const bundles = Array.from(combined.columns.get("bundle") ?? []).filter((v) => v != null);
+      expect(bundles.length).toBeGreaterThan(0);
+      expect(bundles.every((v) => typeof v === "string")).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const wholeSpy = vi.spyOn(parquetMod, "readColumns");
+    try {
+      const expectedWholeText = await readSummaryColumns([legacyBytes], textCols, true);
+      const expectedWholeBinary = await readSummaryColumns([legacyBytes], binaryCols, false);
+      wholeSpy.mockClear();
+      const combinedWhole = await readSummaryColumns(
+        [legacyBytes],
+        [...textCols, ...binaryCols],
+        true,
+        undefined,
+        undefined,
+        new Set(binaryCols),
+      );
+      expect(wholeSpy).toHaveBeenCalledTimes(1);
+      for (const name of textCols) {
+        expect(combinedWhole.columns.get(name)).toEqual(expectedWholeText.columns.get(name));
+      }
+      expect(combinedWhole.columns.get("ip_sketch")).toEqual(expectedWholeBinary.columns.get("ip_sketch"));
+    } finally {
+      wholeSpy.mockRestore();
+    }
   });
 });

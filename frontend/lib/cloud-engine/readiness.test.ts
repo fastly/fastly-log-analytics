@@ -246,6 +246,32 @@ it("keeps High-Scale silent and allowlists worker statistics without SQL or toke
     mode.setCloudModeRuntime(true);
     readiness.publishCloudWorkerTelemetry({ files_fetched: 3, files_cached: 0, sql: "sentinel-private-sql" });
     expect(events).toMatchObject([{ filesFetched: 3, filesCached: 0 }]);
+    expect(events[0]).not.toHaveProperty("planMs");
+    readiness.publishCloudWorkerTelemetry({
+      planMs: 1.5,
+      cacheLookupMs: 0.2,
+      fetchWaitMs: 9.4,
+      decodeMs: 3.1,
+      mergeMs: 0.8,
+      replanCount: 1,
+      rejectedCount: 2,
+      rejectedReason: "source_coverage",
+    });
+    expect(events[1]).toMatchObject({
+      planMs: 1.5,
+      cacheLookupMs: 0.2,
+      fetchWaitMs: 9.4,
+      decodeMs: 3.1,
+      mergeMs: 0.8,
+      replanCount: 1,
+      rejectedCount: 2,
+      rejectedReason: "source_coverage",
+    });
+    readiness.publishCloudWorkerTelemetry({
+      planMs: -1,
+      rejectedReason: "sentinel-private-reason",
+    });
+    expect(events[2]).toMatchObject({ planMs: null, rejectedReason: null });
     expect(JSON.stringify(events)).not.toContain("sentinel");
   } finally {
     mode.setCloudModeRuntime(false);

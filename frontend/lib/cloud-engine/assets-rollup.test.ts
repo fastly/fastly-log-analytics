@@ -10,7 +10,8 @@ import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { ASSETS_SUMMARY_SPEC, assetsAggregatesFromRollup, assetsFromRollup, assetsRollupEligible } from "./assets-rollup";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
-import { decodeRollup, mergeRollups, type Rollup, type RollupResult } from "./dashboard/rollup-query";
+import { MissingCloudFileError } from "./dashboard/file-errors";
+import { decodeRollup, mergeRollups, type Rollup, type RollupResult, type RollupTelemetry } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { fixtureSource } from "./dashboard/test-fixtures";
 import { addFixtureCapture, editSummaryRows, withAssetRecipe, withSummaryLayout } from "./dashboard/summary-layout-fixture";
@@ -393,6 +394,70 @@ describe("assetsFromRollup", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("reports asset_recipe, source_coverage, and missing_parts rejection reasons via onRollupTelemetry", async () => {
+    const net = FIXTURES.origin;
+    const allWindows = net.files("window");
+    const targetWin = allWindows[0];
+
+    const recipeBuffers = { ...net.buffers };
+    recipeBuffers[targetWin.key] = await withSummaryLayout(await editSummaryRows(recipeBuffers[targetWin.key], (rows) =>
+      rows.map((row) =>
+        row.bundle === "assets" ? { ...row, value: JSON.stringify(JSON.parse(String(row.value)).slice(0, 5)) } : row,
+      ),
+    ));
+    const recipeEvents: RollupTelemetry[] = [];
+    const recipeSource = {
+      ...fixtureSource(
+        [fixturePage(net.files("raw"))],
+        recipeBuffers,
+        { json: [], files: [] },
+        [fixturePage([{ ...targetWin, size: recipeBuffers[targetWin.key].byteLength }, ...allWindows.slice(1)])],
+      ),
+      cacheScope: "assets-telemetry-recipe",
+      onRollupTelemetry: (t: RollupTelemetry) => recipeEvents.push(t),
+    };
+    await assetsFromRollup("/api/assets/aggregates", body(), recipeSource);
+    expect(recipeEvents.some((e) => e.rejectedReason === "asset_recipe" && e.rejectedCount >= 1 && e.replanCount >= 1)).toBe(true);
+
+    const coverageBuffers = { ...net.buffers };
+    coverageBuffers[targetWin.key] = await withSummaryLayout(await editSummaryRows(coverageBuffers[targetWin.key], (rows) => [
+      ...rows.filter((row) => !(row.bundle === "dim_totals" && row.value === "ins_source" && !String(row.field).startsWith("!"))),
+      { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
+    ]));
+    const coverageEvents: RollupTelemetry[] = [];
+    const coverageSource = {
+      ...fixtureSource(
+        [fixturePage(net.files("raw"))],
+        coverageBuffers,
+        { json: [], files: [] },
+        [fixturePage([{ ...targetWin, size: coverageBuffers[targetWin.key].byteLength }, ...allWindows.slice(1)])],
+      ),
+      cacheScope: "assets-telemetry-coverage",
+      onRollupTelemetry: (t: RollupTelemetry) => coverageEvents.push(t),
+    };
+    await assetsFromRollup("/api/assets/aggregates", body({ active_log_field_ids: ["ttl", "resp_header_content_encoding"] }), coverageSource);
+    expect(coverageEvents.some((e) => e.rejectedReason === "source_coverage" && e.rejectedCount >= 1 && e.replanCount >= 1)).toBe(true);
+
+    const missingBase = fixtureSource(
+      [fixturePage(net.files("raw"))],
+      { ...net.buffers },
+      { json: [], files: [] },
+      [fixturePage(allWindows)],
+    );
+    const missingEvents: RollupTelemetry[] = [];
+    const missingSource = {
+      ...missingBase,
+      cacheScope: "assets-telemetry-missing",
+      fetchFile: async (key: string, signal?: AbortSignal, options?: Parameters<typeof missingBase.fetchFile>[2]) => {
+        if (key === targetWin.key) throw new MissingCloudFileError(key);
+        return missingBase.fetchFile(key, signal, options);
+      },
+      onRollupTelemetry: (t: RollupTelemetry) => missingEvents.push(t),
+    };
+    await assetsFromRollup("/api/assets/aggregates", body(), missingSource);
+    expect(missingEvents.some((e) => e.rejectedReason === "missing_parts" && e.rejectedCount >= 1 && e.replanCount >= 1)).toBe(true);
   });
 
   it("answers uniform pre-capture summaries without raw scans when active_log_field_ids is omitted", async () => {

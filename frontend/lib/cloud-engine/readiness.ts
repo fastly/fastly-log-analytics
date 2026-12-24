@@ -38,6 +38,8 @@ function canObserve(): boolean {
     && typeof globalThis.CustomEvent === "function" && typeof globalThis.location === "object";
 }
 
+export const canObserveCloudWorker = canObserve;
+
 export function captureCloudQueryContext(): CloudQueryContext | undefined {
   return canObserve() ? context() : undefined;
 }
@@ -3595,6 +3597,17 @@ export async function measureCloudQuery<T>(
   }
 }
 
+const ROLLUP_NUMERIC_FIELDS = [
+  "planMs",
+  "cacheLookupMs",
+  "fetchWaitMs",
+  "decodeMs",
+  "mergeMs",
+  "replanCount",
+  "rejectedCount",
+] as const;
+const ROLLUP_REJECTED_REASONS = new Set(["asset_recipe", "source_coverage", "missing_parts"]);
+
 export function publishCloudWorkerTelemetry(
   payload: object,
   serviceId: string | null = null,
@@ -3610,6 +3623,18 @@ export function publishCloudWorkerTelemetry(
   })) {
     const value = source[wire];
     detail[field] = typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  if (
+    ROLLUP_NUMERIC_FIELDS.some((field) => field in source) ||
+    "rejectedReason" in source
+  ) {
+    for (const field of ROLLUP_NUMERIC_FIELDS) {
+      const value = source[field];
+      detail[field] = typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+    }
+    const reason = source.rejectedReason;
+    detail.rejectedReason =
+      typeof reason === "string" && ROLLUP_REJECTED_REASONS.has(reason) ? reason : null;
   }
   globalThis.dispatchEvent(new CustomEvent("fla:cloud-worker", { detail }));
 }

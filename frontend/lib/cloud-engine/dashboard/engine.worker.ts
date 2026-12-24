@@ -18,7 +18,11 @@ import {
   observeManifestCommit,
   type Manifest,
 } from "./manifest";
-import { clearRollupQueryCache, type PrefetchedRollupManifest } from "./rollup-query";
+import {
+  clearRollupQueryCache,
+  type PrefetchedRollupManifest,
+  type RollupTelemetry,
+} from "./rollup-query";
 import { browserSource, type BrowserSourceCallEvent } from "./sources";
 
 type RunMessage = {
@@ -90,6 +94,7 @@ type RollupMessage = {
   params: Record<string, unknown>;
   serviceId?: string;
   cacheScope?: string;
+  reportTelemetry?: boolean;
   rawManifest?: Manifest;
   rollupManifest?: PrefetchedRollupManifest;
 };
@@ -108,6 +113,7 @@ export type WorkerMessage =
   | { id: number; type: "apiCall"; call: BrowserSourceCallEvent }
   | { id: number; type: "result"; result: DashboardResult | null }
   | { id: number; type: "rollupResult"; result: unknown }
+  | { id: number; type: "rollupTelemetry"; telemetry: RollupTelemetry }
   | {
       id: number;
       type: "searchResult";
@@ -169,6 +175,27 @@ const rollupSource = (cacheScope: string | undefined, serviceId: string | undefi
   return { ...scoped, cacheScope: `${cacheScope}:${serviceId ?? ""}` };
 };
 
+const roundTelemetryMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
+
+const createRollupTelemetryCollector = () => {
+  let total: RollupTelemetry | null = null;
+  const record = (sample: RollupTelemetry) => {
+    if (!total) {
+      total = { ...sample };
+      return;
+    }
+    total.planMs = roundTelemetryMs(total.planMs + sample.planMs);
+    total.cacheLookupMs = roundTelemetryMs(total.cacheLookupMs + sample.cacheLookupMs);
+    total.fetchWaitMs = roundTelemetryMs(total.fetchWaitMs + sample.fetchWaitMs);
+    total.decodeMs = roundTelemetryMs(total.decodeMs + sample.decodeMs);
+    total.mergeMs = roundTelemetryMs(total.mergeMs + sample.mergeMs);
+    total.replanCount += sample.replanCount;
+    total.rejectedCount += sample.rejectedCount;
+    total.rejectedReason ??= sample.rejectedReason;
+  };
+  return { record, snapshot: () => total };
+};
+
 self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
   if (msg.type === "prewarm") {
     await getDuckDBEngine().prewarm();
@@ -223,18 +250,33 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
     return;
   }
   if (msg.type === "rollup") {
-    const result = await answerFromRollup(
-      msg.path,
-      msg.params,
-      rollupSource(msg.cacheScope, msg.serviceId),
-      ctx.signal,
-      msg.rawManifest || msg.rollupManifest
-        ? {
-            ...(msg.rawManifest ? { rawManifest: msg.rawManifest } : {}),
-            ...(msg.rollupManifest ? { rollupManifest: msg.rollupManifest } : {}),
-          }
-        : undefined,
-    );
+    const collector = msg.reportTelemetry ? createRollupTelemetryCollector() : null;
+    const baseSource = rollupSource(msg.cacheScope, msg.serviceId);
+    const source = collector
+      ? { ...baseSource, onRollupTelemetry: collector.record }
+      : baseSource;
+    let result: unknown;
+    try {
+      result = await answerFromRollup(
+        msg.path,
+        msg.params,
+        source,
+        ctx.signal,
+        msg.rawManifest || msg.rollupManifest
+          ? {
+              ...(msg.rawManifest ? { rawManifest: msg.rawManifest } : {}),
+              ...(msg.rollupManifest ? { rollupManifest: msg.rollupManifest } : {}),
+            }
+          : undefined,
+      );
+    } finally {
+      if (collector && !ctx.signal.aborted) {
+        const telemetry = collector.snapshot();
+        if (telemetry) {
+          ctx.post({ id: msg.id, type: "rollupTelemetry", telemetry });
+        }
+      }
+    }
     ctx.post({ id: msg.id, type: "rollupResult", result });
     return;
   }
