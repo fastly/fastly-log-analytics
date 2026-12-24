@@ -1282,9 +1282,10 @@ mod summary_bundles {
 
     type Rows = Vec<Map<String, Value>>;
 
-    /// Pivot slices and source coverage rows in a stable order, and other rows in file order.
+    /// Pivot slices, source coverage rows, and remaining rows in a stable order (the bundle
+    /// writer groups row groups by page consumer, so file order differs from `write_summary`).
     fn split_slices(rows: Rows) -> (Rows, Rows) {
-        let (mut slices, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
+        let (mut slices, mut rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| {
             let b = r["bundle"].as_str().unwrap();
             b == "pivot_totals"
                 || b.starts_with("slice_")
@@ -1296,6 +1297,7 @@ mod summary_bundles {
                 .map(|k| r.get(k).map(Value::to_string).unwrap_or_default())
         };
         slices.sort_by_key(sort_key);
+        rest.sort_by_key(sort_key);
         (slices, rest)
     }
 
@@ -1889,7 +1891,8 @@ mod summary_bundles {
     fn a_resumed_build_matches_a_one_shot_merge_and_reruns_reproduce_the_same_bytes() {
         let fake = Fake::new(BASE + 3 * HOUR);
         watermark(&fake, BASE + 3 * HOUR);
-        seed_hour(&fake, BASE, 50);
+        // Stay below `SUB_BUNDLE_MIN` (32) so this exercises linear `partial=c...` resumption.
+        seed_hour(&fake, BASE, 30);
         let first = run(&fake);
         assert!(first.more_pending);
         assert!(
@@ -1929,9 +1932,10 @@ mod summary_bundles {
         let prime = bundle::summary_bundle(&store(&fake, &service()), "ck", 1).unwrap();
         assert!(prime.more_pending);
         assert_eq!(prime.partials, 1);
-        // The committed inventory and first fold are durable. The remaining seven folds
-        // cross the 380ms final-write cutoff without crossing the 400ms/420ms/450ms fold cutoffs first.
-        fake.vcpu_step.set(50);
+        // The committed inventory and first fold are durable. Two vcpu() samples around partial
+        // decode plus seven folds reach 360ms (< 400/420/450ms fold cutoffs), then the final-write
+        // check reaches 400ms (>= 380ms).
+        fake.vcpu_step.set(40);
         let first = run(&fake);
         assert!(first.more_pending);
         assert_eq!(first.partials, 1);
@@ -2005,7 +2009,8 @@ mod summary_bundles {
     fn an_undecodable_partial_is_dropped_without_an_error_and_the_hour_rebuilds_exactly() {
         let fake = Fake::new(BASE + 3 * HOUR);
         watermark(&fake, BASE + 3 * HOUR);
-        seed_hour(&fake, BASE, 50);
+        // Stay below `SUB_BUNDLE_MIN` (32) so this exercises linear `partial=c...` recovery.
+        seed_hour(&fake, BASE, 30);
         assert!(run(&fake).more_pending);
         let partial = fake
             .keys(WINDOWS)
@@ -2040,8 +2045,9 @@ mod summary_bundles {
     fn a_partial_named_under_an_older_layout_is_never_resumed() {
         let fake = Fake::new(BASE + 3 * HOUR);
         watermark(&fake, BASE + 3 * HOUR);
-        seed_hour(&fake, BASE, 50);
-        seed_hour(&fake, BASE + HOUR, 50);
+        // Stay below `SUB_BUNDLE_MIN` (32) so this exercises linear `partial=c...` layout checks.
+        seed_hour(&fake, BASE, 30);
+        seed_hour(&fake, BASE + HOUR, 30);
         assert!(run(&fake).more_pending);
         let partial = fake
             .keys(WINDOWS)
@@ -2955,8 +2961,8 @@ mod summary_bundles {
         let fake = Fake::new(BASE + 6 * HOUR);
         tick_runtime(&fake);
         seed_hour(&fake, BASE, 40);
-        // One window's fold takes an execution to the coordinator's stop. Workers have their own.
-        let spent = ingest::coordinator::VCPU_STOP_MS;
+        // One window's fold fills the bundler's own stop while staying under `BUNDLE_CHAIN_VCPU_STOP_MS`.
+        let spent = ingest::bundle::VCPU_STOP_MS;
         fake.get_vcpu.borrow_mut().push(("/summary=", spent));
         let (details, workers) = bundle_tick(&fake);
         assert_eq!(

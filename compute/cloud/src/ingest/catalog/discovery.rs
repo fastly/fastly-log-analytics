@@ -1174,7 +1174,8 @@ pub const MAX_FORKS: usize = 16;
 const MAX_HOUR_FORKS: usize = 8;
 /// Fewest hours assigned to one hour-level fork. Ranges at or below this floor walk inline
 /// instead of paying fork setup and parallel round-trip overhead.
-const MIN_HOURS_PER_FORK: usize = 24;
+// Cover a 24h window plus its two boundary-straddle hours inline before forking.
+const MIN_HOURS_PER_FORK: usize = 26;
 /// Fewest hours per fork for `view=summary`, where bundled hours take one coverage read each
 /// and a 24h range fits comfortably in one `FILES_PAGE`.
 const SUMMARY_MIN_HOURS_PER_FORK: usize = 48;

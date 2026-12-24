@@ -7051,7 +7051,7 @@ mod tests {
         let body = test_parquet_bytes(2);
 
         let rt = TestRt::new(now);
-        for i in 0..(FILE_TRIGGER as i64 - 1) {
+        for i in 0..FILE_TRIGGER as i64 {
             let start = hour + i * 60;
             let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
             rt.fos.borrow_mut().insert(key.clone(), body.clone());
@@ -7065,7 +7065,7 @@ mod tests {
             started: std::time::Instant::now(),
             vcpu_start: 0,
         };
-        let below = compact_pass(
+        let too_young = compact_pass(
             &store,
             "ck",
             MAX_COMPACT_BYTES,
@@ -7074,13 +7074,16 @@ mod tests {
             Dataset::Rum(table),
         )
         .unwrap();
-        assert!(below.errors.is_empty(), "{:?}", below.errors);
-        assert_eq!(below.compacts, 0);
+        assert!(too_young.errors.is_empty(), "{:?}", too_young.errors);
+        assert_eq!(too_young.compacts, 0);
 
-        let start = hour + (FILE_TRIGGER as i64 - 1) * 60;
-        let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
-        rt.fos.borrow_mut().insert(key.clone(), body);
-        rt.fos_mtimes.borrow_mut().insert(key, now as i64 - 60);
+        for i in 0..FILE_TRIGGER as i64 {
+            let start = hour + i * 60;
+            let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
+            rt.fos_mtimes
+                .borrow_mut()
+                .insert(key, now as i64 - MIN_AGE_S as i64 - 1);
+        }
         rt.kv.borrow_mut().remove(state_key);
         let at_trigger = compact_pass(
             &store,
