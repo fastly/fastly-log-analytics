@@ -4793,8 +4793,10 @@ def test_security_real_ch_avoids_periodic_minute_aliasing_and_normalizes_buckets
                     "total_rows": 20,
                     "tls_populated": 20,
                     "ipv6_rows": 2,
-                    "h_map": {"0-256B": 12, "256B-1KB": 8},
-                    "c_map": {"1 (New)": 15, "2-5": 5},
+                    "h_b_0": 12,
+                    "h_b_1": 8,
+                    "c_b_0": 15,
+                    "c_b_1": 5,
                     "p_map": {"H": 7, "hosting": 3, "E": 2},
                     "top_hdr_ips": [],
                 }

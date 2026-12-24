@@ -271,4 +271,55 @@ describe('SecurityClient High-Scale SSR key alignment', () => {
       useServiceStore.setState({ activeServiceId: null, isInitialized: false })
     }
   })
+
+  it('merges opt-in tls_ciphers into the single High-Scale bundle request when no base cache is seeded', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-15T10:00:00Z') })
+    setCloudModeRuntime(false)
+    useServiceStore.setState({ activeServiceId: 'svc-1', isInitialized: true })
+    const prevFilterState = useFilterStore.getState()
+    useFilterStore.setState({
+      relativeRange: '7d',
+      isAutoRange: true,
+      startTime: '2027-01-08T10:00:00Z',
+      endTime: '2027-01-15T10:00:00Z',
+    })
+    const queryClient = createTestQueryClient({ queries: { retry: false, staleTime: 60_000 } })
+    let releaseBootstrap!: () => void
+    const bootstrapGate = new Promise<void>((resolve) => { releaseBootstrap = resolve })
+    const bundleCalls: string[][] = []
+    server.use(
+      http.get(`${getApiBase()}/api/bootstrap`, async () => {
+        await bootstrapGate
+        return HttpResponse.json({
+          runtime_mode: 'high_scale',
+          active_service_id: 'svc-1',
+          services: [{ service_id: 'svc-1', name: 'Demo', active_log_field_ids: ['tls_cipher', 'tls_ciphers_sha'] }],
+          settings: {},
+        })
+      }),
+      http.get(`${getApiBase()}/api/security/bundle`, ({ request }) => {
+        const url = new URL(request.url)
+        bundleCalls.push(url.searchParams.getAll('sections'))
+        return HttpResponse.json({
+          ...summaryAnswer,
+          tls_ciphers: [{ cipher: 'TLS_AES_128_GCM_SHA256', ip_count: 4, request_count: 40, share_pct: 100 }],
+        })
+      }),
+    )
+
+    try {
+      renderWithQuery(<SecurityClient nowServerStr="2027-01-15T10:00:00.000Z" />, { queryClient, withNuqs: true })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(bundleCalls).toEqual([])
+
+      releaseBootstrap()
+      expect(await screen.findByText('TLS_AES_128_GCM_SHA256')).toBeInTheDocument()
+      expect(screen.getByText('abc123')).toBeInTheDocument()
+      expect(bundleCalls).toEqual([[...WAF_ACTIVITY_SECTIONS, 'tls_ciphers']])
+    } finally {
+      vi.useRealTimers()
+      useFilterStore.setState(prevFilterState)
+      useServiceStore.setState({ activeServiceId: null, isInitialized: false })
+    }
+  })
 })

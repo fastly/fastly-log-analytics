@@ -948,6 +948,29 @@ def _sec_combined_ngwaf(
     return bundle
 
 
+def _flat_bucket_countifs(
+    col: str,
+    buckets: tuple[tuple[int, str], ...],
+    last: str,
+    prefix: str,
+    *,
+    min_exclusive: int | None = None,
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    exprs: list[str] = []
+    aliases: list[tuple[str, str]] = []
+    prev: int | None = min_exclusive
+    for idx, (upper, label) in enumerate(buckets):
+        alias = f"{prefix}_{idx}"
+        cond = f"{col} > {prev} AND {col} <= {upper}" if prev is not None else f"{col} <= {upper}"
+        exprs.append(f"countIf({cond}) AS {alias}")
+        aliases.append((alias, label))
+        prev = upper
+    last_alias = f"{prefix}_{len(buckets)}"
+    exprs.append(f"countIf({col} > {prev}) AS {last_alias}")
+    aliases.append((last_alias, last))
+    return ", ".join(exprs), tuple(aliases)
+
+
 def _sec_combined_overview(
     service: HighScaleService,
     scope: _Scope,
@@ -958,8 +981,8 @@ def _sec_combined_overview(
     include_unenriched_vb: bool = True,
     stride: int = 1,
 ) -> dict[str, Any]:
-    h_case = _bucket_case("h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST)
-    c_case = _bucket_case("c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST)
+    h_countifs, h_aliases = _flat_bucket_countifs("h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST, "h_b")
+    c_countifs, c_aliases = _flat_bucket_countifs("c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0)
     bucket_expr = (
         f"intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds}"
         if include_verified_bots
@@ -983,7 +1006,7 @@ def _sec_combined_overview(
         if include_unenriched_vb
         else ""
     )
-    sample_clause = f" AND line_ordinal % {stride} = 0" if stride > 1 else ""
+    sample_clause = _security_pk_sample_clause(scope, stride)
     overview_sql = (
         f"SELECT {bucket_expr} AS bucket_ts, "
         "count() AS total_rows, "
@@ -991,14 +1014,14 @@ def _sec_combined_overview(
         "countIf(is_v6) AS ipv6_rows, "
         "countIf(has_ip_version) AS ipv6_observed, "
         f"{unenriched_select}"
-        "sumMap(if(h IS NOT NULL, [h_b], []), if(h IS NOT NULL, [toUInt64(1)], [])) AS h_map, "
-        "sumMap(if(c IS NOT NULL AND c > 0, [c_b], []), if(c IS NOT NULL AND c > 0, [toUInt64(1)], [])) AS c_map, "
+        f"{h_countifs}, "
+        f"{c_countifs}, "
         f"sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map{vb_select} "
         f"FROM (SELECT event_timestamp, custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_IS_IPV6} AS is_v6, "
         f"{_IPV6_OBSERVED} AS has_ip_version, "
         f"{unenriched_inner}"
         "custom_fields['p_type'] AS p_t, toUInt64OrNull(custom_fields['req_header_bytes']) AS h, "
-        f"{h_case} AS h_b, toUInt64OrNull(custom_fields['conn_requests']) AS c, {c_case} AS c_b{vb_inner} "
+        f"toUInt64OrNull(custom_fields['conn_requests']) AS c{vb_inner} "
         f"FROM request_facts PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
     )
     rows = _run(service, scope, "overview_5in1", overview_sql)
@@ -1022,12 +1045,12 @@ def _sec_combined_overview(
             acc = ipv6_by_hour.setdefault(hr_ts, [0, 0])
             acc[0] += int(r.get("ipv6_rows") or 0)
             acc[1] += observed
-        for k, v in _unpack_summap(r.get("h_map")):
-            if k:
-                h_counts[str(k)] += v * stride
-        for k, v in _unpack_summap(r.get("c_map")):
-            if k:
-                c_counts[str(k)] += v * stride
+        for alias, label in h_aliases:
+            if cnt := int(r.get(alias) or 0):
+                h_counts[label] += cnt * stride
+        for alias, label in c_aliases:
+            if cnt := int(r.get(alias) or 0):
+                c_counts[label] += cnt * stride
         for k, v in _unpack_summap(r.get("p_map")):
             if k:
                 p_counts[_normalize_proxy_type(k)] += v * stride

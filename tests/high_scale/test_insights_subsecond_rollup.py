@@ -1002,8 +1002,8 @@ def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch
                             "total_rows": 100,
                             "tls_populated": 40,
                             "ipv6_rows": 25,
-                            "h_map": {"0-256B": 100},
-                            "c_map": {"1 (New)": 100},
+                            "h_b_0": 100,
+                            "c_b_0": 100,
                             "p_map": {},
                         }
                     ]

@@ -400,8 +400,6 @@ def test_security_combined_ngwaf_merges_partial_projection_with_req_id_and_missi
                     "tls_populated": 50,
                     "ipv6_rows": 0,
                     "unenriched_vb": 9,
-                    "h_map": {},
-                    "c_map": {},
                     "p_map": {},
                 }
             ]
