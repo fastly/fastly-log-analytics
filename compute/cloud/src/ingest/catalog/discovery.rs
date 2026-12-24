@@ -161,6 +161,8 @@ struct State {
     day_bundles: BTreeMap<i64, Reference>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     day_hours: BTreeMap<i64, Reference>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    day_hour_counts: BTreeMap<i64, u64>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     covered_windows: BTreeSet<String>,
     #[serde(default)]
@@ -235,12 +237,14 @@ fn compact_state_for_cursor(state: &mut State) {
     }
     if state.hours.is_empty() && !state.day_bundle_due() {
         state.day_hours.clear();
+        state.day_hour_counts.clear();
         state.summary_counts.clear();
         state.empty_raw_hours.clear();
     } else if let Some((cur_h, _)) = state.hours.first() {
         let cur_h = *cur_h;
         state.summary_counts.retain(|h, _| *h >= cur_h);
         state.empty_raw_hours.retain(|h| *h >= cur_h);
+        state.day_hour_counts.retain(|h, _| *h >= cur_h);
     }
     let keep_from = match (state.hours.first(), state.days.first()) {
         (Some((h, _)), Some((d, _))) => Some((*h).min(*d)),
@@ -518,6 +522,16 @@ fn fetch<R: Runtime>(
     .ok_or_else(|| "catalog_object_not_visible".into())
 }
 
+fn can_fast_skip_day_hour(state: &State, include_summaries: bool, hour: i64) -> bool {
+    state.day_hours.contains_key(&hour)
+        && (state.summary || (include_summaries && state.empty_raw_hours.contains(&hour)))
+        && state
+            .day_hour_counts
+            .get(&hour)
+            .copied()
+            .is_some_and(|cnt| cnt > 0 && state.summary_counts.get(&hour).copied() == Some(cnt))
+}
+
 /// The bundle and head-block reads the walk makes from the current hour on, in walk order,
 /// stopping once the page would plausibly be full, then the next day's index.
 fn upcoming(
@@ -537,7 +551,8 @@ fn upcoming(
     let mut estimate = 0;
     for (index, (hour, head)) in state.hours.iter().enumerate().skip(state.hour) {
         let current = index == state.hour;
-        let selected = if state.summary || include_summaries {
+        let fast_skip = can_fast_skip_day_hour(state, include_summaries, *hour);
+        let selected = if (state.summary || include_summaries) && !fast_skip {
             state.day_hours.get(hour).or_else(|| {
                 if summary_bounds.0 <= *hour && summary_bounds.1 >= hour.saturating_add(3600) {
                     state.hour_bundles.get(hour)
@@ -556,8 +571,9 @@ fn upcoming(
         if let Some(reference) = selected.filter(|_| !(current && state.summary_ready)) {
             keys.push((reference.key.clone(), COVERAGE_LIMIT));
         }
-        let skips_blocks = selected.is_some()
-            && (state.summary || (include_summaries && state.empty_raw_hours.contains(hour)));
+        let skips_blocks = fast_skip
+            || (selected.is_some()
+                && (state.summary || (include_summaries && state.empty_raw_hours.contains(hour))));
         if !skips_blocks {
             if let Some(block) = if current {
                 state.current.as_ref()
@@ -784,6 +800,7 @@ fn enter_day(
     let (from, to) = (state.from, state.to);
     state.current_day = Some(day);
     state.day_hours.clear();
+    state.day_hour_counts.clear();
     state.day_bundle = if (state.summary || include_summaries)
         && summary_bounds.0 <= day
         && summary_bounds.1 >= day.saturating_add(86_400)
@@ -934,6 +951,7 @@ fn walk<R: Runtime>(
                 )?;
                 let coverage = bundles::parse(&bytes)?;
                 state.day_hours = coverage.hours;
+                state.day_hour_counts = coverage.hour_window_counts;
                 if !state.day_bundle_listed {
                     if summary {
                         files.push(entry(&coverage.file, state.generation));
@@ -952,65 +970,70 @@ fn walk<R: Runtime>(
         }
         let hour = state.hours[state.hour].0;
         if (summary || include_summaries) && !state.summary_ready {
-            let day_covered = state.day_hours.contains_key(&hour);
-            let mut is_open = false;
-            let selected = state.day_hours.get(&hour).or_else(|| {
-                if summary_bounds.0 <= hour && summary_bounds.1 >= hour.saturating_add(3600) {
-                    state.hour_bundles.get(&hour)
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    if summary_bounds.0 <= hour {
-                        is_open = true;
-                        state.open_bundles.get(&hour)
+            state.covered_windows.clear();
+            if can_fast_skip_day_hour(&state, include_summaries, hour) {
+                state.summary_ready = true;
+                state.current = None;
+            } else {
+                let day_covered = state.day_hours.contains_key(&hour);
+                let mut is_open = false;
+                let selected = state.day_hours.get(&hour).or_else(|| {
+                    if summary_bounds.0 <= hour && summary_bounds.1 >= hour.saturating_add(3600) {
+                        state.hour_bundles.get(&hour)
                     } else {
                         None
                     }
-                })
-            });
-            state.covered_windows.clear();
-            if let Some(reference) = selected {
-                if !affordable(prefetched, &reference.key) {
-                    break;
-                }
-                let bytes = fetch(
-                    store,
-                    prefetched,
-                    &reference.key,
-                    COVERAGE_LIMIT,
-                    reserve,
-                    || upcoming(&state, include_summaries, summary_bounds),
-                )?;
-                let coverage = bundles::parse(&bytes)?;
-                let open_fits = !is_open
-                    || if coverage.windows.is_empty() {
-                        file_bounds(&coverage.file.key)
-                            .is_some_and(|(_, end)| summary_bounds.1 >= end)
-                    } else {
-                        coverage
-                            .windows
-                            .iter()
-                            .all(|k| file_bounds(k).is_some_and(|(start, _)| start < to))
-                    };
-                if open_fits {
-                    state.covered_windows = coverage.windows;
-                    if !day_covered {
-                        if summary {
-                            files.push(entry(&coverage.file, state.generation));
+                    .or_else(|| {
+                        if summary_bounds.0 <= hour {
+                            is_open = true;
+                            state.open_bundles.get(&hour)
                         } else {
-                            summaries.push(entry(&coverage.file, state.generation));
+                            None
+                        }
+                    })
+                });
+                if let Some(reference) = selected {
+                    if !affordable(prefetched, &reference.key) {
+                        break;
+                    }
+                    let bytes = fetch(
+                        store,
+                        prefetched,
+                        &reference.key,
+                        COVERAGE_LIMIT,
+                        reserve,
+                        || upcoming(&state, include_summaries, summary_bounds),
+                    )?;
+                    let coverage = bundles::parse(&bytes)?;
+                    let open_fits = !is_open
+                        || if coverage.windows.is_empty() {
+                            file_bounds(&coverage.file.key)
+                                .is_some_and(|(_, end)| summary_bounds.1 >= end)
+                        } else {
+                            coverage
+                                .windows
+                                .iter()
+                                .all(|k| file_bounds(k).is_some_and(|(start, _)| start < to))
+                        };
+                    if open_fits {
+                        state.covered_windows = coverage.windows;
+                        if !day_covered {
+                            if summary {
+                                files.push(entry(&coverage.file, state.generation));
+                            } else {
+                                summaries.push(entry(&coverage.file, state.generation));
+                            }
                         }
                     }
                 }
-            }
-            state.summary_ready = true;
-            if (summary || (include_summaries && state.empty_raw_hours.contains(&hour)))
-                && !state.covered_windows.is_empty()
-                && state.summary_counts.get(&hour).copied()
-                    == Some(state.covered_windows.len() as u64)
-            {
-                state.current = None;
+                state.summary_ready = true;
+                if (summary || (include_summaries && state.empty_raw_hours.contains(&hour)))
+                    && !state.covered_windows.is_empty()
+                    && state.summary_counts.get(&hour).copied()
+                        == Some(state.covered_windows.len() as u64)
+                {
+                    state.current = None;
+                }
             }
             if files.len() >= FILES_PAGE || summaries.len() >= FILES_PAGE {
                 break;
@@ -1403,6 +1426,7 @@ fn forked_page_with_mode<R: Runtime>(
             unbundled.day_bundle_listed = false;
             unbundled.day_bundles.clear();
             unbundled.day_hours.clear();
+            unbundled.day_hour_counts.clear();
             unbundled.hour_bundles.clear();
             unbundled.open_bundles.clear();
             unbundled.summary_counts.clear();
@@ -1758,6 +1782,7 @@ mod tests {
             end: BASE + 28 * 120,
             windows: windows.iter().cloned().collect(),
             hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
             built_generation: 1,
         };
         let block_key = "processed/_catalog/block-1.json".to_owned();
@@ -2033,6 +2058,7 @@ mod tests {
                 end: hour1 + 10 * 120,
                 windows: h1_windows.iter().cloned().collect(),
                 hours: BTreeMap::new(),
+                hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
             };
             let h1_block_key = "processed/_catalog/block-h1.json".to_owned();
@@ -2253,6 +2279,7 @@ mod tests {
                 end: hour1 + 3600,
                 windows: h1_windows.iter().cloned().collect(),
                 hours: BTreeMap::new(),
+                hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
             };
             let day = day_start(hour0);
@@ -3236,6 +3263,7 @@ mod tests {
                 end: day + 86_400,
                 windows: BTreeSet::new(),
                 hours: index.hours.clone(),
+                hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
             };
             let (day_key, coverage_key) = (
@@ -3439,6 +3467,7 @@ mod tests {
                 end: hour + 3600,
                 windows,
                 hours: BTreeMap::new(),
+                hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
             };
             let cov_key = format!("processed/_catalog/cov-{h}.json");
@@ -3604,6 +3633,7 @@ mod tests {
                 end: hour + 3600,
                 windows: BTreeSet::new(),
                 hours: BTreeMap::new(),
+                hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
             };
             let cov_key = format!("processed/_catalog/hb-{h:02}.json");
@@ -4343,6 +4373,7 @@ mod tests {
                     end: hour + 3600,
                     windows: BTreeSet::from([win_key]),
                     hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
                     built_generation: 1,
                 };
                 let cov_key = format!("processed/_catalog/hb-{day}-{h:02}.json");
@@ -4521,6 +4552,7 @@ mod tests {
                 end: day + 86_400,
                 windows: BTreeSet::new(),
                 hours: db_hours,
+                hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
             };
             objs.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
@@ -4712,6 +4744,7 @@ mod tests {
                     end: hour + 3600,
                     windows: BTreeSet::from([win_key]),
                     hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
                     built_generation: generation,
                 };
                 let cov_key = format!("processed/_catalog/hb-{day}-{h:02}.json");
@@ -4762,6 +4795,7 @@ mod tests {
                     end: day + 86_400,
                     windows: BTreeSet::new(),
                     hours: hour_bundles.clone(),
+                    hour_window_counts: BTreeMap::new(),
                     built_generation: generation,
                 };
                 objects.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
@@ -5011,5 +5045,453 @@ mod tests {
                 rt_edge.gets.get()
             );
         }
+    }
+
+    #[test]
+    fn day_bundle_hour_window_counts_fast_skips_and_fallbacks() {
+        struct RecordingMockRt {
+            inner: MockRt,
+            gets: RefCell<Vec<String>>,
+        }
+        impl SetupStores for RecordingMockRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for RecordingMockRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos_etag(request)
+            }
+        }
+
+        let svc = test_service();
+        let day = day_start(BASE);
+        let setup_day = |hour_count: i64,
+                         db_counts: BTreeMap<i64, u64>,
+                         summary_count_for: &dyn Fn(i64) -> u64,
+                         empty_raw: bool| {
+            let mut objects = BTreeMap::new();
+            let mut hours = BTreeMap::new();
+            let mut summary_counts = BTreeMap::new();
+            let mut hour_bundles = BTreeMap::new();
+            let mut empty_raw_hours = BTreeSet::new();
+            let mut hb_keys = Vec::new();
+            let mut block_keys = Vec::new();
+            let mut raw_keys = BTreeSet::new();
+            for h in 0..hour_count {
+                let hour = day + h * 3600;
+                let win_key = format!(
+                    "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+                    crate::ingest::hour_dir(hour),
+                    hour,
+                    hour + 60
+                );
+                let hb_key = format!(
+                    "processed/summary_bundle/request/{}hour_bundle={h:02}-c1-n10-h{:016x}.parquet",
+                    crate::ingest::day_dir(day),
+                    hour
+                );
+                let cov = bundles::Coverage {
+                    file: Output {
+                        key: hb_key,
+                        rows: 10,
+                        bytes: 512,
+                        ..Default::default()
+                    },
+                    start: hour,
+                    end: hour + 3600,
+                    windows: BTreeSet::from([win_key.clone()]),
+                    hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
+                    built_generation: 1,
+                };
+                let cov_key = format!("processed/_catalog/hb-{h:02}.json");
+                objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
+                hb_keys.push(cov_key.clone());
+                let blk_key = format!("processed/_catalog/blk-{h:02}.json");
+                let raw_key = format!(
+                    "processed/request/{}window={}-{}-r1s0-n10.parquet",
+                    crate::ingest::hour_dir(hour),
+                    hour,
+                    hour + 60
+                );
+                let blk = Block {
+                    version: VERSION,
+                    service_id: svc.service_id.clone(),
+                    generation: 1,
+                    hour,
+                    previous: None,
+                    files: if empty_raw {
+                        Vec::new()
+                    } else {
+                        raw_keys.insert(raw_key.clone());
+                        vec![Output {
+                            key: raw_key,
+                            rows: 10,
+                            bytes: 256,
+                            ..Default::default()
+                        }]
+                    },
+                    summaries: vec![Output {
+                        key: win_key,
+                        rows: 10,
+                        bytes: 128,
+                        ..Default::default()
+                    }],
+                    replaces: Vec::new(),
+                    committed_at: BTreeMap::new(),
+                };
+                objects.insert(blk_key.clone(), serde_json::to_vec(&blk).unwrap());
+                block_keys.push(blk_key.clone());
+                hours.insert(
+                    hour,
+                    Reference {
+                        key: blk_key,
+                        generation: 1,
+                    },
+                );
+                summary_counts.insert(hour, summary_count_for(h));
+                hour_bundles.insert(
+                    hour,
+                    Reference {
+                        key: cov_key,
+                        generation: 1,
+                    },
+                );
+                if empty_raw {
+                    empty_raw_hours.insert(hour);
+                }
+            }
+            let db_file_key = format!(
+                "processed/summary_bundle/request/{}day_bundle={}-c{hour_count}-n{}-h{:016x}.parquet",
+                crate::ingest::day_dir(day),
+                day,
+                hour_count * 10,
+                day
+            );
+            let db_cov = bundles::Coverage {
+                file: Output {
+                    key: db_file_key.clone(),
+                    rows: (hour_count * 10) as u64,
+                    bytes: 4096,
+                    ..Default::default()
+                },
+                start: day,
+                end: day + 86_400,
+                windows: BTreeSet::new(),
+                hours: hour_bundles.clone(),
+                hour_window_counts: db_counts,
+                built_generation: 1,
+            };
+            let db_key = "processed/_catalog/db.json".to_owned();
+            objects.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
+            let day_index = Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours,
+                summary_counts,
+                empty_raw_hours,
+                ..Default::default()
+            };
+            let head = Head {
+                version: VERSION,
+                generation: 1,
+                day_bundles: BTreeMap::from([(
+                    day,
+                    Reference {
+                        key: db_key.clone(),
+                        generation: 1,
+                    },
+                )]),
+                hour_bundles,
+                ..Default::default()
+            };
+            let rt = RecordingMockRt {
+                inner: MockRt {
+                    now: (day + 90_000) as u64,
+                    kv: RefCell::new(BTreeMap::from([(
+                        WATERMARK_KEY.into(),
+                        json!({ "catalog": head }),
+                    )])),
+                    objects: RefCell::new(objects),
+                },
+                gets: RefCell::new(Vec::new()),
+            };
+            let mut state = initial(
+                head,
+                svc.service_id.clone(),
+                day,
+                day + 86_400,
+                true,
+                rt.now(),
+            );
+            state.days.clear();
+            state.summary_bounds = Some((day, day + 86_400));
+            enter_day(&mut state, day, day_index, false, (day, day + 86_400));
+            (
+                rt,
+                state,
+                db_key,
+                db_file_key,
+                hb_keys,
+                block_keys,
+                raw_keys,
+            )
+        };
+
+        // (a) Full 24h day with matching hour_window_counts skips all 24 hour_bundle GETs (25 -> 1).
+        let counts_24: BTreeMap<i64, u64> = (0..24i64).map(|h| (day + h * 3600, 1)).collect();
+        let (rt, state, db_key, db_file_key, _, _, _) = setup_day(24, counts_24, &|_| 1, true);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let p = walk(
+            &store,
+            state,
+            false,
+            (day, day + 86_400),
+            &mut Prefetched::new(),
+            3,
+            CursorMode::Fos,
+        )
+        .unwrap();
+        assert!(p.next.is_none());
+        assert_eq!(rt.gets.borrow().as_slice(), std::slice::from_ref(&db_key));
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files[0]["key"].as_str(), Some(db_file_key.as_str()));
+
+        // (b1) Legacy day_bundle (empty hour_window_counts) falls back to hour_bundle Coverage GET.
+        let (rt_leg, state_leg, db_key, _, hb_leg, _, _) =
+            setup_day(1, BTreeMap::new(), &|_| 1, true);
+        let store_leg = Store {
+            runtime: &rt_leg,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let p_leg = walk(
+            &store_leg,
+            state_leg,
+            false,
+            (day, day + 86_400),
+            &mut Prefetched::new(),
+            3,
+            CursorMode::Fos,
+        )
+        .unwrap();
+        assert!(p_leg.next.is_none());
+        assert_eq!(
+            *rt_leg.gets.borrow(),
+            vec![db_key.clone(), hb_leg[0].clone()]
+        );
+
+        // (b2) Late-arriving summary (summary_counts != cnt) falls back to hour_bundle Coverage GET.
+        let (rt_late, state_late, db_key, _, hb_late, blk_late, _) =
+            setup_day(1, BTreeMap::from([(day, 1)]), &|_| 2, true);
+        let store_late = Store {
+            runtime: &rt_late,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let p_late = walk(
+            &store_late,
+            state_late,
+            false,
+            (day, day + 86_400),
+            &mut Prefetched::new(),
+            3,
+            CursorMode::Fos,
+        )
+        .unwrap();
+        assert!(p_late.next.is_none());
+        assert_eq!(
+            *rt_late.gets.borrow(),
+            vec![db_key.clone(), hb_late[0].clone(), blk_late[0].clone()]
+        );
+
+        // (b3) Zero count (cnt == 0) falls back to hour_bundle Coverage GET.
+        let (rt_zero, state_zero, db_key, _, hb_zero, _, _) =
+            setup_day(1, BTreeMap::from([(day, 0)]), &|_| 1, true);
+        let store_zero = Store {
+            runtime: &rt_zero,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let p_zero = walk(
+            &store_zero,
+            state_zero,
+            false,
+            (day, day + 86_400),
+            &mut Prefetched::new(),
+            3,
+            CursorMode::Fos,
+        )
+        .unwrap();
+        assert!(p_zero.next.is_none());
+        assert_eq!(
+            *rt_zero.gets.borrow(),
+            vec![db_key.clone(), hb_zero[0].clone()]
+        );
+
+        // (b4) Non-empty raw hour with !summary && include_summaries falls back to hour_bundle GET.
+        let (rt_raw, mut state_raw, db_key, db_file_key, hb_raw, blk_raw, raw_keys) =
+            setup_day(1, BTreeMap::from([(day, 1)]), &|_| 1, false);
+        state_raw.summary = false;
+        let store_raw = Store {
+            runtime: &rt_raw,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let p_raw = walk(
+            &store_raw,
+            state_raw,
+            true,
+            (day, day + 86_400),
+            &mut Prefetched::new(),
+            3,
+            CursorMode::Fos,
+        )
+        .unwrap();
+        assert!(p_raw.next.is_none());
+        assert_eq!(
+            *rt_raw.gets.borrow(),
+            vec![db_key.clone(), hb_raw[0].clone(), blk_raw[0].clone()]
+        );
+        let got_raw: BTreeSet<String> = p_raw
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got_raw, raw_keys);
+        assert_eq!(p_raw.summaries.len(), 1);
+        assert_eq!(
+            p_raw.summaries[0]["key"].as_str(),
+            Some(db_file_key.as_str())
+        );
+
+        // (c) upcoming() skips fast-skippable hours while prefetching slow-path hours.
+        let (_, mut up_state, _, _, hb_up, _, _) = setup_day(
+            4,
+            BTreeMap::from([
+                (day, 1),
+                (day + 3600, 1),
+                (day + 2 * 3600, 1),
+                (day + 3 * 3600, 1),
+            ]),
+            &|h| if h == 0 || h == 3 { 2 } else { 1 },
+            true,
+        );
+        up_state.day_bundle_ready = true;
+        up_state.day_hours = up_state.hour_bundles.clone();
+        up_state.day_hour_counts = BTreeMap::from([
+            (day, 1),
+            (day + 3600, 1),
+            (day + 2 * 3600, 1),
+            (day + 3 * 3600, 1),
+        ]);
+        let upcoming_keys: Vec<String> = upcoming(&up_state, false, (day, day + 86_400))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(upcoming_keys, vec![hb_up[0].clone(), hb_up[3].clone()]);
+
+        // (d) compact_state_for_cursor retains >= cur_h and clears when empty; enter_day clears.
+        up_state.hours.remove(0);
+        compact_state_for_cursor(&mut up_state);
+        assert!(!up_state.day_hour_counts.contains_key(&day));
+        assert!(up_state.day_hour_counts.contains_key(&(day + 3600)));
+        assert!(up_state.day_hour_counts.contains_key(&(day + 3 * 3600)));
+
+        let empty_day = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            ..Default::default()
+        };
+        enter_day(
+            &mut up_state,
+            day + 86_400,
+            empty_day,
+            false,
+            (day, day + 86_400),
+        );
+        assert!(up_state.day_hour_counts.is_empty());
+
+        up_state.day_hour_counts.insert(day + 2 * 86_400, 4);
+        up_state.day_bundle = None;
+        up_state.day_bundle_ready = true;
+        up_state.hours.clear();
+        compact_state_for_cursor(&mut up_state);
+        assert!(up_state.day_hour_counts.is_empty());
     }
 }
