@@ -146,6 +146,23 @@ fn main() -> Result<(), fastly::Error> {
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+fn is_unexpected_xml_object_response(status: u16, key: &str, content_type: Option<&str>) -> bool {
+    if !matches!(status, 200 | 206) {
+        return false;
+    }
+    if !key.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("parquet") || ext.eq_ignore_ascii_case("bf")
+    }) {
+        return false;
+    }
+    content_type.is_some_and(|ct| {
+        let media_type = ct.split(';').next().unwrap_or("").trim();
+        media_type.eq_ignore_ascii_case("application/xml")
+            || media_type.eq_ignore_ascii_case("text/xml")
+    })
+}
+
 /// Sends `output` with its body streamed from `upstream`, keeping the upstream's status and
 /// length and range headers; a missing object is a 404 and any other failure a 502.
 #[cfg(target_arch = "wasm32")]
@@ -182,6 +199,31 @@ fn stream(
     let status = fetched.get_status().as_u16();
     if let Some(failure) = upstream_failure(status) {
         let mut failure = failure.server_timing(&fos);
+        let body = std::mem::take(&mut failure.body).into();
+        return send(failure, body);
+    }
+    if is_unexpected_xml_object_response(
+        status,
+        &upstream.key,
+        fetched.get_header_str("content-type"),
+    ) {
+        use std::io::Read;
+        const NO_SUCH_KEY: &[u8] = b"<Code>NoSuchKey</Code>";
+        let mut snippet = Vec::new();
+        let mapped = if fetched
+            .take_body()
+            .take(65_536)
+            .read_to_end(&mut snippet)
+            .is_ok()
+            && snippet.windows(NO_SUCH_KEY.len()).any(|w| w == NO_SUCH_KEY)
+        {
+            404
+        } else {
+            502
+        };
+        let mut failure = upstream_failure(mapped)
+            .unwrap_or(output)
+            .server_timing(&fos);
         let body = std::mem::take(&mut failure.body).into();
         return send(failure, body);
     }

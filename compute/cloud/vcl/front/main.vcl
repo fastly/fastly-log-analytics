@@ -627,6 +627,17 @@ sub vcl_fetch {
         error 628 "Bad Gateway";
       }
     }
+    if (
+      (beresp.status == 200 || beresp.status == 206) &&
+      req.url.path ~ "(?i)\.(parquet|bf)$" &&
+      beresp.http.Content-Type ~ "^(?i)(application|text)/xml(\s*;|$)"
+    ) {
+      if (req.http.x-fla-api-file == "1") {
+        error 628 "Bad Gateway";
+      }
+      set beresp.cacheable = false;
+      return(pass);
+    }
     set beresp.gzip = false;
     if (
       beresp.status == 200 &&
@@ -954,8 +965,10 @@ sub vcl_deliver {
           set resp.http.Content-Range = "bytes 0-" + var.last + "/" + var.len;
         }
       }
-      set resp.http.Content-Type = if(req.url.path ~ "\.bf$", "application/octet-stream", "application/vnd.apache.parquet");
-      set resp.http.Cache-Control = "private, max-age=31536000, immutable";
+      if (resp.status == 200 || resp.status == 206) {
+        set resp.http.Content-Type = if(req.url.path ~ "\.bf$", "application/octet-stream", "application/vnd.apache.parquet");
+        set resp.http.Cache-Control = "private, max-age=31536000, immutable";
+      }
       set resp.http.Vary = "Cookie";
       set resp.http.x-fla-cdn-cache = resp.http.x-fla-fos-cache;
       set resp.http.Strict-Transport-Security = "max-age=31536000; includeSubDomains";

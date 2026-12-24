@@ -414,6 +414,66 @@ sub api_file_delivery_sets_parquet_headers_and_cdn_cache_hit() {
 }
 
 // @scope: deliver
+sub api_file_delivery_preserves_errors_and_skips_immutable_on_304_416() {
+  set req.method = "GET";
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/request/a.parquet";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-file = "1";
+
+  set resp.status = 404;
+  set resp.http.Content-Type = "application/json";
+  set resp.http.Cache-Control = "private, no-store";
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.status, 404);
+  assert.equal(resp.http.Content-Type, "application/json");
+  assert.equal(resp.http.Cache-Control, "private, no-store");
+  assert.equal(resp.http.Vary, "Cookie");
+  assert.equal(resp.http.Strict-Transport-Security, "max-age=31536000; includeSubDomains");
+  assert.equal(resp.http.X-Content-Type-Options, "nosniff");
+  assert.equal(resp.http.Referrer-Policy, "same-origin");
+
+  testing.inject_variable("req.restarts", 1);
+  set resp.status = 502;
+  set resp.http.Content-Type = "application/json";
+  set resp.http.Cache-Control = "private, no-store";
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.status, 502);
+  assert.equal(resp.http.Content-Type, "application/json");
+  assert.equal(resp.http.Cache-Control, "private, no-store");
+  assert.equal(resp.http.Vary, "Cookie");
+  assert.equal(resp.http.Strict-Transport-Security, "max-age=31536000; includeSubDomains");
+  assert.equal(resp.http.X-Content-Type-Options, "nosniff");
+  assert.equal(resp.http.Referrer-Policy, "same-origin");
+
+  testing.inject_variable("req.restarts", 0);
+  set resp.status = 304;
+  unset resp.http.Content-Type;
+  unset resp.http.Cache-Control;
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.status, 304);
+  assert.is_notset(resp.http.Content-Type);
+  assert.is_notset(resp.http.Cache-Control);
+  assert.equal(resp.http.Vary, "Cookie");
+  assert.equal(resp.http.X-Content-Type-Options, "nosniff");
+
+  set resp.status = 416;
+  unset resp.http.Content-Type;
+  unset resp.http.Cache-Control;
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.status, 416);
+  assert.is_notset(resp.http.Content-Type);
+  assert.is_notset(resp.http.Cache-Control);
+  assert.equal(resp.http.Vary, "Cookie");
+  assert.equal(resp.http.Referrer-Policy, "same-origin");
+
+  set resp.status = 206;
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.status, 206);
+  assert.equal(resp.http.Content-Type, "application/vnd.apache.parquet");
+  assert.equal(resp.http.Cache-Control, "private, max-age=31536000, immutable");
+}
+
+// @scope: deliver
 sub edge_delivery_appends_cache_state_and_elapsed_to_server_timing() {
   testing.inject_variable("fastly.ff.visits_this_service", "0");
   set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
@@ -670,6 +730,46 @@ sub api_file_raises_628_on_fos_5xx_while_internal_fos_passes_uncached {
   unset req.http.x-fla-api-file;
   set beresp.status = 503;
   testing.call_subroutine("vcl_fetch");
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+}
+
+// @scope: fetch
+sub api_file_raises_628_on_xml_200_or_206_for_parquet_and_bf() {
+  set req.method = "GET";
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/request/a.parquet";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-file = "1";
+
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/xml";
+  testing.call_subroutine("vcl_fetch");
+  assert.error(628);
+
+  set beresp.status = 206;
+  set beresp.http.Content-Type = "text/xml; charset=utf-8";
+  testing.call_subroutine("vcl_fetch");
+  assert.error(628);
+
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/bloom/a.bf";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "Application/XML";
+  testing.call_subroutine("vcl_fetch");
+  assert.error(628);
+
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/octet-stream";
+  testing.call_subroutine("vcl_fetch");
+  assert.not_error();
+  assert.true(beresp.cacheable);
+  assert.state(deliver);
+
+  unset req.http.x-fla-api-file;
+  set req.url = "/fos/AAAAAAAAAAAAAAAAAAAAAA/processed/request/a.parquet";
+  set beresp.status = 200;
+  set beresp.http.Content-Type = "application/xml";
+  testing.call_subroutine("vcl_fetch");
+  assert.not_error();
   assert.false(beresp.cacheable);
   assert.state(pass);
 }
