@@ -17,6 +17,8 @@ import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { clearManifestCache, type ManifestFile } from "./dashboard/manifest";
+import * as parquetMod from "./dashboard/parquet";
+import { wholeFileIdentity } from "./dashboard/projected-read";
 
 const T0 = 1_800_000_000_000;
 const MIN_5 = 300_000;
@@ -964,5 +966,109 @@ describe("cmcdFromRollup merge, clipping, and shaping", () => {
       }),
     );
     expect(scopedSections).toMatchObject({ partial_sections: [] });
+  });
+});
+
+describe("cmcdFromRollup single-pass Parquet decode and fetch identity", () => {
+  it("parses each CMCD file once while preserving binary columns and forwarding canonical identity and expectedEtag", async () => {
+    const key = "processed/request/cmcd_summary/window=single-pass.parquet";
+    const sidHll = hllBytes(["s1", "s2"]);
+    const rebSidHll = hllBytes(["s1"]);
+    const vBlHist = histBytes([3000])!;
+    const vMtpHist = histBytes([8000])!;
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+      simpleBucketRow(T0, 2, {
+        sid_hll: sidHll,
+        rebuffer_events: 1,
+        rebuffer_sid_hll: rebSidHll,
+        has_bs: 2,
+        has_ot: 2,
+        has_bl: 2,
+        has_mtp: 2,
+        v_bl_hist: vBlHist,
+        v_mtp_hist: vMtpHist,
+      }),
+      { kind: "content", key: "café", reqs: 2, sid_hll: sidHll },
+    ]);
+    const file = makeFile(key, T0, T0 + MIN_5, { etag: '"cmcd-v1"', size: buf.byteLength, rows: 3 });
+    const cacheScope = "fixture-session:svc-cmcd";
+    const fetchFile = vi.fn(async (
+      _key: string,
+      _signal?: AbortSignal,
+      _mode?: { identity?: string; expectedEtag?: string },
+    ) => fileResponse(buf));
+    const readSpy = vi.spyOn(parquetMod, "readColumns");
+
+    const res = await cmcdFromRollup(rangeParams(), {
+      cacheScope,
+      async fetchJson() {
+        return { files: [file], next_cursor: null, complete: true };
+      },
+      fetchFile,
+    });
+
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    const [, wanted, utf8, options] = readSpy.mock.calls[0];
+    expect(utf8).toBe(true);
+    expect(wanted).toContain("kind");
+    expect(wanted).toContain("sid_hll");
+    expect([...(options?.binaryColumns ?? [])].sort()).toEqual([
+      "bl_hist", "mtp_hist", "rebuffer_sid_hll", "sid_hll", "v_bl_hist", "v_mtp_hist",
+    ]);
+    expect(fetchFile).toHaveBeenCalledWith(key, undefined, {
+      identity: wholeFileIdentity(cacheScope, file),
+      expectedEtag: '"cmcd-v1"',
+    });
+    expect(res?.overview).toMatchObject({
+      active_sessions: 2,
+      rebuffer_rate: 50,
+      median_throughput: 8000,
+    });
+    expect(res?.buffer_health_ts[0]).toMatchObject({ p50_buffer: 3000 });
+  });
+
+  it("forwards wholeFileIdentity with undefined cacheScope when cacheScope is omitted", async () => {
+    const key = "processed/request/cmcd_summary/window=no-scope.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+    const file = makeFile(key, T0, T0 + MIN_5, { etag: '"cmcd-v2"', size: buf.byteLength, rows: 2 });
+    const fetchFile = vi.fn(async () => fileResponse(buf));
+
+    await cmcdFromRollup(rangeParams(), {
+      async fetchJson() {
+        return { files: [file], next_cursor: null, complete: true };
+      },
+      fetchFile,
+    });
+
+    expect(fetchFile).toHaveBeenCalledWith(key, undefined, {
+      identity: wholeFileIdentity(undefined, file),
+      expectedEtag: '"cmcd-v2"',
+    });
+  });
+
+  it("decodes unannotated plain BYTE_ARRAY text columns as UTF-8 while keeping binaryColumns raw", async () => {
+    const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0x00, 0x80]);
+    const plainBytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      columnData: [
+        { name: "plain_text", type: "BYTE_ARRAY", data: [new TextEncoder().encode("café"), null] },
+        { name: "raw_blob", type: "BYTE_ARRAY", data: [invalidUtf8, null] },
+      ],
+    });
+
+    const decoded = await parquetMod.readColumns(plainBytes, ["plain_text", "raw_blob"], true, {
+      binaryColumns: new Set(["raw_blob"]),
+    });
+
+    expect(decoded.rows).toBe(2);
+    expect(decoded.columns.get("plain_text")).toEqual(["café", null]);
+    const rawCol = decoded.columns.get("raw_blob");
+    expect(rawCol?.[0]).toBeInstanceOf(Uint8Array);
+    expect(Array.from(rawCol?.[0] as Uint8Array)).toEqual([0xff, 0xfe, 0x00, 0x80]);
+    expect(rawCol?.[1]).toBeNull();
   });
 });
