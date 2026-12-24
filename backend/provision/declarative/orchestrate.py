@@ -416,7 +416,18 @@ def reconcile_cdn_service_state(
     fos_host = region_endpoint(fos_region)
     if not cdn_url:
         raise ValueError("CDN URL is required to reconcile CDN service state.")
-    domain = cdn_url.replace("https://", "").replace("http://", "").split("/")[0]
+    from backend.provision.opaque_names import (
+        GLOBAL_SSL_SUFFIX,
+        MAX_COLLISION_ATTEMPTS,
+        fastly_service_domain_for_host,
+        generate_opaque_cdn_prefix,
+        is_domain_collision_error,
+        public_host_for_domain,
+    )
+
+    raw_host = cdn_url.replace("https://", "").replace("http://", "").split("/")[0]
+    domain = fastly_service_domain_for_host(raw_host)
+    cdn_url = f"https://{public_host_for_domain(domain)}"
     created_cdn_service = False
     if not cdn_service_id:
         if status_cb:
@@ -463,11 +474,6 @@ def reconcile_cdn_service_state(
             fastly("PUT", f"/service/{cdn_service_id}", {"comment": service_comment}, token=token)
             if status_cb:
                 status_cb(f"⏳ Adding domain '{domain}' to CDN service...")
-            from backend.provision.opaque_names import (
-                MAX_COLLISION_ATTEMPTS,
-                generate_opaque_cdn_prefix,
-                is_domain_collision_error,
-            )
 
             retry_cdn_domain = bool(cfg.get("_system_generated_cdn_domain"))
             cdn_attempts = MAX_COLLISION_ATTEMPTS if retry_cdn_domain else 1
@@ -482,8 +488,8 @@ def reconcile_cdn_service_state(
                     break
                 except RuntimeError as exc:
                     if retry_cdn_domain and attempt < cdn_attempts and is_domain_collision_error(exc):
-                        domain = f"{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
-                        cdn_url = f"https://{domain}"
+                        domain = f"{generate_opaque_cdn_prefix()}{GLOBAL_SSL_SUFFIX}"
+                        cdn_url = f"https://{public_host_for_domain(domain)}"
                         if status_cb:
                             status_cb(
                                 f"⚠️ CDN domain collision (attempt {attempt}/{cdn_attempts}); retrying with '{domain}'..."

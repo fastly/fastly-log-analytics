@@ -20,6 +20,20 @@ from backend.utils import terraform_gen
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
+def test_public_host_and_service_domain_mapping():
+    assert opaque_names.public_host_for_domain("abc.global.ssl.fastly.net") == "abc.freetls.fastly.net"
+    assert opaque_names.public_host_for_domain("ABC.Global.SSL.Fastly.Net.") == "ABC.freetls.fastly.net"
+    assert opaque_names.public_host_for_domain("abc.freetls.fastly.net") == "abc.freetls.fastly.net"
+    assert opaque_names.public_host_for_domain("logs.example.com") == "logs.example.com"
+    assert opaque_names.public_host_for_domain(".global.ssl.fastly.net") == ".global.ssl.fastly.net"
+
+    assert opaque_names.fastly_service_domain_for_host("abc.freetls.fastly.net") == "abc.global.ssl.fastly.net"
+    assert opaque_names.fastly_service_domain_for_host("ABC.FreeTLS.Fastly.Net.") == "ABC.global.ssl.fastly.net"
+    assert opaque_names.fastly_service_domain_for_host("abc.global.ssl.fastly.net") == "abc.global.ssl.fastly.net"
+    assert opaque_names.fastly_service_domain_for_host("logs.example.com") == "logs.example.com"
+    assert opaque_names.fastly_service_domain_for_host(".freetls.fastly.net") == ".freetls.fastly.net"
+
+
 def test_opaque_generators_entropy_format_and_independence():
     buckets = {opaque_names.generate_opaque_bucket_name() for _ in range(25)}
     prefixes = {opaque_names.generate_opaque_cdn_prefix() for _ in range(25)}
@@ -84,7 +98,8 @@ def test_cli_wizard_generates_independent_opaque_bucket_and_cdn_prefix():
     for cfg in (cfg1, cfg2):
         bucket = cfg["fos_bucket_name"]
         cdn_url = cfg["cdn_url"]
-        cdn_label = cdn_url.removeprefix("https://").removesuffix(".global.ssl.fastly.net")
+        assert cdn_url.endswith(".freetls.fastly.net")
+        cdn_label = cdn_url.removeprefix("https://").removesuffix(".freetls.fastly.net")
         assert _DNS_LABEL_RE.match(bucket)
         assert _DNS_LABEL_RE.match(cdn_label)
         assert bucket != cdn_label
@@ -111,7 +126,7 @@ def test_cli_wizard_forces_opaque_bucket_and_preserves_cdn_prefix_override():
         cfg = cli.wizard(args)
 
     assert re.fullmatch(r"^fla-[0-9a-f]{24}$", cfg["fos_bucket_name"])
-    assert cfg["cdn_url"] == "https://custom-user-cdn.global.ssl.fastly.net"
+    assert cfg["cdn_url"] == "https://custom-user-cdn.freetls.fastly.net"
     assert cfg["_system_generated_bucket"] is True
     assert cfg["_system_generated_cdn_domain"] is False
 
@@ -360,7 +375,8 @@ def test_reconcile_cdn_service_state_retries_409_domain_collision(tmp_path, monk
     assert winner.endswith(".global.ssl.fastly.net")
     persisted = svcconfig.load_config(sid)
     assert persisted is not None
-    assert persisted["cdn_url"] == f"https://{winner}"
+    assert persisted["cdn_url"] == f"https://{opaque_names.public_host_for_domain(winner)}"
+    assert persisted["cdn_url"].endswith(".freetls.fastly.net")
 
 
 def test_ensure_scoring_service_retries_409_domain_collision_and_persists():
@@ -674,8 +690,9 @@ def test_deploy_remote_frontend_defaults_opaque_domain_retries_409_and_strips_he
 
     assert len(domain_attempts) == 3
     winner = domain_attempts[-1]
-    assert res["domain_name"] == winner
     assert winner.endswith(".global.ssl.fastly.net")
+    assert res["domain_name"] == opaque_names.public_host_for_domain(winner)
+    assert res["domain_name"].endswith(".freetls.fastly.net")
     label = winner.removesuffix(".global.ssl.fastly.net")
     assert _DNS_LABEL_RE.match(label) and label.startswith("fla-")
     assert len(set(domain_attempts)) == 3

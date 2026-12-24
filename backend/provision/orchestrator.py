@@ -552,7 +552,12 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         yield {"type": "status", "message": "🪣 Step 3/8: Creating Fastly Object Storage bucket..."}
         step(3, total, "Creating Fastly Object Storage bucket")
 
-        from backend.provision.opaque_names import generate_opaque_bucket_name, generate_opaque_cdn_prefix
+        from backend.provision.opaque_names import (
+            GLOBAL_SSL_SUFFIX,
+            generate_opaque_bucket_name,
+            generate_opaque_cdn_prefix,
+            public_host_for_domain,
+        )
 
         if not (cfg.get("fos_bucket_name") or "").strip():
             cfg["fos_bucket_name"] = generate_opaque_bucket_name()
@@ -630,7 +635,7 @@ def provision(cfg: dict, _resume_from_state: bool = False):
         step(6, total, "Creating Fastly CDN service to front Fastly Object Storage")
 
         if not (cfg.get("cdn_url") or "").strip():
-            cfg["cdn_url"] = f"https://{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
+            cfg["cdn_url"] = f"https://{public_host_for_domain(f'{generate_opaque_cdn_prefix()}{GLOBAL_SSL_SUFFIX}')}"
             cfg["_system_generated_cdn_domain"] = True
             state["cdn_url"] = cfg["cdn_url"]
             save_state(state)

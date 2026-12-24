@@ -1163,14 +1163,18 @@ def deploy_remote_frontend(
     """Deploy a remote frontend service to Fastly."""
     from backend.provision.opaque_names import (
         MAX_COLLISION_ATTEMPTS,
+        fastly_service_domain_for_host,
         generate_opaque_cdn_prefix,
         is_domain_collision_error,
+        public_host_for_domain,
     )
 
     cleaned_domain = (domain_name or "").strip()
     system_generated_domain = not cleaned_domain
     effective_domain = (
-        f"{generate_opaque_cdn_prefix()}.global.ssl.fastly.net" if system_generated_domain else cleaned_domain
+        f"{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
+        if system_generated_domain
+        else fastly_service_domain_for_host(cleaned_domain)
     )
 
     service_data = _fastly_api_request(
@@ -1257,7 +1261,7 @@ def deploy_remote_frontend(
     return {
         "service_id": service_id,
         "version": version,
-        "domain_name": effective_domain,
+        "domain_name": public_host_for_domain(effective_domain),
         "origin_host": origin_host,
     }
 

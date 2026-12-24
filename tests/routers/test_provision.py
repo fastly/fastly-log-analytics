@@ -1793,7 +1793,7 @@ def test_execute_normalizes_trailing_slash_cdn_url_and_rejects_malformed_cdn_url
         )
         assert res_ok.status_code == 200, res_ok.text
         mock_dom.assert_called_once_with("my-cdn.global.ssl.fastly.net", timeout=5)
-        assert captured["cfg"]["cdn_url"] == "https://my-cdn.global.ssl.fastly.net"
+        assert captured["cfg"]["cdn_url"] == "https://my-cdn.freetls.fastly.net"
 
         mock_dom.reset_mock()
         captured.clear()
@@ -1808,7 +1808,22 @@ def test_execute_normalizes_trailing_slash_cdn_url_and_rejects_malformed_cdn_url
         )
         assert res_space_ok.status_code == 200, res_space_ok.text
         mock_dom.assert_called_once_with("my-cdn.global.ssl.fastly.net", timeout=5)
-        assert captured["cfg"]["cdn_url"] == "https://my-cdn.global.ssl.fastly.net"
+        assert captured["cfg"]["cdn_url"] == "https://my-cdn.freetls.fastly.net"
+
+        mock_dom.reset_mock()
+        captured.clear()
+        res_freetls_ok = client.post(
+            "/api/provision/execute",
+            json={
+                "token": "tok-test",
+                "service_id": "svc-cdn-norm",
+                "fos_bucket_name": "fla-000000000000000000000001",
+                "cdn_url": "https://my-cdn.freetls.fastly.net/",
+            },
+        )
+        assert res_freetls_ok.status_code == 200, res_freetls_ok.text
+        mock_dom.assert_called_once_with("my-cdn.global.ssl.fastly.net", timeout=5)
+        assert captured["cfg"]["cdn_url"] == "https://my-cdn.freetls.fastly.net"
 
         mock_dom.reset_mock()
         captured.clear()

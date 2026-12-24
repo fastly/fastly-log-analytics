@@ -1476,7 +1476,15 @@ def test_deploy_and_delete_remote_frontend_flows():
             use_ssl=False,
             token="fake-token",
         )
-    assert res == {"service_id": "service123", "version": 1, "domain_name": domain_name, "origin_host": origin_host}
+    assert res == {
+        "service_id": "service123",
+        "version": 1,
+        "domain_name": "test-domain.freetls.fastly.net",
+        "origin_host": origin_host,
+    }
+    assert any(
+        m == "POST" and p == "/service/service123/version/1/domain" and b == {"name": domain_name} for m, p, b in calls
+    )
     assert len(calls) == 7 and calls[0] == ("POST", "/service", {"name": service_name, "type": "vcl"})
 
     resp_ssl = [

@@ -289,7 +289,12 @@ def wizard(args) -> dict:
     )
     region = (args.region or ("us-east-1" if args.yes else ask("FOS region", "us-east-1"))).lower()
 
-    from backend.provision.opaque_names import generate_opaque_bucket_name, generate_opaque_cdn_prefix
+    from backend.provision.opaque_names import (
+        GLOBAL_SSL_SUFFIX,
+        generate_opaque_bucket_name,
+        generate_opaque_cdn_prefix,
+        public_host_for_domain,
+    )
 
     bucket_name = generate_opaque_bucket_name()
     system_generated_bucket = True
@@ -317,7 +322,7 @@ def wizard(args) -> dict:
     raw_cdn_prefix = getattr(args, "cdn_prefix", None)
     cdn_prefix = raw_cdn_prefix or (default_cdn_prefix if args.yes else ask("CDN domain prefix", default_cdn_prefix))
     system_generated_cdn_domain = not raw_cdn_prefix and cdn_prefix == default_cdn_prefix
-    cdn_url = f"https://{cdn_prefix}.global.ssl.fastly.net"
+    cdn_url = f"https://{public_host_for_domain(f'{cdn_prefix}{GLOBAL_SSL_SUFFIX}')}"
     cdn_shield = getattr(args, "shield", None) or (
         SHIELD_MAP.get(region, "iad-va-us")
         if args.yes

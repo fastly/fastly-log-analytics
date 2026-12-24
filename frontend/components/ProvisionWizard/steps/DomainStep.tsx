@@ -274,6 +274,10 @@ export function CdnFrontSection({
                 Check Domain
               </Button>
             </div>
+            <p className="text-[10px] text-muted-foreground">
+              Registers <span className="font-mono">{cdnPrefix || '<prefix>'}.global.ssl.fastly.net</span> on Fastly;
+              served over HTTP/2 at <span className="font-mono">https://{cdnPrefix || '<prefix>'}.freetls.fastly.net</span>.
+            </p>
             {domainStatus === "checking" && (
               <p className="text-[10px] animate-pulse text-muted-foreground">Checking availability...</p>
             )}

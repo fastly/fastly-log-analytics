@@ -50,8 +50,10 @@ def test_plan_is_deterministic_isolated_and_contains_no_credentials() -> None:
             "kv": "fla_state",
         }
     )
-    assert first["public_base_url"] == "https://" + first["domains"]["front"]
     assert re.fullmatch(r"^fla-[0-9a-f]{24}\.global\.ssl\.fastly\.net$", first["domains"]["front"])
+    assert first["public_base_url"] == "https://" + first["domains"]["front"].replace(
+        ".global.ssl.fastly.net", ".freetls.fastly.net"
+    )
     assert first["domains"]["front"] != second["domains"]["front"]
     assert first["domains"]["compute"] != second["domains"]["compute"]
     assert first["domains"]["worker"] != second["domains"]["worker"]
@@ -2539,7 +2541,9 @@ def test_default_compute_and_worker_domains_are_independent_csprng_opaque() -> N
     assert "acme" not in plan_a["domains"]["front"]
     assert "prod" not in plan_a["domains"]["front"]
     assert plan_a["domains"]["front"] != plan_b["domains"]["front"]
-    assert plan_a["public_base_url"] == "https://" + plan_a["domains"]["front"]
+    assert plan_a["public_base_url"] == "https://" + plan_a["domains"]["front"].replace(
+        ".global.ssl.fastly.net", ".freetls.fastly.net"
+    )
     assert plan_a["generated_domains"] == {"front": True, "compute": True, "worker": True}
 
     opaque_re = re.compile(r"^fla-[0-9a-f]{24}\.edgecompute\.app$")
@@ -2568,6 +2572,26 @@ def test_explicit_host_overrides_are_preserved() -> None:
     }
     assert plan["public_base_url"] == "https://analytics.example.com"
     assert plan["generated_domains"] == {"front": False, "compute": False, "worker": False}
+
+
+def test_explicit_freetls_public_host_registers_global_ssl_service_domain() -> None:
+    plan = provision.resource_plan("team-a", public_host="foo.freetls.fastly.net")
+    assert plan["domains"]["front"] == "foo.global.ssl.fastly.net"
+    assert plan["public_base_url"] == "https://foo.freetls.fastly.net"
+    assert plan["generated_domains"]["front"] is False
+
+
+def test_rebuild_plan_keeps_freetls_public_base_url_for_generated_front_collision() -> None:
+    plan = provision.resource_plan("team-a")
+    new_front = "fla-" + "a" * 24 + ".global.ssl.fastly.net"
+    rebuilt = provision._rebuild_plan_with_domains(
+        plan,
+        {**plan["domains"], "front": new_front},
+        plan["generated_domains"],
+    )
+    assert rebuilt["domains"]["front"] == new_front
+    assert rebuilt["public_base_url"] == "https://fla-" + "a" * 24 + ".freetls.fastly.net"
+    assert rebuilt["generated_domains"]["front"] is True
 
 
 def test_idempotent_reuse_of_persisted_and_legacy_inventory_domains(tmp_path: Path) -> None:
@@ -2681,6 +2705,54 @@ def test_recover_relink_reuses_surviving_legacy_fastly_and_config_domains(
     assert inv["services"]["compute"]["domain"] == "team-a.edgecompute.app"
     assert inv["services"]["worker"]["domain"] == "team-a-worker.edgecompute.app"
     assert inv["services"]["front"]["domain"] == "team-a.global.ssl.fastly.net"
+
+
+def test_recover_relink_preserves_existing_freetls_public_base_url(
+    inventory_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(provision, "lint_front", lambda _rl: None)
+    stores = _surviving_stores("team-a")
+    inventory_path.write_text(
+        json.dumps(
+            {
+                "install_name": "team-a",
+                "services": {
+                    "front": {"id": "front-surviving", "domain": "team-a.global.ssl.fastly.net"},
+                },
+            }
+        )
+    )
+    api = SyntheticRecoverAPI(
+        stores=stores,
+        services=[{"id": "front-surviving", "name": "team-a-front", "type": "vcl"}],
+        versions={"front-surviving": [{"number": 3, "active": True, "locked": True}]},
+        dictionaries={
+            ("front-surviving", 3): [
+                {"id": "d-auth", "name": "fla_front_auth"},
+                {"id": "d-buckets", "name": "fla_fos_buckets"},
+                {"id": "d-creds", "name": "fla_fos_credentials"},
+            ]
+        },
+        config_items=[
+            {"item_key": "public_base_url", "item_value": "https://team-a.freetls.fastly.net"},
+            {"item_key": "compute_host", "item_value": "team-a.edgecompute.app"},
+            {"item_key": "worker_host", "item_value": "team-a-worker.edgecompute.app"},
+        ],
+    )
+    provision.recover_relink(
+        api,
+        provision.resource_plan("team-a"),
+        inventory_path,
+        api_token="api-token",
+        rate_limiting=False,
+    )
+    config_puts = {
+        path.rsplit("/", 1)[-1]: payload["item_value"]
+        for method, path, payload, _form in api.calls
+        if method == "PUT" and "/resources/stores/config/" in path and "/item/" in path
+    }
+    assert config_puts["public_base_url"] == "https://team-a.freetls.fastly.net"
 
 
 def test_fastly_api_reuses_persistent_http_client_and_respects_transport_swap(

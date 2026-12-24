@@ -48,7 +48,7 @@ and creates static TLS backends and the front's dictionaries, routes and clock.
 It validates the front draft but **does not upload packages or activate anything**.
 Deploy through `make cloud-build` and `make cloud-deploy NAME=<install>` from the repository root, which own frozen-source provenance, paired Compute activation and the `fla-html` purge.
 
-The default public origin is `https://fla-<24hex>.global.ssl.fastly.net` (generated opaque service label per install unless `--public-host` is set).
+The default public HTTP/2 origin is `https://fla-<24hex>.freetls.fastly.net` (Fastly registers the paired `fla-<24hex>.global.ssl.fastly.net` service domain and automatically serves `freetls.fastly.net` over HTTP/2; generated opaque service label per install unless `--public-host` is set).
 `--public-host`, `--compute-host` and `--worker-host` override the domains.
 A custom public domain still needs Fastly TLS configured by its owner.
 
@@ -84,7 +84,7 @@ before making any changes.
 See [`docs/disaster-recovery.md`](../../../docs/disaster-recovery.md) for the full runbook covering both recovery modes:
 
 - **Mode A (services deleted, stores survive)**: `uv run compute/cloud/infra/provision.py recover --mode relink --name <install> --inventory <path> --apply`, followed by `make cloud-deploy NAME=<install>`. Relink writes new standalone `front_key` and `cdn_key` secrets; the app reads them ahead of its secret bundle, folds them in on its next admin pass and then removes the standalone entries.
-- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://fla-<24hex>.global.ssl.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
+- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://fla-<24hex>.freetls.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
 
 Both commands default to dry-run (`"writes": false`) and read credentials only from environment variables or `getpass` prompts.
 

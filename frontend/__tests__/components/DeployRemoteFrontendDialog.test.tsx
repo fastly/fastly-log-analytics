@@ -108,4 +108,49 @@ describe('DeployRemoteFrontendDialog opaque naming', () => {
       useServiceStore.setState({ activeServiceId: prevActive })
     }
   })
+
+  it('registers global.ssl.fastly.net while displaying freetls.fastly.net for default subdomains', async () => {
+    const prevActive = useServiceStore.getState().activeServiceId
+    useServiceStore.setState({ activeServiceId: 'svc-secret-999' })
+    const user = userEvent.setup()
+    const captured: { deployBody: Record<string, unknown> | null } = { deployBody: null }
+    server.use(
+      http.get(`${API_BASE}/api/provision/check-domain`, () => HttpResponse.json({ available: true })),
+      http.post(`${API_BASE}/api/sharing/deploy-frontend`, async ({ request }) => {
+        captured.deployBody = (await request.json()) as Record<string, unknown>
+        const registered = String(captured.deployBody.domain_name)
+        return HttpResponse.json({
+          service_id: 'rf-2',
+          version: 1,
+          domain_name: registered.replace(/\.global\.ssl\.fastly\.net$/, '.freetls.fastly.net'),
+          origin_host: '203.0.113.10',
+          origin_tls: true,
+          origin_port: 443,
+          origin_tls_detail: 'ok',
+        })
+      }),
+    )
+
+    try {
+      renderWithQuery(<DeployRemoteFrontendDialog />)
+      await user.click(screen.getByRole('button', { name: /deploy remote frontend/i }))
+      const input = await screen.findByLabelText(/subdomain prefix/i) as HTMLInputElement
+      const prefix = input.value
+      expect(screen.getByText(/Fastly registers/i)).toHaveTextContent(
+        `Fastly registers ${prefix}.global.ssl.fastly.net and serves HTTP/2 at https://${prefix}.freetls.fastly.net.`,
+      )
+
+      await user.click(screen.getByRole('button', { name: /check domain availability/i }))
+      await waitFor(() => expect(screen.getByText(/domain is available/i)).toBeInTheDocument())
+      await user.click(screen.getByRole('button', { name: /next/i }))
+      await user.click(screen.getByRole('button', { name: /next/i }))
+      expect(screen.getByText(`${prefix}.freetls.fastly.net`)).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: /deploy service/i }))
+      await waitFor(() => expect(captured.deployBody).not.toBeNull())
+      expect(captured.deployBody?.domain_name).toBe(`${prefix}.global.ssl.fastly.net`)
+      expect(await screen.findByRole('link', { name: new RegExp(`https://${prefix}\\.freetls\\.fastly\\.net`) })).toBeInTheDocument()
+    } finally {
+      useServiceStore.setState({ activeServiceId: prevActive })
+    }
+  })
 })
