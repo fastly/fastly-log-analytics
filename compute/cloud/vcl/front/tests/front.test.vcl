@@ -165,6 +165,19 @@ sub private_api_queries_keep_the_complete_cache_key {
 
 
 // @scope: recv
+sub telemetry_beacons_without_origin_get_same_origin_header {
+  testing.inject_variable("req.is_ssl", true);
+  set req.method = "POST";
+  set req.url = "/api/telemetry/query";
+  set req.http.Host = "fla.example";
+  unset req.http.Origin;
+  testing.call_subroutine("vcl_recv");
+  assert.equal(req.http.Origin, "https://fla.example");
+  assert.state(pass);
+}
+
+
+// @scope: recv
 sub overwrites_untrusted_front_key_and_client_ip {
   testing.inject_variable("req.is_ssl", true);
   set req.http.x-fla-front-key = "attacker";
