@@ -1585,21 +1585,24 @@ export async function handleNetworkRequestChunked(
   const tRtt = new TDigest();
   const tProtos = new Map<string, number>();
 
-  const addDigest = (d: TDigest, r: Record<string, unknown>, prefix = "rtt") => {
+  const bucketIso = new Map<number, string>();
+
+  const addDigest = (d: TDigest, r: Record<string, unknown>, prefix = "rtt", divisor = 1) => {
     const n = Number(r[`${prefix}_n`] ?? 0);
     if (!Number.isFinite(n) || n <= 0) return;
     const qs = r[`${prefix}_qs`] as unknown[] | undefined;
+    const val = (v: unknown) => (v != null ? (divisor === 1 ? Number(v) : Number(v) / divisor) : null);
     d.addQuantileSummary({
       count: n,
-      min: r[`${prefix}_min`] != null ? Number(r[`${prefix}_min`]) : null,
-      p10: qs?.[0] != null ? Number(qs[0]) : null,
-      p25: qs?.[1] != null ? Number(qs[1]) : null,
-      p50: qs?.[2] != null ? Number(qs[2]) : null,
-      p75: qs?.[3] != null ? Number(qs[3]) : null,
-      p90: qs?.[4] != null ? Number(qs[4]) : null,
-      p95: qs?.[5] != null ? Number(qs[5]) : null,
-      p99: qs?.[6] != null ? Number(qs[6]) : null,
-      max: r[`${prefix}_max`] != null ? Number(r[`${prefix}_max`]) : null,
+      min: val(r[`${prefix}_min`]),
+      p10: val(qs?.[0]),
+      p25: val(qs?.[1]),
+      p50: val(qs?.[2]),
+      p75: val(qs?.[3]),
+      p90: val(qs?.[4]),
+      p95: val(qs?.[5]),
+      p99: val(qs?.[6]),
+      max: val(r[`${prefix}_max`]),
     });
   };
 
@@ -1608,74 +1611,363 @@ export async function handleNetworkRequestChunked(
   await streamChunks(async (engine) => {
     const chunkParams: NetworkQueryParams = { ...params, engine, customColumnTypes: engine.getCustomColumnTypes?.() };
     const where = buildWhereClause(chunkParams);
+    const heatmap = !mapOnly(params.sections);
+    const fuseCore = wantHealthCore && heatmap;
+    const fuseQuality = wantQuality && !qParts;
+    const fusePop = wantPopHealth;
+    const fuseTransport = wantTransport;
 
-    if (wantHealthCore) {
-      const heatmap = !mapOnly(params.sections);
-      if (heatmap) {
-        const coreRows = await engine.executeSql<Record<string, unknown>>(
-          `WITH scoped AS (
-            SELECT
-              COALESCE(geo_country, country, 'Unknown') AS country_key,
-              COALESCE(client_asn, asn, 0)::BIGINT AS asn_key,
-              COALESCE(as_name, 'AS' || CAST(COALESCE(client_asn, asn, 0) AS VARCHAR)) AS as_name_key,
-              CASE WHEN (${METRO_CODE_SQL}) IS NOT NULL THEN COALESCE(geo_city, city) END AS city_key,
-              COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us,
-              COALESCE(client_ploss, ploss) AS ploss_value,
-              status
-            FROM requests WHERE ${where}
-          )
-          SELECT
-            CASE WHEN GROUPING(country_key) = 1 AND GROUPING(asn_key) = 1 AND GROUPING(city_key) = 1 THEN 'summary'
-              WHEN GROUPING(asn_key) = 0 THEN 'asn'
-              WHEN GROUPING(city_key) = 0 THEN 'metro'
-              ELSE 'country' END AS grouping_set,
-            country_key, asn_key, as_name_key, city_key,
-            COUNT(*)::BIGINT AS reqs,
-            SUM(rtt_us)::DOUBLE AS rtt_sum, COUNT(rtt_us)::BIGINT AS rtt_n,
-            MIN(rtt_us)::DOUBLE AS rtt_min,
-            QUANTILE_CONT(rtt_us, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
-            MAX(rtt_us)::DOUBLE AS rtt_max,
-            SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value)::BIGINT AS ploss_n,
-            (COUNT(*) FILTER (WHERE status >= 500 AND status < 600))::BIGINT AS errors_5xx
-          FROM scoped
-          GROUP BY GROUPING SETS ((), (country_key), (asn_key, as_name_key), (city_key, country_key))`,
-          [],
-          params.signal,
+    // Pass 1: single client_rtt quantile pass fusing core + pop_health (plus their non-quantile scalars).
+    // When pop_health runs without core, GROUP BY pop_health_key has 1 set so ttfb quantiles ride along in 1 scan.
+    if (fuseCore || fusePop) {
+      const p1ScopedCols: string[] = [
+        "status",
+        "COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us_client",
+      ];
+      const p1GroupOutCols: string[] = [];
+      const p1AggCols: string[] = [
+        "COUNT(*)::BIGINT AS reqs",
+        "COUNT(rtt_us_client)::BIGINT AS rtt_n",
+        "MIN(rtt_us_client)::DOUBLE AS rtt_min",
+        "QUANTILE_CONT(rtt_us_client, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs",
+        "MAX(rtt_us_client)::DOUBLE AS rtt_max",
+        "(COUNT(*) FILTER (WHERE status >= 500 AND status < 600))::BIGINT AS errors_5xx",
+      ];
+      const p1GroupingSets: string[] = [];
+      const p1GroupingCase: string[] = [];
+      const includeTtfbInPass1 = fusePop && !fuseCore;
+
+      if (fuseCore) {
+        p1ScopedCols.push(
+          "COALESCE(geo_country, country, 'Unknown') AS country_key",
+          "COALESCE(client_asn, asn, 0)::BIGINT AS asn_key",
+          "COALESCE(as_name, 'AS' || CAST(COALESCE(client_asn, asn, 0) AS VARCHAR)) AS as_name_key",
+          `CASE WHEN (${METRO_CODE_SQL}) IS NOT NULL THEN COALESCE(geo_city, city) END AS city_key`,
+          "COALESCE(client_ploss, ploss) AS ploss_value",
         );
-        const mergeAcc = (target: NetHealthAcc, r: Record<string, unknown>) => {
-          target.reqs += Number(r.reqs ?? 0);
-          target.rttSum += Number(r.rtt_sum ?? 0);
-          target.rttCount += Number(r.rtt_n ?? 0);
-          target.plossSum += Number(r.ploss_sum ?? 0);
-          target.plossCount += Number(r.ploss_n ?? 0);
-          target.errors5xx += Number(r.errors_5xx ?? 0);
-          addDigest(target.rtt, r, "rtt");
-        };
-        for (const r of coreRows) {
-          if (r.grouping_set === "summary") mergeAcc(hSummary, r);
-          else if (r.grouping_set === "country") {
-            const c = String(r.country_key ?? "Unknown");
-            let entry = hCountries.get(c);
-            if (!entry) { entry = emptyHealthAcc(); hCountries.set(c, entry); }
-            mergeAcc(entry, r);
-          } else if (r.grouping_set === "asn") {
-            const a = Number(r.asn_key ?? 0);
-            if (a > 0) {
-              let entry = hAsns.get(a);
-              if (!entry) { entry = { ...emptyHealthAcc(), asName: String(r.as_name_key ?? `AS${a}`) }; hAsns.set(a, entry); }
-              mergeAcc(entry, r);
-            }
-          } else if (r.grouping_set === "metro" && r.city_key != null) {
-            const city = String(r.city_key);
-            const country = String(r.country_key ?? "Unknown");
-            const k = `${city}\0${country}`;
-            let entry = hMetros.get(k);
-            if (!entry) { entry = { ...emptyHealthAcc(), city, country }; hMetros.set(k, entry); }
-            mergeAcc(entry, r);
-          }
+        p1GroupOutCols.push("country_key", "asn_key", "as_name_key", "city_key");
+        p1GroupingSets.push("()", "(city_key, country_key)", "(asn_key, as_name_key)", "(country_key)");
+        // Check city_key before country_key because (city_key, country_key) also has GROUPING(country_key) = 0.
+        p1GroupingCase.push(
+          "WHEN GROUPING(city_key) = 0 THEN 'metro'",
+          "WHEN GROUPING(asn_key) = 0 THEN 'asn'",
+          "WHEN GROUPING(country_key) = 0 THEN 'country'",
+        );
+        p1AggCols.push(
+          "SUM(rtt_us_client)::DOUBLE AS rtt_sum",
+          "SUM(ploss_value)::DOUBLE AS ploss_sum",
+          "COUNT(ploss_value)::BIGINT AS ploss_n",
+        );
+      }
+      if (fusePop) {
+        p1ScopedCols.push(
+          "COALESCE(fastly_pop, pop, 'Unknown') AS pop_health_key",
+          "COALESCE(cache_status, cache) AS cache_value",
+          "COALESCE(resp_body_size, resp_bytes, 0) AS bytes",
+          "client_ploss AS pop_ploss_value",
+        );
+        p1GroupOutCols.push("pop_health_key");
+        p1GroupingSets.push("(pop_health_key)");
+        p1GroupingCase.push("WHEN GROUPING(pop_health_key) = 0 THEN 'pop_health'");
+        p1AggCols.push(
+          "COUNT(*) FILTER (WHERE status >= 500) AS errors",
+          `COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("cache_value", ["hit"])}) AS hits`,
+          `COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("cache_value", ["miss"])}) AS misses`,
+          "SUM(bytes)::DOUBLE AS bandwidth_bytes",
+          "SUM(pop_ploss_value)::DOUBLE AS pop_ploss_sum",
+          "COUNT(pop_ploss_value)::BIGINT AS pop_ploss_n",
+        );
+        if (includeTtfbInPass1) {
+          p1ScopedCols.push("COALESCE(ttfb_ms, ttfb * 1000.0) AS ttfb_ms");
+          p1AggCols.push(
+            "COUNT(ttfb_ms)::BIGINT AS ttfb_n",
+            "MIN(ttfb_ms)::DOUBLE AS ttfb_min",
+            "QUANTILE_CONT(ttfb_ms, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ttfb_qs",
+            "MAX(ttfb_ms)::DOUBLE AS ttfb_max",
+          );
         }
       }
 
+      const p1GroupingSetExpr = fuseCore
+        ? `CASE ${p1GroupingCase.join(" ")} ELSE 'summary' END AS grouping_set`
+        : "'pop_health' AS grouping_set";
+      const p1GroupByClause = fuseCore
+        ? `GROUP BY GROUPING SETS (${p1GroupingSets.join(", ")})`
+        : "GROUP BY pop_health_key";
+
+      const p1Rows = await engine.executeSql<Record<string, unknown>>(
+        `WITH scoped AS (
+          SELECT
+            ${p1ScopedCols.join(",\n            ")}
+          FROM requests WHERE ${where}
+        )
+        SELECT
+          ${p1GroupingSetExpr},
+          ${p1GroupOutCols.join(", ")},
+          ${p1AggCols.join(",\n          ")}
+        FROM scoped
+        ${p1GroupByClause}`,
+        [],
+        params.signal,
+      );
+
+      const mergeAcc = (target: NetHealthAcc, r: Record<string, unknown>) => {
+        target.reqs += Number(r.reqs ?? 0);
+        target.rttSum += Number(r.rtt_sum ?? 0);
+        target.rttCount += Number(r.rtt_n ?? 0);
+        target.plossSum += Number(r.ploss_sum ?? 0);
+        target.plossCount += Number(r.ploss_n ?? 0);
+        target.errors5xx += Number(r.errors_5xx ?? 0);
+        addDigest(target.rtt, r, "rtt");
+      };
+
+      for (const r of p1Rows) {
+        const gs = r.grouping_set;
+        if (fuseCore && gs === "summary") mergeAcc(hSummary, r);
+        else if (fuseCore && gs === "country") {
+          const k = String(r.country_key ?? "Unknown");
+          let entry = hCountries.get(k);
+          if (!entry) { entry = emptyHealthAcc(); hCountries.set(k, entry); }
+          mergeAcc(entry, r);
+        } else if (fuseCore && gs === "asn") {
+          const a = Number(r.asn_key ?? 0);
+          if (a > 0) {
+            let entry = hAsns.get(a);
+            if (!entry) { entry = { ...emptyHealthAcc(), asName: String(r.as_name_key ?? `AS${a}`) }; hAsns.set(a, entry); }
+            mergeAcc(entry, r);
+          }
+        } else if (fuseCore && gs === "metro" && r.city_key != null) {
+          const city = String(r.city_key);
+          const country = String(r.country_key ?? "Unknown");
+          const k = `${city}\0${country}`;
+          let entry = hMetros.get(k);
+          if (!entry) { entry = { ...emptyHealthAcc(), city, country }; hMetros.set(k, entry); }
+          mergeAcc(entry, r);
+        } else if (fusePop && gs === "pop_health") {
+          const pop = String(r.pop_health_key ?? "Unknown");
+          let entry = popMap.get(pop);
+          if (!entry) {
+            entry = { requests: 0, errors: 0, hits: 0, misses: 0, bandwidthBytes: 0, plossSum: 0, plossCount: 0, errors5xx: 0, ttfb: new TDigest(), rtt: new TDigest() };
+            popMap.set(pop, entry);
+          }
+          entry.requests += Number(r.reqs ?? 0);
+          entry.errors += Number(r.errors ?? 0);
+          entry.hits += Number(r.hits ?? 0);
+          entry.misses += Number(r.misses ?? 0);
+          entry.bandwidthBytes += Number(r.bandwidth_bytes ?? 0);
+          entry.plossSum += Number(r.pop_ploss_sum ?? 0);
+          entry.plossCount += Number(r.pop_ploss_n ?? 0);
+          entry.errors5xx += Number(r.errors_5xx ?? 0);
+          if (includeTtfbInPass1) addDigest(entry.ttfb, r, "ttfb");
+          addDigest(entry.rtt, r, "rtt");
+        }
+      }
+    }
+
+    // Pass 2: zero-quantile pass fusing quality + transport non-quantile metrics.
+    if (fuseQuality || fuseTransport) {
+      const p2ScopedCols: string[] = ["COALESCE(client_ploss, ploss) AS ploss_value"];
+      const p2GroupOutCols: string[] = [];
+      const p2AggCols: string[] = [
+        "COUNT(*)::BIGINT AS reqs",
+        "SUM(ploss_value)::DOUBLE AS ploss_sum",
+        "COUNT(ploss_value)::BIGINT AS ploss_n",
+      ];
+      const p2GroupingSets: string[] = ["()"];
+      const p2GroupingCase: string[] = [];
+
+      if (fuseQuality) {
+        p2ScopedCols.push(
+          "COALESCE(geo_country, country, 'Unknown') AS country_key",
+          "COALESCE(client_asn, asn, 0)::BIGINT AS asn_key",
+          "COALESCE(as_name, 'AS' || CAST(COALESCE(client_asn, asn, 0) AS VARCHAR)) AS as_name_key",
+          "COALESCE(protocol, proto, 'Other') AS proto_key",
+          "COALESCE(fastly_pop, pop) AS pop_key",
+          `CASE WHEN COALESCE(geo_country, country) = ${regionCountrySql} THEN COALESCE(geo_region, region, 'Unknown') END AS region_key`,
+          "COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us_client",
+          "client_cwnd",
+          "client_tcpi_rttvar",
+          "COALESCE(client_tcpi_rttvar, rtt_var, tcpi_rtt_var) AS rttvar_us",
+          "COALESCE(client_tcpi_delta_retrans, retrans, 0) AS q_retrans_value",
+          "CASE WHEN COALESCE(time_elapsed_usec, elapsed) > 0 THEN (COALESCE(resp_body_size, resp_bytes, 0) * 8.0) / COALESCE(time_elapsed_usec, elapsed) ELSE NULL END AS throughput_mbps",
+        );
+        p2GroupOutCols.push("country_key", "asn_key", "as_name_key", "proto_key", "pop_key", "region_key");
+        p2GroupingSets.push("(country_key)", "(asn_key, as_name_key)", "(proto_key)", "(pop_key)", "(region_key)");
+        p2GroupingCase.push(
+          "WHEN GROUPING(country_key) = 0 THEN 'region'",
+          "WHEN GROUPING(asn_key) = 0 THEN 'asn'",
+          "WHEN GROUPING(proto_key) = 0 THEN 'proto'",
+          "WHEN GROUPING(pop_key) = 0 THEN 'pop'",
+          "WHEN GROUPING(region_key) = 0 THEN 'region_country'",
+        );
+        p2AggCols.push(
+          "SUM(client_cwnd)::DOUBLE AS cwnd_sum",
+          "COUNT(client_cwnd)::BIGINT AS cwnd_n",
+          "SUM(rtt_us_client)::DOUBLE AS rtt_sum",
+          "COUNT(rtt_us_client)::BIGINT AS rtt_n",
+          "SUM(rttvar_us)::DOUBLE AS any_rttvar_sum",
+          "COUNT(rttvar_us)::BIGINT AS any_rttvar_n",
+          "SUM(client_tcpi_rttvar)::DOUBLE AS rttvar_sum",
+          "COUNT(client_tcpi_rttvar)::BIGINT AS rttvar_n",
+          "(COUNT(*) FILTER (WHERE q_retrans_value > 0))::BIGINT AS retrans_n",
+          "SUM(throughput_mbps)::DOUBLE AS tp_sum",
+          "COUNT(throughput_mbps)::BIGINT AS tp_n",
+        );
+      }
+      if (fuseTransport) {
+        const present = await engine.getPresentColumns();
+        const retransCoverage = sourceFieldCoverageSql(present, "retrans");
+        p2ScopedCols.push(
+          "COALESCE(proto, protocol, 'Unknown') AS protocol_key",
+          "transport AS connection_type",
+          "COALESCE(resp_body_size, resp_bytes, 0) AS bytes",
+          `"${RETRANS_COUNTER_COLUMN}" AS t_retrans_value`,
+          `${retransCoverage} AS retrans_covered`,
+          `${unsampledCoverageSql(present)} AS retrans_unsampled`,
+          "COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value",
+        );
+        p2GroupOutCols.push("protocol_key");
+        p2GroupingSets.push("(protocol_key)");
+        p2GroupingCase.push("WHEN GROUPING(protocol_key) = 0 THEN 'transport_proto'");
+        p2AggCols.push(
+          "SUM(bytes)::DOUBLE AS bandwidth_bytes",
+          "COUNT(*) FILTER (WHERE connection_type = 'tcp') AS tcp_requests",
+          "COUNT(*) FILTER (WHERE connection_type = 'tcp' AND t_retrans_value > 0) AS t_retrans_cnt",
+          `BOOL_AND(retrans_unsampled AND COALESCE(connection_type = 'quic' OR
+            (connection_type = 'tcp' AND retrans_covered AND isfinite(t_retrans_value)
+              AND t_retrans_value >= 0 AND t_retrans_value = trunc(t_retrans_value)), FALSE))
+            AS t_retrans_covered`,
+          "SUM(delivery_rate_value)::DOUBLE AS deliv_sum",
+          "COUNT(delivery_rate_value)::BIGINT AS deliv_n",
+        );
+      }
+
+      const p2Rows = await engine.executeSql<Record<string, unknown>>(
+        `WITH scoped AS (
+          SELECT
+            ${p2ScopedCols.join(",\n            ")}
+          FROM requests WHERE ${where}
+        )
+        SELECT
+          CASE ${p2GroupingCase.join(" ")} ELSE 'summary' END AS grouping_set,
+          ${p2GroupOutCols.join(", ")},
+          ${p2AggCols.join(",\n          ")}
+        FROM scoped
+        GROUP BY GROUPING SETS (${p2GroupingSets.join(", ")})`,
+        [],
+        params.signal,
+      );
+
+      for (const r of p2Rows) {
+        const gs = r.grouping_set;
+        if (gs === "summary") {
+          if (fuseQuality) {
+            qReqs += Number(r.reqs ?? 0);
+            qCwndSum += Number(r.cwnd_sum ?? 0); qCwndCnt += Number(r.cwnd_n ?? 0);
+            qRttSum += Number(r.rtt_sum ?? 0); qRttCnt += Number(r.rtt_n ?? 0);
+            qRttvarAnySum += Number(r.any_rttvar_sum ?? 0); qRttvarAnyCnt += Number(r.any_rttvar_n ?? 0);
+            qRetransCnt += Number(r.retrans_n ?? 0);
+            qTpSum += Number(r.tp_sum ?? 0); qTpCnt += Number(r.tp_n ?? 0);
+          }
+          if (fuseTransport) {
+            const totalRequests = Number(r.reqs ?? 0);
+            tTotal += totalRequests;
+            tBandwidth += Number(r.bandwidth_bytes ?? 0);
+            tRetrans += Number(r.t_retrans_cnt ?? 0);
+            tTcpRequests += Number(r.tcp_requests ?? 0);
+            if (totalRequests > 0) tRetransCovered &&= r.t_retrans_covered === true;
+            tPlossSum += Number(r.ploss_sum ?? 0); tPlossCnt += Number(r.ploss_n ?? 0);
+            tDeliverySum += Number(r.deliv_sum ?? 0); tDeliveryCnt += Number(r.deliv_n ?? 0);
+          }
+        } else if (fuseQuality && gs === "region") {
+          const k = String(r.country_key ?? "Unknown");
+          const cur = qCountries.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0, rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0, cwndSum: 0, cwndCnt: 0 };
+          cur.reqs += Number(r.reqs ?? 0);
+          cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+          cur.rttvarSum += Number(r.rttvar_sum ?? 0); cur.rttvarCnt += Number(r.rttvar_n ?? 0);
+          cur.plossSum += Number(r.ploss_sum ?? 0); cur.plossCnt += Number(r.ploss_n ?? 0);
+          cur.cwndSum += Number(r.cwnd_sum ?? 0); cur.cwndCnt += Number(r.cwnd_n ?? 0);
+          qCountries.set(k, cur);
+        } else if (fuseQuality && gs === "asn") {
+          const a = Number(r.asn_key ?? 0);
+          if (a > 0) {
+            const cur = qAsns.get(a) ?? { asName: String(r.as_name_key ?? `AS${a}`), reqs: 0, rttSum: 0, rttCnt: 0, rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0, cwndSum: 0, cwndCnt: 0 };
+            cur.reqs += Number(r.reqs ?? 0);
+            cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+            cur.rttvarSum += Number(r.rttvar_sum ?? 0); cur.rttvarCnt += Number(r.rttvar_n ?? 0);
+            cur.plossSum += Number(r.ploss_sum ?? 0); cur.plossCnt += Number(r.ploss_n ?? 0);
+            cur.cwndSum += Number(r.cwnd_sum ?? 0); cur.cwndCnt += Number(r.cwnd_n ?? 0);
+            qAsns.set(a, cur);
+          }
+        } else if (fuseQuality && gs === "proto") {
+          const k = String(r.proto_key ?? "Other");
+          const cur = qProtos.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+          cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+          qProtos.set(k, cur);
+        } else if (fuseQuality && gs === "pop" && r.rtt_n && Number(r.rtt_n) > 0) {
+          const k = String(r.pop_key ?? "Unknown");
+          const cur = qPops.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+          cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+          qPops.set(k, cur);
+        } else if (fuseQuality && gs === "region_country" && r.region_key != null && r.rtt_n && Number(r.rtt_n) > 0) {
+          const k = String(r.region_key);
+          const cur = qRegions.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
+          cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
+          qRegions.set(k, cur);
+        } else if (fuseTransport && gs === "transport_proto") {
+          const p = String(r.protocol_key ?? "Unknown");
+          tProtos.set(p, (tProtos.get(p) ?? 0) + Number(r.reqs ?? 0));
+        }
+      }
+    }
+
+    // Standalone pop_health ttfb quantiles (1 set, 1 quantile column) when core is also in Pass 1.
+    if (fusePop && fuseCore) {
+      const ttfbRows = await engine.executeSql<Record<string, unknown>>(
+        `WITH scoped AS (
+          SELECT
+            COALESCE(fastly_pop, pop, 'Unknown') AS pop_health_key,
+            COALESCE(ttfb_ms, ttfb * 1000.0) AS ttfb_ms
+          FROM requests WHERE ${where}
+        )
+        SELECT
+          pop_health_key,
+          COUNT(ttfb_ms)::BIGINT AS ttfb_n,
+          MIN(ttfb_ms)::DOUBLE AS ttfb_min,
+          QUANTILE_CONT(ttfb_ms, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ttfb_qs,
+          MAX(ttfb_ms)::DOUBLE AS ttfb_max
+        FROM scoped
+        GROUP BY pop_health_key`,
+        [],
+        params.signal,
+      );
+      for (const r of ttfbRows) {
+        const pop = String(r.pop_health_key ?? "Unknown");
+        const entry = popMap.get(pop);
+        if (entry) addDigest(entry.ttfb, r, "ttfb");
+      }
+    }
+
+    // Standalone transport tcp_rtt quantiles (1 scalar row, no GROUPING SETS).
+    if (fuseTransport) {
+      const tRttRows = await engine.executeSql<Record<string, unknown>>(
+        `WITH scoped AS (
+          SELECT COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us_tcp
+          FROM requests WHERE ${where}
+        )
+        SELECT
+          COUNT(rtt_us_tcp)::BIGINT AS t_rtt_n,
+          MIN(rtt_us_tcp)::DOUBLE AS t_rtt_min,
+          QUANTILE_CONT(rtt_us_tcp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS t_rtt_qs,
+          MAX(rtt_us_tcp)::DOUBLE AS t_rtt_max
+        FROM scoped`,
+        [],
+        params.signal,
+      );
+      for (const r of tRttRows) addDigest(tRtt, r, "t_rtt", 1000);
+    }
+
+    if (wantHealthCore) {
       const mapAsn = params.map_asn && params.map_asn !== "all" ? Number(params.map_asn) : null;
       const mapAsnFilter = mapAsn !== null && Number.isFinite(mapAsn) ? Math.floor(mapAsn) : null;
       const bucket = `(floor(ts_ms / ${bucketMs}) * ${bucketMs})::BIGINT`;
@@ -1706,7 +1998,12 @@ export async function handleNetworkRequestChunked(
         GROUP BY GROUPING SETS ((bucket_ms, asn_key), (bucket_ms, city_key, country_key, map_key))`, [], params.signal);
 
       for (const r of bRows) {
-        const bIso = new Date(Number(r.bucket_ms)).toISOString();
+        const bMs = Number(r.bucket_ms);
+        let bIso = bucketIso.get(bMs);
+        if (bIso === undefined) {
+          bIso = new Date(bMs).toISOString();
+          bucketIso.set(bMs, bIso);
+        }
         if (r.is_asn && Number(r.asn ?? 0) > 0) {
           const asn = Number(r.asn);
           const k = `${asn}\0${bIso}`;
@@ -1808,179 +2105,14 @@ export async function handleNetworkRequestChunked(
           if (a.avg_ploss != null) { cur.plossSum += a.avg_ploss; cur.plossCnt += 1; }
           qPartAsnClient.set(a.asn, cur);
         }
-      } else {
-        const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
-            SELECT
-              COALESCE(geo_country, country, 'Unknown') AS country_key,
-              COALESCE(client_asn, asn, 0)::BIGINT AS asn_key,
-              COALESCE(as_name, 'AS' || CAST(COALESCE(client_asn, asn, 0) AS VARCHAR)) AS as_name_key,
-              COALESCE(protocol, proto, 'Other') AS proto_key,
-              COALESCE(fastly_pop, pop) AS pop_key,
-              CASE WHEN COALESCE(geo_country, country) = ${regionCountrySql} THEN COALESCE(geo_region, region, 'Unknown') END AS region_key,
-              COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) AS rtt_us,
-              client_cwnd, client_tcpi_rttvar, COALESCE(client_ploss, ploss) AS ploss_value,
-              COALESCE(client_tcpi_rttvar, rtt_var, tcpi_rtt_var) AS rttvar_us,
-              COALESCE(client_tcpi_delta_retrans, retrans, 0) AS retrans_value,
-              CASE WHEN COALESCE(time_elapsed_usec, elapsed) > 0 THEN (COALESCE(resp_body_size, resp_bytes, 0) * 8.0) / COALESCE(time_elapsed_usec, elapsed) ELSE NULL END AS throughput_mbps
-            FROM requests WHERE ${where}
-          )
-          SELECT
-            CASE WHEN GROUPING(country_key) = 0 THEN 'region'
-              WHEN GROUPING(asn_key) = 0 THEN 'asn'
-              WHEN GROUPING(proto_key) = 0 THEN 'proto'
-              WHEN GROUPING(pop_key) = 0 THEN 'pop'
-              WHEN GROUPING(region_key) = 0 THEN 'region_country'
-              ELSE 'summary' END AS grouping_set,
-            country_key, asn_key, as_name_key, proto_key, pop_key, region_key,
-            COUNT(*)::BIGINT AS reqs,
-            SUM(client_cwnd)::DOUBLE AS cwnd_sum, COUNT(client_cwnd)::BIGINT AS cwnd_n,
-            SUM(rtt_us)::DOUBLE AS rtt_sum, COUNT(rtt_us)::BIGINT AS rtt_n,
-            SUM(rttvar_us)::DOUBLE AS any_rttvar_sum, COUNT(rttvar_us)::BIGINT AS any_rttvar_n,
-            SUM(client_tcpi_rttvar)::DOUBLE AS rttvar_sum, COUNT(client_tcpi_rttvar)::BIGINT AS rttvar_n,
-            SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value)::BIGINT AS ploss_n,
-            (COUNT(*) FILTER (WHERE retrans_value > 0))::BIGINT AS retrans_n,
-            SUM(throughput_mbps)::DOUBLE AS tp_sum, COUNT(throughput_mbps)::BIGINT AS tp_n
-          FROM scoped
-          GROUP BY GROUPING SETS ((), (country_key), (asn_key, as_name_key), (proto_key), (pop_key), (region_key))`, [], params.signal);
-        for (const r of rows) {
-          if (r.grouping_set === "summary") {
-            qReqs += Number(r.reqs ?? 0);
-            qCwndSum += Number(r.cwnd_sum ?? 0); qCwndCnt += Number(r.cwnd_n ?? 0);
-            qRttSum += Number(r.rtt_sum ?? 0); qRttCnt += Number(r.rtt_n ?? 0);
-            qRttvarAnySum += Number(r.any_rttvar_sum ?? 0); qRttvarAnyCnt += Number(r.any_rttvar_n ?? 0);
-            qRetransCnt += Number(r.retrans_n ?? 0);
-            qTpSum += Number(r.tp_sum ?? 0); qTpCnt += Number(r.tp_n ?? 0);
-          } else if (r.grouping_set === "region") {
-            const k = String(r.country_key ?? "Unknown");
-            const cur = qCountries.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0, rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0, cwndSum: 0, cwndCnt: 0 };
-            cur.reqs += Number(r.reqs ?? 0);
-            cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
-            cur.rttvarSum += Number(r.rttvar_sum ?? 0); cur.rttvarCnt += Number(r.rttvar_n ?? 0);
-            cur.plossSum += Number(r.ploss_sum ?? 0); cur.plossCnt += Number(r.ploss_n ?? 0);
-            cur.cwndSum += Number(r.cwnd_sum ?? 0); cur.cwndCnt += Number(r.cwnd_n ?? 0);
-            qCountries.set(k, cur);
-          } else if (r.grouping_set === "asn") {
-            const a = Number(r.asn_key ?? 0);
-            if (a > 0) {
-              const cur = qAsns.get(a) ?? { asName: String(r.as_name_key ?? `AS${a}`), reqs: 0, rttSum: 0, rttCnt: 0, rttvarSum: 0, rttvarCnt: 0, plossSum: 0, plossCnt: 0, cwndSum: 0, cwndCnt: 0 };
-              cur.reqs += Number(r.reqs ?? 0);
-              cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
-              cur.rttvarSum += Number(r.rttvar_sum ?? 0); cur.rttvarCnt += Number(r.rttvar_n ?? 0);
-              cur.plossSum += Number(r.ploss_sum ?? 0); cur.plossCnt += Number(r.ploss_n ?? 0);
-              cur.cwndSum += Number(r.cwnd_sum ?? 0); cur.cwndCnt += Number(r.cwnd_n ?? 0);
-              qAsns.set(a, cur);
-            }
-          } else if (r.grouping_set === "proto") {
-            const k = String(r.proto_key ?? "Other");
-            const cur = qProtos.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
-            cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
-            qProtos.set(k, cur);
-          } else if (r.grouping_set === "pop" && r.rtt_n && Number(r.rtt_n) > 0) {
-            const k = String(r.pop_key ?? "Unknown");
-            const cur = qPops.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
-            cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
-            qPops.set(k, cur);
-          } else if (r.grouping_set === "region_country" && r.region_key != null && r.rtt_n && Number(r.rtt_n) > 0) {
-            const k = String(r.region_key);
-            const cur = qRegions.get(k) ?? { reqs: 0, rttSum: 0, rttCnt: 0 };
-            cur.reqs += Number(r.reqs ?? 0); cur.rttSum += Number(r.rtt_sum ?? 0); cur.rttCnt += Number(r.rtt_n ?? 0);
-            qRegions.set(k, cur);
-          }
-        }
-        if (qScatter.length < 2000) {
-          const sRows = await engine.executeSql<Record<string, unknown>>(`SELECT
-            ROUND(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) / 1000.0, 2) AS rtt_ms,
-            ROUND(COALESCE(ttfb_ms, ttfb * 1000.0), 2) AS ttfb_ms,
-            COALESCE(NULLIF(TRIM(COALESCE(cache_status, cache, '')), ''), 'UNKNOWN') AS cache FROM requests
-            WHERE ${where} AND COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) IS NOT NULL
-              AND COALESCE(ttfb_ms, ttfb * 1000.0) IS NOT NULL LIMIT ${2000 - qScatter.length}`, [], params.signal);
-          qScatter.push(...sRows);
-        }
-      }
-    }
-
-    if (wantPopHealth) {
-      const rows = await engine.executeSql<Record<string, unknown>>(`SELECT
-        COALESCE(fastly_pop, pop, 'Unknown') AS pop,
-        COUNT(*)::BIGINT AS requests,
-        COUNT(*) FILTER (WHERE status >= 500) AS errors,
-        COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("COALESCE(cache_status, cache)", ["hit"])}) AS hits,
-        COUNT(*) FILTER (WHERE ${cacheOutcomeInSql("COALESCE(cache_status, cache)", ["miss"])}) AS misses,
-        SUM(COALESCE(resp_body_size, resp_bytes, 0))::DOUBLE AS bandwidth_bytes,
-        COUNT(COALESCE(ttfb_ms, ttfb * 1000.0))::BIGINT AS ttfb_n,
-        MIN(COALESCE(ttfb_ms, ttfb * 1000.0))::DOUBLE AS ttfb_min,
-        QUANTILE_CONT(COALESCE(ttfb_ms, ttfb * 1000.0), [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS ttfb_qs,
-        MAX(COALESCE(ttfb_ms, ttfb * 1000.0))::DOUBLE AS ttfb_max,
-        COUNT(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt))::BIGINT AS rtt_n,
-        MIN(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt))::DOUBLE AS rtt_min,
-        QUANTILE_CONT(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt), [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
-        MAX(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt))::DOUBLE AS rtt_max,
-        SUM(client_ploss)::DOUBLE AS ploss_sum, COUNT(client_ploss)::BIGINT AS ploss_n,
-        (COUNT(*) FILTER (WHERE status >= 500 AND status < 600))::BIGINT AS errors_5xx
-      FROM requests WHERE ${where} GROUP BY 1`, [], params.signal);
-      for (const r of rows) {
-        const pop = String(r.pop ?? "Unknown");
-        let entry = popMap.get(pop);
-        if (!entry) {
-          entry = { requests: 0, errors: 0, hits: 0, misses: 0, bandwidthBytes: 0, plossSum: 0, plossCount: 0, errors5xx: 0, ttfb: new TDigest(), rtt: new TDigest() };
-          popMap.set(pop, entry);
-        }
-        entry.requests += Number(r.requests ?? 0);
-        entry.errors += Number(r.errors ?? 0);
-        entry.hits += Number(r.hits ?? 0);
-        entry.misses += Number(r.misses ?? 0);
-        entry.bandwidthBytes += Number(r.bandwidth_bytes ?? 0);
-        entry.plossSum += Number(r.ploss_sum ?? 0);
-        entry.plossCount += Number(r.ploss_n ?? 0);
-        entry.errors5xx += Number(r.errors_5xx ?? 0);
-        addDigest(entry.ttfb, r, "ttfb");
-        addDigest(entry.rtt, r, "rtt");
-      }
-    }
-
-    if (wantTransport) {
-      const present = await engine.getPresentColumns();
-      const retransCoverage = sourceFieldCoverageSql(present, "retrans");
-      const rows = await engine.executeSql<Record<string, unknown>>(`WITH scoped AS (
-          SELECT COALESCE(proto, protocol, 'Unknown') AS protocol_key,
-            transport AS connection_type,
-            COALESCE(resp_body_size, resp_bytes, 0) AS bytes,
-            COALESCE(tcp_rtt, client_rtt_us, client_tcpi_rtt, tcpi_rtt) AS rtt_us,
-            COALESCE(client_ploss, ploss) AS ploss_value,
-            "${RETRANS_COUNTER_COLUMN}" AS retrans_value,
-            ${retransCoverage} AS retrans_covered,
-            ${unsampledCoverageSql(present)} AS retrans_unsampled,
-            COALESCE(delivery_rate, tcpi_delivery_rate) AS delivery_rate_value
-          FROM requests WHERE ${where}
-        )
-        SELECT GROUPING(protocol_key) = 0 AS is_protocol, protocol_key,
-          COUNT(*) AS total_requests, SUM(bytes)::DOUBLE AS bandwidth_bytes,
-          COUNT(rtt_us) AS rtt_n, MIN(rtt_us) / 1000.0 AS rtt_min,
-          QUANTILE_CONT(rtt_us / 1000.0, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs,
-          MAX(rtt_us) / 1000.0 AS rtt_max,
-          COUNT(*) FILTER (WHERE connection_type = 'tcp') AS tcp_requests,
-          COUNT(*) FILTER (WHERE connection_type = 'tcp' AND retrans_value > 0) AS retrans_cnt,
-          BOOL_AND(retrans_unsampled AND COALESCE(connection_type = 'quic' OR
-            (connection_type = 'tcp' AND retrans_covered AND isfinite(retrans_value)
-              AND retrans_value >= 0 AND retrans_value = trunc(retrans_value)), FALSE))
-            AS retrans_covered,
-          SUM(ploss_value)::DOUBLE AS ploss_sum, COUNT(ploss_value) AS ploss_n,
-          SUM(delivery_rate_value)::DOUBLE AS deliv_sum, COUNT(delivery_rate_value) AS deliv_n
-        FROM scoped GROUP BY GROUPING SETS ((), (protocol_key))`, [], params.signal);
-      for (const r of rows) {
-        if (!r.is_protocol) {
-          tTotal += Number(r.total_requests ?? 0);
-          tBandwidth += Number(r.bandwidth_bytes ?? 0);
-          tRetrans += Number(r.retrans_cnt ?? 0);
-          tTcpRequests += Number(r.tcp_requests ?? 0);
-          if (Number(r.total_requests ?? 0) > 0) tRetransCovered &&= r.retrans_covered === true;
-          tPlossSum += Number(r.ploss_sum ?? 0); tPlossCnt += Number(r.ploss_n ?? 0);
-          tDeliverySum += Number(r.deliv_sum ?? 0); tDeliveryCnt += Number(r.deliv_n ?? 0);
-          addDigest(tRtt, r, "rtt");
-        } else {
-          const p = String(r.protocol_key ?? "Unknown");
-          tProtos.set(p, (tProtos.get(p) ?? 0) + Number(r.total_requests ?? 0));
-        }
+      } else if (qScatter.length < 2000) {
+        const sRows = await engine.executeSql<Record<string, unknown>>(`SELECT
+          ROUND(COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) / 1000.0, 2) AS rtt_ms,
+          ROUND(COALESCE(ttfb_ms, ttfb * 1000.0), 2) AS ttfb_ms,
+          COALESCE(NULLIF(TRIM(COALESCE(cache_status, cache, '')), ''), 'UNKNOWN') AS cache FROM requests
+          WHERE ${where} AND COALESCE(client_rtt_us, client_tcpi_rtt, tcp_rtt, tcpi_rtt) IS NOT NULL
+            AND COALESCE(ttfb_ms, ttfb * 1000.0) IS NOT NULL LIMIT ${2000 - qScatter.length}`, [], params.signal);
+        qScatter.push(...sRows);
       }
     }
   });

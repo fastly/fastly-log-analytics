@@ -9,7 +9,7 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import {
   ALL_TABLE_FIELDS, createNodeBackend, DuckDBAnalyticalEngine as ParquetEngine, FIELD_DUCKDB_TYPES, type DuckDBReadContext,
 } from "./dashboard/duckdb";
-import { DuckDBAnalyticalEngine } from "./dashboard/test-fixtures";
+import { DuckDBAnalyticalEngine, fixtureSourceMarker } from "./dashboard/test-fixtures";
 import {
   computeNetworkHealthScore,
   deduplicateMetroLeaderboard,
@@ -955,6 +955,247 @@ describe("Feature F21 — Network cloud-engine", () => {
       expect(raw.pop_health[0]?.bandwidth_bytes).toBe(10_000_000_000_000_000);
     } finally {
       await engine.reset();
+    }
+  });
+
+  it("splits client_rtt, zero-quantile quality/transport, ttfb, and tcp_rtt passes with exact parity", async () => {
+    const marker = fixtureSourceMarker(["transport", "retrans"], { completeProbability: true });
+    const cols = `(
+      scoped_key, ts_ms, country, geo_country, region, geo_region, city, metro, lat, lon,
+      asn, client_asn, as_name, pop, fastly_pop, proto, protocol, status, cache, cache_status,
+      ttfb, ttfb_ms, resp_bytes, resp_body_size, elapsed, time_elapsed_usec,
+      tcp_rtt, client_rtt_us, ploss, client_ploss, client_cwnd, client_tcpi_rttvar, rtt_var,
+      transport, retrans, client_tcpi_delta_retrans, delivery_rate, _fla_source_fields_v1
+    )`;
+    const row1 = `('p', 1700000100000, 'GB', 'US', 'TX', 'CA', 'San Jose', 807, 37.33, -121.89,
+      64501, 64500, 'Alpha Net', 'SJC', 'IAD', 'HTTP/2', 'HTTP/3', 200, 'MISS', 'HIT',
+      0.05, 20.0, 500, 1000, 2000, 1000,
+      5000, 30000, 0.05, 0.01, 40, 2000, 9000,
+      'tcp', 0, 2, 1000000, '${marker}')`;
+    const row2 = `('p', 1700000160000, 'US', NULL, 'NY', NULL, 'New York', 501, 40.71, -74.01,
+      64500, NULL, 'Alpha Net', 'IAD', NULL, 'HTTP/1.1', NULL, 503, 'MISS', NULL,
+      0.08, NULL, 2000, NULL, 4000, NULL,
+      12000, 40000, 0.05, NULL, 20, NULL, 6000,
+      'tcp', 0, NULL, 2000000, '${marker}')`;
+    const row3 = `('p', 1700000400000, 'DE', NULL, 'BE', NULL, 'Berlin', NULL, 52.52, 13.4,
+      64502, NULL, NULL, NULL, NULL, NULL, NULL, 200, 'PASS', NULL,
+      0.04, NULL, 500, NULL, 1000, NULL,
+      NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+      'quic', NULL, NULL, NULL, '${marker}')`;
+    const row4 = `('p', 1700000460000, 'DE', NULL, 'BE', NULL, 'Berlin', NULL, 52.52, 13.4,
+      64502, NULL, NULL, NULL, 'Unknown', 'HTTP/2', NULL, 200, 'HIT', NULL,
+      0.03, NULL, 500, NULL, 1000, NULL,
+      10000, NULL, 0.0, 0.0, 30, 4000, 4000,
+      'tcp', 0, 0, 3000000, '${marker}')`;
+
+    const engine = new DuckDBAnalyticalEngine();
+    const chunkA = new DuckDBAnalyticalEngine();
+    const chunkB = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests ${cols} VALUES ${row1}, ${row2}, ${row3}, ${row4}`);
+      await chunkA.executeSql(`INSERT INTO requests ${cols} VALUES ${row1}, ${row3}`);
+      await chunkB.executeSql(`INSERT INTO requests ${cols} VALUES ${row2}, ${row4}`);
+
+      const params = {
+        bucket_seconds: 300,
+        region_country: "US",
+        edge_only: true,
+        active_log_field_ids: ["tcp_rtt", "retrans", "ploss", "delivery_rate", "transport"],
+      };
+      const sqls: string[] = [];
+      const wrap = (ctx: DuckDBReadContext): DuckDBReadContext => new Proxy(ctx, {
+        get(target, property, receiver) {
+          const value = Reflect.get(target, property, receiver);
+          if (property !== "executeSql") return typeof value === "function" ? value.bind(target) : value;
+          return (sql: string, ...rest: unknown[]) => {
+            sqls.push(sql);
+            return (value as (...args: unknown[]) => unknown).call(target, sql, ...rest);
+          };
+        },
+      });
+
+      type BundleShape = {
+        network_health: {
+          summary: { total_requests: number; avg_rtt_ms: number | null; median_rtt_ms: number | null; p95_rtt_ms: number | null; avg_ploss_pct: number };
+          buckets: string[];
+          by_country: Array<{ country: string; reqs: number }>;
+          metro_leaderboard: Array<{ raw_city: string; reqs: number }>;
+        };
+        network_quality: {
+          summary: { total_requests: number; avg_throughput_mbps: number; avg_cwnd: number; avg_rtt_ms: number | null; avg_rttvar_ms: number; retrans_rate_pct: number };
+          by_region: Array<{ value: string; rtt_ms: number; reqs: number; label: string }>;
+          by_pop: Array<{ pop: string; rtt_ms: number; reqs: number; value: string; label: string }>;
+          protocol_distribution: Array<{ protocol: string; requests: number }>;
+        };
+        pop_health: Array<{
+          pop: string; requests: number; errors: number; cache_hits: number; cache_cacheable: number;
+          cache_hit_rate: number; bandwidth_bytes: number; p50_ms: number | null; avg_ploss_pct: number; error_pct: number;
+        }>;
+        transport: {
+          total_requests: number; bandwidth_bytes: number; tcp_rtt_p50_ms: number | null; tcp_rtt_p95_ms: number | null;
+          retrans_rate_pct: number | null; packet_loss_pct: number | null; delivery_rate_mbps: number | null;
+          has_transport_data: boolean; missing_fields: string[];
+          protocol_distribution: Array<{ protocol: string; requests: number; share_pct: number }>;
+        };
+      };
+
+      const raw = (await handleNetworkRequest("/api/network/bundle", { ...params, engine })) as unknown as BundleShape;
+      const chunked = (await handleNetworkRequestChunked(
+        "/api/network/bundle",
+        params,
+        (read) => read(wrap(engine.readContext())),
+      )) as unknown as BundleShape;
+
+      expect(sqls).toHaveLength(6);
+      expect(sqls[0]).toContain("rtt_us_client");
+      expect(sqls[0]).not.toContain("rtt_us_tcp");
+      expect(sqls[0]).not.toContain("ttfb_ms");
+      expect(sqls[1]).not.toContain("QUANTILE_CONT");
+      expect(sqls[2]).toContain("QUANTILE_CONT(ttfb_ms,");
+      expect(sqls[2]).toContain("GROUP BY pop_health_key");
+      expect(sqls[3]).toContain("QUANTILE_CONT(rtt_us_tcp,");
+      expect(sqls[3]).not.toContain("rtt_us_tcp / 1000.0");
+      expect(sqls[3]).not.toContain("GROUPING SETS");
+
+      const multiChunk = (await handleNetworkRequestChunked(
+        "/api/network/bundle",
+        params,
+        async (read) => {
+          await read(chunkA.readContext());
+          await read(chunkB.readContext());
+        },
+      )) as unknown as BundleShape;
+
+      for (const result of [raw, chunked, multiChunk]) {
+        expect(result.network_health.summary).toMatchObject({
+          total_requests: 4,
+          avg_rtt_ms: 26.67,
+          avg_ploss_pct: 2,
+        });
+        expect(result.network_health.summary.median_rtt_ms).toBeGreaterThanOrEqual(25);
+        expect(result.network_health.summary.p95_rtt_ms).toBeGreaterThanOrEqual(35);
+        expect(result.network_health.buckets).toEqual([
+          "2023-11-14T22:15:00.000Z",
+          "2023-11-14T22:20:00.000Z",
+        ]);
+        const countries = result.network_health.by_country.map((r) => [r.country, r.reqs]);
+        expect(countries).toHaveLength(2);
+        expect(countries).toEqual(expect.arrayContaining([["US", 2], ["DE", 2]]));
+        const metros = result.network_health.metro_leaderboard.map((r) => [r.raw_city, r.reqs]);
+        expect(metros).toHaveLength(2);
+        expect(metros).toEqual(expect.arrayContaining([["San Jose", 1], ["New York", 1]]));
+
+        expect(result.network_quality.summary).toMatchObject({
+          total_requests: 4,
+          avg_throughput_mbps: 5,
+          avg_cwnd: 30,
+          avg_rtt_ms: 26.67,
+          avg_rttvar_ms: 4,
+          retrans_rate_pct: 25,
+        });
+        expect(result.network_quality.by_region).toHaveLength(2);
+        expect(result.network_quality.by_region).toEqual(expect.arrayContaining([
+          { value: "NY", rtt_ms: 40, reqs: 1, label: "NY" },
+          { value: "CA", rtt_ms: 30, reqs: 1, label: "CA" },
+        ]));
+        expect(result.network_quality.by_pop).toEqual([
+          { pop: "IAD", rtt_ms: 35, reqs: 2, value: "IAD", label: "IAD" },
+          { pop: "Unknown", rtt_ms: 10, reqs: 1, value: "Unknown", label: "Unknown" },
+        ]);
+        expect(
+          result.network_quality.protocol_distribution.map((p) => [p.protocol, p.requests]),
+        ).toEqual([
+          ["HTTP/3", 1],
+          ["HTTP/2", 1],
+          ["HTTP/1.1", 1],
+          ["HTTP/1.0", 0],
+          ["Other", 1],
+        ]);
+
+        expect(result.pop_health).toHaveLength(2);
+        const popIad = result.pop_health.find((r) => r.pop === "IAD");
+        const popUnknown = result.pop_health.find((r) => r.pop === "Unknown");
+        expect(popIad).toMatchObject({
+          pop: "IAD",
+          requests: 2,
+          errors: 1,
+          cache_hits: 1,
+          cache_cacheable: 2,
+          cache_hit_rate: 50,
+          bandwidth_bytes: 3000,
+          avg_ploss_pct: 1,
+          error_pct: 50,
+        });
+        expect(popIad?.p50_ms).toBeGreaterThanOrEqual(30);
+        expect(popUnknown).toMatchObject({
+          pop: "Unknown",
+          requests: 2,
+          errors: 0,
+          cache_hits: 1,
+          cache_cacheable: 1,
+          cache_hit_rate: 100,
+          bandwidth_bytes: 1000,
+          p50_ms: 10,
+          avg_ploss_pct: 0,
+          error_pct: 0,
+        });
+
+        expect(result.transport).toMatchObject({
+          total_requests: 4,
+          bandwidth_bytes: 4000,
+          retrans_rate_pct: 0,
+          delivery_rate_mbps: 16,
+          has_transport_data: true,
+          missing_fields: [],
+          protocol_distribution: [
+            { protocol: "HTTP/2", requests: 2, share_pct: 50 },
+            { protocol: "HTTP/1.1", requests: 1, share_pct: 25 },
+            { protocol: "Other", requests: 1, share_pct: 25 },
+          ],
+        });
+        expect(result.transport.packet_loss_pct).toBeCloseTo(2, 10);
+        expect(result.transport.tcp_rtt_p50_ms).toBeGreaterThanOrEqual(5);
+        expect(result.transport.tcp_rtt_p50_ms).toBeLessThanOrEqual(12);
+        expect(result.transport.tcp_rtt_p95_ms).toBeGreaterThanOrEqual(5);
+        expect(result.transport.tcp_rtt_p95_ms).toBeLessThanOrEqual(12);
+      }
+
+      sqls.length = 0;
+      await handleNetworkRequestChunked(
+        "/api/network/bundle",
+        { ...params, sections: ["transport"] },
+        (read) => read(wrap(engine.readContext())),
+      );
+      expect(sqls).toHaveLength(2);
+      expect(sqls[0]).not.toContain("QUANTILE_CONT");
+      expect(sqls[1]).toContain("QUANTILE_CONT(rtt_us_tcp,");
+      expect(sqls[1]).not.toContain("rtt_us_client");
+      expect(sqls[1]).not.toContain("GROUPING SETS");
+
+      sqls.length = 0;
+      await handleNetworkRequestChunked(
+        "/api/network/bundle",
+        { ...params, sections: ["pop_health"] },
+        (read) => read(wrap(engine.readContext())),
+      );
+      expect(sqls).toHaveLength(1);
+      expect(sqls[0]).toContain("GROUP BY pop_health_key");
+      expect(sqls[0]).toContain("QUANTILE_CONT(ttfb_ms,");
+
+      sqls.length = 0;
+      await handleNetworkRequestChunked(
+        "/api/network-health",
+        params,
+        (read) => read(wrap(engine.readContext())),
+      );
+      expect(sqls).toHaveLength(3);
+      expect(sqls[0]).toContain("rtt_us_client");
+      expect(sqls[0]).not.toContain("ttfb_ms");
+      expect(sqls[1]).toContain("QUANTILE_CONT(ttfb_ms,");
+    } finally {
+      await engine.reset();
+      await chunkA.reset();
+      await chunkB.reset();
     }
   });
 });
