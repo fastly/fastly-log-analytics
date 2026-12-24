@@ -586,6 +586,7 @@ def test_setup_code_guidance_does_not_claim_edge_readiness_or_extend_expiry(
     assert "API write success does not confirm edge readiness" in output.out
     assert "Wait before retrying" in output.out
     assert "repeated submissions or regenerating codes" in output.out
+    assert "Open /share-login" in output.out
     assert "Expires 15 minutes after generation" in output.out
     assert output.out.count("synthetic-setup-code") == 1
     assert output.err == ""
@@ -634,6 +635,8 @@ def test_admin_reset_output_colors_only_for_terminal_without_no_color(
     assert ("\x1b[" in output.out) == (tty and no_color is None)
     assert re.sub(r"\x1b\[[0-9;]*m", "", output.out) == (
         "One-time admin setup code (shown only once; only its hash is stored): synthetic-setup-code\n"
+        "Open /share-login and enter it under First-time setup or admin reset "
+        "('Initial setup code (first-time admin)').\n"
         "Expires 15 minutes after generation. Generating a replacement invalidates the previous code.\n"
         "New codes may take about a minute or longer to reach the app. "
         "API write success does not confirm edge readiness.\n"

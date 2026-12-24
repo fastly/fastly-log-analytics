@@ -1095,6 +1095,10 @@ def purge_html(api: Any, inventory_path: Path) -> dict[str, Any]:
 def print_setup_code(code: str, *, color: bool = False) -> None:
     shown = f"\033[1;32m{code}\033[0m" if color else code
     print("One-time admin setup code (shown only once; only its hash is stored): " + shown)
+    print(
+        "Open /share-login and enter it under First-time setup or admin reset "
+        "('Initial setup code (first-time admin)')."
+    )
     print("Expires 15 minutes after generation. Generating a replacement invalidates the previous code.")
     print(
         "New codes may take about a minute or longer to reach the app. "
