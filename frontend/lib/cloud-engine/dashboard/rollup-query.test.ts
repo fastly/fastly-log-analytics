@@ -1540,6 +1540,35 @@ describe("queryRollup", () => {
     expect(mixedMerged.present?.has("all_fields_ip/ja4")).toBe(false);
   });
 
+  it("propagates field_ip_totals truncation into rollup.truncated and preserves it across merges", async () => {
+    const mkTotals = (field: string, truncated: boolean | null) =>
+      parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["field_ip_totals"] },
+          { name: "bucket", type: "INT64", data: [BigInt(1_800_000_000_000)] },
+          { name: "field", type: "STRING", data: [field] },
+          { name: "value", type: "STRING", data: [null] },
+          { name: "truncated", type: "BOOLEAN", data: [truncated] },
+          { name: "count", type: "INT64", data: [BigInt(5)] },
+        ],
+      });
+    const spec = defineSummarySpec({
+      groups: ["dim_totals", "all_fields_ip", "field_ip_totals"],
+      columns: ["count", "ip_sketch"],
+    });
+    const cut = (await decodeRollup(mkTotals("ja4", true), 300_000, spec))!;
+    const exact = (await decodeRollup(mkTotals("ja4", false), 300_000, spec))!;
+    const unknown = (await decodeRollup(mkTotals("ja4", null), 300_000, spec))!;
+
+    expect(cut.present?.has("all_fields_ip/ja4")).toBe(true);
+    expect(cut.truncated.has("all_fields_ip/ja4")).toBe(true);
+    expect(exact.truncated.has("all_fields_ip/ja4")).toBe(false);
+    expect(unknown.truncated.has("all_fields_ip/ja4")).toBe(false);
+    expect(mergeRollups([cut, exact]).truncated.has("all_fields_ip/ja4")).toBe(true);
+    expect(mergeRollups([exact, unknown]).truncated.has("all_fields_ip/ja4")).toBe(false);
+  });
+
   it("deduplicates concurrent queryRollup calls that resolve to the same mergedKey even with distinct timestamps", async () => {
     const rollupMod = await import("./rollup-query");
     const { clearRollupQueryCache } = rollupMod as { clearRollupQueryCache: () => void };

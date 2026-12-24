@@ -298,6 +298,7 @@ const BASELINE_FIELDS: Record<string, string> = {
   cipher_spread: "all_fields/tls_ciphers_sha",
   botnet_grouping: "all_fields/ja4",
   waf_signal_spikes: "all_fields/waf_sig_ind",
+  fastly_error_spike: "all_fields/fastly_error",
   origin_error_rate: "all_fields/ost",
   shield_path_degradation: "shield_routes/route",
 };
@@ -877,6 +878,7 @@ export type InsightScanRows = {
   asnMetro?: Row[];
   staleBrowser?: Row[];
   crawlerDisparity?: Row[];
+  fastlyError?: Row[];
 };
 
 const toHll = (hll: Hll | Uint8Array | null | undefined): Hll | null => {
@@ -1383,6 +1385,12 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
     return { ...row, b_cnt: signal ? (wafCounts.get(signal) ?? 0) : 0 };
   });
 
+  const fastlyErrorCounts = fields("fastly_error");
+  const fastlyError = (rows.fastlyError ?? []).map((row) => {
+    const code = row.fastly_error == null ? "" : String(row.fastly_error);
+    return { ...row, b_cnt: code ? (fastlyErrorCounts.get(code) ?? 0) : 0 };
+  });
+
   const ostCounts = fields("ost");
   const seenOst = new Set<string>();
   const ost: Row[] = (rows.ost ?? []).map((row) => {
@@ -1519,6 +1527,7 @@ export function rollupInsightsBaseline(result: RollupResult, rows: InsightScanRo
       ...(asnMetro ? { asnMetro } : {}),
       ...(staleBrowser ? { staleBrowser } : {}),
       ...(crawlerDisparity ? { crawlerDisparity } : {}),
+      fastlyError,
     },
     baselineRequests,
     source: { approximate, lowerBound, deferred, ...(notEvaluated.size ? { notEvaluated } : {}) },
@@ -2685,6 +2694,16 @@ export async function insightsFromRollup(
     wafSignalRows.push({ signal: sig, w_cnt: wc, b_cnt: bWaf.get(sig) ?? 0 });
   }
 
+  const wFastlyError = wRollup.fields.get("fastly_error") ?? new Map<string, number>();
+  const bFastlyError = bRollup.fields.get("fastly_error") ?? new Map<string, number>();
+  const fastlyErrorRows: Row[] = [];
+  for (const [code, wc] of wFastlyError) {
+    if (!code || wc < 5) continue;
+    fastlyErrorRows.push({ fastly_error: code, w_cnt: wc, b_cnt: bFastlyError.get(code) ?? 0 });
+  }
+  fastlyErrorRows.sort((a, b) => Number(b.w_cnt) - Number(a.w_cnt));
+  fastlyErrorRows.splice(15);
+
   const wOst = wRollup.fields.get("ost") ?? new Map<string, number>();
   const bOst = bRollup.fields.get("ost") ?? new Map<string, number>();
   const originStatusRows: Row[] = [];
@@ -2833,6 +2852,7 @@ export async function insightsFromRollup(
     impossibleDistanceRows: [],
     repeatedPatternsRows: [],
     repeatedPatternsFpRows: [],
+    fastlyErrorRows,
     windowTotalRequests: windowRequests,
     baselineTotalRequests: baselineRequests,
     baselineSource: {

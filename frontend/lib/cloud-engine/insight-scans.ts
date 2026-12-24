@@ -660,6 +660,7 @@ export async function queryCloudInsights(
     url: urlRows, ip: ipRows, fp: fpRows, waf: wafRows, ost: ostRows, oip: oipRows, shield: shieldRows,
     city: cityRows, dimension: dimensionRows, asn: asnRows, geo: geoRows, scalar: scalarRows,
     asnMetro: asnMetroRows, staleBrowser: staleBrowserRows, crawlerDisparity: crawlerDisparityRows,
+    fastlyError: fastlyErrorRows,
   }, fpCol);
   const baselineSource = summarized ? {
     ...summarized.source,
@@ -696,7 +697,7 @@ export async function queryCloudInsights(
     repeatedPatternsFpRows,
     varyFragmentationRows,
     ddosDetectionEventsRows,
-    fastlyErrorRows,
+    fastlyErrorRows: summarized?.rows.fastlyError ?? fastlyErrorRows,
     windowTotalRequests: Number(totals[0]?.[sampled && !windowSamplingUnknown ? "requests" : "observed_requests"] ?? 0),
     baselineTotalRequests: summarized?.baselineRequests ?? Number(totals[0]?.[sampled && !baselineSamplingUnknown ? "baseline_requests" : "baseline_observed_requests"] ?? 0),
     ...(sampled ? { sampling: { weighted: true, min_sample_prob: Math.min(windowMin, baselineSamplingUnknown ? 1 : baselineMin) } } : {}),

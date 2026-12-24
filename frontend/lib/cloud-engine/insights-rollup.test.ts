@@ -5471,3 +5471,261 @@ describe("P2-5 summary-backed Insights detectors", () => {
     expect(rawListings).toContain(`${new Date(H1).toISOString()}|${new Date(H2).toISOString()}`);
   });
 });
+
+describe("fastly_error_spike summary rollup", () => {
+  const H0 = Date.UTC(2026, 11, 20, 14, 0, 0);
+  const H1 = H0 + HOUR;
+  const H2 = H1 + HOUR;
+
+  function makeSummaryBuf(
+    startMs: number,
+    entries: readonly [string, number][],
+    opts: { truncated?: boolean; missingSource?: boolean } = {},
+  ): ArrayBuffer {
+    const totalReqs = entries.reduce((sum, [, n]) => sum + n, 0) || 1;
+    const sourceFields = [
+      ...(opts.missingSource ? [] : ["fastly_error"]),
+      "!sampling:unsampled_v2",
+      "!status:positive_v1",
+      "!source_coverage:complete_v1",
+    ];
+    type SummaryRow = {
+      bundle: string;
+      bucket: number | null;
+      field: string | null;
+      value: string | null;
+      truncated: boolean | null;
+      requests: number | null;
+      count: number | null;
+    };
+    const rows: SummaryRow[] = [
+      { bundle: "dims", bucket: startMs, field: "proto", value: "HTTP/2", truncated: null, requests: totalReqs, count: null },
+      { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: totalReqs, count: null },
+      { bundle: "field_totals", bucket: startMs, field: "fastly_error", value: null, truncated: Boolean(opts.truncated), requests: null, count: entries.reduce((sum, [, n]) => sum + n, 0) },
+      ...entries.map(([code, count]) => ({
+        bundle: "all_fields",
+        bucket: startMs,
+        field: "fastly_error",
+        value: code,
+        truncated: null,
+        requests: null,
+        count,
+      })),
+      ...sourceFields.map((field) => ({
+        bundle: "dim_totals",
+        bucket: null,
+        field,
+        value: "ins_source",
+        truncated: false,
+        requests: 0,
+        count: null,
+      })),
+    ];
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "INT64", data: rows.map((r) => (r.bucket == null ? null : BigInt(r.bucket))) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+        { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+      ],
+    });
+  }
+
+  function makeRawBuf(startMs: number, values: readonly (string | null)[]): ArrayBuffer {
+    const marker = sourceMarker(["timestamp", "status", "fastly_error", "sample_prob"]);
+    return parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: values.map((_, i) => new Date(startMs + i * 1000)) },
+        { name: "status", type: "INT32", data: values.map(() => 200) },
+        { name: "sample_prob", type: "DOUBLE", data: values.map(() => 1.0) },
+        { name: "fastly_error", type: "STRING", data: [...values] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: values.map(() => marker) },
+      ],
+    });
+  }
+
+  function expandEntries(entries: readonly [string | null, number][]): (string | null)[] {
+    const out: (string | null)[] = [];
+    for (const [code, count] of entries) {
+      for (let i = 0; i < count; i++) out.push(code);
+    }
+    return out;
+  }
+
+  async function runFromSummaries(
+    bBuf: ArrayBuffer,
+    wBuf: ArrayBuffer,
+    enabled?: readonly string[],
+  ) {
+    const bKey = "processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=14-c1-n10-hfe1.parquet";
+    const wKey = "processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=15-c1-n10-hfe2.parquet";
+    const bufs: Record<string, ArrayBuffer> = { [bKey]: bBuf, [wKey]: wBuf };
+    const files = [
+      { key: bKey, start: new Date(H0).toISOString(), end: new Date(H1).toISOString(), size: bBuf.byteLength, rows: 10, etag: '"fe1"', kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"fe2"', kind: "hour" as const, sources: 1 },
+    ];
+    const src = {
+      cacheScope: `fastly-error-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        return {
+          files: isSummary ? files.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs) : [],
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    const req = {
+      service_id: "example",
+      window_size_hrs: 1,
+      baseline_hours: 1,
+      clamp_end: new Date(H2).toISOString(),
+      earliest_log_at: new Date(H0).toISOString(),
+    };
+    return (await insightsFromRollup(
+      enabled ? { ...req, enabled_log_fields: [...enabled] } : withSettings(req),
+      [],
+      src,
+      signal,
+    ))!;
+  }
+
+  it("matches raw DuckDB SQL for spikes, no-spikes, empty/null exclusion, and LIMIT 15, and serves follow-up baseline", async () => {
+    const filler: [string, number][] = Array.from({ length: 12 }, (_, i) => [`err_fill_${String(i + 1).padStart(2, "0")}`, 6]);
+    const bRawEntries: [string | null, number][] = [
+      ...filler,
+      ["err_spike_warn", 5],
+      ["err_spike_crit", 10],
+      ["err_no_spike", 5],
+      ["", 10],
+      [null, 5],
+    ];
+    const wRawEntries: [string | null, number][] = [
+      ...filler,
+      ["err_spike_warn", 15],
+      ["err_spike_crit", 50],
+      ["err_new_crit", 20],
+      ["err_dropped_16th", 5],
+      ["err_no_spike", 10],
+      ["err_tiny", 4],
+      ["", 25],
+      [null, 5],
+    ];
+    const bSumEntries = bRawEntries.filter((e): e is [string, number] => e[0] !== null);
+    const wSumEntries = wRawEntries.filter((e): e is [string, number] => e[0] !== null);
+    const bBuf = makeSummaryBuf(H0, bSumEntries);
+    const wBuf = makeSummaryBuf(H1, wSumEntries);
+    const bRawBuf = makeRawBuf(H0, expandEntries(bRawEntries));
+    const wRawBuf = makeRawBuf(H1, expandEntries(wRawEntries));
+
+    const rolled = await runFromSummaries(bBuf, wBuf);
+    expect(rolled.deferred_detectors).not.toContain("fastly_error_spike");
+    expect(insightFollowUpChunks(["fastly_error_spike"])).toEqual([
+      { ids: ["fastly_error_spike"], windowOnly: false, summaryCovered: true },
+    ]);
+
+    const engine = new ParquetEngine();
+    const lease = engine.lease([]);
+    vi.useFakeTimers({ toFake: ["Date"], now: H2 });
+    try {
+      await lease.ingestFile("fe-base.parquet", "fe-base.parquet", bRawBuf);
+      await lease.ingestFile("fe-win.parquet", "fe-win.parquet", wRawBuf);
+      const raw = await queryCloudInsights(
+        { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(H2).toISOString(), detectors: ["fastly_error_spike"] },
+        { signal, maskIps: false, filters: [], engine: lease.readContext() },
+      );
+      const rolledCard = rolled.insights.find((c) => c.id === "fastly_error_spike")!;
+      const rawCard = raw.insights.find((c) => c.id === "fastly_error_spike")!;
+      expect(rolledCard).toEqual(rawCard);
+      expect(rolledCard.severity).toBe("critical");
+      expect(rolledCard.items.map((item) => [item.label, item.severity, item.current_val, item.baseline_val])).toEqual([
+        ["err_spike_crit", "critical", 50, 10],
+        ["err_new_crit", "critical", 20, 0],
+        ["err_spike_warn", "warning", 15, 5],
+      ]);
+
+      const baselineRes: RollupResult = {
+        rollup: (await decodeRollup(bBuf, 300_000, INSIGHTS_BASELINE_SUMMARY_SPEC))!,
+        dataFromMs: H0,
+        dataThroughMs: H1,
+      };
+      const followUp = await queryCloudInsights(
+        { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(H2).toISOString(), detectors: ["fastly_error_spike"] },
+        { signal, maskIps: false, filters: [], engine: lease.readContext(), baseline: baselineRes },
+      );
+      expect(followUp.deferred_detectors).not.toContain("fastly_error_spike");
+      expect(followUp.insights.find((c) => c.id === "fastly_error_spike")).toEqual(rawCard);
+    } finally {
+      vi.useRealTimers();
+      lease.release();
+      await engine.reset();
+    }
+
+    const residual = INSIGHTS_RESIDUAL.accumulate(H0, H1);
+    await residual.add(bRawBuf);
+    const residualRollup = residual.finish();
+    expect(residualRollup.present?.has("ins_source/fastly_error")).toBe(true);
+    expect(residualRollup.uncutGroups?.has("all_fields/fastly_error")).toBe(true);
+    expect(residualRollup.fields.get("fastly_error")?.get("err_spike_warn")).toBe(5);
+    expect(residualRollup.fields.get("fastly_error")?.get("")).toBe(10);
+  });
+
+  it("reports clean when no code spikes and defers when truncated or missing ins_source", async () => {
+    const clean = await runFromSummaries(
+      makeSummaryBuf(H0, [["err_steady", 10]]),
+      makeSummaryBuf(H1, [["err_steady", 10], ["err_tiny", 4]]),
+    );
+    expect(clean.deferred_detectors).not.toContain("fastly_error_spike");
+    expect(clean.insights.find((c) => c.id === "fastly_error_spike")).toMatchObject({
+      severity: "clean",
+      items: [],
+    });
+
+    const truncBase = await runFromSummaries(
+      makeSummaryBuf(H0, [["err_spike", 5]], { truncated: true }),
+      makeSummaryBuf(H1, [["err_spike", 25]]),
+    );
+    expect(truncBase.deferred_detectors).toContain("fastly_error_spike");
+
+    const truncWin = await runFromSummaries(
+      makeSummaryBuf(H0, [["err_spike", 5]]),
+      makeSummaryBuf(H1, [["err_spike", 25]], { truncated: true }),
+    );
+    expect(truncWin.deferred_detectors).toContain("fastly_error_spike");
+
+    const noSourceBase = await runFromSummaries(
+      makeSummaryBuf(H0, [["err_spike", 5]], { missingSource: true }),
+      makeSummaryBuf(H1, [["err_spike", 25]]),
+    );
+    expect(noSourceBase.deferred_detectors).toContain("fastly_error_spike");
+
+    const noSourceWin = await runFromSummaries(
+      makeSummaryBuf(H0, [["err_spike", 5]]),
+      makeSummaryBuf(H1, [["err_spike", 25]], { missingSource: true }),
+    );
+    expect(noSourceWin.deferred_detectors).toContain("fastly_error_spike");
+
+    settings.off.add("fastly_error");
+    try {
+      const disabled = await runFromSummaries(
+        makeSummaryBuf(H0, [["err_spike", 5]]),
+        makeSummaryBuf(H1, [["err_spike", 25]]),
+        [...new Set(INSIGHT_DEFINITIONS.flatMap((d) => d.required_fields))].filter((field) => field !== "fastly_error"),
+      );
+      expect(disabled.deferred_detectors).not.toContain("fastly_error_spike");
+      expect(disabled.unavailable_detectors?.some((d) => d.id === "fastly_error_spike")).toBe(true);
+    } finally {
+      settings.off.delete("fastly_error");
+    }
+  });
+});

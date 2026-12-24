@@ -1126,6 +1126,7 @@ export async function decodeRollup(
       }
       case "field_ip_totals":
         rollup.present!.add(`all_fields_ip/${name}`);
+        if (truncated[i] === true) rollup.truncated.add(`all_fields_ip/${name}`);
         break;
       case "all_fields_ip": {
         const blob = ipSketchCol?.[i];

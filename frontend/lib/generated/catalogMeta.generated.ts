@@ -531,7 +531,9 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
     ]
   },
   "fastly_error_spike": {
-    "raw_only": true,
+    "uncut": [
+      "all_fields/fastly_error"
+    ],
     "required_fields": [
       "fastly_error"
     ]
