@@ -341,6 +341,57 @@ describe("Cloud administrative wire parity", () => {
     expect(Date.parse(range.to) - Date.parse(range.from)).toBe(3600_000);
   });
 
+  it("caps default /api/cron-schedule lookback at 24h when an enabled task has never run", async () => {
+    const now = Date.now();
+    const recentAt = now - 15_000;
+    const earlierAt = now - 2 * 3600_000;
+    vi.mocked(adminRequest).mockResolvedValue({
+      configured: true, service_id: "fixture-service",
+      schedules: [
+        { task: "request_ingest", next_run_time: "2026-01-01T00:00:10Z", interval_s: 10 },
+        { task: "raw_delete", next_run_time: null, schedule_basis: "pending_work" },
+        { task: "catalog_gc", next_run_time: null, schedule_basis: "maintenance_turn" },
+        { task: "rum_ingest", next_run_time: null, disabled_reason: "RUM is disabled" },
+      ],
+      clock: { probe_interval_s: 15, log_period_s: 60, rum_log_period_s: null },
+      runs: [],
+    });
+    const allRows = [
+      { timestamp: recentAt, event_id: "r1", run_id: "run-1", cron_kind: "request_ingest",
+        service_id: "fixture-service", started_at: recentAt, duration_ms: 50, outcome: "done" },
+      { timestamp: earlierAt, event_id: "r2", run_id: "run-2", cron_kind: "raw_delete",
+        service_id: "fixture-service", started_at: earlierAt, duration_ms: 80, outcome: "done" },
+    ];
+    vi.mocked(queryOpsLogs).mockImplementation(async (_kind, range) => {
+      const fromMs = Date.parse(range.from);
+      const toMs = Date.parse(range.to);
+      return {
+        kind: "cron_runs", from: range.from, to: range.to,
+        rows: allRows.filter((row) => row.started_at >= fromMs && row.started_at <= toMs),
+        oldestLiveMs: null, status: null,
+        stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+      };
+    });
+    const res = await (await cloudAdminWire(request("/api/cron-schedule")))!.json();
+    expect(queryOpsLogs).toHaveBeenCalledTimes(2);
+    const spans = vi.mocked(queryOpsLogs).mock.calls.map(([, r]) => Date.parse(r.to) - Date.parse(r.from));
+    expect(spans).toEqual([3600_000, 86400_000]);
+    expect(Date.parse(res.history_to) - Date.parse(res.history_from)).toBe(86400_000);
+    expect(res.schedules).toHaveLength(4);
+    expect(res.schedules).toContainEqual(expect.objectContaining({
+      task: "request_ingest", last_run_time: new Date(recentAt).toISOString(),
+    }));
+    expect(res.schedules).toContainEqual(expect.objectContaining({
+      task: "raw_delete", last_run_time: new Date(earlierAt).toISOString(),
+    }));
+    expect(res.schedules).toContainEqual(expect.objectContaining({
+      task: "catalog_gc", last_run_time: null,
+    }));
+    expect(res.schedules).toContainEqual(expect.objectContaining({
+      task: "rum_ingest", disabled_reason: "RUM is disabled", last_run_time: null,
+    }));
+  });
+
   it("answers the header's last-sync probe from the last hour and maps log_discovery to the Cloud ingest stage", async () => {
     cronEvidence();
     const now = Date.now();

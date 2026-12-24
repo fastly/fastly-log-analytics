@@ -332,6 +332,8 @@ const TASK_ALIASES: Record<string, readonly string[]> = { log_discovery: ["reque
 // the page it asked for is not yet full: the header's "last sync" badge and
 // the recent-runs strip want one or ten rows, not a week of ten-second ticks.
 const DEFAULT_LOOKBACKS_MS = [3600_000, 86400_000, 7 * 86400_000] as const;
+// Quiet or unrun tasks shouldn't escalate initial /logs schedule loads to a 7d scan.
+const SCHEDULE_LOOKBACKS_MS = [3600_000, 86400_000] as const;
 const INITIAL_TAB_PAGE_THRESHOLD = 100;
 const WIDE_PAGE_THRESHOLD = 500;
 
@@ -357,11 +359,13 @@ async function cron(
   const isSchedule = url.pathname === "/api/cron-schedule";
   const lookbacks: readonly number[] = explicitStart !== null
     ? [to - Date.parse(explicitStart)]
-    : !isSchedule && perPage >= WIDE_PAGE_THRESHOLD
-      ? [7 * 86400_000]
-      : !isSchedule && perPage >= INITIAL_TAB_PAGE_THRESHOLD
-        ? [86400_000]
-        : DEFAULT_LOOKBACKS_MS;
+    : isSchedule
+      ? SCHEDULE_LOOKBACKS_MS
+      : perPage >= WIDE_PAGE_THRESHOLD
+        ? [7 * 86400_000]
+        : perPage >= INITIAL_TAB_PAGE_THRESHOLD
+          ? [86400_000]
+          : DEFAULT_LOOKBACKS_MS;
   if (!Number.isFinite(to) || lookbacks.some((span) => !Number.isFinite(span) || span < 0)) {
     return Response.json({ detail: { error: "invalid_time_range" } }, { status: 422 });
   }
