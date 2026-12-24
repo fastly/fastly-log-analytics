@@ -1698,6 +1698,181 @@ describe("persistent Parquet store", () => {
     });
   });
 
+  it("strips Vary: Cookie and other raw headers on store and matches legacy Vary entries with ignoreVary", async () => {
+    const { stores, cacheFor } = fakeCacheStorage({});
+    const files = cacheFor(CACHE_NAME);
+    const matchCalls: Array<{ url: string; options?: CacheQueryOptions }> = [];
+    const baseMatch = files.match;
+    files.match = (async (url: string, options?: CacheQueryOptions) => {
+      matchCalls.push({ url, options });
+      const res = await baseMatch(url);
+      if (!res) return undefined;
+      if (
+        !options?.ignoreVary &&
+        res.headers.get("vary")?.toLowerCase().includes("cookie")
+      ) {
+        return undefined;
+      }
+      return res;
+    }) as typeof files.match;
+    const legacyKey = key(4);
+    const legacyUrl = fileUrl(legacyKey);
+    stores.get(CACHE_NAME)!.set(
+      legacyUrl,
+      new Response(new Uint8Array([9, 8, 7]), {
+        headers: {
+          "content-type": "application/vnd.apache.parquet",
+          etag: '"legacy-etag"',
+          vary: "Cookie",
+        },
+      }),
+    );
+
+    const fetcher = vi.fn(
+      async () =>
+        new Response(new Uint8Array(MiB), {
+          headers: {
+            "content-type": "application/vnd.apache.parquet",
+            etag: '"fresh-etag"',
+            "content-length": String(MiB),
+            vary: "Cookie",
+            "cache-control": "private",
+            "x-fla-cdn-cache": "MISS",
+          },
+        }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+
+    const source = browserSource("");
+    await source.fetchFile(key(5));
+    await source.drainPendingStores();
+
+    const stored = stores.get(CACHE_NAME)!.get(fileUrl(key(5)))!;
+    expect(stored.headers.get("content-type")).toBe(
+      "application/vnd.apache.parquet",
+    );
+    expect(stored.headers.get("etag")).toBe('"fresh-etag"');
+    expect(stored.headers.get("content-length")).toBe(String(MiB));
+    expect(stored.headers.get("vary")).toBeNull();
+    expect(stored.headers.get("cache-control")).toBeNull();
+    expect(stored.headers.get("x-fla-cdn-cache")).toBeNull();
+
+    const fresh = browserSource("");
+    expect(await fresh.hasFile!(legacyKey)).toBe(true);
+    const hit = await fresh.fetchFile(legacyKey);
+    expect(hit.cached).toBe(true);
+    expect(new Uint8Array(hit.bytes)).toEqual(new Uint8Array([9, 8, 7]));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(matchCalls.some((c) => c.url === legacyUrl && c.options?.ignoreVary === true)).toBe(true);
+    expect(matchCalls.every((c) => c.options?.ignoreVary === true)).toBe(true);
+  });
+
+  it("recovers from QuotaExceededError by force-evicting unpinned entries, keeping pinned entries, and retrying with a fresh body", async () => {
+    const { stores, cacheFor } = fakeCacheStorage({});
+    const files = cacheFor(CACHE_NAME);
+    const basePut = files.put;
+    let quotaThrew = false;
+    const targetUrl = fileUrl(key(2));
+    const putResponses: Response[] = [];
+    const putBytes: Uint8Array<ArrayBuffer>[] = [];
+    files.put = async (url: string, res: Response) => {
+      if (url === targetUrl) {
+        putResponses.push(res);
+        putBytes.push(new Uint8Array(await res.arrayBuffer()));
+        if (!quotaThrew) {
+          quotaThrew = true;
+          throw new DOMException("Quota exceeded", "QuotaExceededError");
+        }
+        return basePut(
+          url,
+          new Response(putBytes[putBytes.length - 1], { headers: res.headers }),
+        );
+      }
+      return basePut(url, res);
+    };
+
+    const payload = new Uint8Array(MiB);
+    payload[0] = 42;
+    payload[MiB - 1] = 99;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(payload.slice(), {
+            headers: { "content-length": String(MiB) },
+          }),
+      ),
+    );
+    storage(() => 0, 10 * MiB);
+
+    const source = browserSource("");
+    await source.fetchFile(key(1));
+    await source.fetchFile(key(0));
+    await source.drainPendingStores();
+    await source.pruneCache!({ complete: false, files: [entry(0)] }, ...range);
+
+    await source.fetchFile(key(2));
+    await source.drainPendingStores();
+
+    expect(quotaThrew).toBe(true);
+    expect(putResponses).toHaveLength(2);
+    expect(putResponses[0]).not.toBe(putResponses[1]);
+    expect(putBytes[1]).toEqual(payload);
+    expect(stores.get(CACHE_NAME)!.has(fileUrl(key(0)))).toBe(true);
+    expect(stores.get(CACHE_NAME)!.has(fileUrl(key(1)))).toBe(false);
+    expect(stores.get(CACHE_NAME)!.has(targetUrl)).toBe(true);
+    expect(await readStoreError()).toBeNull();
+  });
+
+  it("retries cache.put when storage.estimate lags after evicting unpinned entries", async () => {
+    const { stores, cacheFor } = sizedStores();
+    storage(() => 9.5 * MiB, 10 * MiB);
+    vi.stubGlobal("fetch", network());
+    const source = browserSource("");
+    cacheFor(CACHE_NAME).store.set(
+      fileUrl(key(1)),
+      new Response(new Uint8Array(MiB), {
+        headers: { "content-length": String(MiB) },
+      }),
+    );
+    await source.pruneCache!({ complete: false, files: [entry(0)] }, ...range);
+    await source.fetchFile(key(0));
+    await source.drainPendingStores();
+    expect(stores.get(CACHE_NAME)!.has(fileUrl(key(1)))).toBe(false);
+    expect(stores.get(CACHE_NAME)!.has(fileUrl(key(0)))).toBe(true);
+    expect(await readStoreError()).toBeNull();
+  });
+
+  it("drainPendingStores waits for queued store writes to land without deadlocking", async () => {
+    const { stores, cacheFor } = fakeCacheStorage({});
+    const files = cacheFor(CACHE_NAME);
+    const basePut = files.put;
+    let releasePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let putStarted = false;
+    files.put = async (url: string, res: Response) => {
+      putStarted = true;
+      await putGate;
+      return basePut(url, res);
+    };
+    storage(() => 0, 10 * MiB);
+    vi.stubGlobal("fetch", network());
+    const source = browserSource("");
+    await source.fetchFile(key(7));
+    let drained = false;
+    const draining = source.drainPendingStores().then(() => {
+      drained = true;
+    });
+    await vi.waitFor(() => expect(putStarted).toBe(true));
+    expect(drained).toBe(false);
+    releasePut();
+    await draining;
+    expect(drained).toBe(true);
+    expect(stores.get(CACHE_NAME)!.has(fileUrl(key(7)))).toBe(true);
+  });
+
   it("clears the store index and errors with the request-log caches", async () => {
     const { stores } = fakeCacheStorage({});
     await recordStoreError({
