@@ -75,20 +75,37 @@ def test_network_time_sample_clause_30d_dense_buckets_uses_pk_ranges_and_24h_den
     assert dense_24h == " AND line_ordinal % 20 = 0"
 
 
-def test_shielding_analysis_30d_probe_uses_pk_sample_and_caches_false(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_shielding_analysis_30d_probe_falls_back_to_exact_before_caching_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale._common import normalize_cache_bound
+
     _clear_all_caches()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     end = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     start_30d = end - timedelta(days=30)
 
-    client = _FakeRealCHClient(lambda _sql, _params: [{"n": 0}])
+    def _empty_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "event_timestamp >= toDateTime(" not in sql:
+            assert win_key not in hs_network._SHIELD_ACTIVE_CACHE
+        return [{"n": 0}]
+
+    client = _FakeRealCHClient(_empty_handler)
     svc = _service(client, "svc-ch-shield")
+    win_key = (
+        svc.service_id,
+        client_cache_token(client),
+        normalize_cache_bound(start_30d),
+        normalize_cache_bound(end),
+    )
 
     res1 = hs_network._shielding_analysis(svc, start_30d, end, None)
     assert res1.has_data is False
+    assert res1.rows == []
     assert res1.edge_only is None
-    assert len(client.calls) == 1
+    assert len(client.calls) == 2
     probe_sql = client.calls[0][0]
+    exact_probe_sql = client.calls[1][0]
     assert "LIMIT 201" in probe_sql
     assert "event_timestamp >= toDateTime(" in probe_sql
     windows = _RANGE_RE.findall(probe_sql)
@@ -96,13 +113,71 @@ def test_shielding_analysis_30d_probe_uses_pk_sample_and_caches_false(monkeypatc
     sampled_s = sum(int(b) - int(a) for a, b in windows)
     expected_min_s = (30 * 86400) // 50 - 32
     assert sampled_s >= expected_min_s
+    assert "LIMIT 10001" in exact_probe_sql
+    assert "event_timestamp >= toDateTime(" not in exact_probe_sql
+    assert hs_network._SHIELD_ACTIVE_CACHE[win_key] is False
     assert (svc.service_id, client_cache_token(client)) not in hs_network._SHIELD_ACTIVE_CACHE
 
-    client.calls.clear()
     res2 = hs_network._shielding_analysis(svc, start_30d, end, None)
     assert res2.has_data is False
+    assert res2.rows == []
     assert res2.edge_only is None
-    assert len(client.calls) == 0
+    assert len(client.calls) == 2
+
+
+def test_shielding_analysis_30d_sparse_rows_missed_by_sample_still_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale._common import normalize_cache_bound
+
+    _clear_all_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    start_30d = end - timedelta(days=30)
+    sparse_prids = ["req-edge-1", "req-edge-2"]
+
+    def _sparse_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "SELECT count() AS n" in sql:
+            if "event_timestamp >= toDateTime(" in sql:
+                return [{"n": 0, "prids": []}]
+            assert win_key not in hs_network._SHIELD_ACTIVE_CACHE
+            return [{"n": len(sparse_prids), "prids": sparse_prids}]
+        return [
+            {
+                "edge_pop": "SJC",
+                "shield_pop": "IAD",
+                "requests": len(sparse_prids),
+                "p50_ms": 12.0,
+                "p95_ms": 18.0,
+                "p99_ms": 20.0,
+            }
+        ]
+
+    client = _FakeRealCHClient(_sparse_handler)
+    svc = _service(client, "svc-ch-shield-sparse")
+    cache_key = (svc.service_id, client_cache_token(client))
+    win_key = (
+        svc.service_id,
+        client_cache_token(client),
+        normalize_cache_bound(start_30d),
+        normalize_cache_bound(end),
+    )
+
+    res = hs_network._shielding_analysis(svc, start_30d, end, None)
+    assert res.has_data is True
+    assert [(r.edge_pop, r.shield_pop, r.requests) for r in res.rows] == [("SJC", "IAD", 2)]
+    assert len(client.calls) == 3
+    assert "event_timestamp >= toDateTime(" in client.calls[0][0]
+    assert "LIMIT 201" in client.calls[0][0]
+    assert "event_timestamp >= toDateTime(" not in client.calls[1][0]
+    assert "LIMIT 10001" in client.calls[1][0]
+    join_sql, join_params = client.calls[2][0], client.calls[2][1]
+    assert "cityHash64" not in join_sql
+    assert "shield_prid_0" in join_sql
+    assert join_params["shield_prid_0"] == "req-edge-1"
+    assert join_params["shield_prid_1"] == "req-edge-2"
+    assert hs_network._SHIELD_ACTIVE_CACHE[cache_key] is True
+    assert hs_network._SHIELD_ACTIVE_CACHE[win_key] == ("count", 2, tuple(sparse_prids))
 
 
 def test_network_minute_dimensions_7d_and_30d_pk_sampling_and_scaling(

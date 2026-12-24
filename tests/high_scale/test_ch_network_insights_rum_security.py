@@ -107,21 +107,24 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert "LIMIT 10001" in probe_7d_sql
     assert "event_timestamp >= toDateTime(" not in probe_7d_sql
 
-    # Different/longer window (30d) still probes because shorter windows did not poison service-wide key.
+    # Different/longer window (30d) still probes because shorter windows did not poison service-wide key,
+    # and falls back from the sampled probe to an exact probe before caching False.
     res_30d = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d.has_data is False
     assert res_30d.edge_only is None
-    assert len(short_client.calls) == 4
+    assert len(short_client.calls) == 5
+    assert "event_timestamp >= toDateTime(" in short_client.calls[3][0]
+    assert "event_timestamp >= toDateTime(" not in short_client.calls[4][0]
 
     res_30d_2 = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d_2.has_data is False
     assert res_30d_2.edge_only is None
-    assert len(short_client.calls) == 4
+    assert len(short_client.calls) == 5
 
     hs_network._invalidate_network_caches(short_svc.service_id)
     assert len(hs_network._SHIELD_ACTIVE_CACHE) == 0
     hs_network._shielding_analysis(short_svc, start_30d, end, None)
-    assert len(short_client.calls) == 5
+    assert len(short_client.calls) == 7
 
 
 def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_health(
