@@ -198,7 +198,7 @@ export function networkHealthFromRollup(
       const { avg_ploss_pct: _pct, ...row } = scored(stats(agg));
       return { asn: Number(asn), as_name: formatAsnDisplayLabel(asn, agg.label), ...row };
     });
-  // A map cell's label is the minimum observed DMA, not proof every request had one.
+  // A map cell's label is the minimum observed CBSA, not proof every request had one.
   const metroCities = new Map<string, RollupAgg>();
   for (const [key, buckets] of rollup.series.get("metro_city") ?? []) {
     metroCities.set(key, sumAggs(buckets.values()));

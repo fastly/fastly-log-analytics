@@ -517,14 +517,14 @@ def test_processor_labels_fallbacks_and_edge_cases():
     assert defs.asn_concentration_processor((16509, 50, 5, 100, 100), None, {})["label"] == "AS16509"
     assert (
         defs.asn_metro_performance_processor(
-            (7922, "803", 150.0, 30.0, 100, 500),
+            (7922, "31080", 150.0, 30.0, 100, 500),
             None,
-            {"dma_map": {"803": "Los Angeles, CA"}, "asn_names": {7922: "COMCAST"}},
+            {"cbsa_map": {"31080": "Los Angeles, CA"}, "asn_names": {7922: "COMCAST"}},
         )["label"]
         == "AS7922 (COMCAST) in Los Angeles, CA"
     )
-    unk_dma = defs.asn_metro_performance_processor((7922, "999", 150.0, 30.0, 100, 500), None, {})["label"]
-    assert "DMA 999" in unk_dma and "AS7922" in unk_dma
+    unk_cbsa = defs.asn_metro_performance_processor((7922, "999", 150.0, 30.0, 100, 500), None, {})["label"]
+    assert "CBSA 999" in unk_cbsa and "AS7922" in unk_cbsa
 
     cr = defs.cacheability_regression_processor(("/api", 0.95, 0.02, 200, 800), None, {})
     assert (cr["label"], cr["unit"], cr["current_val"], cr["baseline_val"], cr["meta"]["filters"]) == (
@@ -682,17 +682,17 @@ def test_phase3_and_phase4_processors_happy_paths():
     ahs_zero = defs.asn_hosting_shift_processor((1, 0, 0, 0, 0), None, {})
     assert ahs_zero["current_val"] == 0.0 and ahs_zero["baseline_val"] == 0.0
 
-    mdd = defs.metro_delivery_degradation_processor((501, 1_000_000, 10_000_000, 60, 200), None, {})
+    mdd = defs.metro_delivery_degradation_processor((35620, 1_000_000, 10_000_000, 60, 200), None, {})
     assert (mdd["label"], mdd["current_val"], mdd["baseline_val"], mdd["unit"], mdd["meta"]["filters"]) == (
-        "DMA 501",
+        "CBSA 35620",
         8.0,
         80.0,
         "Mbps (median)",
-        {"metro": 501},
+        {"metro": 35620},
     )
     assert (
         defs.metro_delivery_degradation_processor(
-            (501, 1_000_000, 10_000_000, 60, 200), None, {"dma_map": {"501": "New York City"}}
+            (35620, 1_000_000, 10_000_000, 60, 200), None, {"cbsa_map": {"35620": "New York City"}}
         )["label"]
         == "New York City"
     )

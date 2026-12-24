@@ -1392,14 +1392,14 @@ def network_health(
         ]
 
         has_metro = any(_parse_metro_code(r.get("metro")) is not None for r in (*map_rows, *metro_rows))
-        dma_map: dict = {}
+        cbsa_map: dict = {}
         if has_metro:
             try:
                 from backend.core import fos_client as _db
 
-                dma_map = _db._get_dma_map()
+                cbsa_map = _db._get_cbsa_map()
             except Exception:
-                dma_map = {}
+                cbsa_map = {}
 
         cities_list: list[dict[str, Any]] = []
         cities_index: dict[tuple[str, float | None, float | None], int] = {}
@@ -1438,7 +1438,7 @@ def network_health(
                 continue
             metro_code, city = _parse_metro_code(r.get("metro")), r["city"] or ""
             display_city = (
-                dma_map.get(str(metro_code), city.title() if city else "")
+                cbsa_map.get(str(metro_code), city.title() if city else "")
                 if metro_code is not None
                 else (city.title() if city else "")
             )
@@ -1471,7 +1471,7 @@ def network_health(
             ctry, city, region = r["country"] or "", r["city"] or "", r["region"] or ""
             pkt, err = _flt(r["avg_ploss"]), _flt(r["error_pct"])
             hs, reqs = _geo_health_score(r, pkt, err), int(r["total_reqs"])
-            city_name = dma_map.get(str(metro_code), city)
+            city_name = cbsa_map.get(str(metro_code), city)
             display = format_city_label(city_name, ctry, region)
             raw_metro_entries.append(
                 {

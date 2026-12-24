@@ -48,7 +48,7 @@ def _fmt_asn_label(asn: Any, context: dict) -> str:
 
 
 def _fmt_metro_label(metro: Any, context: dict) -> str:
-    return context.get("dma_map", {}).get(str(metro)) or f"DMA {metro}"
+    return context.get("cbsa_map", {}).get(str(metro)) or f"CBSA {metro}"
 
 
 def _scale_baseline(val: Any, context: dict) -> float:

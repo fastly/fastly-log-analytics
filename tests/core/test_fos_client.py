@@ -13,7 +13,7 @@ import backend.core.fos_client as fos_mod
 import backend.core.metadata as metadata_db
 from backend.core.fos_client import (
     _delete_objects_robust,
-    _get_dma_map,
+    _get_cbsa_map,
     _get_fos_client,
     _safe_table_name,
     backfill_fastly_edge_writes,
@@ -242,32 +242,32 @@ def test_delete_objects_robust_batching_and_fallback():
     assert deleted_single == ["ok1", "ok2"]
 
 
-def test_get_dma_map_variants_and_cache(tmp_path, monkeypatch):
-    fos_mod._dma_map_cache = None
+def test_get_cbsa_map_variants_and_cache(tmp_path, monkeypatch):
+    fos_mod._cbsa_map_cache = None
 
     monkeypatch.setattr("os.path.exists", lambda _p: False)
-    assert _get_dma_map() == {}
-    assert _get_dma_map() == {}
+    assert _get_cbsa_map() == {}
+    assert _get_cbsa_map() == {}
 
-    fos_mod._dma_map_cache = None
+    fos_mod._cbsa_map_cache = None
     geojson = {
         "features": [
-            {"properties": {"dma_code": 501, "dma_name": "New York"}},
-            {"properties": {"dma_code": "803", "name": "Los Angeles"}},
-            {"properties": {"dma_code": 602, "dma1": "Chicago"}},
+            {"properties": {"cbsa_code": 35620, "cbsa_name": "New York"}},
+            {"properties": {"cbsa_code": "31080", "name": "Los Angeles"}},
+            {"properties": {"cbsa_code": 16980, "name": "Chicago"}},
             {"properties": {}},
         ]
     }
-    plain_file = tmp_path / "dma.json"
+    plain_file = tmp_path / "cbsa.json"
     plain_file.write_text(json.dumps(geojson))
     monkeypatch.setattr("os.path.exists", lambda _p: True)
     orig_open = open
     monkeypatch.setattr("builtins.open", lambda _p, *a, **kw: orig_open(plain_file, *a, **kw))
-    assert _get_dma_map() == {"501": "New York", "803": "Los Angeles", "602": "Chicago"}
+    assert _get_cbsa_map() == {"35620": "New York", "31080": "Los Angeles", "16980": "Chicago"}
 
-    fos_mod._dma_map_cache = None
+    fos_mod._cbsa_map_cache = None
     monkeypatch.setattr("builtins.open", MagicMock(side_effect=OSError("disk error")))
-    assert _get_dma_map() == {}
+    assert _get_cbsa_map() == {}
 
 
 def test_asn_helpers_enrich_lookup_and_format():

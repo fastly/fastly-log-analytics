@@ -75,7 +75,11 @@ class NetworkHeatmapRow(_NetworkAsnLabelBase):
 class NetworkMapCity(WireSafeModel):
     country: str | None = None
     city_idx: int
-    metro_code: int | None = None
+    metro_code: int | None = Field(
+        default=None,
+        title="CBSA Code",
+        description="Census Core Based Statistical Area code associated with the client location.",
+    )
     rtt_med_us: float | None = None
     avg_ploss: float | None = None
     error_pct: float | None = None

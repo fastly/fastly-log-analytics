@@ -324,7 +324,7 @@ def process_insight_rows(
     investigate_url_builder: Callable[[dict[str, Any] | None], str],
     swallow_row_errors: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run ``definition.row_processor`` across ``rows`` with ASN/DMA context and drill-down URLs."""
+    """Run ``definition.row_processor`` across ``rows`` with ASN/CBSA context and drill-down URLs."""
     row_processor = getattr(definition, "row_processor", None)
     row_list = list(rows)
     if not row_list:
@@ -337,7 +337,7 @@ def process_insight_rows(
         "actual_cols": actual_cols,
         "mask_ips": mask_ips,
         **build_insight_asn_context(
-            service_id, row_list, insight_id, include_dma="metro" in insight_id and "metro" in actual_cols
+            service_id, row_list, insight_id, include_cbsa="metro" in insight_id and "metro" in actual_cols
         ),
     }
     items: list[dict[str, Any]] = []

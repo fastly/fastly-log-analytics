@@ -48,8 +48,8 @@ def asn_metro_performance_processor(row: tuple, definition: InsightDefinition, c
 _reg(
     id="asn_metro_performance",
     category=InsightCategory.network,
-    title="ASN/Metro Performance Regressions",
-    description="Specific ISP/Metro combinations showing significantly higher network latency than baseline",
+    title="ASN/CBSA Performance Regressions",
+    description="Specific ISP/CBSA combinations showing significantly higher network latency than baseline",
     required_fields=["asn", "metro", "tcp_rtt", "country", "timestamp"],
     row_processor=asn_metro_performance_processor,
 )
@@ -242,8 +242,8 @@ def metro_delivery_degradation_processor(row: tuple, definition: InsightDefiniti
 _reg(
     id="metro_delivery_degradation",
     category=InsightCategory.network,
-    title="Metro Delivery-Rate Degradation",
-    description="US metro areas whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
+    title="CBSA Delivery-Rate Degradation",
+    description="US CBSAs whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
     required_fields=["metro", "delivery_rate", "timestamp"],
     row_processor=metro_delivery_degradation_processor,
 )

@@ -968,7 +968,7 @@ export const GENERATED_CARD_LABELS: Record<string, string> = {
   "city": "City",
   "region": "Region",
   "country": "Country",
-  "metro": "Metro Code",
+  "metro": "CBSA Code",
   "transport": "Transport Protocol",
   "c_speed": "Connection Speed Class",
   "c_type": "Connection Type",

@@ -208,7 +208,7 @@ def _is_row_limit_overflow(exc: Exception) -> bool:
 def _asn_context(service_id: str, rows: list[tuple[Any, ...]], insight_id: str) -> dict[str, Any]:
     if not rows or not any(marker in insight_id for marker in _ASN_INSIGHT_MARKERS):
         return {}
-    return build_insight_asn_context(service_id, rows, insight_id, include_dma="metro" in insight_id)
+    return build_insight_asn_context(service_id, rows, insight_id, include_cbsa="metro" in insight_id)
 
 
 def _rollup_spans(

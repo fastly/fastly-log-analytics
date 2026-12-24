@@ -394,9 +394,9 @@ def build_insight_asn_context(
     rows: Iterable[Any],
     insight_id: str,
     *,
-    include_dma: bool | None = None,
+    include_cbsa: bool | None = None,
 ) -> dict[str, Any]:
-    """Build ``{"asn_names": ..., "dma_map": ...}`` context for ASN/metro insights across ClickHouse."""
+    """Build ``{"asn_names": ..., "cbsa_map": ...}`` context for ASN/metro insights across ClickHouse."""
     if not any(marker in insight_id for marker in ("asn", "metro")):
         return {}
     row_list = list(rows)
@@ -408,9 +408,9 @@ def build_insight_asn_context(
     context: dict[str, Any] = {
         "asn_names": _db.get_asn_names(service_id, asn_vals),
     }
-    want_dma = ("metro" in insight_id) if include_dma is None else include_dma
-    if want_dma:
-        context["dma_map"] = _db._get_dma_map()
+    want_cbsa = ("metro" in insight_id) if include_cbsa is None else include_cbsa
+    if want_cbsa:
+        context["cbsa_map"] = _db._get_cbsa_map()
     return context
 
 

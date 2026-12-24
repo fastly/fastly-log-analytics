@@ -11461,7 +11461,10 @@ export interface components {
             country?: string | null;
             /** City Idx */
             city_idx: number;
-            /** Metro Code */
+            /**
+             * CBSA Code
+             * @description Census Core Based Statistical Area code associated with the client location.
+             */
             metro_code?: number | null;
             /** Rtt Med Us */
             rtt_med_us?: number | null;

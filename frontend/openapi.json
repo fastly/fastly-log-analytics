@@ -61202,7 +61202,8 @@
                 "type": "null"
               }
             ],
-            "title": "Metro Code"
+            "title": "CBSA Code",
+            "description": "Census Core Based Statistical Area code associated with the client location."
           },
           "rtt_med_us": {
             "anyOf": [

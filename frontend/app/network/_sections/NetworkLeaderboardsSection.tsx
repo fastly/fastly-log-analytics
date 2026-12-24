@@ -91,7 +91,7 @@ export const asnColumns = (meta?: NetworkRollupMeta): ColumnDef<AsnRow>[] => [
 
 export const metroColumns = (meta?: NetworkRollupMeta): ColumnDef<MetroRow>[] => [
   {
-    id: 'city', header: 'Metro / City', accessorFn: (m) => m.city, size: 260,
+    id: 'city', header: 'CBSA / City', accessorFn: (m) => m.city, size: 260,
     cell: ({ row }) => {
       const m = row.original
       return (

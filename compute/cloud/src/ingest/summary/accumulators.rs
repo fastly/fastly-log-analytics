@@ -1113,7 +1113,7 @@ impl Transport {
     }
 }
 
-/// A `series5` `city` cell: the /network map's requests, 5xx, loss, coordinates, DMA metro code
+/// A `series5` `city` cell: the /network map's requests, 5xx, loss, coordinates, CBSA code
 /// and RTT per bucket and `[COALESCE(geo_country, country), COALESCE(geo_city, city)]`.
 #[derive(Default)]
 pub(super) struct MapCell {

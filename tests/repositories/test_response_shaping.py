@@ -106,7 +106,7 @@ def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.Mon
     from backend.core import fos_client as db_mod
 
     monkeypatch.setattr(db_mod, "get_asn_names", lambda svc, asns: {15169: "Google LLC"})
-    monkeypatch.setattr(db_mod, "_get_dma_map", lambda: {"807": "San Francisco-Oakland-San Jose"})
+    monkeypatch.setattr(db_mod, "_get_cbsa_map", lambda: {"41860": "San Francisco-Oakland-Berkeley"})
 
     payload = rs.finish_security_proxies(
         "svc-1",
@@ -128,9 +128,9 @@ def test_finish_security_proxies_and_insight_asn_context(monkeypatch: pytest.Mon
     assert "asn" not in payload["active_clients"][0]
     assert payload["active_clients"][0]["ip"] != "203.0.113.42"
 
-    ctx = rs.build_insight_asn_context("svc-1", [(15169, "807")], "asn_metro_anomaly", include_dma=True)
+    ctx = rs.build_insight_asn_context("svc-1", [(15169, "41860")], "asn_metro_anomaly", include_cbsa=True)
     assert ctx["asn_names"] == {15169: "Google LLC"}
-    assert ctx["dma_map"] == {"807": "San Francisco-Oakland-San Jose"}
+    assert ctx["cbsa_map"] == {"41860": "San Francisco-Oakland-Berkeley"}
     assert rs.build_insight_asn_context("svc-1", [(1,)], "error_spikes") == {}
 
 

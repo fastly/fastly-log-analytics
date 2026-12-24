@@ -592,8 +592,8 @@
     {
       "id": "asn_metro_performance",
       "category": "network",
-      "title": "ASN/Metro Performance Regressions",
-      "description": "Specific ISP/Metro combinations showing significantly higher network latency than baseline",
+      "title": "ASN/CBSA Performance Regressions",
+      "description": "Specific ISP/CBSA combinations showing significantly higher network latency than baseline",
       "required_fields": [
         "asn",
         "metro",
@@ -673,8 +673,8 @@
     {
       "id": "metro_delivery_degradation",
       "category": "network",
-      "title": "Metro Delivery-Rate Degradation",
-      "description": "US metro areas whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
+      "title": "CBSA Delivery-Rate Degradation",
+      "description": "US CBSAs whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
       "required_fields": [
         "metro",
         "delivery_rate"

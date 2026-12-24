@@ -612,7 +612,7 @@ describe('getShieldingLabels & stateless help components', () => {
     ['WorstRegionHelp', WorstRegionHelp, [/country experiencing the lowest/i]],
     ['HeatmapHelp', HeatmapHelp, [/row is an ISP/i, /column is a time bucket/i]],
     ['AsnLeaderboardHelp', AsnLeaderboardHelp, [/P95 \/ P99 RTT/i]],
-    ['MetroLeaderboardHelp', MetroLeaderboardHelp, [/city or metro area/i]],
+    ['MetroLeaderboardHelp', MetroLeaderboardHelp, [/city or cbsa/i]],
     ['ShieldingHelp', ShieldingHelp, [/Excellent/i, /Moderate/i, /Investigate/i]],
   ] as const)('%s renders expected help copy', (_name, Comp, patterns) => {
     const { container } = render(<Comp />)

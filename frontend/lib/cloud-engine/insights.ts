@@ -1785,7 +1785,7 @@ export async function handleInsights(
           if (wTotal >= 20 && bTotal >= 50 && wMed > 0 && bMed > 0 && wMed <= bMed * 0.5) {
             const wMbps = Math.round((wMed * 8 / 1e6) * 10) / 10;
             const bMbps = Math.round((bMed * 8 / 1e6) * 10) / 10;
-            add(`DMA ${r.metro}`, wMbps, bMbps, "Mbps (median)",
+            add(`CBSA ${r.metro}`, wMbps, bMbps, "Mbps (median)",
               { window_requests: wTotal, window_mbps: wMbps, baseline_mbps: bMbps, filters: { metro: r.metro } },
               bMbps > 0 && wMbps <= bMbps * 0.25 ? "critical" : "warning");
           }
@@ -1797,7 +1797,7 @@ export async function handleInsights(
           const wMed = n(r, "w_med"), bMed = n(r, "b_med");
           const wTotal = n(r, "w_total"), bTotal = n(r, "b_total");
           if (wTotal >= 20 && bTotal >= 50 && bMed > 0 && wMed >= bMed * 1.5 && wMed - bMed >= 20) {
-            add(`${formatAsnDisplayLabel(r.asn as string | number)} in DMA ${r.metro}`, wMed, bMed, "ms RTT",
+            add(`${formatAsnDisplayLabel(r.asn as string | number)} in CBSA ${r.metro}`, wMed, bMed, "ms RTT",
               { regression_ratio: wMed / bMed, requests: wTotal, filters: { asn: r.asn, country: "US" } },
               wMed >= bMed + 100 ? "critical" : "warning");
           }

@@ -27,7 +27,7 @@ const nextConfig: NextConfig = {
       // ADR-023: Override Next.js default s-maxage=31536000 with `private, no-cache` on non-static HTML to prevent CDN auth-shell poisoning while keeping Router Cache.
       return [
         {
-          // /geo/* are static reference datasets (world.topo.json, dma.geojson,
+          // /geo/* are static reference datasets (world.topo.json, cbsa.geojson,
           // asn-names.tsv); 24h public caching avoids re-downloading map payloads
           // across route navigations without requiring content-hashed filenames.
           source: '/geo/:path*',
