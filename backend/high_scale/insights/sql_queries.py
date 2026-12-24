@@ -459,9 +459,9 @@ def _fingerprint_spread(column: str, *, with_ratio: bool) -> str:
 def _per_ip_outlier(column: str, window_floor: int, extra_having: str, order: str, aliases: tuple[str, str]) -> str:
     """Per-IP window maximum against that IP's own baseline p95 (request size, connection reuse)."""
     peak, mean = aliases
-    return f""" , agg AS (SELECT ip, maxIf({column}, is_w) AS {peak}, avgIf({column}, is_w) AS {mean}, countIf(is_w) AS w_total,
-            quantileTDigestIf(0.95)({column}, is_b) AS b_p95, countIf(is_b) AS b_total
-        FROM base WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= {window_floor})
+    return f""" , agg AS (SELECT ip, maxIf({column}, is_w) AS {peak}, avgIf({column}, is_w) AS {mean}, countIf(is_w)__W_SCALE__ AS w_total,
+            quantileTDigestIf(0.95)({column}, is_b) AS b_p95, countIf(is_b)__B_SCALE__ AS b_total
+        FROM base __CAND_FILTER__
         GROUP BY ip HAVING w_total >= {window_floor} AND b_total > 0{extra_having})
     SELECT w.ip, w.{peak}, w.{mean}, w.w_total, w.b_p95 FROM agg w
     WHERE w.w_total >= {window_floor} AND w.{peak} > w.b_p95 * 3{order} """
@@ -696,6 +696,9 @@ DETECTIONS: dict[str, Detection] = {
         ("ip", "req_header_bytes"),
         _per_ip_outlier("req_header_bytes", 3, "", " ORDER BY w.max_bytes DESC LIMIT 15", ("max_bytes", "avg_bytes")),
         row_filter="req_header_bytes > 0",
+        prewhere="custom_fields['req_header_bytes'] != '' AND client_ip != ''",
+        baseline_sampled=True,
+        window_sampled=True,
     ),
     "connection_abuse": Detection(
         ("ip", "conn_requests"),
@@ -707,6 +710,9 @@ DETECTIONS: dict[str, Detection] = {
             ("max_reqs", "avg_reqs"),
         ),
         row_filter="conn_requests > 0",
+        prewhere="custom_fields['conn_requests'] != '' AND client_ip != ''",
+        baseline_sampled=True,
+        window_sampled=True,
     ),
     "region_latency": Detection(
         ("server_region", "elapsed", "ottfb"),
@@ -892,13 +898,16 @@ DETECTIONS: dict[str, Detection] = {
     "network_asn_health": Detection(
         ("asn", "ploss", "rtt_var", "retrans"),
         f""" , health AS (SELECT asn, avgIf(ploss, is_w) AS w_ploss, avgIf(ploss, is_b) AS b_ploss, {_P95}(rtt_var, is_w) AS w_jitter, {_P95}(rtt_var, is_b) AS b_jitter,
-            avgIf(retrans, is_w) AS w_retrans, avgIf(retrans, is_b) AS b_retrans, countIf(is_w) AS w_total, countIf(is_b) AS b_total
-        FROM base WHERE asn IN (SELECT asn FROM base WHERE is_w GROUP BY asn HAVING count() >= 50) GROUP BY asn HAVING w_total >= 50 AND b_total >= 100)
+            avgIf(retrans, is_w) AS w_retrans, avgIf(retrans, is_b) AS b_retrans, countIf(is_w)__W_SCALE__ AS w_total, countIf(is_b)__B_SCALE__ AS b_total
+        FROM base __CAND_FILTER__ GROUP BY asn HAVING w_total >= 50 AND b_total >= 100)
     SELECT asn, w_ploss, b_ploss, w_jitter, b_jitter, w_retrans, b_retrans, w_total, b_total FROM health
     WHERE ((coalesce(w_ploss, 0) >= 0.02 AND coalesce(w_ploss, 0) >= coalesce(b_ploss, 0) * 2 + 0.005)
         OR (w_jitter >= b_jitter * 2 AND w_jitter - b_jitter >= 20000) OR (coalesce(w_retrans, 0) >= coalesce(b_retrans, 0) * 2 + 0.5))
     ORDER BY coalesce(w_ploss, 0) DESC, w_jitter DESC LIMIT 15 """,
         row_filter="asn IS NOT NULL",
+        prewhere="custom_fields['asn'] != ''",
+        baseline_sampled=True,
+        window_sampled=True,
     ),
     "city_surges": Detection(
         ("city", "region", "country"),
@@ -1016,7 +1025,7 @@ DETECTIONS: dict[str, Detection] = {
     SELECT ip AS label, w_reqs, w_distinct_urls, b_reqs, w_reqs * 1.0 / greatest(toFloat64(w_distinct_urls), 1.0) AS requests_per_url,
         w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio
     FROM win ORDER BY w_reqs DESC LIMIT 15 """,
-        row_filter="url LIKE '/%/%/%' AND url NOT LIKE '%.%' AND ((referer = '' AND (bitAnd(capture_v1, 32768) != 0 OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR referer = '-')",
+        row_filter="startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 AND ((referer = '' AND (bitAnd(capture_v1, 32768) != 0 OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR referer = '-')",
         prewhere="custom_fields['referer'] IN ('', '-')",
         baseline_sampled=True,
     ),
@@ -1083,7 +1092,7 @@ DETECTIONS: dict[str, Detection] = {
     site_totals AS (SELECT greatest((SELECT sum(toInt64OrZero(custom_fields['resp_bytes'])) FROM request_facts PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__)__W_SCALE__, 1) AS site_resp_total),
     tagged AS (SELECT ip, referer, resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
             toLowCardinality(if(is_bot_ua, extract(lower(ua), {_CRAWLER_TOKEN}), '')) AS raw_tok,
-            if(is_bot_ua, extract(lower(ua), 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
+            if(is_bot_ua AND positionCaseInsensitive(ua, 'http') > 0, extract(lower(ua), 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
             if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
                 lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok
         FROM pre),
@@ -1125,12 +1134,7 @@ DETECTIONS: dict[str, Detection] = {
     FROM combined c
     WHERE c.w_crawls >= 50 AND (c.w_referrals = 0 OR c.w_crawls * 1.0 / greatest(c.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(c.w_referrals, 1) >= 1048576.0)
     ORDER BY crawls_per_referral DESC, c.w_bytes DESC LIMIT 10 """,
-        row_filter=(
-            f"ua != '' AND {_CRAWLER_IN_WINDOW} "
-            "AND ((referer != '' AND referer != '-') "
-            f"OR multiSearchAnyCaseInsensitive(ua, {_CRAWLER_UA_NEEDLES}) "
-            "OR positionCaseInsensitive(ua, '-user') > 0 OR positionCaseInsensitive(ua, '-externalfetcher') > 0)"
-        ),
+        row_filter=f"ua != '' AND {_CRAWLER_IN_WINDOW}",
         prewhere=f"{COLUMNS['ua']} != '' AND (({COLUMNS['referer']} != '' AND {COLUMNS['referer']} != '-') OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, {_CRAWLER_UA_NEEDLES}) OR positionCaseInsensitive({COLUMNS['ua']}, '-user') > 0 OR positionCaseInsensitive({COLUMNS['ua']}, '-externalfetcher') > 0)",
         baseline_sampled=True,
         window_sampled=True,
@@ -1198,6 +1202,64 @@ def _base_sql(
         window_end=window_end,
     )
     lead_cte = ""
+    cand_filter_fallback = ""
+    cand_prewhere = ""
+    if window_start is not None and insight_id in ("request_size_anomaly", "connection_abuse"):
+        col_name = "req_header_bytes" if insight_id == "request_size_anomaly" else "conn_requests"
+        win_floor = 3 if insight_id == "request_size_anomaly" else 5
+        cnt_expr = f"sum({_INLINE_SAMPLE_WEIGHT})" if (weight_counts and not constant_sample_weight) else "count()"
+        win_ip_sql = (
+            f"SELECT client_ip FROM request_facts PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+            f"AND ({detection.prewhere}) WHERE {COLUMNS[col_name]} > 0 "
+            f"GROUP BY client_ip HAVING {cnt_expr}{w_scale} >= {win_floor}"
+        )
+        cand_prewhere = f" AND client_ip IN ({win_ip_sql})"
+    elif insight_id == "request_size_anomaly":
+        cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 3)"
+    elif insight_id == "connection_abuse":
+        cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 5)"
+    elif window_start is not None and insight_id == "network_asn_health":
+        cnt_expr = f"sum({_INLINE_SAMPLE_WEIGHT})" if (weight_counts and not constant_sample_weight) else "count()"
+        ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
+        rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
+        retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
+        win_asn_sql = (
+            "SELECT custom_fields['asn'] FROM request_facts "
+            f"PREWHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+            "AND custom_fields['asn'] != '' "
+            "WHERE toInt64OrNull(custom_fields['asn']) IS NOT NULL "
+            f"GROUP BY custom_fields['asn'] HAVING {cnt_expr}{w_scale} >= 50 "
+            f"AND (coalesce(avg({ploss_expr}), 0) >= 0.02 "
+            f"OR ifNull(quantileTDigest(0.95)({rtt_var_expr}), 0) >= 20000 "
+            f"OR coalesce(avg({retrans_expr}), 0) >= 0.5)"
+        )
+        cand_prewhere = f" AND custom_fields['asn'] IN ({win_asn_sql})"
+        projection = (
+            f"{COLUMNS['asn']} AS asn, {ploss_expr} AS ploss, {rtt_var_expr} AS rtt_var, {retrans_expr} AS retrans"
+        )
+    elif insight_id == "network_asn_health":
+        cand_filter_fallback = "WHERE asn IN (SELECT asn FROM base WHERE is_w GROUP BY asn HAVING count() >= 50)"
+    elif window_start is not None and insight_id == "orphaned_deep_crawl":
+        ref_col = COLUMNS["referer"]
+        od_ref_cond = (
+            f"(({ref_col} = '' AND (bitAnd(capture_v1, 32768) != 0 "
+            f"OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR {ref_col} = '-')"
+            if "mapContains(custom_fields, 'referer')" in detection.row_filter
+            else f"(({ref_col} = '' AND bitAnd(capture_v1, 32768) != 0) OR {ref_col} = '-')"
+        )
+        win_od_sql = (
+            f"SELECT client_ip FROM request_facts PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            "AND event_timestamp < {window_end:DateTime64(3)} "
+            f"AND ({detection.prewhere}) "
+            "WHERE startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 "
+            f"AND {od_ref_cond} GROUP BY client_ip HAVING count() >= 50 AND uniqExact(url) >= 10"
+        )
+        cand_prewhere = f" AND client_ip IN ({win_od_sql})"
+
     if insight_id == "new_probe_urls":
         projection = (
             f"url AS url, if(event_timestamp >= {{window_start:DateTime64(3)}}, {COLUMNS['status']}, "
@@ -1241,12 +1303,20 @@ def _base_sql(
                 "stale_browser_version",
                 "shield_path_degradation",
                 "orphaned_deep_crawl",
+                "low_and_slow",
+                "request_size_anomaly",
+                "connection_abuse",
+                "network_asn_health",
             )
         ):
+            extra_pre = ""
+            if insight_id == "low_and_slow" and row_sample_stride > 1:
+                extra_pre = f" AND client_ip != '' AND cityHash64({COLUMNS['ip']}) % {max(1, row_sample_stride)} = 0"
             where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
             from_clause = (
                 f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({detection.prewhere}){where_filter}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{extra_pre}"
+                f"{cand_prewhere} AND ({detection.prewhere}){where_filter}"
             )
         else:
             entity_sample = (
@@ -1265,6 +1335,7 @@ def _base_sql(
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
     body_sql = weight_clickhouse_counts(detection.sql) if weight_counts else detection.sql
+    body_sql = body_sql.replace("__CAND_FILTER__", cand_filter_fallback)
     if "__SHIELD_PREWHERE__" in body_sql:
         shield_prewhere = (
             f"{scope} AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"

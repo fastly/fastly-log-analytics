@@ -272,3 +272,86 @@ def test_ip_outlier_samples_24h_and_48h_windows() -> None:
     ip_out_q = next(q for q, _, _ in client.calls if "/* insight:batch_ip_outlier */" in q)
     assert "countIf(is_w AND req_header_bytes > 0) * 4 AS rs_w_total" in ip_out_q
     assert "countIf(is_w AND conn_requests > 0) * 4 AS ca_w_total" in ip_out_q
+
+
+def test_hour_coverage_cache_skips_unchanged_hours_and_never_caches_mismatches() -> None:
+    def _hours(start: datetime, end: datetime) -> list[int]:
+        hour = int(start.timestamp()) // 3600 * 3600
+        return list(range(hour, int(end.timestamp()) + 1, 3600))
+
+    anchor = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    cov_calls: list[tuple[str, dict[str, Any]]] = []
+    state: dict[str, Any] = {"mismatch_hour": None, "checksum_bump": 0}
+
+    def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            hours = _hours(params["baseline_start"], params["window_end"])
+            return [
+                {
+                    "earliest": anchor - timedelta(days=10),
+                    "window_total": 5000,
+                    "hours": hours,
+                    "hour_rows": [10] * len(hours),
+                    "hour_checksums": [
+                        str(
+                            h * 7
+                            + (state["checksum_bump"] if h == int((anchor - timedelta(hours=25)).timestamp()) else 0)
+                        )
+                        for h in hours
+                    ],
+                }
+            ]
+        if "/* insight:rollup_coverage */" in sql:
+            cov_calls.append((sql, params))
+            hours = _hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
+            rows = []
+            for h in hours:
+                cs = h * 7 + (state["checksum_bump"] if h == int((anchor - timedelta(hours=25)).timestamp()) else 0)
+                if state["mismatch_hour"] == h:
+                    cs += 999
+                for shape in ROLLUP_SHAPES:
+                    rows.append({"shape": shape, "hour": str(h), "covered_rows": "10", "batch_checksum": str(cs)})
+            return rows
+        return []
+
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+    client = _FakeRealClickHouseClient(_handler)
+    svc = _service(client, "svc-ch-hour-cov")
+
+    bumped_h = int((anchor - timedelta(hours=25)).timestamp())
+    state["mismatch_hour"] = bumped_h
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 1
+    assert "GROUP BY shape, hour, batch_id" in cov_calls[0][0]
+    assert "toDateTime(" not in cov_calls[0][0]
+
+    # Clearing full-range caches leaves all matched hours warm and re-queries only the mismatched hour.
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    state["mismatch_hour"] = None
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 2
+    assert cov_calls[1][1]["coverage_start"] == datetime.fromtimestamp(bumped_h, UTC)
+    assert cov_calls[1][1]["coverage_end"] == datetime.fromtimestamp(bumped_h + 3600, UTC)
+
+    # Now every hour is cached; clearing full-range caches skips ClickHouse completely.
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 2
+
+    # Service invalidation clears per-hour coverage cache too.
+    evaluator._invalidate_history("svc-ch-hour-cov")
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 3
+
+    # Changing one hour's raw checksum re-queries only that hour.
+    state["checksum_bump"] = 1
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 4
+    assert cov_calls[3][1]["coverage_start"] == datetime.fromtimestamp(bumped_h, UTC)
+    assert cov_calls[3][1]["coverage_end"] == datetime.fromtimestamp(bumped_h + 3600, UTC)

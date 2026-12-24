@@ -13,7 +13,7 @@ read raw, so results stay identical to the raw-only query.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 
 from backend.high_scale._common import pk_range_or_expr, visible_fact_clauses
@@ -317,6 +317,25 @@ def coverage_sql() -> str:
         f"FROM {ROLLUP_TABLE} WHERE {scope} "
         "AND bucket_start >= {coverage_start:DateTime64(3)} AND bucket_start < {coverage_end:DateTime64(3)} "
         "GROUP BY shape, hour"
+    )
+
+
+def coverage_sql_for_spans(hour_spans: Sequence[tuple[int, int]] | None = None) -> str:
+    """Like ``coverage_sql`` but hashes each ``batch_id`` once per hour and prunes to uncached spans."""
+    scope = " AND ".join(visible_fact_clauses("request"))
+    span_clause = (
+        f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}"
+        if hour_spans and len(hour_spans) > 1
+        else ""
+    )
+    return (
+        "/* insight:rollup_coverage */ SELECT shape, hour, "
+        "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
+        "FROM (SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, batch_id, "
+        "sum(row_count) AS batch_rows "
+        f"FROM {ROLLUP_TABLE} WHERE {scope} "
+        "AND bucket_start >= {coverage_start:DateTime64(3)} AND bucket_start < {coverage_end:DateTime64(3)}"
+        f"{span_clause} GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
     )
 
 

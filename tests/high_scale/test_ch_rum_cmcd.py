@@ -48,9 +48,11 @@ def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() ->
 
     base_section = sql.split("pre AS (")[0]
     assert "event_timestamp >= {window_start:DateTime64(3)}" in base_section
-    assert "(referer != '' AND referer != '-')" in base_section
-    assert "positionCaseInsensitive(ua, '-user') > 0" in base_section
-    assert "positionCaseInsensitive(ua, '-externalfetcher') > 0" in base_section
+    assert "(custom_fields['referer'] != '' AND custom_fields['referer'] != '-')" in base_section
+    assert "positionCaseInsensitive(custom_fields['ua'], '-user') > 0" in base_section
+    assert "positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0" in base_section
+    assert base_section.count("positionCaseInsensitive(custom_fields['ua'], '-user') > 0") == 1
+    assert "positionCaseInsensitive(ua, '-user') > 0" not in base_section
 
     cte_body = "pre AS (" + sql.split("pre AS (", 1)[1]
     pre_part, after_pre = cte_body.split("tagged AS (", 1)

@@ -942,3 +942,43 @@ def test_worker_skips_30d_ttl_boundary_hour_that_expires_during_run() -> None:
     saved = store.status(SERVICE, MIGRATION_ID)
     assert saved is not None
     assert saved.cursor_hour == safe_hour + timedelta(hours=2)
+
+
+def test_multi_tick_membership_change_audit_does_not_reset_audit_cursor() -> None:
+    retention_start = NOW - timedelta(days=1)
+    cutoff = NOW - timedelta(hours=2)
+    client = MigrationClickHouse({})
+    store = MemoryMigrationStore()
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=cutoff + timedelta(hours=1),
+        audit_hour=NOW - timedelta(hours=10),
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=None,
+        membership_version=None,
+    )
+    config = _config(retention_days=1, max_hours_per_run=2, immutable_delay_hours=2)
+
+    RollupMigrationWorker(client, store, [SERVICE], owner="pod-a", config=config, clock=lambda: NOW).run_once()
+    first = store.status(SERVICE, MIGRATION_ID)
+    assert first is not None
+    assert first.membership_version == store.desired_membership.version
+    assert first.audit_completed_at is None
+    assert first.audit_hour == retention_start + timedelta(hours=2)
+    assert client.range_reads == [(SERVICE, retention_start, retention_start + timedelta(hours=2))] * 2
+
+    next_tick = NOW + timedelta(minutes=1)
+    store.states[(SERVICE, MIGRATION_ID)] = replace(first, next_run_at=next_tick)
+    client.range_reads.clear()
+    RollupMigrationWorker(client, store, [SERVICE], owner="pod-a", config=config, clock=lambda: next_tick).run_once()
+    second = store.status(SERVICE, MIGRATION_ID)
+    assert second is not None
+    assert second.audit_hour == retention_start + timedelta(hours=4)
+    assert second.audit_completed_at is None
+    assert (
+        client.range_reads
+        == [(SERVICE, retention_start + timedelta(hours=2), retention_start + timedelta(hours=4))] * 2
+    )

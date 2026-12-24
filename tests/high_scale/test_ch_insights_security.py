@@ -101,7 +101,11 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
 
     base_section = sql_sampled.split("pre AS (")[0]
     assert "OR (referer != '' AND referer != '-')" not in base_section
-    assert "AND ((referer != '' AND referer != '-') OR multiSearchAnyCaseInsensitive(ua," in base_section
+    assert (
+        "AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+        "OR multiSearchAnyCaseInsensitive(custom_fields['ua']," in base_section
+    )
+    assert "(referer != '' AND referer != '-')" not in base_section
 
     sql_unsampled = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=0.0)
     assert "countIf(is_b) AS b_cnt" in sql_unsampled
