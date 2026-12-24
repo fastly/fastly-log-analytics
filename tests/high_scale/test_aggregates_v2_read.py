@@ -1,4 +1,4 @@
-"""Unit and chdb parity tests for ``HIGH_SCALE_AGG_V2_READ`` across all 19 ``request_aggregates`` read sites."""
+"""Unit and chdb parity tests for ``HIGH_SCALE_AGG_V2_READ`` across all 18 ``request_aggregates`` read sites."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from backend.high_scale import network as hs_network
 from backend.high_scale import security as hs_security
 from backend.high_scale.archive import ServingWatermark
 from backend.high_scale.ingest_controller import HighScaleService
-from backend.models.analytics import NetworkHealthRequest
+from backend.models.analytics import AggregatesRequest, NetworkHealthRequest
 
 _BARE_V1_RE = re.compile(r"\brequest_aggregates\b")
 _V2_RE = re.compile(r"\brequest_aggregates_v2\b")
@@ -321,6 +321,94 @@ def test_security_window_budget_memo_separates_v1_and_v2(monkeypatch: pytest.Mon
     assert len(client.calls) == 2
     assert "FROM request_aggregates " in client.calls[0][0]
     assert "FROM request_aggregates_v2 " in client.calls[1][0]
+
+
+@pytest.mark.no_postgres
+def test_agg_v2_memo_keys_separate_v1_and_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 12, 20, 1, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 20, 1, 30, tzinfo=UTC)
+
+    # 1. dashboard._filtered_aggregates seeds hs_sec_top_bots_inner, read by security._top_bots.
+    _clear_caches()
+
+    def _dash_bot_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS field_name" in sql and "('ua'," in sql:
+            return [{"field_name": "ua", "v": "Googlebot/2.1", "c": 42}]
+        if "AS c FROM request_facts" in sql:
+            return [{"c": 42}]
+        if "request_aggregates_v2" in sql:
+            return [{"ua": "bingbot/2.0", "cnt": 9}]
+        return []
+
+    dash_client = _RecordingRealClient(_dash_bot_handler)
+    dash_svc = _ch_service(dash_client)
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    hs_dashboard._filtered_aggregates(
+        dash_svc,
+        AggregatesRequest(fields=["ua", "country", "status"], include_time_series=False, include_map_data=False),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    calls_after_seed = len(dash_client.calls)
+    sec_scope = hs_security._scope(dash_svc, None, start.isoformat(), end.isoformat())
+    v1_bots = hs_security._top_bots(dash_svc, sec_scope, 10)
+    assert len(dash_client.calls) == calls_after_seed
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    v2_bots = hs_security._top_bots(dash_svc, sec_scope, 10)
+    v2_sqls = [sql for sql, _ in dash_client.calls[calls_after_seed:]]
+    assert any(_V2_RE.search(sql) for sql in v2_sqls)
+    assert not any(_BARE_V1_RE.search(sql) for sql in v2_sqls)
+    assert v2_bots != v1_bots
+
+    # 2. security.top_bots (hs_security_top_bots) caches separately per read table.
+    _clear_caches()
+    tb_client = _RecordingRealClient(
+        lambda sql, _p: (
+            [{"ua": "bingbot/2.0", "cnt": 9}]
+            if _V2_RE.search(sql)
+            else ([{"ua": "Googlebot/2.1", "cnt": 42}] if _BARE_V1_RE.search(sql) else [])
+        )
+    )
+    tb_svc = _ch_service(tb_client)
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    hs_security.top_bots(tb_svc, None, start.isoformat(), end.isoformat())
+    v1_tb_calls = len(tb_client.calls)
+    assert any(_BARE_V1_RE.search(sql) for sql, _ in tb_client.calls)
+    hs_security.top_bots(tb_svc, None, start.isoformat(), end.isoformat())
+    assert len(tb_client.calls) == v1_tb_calls
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    hs_security.top_bots(tb_svc, None, start.isoformat(), end.isoformat())
+    v2_tb_sqls = [sql for sql, _ in tb_client.calls[v1_tb_calls:]]
+    assert any(_V2_RE.search(sql) for sql in v2_tb_sqls)
+    assert not any(_BARE_V1_RE.search(sql) for sql in v2_tb_sqls)
+
+    # 3. network.network_health (hs_network_health) caches separately per read table.
+    _clear_caches()
+    net_client = _RecordingRealClient()
+    net_svc = _ch_service(net_client)
+    net_req = NetworkHealthRequest(
+        start_time=start.isoformat(), end_time=end.isoformat(), top_n=5, sections=["leaderboard"]
+    )
+
+    def _fresh_empty_fut() -> Future[list[int] | None]:
+        fut: Future[list[int] | None] = Future()
+        fut.set_result(None)
+        return fut
+
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    hs_network.network_health(net_svc, net_req, start.isoformat(), end.isoformat(), top_asn_fut=_fresh_empty_fut())
+    v1_net_calls = len(net_client.calls)
+    assert any(_BARE_V1_RE.search(sql) for sql, _ in net_client.calls)
+    hs_network.network_health(net_svc, net_req, start.isoformat(), end.isoformat(), top_asn_fut=_fresh_empty_fut())
+    assert len(net_client.calls) == v1_net_calls
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    hs_network.network_health(net_svc, net_req, start.isoformat(), end.isoformat(), top_asn_fut=_fresh_empty_fut())
+    v2_net_sqls = [sql for sql, _ in net_client.calls[v1_net_calls:]]
+    assert any(_V2_RE.search(sql) for sql in v2_net_sqls)
+    assert not any(_BARE_V1_RE.search(sql) for sql in v2_net_sqls)
 
 
 class _ChdbAggClient:

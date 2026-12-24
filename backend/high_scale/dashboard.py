@@ -1217,6 +1217,7 @@ def _filtered_aggregates(
                     "n": 10,
                     "w": sec_scope.where,
                     "p": sorted((k, str(v)) for k, v in sec_scope.params.items() if k not in ("start", "end")),
+                    "t": request_aggregates_read_table(),
                 },
             )
             ngwaf_counts: dict[str, int] = {}
@@ -1412,6 +1413,7 @@ def _dashboard_aggregates(
                     "its": req.include_time_series,
                     "icr": req.include_conn_requests,
                     "imd": req.include_map_data,
+                    "t": request_aggregates_read_table(),
                 },
             )
             cached = _dashboard_memo.get_with_telemetry(cache_key)

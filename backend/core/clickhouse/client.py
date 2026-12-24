@@ -47,6 +47,7 @@ from backend.core.clickhouse.constants import (
     Dataset,
     DurableBatch,
     agg_v2_dual_write_enabled,
+    agg_v2_read_enabled,
 )
 from backend.core.clickhouse.constants import (
     _SYSTEM_MATERIALIZED_CF_SPECS as _SYSTEM_MATERIALIZED_CF_SPECS,
@@ -122,6 +123,18 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "performance_dimensions": ("performance_minute_dimensions",),
     "rum": ("rum_vitals_facts",),
 }
+
+
+def _domain_tables(domain: str) -> tuple[str, ...]:
+    tables = _DOMAIN_TABLES.get(domain, ())
+    if (
+        domain == "request_aggregate"
+        and REQUEST_AGGREGATES_V2_TABLE not in tables
+        and (agg_v2_dual_write_enabled() or agg_v2_read_enabled())
+    ):
+        return (*tables, REQUEST_AGGREGATES_V2_TABLE)
+    return tables
+
 
 MATERIALIZED_CMCD_COLS: frozenset[str] = frozenset(
     {
@@ -305,7 +318,7 @@ class ClickHouseClient:
                     self._non_empty_stale_batches[key] = True
                     continue
                 valid_pairs.append((bid, normalized))
-        if valid_pairs and (tables := _DOMAIN_TABLES.get(domain)):
+        if valid_pairs and (tables := _domain_tables(domain)):
             try:
                 non_empty: set[str] = set()
                 for start in range(0, len(valid_pairs), self._STALE_BATCH_PROBE_CHUNK_SIZE):
