@@ -69,9 +69,9 @@ pub use driver::{
     BundleReport, DatasetReports, OpenCheck, PassCache, WorkerBundleReport, WorkerDatasetReports,
 };
 pub use keys::{
-    bundle_prefix, current_hours, day_bundle_key, day_dir, day_view, fingerprint, hour_bundle_key,
-    hour_view, hour_view_marked, open_bundle_key, open_view_marked, parse_name,
-    partial_fingerprint, BundleName, HourView, NameKind, Unit, BUNDLE_HEALTH_GRACE_S,
+    bundle_list_surrogate, bundle_prefix, current_hours, day_bundle_key, day_dir, day_view,
+    fingerprint, hour_bundle_key, hour_view, hour_view_marked, open_bundle_key, open_view_marked,
+    parse_name, partial_fingerprint, BundleName, HourView, NameKind, Unit, BUNDLE_HEALTH_GRACE_S,
     CLOSE_SLACK_S, CMCD_STATE_KEY, DAY_TOP_K, DAY_URL_K, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS,
     FINAL_LINEAR_MEMORY_STOP_BYTES, HEAL_INTERVAL_S, HOUR_TOP_K, LINEAR_MEMORY_STOP_BYTES,
     LOOKBACK_DAYS, MAX_SOURCES, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY,

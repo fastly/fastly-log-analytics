@@ -1426,8 +1426,10 @@ fn summary_files<R: Runtime>(
                     if let Some(key) = bundle_cache_key.as_deref() {
                         if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
                             if let Ok(body) = serde_json::to_vec(&bundles) {
-                                let surrogate =
-                                    format!("fla-bundle-{}-{}", service.service_id, kind.dataset);
+                                let surrogate = bundle::bundle_list_surrogate(
+                                    &service.service_id,
+                                    kind.dataset,
+                                );
                                 let _ = runtime.core_cache_put(
                                     key,
                                     &[surrogate.as_str()],

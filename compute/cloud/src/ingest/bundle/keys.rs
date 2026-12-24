@@ -30,6 +30,8 @@ pub(super) const STAGE_VCPU_RESERVE_MS: u64 = 200;
 pub(super) const OPEN_BATCH_SOURCES: usize = 8;
 /// Minimum new closed windows in an open hour before writing an `open_bundle=` Parquet snapshot.
 pub(super) const OPEN_BUNDLE_MIN: usize = 6;
+/// RUM window summaries are only a few KiB each, so refresh `open_bundle=` every 2 settled windows.
+pub(super) const RUM_OPEN_BUNDLE_MIN: usize = 2;
 /// Closed request hours at or above this many windows fold as a balanced tree of nodes, each over
 /// up to `SUB_CHUNK` windows or nodes, so hours never re-encode a multi-MiB partial every 1–2 files.
 pub(super) const SUB_BUNDLE_MIN: usize = 32;
@@ -114,6 +116,11 @@ pub fn partial_fingerprint<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 
 /// `{scope}processed/summary_bundle/{table}/`, holding hour and day bundles.
 pub fn bundle_prefix(scope: &str, table: &str) -> String {
     format!("{scope}processed/summary_bundle/{table}/")
+}
+
+/// Core Cache surrogate tag for a dataset's cached `summary_bundle` day listings.
+pub fn bundle_list_surrogate(service_id: &str, dataset: &str) -> String {
+    format!("fla-bundle-{service_id}-{dataset}")
 }
 
 /// FNV-1a 64 over each file name followed by `\n`, in the order given (callers sort).
@@ -360,29 +367,53 @@ pub fn open_view_marked(
     windows: &[Object],
     bundles: &[Object],
 ) -> Option<HourView> {
-    let mut names: Vec<&str> = windows
+    let mut marked: Vec<&Object> = windows
         .iter()
-        .map(|o| file_name(&o.key))
-        .filter(|n| n.starts_with(marker))
+        .filter(|o| file_name(&o.key).starts_with(marker))
         .collect();
-    names.sort_unstable();
-    let mut candidates: Vec<(usize, &Object)> = bundles
-        .iter()
-        .filter_map(|o| {
-            parse_name(&o.key)
-                .filter(|n| n.kind == NameKind::Open && n.unit == hour && n.count <= names.len())
-                .filter(|n| fingerprint(names[..n.count].iter().copied()) == n.fp)
-                .map(|n| (n.count, o))
-        })
-        .collect();
+    marked.sort_unstable_by(|a, b| file_name(&a.key).cmp(file_name(&b.key)));
+    let all_have_lm = marked.iter().all(|o| o.last_modified.is_some());
+    let mut candidates: Vec<(usize, &Object, std::collections::BTreeSet<&str>)> = Vec::new();
+    for bundle in bundles {
+        let Some(name) = parse_name(&bundle.key)
+            .filter(|n| n.kind == NameKind::Open && n.unit == hour && n.count <= marked.len())
+        else {
+            continue;
+        };
+        if fingerprint(marked[..name.count].iter().map(|o| file_name(&o.key))) == name.fp {
+            let rest = marked[name.count..]
+                .iter()
+                .map(|o| o.key.as_str())
+                .collect();
+            candidates.push((name.count, bundle, rest));
+            continue;
+        }
+        // Mirror `hour_view_marked` when a late window sorts inside the snapshot's prefix.
+        let Some(b_lm) = bundle.last_modified.as_deref().filter(|_| all_have_lm) else {
+            continue;
+        };
+        let (covered, late): (Vec<&Object>, Vec<&Object>) = marked
+            .iter()
+            .copied()
+            .partition(|w| w.last_modified.as_deref().is_some_and(|w_lm| w_lm <= b_lm));
+        if covered.len() >= name.count
+            && fingerprint(covered[..name.count].iter().map(|o| file_name(&o.key))) == name.fp
+        {
+            let rest = covered[name.count..]
+                .iter()
+                .chain(late.iter())
+                .map(|o| o.key.as_str())
+                .collect();
+            candidates.push((name.count, bundle, rest));
+        }
+    }
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| newest_first(a.1, b.1)));
-    let (count, bundle) = candidates.into_iter().next()?;
-    let rest = &names[count..];
+    let (_, bundle, rest) = candidates.into_iter().next()?;
     Some(HourView {
         bundle: Some(bundle.key.clone()),
         windows: windows
             .iter()
-            .filter(|o| rest.binary_search(&file_name(&o.key)).is_ok())
+            .filter(|o| rest.contains(o.key.as_str()))
             .map(|o| o.key.clone())
             .collect(),
     })

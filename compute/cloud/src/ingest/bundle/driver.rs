@@ -1,13 +1,14 @@
 use super::{
     keys::{
-        bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key, name_rows,
-        open_bundle_key, parse_name, parse_sub_name, partial_fp, sub_bundle_key, NameKind, SubName,
-        Unit, CLOSE_SLACK_S, CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS,
-        DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
-        FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
-        LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
-        OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_STATE_KEY, RUM_TABLE,
-        STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY, SUB_BUNDLE_MIN, SUB_CHUNK, TABLE,
+        bundle_list_surrogate, bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key,
+        name_rows, open_bundle_key, parse_name, parse_sub_name, partial_fp, sub_bundle_key,
+        NameKind, SubName, Unit, CLOSE_SLACK_S, CMCD_STATE_KEY, CMCD_TABLE, DAY_S,
+        DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
+        FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
+        HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS,
+        NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S,
+        REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, STAGE_CALL_RESERVE,
+        STAGE_VCPU_RESERVE_MS, STATE_KEY, SUB_BUNDLE_MIN, SUB_CHUNK, TABLE,
         TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
         WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
@@ -154,11 +155,15 @@ fn open_bundle_covered(state: &State, hour: i64, window_count: usize) -> usize {
         .map_or(0, |name| name.count)
 }
 
-fn next_open_settle_at(sorted_windows: &[&str], open_covered: usize) -> Option<i64> {
-    if sorted_windows.len().saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
+fn next_open_settle_at(
+    sorted_windows: &[&str],
+    open_covered: usize,
+    open_min: usize,
+) -> Option<i64> {
+    if sorted_windows.len().saturating_sub(open_covered) < open_min {
         return None;
     }
-    let end_idx = open_covered + OPEN_BUNDLE_MIN - 1;
+    let end_idx = open_covered + open_min - 1;
     let mut max_end = i64::MIN;
     for key in &sorted_windows[..=end_idx] {
         let (_, end) = crate::ingest::catalog::file_bounds(key)?;
@@ -378,6 +383,14 @@ fn should_switch_to_tree(
 }
 
 impl<R: Runtime> Ctx<'_, '_, R> {
+    fn open_bundle_min(&self) -> usize {
+        if self.bundles.ends_with(&format!("/{RUM_TABLE}/")) {
+            RUM_OPEN_BUNDLE_MIN
+        } else {
+            OPEN_BUNDLE_MIN
+        }
+    }
+
     fn has_prior_work(&self) -> bool {
         self.report.bytes_written > 0
             || self.report.sources > 0
@@ -1048,17 +1061,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .as_ref()
             .filter(|_| job.final_key.is_none())
             .map(|o| o.covered);
+        let open_min = self.open_bundle_min();
         // While whole batches are waiting, spend the turn on folds rather than a snapshot
         // per partial. Still refresh after three batches even if arrivals never slow down.
         let snapshot_due = |done: usize| {
             open_from.is_some_and(|published| {
                 let new = done.saturating_sub(published);
-                new >= OPEN_BUNDLE_MIN
-                    && (foldable.saturating_sub(done) < OPEN_BUNDLE_MIN || new >= 3 * MAX_SOURCES)
+                new >= open_min
+                    && (foldable.saturating_sub(done) < open_min || new >= 3 * MAX_SOURCES)
             })
         };
         if let Some(open_covered) = open_from {
-            if foldable.max(covered).saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
+            if foldable.max(covered).saturating_sub(open_covered) < open_min {
                 return Ok(Step::Done);
             }
             // The folds stop on their own when calls run out; the writes need only a few.
@@ -1921,7 +1935,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let open_covered_after = open_bundle_covered(state, hour, keys.len());
                 let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
                 sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
-                let next_settle_at = next_open_settle_at(&sorted, open_covered_after);
+                let next_settle_at =
+                    next_open_settle_at(&sorted, open_covered_after, self.open_bundle_min());
                 let entry = OpenCheck {
                     marker,
                     next_settle_at,
@@ -2971,6 +2986,13 @@ pub(super) fn run<R: Runtime, A: Fold>(
         .and_then(|r| serde_json::from_value(r.value).ok())
         .unwrap_or_default();
     let orig_digest = state_sha256(&state)?;
+    let orig_bundles = (!spec.catalog).then(|| {
+        (
+            state.open_bundles.clone(),
+            state.hours.clone(),
+            state.days.clone(),
+        )
+    });
     let now = ctx.now;
     // A bundle built last execution is published first, then the run goes on with the watermark
     // read after that commit. Publishing is idempotent, so a run that ends before saving the
@@ -3077,7 +3099,10 @@ pub(super) fn run<R: Runtime, A: Fold>(
         ctx.report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
         return Ok(ctx.report);
     }
-    let watermark = if let Some(prev) = prev_wm_after_cas {
+    let is_rum = spec.dataset == RUM_TABLE;
+    let watermark = if is_rum {
+        None
+    } else if let Some(prev) = prev_wm_after_cas {
         Some(prev)
     } else if watermark_cache.is_none() {
         let fresh = runtime.admin_get(WATERMARK_KEY)?;
@@ -3086,16 +3111,28 @@ pub(super) fn run<R: Runtime, A: Fold>(
     } else {
         watermark_cache.clone().flatten()
     };
+    let rum_watermark = if is_rum {
+        runtime.admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))?
+    } else {
+        None
+    };
+    let stream_watermark = if is_rum {
+        rum_watermark.as_ref()
+    } else {
+        watermark.as_ref()
+    };
     let mut local_open_checks = BTreeMap::new();
     let mut open_check_ctx = if !spec.catalog && matches!(spec.dataset, CMCD_TABLE | RUM_TABLE) {
         let checks = open_checks.unwrap_or(&mut local_open_checks);
         Some(OpenCheckCtx {
             dataset: spec.dataset,
             checks,
-            marker: (spec.dataset == CMCD_TABLE)
-                .then(|| request_marker(watermark.as_ref()))
-                .flatten(),
-            rum_watermark_loaded: spec.dataset == CMCD_TABLE,
+            marker: match spec.dataset {
+                CMCD_TABLE => request_marker(watermark.as_ref()),
+                RUM_TABLE => rum_marker(rum_watermark.as_ref()),
+                _ => None,
+            },
+            rum_watermark_loaded: true,
             pending_cache: Vec::new(),
         })
     } else {
@@ -3135,21 +3172,32 @@ pub(super) fn run<R: Runtime, A: Fold>(
         ctx.report.deleted +=
             crate::ingest::catalog::bundles::cleanup(store, watermark.as_ref(), reserve + 1)?;
     }
-    let swept_at = watermark
-        .as_ref()
+    let (stream_raw_prefix, stream_log_period, stream_retention) = if is_rum {
+        (
+            format!("{}raw/rum/", scope(store.service)),
+            store.service.rum.log_period,
+            i64::from(store.service.rum_retention_days),
+        )
+    } else {
+        (
+            raw_prefix(store.service),
+            store.service.log_period,
+            i64::from(store.service.log_retention_days),
+        )
+    };
+    let swept_at = stream_watermark
         .filter(|r| r.value["sweep"]["after"].as_str() == Some(""))
         .and_then(|r| r.value["sweep"]["at"].as_i64())
         .unwrap_or(0);
-    let listed_to = watermark
-        .as_ref()
+    let listed_to = stream_watermark
         .and_then(|r| r.value["key"].as_str())
-        .and_then(|key| raw_key_minute(key, &raw_prefix(store.service)))
+        .and_then(|key| raw_key_minute(key, &stream_raw_prefix))
         .map(|minute| (minute + 60).max(swept_at).min(now));
-    let closed = listed_to.map(|to| to - i64::from(store.service.log_period) - CLOSE_SLACK_S);
+    let closed = listed_to.map(|to| to - i64::from(stream_log_period) - CLOSE_SLACK_S);
     // Raw objects not yet listed only reach windows ending after this.
-    let settled = listed_to.map(|to| to - crate::ingest::settle_s(store.service.log_period) as i64);
+    let settled = listed_to.map(|to| to - crate::ingest::settle_s(stream_log_period) as i64);
     let today = now.div_euclid(DAY_S) * DAY_S;
-    let retention = i64::from(store.service.log_retention_days);
+    let retention = stream_retention;
     let lookback = if retention == 0 {
         LOOKBACK_DAYS
     } else {
@@ -3674,6 +3722,14 @@ pub(super) fn run<R: Runtime, A: Fold>(
             || report.deleted > 0)
     {
         state.led = now;
+    }
+    if let Some((orig_open, orig_hours, orig_days)) = orig_bundles {
+        if state.open_bundles != orig_open || state.hours != orig_hours || state.days != orig_days {
+            let _ = runtime.core_cache_purge(&bundle_list_surrogate(
+                &store.service.service_id,
+                spec.dataset,
+            ));
+        }
     }
     let mut state_persisted = true;
     let mut wrote_state = false;

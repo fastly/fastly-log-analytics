@@ -69,6 +69,7 @@ struct Fake {
     encodes: Cell<u64>,
     /// vCPU charged for backend calls, folds and encodes across every run (startup excluded).
     work: Cell<u64>,
+    purged_tags: RefCell<Vec<String>>,
 }
 
 impl Fake {
@@ -208,6 +209,13 @@ impl Runtime for Fake {
     }
     fn linear_memory_high_water_bytes(&self) -> Option<u64> {
         self.linear_memory_high_water_bytes.get()
+    }
+    fn core_cache_purge(
+        &self,
+        surrogate: &str,
+    ) -> Result<(), fastly_log_analytics::shell::CoreCacheError> {
+        self.purged_tags.borrow_mut().push(surrogate.to_owned());
+        Ok(())
     }
     fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
         self.charge(0)?;
@@ -385,6 +393,17 @@ fn watermark(fake: &Fake, at: i64) {
     fake.kv.borrow_mut().insert(
         ingest::WATERMARK_KEY.into(),
         (1, json!({ "key": raw_key(at) })),
+    );
+}
+
+fn rum_raw_key(at: i64) -> String {
+    raw_key(at).replacen("raw/request/", "raw/rum/", 1)
+}
+
+fn rum_watermark(fake: &Fake, at: i64) {
+    fake.kv.borrow_mut().insert(
+        ingest::watermark_key(ingest::rum::STREAM),
+        (1, json!({ "key": rum_raw_key(at) })),
     );
 }
 
@@ -1813,6 +1832,7 @@ fn rum_summaries_bundle_into_exact_hour_and_open_bundles_and_list_via_summary_vi
     let open = rum_hour(&fake, BASE + HOUR, 10);
     fake.now.set(BASE + HOUR + 30 * 60);
     watermark(&fake, fake.now.get());
+    rum_watermark(&fake, fake.now.get());
 
     let mut runs = 0;
     while runs < 30 {
@@ -1877,6 +1897,7 @@ fn rum_bundling_runs_in_bundle_datasets_and_waits_for_delete_data() {
     rum_hour(&fake, BASE, 6);
     fake.now.set(BASE + 2 * HOUR);
     watermark(&fake, fake.now.get());
+    rum_watermark(&fake, fake.now.get());
     svc.data_reset = Some(DataReset {
         job_id: "job1".into(),
         reset_at: (BASE + HOUR) as u64,
@@ -2246,6 +2267,7 @@ fn rollover_second_open_hour_flags_more_pending_when_first_writes() {
     // BASE is still inside CLOSE_SLACK_S (300s after BASE + HOUR ended), so both BASE and BASE + HOUR are open.
     fake.now.set(BASE + HOUR + 300);
     watermark(&fake, BASE + HOUR + 300);
+    rum_watermark(&fake, BASE + HOUR + 300);
     fake.kv.borrow_mut().insert(
         bundle::RUM_STATE_KEY.into(),
         (1, json!({ "next_hour": BASE })),
@@ -2262,6 +2284,58 @@ fn rollover_second_open_hour_flags_more_pending_when_first_writes() {
         first.more_pending,
         "deferring the second open hour on bytes_written must set more_pending: {first:?}"
     );
+}
+
+#[test]
+fn rum_bundle_uses_rum_watermark_period_min_and_purges_bundle_list_cache() {
+    let fake = Fake::default();
+    let mut svc = service();
+    svc.log_period = 60;
+    svc.rum.enabled = true;
+    svc.rum.log_period = 300;
+    rum_hour(&fake, BASE, 2);
+
+    // Request watermark far ahead alone must not close or open-bundle RUM hours.
+    fake.now.set(BASE + 2 * HOUR);
+    watermark(&fake, fake.now.get());
+    fake.new_execution();
+    let idle = bundle::rum_summary_bundle(&store(&fake, &svc), "ck", RESERVE).unwrap();
+    assert!(idle.errors.is_empty(), "{:?}", idle.errors);
+    assert!(fake.keys(RUM_BUNDLES).is_empty());
+    assert!(fake.purged_tags.borrow().is_empty());
+
+    // With RUM watermark 700s past hour end, service.log_period=60 would close the hour,
+    // but rum.log_period=300 keeps it open (300 + 600 = 900s > 700s) and writes open_bundle=c2.
+    fake.kv.borrow_mut().remove(ingest::WATERMARK_KEY);
+    fake.now.set(BASE + HOUR + 700);
+    rum_watermark(&fake, BASE + HOUR + 700);
+    fake.new_execution();
+    let opened = bundle::rum_summary_bundle(&store(&fake, &svc), "ck", RESERVE).unwrap();
+    assert!(opened.errors.is_empty(), "{:?}", opened.errors);
+    assert!(
+        fake.keys("hour_bundle=08-")
+            .iter()
+            .all(|k| !k.starts_with(RUM_BUNDLES)),
+        "RUM hour must stay open until rum.log_period + CLOSE_SLACK_S elapses"
+    );
+    let open_key = fake
+        .keys("open_bundle=08-")
+        .into_iter()
+        .find(|k| k.starts_with(RUM_BUNDLES))
+        .expect("RUM open_bundle must be written after 2 settled windows");
+    assert!(open_key.contains("open_bundle=08-"), "{open_key}");
+    assert_eq!(bundle::parse_name(&open_key).unwrap().count, 2);
+    assert_eq!(
+        fake.purged_tags.borrow().as_slice(),
+        &[bundle::bundle_list_surrogate(SID, "rum")]
+    );
+
+    // An idle follow-up pass writes nothing and issues zero purges.
+    fake.purged_tags.borrow_mut().clear();
+    fake.new_execution();
+    let noop = bundle::rum_summary_bundle(&store(&fake, &svc), "ck", RESERVE).unwrap();
+    assert!(noop.errors.is_empty(), "{:?}", noop.errors);
+    assert!(fake.purged_tags.borrow().is_empty());
 }
 
 #[test]

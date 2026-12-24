@@ -1203,6 +1203,50 @@ fn names_round_trip_and_fingerprints_follow_the_sorted_sources() {
     assert!(parse_name("x/summary=1-2-p1s0-n1.parquet").is_none());
 }
 
+#[test]
+fn open_view_marked_handles_late_window_via_last_modified_and_guards_missing_timestamps() {
+    use crate::ingest::storage::Object;
+    let obj = |key: &str, lm: Option<&str>| Object {
+        key: key.to_owned(),
+        size: 100,
+        last_modified: lm.map(str::to_owned),
+    };
+    let base = "processed/rum/summary/year=2027/month=01/day=15/hour=08/";
+    let w1 = format!("{base}summary=1800000000-1800000060-p1s0-n1.parquet");
+    let w2 = format!("{base}summary=1800000120-1800000180-p1s0-n1.parquet");
+    let w3 = format!("{base}summary=1800000180-1800000240-p1s0-n1.parquet");
+    // Late window sorting between w1 and w2, written after the open bundle.
+    let late = format!("{base}summary=1800000060-1800000120-p2s0-n1.parquet");
+    let open_key = open_bundle_key(
+        "processed/summary_bundle/rum/",
+        1_800_000_000,
+        1_800_000_180_000,
+        &[w1.clone(), w2.clone()],
+    );
+    let bundle = obj(&open_key, Some("2027-01-15T08:10:00Z"));
+    let windows = vec![
+        obj(&w1, Some("2027-01-15T08:01:00Z")),
+        obj(&late, Some("2027-01-15T08:11:00Z")),
+        obj(&w2, Some("2027-01-15T08:03:00Z")),
+        obj(&w3, Some("2027-01-15T08:04:00Z")),
+    ];
+
+    let view = open_view_marked("summary=", 8, &windows, std::slice::from_ref(&bundle))
+        .expect("late window falls back to LastModified partitioning");
+    assert_eq!(view.bundle.as_deref(), Some(open_key.as_str()));
+    assert_eq!(view.windows, vec![late.clone(), w3.clone()]);
+
+    // Missing LastModified on any window disables the fallback so nothing is miscounted.
+    let mut missing_lm = windows.clone();
+    missing_lm[2].last_modified = None;
+    assert!(open_view_marked("summary=", 8, &missing_lm, std::slice::from_ref(&bundle)).is_none());
+
+    // A late window sharing the bundle's timestamp breaks the covered prefix fingerprint safely.
+    let mut same_ts = windows;
+    same_ts[1].last_modified = Some("2027-01-15T08:10:00Z".into());
+    assert!(open_view_marked("summary=", 8, &same_ts, &[bundle]).is_none());
+}
+
 use std::alloc::{GlobalAlloc, Layout, System};
 
 thread_local! {
