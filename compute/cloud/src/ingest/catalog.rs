@@ -3666,22 +3666,21 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let store_for = |rt: &ReserveRt| Store {
-            runtime: rt,
+        let rt_low = ReserveRt {
+            remaining: Cell::new(5),
+            calls: Cell::new(0),
+            body: body.clone(),
+        };
+        let store_low = Store {
+            runtime: &rt_low,
             service: &service,
             access_key: "ak".into(),
             secret_key: "sk".into(),
             started: Instant::now(),
             vcpu_start: 0,
         };
-
-        let rt_low = ReserveRt {
-            remaining: Cell::new(5),
-            calls: Cell::new(0),
-            body: body.clone(),
-        };
         assert_eq!(
-            read_reserving::<Day, _>(&store_for(&rt_low), "processed/_catalog/day.json", 4)
+            read_reserving::<Day, _>(&store_low, "processed/_catalog/day.json", 4)
                 .err()
                 .as_deref(),
             Some("get_http_503")
@@ -3694,7 +3693,15 @@ mod tests {
             calls: Cell::new(0),
             body,
         };
-        let day = read_reserving::<Day, _>(&store_for(&rt_ok), "processed/_catalog/day.json", 4)
+        let store_ok = Store {
+            runtime: &rt_ok,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let day = read_reserving::<Day, _>(&store_ok, "processed/_catalog/day.json", 4)
             .expect("retry should succeed when reserve + 2 calls remain");
         assert_eq!(day.version, VERSION);
         assert_eq!(rt_ok.calls.get(), 2);
