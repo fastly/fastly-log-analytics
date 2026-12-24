@@ -6,6 +6,12 @@ import { beginCloudLoading } from "../loading-progress";
 import { resetCloudMetadataCache } from "../metadata-cache";
 import { resetRangeLoaderCache } from "../range-loader";
 import { clearSecurityRollupCache } from "../security-rollup";
+import {
+  canObserveCloudWorker,
+  captureCloudQueryContext,
+  publishCloudWorkerTelemetry,
+  type CloudQueryContext,
+} from "../readiness";
 import { clearCloudSessionKeys } from "../sessions";
 import { resetOpsLogsClient } from "../telemetry/client";
 import { clearOpsCaches } from "../telemetry/sources";
@@ -82,6 +88,8 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
       resolve: (val: unknown) => void;
       reject?: (err: Error) => void;
       onProgress?: (progress: RunProgress) => void;
+      serviceId?: string | null;
+      origin?: CloudQueryContext;
     }
   >();
 
@@ -104,6 +112,10 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
     if (msg.type === "apiCall") {
       const state = useDebugStore.getState();
       if (state.apiCallsEnabled) state.addApiCall(msg.call);
+      return;
+    }
+    if (msg.type === "rollupTelemetry") {
+      publishCloudWorkerTelemetry(msg.telemetry, cb.serviceId ?? null, cb.origin);
       return;
     }
     if (msg.type === "sqlArrowResult") {
@@ -238,8 +250,13 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
       return Promise.reject(abortError("Aborted"));
     }
     const id = this.allocateId();
+    const observe = canObserveCloudWorker();
+    const origin = observe ? captureCloudQueryContext() : undefined;
     return new Promise((resolve, reject) => {
-      this.callbacks.set(id, { resolve });
+      this.callbacks.set(id, {
+        resolve,
+        ...(observe ? { serviceId: serviceId ?? null, origin } : {}),
+      });
       this.registerJob(id, worker, signal, reject, () => {
         this.callbacks.delete(id);
       });
@@ -250,6 +267,7 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
         params,
         serviceId,
         cacheScope: dashboardCacheScope(),
+        ...(observe ? { reportTelemetry: true } : {}),
         ...(options?.rawManifest ? { rawManifest: options.rawManifest } : {}),
         ...(options?.rollupManifest ? { rollupManifest: options.rollupManifest } : {}),
       };

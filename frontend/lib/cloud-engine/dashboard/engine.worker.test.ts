@@ -171,4 +171,76 @@ describe("engine.worker cache scope", () => {
     expect(clearSecurityRollupCache).toHaveBeenCalledTimes(1);
     expect(clearMemoryCache).toHaveBeenCalled();
   });
+
+  it("emits aggregated rollupTelemetry before rollupResult only when reportTelemetry is set", async () => {
+    await import("./engine.worker");
+    answerFromRollup.mockImplementationOnce(async (_path, _params, src) => {
+      const record = (src as { onRollupTelemetry?: (t: unknown) => void }).onRollupTelemetry;
+      expect(typeof record).toBe("function");
+      record?.({
+        planMs: 1.2,
+        cacheLookupMs: 0.4,
+        fetchWaitMs: 12.3,
+        decodeMs: 4.5,
+        mergeMs: 0.6,
+        replanCount: 1,
+        rejectedCount: 2,
+        rejectedReason: "source_coverage",
+      });
+      return { ok: true };
+    });
+    host.onmessage!({
+      data: {
+        id: 10,
+        type: "rollup",
+        path: "/api/assets/aggregates",
+        params: {},
+        serviceId: "svc-1",
+        cacheScope: "scope-1",
+        reportTelemetry: true,
+      },
+    });
+    await vi.waitFor(() => expect(host.postMessage).toHaveBeenCalledTimes(2));
+    expect(host.postMessage.mock.calls[0][0]).toEqual({
+      id: 10,
+      type: "rollupTelemetry",
+      telemetry: {
+        planMs: 1.2,
+        cacheLookupMs: 0.4,
+        fetchWaitMs: 12.3,
+        decodeMs: 4.5,
+        mergeMs: 0.6,
+        replanCount: 1,
+        rejectedCount: 2,
+        rejectedReason: "source_coverage",
+      },
+    });
+    expect(host.postMessage.mock.calls[1][0]).toEqual({
+      id: 10,
+      type: "rollupResult",
+      result: { ok: true },
+    });
+
+    host.postMessage.mockClear();
+    answerFromRollup.mockImplementationOnce(async (_path, _params, src) => {
+      expect((src as { onRollupTelemetry?: unknown }).onRollupTelemetry).toBeUndefined();
+      return { ok: true };
+    });
+    host.onmessage!({
+      data: {
+        id: 11,
+        type: "rollup",
+        path: "/api/assets/aggregates",
+        params: {},
+        serviceId: "svc-1",
+        cacheScope: "scope-1",
+      },
+    });
+    await vi.waitFor(() => expect(host.postMessage).toHaveBeenCalledTimes(1));
+    expect(host.postMessage.mock.calls[0][0]).toEqual({
+      id: 11,
+      type: "rollupResult",
+      result: { ok: true },
+    });
+  });
 });

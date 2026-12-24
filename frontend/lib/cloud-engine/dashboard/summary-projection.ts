@@ -358,11 +358,19 @@ async function readSummaryPart(
   utf8: boolean,
   spec: SummarySpec | undefined,
   parsedMetadata?: FileMetaData,
+  binaryColumns?: ReadonlySet<string>,
 ): Promise<DecodedColumns> {
-  if (!spec) return readColumns(part, wanted, utf8, parsedMetadata ? { metadata: parsedMetadata } : undefined);
+  const binaryOpt = binaryColumns ? { binaryColumns } : undefined;
+  if (!spec) {
+    const options =
+      parsedMetadata || binaryOpt
+        ? { ...(parsedMetadata ? { metadata: parsedMetadata } : {}), ...binaryOpt }
+        : undefined;
+    return readColumns(part, wanted, utf8, options);
+  }
   const metadata = parsedMetadata ?? parquetMetadata(part);
   const layout = summaryLayout(metadata);
-  if (!layout) return readColumns(part, wanted, utf8, { metadata });
+  if (!layout) return readColumns(part, wanted, utf8, { metadata, ...binaryOpt });
   const wantedGroups = new Set([...spec.groups].filter((group) => group !== "dim_totals"));
   const keep: number[] = [];
   for (let i = 0; i < metadata.row_groups.length; i++) {
@@ -371,7 +379,7 @@ async function readSummaryPart(
   if (!keep.length && metadata.row_groups.length > 0) keep.push(0);
   if (!keep.length) return { rows: 0, columns: new Map() };
 
-  // Group adjacent row groups in strictly ascending order so text and binary reads align row-for-row.
+  // Group adjacent row groups in strictly ascending order so requested columns align row-for-row.
   const runs: { cols: string[]; rowGroups: number[]; rows: number }[] = [];
   let prevKey: string | null = null;
   for (const index of keep) {
@@ -393,12 +401,12 @@ async function readSummaryPart(
   if (runs.length === 1) {
     const onlyRun = runs[0];
     if (!onlyRun.cols.length) return { rows: onlyRun.rows, columns: new Map() };
-    return readColumns(part, onlyRun.cols, utf8, { metadata, rowGroups: onlyRun.rowGroups });
+    return readColumns(part, onlyRun.cols, utf8, { metadata, rowGroups: onlyRun.rowGroups, ...binaryOpt });
   }
   const segments = await Promise.all(
     runs.map((run) =>
       run.cols.length
-        ? readColumns(part, run.cols, utf8, { metadata, rowGroups: run.rowGroups })
+        ? readColumns(part, run.cols, utf8, { metadata, rowGroups: run.rowGroups, ...binaryOpt })
         : Promise.resolve<DecodedColumns>({ rows: run.rows, columns: new Map() }),
     ),
   );
@@ -409,7 +417,8 @@ async function readSummaryPart(
  * `wanted` columns across `parts`, rows in part order. A column one part
  * lacks reads as undefined for that part's rows. When `spec` is supplied and a
  * part carries `flp_summary_layout`, only the row groups and per-group columns
- * needed by `spec` are decoded.
+ * needed by `spec` are decoded. With `binaryColumns`, plain BYTE_ARRAY columns
+ * in that set remain raw bytes in the same single Parquet read.
  */
 export async function readSummaryColumns(
   parts: readonly ArrayBuffer[],
@@ -417,8 +426,11 @@ export async function readSummaryColumns(
   utf8 = true,
   spec?: SummarySpec,
   metadatas?: readonly FileMetaData[],
+  binaryColumns?: ReadonlySet<string>,
 ): Promise<DecodedColumns> {
   if (!wanted.length || !parts.length) return { rows: 0, columns: new Map() };
-  const decoded = await Promise.all(parts.map((part, i) => readSummaryPart(part, wanted, utf8, spec, metadatas?.[i])));
+  const decoded = await Promise.all(
+    parts.map((part, i) => readSummaryPart(part, wanted, utf8, spec, metadatas?.[i], binaryColumns)),
+  );
   return mergeDecodedParts(decoded, wanted);
 }

@@ -800,12 +800,9 @@ export async function decodeRollup(
     ...Object.values(VALUE_COLUMNS),
   ])]);
   const binaryWanted = read([...Object.values(HIST_COLUMNS), ...Object.values(SKETCH_COLUMNS), "ip_sketch"]);
-  const [{ rows, columns }, binary] = await Promise.all([
-    readSummaryColumns(parts, textWanted, true, spec, metas),
-    binaryWanted.length
-      ? readSummaryColumns(parts, binaryWanted, false, spec, metas)
-      : Promise.resolve({ rows: 0, columns: new Map<string, ArrayLike<unknown>>() }),
-  ]);
+  const binarySet = binaryWanted.length ? new Set(binaryWanted) : undefined;
+  const wanted = binaryWanted.length ? [...textWanted, ...binaryWanted] : textWanted;
+  const { rows, columns } = await readSummaryColumns(parts, wanted, true, spec, metas, binarySet);
   // A column the spec left out reads as NaN; one the file lacks (an older summary) as 0.
   const skipped = (name: string) => spec !== undefined && !spec.columns.has(name);
   const colNum = (name: string, i: number) => {
@@ -907,15 +904,15 @@ export async function decodeRollup(
   }
   const presentHists: [keyof RollupHists, ArrayLike<unknown>][] = [];
   for (const key of HIST_KEYS) {
-    const values = binary.columns.get(HIST_COLUMNS[key]);
+    const values = columns.get(HIST_COLUMNS[key]);
     if (values) presentHists.push([key, values]);
   }
   const presentSketches: [keyof RollupSketches, ArrayLike<unknown>][] = [];
   for (const key of SKETCH_KEYS) {
-    const values = binary.columns.get(SKETCH_COLUMNS[key]);
+    const values = columns.get(SKETCH_COLUMNS[key]);
     if (values) presentSketches.push([key, values]);
   }
-  const ipSketchCol = binary.columns.get("ip_sketch");
+  const ipSketchCol = columns.get("ip_sketch");
   const rollup: Rollup = {
     dims: new Map(),
     series: new Map(),
@@ -1652,7 +1649,55 @@ export type RollupResult = {
   missingRanges?: Map<string, { startMs: number; endMs: number }>;
 };
 
-type RollupSource = Pick<FileSource, "fetchJson"> & SummaryProjectionSource;
+export type RollupRejectedReason = "asset_recipe" | "source_coverage" | "missing_parts";
+
+export type RollupTelemetry = {
+  planMs: number;
+  cacheLookupMs: number;
+  fetchWaitMs: number;
+  decodeMs: number;
+  mergeMs: number;
+  replanCount: number;
+  rejectedCount: number;
+  rejectedReason: RollupRejectedReason | null;
+};
+
+type RollupTelemetryCollector = {
+  planMs: number;
+  mergeMs: number;
+  decodeMs: number;
+  cacheIntervals: TimeInterval[];
+  fetchIntervals: TimeInterval[];
+  replanCount: number;
+  rejectedCount: number;
+  rejectedReason: RollupRejectedReason | null;
+};
+
+const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+const roundTelemetryMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
+const sumIntervalsMs = (intervals: readonly TimeInterval[]) => {
+  if (!intervals.length) return 0;
+  let total = 0;
+  for (const iv of mergeTimeIntervals(intervals)) total += iv.endMs - iv.startMs;
+  return total;
+};
+const recordInterval = (list: TimeInterval[], startMs: number, endMs: number) => {
+  if (endMs > startMs) list.push({ startMs, endMs });
+};
+const snapshotTelemetry = (collector: RollupTelemetryCollector): RollupTelemetry => ({
+  planMs: roundTelemetryMs(collector.planMs),
+  cacheLookupMs: roundTelemetryMs(sumIntervalsMs(collector.cacheIntervals)),
+  fetchWaitMs: roundTelemetryMs(sumIntervalsMs(collector.fetchIntervals)),
+  decodeMs: roundTelemetryMs(collector.decodeMs),
+  mergeMs: roundTelemetryMs(collector.mergeMs),
+  replanCount: collector.replanCount,
+  rejectedCount: collector.rejectedCount,
+  rejectedReason: collector.rejectedReason,
+});
+
+type RollupSource = Pick<FileSource, "fetchJson"> & SummaryProjectionSource & {
+  onRollupTelemetry?: (telemetry: RollupTelemetry) => void;
+};
 
 /**
  * Rolls up the raw rows no summary answers (see `planRollup`), so a range
@@ -1683,7 +1728,10 @@ let rollupEpoch = 0;
 export function rollupCacheEpoch(): number {
   return rollupEpoch;
 }
-type SharedRollup = SharedWork<RollupResult | null> & { rejected?: string[] };
+type SharedRollup = SharedWork<RollupResult | null> & {
+  rejected?: string[];
+  rejectedReason?: RollupRejectedReason | null;
+};
 const decoded = new Map<string, SharedWork<Rollup | null>>();
 const mergedResults = new Map<string, RollupResult>();
 const inflight = new Map<string, SharedRollup>();
@@ -2231,6 +2279,7 @@ export function decodeCached(
   spec: SummarySpec | undefined,
   callerSignal: AbortSignal | undefined,
   callRollupEpoch: number,
+  telemetry?: RollupTelemetryCollector,
 ): Promise<Rollup | null> {
   file = { ...file };
   callerSignal?.throwIfAborted();
@@ -2244,7 +2293,11 @@ export function decodeCached(
   if (hit && !hit.controller.signal.aborted) {
     decoded.delete(key);
     decoded.set(key, hit);
-    return hit.settled ? hit.promise : joinSharedWork(hit, callerSignal);
+    if (hit.settled) return hit.promise;
+    const joined = joinSharedWork(hit, callerSignal);
+    if (!telemetry) return joined;
+    const waitStart = perfNow();
+    return joined.finally(() => recordInterval(telemetry.fetchIntervals, waitStart, perfNow()));
   }
   const controller = new AbortController();
   const signal = controller.signal;
@@ -2254,6 +2307,7 @@ export function decodeCached(
 
   const load = async (): Promise<Rollup | null> => {
     if (derivedId && source.readDerivedFile) {
+      const cacheStart = telemetry ? perfNow() : 0;
       const stored = await source.readDerivedFile(file.key, derivedId).catch(() => null);
       signal?.throwIfAborted();
       if (callRollupEpoch !== rollupEpoch) {
@@ -2267,24 +2321,31 @@ export function decodeCached(
         }
         if (rawBytes) {
           const cached = deserializeDecodedRollup(rawBytes, spec);
+          if (telemetry) recordInterval(telemetry.cacheIntervals, cacheStart, perfNow());
           if (cached) {
             decodedReadStats.set(key, { byteLength: file.size || rawBytes.byteLength, cached: true, downloadedBytes: 0, cdn: null });
             return cached;
           }
         }
       }
+      if (telemetry) recordInterval(telemetry.cacheIntervals, cacheStart, perfNow());
     }
     let rollup: Rollup | null;
     if (spec) {
+      const fetchStart = telemetry ? perfNow() : 0;
       const { parts, cached, downloadedBytes, cdn } = await readSummaryProjection(source, file, spec, signal);
+      if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
       signal?.throwIfAborted();
       if (callRollupEpoch !== rollupEpoch) {
         throw abortError();
       }
       const byteLength = parts.reduce((sum, part) => sum + part.byteLength, 0);
       decodedReadStats.set(key, { byteLength, cached, downloadedBytes, cdn });
+      const decodeStart = telemetry ? perfNow() : 0;
       rollup = await decodeRollup(parts, step, spec);
+      if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
     } else {
+      const fetchStart = telemetry ? perfNow() : 0;
       const { bytes, cached, cdn } = await fetchLanes.run(
         "summary",
         () => source.fetchFile(file.key, signal, {
@@ -2292,6 +2353,7 @@ export function decodeCached(
         }),
         signal,
       );
+      if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
       signal?.throwIfAborted();
       if (callRollupEpoch !== rollupEpoch) {
         throw abortError();
@@ -2302,7 +2364,9 @@ export function decodeCached(
         downloadedBytes: cached ? 0 : bytes.byteLength,
         cdn,
       });
+      const decodeStart = telemetry ? perfNow() : 0;
       rollup = await decodeRollup(bytes, step);
+      if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
     }
     if (callRollupEpoch !== rollupEpoch || signal?.aborted) {
       throw (
@@ -2568,6 +2632,8 @@ export function queryRollup(
     manifest?: PrefetchedRollupManifest;
     acceptPart?: (part: Rollup) => boolean;
     acceptPartId?: string;
+    /** Optional classifier invoked when `acceptPart` returns false. */
+    describeRejection?: (part: Rollup) => RollupRejectedReason | null;
     /** Receives summary keys that caused a summary-first query to return null. */
     onSummaryRejected?: (keys: readonly string[]) => void;
   },
@@ -2590,6 +2656,7 @@ export function queryRollup(
     ],
   ]);
   let shared = inflight.get(key);
+  let joinedExisting = false;
   if (!shared || shared.settled || shared.controller.signal.aborted) {
     const controller = new AbortController();
     const callRollupEpoch = rollupEpoch;
@@ -2602,6 +2669,7 @@ export function queryRollup(
     };
     const rejected: string[] = [];
     created.rejected = rejected;
+    created.rejectedReason = null;
     created.promise = runRollup(
       source,
       range.fromMs,
@@ -2614,6 +2682,8 @@ export function queryRollup(
       range.acceptPart,
       range.acceptPartId,
       (keys) => rejected.push(...keys),
+      range.describeRejection,
+      (reason) => { created.rejectedReason ??= reason; },
     ).finally(() => {
       created.settled = true;
       activeRollupControllers.delete(controller);
@@ -2621,13 +2691,28 @@ export function queryRollup(
     });
     inflight.set(key, created);
     shared = created;
+  } else {
+    joinedExisting = true;
   }
+  const waitStart = joinedExisting && source.onRollupTelemetry ? perfNow() : 0;
   const resultPromise = joinSharedWork(shared, signal, { abortedSignal: "leave", settleWithoutSignal: true });
-  if (!onSummaryRejected) return resultPromise;
   const sharedRef = shared;
+  if (!onSummaryRejected && !(joinedExisting && source.onRollupTelemetry)) return resultPromise;
   return resultPromise.then((result) => {
     if (result === null && sharedRef.rejected?.length) {
-      onSummaryRejected(sharedRef.rejected);
+      onSummaryRejected?.(sharedRef.rejected);
+    }
+    if (joinedExisting && source.onRollupTelemetry && !signal?.aborted) {
+      source.onRollupTelemetry({
+        planMs: 0,
+        cacheLookupMs: 0,
+        fetchWaitMs: roundTelemetryMs(perfNow() - waitStart),
+        decodeMs: 0,
+        mergeMs: 0,
+        replanCount: 0,
+        rejectedCount: result === null ? sharedRef.rejected?.length ?? 0 : 0,
+        rejectedReason: result === null ? sharedRef.rejectedReason ?? null : null,
+      });
     }
     return result;
   });
@@ -2645,6 +2730,8 @@ async function runRollup(
   acceptPart?: (part: Rollup) => boolean,
   acceptPartId?: string,
   onRejected?: (keys: readonly string[]) => void,
+  describeRejection?: (part: Rollup) => RollupRejectedReason | null,
+  onRejectedReason?: (reason: RollupRejectedReason) => void,
 ): Promise<RollupResult | null> {
   const assertRollupActive = () => {
     signal.throwIfAborted();
@@ -2653,243 +2740,297 @@ async function runRollup(
     }
   };
   assertRollupActive();
-  const from = new Date(Math.floor(fromMs / 1000) * 1000).toISOString();
-  const to = new Date(Math.ceil(toMs / 1000) * 1000).toISOString();
-  const { raw, summaries } = manifest ?? (await fetchManifestWithSummaries(
-    source.fetchJson,
-    from,
-    to,
-    signal,
-  ));
-  assertRollupActive();
-  if (!raw.complete || !summaries.complete) return null;
-  // A listed summary whose object is gone is planned around like an unlisted
-  // one: its raw files fall to other summaries or the residual, so it stays exact.
-  const missing = new Set<string>();
-  const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
-    signal.throwIfAborted();
-    return new Promise<T>((resolve, reject) => {
-      const onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-      promise.then(
-        (value) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(value);
-        },
-        (err: unknown) => {
-          signal.removeEventListener("abort", onAbort);
-          reject(err);
-        },
-      );
-    });
+  const onTelemetry = source.onRollupTelemetry;
+  const telemetry: RollupTelemetryCollector | undefined = onTelemetry
+    ? {
+        planMs: 0,
+        mergeMs: 0,
+        decodeMs: 0,
+        cacheIntervals: [],
+        fetchIntervals: [],
+        replanCount: 0,
+        rejectedCount: 0,
+        rejectedReason: null,
+      }
+    : undefined;
+  const noteRejection = (reason: RollupRejectedReason, count = 1) => {
+    if (telemetry) {
+      telemetry.rejectedCount += count;
+      telemetry.rejectedReason ??= reason;
+    }
+    onRejectedReason?.(reason);
   };
-  for (;;) {
-    const availableSummaries = missing.size
-      ? summaries.files.filter((file) => !missing.has(file.key))
-      : summaries.files;
-    const planOptions = residual ? { residualBytes: residual.maxBytes } : {};
-    const plan = manifest?.summaryFirst
-      ? planSummaryFirstRollup(raw.files, availableSummaries, fromMs, toMs, planOptions)
-      : planRollup(raw.files, availableSummaries, fromMs, toMs, planOptions);
-    if (!plan) return null;
-    const residualWinKey = plan.residualWindows
-      ? [...plan.residualWindows]
-          .map(([k, ivs]) => `${k}@${ivs.map((iv) => `${iv.startMs}-${iv.endMs}`).join("+")}`)
-          .join(";")
-      : "";
-    const baseMergedKey = JSON.stringify([
-      source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "",
-      plan.dataFromMs, plan.dataThroughMs,
-      plan.files.map((use) => summaryFileIdentity(use.file)),
-      (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
-    ]);
-    const mergedKey = acceptPartId
-      ? JSON.stringify([
-          source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", acceptPartId,
-          plan.dataFromMs, plan.dataThroughMs,
-          plan.files.map((use) => summaryFileIdentity(use.file)),
-          (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
-        ])
-      : baseMergedKey;
-    const cachedMerged = mergedResults.get(mergedKey);
-    if (cachedMerged) {
-      mergedResults.delete(mergedKey);
-      mergedResults.set(mergedKey, cachedMerged);
-      return cachedMerged;
+  try {
+    const from = new Date(Math.floor(fromMs / 1000) * 1000).toISOString();
+    const to = new Date(Math.ceil(toMs / 1000) * 1000).toISOString();
+    let raw: PrefetchedRollupManifest["raw"];
+    let summaries: PrefetchedRollupManifest["summaries"];
+    if (manifest) {
+      ({ raw, summaries } = manifest);
+    } else {
+      const fetchStart = telemetry ? perfNow() : 0;
+      ({ raw, summaries } = await fetchManifestWithSummaries(source.fetchJson, from, to, signal));
+      if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
     }
-    const inflightKey = `${callRollupEpoch}|${mergedKey}`;
-    const existingMerged = inflightMerged.get(inflightKey);
-    if (existingMerged) {
-      const merged = await raceAbort(existingMerged);
-      if (merged === null) {
-        const rej = rejectedByMerged.get(existingMerged);
-        if (rej?.length) onRejected?.(rej);
-      }
-      return merged;
-    }
-    const unbundledCount = plan.files.filter(
-      (use) => !isDayBundle(use.file) && !isHourBundle(use.file),
-    ).length;
-    const effectiveSpec =
-      spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
-        ? { ...spec, wholeBelowBytes: 512 * 1024 }
-        : spec;
-    const sharedController = new AbortController();
-    activeRollupControllers.add(sharedController);
-    const sharedSignal = sharedController.signal;
-    const assertSharedActive = () => {
-      sharedSignal.throwIfAborted();
-      if (callRollupEpoch !== rollupEpoch) {
-        throw abortError();
-      }
+    assertRollupActive();
+    if (!raw.complete || !summaries.complete) return null;
+    // A listed summary whose object is gone is planned around like an unlisted
+    // one: its raw files fall to other summaries or the residual, so it stays exact.
+    const missing = new Set<string>();
+    const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+      signal.throwIfAborted();
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(value);
+          },
+          (err: unknown) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
     };
-    let shouldReplan = false;
-    const missingInPass: string[] = [];
-    const rejectedInPass: string[] = [];
-    const summaryFirstRejected: string[] = [];
-    const execute = async (): Promise<RollupResult | null> => {
-      const readResidualSafe = () =>
-        residual && plan.residual?.length
-          ? readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive, plan.residualWindows).then(
-              (value) => ({ ok: true as const, value }),
-              (error: unknown) => ({ ok: false as const, error }),
-            )
-          : Promise.resolve({ ok: true as const, value: null });
-      const residualPromise = acceptPart ? null : readResidualSafe();
-      const settledParts = await Promise.allSettled(
-        plan.files.map((use) =>
-          decodeCached(source, use.file, effectiveSpec, sharedSignal, callRollupEpoch),
-        ),
-      );
-      assertSharedActive();
-      const plannedKeys = new Set(plan.files.map((use) => use.file.key));
-      for (const entry of settledParts) {
-        if (entry.status === "fulfilled") continue;
-        const error = entry.reason;
-        if (
-          !(error instanceof MissingCloudFileError) ||
-          missing.has(error.key) ||
-          !plannedKeys.has(error.key)
-        ) {
-          throw error;
-        }
-        missingInPass.push(error.key);
+    for (;;) {
+      const availableSummaries = missing.size
+        ? summaries.files.filter((file) => !missing.has(file.key))
+        : summaries.files;
+      const planOptions = residual ? { residualBytes: residual.maxBytes } : {};
+      const planStart = telemetry ? perfNow() : 0;
+      const plan = manifest?.summaryFirst
+        ? planSummaryFirstRollup(raw.files, availableSummaries, fromMs, toMs, planOptions)
+        : planRollup(raw.files, availableSummaries, fromMs, toMs, planOptions);
+      if (telemetry) telemetry.planMs += perfNow() - planStart;
+      if (!plan) return null;
+      const residualWinKey = plan.residualWindows
+        ? [...plan.residualWindows]
+            .map(([k, ivs]) => `${k}@${ivs.map((iv) => `${iv.startMs}-${iv.endMs}`).join("+")}`)
+            .join(";")
+        : "";
+      const baseMergedKey = JSON.stringify([
+        source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "",
+        plan.dataFromMs, plan.dataThroughMs,
+        plan.files.map((use) => summaryFileIdentity(use.file)),
+        (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
+      ]);
+      const mergedKey = acceptPartId
+        ? JSON.stringify([
+            source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", acceptPartId,
+            plan.dataFromMs, plan.dataThroughMs,
+            plan.files.map((use) => summaryFileIdentity(use.file)),
+            (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
+          ])
+        : baseMergedKey;
+      const cacheStart = telemetry ? perfNow() : 0;
+      const cachedMerged = mergedResults.get(mergedKey);
+      if (telemetry) recordInterval(telemetry.cacheIntervals, cacheStart, perfNow());
+      if (cachedMerged) {
+        mergedResults.delete(mergedKey);
+        mergedResults.set(mergedKey, cachedMerged);
+        return cachedMerged;
       }
-      if (missingInPass.length > 0) {
-        if (manifest?.summaryFirst) {
-          console.warn(`fla: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
-          summaryFirstRejected.push(...missingInPass);
-          return null;
+      const inflightKey = `${callRollupEpoch}|${mergedKey}`;
+      const existingMerged = inflightMerged.get(inflightKey);
+      if (existingMerged) {
+        const waitStart = telemetry ? perfNow() : 0;
+        const merged = await raceAbort(existingMerged);
+        if (telemetry) recordInterval(telemetry.fetchIntervals, waitStart, perfNow());
+        if (merged === null) {
+          const rej = rejectedByMerged.get(existingMerged);
+          if (rej?.length) onRejected?.(rej);
         }
-        shouldReplan = true;
-        return null;
+        return merged;
       }
-      const decodedParts = settledParts.map((entry) => (entry as PromiseFulfilledResult<Rollup | null>).value);
-      assertSharedActive();
-      if (decodedParts.some((part) => part === null)) {
-        if (manifest?.summaryFirst) {
-          for (let i = 0; i < decodedParts.length; i++) {
-            if (decodedParts[i] === null) summaryFirstRejected.push(plan.files[i].file.key);
+      const unbundledCount = plan.files.filter(
+        (use) => !isDayBundle(use.file) && !isHourBundle(use.file),
+      ).length;
+      const effectiveSpec =
+        spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
+          ? { ...spec, wholeBelowBytes: 512 * 1024 }
+          : spec;
+      const sharedController = new AbortController();
+      activeRollupControllers.add(sharedController);
+      const sharedSignal = sharedController.signal;
+      const assertSharedActive = () => {
+        sharedSignal.throwIfAborted();
+        if (callRollupEpoch !== rollupEpoch) {
+          throw abortError();
+        }
+      };
+      let shouldReplan = false;
+      const missingInPass: string[] = [];
+      const rejectedInPass: string[] = [];
+      const summaryFirstRejected: string[] = [];
+      const execute = async (): Promise<RollupResult | null> => {
+        const readResidualSafe = () => {
+          if (!residual || !plan.residual?.length) return Promise.resolve({ ok: true as const, value: null });
+          const resStart = telemetry ? perfNow() : 0;
+          return readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive, plan.residualWindows).then(
+            (value) => {
+              if (telemetry) recordInterval(telemetry.fetchIntervals, resStart, perfNow());
+              return { ok: true as const, value };
+            },
+            (error: unknown) => {
+              if (telemetry) recordInterval(telemetry.fetchIntervals, resStart, perfNow());
+              return { ok: false as const, error };
+            },
+          );
+        };
+        const residualPromise = acceptPart ? null : readResidualSafe();
+        const settledParts = await Promise.allSettled(
+          plan.files.map((use) =>
+            decodeCached(source, use.file, effectiveSpec, sharedSignal, callRollupEpoch, telemetry),
+          ),
+        );
+        assertSharedActive();
+        const plannedKeys = new Set(plan.files.map((use) => use.file.key));
+        for (const entry of settledParts) {
+          if (entry.status === "fulfilled") continue;
+          const error = entry.reason;
+          if (
+            !(error instanceof MissingCloudFileError) ||
+            missing.has(error.key) ||
+            !plannedKeys.has(error.key)
+          ) {
+            throw error;
           }
+          missingInPass.push(error.key);
         }
-        return null;
-      }
-      if (acceptPart) {
-        for (let i = 0; i < decodedParts.length; i++) {
-          if (!acceptPart(decodedParts[i]!)) {
-            const fileKey = plan.files[i].file.key;
-            if (!missing.has(fileKey)) rejectedInPass.push(fileKey);
-          }
-        }
-        if (rejectedInPass.length > 0) {
+        if (missingInPass.length > 0) {
+          noteRejection("missing_parts", missingInPass.length);
           if (manifest?.summaryFirst) {
-            summaryFirstRejected.push(...rejectedInPass);
+            console.warn(`fla: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
+            summaryFirstRejected.push(...missingInPass);
             return null;
           }
           shouldReplan = true;
           return null;
         }
-        const cachedBase = mergedResults.get(baseMergedKey);
-        if (cachedBase) {
-          mergedResults.delete(baseMergedKey);
-          mergedResults.set(baseMergedKey, cachedBase);
-          mergedResults.set(mergedKey, cachedBase);
-          return cachedBase;
+        const decodedParts = settledParts.map((entry) => (entry as PromiseFulfilledResult<Rollup | null>).value);
+        assertSharedActive();
+        if (decodedParts.some((part) => part === null)) {
+          let nullCount = 0;
+          for (let i = 0; i < decodedParts.length; i++) {
+            if (decodedParts[i] === null) {
+              nullCount += 1;
+              if (manifest?.summaryFirst) summaryFirstRejected.push(plan.files[i].file.key);
+            }
+          }
+          noteRejection("missing_parts", nullCount);
+          return null;
         }
-      }
-      const settledResidual = await (residualPromise ?? readResidualSafe());
-      if (!settledResidual.ok) {
-        throw settledResidual.error;
-      }
-      const residualPart = settledResidual.value;
-      assertSharedActive();
-      const parts = [...(decodedParts as Rollup[]), ...(residualPart ? [residualPart] : [])];
-      const spans = [
-        ...plan.files.map((use) => (use.covers.length ? use.covers : [use.file])),
-        ...(residualPart ? [plan.residual!] : []),
-      ];
-      const merged = mergeRollups(parts, residual?.keys);
-      const seenKeys = new Set<string>();
-      for (const part of parts) {
-        for (const key of part.present ?? []) {
-          if (!residual || residual.keys.has(key)) seenKeys.add(key);
-        }
-      }
-      const missingRanges = new Map<string, { startMs: number; endMs: number }>();
-      for (const key of seenKeys) {
-        if (merged.present && Set.prototype.has.call(merged.present, key)) continue;
-        let startMs = Infinity;
-        let endMs = -Infinity;
-        for (let i = 0; i < parts.length; i++) {
-          const present = parts[i].present;
-          if (present && Set.prototype.has.call(present, key)) continue;
-          for (const f of spans[i]) {
-            startMs = Math.min(startMs, Date.parse(f.start));
-            endMs = Math.max(endMs, Date.parse(f.end));
+        if (acceptPart) {
+          for (let i = 0; i < decodedParts.length; i++) {
+            if (!acceptPart(decodedParts[i]!)) {
+              const fileKey = plan.files[i].file.key;
+              if (!missing.has(fileKey)) {
+                rejectedInPass.push(fileKey);
+                const reason = describeRejection?.(decodedParts[i]!) ?? null;
+                if (reason) noteRejection(reason);
+                else if (telemetry) telemetry.rejectedCount += 1;
+              }
+            }
+          }
+          if (rejectedInPass.length > 0) {
+            if (manifest?.summaryFirst) {
+              summaryFirstRejected.push(...rejectedInPass);
+              return null;
+            }
+            shouldReplan = true;
+            return null;
+          }
+          const cachedBase = mergedResults.get(baseMergedKey);
+          if (cachedBase) {
+            mergedResults.delete(baseMergedKey);
+            mergedResults.set(baseMergedKey, cachedBase);
+            mergedResults.set(mergedKey, cachedBase);
+            return cachedBase;
           }
         }
-        if (startMs < endMs) missingRanges.set(key, { startMs, endMs });
-      }
-      const result: RollupResult = {
-        rollup: merged,
-        dataFromMs: plan.dataFromMs,
-        dataThroughMs: plan.dataThroughMs,
-        missingRanges,
-      };
-      if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
-        mergedResults.set(baseMergedKey, result);
-        if (mergedKey !== baseMergedKey) mergedResults.set(mergedKey, result);
-        while (mergedResults.size > MERGED_LIMIT) {
-          mergedResults.delete(mergedResults.keys().next().value!);
+        const settledResidual = await (residualPromise ?? readResidualSafe());
+        if (!settledResidual.ok) {
+          throw settledResidual.error;
         }
+        const residualPart = settledResidual.value;
+        assertSharedActive();
+        const mergeStart = telemetry ? perfNow() : 0;
+        const parts = [...(decodedParts as Rollup[]), ...(residualPart ? [residualPart] : [])];
+        const spans = [
+          ...plan.files.map((use) => (use.covers.length ? use.covers : [use.file])),
+          ...(residualPart ? [plan.residual!] : []),
+        ];
+        const merged = mergeRollups(parts, residual?.keys);
+        const seenKeys = new Set<string>();
+        for (const part of parts) {
+          for (const key of part.present ?? []) {
+            if (!residual || residual.keys.has(key)) seenKeys.add(key);
+          }
+        }
+        const missingRanges = new Map<string, { startMs: number; endMs: number }>();
+        for (const key of seenKeys) {
+          if (merged.present && Set.prototype.has.call(merged.present, key)) continue;
+          let startMs = Infinity;
+          let endMs = -Infinity;
+          for (let i = 0; i < parts.length; i++) {
+            const present = parts[i].present;
+            if (present && Set.prototype.has.call(present, key)) continue;
+            for (const f of spans[i]) {
+              startMs = Math.min(startMs, Date.parse(f.start));
+              endMs = Math.max(endMs, Date.parse(f.end));
+            }
+          }
+          if (startMs < endMs) missingRanges.set(key, { startMs, endMs });
+        }
+        const result: RollupResult = {
+          rollup: merged,
+          dataFromMs: plan.dataFromMs,
+          dataThroughMs: plan.dataThroughMs,
+          missingRanges,
+        };
+        if (telemetry) telemetry.mergeMs += perfNow() - mergeStart;
+        if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
+          mergedResults.set(baseMergedKey, result);
+          if (mergedKey !== baseMergedKey) mergedResults.set(mergedKey, result);
+          while (mergedResults.size > MERGED_LIMIT) {
+            mergedResults.delete(mergedResults.keys().next().value!);
+          }
+        }
+        return result;
+      };
+      const pending = execute().finally(() => {
+        activeRollupControllers.delete(sharedController);
+        if (inflightMerged.get(inflightKey) === pending) {
+          inflightMerged.delete(inflightKey);
+        }
+      });
+      rejectedByMerged.set(pending, summaryFirstRejected);
+      if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
+        inflightMerged.set(inflightKey, pending);
+      }
+      const result = await raceAbort(pending);
+      if (shouldReplan) {
+        if (telemetry) telemetry.replanCount += 1;
+        for (const key of missingInPass) {
+          console.warn(`fla: summary ${key} is listed but missing; planning without it`);
+          missing.add(key);
+        }
+        for (const key of rejectedInPass) {
+          missing.add(key);
+        }
+        continue;
+      }
+      if (result === null && summaryFirstRejected.length > 0) {
+        onRejected?.(summaryFirstRejected);
       }
       return result;
-    };
-    const pending = execute().finally(() => {
-      activeRollupControllers.delete(sharedController);
-      if (inflightMerged.get(inflightKey) === pending) {
-        inflightMerged.delete(inflightKey);
-      }
-    });
-    rejectedByMerged.set(pending, summaryFirstRejected);
-    if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
-      inflightMerged.set(inflightKey, pending);
     }
-    const result = await raceAbort(pending);
-    if (shouldReplan) {
-      for (const key of missingInPass) {
-        console.warn(`fla: summary ${key} is listed but missing; planning without it`);
-        missing.add(key);
-      }
-      for (const key of rejectedInPass) {
-        missing.add(key);
-      }
-      continue;
+  } finally {
+    if (onTelemetry && telemetry && !signal.aborted) {
+      onTelemetry(snapshotTelemetry(telemetry));
     }
-    if (result === null && summaryFirstRejected.length > 0) {
-      onRejected?.(summaryFirstRejected);
-    }
-    return result;
   }
 }
 
