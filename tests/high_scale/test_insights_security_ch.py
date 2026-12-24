@@ -70,8 +70,6 @@ class _FakeRealClickHouseClient(ClickHouseClient):
                     "total_rows": 100,
                     "tls_populated": 80,
                     "ipv6_rows": 25,
-                    "h_map": (["<1KB", "1-2KB"], [70, 30]),
-                    "c_map": (["1", "2-5"], [60, 40]),
                     "p_map": (["hosting"], [10]),
                 }
             ]

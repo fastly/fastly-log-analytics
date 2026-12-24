@@ -190,6 +190,8 @@ def test_rum_analytics_30d_weights_each_day_to_its_real_rows_and_counts_errors_e
         if "rum_analytics_counts_trends_pages" in sql:
             # Every error counts once as an error, but as a beacon only where page views were read.
             assert errors_select(sql).count("AS w, if((") == 1
+            assert "uniqCombined64If(" in sql and "maxMapIf(" not in sql
+            assert "uniqCombined64If(beacon_h, beacon_w > 0) * 8.000000" in sql
         if "rum_analytics_slowest" not in sql:
             assert f"[{', '.join(['8.000000'] * 30)}], 1.0)" in sql
         if "rum_analytics_environments" not in sql:
@@ -333,3 +335,68 @@ def test_rum_analytics_unit_weight_fast_path_and_subsampled_fallback(
     sampled_env = next(sql for sql in sampled_calls if "rum_analytics_environments" in sql)
     assert "maxMapIf(" in sampled_ctp
     assert "maxMapIf(" in sampled_env
+
+
+def test_rum_analytics_30d_varying_day_weights_uses_day_path_uniq_combined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    month = list(_MONTH)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_sample_probe */" in sql:
+            return [
+                {
+                    "kind": "vitals",
+                    "day": day,
+                    "total": 400_000,
+                    "in_sample": 25_000 if idx % 2 == 0 else 50_000,
+                    "sub_sampled": 0,
+                }
+                for idx, day in enumerate(month)
+            ] + [{"kind": "errors", "day": day, "total": 1_000, "in_sample": 0, "sub_sampled": 0} for day in month]
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [{"kind": "count", "beacons": 100, "pageviews": 80, "interactions": 10, "errors": 10, "sampled": 1}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        hs_rum.rum_analytics(_service(client, "svc-ch-vary-30d"), "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
+
+    ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+    assert ", day_path AS (" in ctp_sql
+    assert "uniqCombined64If(beacon_h, beacon_w > 0)" in ctp_sql
+    assert "anyIf(beacon_w, beacon_w > 0)" in ctp_sql
+    assert "quantileTDigestWeightedOrNullStateIf(0.75)" in ctp_sql
+    assert "quantileTDigestWeightedOrNullMerge(0.75)" in ctp_sql
+    assert "maxMapIf(" not in ctp_sql
+
+
+def test_rum_analytics_30d_subsampled_keeps_max_map_if(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_sample_probe */" in sql:
+            rows = _probe(vitals=(400_000, 50_000), errors=(1_000, 0))
+            rows[0]["sub_sampled"] = 1
+            return rows
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [{"kind": "count", "beacons": 100, "pageviews": 80, "interactions": 10, "errors": 10, "sampled": 1}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        hs_rum.rum_analytics(_service(client, "svc-ch-sub-30d"), "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
+
+    ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+    assert "maxMapIf(" in ctp_sql
+    assert "uniqCombined64If(" not in ctp_sql
+
+
+def test_rum_analytics_beacon_hash_lazy_multi_if_preserves_rounding() -> None:
+    expr = hs_rum._BEACON_HASH
+    assert expr.startswith("multiIf(req_id != '', cityHash64(toUInt8(1), req_id), ")
+    assert "isNotNull(request_event_id), cityHash64(toUInt8(2), assumeNotNull(request_event_id)), " in expr
+    assert "toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0))" in expr
+    assert "concat(" not in expr
+    assert "toString(" not in expr

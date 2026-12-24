@@ -436,15 +436,21 @@ def test_origin_mixed_legacy_and_v2_30d_scopes_facts_scan_and_matches_full_v2(tm
             wins = union_expected
         assert pk_range_or_expr(wins, column="event_timestamp") in sql
         assert f"NOT ({pk_range_or_expr(wins, column='bucket_start')})" in sql
-    assert any("origin:legacy_windows" in sql for sql in mixed_client.calls)
     if real_ch:
+        assert not any("origin:legacy_windows" in sql for sql in mixed_client.calls)
         assert len(pure_client.calls) == 3
         assert any("origin:summary_ts" in sql for sql in pure_client.calls)
-        assert len(mixed_client.calls) == 6
-        assert sum("origin:summary_ts" in sql for sql in fact_section_sqls) == 1
+        assert len(mixed_client.calls) == 5
+        sum_ts_sqls = [sql for sql in fact_section_sqls if "origin:summary_ts" in sql]
+        assert len(sum_ts_sqls) == 1
+        assert "value_sk_v" not in sum_ts_sqls[0]
+        assert "val_m" not in sum_ts_sqls[0]
+        assert sum_ts_sqls[0].count("toFloat64OrNull(custom_fields['ottfb'])") == 1
+        for col in ("custom_fields['pop']", "custom_fields['oip']", "custom_fields['edge']", "url"):
+            assert col not in sum_ts_sqls[0]
         assert sum("origin:dimensions_batch" in sql for sql in fact_section_sqls) == 1
-        leg_win_sqls = [sql for sql in mixed_client.calls if "origin:legacy_windows" in sql]
-        assert len(leg_win_sqls) == 1 and "origin_minute_summary" not in leg_win_sqls[0]
+    else:
+        assert any("origin:legacy_windows" in sql for sql in mixed_client.calls)
 
 
 def test_origin_mixed_capture_zero_in_legacy_or_v2_suppresses_window(tmp_path: Path) -> None:
@@ -608,3 +614,211 @@ def test_origin_single_table_legacy_leaves_clean_table_on_wave1(tmp_path: Path) 
     assert len(sum_facts) == 1 and "origin:summary_ts" in sum_facts[0]
     dim_facts = [sql for sql in c_dim.calls if "request_facts" in sql and "origin:legacy_requests" not in sql]
     assert len(dim_facts) == 1 and "origin:dimensions_batch" in dim_facts[0]
+    assert not any("origin:legacy_windows" in sql for sql in c_dim.calls)
+
+
+def test_origin_mixed_majority_legacy_routes_to_exact_facts(tmp_path: Path) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(hours=4)
+    rows = [
+        _event(
+            base + timedelta(minutes=i * 30),
+            "/maj",
+            ottfb=10_000.0 + i * 5_000.0,
+            ottlb=20_000.0 + i * 5_000.0,
+            elapsed=30_000.0 + i * 5_000.0,
+            obytes=1024 + i * 100,
+            ost=503 if i == 0 else 200,
+        )
+        for i in range(8)
+    ]
+    # Exact 50% cutoff: [00:00, 01:00) + [01:00, 02:00) = 120m / 240m = 0.5.
+    leg_half = {
+        base,
+        base + timedelta(minutes=59),
+        base + timedelta(hours=1),
+        base + timedelta(hours=1, minutes=59),
+    }
+    # Below cutoff: [00:00, 01:00) + [01:00, 01:30) = 90m / 240m = 0.375 < 0.5.
+    leg_minor = {
+        base,
+        base + timedelta(minutes=59),
+        base + timedelta(hours=1),
+        base + timedelta(hours=1, minutes=29),
+    }
+    db = _init_db(tmp_path / "maj-leg", "svc-half")
+    try:
+        rows_half = [
+            *rows,
+            _event(base + timedelta(minutes=59), "/maj", ottfb=40_000.0),
+            _event(base + timedelta(hours=1, minutes=59), "/maj", ottfb=45_000.0),
+        ]
+        rows_minor = [
+            *rows,
+            _event(base + timedelta(minutes=59), "/maj", ottfb=40_000.0),
+            _event(base + timedelta(hours=1, minutes=29), "/maj", ottfb=45_000.0),
+        ]
+        _seed_dataset(db, "svc-half", rows_half, legacy_summary_minutes=leg_half, legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-half-pure", rows_half, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-minor", rows_minor, legacy_summary_minutes=leg_minor, legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-minor-pure", rows_minor, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        req = OriginAggregatesRequest(bucket_minutes=60, timeseries_metric="ttfb", timeseries_percentile="p95")
+
+        c_half = _RecordingClient(db, real_ch=True)
+        r_half = origin_aggregates(
+            make_ch_test_service(c_half, "svc-half", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "timeseries"},
+        )
+        r_half_pure = origin_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-half-pure", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "timeseries"},
+        )
+        c_minor = _RecordingClient(db, real_ch=True)
+        r_minor = origin_aggregates(
+            make_ch_test_service(c_minor, "svc-minor", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "timeseries"},
+        )
+        r_minor_pure = origin_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-minor-pure", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "timeseries"},
+        )
+    finally:
+        db.close()
+
+    assert r_half["summary"]["_approx"] is False
+    assert r_half["summary"]["total_misses"] == r_half_pure["summary"]["total_misses"]
+    half_facts = [s for s in c_half.calls if "origin:facts_summary_ts" in s]
+    assert len(half_facts) == 1
+    assert "origin_minute_summary" not in half_facts[0]
+    assert "sumMapIf" not in half_facts[0]
+    assert half_facts[0].count("toFloat64OrNull(custom_fields['ottfb'])") == 1
+    for col in ("custom_fields['pop']", "custom_fields['oip']", "custom_fields['edge']", "url"):
+        assert col not in half_facts[0]
+
+    assert r_minor["summary"]["_approx"] is True
+    assert _strip_timing(r_minor) == _strip_timing(r_minor_pure)
+    minor_hyb = [s for s in c_minor.calls if "origin:summary_ts" in s and "request_facts" in s]
+    assert len(minor_hyb) == 1
+    assert "value_sk_v" not in minor_hyb[0]
+    assert "sumMapIf" in minor_hyb[0]
+
+
+@pytest.mark.parametrize(
+    ("metric", "percentile"),
+    [("ttfb", "p50"), ("ttfb", "p95"), ("ttlb", "p95"), ("ttlb", "p99")],
+)
+def test_origin_hybrid_summary_ts_reuses_sketch_without_fifth_sum_map(
+    tmp_path: Path, metric: str, percentile: str
+) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    leg_min = base + timedelta(hours=10, minutes=5)
+    rows = [
+        _event(base + timedelta(hours=1, minutes=i), "/a", ottfb=10_000.0 + i * 2_000.0, ottlb=30_000.0 + i * 3_000.0)
+        for i in range(5)
+    ] + [
+        _event(leg_min + timedelta(seconds=i * 10), "/b", ottfb=50_000.0 + i * 5_000.0, ottlb=90_000.0 + i * 4_000.0)
+        for i in range(5)
+    ]
+    db = _init_db(tmp_path / f"reuse-{metric}-{percentile}", "svc-mix")
+    try:
+        _seed_dataset(db, "svc-mix", rows, legacy_summary_minutes={leg_min}, legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-pure", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        req = OriginAggregatesRequest(
+            bucket_minutes=1440,
+            timeseries_metric=metric,
+            timeseries_percentile=percentile,
+        )
+        c_mix = _RecordingClient(db, real_ch=True)
+        r_mix = origin_aggregates(
+            make_ch_test_service(c_mix, "svc-mix", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "timeseries"},
+        )
+        r_pure = origin_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-pure", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "timeseries"},
+        )
+    finally:
+        db.close()
+
+    assert _strip_timing(r_mix) == _strip_timing(r_pure)
+    hyb_sqls = [s for s in c_mix.calls if "origin:summary_ts" in s and "request_facts" in s]
+    assert len(hyb_sqls) == 1
+    assert hyb_sqls[0].count("sumMapIf(") == 4
+    assert "value_sk_v" not in hyb_sqls[0]
+    assert "val_m" not in hyb_sqls[0]
+
+
+def test_origin_dimensions_batch_inlines_low_count_legacy_url_span(tmp_path: Path) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=5)
+    leg_min = base + timedelta(days=2, hours=4, minutes=12)
+    rows = [
+        *[_event(base + timedelta(hours=1, minutes=i), "/threshold", ottfb=20_000.0 + i * 1_000.0) for i in range(8)],
+        *[_event(leg_min + timedelta(seconds=i * 10), "/threshold", ottfb=80_000.0 + i * 5_000.0) for i in range(3)],
+        _event(leg_min + timedelta(seconds=50), "/tiny-leg", ottfb=120_000.0),
+    ]
+    poison = [_event(base + timedelta(days=3), "/poison", ottfb=99_999_999.0, ost=503) for _ in range(15)]
+    db = _init_db(tmp_path / "low-cnt-dim", "svc-low")
+    try:
+        _seed_dataset(
+            db,
+            "svc-low",
+            rows,
+            legacy_summary_minutes=set(),
+            legacy_dim_minutes={leg_min},
+            poison_facts_rows=poison,
+        )
+        _seed_dataset(db, "svc-pure", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        # Corrupt only the low-count URL row's semantic_version so clean high-count groups rely on HAVING/QUALIFY.
+        db.query(
+            "ALTER TABLE origin_minute_dimensions UPDATE semantic_version = 2 "
+            "WHERE service_id = 'svc-low' AND NOT (dimension = 'url' AND value = '/tiny-leg')"
+        )
+        req = OriginAggregatesRequest(bucket_minutes=1440, slow_urls_min_requests=10)
+        c_mix = _RecordingClient(db, real_ch=True)
+        r_mix = origin_aggregates(
+            make_ch_test_service(c_mix, "svc-low", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"},
+        )
+        r_pure = origin_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-pure", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"},
+        )
+    finally:
+        db.close()
+
+    assert _strip_timing(r_mix) == _strip_timing(r_pure)
+    assert [r["url"] for r in r_mix["slow_urls"]["rows"]] == ["/threshold"]
+    assert not any("origin:legacy_windows" in s for s in c_mix.calls)
+    dim_hyb = [s for s in c_mix.calls if "origin:dimensions_batch" in s and "request_facts" in s]
+    assert len(dim_hyb) == 1
+    win = [(int(leg_min.timestamp()), int((leg_min + timedelta(minutes=1)).timestamp()))]
+    assert pk_range_or_expr(win, column="event_timestamp") in dim_hyb[0]

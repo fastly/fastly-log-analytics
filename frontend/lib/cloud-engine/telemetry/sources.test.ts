@@ -6,8 +6,10 @@ import {
   browserOpsSource,
   clearOpsCaches,
   OPS_FOLD_CACHE_PREFIX,
+  opsCacheName,
   syncOpsCacheForSession,
 } from "./sources";
+import { readStoreError } from "../dashboard/file-store";
 import { createIngestLifecycleFold } from "./ingest-lifecycle";
 
 function installMemoryCaches() {
@@ -378,7 +380,7 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(new Uint8Array(fromCache.bytes)).toEqual(new Uint8Array([6, 7, 8, 9]));
   });
 
-  it("overlaps response.arrayBuffer() with cache.put() while awaiting both before resolving", async () => {
+  it("buffers response.arrayBuffer() before cache.put(), strips Vary headers, avoids response.clone(), and awaits put before resolving", async () => {
     const events: string[] = [];
     let releasePut!: () => void;
     const putBlocked = new Promise<void>((resolve) => {
@@ -414,16 +416,22 @@ describe("browserOpsSource fetchFile deduplication", () => {
     });
 
     const payload = new Uint8Array([11, 22, 33, 44]);
+    const cloneSpy = vi.fn(() => {
+      throw new Error("response.clone() must not be called");
+    });
     const fakeResponse = {
       ok: true,
       status: 200,
-      headers: new Headers({ "x-fla-cdn-cache": "HIT" }),
-      clone() {
-        return new Response(payload, { status: 200 });
-      },
+      headers: new Headers({
+        "content-type": "application/vnd.apache.parquet",
+        etag: '"etag-1"',
+        vary: "Cookie",
+        "x-fla-cdn-cache": "HIT",
+      }),
+      clone: cloneSpy,
       async arrayBuffer() {
         events.push("arrayBuffer");
-        return payload.buffer;
+        return payload.buffer.slice(0);
       },
     } as unknown as Response;
     vi.stubGlobal("fetch", vi.fn(async () => fakeResponse));
@@ -432,22 +440,97 @@ describe("browserOpsSource fetchFile deduplication", () => {
       user: "alice",
       role: "admin",
     });
+    const key = "processed/ops/ingest_files/overlap.parquet";
     let resolved = false;
-    const pending = src
-      .fetchFile("processed/ops/ingest_files/overlap.parquet")
-      .then((res) => {
-        resolved = true;
-        return res;
-      });
+    const pending = src.fetchFile(key).then((res) => {
+      resolved = true;
+      return res;
+    });
 
     await new Promise((r) => setTimeout(r, 10));
-    expect(events).toEqual(["put:start", "arrayBuffer"]);
+    expect(events).toEqual(["arrayBuffer", "put:start"]);
+    expect(cloneSpy).not.toHaveBeenCalled();
     expect(resolved).toBe(false);
 
     releasePut();
     const res = await pending;
-    expect(events).toEqual(["put:start", "arrayBuffer", "put:end"]);
+    expect(events).toEqual(["arrayBuffer", "put:start", "put:end"]);
     expect(new Uint8Array(res.bytes)).toEqual(payload);
+    const stored = [...store.values()][0];
+    expect(stored.status).toBe(200);
+    expect(stored.headers.get("content-type")).toBe("application/vnd.apache.parquet");
+    expect(stored.headers.get("etag")).toBe('"etag-1"');
+    expect(stored.headers.get("vary")).toBeNull();
+    const storedBytes = await stored.arrayBuffer();
+    expect(storedBytes).not.toBe(res.bytes);
+    expect(new Uint8Array(storedBytes)).toEqual(payload);
+  });
+
+  it("records cache.put failures via recordStoreError without failing fetchFile", async () => {
+    const buckets = installMemoryCaches();
+    const metaStore = new Map<string, Response>();
+    buckets.set("fla-parquet-meta-v1", metaStore);
+    const opsName = opsCacheName("alice", "admin");
+    vi.stubGlobal("caches", {
+      async open(name: string) {
+        let store = buckets.get(name);
+        if (!store) {
+          store = new Map();
+          buckets.set(name, store);
+        }
+        return {
+          async match(req: RequestInfo | URL) {
+            return store!.get(String(req))?.clone();
+          },
+          async put(req: RequestInfo | URL, res: Response) {
+            if (name === opsName) {
+              throw new DOMException("Quota exceeded", "QuotaExceededError");
+            }
+            store!.set(String(req), res.clone());
+          },
+          async delete(req: RequestInfo | URL) {
+            return store!.delete(String(req));
+          },
+          async keys() {
+            return [...store!.keys()].map((u) => new Request(u));
+          },
+        };
+      },
+      async keys() {
+        return [...buckets.keys()];
+      },
+      async delete(name: string) {
+        return buckets.delete(name);
+      },
+    });
+
+    const payload = new Uint8Array([5, 6, 7, 8]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(payload, {
+            status: 200,
+            headers: { "content-type": "application/vnd.apache.parquet" },
+          }),
+      ),
+    );
+
+    const key = "processed/ops/ingest_files/put-fail.parquet";
+    const src = browserOpsSource("http://localhost", {
+      user: "alice",
+      role: "admin",
+    });
+    const res = await src.fetchFile(key);
+    expect(new Uint8Array(res.bytes)).toEqual(payload);
+    expect(res.cached).toBe(false);
+
+    const recorded = await readStoreError();
+    expect(recorded).not.toBeNull();
+    expect(recorded?.cache).toBe(opsName);
+    expect(recorded?.key).toBe(key);
+    expect(recorded?.bytes).toBe(payload.byteLength);
+    expect(recorded?.message).toContain("QuotaExceededError");
   });
 
   it("persists, evicts, and clears ingest folds in OPS_FOLD_CACHE_PREFIX without polluting cachedKeys", async () => {

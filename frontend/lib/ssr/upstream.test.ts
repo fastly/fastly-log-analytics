@@ -83,7 +83,9 @@ describe('R18-FE-01: SSR upstream timeout budgets and bootstrap admin TTL', () =
     expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 280 }))
 
     await fetchCronRunsServerSide('svc-1')
-    expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 300 }))
+    expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(
+      expect.objectContaining({ path: '/api/cron-runs?page=1&per_page=50', timeoutMs: 300 }),
+    )
 
     await fetchCronScheduleServerSide('svc-1')
     expect(mockSsrUpstreamGet).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: 300 }))

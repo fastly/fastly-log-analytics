@@ -221,6 +221,15 @@ _BEACON_IDENTITY = (
     "ifNull(concat(nullIf(client_id, ''), '_', "
     "toString(toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0)))), toString(event_id)))"
 )
+# Hash lazily in branch order without string concatenation; keep float-rounded seconds to match _BEACON_IDENTITY.
+_BEACON_HASH = (
+    "multiIf("
+    "req_id != '', cityHash64(toUInt8(1), req_id), "
+    "isNotNull(request_event_id), cityHash64(toUInt8(2), assumeNotNull(request_event_id)), "
+    "client_id != '', cityHash64(toUInt8(3), client_id, "
+    "toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0))), "
+    "cityHash64(toUInt8(4), event_id))"
+)
 # A resource timing (`ttlb`) measures one request, not a page view: page-level readers skip it.
 _PAGE_VITALS = "metric_name != 'ttlb'"
 # The tracker reports only a sample of sessions when an admin lowers the sample rate. Each
@@ -239,6 +248,22 @@ def _distinct_beacons(condition: str = "1", *, identity: str = "beacon_id") -> s
     if condition == "1":
         return f"toUInt64(uniqCombined64({identity}))"
     return f"toUInt64(uniqCombined64If({identity}, {condition}))"
+
+
+def _scaled_beacons(condition: str, scale: float, *, identity: str = "beacon_id") -> str:
+    """Distinct beacons multiplied by a constant sample weight."""
+    if scale == 1.0:
+        return _distinct_beacons(condition, identity=identity)
+    uniq = f"uniqCombined64({identity})" if condition == "1" else f"uniqCombined64If({identity}, {condition})"
+    return f"toUInt64(round({uniq} * {scale:.6f}))"
+
+
+def _uniform_day_weight(sample: _RumSample) -> float | None:
+    """Return the single weight shared by all days in ``sample``, or ``None`` if weights vary."""
+    if not sample.day_weights:
+        return 1.0
+    rounded = {round(weight, 6) for weight in sample.day_weights.values()}
+    return next(iter(rounded)) if len(rounded) == 1 else None
 
 
 _RUM_FILTERS_ADAPTER: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
@@ -448,11 +473,11 @@ def _rum_analytics_compute(
             rows_by_kind[kind][int(row["day"])] = (int(row["total"]), int(row["in_sample"]))
             sub_sampled_by_kind[kind] += int(row.get("sub_sampled") or 0)
         totals = {kind: sum(total for total, _ in days.values()) for kind, days in rows_by_kind.items()}
+        vitals_sub_sampled = sub_sampled_by_kind["vitals"] > 0
+        errors_sub_sampled = sub_sampled_by_kind["errors"] > 0
         if totals["vitals"] + totals["errors"] <= _RUM_EXACT_MAX_ROWS:
             rum_stride = 1
             req_pk_clause = "1"
-            vitals_sub_sampled = sub_sampled_by_kind["vitals"] > 0
-            errors_sub_sampled = sub_sampled_by_kind["errors"] > 0
         else:
             vitals_read = _rum_sample(windows, rows_by_kind["vitals"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
             ttlb_read = _rum_sample(windows, rows_by_kind["ttlb"])
@@ -532,7 +557,7 @@ def _rum_analytics_compute(
         f"{quantile(0.99, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p99_ms"
     )
     identity = _BEACON_IDENTITY
-    beacon_expr = f"cityHash64({identity})" if live_ch else identity
+    beacon_expr = _BEACON_HASH if live_ch else identity
     beacon_col = "beacon_h" if live_ch else "beacon_id"
     hourly = end - start <= timedelta(hours=48)
     bucket_sql = "toStartOfHour(event_timestamp, 'UTC')" if hourly else "toStartOfDay(event_timestamp, 'UTC')"
@@ -590,7 +615,7 @@ def _rum_analytics_compute(
         vitals_sub_sampled = "vitals" in sampled_kinds
         errors_sub_sampled = "errors" in sampled_kinds
 
-    env_identity = f"cityHash64({identity})" if live_ch else identity
+    env_identity = _BEACON_HASH if live_ch else identity
     env_beacons_expr = (
         _distinct_beacons(identity=env_identity)
         if (live_ch and rum_stride == 1 and not vitals_sub_sampled)
@@ -647,42 +672,108 @@ def _rum_analytics_compute(
             f"{error_beacon_w} AS beacon_w "
             f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
         )
-        events_uniform_weight = rum_stride == 1 and not vitals_sub_sampled and not errors_sub_sampled
+        events_uniform_rate = not vitals_sub_sampled and not errors_sub_sampled
+        events_uniform_weight = rum_stride == 1 and events_uniform_rate
+        uniform_v = _uniform_day_weight(vitals_read) if (rum_stride > 1 and events_uniform_rate) else None
+        uniform_e = _uniform_day_weight(errors_read) if (rum_stride > 1 and events_uniform_rate) else None
+        uniform_scalar_sampled = rum_stride > 1 and uniform_v is not None and uniform_e is not None
 
-        def _event_beacons(cond: str = "1", *, weight: str = "w") -> str:
-            if events_uniform_weight:
-                return _distinct_beacons(cond, identity=beacon_col)
-            return _weighted_beacons(cond, identity=beacon_col, weight=weight)
+        if rum_stride > 1 and events_uniform_rate and not uniform_scalar_sampled and not hourly:
 
-        counts_trends_pages_sql = (
-            events_folded + "/* rum_analytics_counts_trends_pages */ "
-            "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
-            "sampled, avg_load, lcp, cls, fcp, ttfb, error_rate, page_rn FROM ("
-            "SELECT multiIf(g_b = 0, 'trend', g_p = 0, 'page', 'count') AS kind, "
-            "bucket, path, beacons, views, pageviews, interactions, errors, "
-            "sampled, avg_load, lcp, cls, fcp, ttfb, "
-            "errors * 100.0 / nullIf(views + errors, 0) AS error_rate, "
-            "row_number() OVER (PARTITION BY g_p "
-            "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
-            "FROM ("
-            "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, "
-            "bucket_col AS bucket, pathname AS path, "
-            f"{_event_beacons(weight='beacon_w')} AS beacons, "
-            f"{_event_beacons(is_vital)} AS views, "
-            f"{_event_beacons(pageview)} AS pageviews, "
-            f"{_event_beacons(interaction)} AS interactions, "
-            f"{_event_beacons(is_error)} AS errors, "
-            "countIf(w > 1) > 0 AS sampled, "
-            f"{average('metric_value', when=page_load)} AS avg_load, "
-            f"{vital_p75('lcp')} AS lcp, "
-            f"{vital_p75('cls')} AS cls, "
-            f"{vital_p75('fcp')} AS fcp, "
-            f"{vital_p75('ttfb')} AS ttfb "
-            "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ())) "
-            "WHERE g_p = 1 OR views > 0) "
-            "WHERE kind != 'page' OR page_rn <= 5 "
-            "ORDER BY kind ASC, bucket ASC, page_rn ASC"
-        )
+            def _day_weighted_beacons(cond: str, col: str) -> str:
+                return f"toFloat64(uniqCombined64If({beacon_col}, {cond})) * anyIf({col}, {cond})"
+
+            def _vital_p75_state(metric: str) -> str:
+                return (
+                    "quantileTDigestWeightedOrNullStateIf(0.75)"
+                    f"(metric_value, toUInt64(round(w)), lower(metric_name) = '{metric}')"
+                )
+
+            counts_trends_pages_sql = (
+                events_folded.rstrip() + ", day_path AS ("
+                "SELECT grouping(pathname) AS inner_g_p, bucket_col, pathname, "
+                f"{_day_weighted_beacons('beacon_w > 0', 'beacon_w')} AS day_beacons, "
+                f"{_day_weighted_beacons(is_vital, 'w')} AS day_views, "
+                f"{_day_weighted_beacons(pageview, 'w')} AS day_pageviews, "
+                f"{_day_weighted_beacons(interaction, 'w')} AS day_interactions, "
+                f"{_day_weighted_beacons(is_error, 'w')} AS day_errors, "
+                "max(w > 1) AS day_sampled, "
+                f"sumIf(metric_value * w, {page_load}) AS load_num, "
+                f"sumIf(w, {page_load}) AS load_den, "
+                f"{_vital_p75_state('lcp')} AS lcp_s, "
+                f"{_vital_p75_state('cls')} AS cls_s, "
+                f"{_vital_p75_state('fcp')} AS fcp_s, "
+                f"{_vital_p75_state('ttfb')} AS ttfb_s "
+                "FROM events GROUP BY GROUPING SETS ((bucket_col), (bucket_col, pathname))) "
+                "/* rum_analytics_counts_trends_pages */ "
+                "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
+                "sampled, avg_load, lcp, cls, fcp, ttfb, error_rate, page_rn FROM ("
+                "SELECT multiIf(g_b = 0, 'trend', g_p = 0, 'page', 'count') AS kind, "
+                "bucket, path, beacons, views, pageviews, interactions, errors, "
+                "sampled, avg_load, lcp, cls, fcp, ttfb, "
+                "errors * 100.0 / nullIf(views + errors, 0) AS error_rate, "
+                "row_number() OVER (PARTITION BY g_p "
+                "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
+                "FROM ("
+                "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, inner_g_p, "
+                "bucket_col AS bucket, pathname AS path, "
+                "toUInt64(round(sum(day_beacons))) AS beacons, "
+                "toUInt64(round(sum(day_views))) AS views, "
+                "toUInt64(round(sum(day_pageviews))) AS pageviews, "
+                "toUInt64(round(sum(day_interactions))) AS interactions, "
+                "toUInt64(round(sum(day_errors))) AS errors, "
+                "max(day_sampled) > 0 AS sampled, "
+                "sum(load_num) / nullIf(sum(load_den), 0) AS avg_load, "
+                "quantileTDigestWeightedOrNullMerge(0.75)(lcp_s) AS lcp, "
+                "quantileTDigestWeightedOrNullMerge(0.75)(cls_s) AS cls, "
+                "quantileTDigestWeightedOrNullMerge(0.75)(fcp_s) AS fcp, "
+                "quantileTDigestWeightedOrNullMerge(0.75)(ttfb_s) AS ttfb "
+                "FROM day_path "
+                "GROUP BY GROUPING SETS ((inner_g_p, bucket_col), (inner_g_p, pathname), (inner_g_p)) "
+                "HAVING (g_p = 1 AND inner_g_p = 1) OR (g_b = 1 AND g_p = 0 AND inner_g_p = 0)) "
+                "WHERE g_p = 1 OR views > 0) "
+                "WHERE kind != 'page' OR page_rn <= 5 "
+                "ORDER BY kind ASC, bucket ASC, page_rn ASC"
+            )
+        else:
+
+            def _event_beacons(cond: str = "1", *, weight: str = "w", scale: float | None = None) -> str:
+                if events_uniform_weight:
+                    return _distinct_beacons(cond, identity=beacon_col)
+                if uniform_scalar_sampled and scale is not None:
+                    return _scaled_beacons(cond, scale, identity=beacon_col)
+                return _weighted_beacons(cond, identity=beacon_col, weight=weight)
+
+            beacon_scale = (uniform_v if vitals_read.windows else uniform_e) if uniform_scalar_sampled else None
+            counts_trends_pages_sql = (
+                events_folded + "/* rum_analytics_counts_trends_pages */ "
+                "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
+                "sampled, avg_load, lcp, cls, fcp, ttfb, error_rate, page_rn FROM ("
+                "SELECT multiIf(g_b = 0, 'trend', g_p = 0, 'page', 'count') AS kind, "
+                "bucket, path, beacons, views, pageviews, interactions, errors, "
+                "sampled, avg_load, lcp, cls, fcp, ttfb, "
+                "errors * 100.0 / nullIf(views + errors, 0) AS error_rate, "
+                "row_number() OVER (PARTITION BY g_p "
+                "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
+                "FROM ("
+                "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, "
+                "bucket_col AS bucket, pathname AS path, "
+                f"{_event_beacons('beacon_w > 0' if uniform_scalar_sampled else '1', weight='beacon_w', scale=beacon_scale)} AS beacons, "
+                f"{_event_beacons(is_vital, scale=uniform_v)} AS views, "
+                f"{_event_beacons(pageview, scale=uniform_v)} AS pageviews, "
+                f"{_event_beacons(interaction, scale=uniform_v)} AS interactions, "
+                f"{_event_beacons(is_error, scale=uniform_e)} AS errors, "
+                "countIf(w > 1) > 0 AS sampled, "
+                f"{average('metric_value', when=page_load)} AS avg_load, "
+                f"{vital_p75('lcp')} AS lcp, "
+                f"{vital_p75('cls')} AS cls, "
+                f"{vital_p75('fcp')} AS fcp, "
+                f"{vital_p75('ttfb')} AS ttfb "
+                "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ())) "
+                "WHERE g_p = 1 OR views > 0) "
+                "WHERE kind != 'page' OR page_rn <= 5 "
+                "ORDER BY kind ASC, bucket ASC, page_rn ASC"
+            )
         queries: tuple[str, ...] = (
             counts_trends_pages_sql,
             vitals_sql,
