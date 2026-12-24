@@ -7,7 +7,7 @@ import { queryAssetsAggregates } from "./assets";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { ASSETS_RESIDUAL } from "./assets-residual";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
-import { assetsAggregatesFromRollup, assetsFromRollup, assetsRollupEligible } from "./assets-rollup";
+import { ASSETS_SUMMARY_SPEC, assetsAggregatesFromRollup, assetsFromRollup, assetsRollupEligible } from "./assets-rollup";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import { decodeRollup, mergeRollups, type Rollup, type RollupResult } from "./dashboard/rollup-query";
@@ -474,6 +474,32 @@ describe("assetsFromRollup", () => {
     expect(legacyServed).not.toBeNull();
     expect(legacyServed!.summary).toEqual(currentServed!.summary);
     expect(legacySource.log.files.some((key) => rawKeys.has(key))).toBe(true);
+  });
+
+  it("scopes ASSETS_SUMMARY_SPEC columns, preserves cache_status fallback detection, and sets 512 KiB projection threshold", async () => {
+    expect([...(ASSETS_SUMMARY_SPEC.only.get("requests") ?? [])]).toEqual(["assets", "overview"]);
+    expect([...(ASSETS_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["assets"]);
+    expect([...(ASSETS_SUMMARY_SPEC.only.get("ttfb_sum") ?? [])]).toEqual(["assets"]);
+    expect([...(ASSETS_SUMMARY_SPEC.only.get("origin_wait_sum") ?? [])]).toEqual(["assets"]);
+    expect([...(ASSETS_SUMMARY_SPEC.only.get("origin_requests") ?? [])]).toEqual(["assets"]);
+    expect([...(ASSETS_SUMMARY_SPEC.fields?.get("all_fields") ?? [])].sort()).toEqual(["cache", "cache_status"]);
+    expect(ASSETS_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
+
+    const net = FIXTURES.origin;
+    const win = net.files("window")[0];
+    const withCacheStatus = await withSummaryLayout(await editSummaryRows(
+      net.buffers[win.key],
+      (rows) => [
+        ...rows,
+        { ...rows[0], bundle: "all_fields", field: "cache_status", value: "HIT", count: BigInt(1) },
+      ],
+    ));
+    const decoded = (await decodeRollup(withCacheStatus, 300_000, ASSETS_SUMMARY_SPEC))!;
+    expect(decoded.fields.has("cache_status")).toBe(true);
+    expect(assetsAggregatesFromRollup(
+      { rollup: decoded, dataFromMs: T0, dataThroughMs: T1 },
+      body({ filters: { cache: { mode: "include", values: ["HIT"] } } }),
+    )).toBeNull();
   });
 });
 

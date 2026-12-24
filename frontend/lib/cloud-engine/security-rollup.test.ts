@@ -10,7 +10,7 @@ import type { ManifestFile } from "./dashboard/manifest";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { MissingCloudFileError } from "./dashboard/file-errors";
 import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
-import { defineSummarySpec, summaryProjectionLimits, type SummarySpec } from "./dashboard/summary-projection";
+import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits, type SummarySpec } from "./dashboard/summary-projection";
 import { fixtureSource, projectingSource } from "./dashboard/test-fixtures";
 import { SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
 import {
@@ -728,7 +728,52 @@ describe("security row sections vs raw DuckDB over the same rows", () => {
     expect([...(rawSpec.only.get("resp_bytes_sum") ?? [])]).toEqual(["bot_ua"]);
     expect([...(rawSpec.only.get("total_bandwidth_bytes") ?? [])]).toEqual(["overview"]);
     expect([...(rawSpec.only.get("ip") ?? [])]).toEqual(["proxy"]);
-    expect([...(rawSpec.only.get("requests") ?? [])]).toContain("dim_totals");
+    expect([...(rawSpec.only.get("requests") ?? [])]).toContain("proxy");
+    expect([...(rawSpec.only.get("requests") ?? [])]).not.toContain("dim_totals");
+    expect(rawSpec.wholeBelowBytes).toBe(512 * 1024);
+    expect(SECURITY_THREAT_INTEL_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
+  });
+
+  it("projects proxy/sample dim_totals requests when reading with securitySummarySpec(['proxies'])", async () => {
+    const prevLimits = { ...summaryProjectionLimits };
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: Infinity });
+    try {
+      const proxySpec = securitySummarySpec(["proxies"]);
+      const buf = await withSummaryLayout(parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["dim_totals", "proxy"] },
+          { name: "bucket", type: "TIMESTAMP", data: [new Date(T0), new Date(T0)] },
+          { name: "field", type: "STRING", data: ["sample", "sample"] },
+          { name: "value", type: "STRING", data: ["proxy", "k1"] },
+          { name: "truncated", type: "BOOLEAN", data: [false, false] },
+          { name: "requests", type: "INT64", data: [BigInt(42), BigInt(1)] },
+          { name: "ip", type: "STRING", data: [null, "1.2.3.4"] },
+          { name: "asn", type: "STRING", data: [null, "15169"] },
+          { name: "rtt_min", type: "DOUBLE", data: [null, 10] },
+          { name: "tcp_rtt", type: "DOUBLE", data: [null, 12] },
+          { name: "lat_sum", type: "DOUBLE", data: [null, 37.7] },
+          { name: "lon_sum", type: "DOUBLE", data: [null, -122.4] },
+          { name: "pop", type: "STRING", data: [null, "SJC"] },
+        ],
+      }));
+      const file: ManifestFile = {
+        key: "processed/summary_bundle/request/year=2027/month=01/day=16/hour_bundle=00-c4-n1-h0000000000000001.parquet",
+        start: START,
+        end: END,
+        size: buf.byteLength,
+        rows: 2,
+        kind: "hour",
+        sources: 4,
+      };
+      const buffers = { [file.key]: buf };
+      const src = projectingSource(fixtureSource([], buffers), buffers);
+      const { parts } = await readSummaryProjection(src, file, proxySpec);
+      const decoded = (await decodeSecuritySummary(parts, proxySpec))!;
+      expect(decoded.proxyTotalRows).toBe(42);
+    } finally {
+      Object.assign(summaryProjectionLimits, prevLimits);
+    }
   });
 });
 
@@ -1446,7 +1491,7 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
       const res = await querySecurityRollup(src, {
         fromMs: day0,
         toMs: day0 + 9 * HOUR,
-        spec: securitySummarySpec(["tls_fingerprints"]),
+        spec: { ...securitySummarySpec(["tls_fingerprints"]), wholeBelowBytes: undefined },
       });
       expect(res).not.toBeNull();
       expect(rangeCalls).toEqual([]);

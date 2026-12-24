@@ -521,7 +521,7 @@ function filteredValueOverview(
 
 const VALUE_SUMMARY_ONLY = {
   count: ["all_fields", "value"],
-  requests: ["overview", "series5", "dim_totals", "value", "bins", "assets"],
+  requests: ["overview", "series5", "value", "bins", "assets"],
   [CACHE_V2_COLUMN]: ["overview", "value"],
   resp_bytes_sum: ["series5", "value", "assets"],
   total_bandwidth_bytes: ["overview"],
@@ -556,6 +556,7 @@ export const VALUE_SUMMARY_SPEC = defineSummarySpec({
     bins: ["verified_bot"],
     ins_source: ["!sampling:unsampled_v2"],
   },
+  wholeBelowBytes: 512 * 1024,
 });
 
 /** Narrower summary spec for unfiltered Summary-tab reads (`overview`, `caching`, `network`). */
@@ -566,13 +567,18 @@ export const VALUE_SUMMARY_TAB_SPEC = defineSummarySpec({
     "hit_elapsed_sum", "hit_elapsed_count", "miss_elapsed_sum", "miss_elapsed_count",
     "elapsed_sum", "elapsed_count", "io_in_sum", "io_out_sum", "ratio_sum", "ratio_count",
   ],
-  only: VALUE_SUMMARY_ONLY,
+  only: {
+    ...VALUE_SUMMARY_ONLY,
+    requests: ["overview", "series5", "value"],
+    resp_bytes_sum: ["series5", "value"],
+  },
   fields: {
     series5: ["overall", "proto"],
     all_fields: VALUE_ALL_FIELDS_BASE,
     value: ["cache", "shield"],
     ins_source: ["!sampling:unsampled_v2"],
   },
+  wholeBelowBytes: 512 * 1024,
 });
 
 /** The summary groups and columns /fastly-value reads for a filtered overview. */

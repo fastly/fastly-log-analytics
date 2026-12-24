@@ -663,7 +663,9 @@ describe("valueFromRollup", () => {
     expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["filtered_rollups"]);
     expect(VALUE_SUMMARY_SPEC.groups.has("assets")).toBe(true);
     expect([...(VALUE_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toContain("assets");
-    expect([...(VALUE_SUMMARY_SPEC.only.get("requests") ?? [])]).toContain("assets");
+    expect([...(VALUE_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["assets", "bins", "overview", "series5", "value"]);
+    expect([...(VALUE_SUMMARY_SPEC.only.get("requests") ?? [])]).not.toContain("dim_totals");
+    expect(VALUE_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
     expect([...(VALUE_SUMMARY_SPEC.fields?.get("series5") ?? [])].sort()).toEqual(["overall", "proto"]);
     expect([...(VALUE_SUMMARY_SPEC.fields?.get("bins") ?? [])]).toEqual(["verified_bot"]);
     expect(VALUE_SUMMARY_SPEC.fields?.get("all_fields")?.has("ua")).toBe(true);
@@ -671,6 +673,9 @@ describe("valueFromRollup", () => {
     expect(VALUE_SUMMARY_TAB_SPEC.columns.has("elapsed_hist")).toBe(false);
     expect(VALUE_SUMMARY_TAB_SPEC.groups.has("bins")).toBe(false);
     expect(VALUE_SUMMARY_TAB_SPEC.groups.has("assets")).toBe(false);
+    expect([...(VALUE_SUMMARY_TAB_SPEC.only.get("requests") ?? [])].sort()).toEqual(["overview", "series5", "value"]);
+    expect([...(VALUE_SUMMARY_TAB_SPEC.only.get("resp_bytes_sum") ?? [])].sort()).toEqual(["series5", "value"]);
+    expect(VALUE_SUMMARY_TAB_SPEC.wholeBelowBytes).toBe(512 * 1024);
     expect(VALUE_SUMMARY_TAB_SPEC.fields?.get("all_fields")?.has("ua")).toBe(false);
     expect([...(VALUE_SUMMARY_TAB_SPEC.fields?.get("value") ?? [])].sort()).toEqual(["cache", "shield"]);
   });

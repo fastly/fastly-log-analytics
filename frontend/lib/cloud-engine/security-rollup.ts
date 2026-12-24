@@ -98,7 +98,7 @@ const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals",
 const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
 const ONLY: Record<string, readonly string[]> = {
   count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua"],
-  requests: ["overview", "time_series", "bins", "bot_ua", "dim_totals"],
+  requests: ["overview", "time_series", "bins", "bot_ua", "proxy"],
   ip_sketch: ["all_fields_ip"],
   value_max: ["header_ip"],
   resp_bytes_sum: ["bot_ua"],
@@ -218,6 +218,7 @@ export function securitySummarySpec(sections: readonly string[] | null | undefin
     columns: [...columns],
     only: onlyFor(groups, columns),
     ...(fieldsComplete ? { fields } : {}),
+    wholeBelowBytes: 512 * 1024,
   });
 }
 
@@ -229,6 +230,7 @@ export const SECURITY_THREAT_INTEL_SUMMARY_SPEC = defineSummarySpec({
     count: ["tls_fp", "field_totals"],
     requests: ["overview", "tls_fp"],
   },
+  wholeBelowBytes: 512 * 1024,
 });
 
 /** The security rows of one v3 window summary or bundle. */

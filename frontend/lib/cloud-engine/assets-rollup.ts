@@ -171,8 +171,19 @@ const BOUNDED_CAPTURE_PROOF = "!capture:bounded_v1";
 /** The summary groups and columns /assets reads. */
 export const ASSETS_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "assets", "all_fields", "field_totals", "dim_totals", "ins_source"],
-  fields: { ins_source: [...ASSET_SOURCES, COMPLETE_SOURCE_PROOF, BOUNDED_CAPTURE_PROOF] },
   columns: ["requests", "resp_bytes_sum", "ttfb_sum", "origin_wait_sum", "origin_requests"],
+  only: {
+    requests: ["overview", "assets"],
+    resp_bytes_sum: ["assets"],
+    ttfb_sum: ["assets"],
+    origin_wait_sum: ["assets"],
+    origin_requests: ["assets"],
+  },
+  fields: {
+    all_fields: ["cache", "cache_status"],
+    ins_source: [...ASSET_SOURCES, COMPLETE_SOURCE_PROOF, BOUNDED_CAPTURE_PROOF],
+  },
+  wholeBelowBytes: 512 * 1024,
 });
 
 /**
