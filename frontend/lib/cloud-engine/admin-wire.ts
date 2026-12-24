@@ -463,6 +463,16 @@ async function cron(
   throw new Error("Cloud cron history lookback exhausted");
 }
 
+function isIncompleteLiveRead(res: {
+  liveTruncated?: boolean;
+  liveTruncationReasons?: readonly string[];
+}): boolean {
+  if (!res.liveTruncated) return false;
+  const reasons = res.liveTruncationReasons;
+  if (!reasons || reasons.length === 0) return true;
+  return !reasons.every((reason) => reason === "cursor_unavailable");
+}
+
 async function usage(
   request: Request,
   entryMetaEpoch: number,
@@ -484,7 +494,7 @@ async function usage(
     sort: false,
   });
   assertAdminWireEpoch(request, entryMetaEpoch, entryOpsEpoch);
-  if (fos.liveTruncated) throw new Error("Cloud usage history is incomplete; choose a smaller range");
+  if (isIncompleteLiveRead(fos)) throw new Error("Cloud usage history is incomplete; choose a smaller range");
   let source = fos.rows as unknown as FosUsageRow[];
   let basis = "native_fos_usage";
   if (!source.length) {
@@ -495,7 +505,7 @@ async function usage(
       sort: false,
     });
     assertAdminWireEpoch(request, entryMetaEpoch, entryOpsEpoch);
-    if (cron.liveTruncated) throw new Error("Cloud usage history is incomplete; choose a smaller range");
+    if (isIncompleteLiveRead(cron)) throw new Error("Cloud usage history is incomplete; choose a smaller range");
     const settings = await fetchUsageSettings(request.signal);
     assertAdminWireEpoch(request, entryMetaEpoch, entryOpsEpoch);
     source = deriveFosUsageFromCronRuns(cron.rows as unknown as CronRunRow[], settings);

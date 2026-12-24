@@ -585,6 +585,59 @@ describe("Cloud administrative wire parity", () => {
     }));
   });
 
+  it("returns usage rows when cursor_unavailable is the only live truncation reason", async () => {
+    const timestamp = Date.parse("2026-01-01T00:00:00Z");
+    vi.mocked(queryOpsLogs).mockResolvedValueOnce({
+      kind: "fos_usage", from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z",
+      rows: [{
+        timestamp, event_id: "u1", op: "PUT", op_class: "A", op_count: 2,
+        dataset: "request", caller: "ingest", bytes_in: 5, bytes_out: 5, est_cost_usd: 0.002,
+      }],
+      oldestLiveMs: null, status: null,
+      liveTruncated: true,
+      liveTruncationReasons: ["cursor_unavailable"],
+      stats: { listed: 0, read: 0, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 1 },
+    });
+    const params = "?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z";
+    const data = await (await cloudAdminWire(request(`/api/admin/usage-log${params}`)))!.json();
+    expect(data).toMatchObject({
+      total: 1,
+      measurement_basis: "native_fos_usage",
+      aggregate: { total_class_a: 2, total_fos_bytes: 10 },
+    });
+    expect(data.entries).toHaveLength(1);
+    expect(data).not.toHaveProperty("liveTruncated");
+    expect(data).not.toHaveProperty("liveTruncationReasons");
+  });
+
+  it("still rejects usage reads when live truncation includes other or missing reasons", async () => {
+    const base = {
+      kind: "fos_usage" as const, from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z",
+      rows: [], oldestLiveMs: null, status: null,
+      stats: { listed: 0, read: 0, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+    };
+    const params = "?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z";
+    for (const reasons of [undefined, [], ["bytes_limit"], ["cursor_unavailable", "bytes_limit"], ["bucket_limit"]]) {
+      vi.mocked(queryOpsLogs).mockResolvedValueOnce({
+        ...base,
+        liveTruncated: true,
+        ...(reasons !== undefined ? { liveTruncationReasons: reasons } : {}),
+      });
+      await expect(cloudAdminWire(request(`/api/admin/usage-log${params}`)))
+        .rejects.toThrow("incomplete");
+    }
+
+    vi.mocked(queryOpsLogs)
+      .mockResolvedValueOnce({ ...base, liveTruncated: false })
+      .mockResolvedValueOnce({
+        ...base,
+        kind: "cron_runs",
+        liveTruncated: true,
+      });
+    await expect(cloudAdminWire(request(`/api/admin/usage-log${params}`)))
+      .rejects.toThrow("incomplete");
+  });
+
   it("uses native purge actions and never treats numeric evidence IDs as native record keys", async () => {
     vi.mocked(deleteLogHistory).mockResolvedValue({ job: {
       kind: "fos_usage", older_than_days: null, cutoff_ts: 1767225600, status: "deleting",

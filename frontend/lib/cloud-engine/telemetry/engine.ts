@@ -232,7 +232,15 @@ type LivePage = {
   rows: Record<string, unknown>[];
   next_cursor: string | null;
   truncated?: boolean;
+  truncation_reason?: string | null;
   status?: LiveStatus;
+};
+
+type LiveReadResult = {
+  rows: Record<string, unknown>[];
+  status: LiveStatus | null;
+  truncated: boolean;
+  truncationReasons: string[];
 };
 
 const LIVE_LIMIT = 2000;
@@ -300,25 +308,18 @@ function parseKey(key: string): ParsedKey | null {
   };
 }
 
-const sharedLiveReads = createSharedRequests<{
-  rows: Record<string, unknown>[];
-  status: LiveStatus | null;
-  truncated: boolean;
-}>();
+const sharedLiveReads = createSharedRequests<LiveReadResult>();
 
 async function readLiveUncoalesced(
   source: OpsSource,
   kind: OpsKind,
   fromMs: number,
   signal?: AbortSignal,
-): Promise<{
-  rows: Record<string, unknown>[];
-  status: LiveStatus | null;
-  truncated: boolean;
-}> {
+): Promise<LiveReadResult> {
   let rows: Record<string, unknown>[] = [];
   let status: LiveStatus | null = null;
   let truncated = false;
+  let truncationReasons: string[] = [];
   const sourceWalk = (OUTBOX_KINDS as readonly OpsKind[]).includes(kind);
   const cacheWalk = (CACHE_KINDS as readonly OpsKind[]).includes(kind);
   let cursor: string | null = sourceWalk
@@ -352,6 +353,8 @@ async function readLiveUncoalesced(
         restarts += 1;
         rows = [];
         seen = new Set();
+        truncated = false;
+        truncationReasons = [];
         cursor = LIVE_SOURCE_CURSOR;
         continue;
       }
@@ -360,8 +363,15 @@ async function readLiveUncoalesced(
     rows.push(...body.rows);
     status ??= body.status ?? null;
     if (body.truncated) truncated = true;
+    if (
+      typeof body.truncation_reason === "string" &&
+      body.truncation_reason.length > 0 &&
+      !truncationReasons.includes(body.truncation_reason)
+    ) {
+      truncationReasons.push(body.truncation_reason);
+    }
     cursor = body.next_cursor;
-    if (!cursor) return { rows, status, truncated };
+    if (!cursor) return { rows, status, truncated, truncationReasons };
     if (seen.has(cursor)) throw new Error("Live log cursor repeated");
     seen.add(cursor);
   }
@@ -373,11 +383,7 @@ function readLive(
   kind: OpsKind,
   fromMs: number,
   signal?: AbortSignal,
-): Promise<{
-  rows: Record<string, unknown>[];
-  status: LiveStatus | null;
-  truncated: boolean;
-}> {
+): Promise<LiveReadResult> {
   if (!source.cacheScope) {
     return readLiveUncoalesced(source, kind, fromMs, signal);
   }
@@ -929,6 +935,9 @@ export async function readLogs(
       ? Math.floor(Math.min(...liveTimes) / MINUTE_MS) * MINUTE_MS
       : null,
     liveTruncated: live.truncated,
+    ...(live.truncationReasons.length > 0
+      ? { liveTruncationReasons: live.truncationReasons }
+      : {}),
     status: live.status,
     stats,
   };
@@ -1064,7 +1073,7 @@ async function readCompactedOpsFold<
   spec: FoldedOpsReadSpec<TFold>,
 ): Promise<{
   fold: TFold;
-  live: { rows: Record<string, unknown>[]; status: LiveStatus | null; truncated: boolean };
+  live: LiveReadResult;
   stats: LogsStats;
 }> {
   const { from, to, signal, onProgress } = options;
