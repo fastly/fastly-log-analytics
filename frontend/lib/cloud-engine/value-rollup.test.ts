@@ -11,6 +11,7 @@ import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/sum
 import { editSummaryRows } from "./dashboard/summary-layout-fixture";
 import { fixtureSource, fixtureSourceMarker, manifestEntry } from "./dashboard/test-fixtures";
 import { VALUE_SUMMARY_TAB_RESIDUAL } from "./value-residual";
+import { fnv1a64 } from "./parquet-key";
 import { queryValueSummary } from "./value";
 import { VALUE_ROLLUP_SECTIONS } from "./rollup-sections";
 import {
@@ -650,7 +651,7 @@ describe("valueFromRollup", () => {
       { ts: step0 + 3_000, status: 200, cache: "MISS-CLUSTER", edge: false, resp_bytes: 0, elapsed: 10_000, proto: "1.1", tls: "TLSv1.2", is_ipv6: true },
       { ts: step1 + 1_000, status: 200, cache: "PASS", edge: true, resp_bytes: null, elapsed: null, proto: "HTTP/1.0", tls: "", is_ipv6: false },
       { ts: step1 + 2_000, status: 200, cache: "ERROR", edge: true, resp_bytes: 50, elapsed: 500, proto: "-", tls: "TLSv1.3", is_ipv6: true },
-      { ts: step1 + 3_000, status: 200, cache: "SYNTH", edge: true, resp_bytes: 25, elapsed: 200, proto: null, tls: "TLSv1.3", is_ipv6: false },
+      { ts: step1 + 3_000, status: 200, cache: "HIT-SYNTH", edge: true, resp_bytes: 25, elapsed: 200, proto: null, tls: "TLSv1.3", is_ipv6: false },
       { ts: step1 + 4_000, status: 404, cache: "MISS", edge: true, resp_bytes: 9_999, elapsed: 50_000, proto: "HTTP/2", tls: "TLSv1.3", is_ipv6: true },
     ];
     const rawBytes = parquetWriteBuffer({
@@ -669,7 +670,10 @@ describe("valueFromRollup", () => {
         { name: "_fla_source_fields_v1", type: "STRING", data: rawRows.map(() => marker) },
       ],
     });
-    const rawKey = "processed/request/window=fv-parity.parquet";
+    const rawSuffix = `${Math.floor(startMs / 1000)}-${Math.floor(endMs / 1000)}-fv-n${rawRows.length}`;
+    const rawKey = `processed/request/year=2027/month=01/day=15/hour=08/window=${rawSuffix}.parquet`;
+    const hourName = `hour_bundle=08-c1-n${rawRows.length}-h${fnv1a64([`summary=${rawSuffix}.parquet`]).toString(16).padStart(16, "0")}.parquet`;
+    const dayName = `day_bundle=c1-n${rawRows.length}-h${fnv1a64([hourName]).toString(16).padStart(16, "0")}.parquet`;
     const rawFile = { ...manifestEntry(rawKey, new Date(startMs).toISOString(), new Date(endMs).toISOString(), rawRows.length), size: rawBytes.byteLength };
 
     const engine = new ParquetEngine();
@@ -711,9 +715,9 @@ describe("valueFromRollup", () => {
         const bkt = new Date(dayMs);
         const s0 = new Date(step0);
         const s1 = new Date(opts.dayBundle ? startMs : step1);
-        rows.push({ bundle: "overview", bucket: new Date(startMs), field: "", value: "", requests: 7n, v2: 7n, bytes: null, count: null, esum: null, ecnt: null, truncated: null });
+        rows.push({ bundle: "overview", bucket: new Date(startMs), field: "", value: "", requests: BigInt(7), v2: BigInt(7), bytes: null, count: null, esum: null, ecnt: null, truncated: null });
         if (includeUnsampled) {
-          rows.push({ bundle: "dim_totals", bucket: new Date(startMs), field: "!sampling:unsampled_v2", value: "ins_source", requests: 0n, v2: null, bytes: null, count: null, esum: null, ecnt: null, truncated: false });
+          rows.push({ bundle: "dim_totals", bucket: new Date(startMs), field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), v2: null, bytes: null, count: null, esum: null, ecnt: null, truncated: false });
         }
         if (includeFv) {
           const pushTotal = (field: string, reqs: number) =>
@@ -762,6 +766,10 @@ describe("valueFromRollup", () => {
             { name: "field", type: "STRING", data: rows.map((r) => r.field) },
             { name: "value", type: "STRING", data: rows.map((r) => r.value) },
             { name: "requests", type: "INT64", data: rows.map((r) => r.requests) },
+            { name: "hit_requests", type: "INT64", data: rows.map(() => null) },
+            { name: "miss_requests", type: "INT64", data: rows.map(() => null) },
+            { name: "pass_requests", type: "INT64", data: rows.map(() => null) },
+            { name: "error_requests", type: "INT64", data: rows.map(() => null) },
             { name: "cache_state_v2_requests", type: "INT64", data: rows.map((r) => r.v2) },
             { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => r.bytes) },
             { name: "count", type: "INT64", data: rows.map((r) => r.count) },
@@ -773,10 +781,11 @@ describe("valueFromRollup", () => {
       };
 
       let fvSeq = 0;
-      const makeSrc = (bytes: ArrayBuffer, key = `processed/summary/request/hour_bundle=08-c1-n7-hfv-${++fvSeq}.parquet`) => {
+      const makeSrc = (bytes: ArrayBuffer, key = `processed/summary_bundle/request/year=2027/month=01/day=15/${hourName}`) => {
         const sumFile = {
           ...manifestEntry(key, new Date(startMs).toISOString(), new Date(endMs).toISOString(), rawRows.length),
           size: bytes.byteLength,
+          etag: `"fv-${++fvSeq}"`,
           kind: key.includes("/day_bundle=") ? ("day" as const) : ("hour" as const),
         };
         return fixtureSource([fixturePage([rawFile])], { [rawKey]: rawBytes, [key]: bytes }, { json: [], files: [] }, [fixturePage([sumFile])]);
@@ -806,7 +815,7 @@ describe("valueFromRollup", () => {
       expect(await valueFromRollup(
         "/api/value/summary",
         net5mReq,
-        makeSrc(buildSummary({ dayBundle: true }), "processed/summary/request/day_bundle=2027-01-15-c1-n7-hfv.parquet"),
+        makeSrc(buildSummary({ dayBundle: true }), `processed/summary_bundle/request/year=2027/month=01/day=15/${dayName}`),
       )).toBeNull();
 
       // Absent filtered_value, truncated metric, or legacy cache_state_v2_requests falls back to null.
