@@ -1102,7 +1102,16 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
             )
             assert len(captured) == 1
             new_sql, new_params = captured[0]
-            assert "PREWHERE service_id={service_id:String}" in new_sql
+            prewhere_part, where_part = new_sql.split(" WHERE ", 1)
+            assert "PREWHERE service_id={service_id:String}" in prewhere_part
+            assert "publication_state='visible'" not in prewhere_part
+            assert "batch_id IN (" not in prewhere_part
+            assert "publication_state='visible'" in where_part
+            assert "batch_id IN (" in where_part
+            if "security" in wanted or "bots" in wanted:
+                assert (
+                    "if(_is_waf AND custom_fields['waf_resp'] != '406' AND custom_fields['waf_sig'] != ''," in new_sql
+                )
             assert "1=1" not in new_sql
             if filters:
                 assert " WHERE (" in new_sql
@@ -1127,3 +1136,100 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                 if line.strip()
             ]
             assert new_out == old_out
+
+
+@pytest.mark.parametrize(
+    ("ready_keys", "mode"),
+    [
+        (frozenset({"resp_bytes", "proto", "tls_version", "is_ipv6", "is_shield"}), "primary"),
+        (frozenset({"bytes", "protocol", "tls", "ipv6", "edge"}), "alias"),
+        (frozenset(), "fallback"),
+        (
+            frozenset(
+                {
+                    "resp_bytes",
+                    "bytes",
+                    "proto",
+                    "protocol",
+                    "tls_version",
+                    "tls",
+                    "is_ipv6",
+                    "ipv6",
+                    "is_shield",
+                    "edge",
+                }
+            ),
+            "fallback",
+        ),
+    ],
+)
+def test_value_summary_single_alias_ready_cf_keys_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch, ready_keys: frozenset[str], mode: str
+) -> None:
+    from backend.repositories import value as value_repo
+
+    monkeypatch.setattr(value_repo, "fetch_fastly_reported", lambda *_a, **_kw: None)
+    calls: list[str] = []
+
+    class _RealClient:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return ready_keys
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            return []
+
+    req = ValueSummaryRequest(
+        filters={},
+        sections=["overview", "caching", "network"],
+        chart_interval="1 hour",
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T18:00:00Z",
+    )
+    value_summary(
+        _empty_service(_RealClient(), service_id=f"svc-cf-{mode}-{len(ready_keys)}"),
+        req,
+        "2026-11-24T16:00:00Z",
+        "2026-11-24T18:00:00Z",
+        sections={"overview", "caching", "network"},
+    )
+    sql = next(s for s in calls if "value:combined_buckets" in s)
+    prewhere_part, where_part = sql.split(" WHERE ", 1)
+    assert "PREWHERE service_id={service_id:String}" in prewhere_part
+    assert "event_timestamp >= {start:DateTime64(3)}" in prewhere_part
+    assert "event_timestamp < {end:DateTime64(3)}" in prewhere_part
+    assert "publication_state='visible'" not in prewhere_part
+    assert "batch_id IN (" not in prewhere_part
+    assert "publication_state='visible'" in where_part
+    assert "batch_id IN (" in where_part
+
+    if mode == "primary":
+        assert "coalesce(nullIf(" not in sql
+        assert "toInt64OrZero(custom_fields['resp_bytes'])" in sql
+        assert "upper(trimBoth(custom_fields['proto']))" in sql
+        assert "lower(trimBoth(custom_fields['tls_version']))" in sql
+        assert "lower(custom_fields['is_ipv6'])" in sql
+        assert "countIf(lower(custom_fields['is_shield']) IN ('true', '1'))" in sql
+        for absent in ("'bytes'", "'protocol'", "'tls'", "'ipv6'", "'edge'"):
+            assert f"custom_fields[{absent}]" not in sql
+    elif mode == "alias":
+        assert "coalesce(nullIf(" not in sql
+        assert "toInt64OrZero(custom_fields['bytes'])" in sql
+        assert "upper(trimBoth(custom_fields['protocol']))" in sql
+        assert "lower(trimBoth(custom_fields['tls']))" in sql
+        assert "lower(custom_fields['ipv6'])" in sql
+        assert "countIf(lower(custom_fields['edge']) IN ('false', '0'))" in sql
+        for absent in ("'resp_bytes'", "'proto'", "'tls_version'", "'is_ipv6'", "'is_shield'"):
+            assert f"custom_fields[{absent}]" not in sql
+    else:
+        assert "toInt64OrZero(coalesce(nullIf(custom_fields['resp_bytes'], ''), custom_fields['bytes']))" in sql
+        assert "upper(trimBoth(coalesce(nullIf(custom_fields['proto'], ''), custom_fields['protocol'])))" in sql
+        assert "lower(trimBoth(coalesce(nullIf(custom_fields['tls_version'], ''), custom_fields['tls'])))" in sql
+        assert "lower(coalesce(nullIf(custom_fields['is_ipv6'], ''), custom_fields['ipv6']))" in sql
+        assert (
+            "countIf((lower(custom_fields['is_shield']) IN ('true', '1') "
+            "OR lower(custom_fields['edge']) IN ('false', '0')))" in sql
+        )
