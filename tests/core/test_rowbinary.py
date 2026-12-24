@@ -171,3 +171,52 @@ def test_request_aggregates_v2_encodes_identically_to_v1() -> None:
     assert encode_rowbinary("request_aggregates_v2", cols, rows) == encode_rowbinary("request_aggregates", cols, rows)
     with pytest.raises(ValueError):
         encode_rowbinary("request_aggregates_v2", ["request_count"], [(-1,)])
+
+
+def test_performance_minute_dimensions_v2_encodes_identically_to_v1() -> None:
+    cols = [
+        "service_id",
+        "bucket_start",
+        "dimension",
+        "value",
+        "requests",
+        "latency_count",
+        "latency_sum_ms",
+        "latency_p50_ms",
+        "latency_p95_ms",
+        "latency_p99_ms",
+        "latency_min_us",
+        "latency_max_us",
+        "latency_sk_v",
+        "latency_sk_w",
+        "semantic_version",
+        "batch_id",
+        "publication_state",
+    ]
+    rows = [
+        (
+            "svc",
+            datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+            "url",
+            "/api",
+            10,
+            10,
+            12500.0,
+            1000.0,
+            2000.0,
+            3000.0,
+            500.0,
+            3500.0,
+            [1000.0, 2000.0],
+            [6, 4],
+            2,
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+            "visible",
+        )
+    ]
+    assert can_encode_rowbinary("performance_minute_dimensions_v2", cols)
+    assert encode_rowbinary("performance_minute_dimensions_v2", cols, rows) == encode_rowbinary(
+        "performance_minute_dimensions", cols, rows
+    )
+    with pytest.raises(ValueError):
+        encode_rowbinary("performance_minute_dimensions_v2", ["latency_count"], [(-1,)])

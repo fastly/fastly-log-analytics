@@ -40,6 +40,7 @@ from backend.core.clickhouse.constants import (
     MAX_ARTIFACT_BYTES,
     MAX_BATCH_ROWS,
     PAYLOAD_COLUMNS,
+    PERFORMANCE_DIMENSIONS_V2_TABLE,
     PUBLICATION_HEARTBEAT_S,
     REQUEST_AGGREGATES_V2_TABLE,
     Artifact,
@@ -48,6 +49,8 @@ from backend.core.clickhouse.constants import (
     DurableBatch,
     agg_v2_dual_write_enabled,
     agg_v2_read_enabled,
+    perf_dims_v2_dual_write_enabled,
+    perf_dims_v2_read_enabled,
 )
 from backend.core.clickhouse.constants import (
     _SYSTEM_MATERIALIZED_CF_SPECS as _SYSTEM_MATERIALIZED_CF_SPECS,
@@ -133,6 +136,12 @@ def _domain_tables(domain: str) -> tuple[str, ...]:
         and (agg_v2_dual_write_enabled() or agg_v2_read_enabled())
     ):
         return (*tables, REQUEST_AGGREGATES_V2_TABLE)
+    if (
+        domain == "performance_dimensions"
+        and PERFORMANCE_DIMENSIONS_V2_TABLE not in tables
+        and (perf_dims_v2_dual_write_enabled() or perf_dims_v2_read_enabled())
+    ):
+        return (*tables, PERFORMANCE_DIMENSIONS_V2_TABLE)
     return tables
 
 
@@ -174,6 +183,8 @@ def _batch_derived_tables(table: str) -> tuple[str, ...]:
     targets = _BATCH_DERIVED_TABLES.get(table, ())
     if table == "request_aggregates" and agg_v2_dual_write_enabled():
         return (*targets, REQUEST_AGGREGATES_V2_TABLE)
+    if table == "performance_minute_dimensions" and perf_dims_v2_dual_write_enabled():
+        return (*targets, PERFORMANCE_DIMENSIONS_V2_TABLE)
     return targets
 
 

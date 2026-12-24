@@ -282,7 +282,7 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
     ):
         assert column in summary
     assert "ALTER TABLE" not in sql
-    assert sql.count("CREATE TABLE IF NOT EXISTS") == 3
+    assert sql.count("CREATE TABLE IF NOT EXISTS") == 4
 
 
 def test_event_id_is_128_bit_valid_uuid_and_deterministic() -> None:
@@ -2922,6 +2922,26 @@ def test_request_schema_defines_request_aggregates_v2_without_projection() -> No
 
     rewritten = _schema()
     assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2'" not in rewritten
+
+
+@pytest.mark.no_postgres
+def test_performance_schema_defines_performance_minute_dimensions_v2() -> None:
+    perf_sql = (SQL_ROOT / "performance_schema.sql").read_text()
+    v1_body = _create_body(perf_sql, "performance_minute_dimensions")
+    v2_body = _create_body(perf_sql, "performance_minute_dimensions_v2")
+    v1_cols = [line.strip().rstrip(",") for line in v1_body.splitlines() if line.strip()]
+    v2_cols = [line.strip().rstrip(",") for line in v2_body.splitlines() if line.strip()]
+    assert v2_cols == [*v1_cols, "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1"]
+
+    start = perf_sql.index("CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2\n")
+    v2 = " ".join(perf_sql[start : perf_sql.index(";", start)].split())
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions_v2', '{replica}')" in v2
+    assert "PARTITION BY toYYYYMMDD(bucket_start)" in v2
+    assert "ORDER BY (service_id, dimension, bucket_start, value, batch_id)" in v2
+    assert "TTL bucket_start + INTERVAL 30 DAY" in v2
+
+    rewritten = _schema()
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions_v2'" not in rewritten
 
 
 @pytest.mark.no_postgres

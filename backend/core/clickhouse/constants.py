@@ -83,6 +83,25 @@ def request_aggregates_read_table() -> str:
     return REQUEST_AGGREGATES_V2_TABLE if agg_v2_read_enabled() else REQUEST_AGGREGATES_TABLE
 
 
+PERFORMANCE_DIMENSIONS_TABLE = "performance_minute_dimensions"
+PERFORMANCE_DIMENSIONS_V2_TABLE = "performance_minute_dimensions_v2"
+
+
+def perf_dims_v2_dual_write_enabled() -> bool:
+    """True when ``performance_dimensions`` writes, deletes, and reap checks also cover ``performance_minute_dimensions_v2``."""
+    return _env_flag_enabled("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE")
+
+
+def perf_dims_v2_read_enabled() -> bool:
+    """True when ``performance_dimensions`` SQL reads target ``performance_minute_dimensions_v2``."""
+    return _env_flag_enabled("HIGH_SCALE_PERF_DIMS_V2_READ")
+
+
+def performance_dimensions_read_table() -> str:
+    """Return the active source table for ``performance_dimensions`` reads."""
+    return PERFORMANCE_DIMENSIONS_V2_TABLE if perf_dims_v2_read_enabled() else PERFORMANCE_DIMENSIONS_TABLE
+
+
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
     {
         "high_scale_batch_publications",
@@ -104,6 +123,7 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "origin_minute_summary",
         "origin_minute_dimensions",
         "performance_minute_dimensions",
+        "performance_minute_dimensions_v2",
         "performance_minute_summary",
         "performance_scatter_samples",
         "security_minute_dimensions",

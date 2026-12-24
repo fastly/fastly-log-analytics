@@ -1381,6 +1381,69 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
     assert [t for t, _ in calls] == ["request_aggregates", "request_aggregates_v2"]
 
 
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import UUID
+
+    b1, b2, b3 = (str(UUID(int=i)) for i in (1, 2, 3))
+    calls: list[tuple[str, str]] = []
+    single_counts = {"performance_minute_dimensions": 0, "performance_minute_dimensions_v2": 0}
+    batch_present: dict[str, set[str]] = {
+        "performance_minute_dimensions": {b1},
+        "performance_minute_dimensions_v2": {b2},
+    }
+    v2_override: object = None
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
+            table = sql.split("`")[1]
+            calls.append((table, sql))
+            if "SELECT count() AS row_count" in sql:
+                if table == "performance_minute_dimensions_v2" and v2_override is not None:
+                    return v2_override
+                return [{"row_count": single_counts[table]}]
+            if table == "performance_minute_dimensions_v2" and v2_override is not None:
+                return v2_override
+            return [{"batch_id": bid} for bid in sorted(batch_present[table]) if bid in sql]
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
+
+    monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", raising=False)
+    assert checker("svc-b", "performance_dimensions", b3) is True
+    assert [t for t, _ in calls] == ["performance_minute_dimensions"]
+    calls.clear()
+    assert checker.batch("svc-b", {"performance_dimensions": {b1, b2, b3}}) == frozenset({b2, b3})  # type: ignore[attr-defined]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions"]
+
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "1")
+    calls.clear()
+    assert checker("svc-b", "performance_dimensions", b3) is True
+    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+
+    calls.clear()
+    single_counts["performance_minute_dimensions_v2"] = 4
+    assert checker("svc-b", "performance_dimensions", b3) is False
+    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+
+    calls.clear()
+    single_counts["performance_minute_dimensions"] = 2
+    assert checker("svc-b", "performance_dimensions", b3) is False
+    assert [t for t, _ in calls] == ["performance_minute_dimensions"]
+
+    calls.clear()
+    single_counts["performance_minute_dimensions"] = 0
+    v2_override = [{"row_count": "bad"}]
+    assert checker("svc-b", "performance_dimensions", b3) is False
+    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+
+    v2_override = None
+    calls.clear()
+    assert checker.batch("svc-b", {"performance_dimensions": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+    assert b1 not in calls[1][1]
+    assert b2 in calls[1][1] and b3 in calls[1][1]
+
+
 def test_reaper_batches_source_statuses_for_keys_per_source_domain_group(seed, monkeypatch: pytest.MonkeyPatch) -> None:
     batches: list[str] = []
     for i in range(5):

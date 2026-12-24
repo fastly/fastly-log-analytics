@@ -184,6 +184,11 @@ config:
   # queries to request_aggregates_v2.
   highScaleAggV2DualWrite: false
   highScaleAggV2Read: false
+  # Opt-in cutover flags for performance_minute_dimensions_v2. Dual-write mirrors
+  # writes, deletes, and stale-batch checks to both tables; read switches
+  # performance dimension queries to performance_minute_dimensions_v2.
+  highScalePerfDimsV2DualWrite: false
+  highScalePerfDimsV2Read: false
   corsOrigins: ""
   hotS3Endpoint: ""
   # Durable request_insight_hourly_v2 migration runs after readiness in bounded,

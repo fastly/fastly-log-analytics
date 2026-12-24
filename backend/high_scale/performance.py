@@ -21,6 +21,7 @@ from dataclasses import field as _dc_field
 from backend.core.cache_state import ch_origin_is, ch_outcome_in, ch_ratio_predicates
 from backend.core.cache_state import classify as classify_cache_state
 from backend.core.catalog import VALID_NAME_RE
+from backend.core.clickhouse.constants import performance_dimensions_read_table
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     _FIELD_DIMENSIONS,
@@ -499,10 +500,11 @@ def _legacy_dim_windows(
     if edges is not None:
         params.update(edges.params)
     params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
+    perf_table = performance_dimensions_read_table()
     rows = service.client.execute(
         "/* perf:legacy_windows */ "
         "SELECT toStartOfHour(bucket_start) AS hr, min(bucket_start) AS lo, max(bucket_start) AS hi "
-        f"FROM performance_minute_dimensions WHERE {where} "
+        f"FROM {perf_table} WHERE {where} "
         "AND semantic_version < {dimensions_semantic_version:UInt8} GROUP BY hr ORDER BY hr",
         params,
     )
@@ -677,10 +679,11 @@ def _hybrid_dim_percentile_rows(
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+    perf_table = performance_dimensions_read_table()
     proj_leg = (
         "SELECT value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w "
-        f"FROM performance_minute_dimensions WHERE {proj_where} AND NOT ({proj_excl})"
+        f"FROM {perf_table} WHERE {proj_where} AND NOT ({proj_excl})"
     )
     facts_leg = (
         "SELECT value, cnt AS latency_count, toNullable(sum_us) AS latency_sum_ms, "
@@ -753,10 +756,11 @@ def _hybrid_dim_percentile_batch(
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+    perf_table = performance_dimensions_read_table()
     proj_leg = (
         "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w "
-        f"FROM performance_minute_dimensions WHERE {proj_where} "
+        f"FROM {perf_table} WHERE {proj_where} "
         f"AND dimension IN ({placeholders}) AND NOT ({proj_excl})"
     )
     facts_leg = (
@@ -1046,13 +1050,13 @@ def _projection_percentile_batch(
     proj_where = visible_publication_fence_sql("performance_dimensions")
     params["limit"] = _TOP_N
     params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
+    perf_table = performance_dimensions_read_table()
     stage1_proj = (
-        "SELECT dimension, value, latency_count FROM performance_minute_dimensions "
-        f"PREWHERE {proj_prewhere} WHERE {proj_where}"
+        f"SELECT dimension, value, latency_count FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
     )
     stage2_proj = (
         "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
-        "latency_sk_v, latency_sk_w FROM performance_minute_dimensions "
+        f"latency_sk_v, latency_sk_w FROM {perf_table} "
         f"PREWHERE {proj_prewhere} WHERE {proj_where} "
         "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
     )
@@ -1102,9 +1106,9 @@ def _projection_percentile_batch(
             "WHERE (dimension, value) IN (SELECT dimension, value FROM eligible))"
         )
     else:
-        stage1_source = f"performance_minute_dimensions PREWHERE {proj_prewhere} WHERE {proj_where}"
+        stage1_source = f"{perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
         stage2_source = (
-            f"performance_minute_dimensions PREWHERE {proj_prewhere} WHERE {proj_where} "
+            f"{perf_table} PREWHERE {proj_prewhere} WHERE {proj_where} "
             "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
         )
     min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
@@ -1124,7 +1128,7 @@ def _projection_percentile_batch(
         "  count() AS legacy_rows, "
         "  minMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_lo_map, "
         "  maxMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_hi_map "
-        "  FROM performance_minute_dimensions "
+        f"  FROM {perf_table} "
         f"  PREWHERE {proj_prewhere} "
         f"  WHERE {proj_where} AND semantic_version < {{dimensions_semantic_version:UInt8}} "
         "  GROUP BY dimension"
@@ -1176,7 +1180,7 @@ def _projection_percentile_rows(
     fallback_to_facts: bool = True,
 ) -> list[dict[str, Any]]:
     where, params = _where(service.service_id, "performance_dimensions", start_time, end_time, dimension=dimension)
-    source = f"performance_minute_dimensions WHERE {where}"
+    source = f"{performance_dimensions_read_table()} WHERE {where}"
     if edges:
         params.update(edges.params)
         key = "custom_fields['asn']" if dimension == "asn" else "url"
@@ -2032,6 +2036,7 @@ def performance_aggregates(
                 "f": serialize_filters_for_key(filters),
                 "sb": sort_by,
                 "sec": sorted(wanted),
+                "t": performance_dimensions_read_table(),
             },
         )
         cached = _perf_memo.get_with_telemetry(cache_key)

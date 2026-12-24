@@ -2209,6 +2209,99 @@ def test_request_aggregates_v2_dual_write_delete_and_derived_cleanup(settings, m
         client.close()
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("dual_write", "read_v2", "expected_tables"),
+    [
+        (None, None, ("performance_minute_dimensions",)),
+        ("1", None, ("performance_minute_dimensions", "performance_minute_dimensions_v2")),
+        (None, "1", ("performance_minute_dimensions", "performance_minute_dimensions_v2")),
+        ("1", "1", ("performance_minute_dimensions", "performance_minute_dimensions_v2")),
+    ],
+)
+def test_domain_tables_and_stale_batch_probe_include_perf_dims_v2_when_flag_enabled(
+    settings,
+    monkeypatch,
+    dual_write: str | None,
+    read_v2: str | None,
+    expected_tables: tuple[str, ...],
+) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    if dual_write is None:
+        monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", raising=False)
+    else:
+        monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", dual_write)
+    if read_v2 is None:
+        monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_READ", raising=False)
+    else:
+        monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", read_v2)
+
+    assert ch._domain_tables("performance_dimensions") == expected_tables
+
+    probe_sqls: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        probe_sqls.append(data["query"])
+        return []
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        assert c._filter_empty_stale_batches("svc_alpha", "performance_dimensions", {bid: 1}) == {bid}
+    finally:
+        c.close()
+
+    assert len(probe_sqls) == len(expected_tables)
+    for table, sql in zip(expected_tables, probe_sqls, strict=True):
+        assert f"FROM `{table}` " in sql
+        assert f"PREWHERE batch_id IN (toUUID('{bid}'))" in sql
+        assert "dimension = 'status'" not in sql
+
+
+@pytest.mark.no_postgres
+def test_performance_minute_dimensions_v2_dual_write_delete_and_derived_cleanup(settings, monkeypatch) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    seen: list[str] = []
+    v2_present = False
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        sql = req.url.params.get("query") or query_form(req)["query"][0]
+        if "SELECT 1 AS found FROM `performance_minute_dimensions_v2`" in sql:
+            seen.append("probe:performance_minute_dimensions_v2")
+            return httpx.Response(200, json={"data": [{"found": 1}] if v2_present else []})
+        if "DELETE WHERE" in sql:
+            seen.append(f"delete:{sql.split('`')[1]}")
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, content=b"")
+
+    client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
+    try:
+        monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", raising=False)
+        client.delete_derived_batch_rows("performance_minute_dimensions", bid, service_id="svc-1")
+        assert seen == []
+        client.delete_batch_rows("performance_minute_dimensions", bid)
+        assert seen == ["delete:performance_minute_dimensions"]
+
+        seen.clear()
+        monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "1")
+        client.delete_derived_batch_rows("performance_minute_dimensions", bid, service_id="svc-1")
+        assert seen == ["probe:performance_minute_dimensions_v2"]
+
+        seen.clear()
+        v2_present = True
+        client.delete_derived_batch_rows("performance_minute_dimensions", bid, service_id="svc-1")
+        assert seen == ["probe:performance_minute_dimensions_v2", "delete:performance_minute_dimensions_v2"]
+
+        seen.clear()
+        client.delete_batch_rows("performance_minute_dimensions", bid)
+        assert seen == [
+            "delete:performance_minute_dimensions",
+            "delete:performance_minute_dimensions_v2",
+        ]
+    finally:
+        client.close()
+
+
 _FENCE_SNAPSHOT_AT = datetime(2026, 12, 14, 10, 0, 0, 250000, tzinfo=UTC)
 _BATCH_A = str(UUID(int=1))
 _BATCH_B = str(UUID(int=2))

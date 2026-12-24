@@ -18,9 +18,11 @@ if TYPE_CHECKING:
 from backend.core.cache_state import _CH_WHITESPACE, _SUFFIX_RUN, _base_regex, ch_outcome_in
 from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse.constants import (
+    PERFORMANCE_DIMENSIONS_V2_TABLE,
     REQUEST_AGGREGATES_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
+    perf_dims_v2_dual_write_enabled,
 )
 from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (  # noqa: F401
@@ -713,6 +715,8 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
         secondary_tables: tuple[str, ...] = ()
         if batch.domain in _ORIGIN_COLUMNS:
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
+            if batch.domain == "performance_dimensions" and perf_dims_v2_dual_write_enabled():
+                secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
             defaults: dict[str, Any] = (
                 {

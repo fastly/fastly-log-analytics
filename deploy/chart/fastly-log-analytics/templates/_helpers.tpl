@@ -124,6 +124,14 @@ plus ClickHouse analytical store settings.
 - name: HIGH_SCALE_AGG_V2_READ
   value: "true"
 {{- end }}
+{{- if .Values.config.highScalePerfDimsV2DualWrite }}
+- name: HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE
+  value: "true"
+{{- end }}
+{{- if .Values.config.highScalePerfDimsV2Read }}
+- name: HIGH_SCALE_PERF_DIMS_V2_READ
+  value: "true"
+{{- end }}
 {{- if include "fastly-log-analytics.hasSecret" . }}
 - name: VALKEY_URL
   valueFrom:

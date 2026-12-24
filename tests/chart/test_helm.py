@@ -125,6 +125,37 @@ def test_agg_v2_flags_default_off_and_wire_backend_and_worker() -> None:
 
 
 @pytest.mark.no_postgres
+def test_perf_dims_v2_flags_default_off_and_wire_backend_and_worker() -> None:
+    default_docs = _render(*STANDARD)
+    for component in ("backend", "worker"):
+        env = _env(_deployment(default_docs, component))
+        assert "HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE" not in env
+        assert "HIGH_SCALE_PERF_DIMS_V2_READ" not in env
+
+    dual_docs = _render(*STANDARD, "config.highScalePerfDimsV2DualWrite=true")
+    for component in ("backend", "worker"):
+        env = _env(_deployment(dual_docs, component))
+        assert env["HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE"]["value"] == "true"
+        assert "HIGH_SCALE_PERF_DIMS_V2_READ" not in env
+
+    read_docs = _render(*STANDARD, "config.highScalePerfDimsV2Read=true")
+    for component in ("backend", "worker"):
+        env = _env(_deployment(read_docs, component))
+        assert "HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE" not in env
+        assert env["HIGH_SCALE_PERF_DIMS_V2_READ"]["value"] == "true"
+
+    both_docs = _render(
+        *STANDARD,
+        "config.highScalePerfDimsV2DualWrite=true",
+        "config.highScalePerfDimsV2Read=true",
+    )
+    for component in ("backend", "worker"):
+        env = _env(_deployment(both_docs, component))
+        assert env["HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE"]["value"] == "true"
+        assert env["HIGH_SCALE_PERF_DIMS_V2_READ"]["value"] == "true"
+
+
+@pytest.mark.no_postgres
 def test_cursor_secret_is_required_for_high_scale_backends() -> None:
     error = _render_error(f"secrets.metadataDsn={_PG}")
 

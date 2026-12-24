@@ -32,7 +32,12 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from backend.core.clickhouse.constants import REQUEST_AGGREGATES_V2_TABLE, agg_v2_dual_write_enabled
+from backend.core.clickhouse.constants import (
+    PERFORMANCE_DIMENSIONS_V2_TABLE,
+    REQUEST_AGGREGATES_V2_TABLE,
+    agg_v2_dual_write_enabled,
+    perf_dims_v2_dual_write_enabled,
+)
 from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
 
@@ -144,6 +149,8 @@ def _publication_tables_for_domain(domain: str) -> tuple[str, ...]:
         return ()
     if domain == "request_aggregate" and agg_v2_dual_write_enabled():
         return (table, REQUEST_AGGREGATES_V2_TABLE)
+    if domain == "performance_dimensions" and perf_dims_v2_dual_write_enabled():
+        return (table, PERFORMANCE_DIMENSIONS_V2_TABLE)
     return (table,)
 
 
