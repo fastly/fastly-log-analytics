@@ -2,8 +2,10 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ManifestFile } from "./dashboard/manifest";
+import { wholeReadLimits } from "./dashboard/parquet-projection";
+import { wholeFileIdentity } from "./dashboard/projected-read";
 import { RumRows } from "./rum-residual";
 import { decodeRumSummary, emptyRumSummary, queryRumWireFromRollup, type RumRollupSource } from "./rum-rollup";
 
@@ -248,6 +250,90 @@ describe("RUM rows no summary covers", () => {
       const wire = await queryRumWireFromRollup(source, { start_time: day, end_time: nextDay + HOUR });
       expect(fetched.filter((key) => key.includes("/client_"))).toHaveLength(2);
       expect(wire!.errors[0]).toMatchObject({ file: "app.js", count: 4 });
+    }
+  });
+
+  it("passes canonical rum wholeFileIdentity and expectedEtag on raw residual reads with and without fetchRange", async () => {
+    const before = START - WINDOW;
+    const from = START - 100_000;
+    const vitalsBytes = rawVitals([{ at: from, req_id: "view-0", metric_value: 2100 }]);
+    const errorsBytes = fixture("errors");
+    const summaryBytes = fixture("summary");
+    const vitals: ManifestFile = {
+      ...windowFile("vitals", before, "a"),
+      size: vitalsBytes.byteLength,
+      etag: '"etag-vitals-1"',
+    };
+    const errors: ManifestFile = {
+      ...windowFile("errors", before, "a"),
+      size: errorsBytes.byteLength,
+      etag: '"etag-errors-1"',
+    };
+    const summary: ManifestFile = {
+      ...windowFile("summary", START, "b"),
+      size: summaryBytes.byteLength,
+      etag: '"etag-summary-1"',
+    };
+    const buffers = new Map<string, ArrayBuffer>([
+      [vitals.key, vitalsBytes],
+      [errors.key, errorsBytes],
+      [summary.key, summaryBytes],
+    ]);
+
+    const savedLimits = { ...wholeReadLimits };
+    try {
+      for (const mode of ["no-range", "whole-first", "hasFile-hit"] as const) {
+        Object.assign(
+          wholeReadLimits,
+          mode === "hasFile-hit" ? { anyUpToBytes: 0, closedHourUpToBytes: 0 } : savedLimits,
+        );
+        const withRange = mode !== "no-range";
+        const hasFile = vi.fn(async () => mode === "hasFile-hit");
+        const fetchFile = vi.fn(async (key: string) => ({
+          bytes: buffers.get(key)!.slice(0),
+          cached: mode === "hasFile-hit",
+        }));
+        const source: RumRollupSource = {
+          cacheScope: "fixture-session:",
+          async fetchJson(url) {
+            const wanted = new URL(url, "http://localhost").searchParams.get("view") === "summary";
+            return {
+              files: wanted ? [summary] : [vitals, errors],
+              next_cursor: null,
+              complete: true,
+            };
+          },
+          fetchFile,
+          ...(withRange
+            ? {
+                hasFile,
+                fetchRange: async (file: ManifestFile, start: number, end: number) =>
+                  buffers.get(file.key)!.slice(start, end),
+              }
+            : {}),
+        };
+
+        const wire = await queryRumWireFromRollup(source, { start_time: from, end_time: START + WINDOW });
+        expect(wire).not.toBeNull();
+        for (const file of [vitals, errors]) {
+          const expectedIdentity = wholeFileIdentity("fixture-session", file, "rum");
+          expect(expectedIdentity).toBe(wholeFileIdentity("fixture-session:", file, "rum"));
+          expect(fetchFile).toHaveBeenCalledWith(file.key, undefined, {
+            identity: expectedIdentity,
+            expectedEtag: file.etag,
+          });
+          if (mode === "hasFile-hit") {
+            expect(hasFile).toHaveBeenCalledWith(file.key, {
+              identity: expectedIdentity,
+              expectedEtag: file.etag,
+            });
+          } else {
+            expect(hasFile).not.toHaveBeenCalled();
+          }
+        }
+      }
+    } finally {
+      Object.assign(wholeReadLimits, savedLimits);
     }
   });
 });

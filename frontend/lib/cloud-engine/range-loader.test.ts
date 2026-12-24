@@ -32,6 +32,8 @@ import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollu
 import { clearRollupQueryCache, emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { dashboardManifestCacheScope } from "./dashboard/sources";
 import { planParquetProjection, readWholeParquetFooter, wholeReadLimits } from "./dashboard/parquet-projection";
+import { wholeFileIdentity } from "./dashboard/projected-read";
+import { queryRumWireFromRollup } from "./rum-rollup";
 import { valueScanColumns } from "./value";
 import { assetsScanColumns } from "./assets";
 import { MAX_REGISTERED_BYTES } from "./dashboard/budget";
@@ -3199,11 +3201,11 @@ describe("Cloud first-page analytical range loading", () => {
           { state: "pending" }, { state: "error", status: 503 },
         ]);
       }
-      expect(requests).toBe(fallback ? 2 : path === "/api/insights/rollup" ? 3 : path === "/api/insights" ? 2 : 1);
+      expect(requests).toBe(fallback ? 2 : path === "/api/insights/rollup" ? 2 : path === "/api/insights" ? 2 : 1);
       expect(rawRequests).toBe(fallback ? 2 : 1);
       if (path === "/api/insights/rollup") {
         expect(source.fetchJson.mock.calls.map(([url]) => new URL(url, "http://localhost").searchParams.get("view") ?? "raw"))
-          .toEqual(["summary", "summary", "raw"]);
+          .toEqual(["summary", "raw"]);
       }
       expect(source.fetchFile).not.toHaveBeenCalled();
       expect(source.fetchRange).not.toHaveBeenCalled();
@@ -3511,5 +3513,183 @@ describe("Cloud first-page analytical range loading", () => {
     expect(await postResetRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     expect(fetchedRanges.length).toBe(4);
     postResetRead.release?.();
+  });
+
+  it("shares whole-file RUM cache identity between /rum clean and filtered reads while isolating projected request keys", async () => {
+    const windowMs = 480_000;
+    const rangeFromMs = Date.parse(from);
+    const midMs = rangeFromMs + windowMs;
+    const rangeEndMs = midMs + windowMs;
+    const rangeFrom = new Date(rangeFromMs).toISOString();
+    const rangeTo = new Date(rangeEndMs).toISOString();
+    const at = new Date(rangeFromMs + 1000);
+    const vitalsBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [at] },
+        { name: "metric_name", type: "STRING", data: ["LCP"] },
+        { name: "metric_value", type: "DOUBLE", data: [1800] },
+        { name: "pathname", type: "STRING", data: ["/home"] },
+        { name: "browser", type: "STRING", data: ["Chrome"] },
+        { name: "os", type: "STRING", data: ["Linux"] },
+        { name: "device", type: "STRING", data: ["desktop"] },
+        { name: "cid", type: "STRING", data: ["c1"] },
+        { name: "req_id", type: "STRING", data: ["r1"] },
+      ],
+    });
+    const errorsBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [at] },
+        { name: "pathname", type: "STRING", data: ["/home"] },
+        { name: "error_message", type: "STRING", data: ["Boom"] },
+        { name: "error_file", type: "STRING", data: ["app.js"] },
+        { name: "error_line", type: "INT32", data: [10] },
+        { name: "error_col", type: "INT32", data: [5] },
+        { name: "cid", type: "STRING", data: ["c1"] },
+        { name: "req_id", type: "STRING", data: ["r1"] },
+      ],
+    });
+    const summaryBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "kind", type: "STRING", data: ["metric"] },
+        { name: "bucket", type: "INT64", data: [BigInt(midMs)] },
+        { name: "key", type: "STRING", data: ["LCP"] },
+        { name: "count", type: "INT64", data: [BigInt(1)] },
+      ],
+      kvMetadata: [{ key: "flp_rum_summary", value: "1" }],
+    });
+    const reqBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [at] },
+        { name: "url", type: "STRING", data: ["/home"] },
+        { name: "status", type: "INT32", data: [200] },
+      ],
+    });
+    const vitalsEntry: ManifestFile = {
+      key: `processed/rum/client_vitals/year=2026/month=11/day=01/hour=00/window=${rangeFromMs / 1000}-${midMs / 1000}-a-n1.parquet`,
+      start: rangeFrom,
+      end: new Date(midMs).toISOString(),
+      size: vitalsBytes.byteLength,
+      rows: 1,
+      etag: '"etag-rum-vitals-1"',
+    };
+    const errorsEntry: ManifestFile = {
+      key: `processed/rum/client_errors/year=2026/month=11/day=01/hour=00/window=${rangeFromMs / 1000}-${midMs / 1000}-a-n1.parquet`,
+      start: rangeFrom,
+      end: new Date(midMs).toISOString(),
+      size: errorsBytes.byteLength,
+      rows: 1,
+      etag: '"etag-rum-errors-1"',
+    };
+    const summaryEntry: ManifestFile = {
+      key: `processed/rum/summary/year=2026/month=11/day=01/hour=00/summary=${midMs / 1000}-${rangeEndMs / 1000}-b-n1.parquet`,
+      start: new Date(midMs).toISOString(),
+      end: rangeTo,
+      size: summaryBytes.byteLength,
+      rows: 1,
+      etag: '"etag-rum-summary-1"',
+    };
+    const requestEntry: ManifestFile = {
+      key: "processed/request/year=2026/month=11/day=01/hour=00/proj-iso.parquet",
+      start: rangeFrom,
+      end: new Date(midMs).toISOString(),
+      size: reqBytes.byteLength,
+      rows: 1,
+      etag: '"etag-req-iso-1"',
+    };
+    const buffers = new Map<string, ArrayBuffer>([
+      [vitalsEntry.key, vitalsBytes],
+      [errorsEntry.key, errorsBytes],
+      [summaryEntry.key, summaryBytes],
+      [requestEntry.key, reqBytes],
+    ]);
+    const wholeCache = new Map<string, ArrayBuffer>();
+    const rawModes: Array<{ key: string; identity?: string; expectedEtag?: string }> = [];
+    let rawNetworkFetches = 0;
+    const cacheKeyOf = (key: string, mode?: { identity?: string; expectedEtag?: string }) =>
+      JSON.stringify([key, mode?.identity ?? null, mode?.expectedEtag ?? null]);
+    const mutableSource = source as unknown as {
+      hasFile?: (key: string, mode?: { identity?: string; expectedEtag?: string }) => Promise<boolean>;
+    };
+
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    try {
+      vi.mocked(fetchManifest).mockImplementation(async (_fn, _from, _to, _sig, dataset, view) => {
+        if (dataset === "rum") {
+          return {
+            files: view === "summary" ? [summaryEntry] : [vitalsEntry, errorsEntry],
+            complete: true,
+          };
+        }
+        return { files: [requestEntry], complete: true };
+      });
+      source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) =>
+        buffers.get(entry.key)!.slice(start, end));
+      mutableSource.hasFile = async (key: string, mode?: { identity?: string; expectedEtag?: string }) =>
+        wholeCache.has(cacheKeyOf(key, mode));
+      source.fetchFile.mockImplementation(async (
+        key: string,
+        _sig?: AbortSignal,
+        mode?: { identity?: string; expectedEtag?: string },
+      ) => {
+        const isRawRum = key === vitalsEntry.key || key === errorsEntry.key;
+        const cacheKey = cacheKeyOf(key, mode);
+        if (isRawRum) rawModes.push({ key, identity: mode?.identity, expectedEtag: mode?.expectedEtag });
+        const hit = wholeCache.get(cacheKey);
+        if (hit) return { bytes: hit.slice(0), cached: true };
+        if (isRawRum) rawNetworkFetches++;
+        const buf = buffers.get(key)!;
+        wholeCache.set(cacheKey, buf.slice(0));
+        return { bytes: buf.slice(0), cached: false };
+      });
+
+      const unscopedSource = cloudFileSource(undefined);
+      expect(unscopedSource.cacheScope).toBe("fixture-session:");
+      expect(await queryRumWireFromRollup(unscopedSource, { start_time: rangeFrom, end_time: rangeTo })).not.toBeNull();
+      expect(rawNetworkFetches).toBe(2);
+
+      const filteredUnscoped = await ensureCloudRange(rangeFrom, rangeTo, signal, ["rum"]);
+      expect(await filteredUnscoped.executeSql("SELECT count(*)::INT AS n FROM client_vitals")).toEqual([{ n: 1 }]);
+      expect(await filteredUnscoped.executeSql("SELECT count(*)::INT AS n FROM client_errors")).toEqual([{ n: 1 }]);
+      filteredUnscoped.release?.();
+      expect(rawNetworkFetches).toBe(2);
+
+      for (const entry of [vitalsEntry, errorsEntry]) {
+        const expected = {
+          key: entry.key,
+          identity: wholeFileIdentity("fixture-session", entry, "rum"),
+          expectedEtag: entry.etag,
+        };
+        expect(rawModes.filter((call) => call.key === entry.key)).toEqual([expected, expected]);
+      }
+
+      const scopedSource = cloudFileSource("svc-1");
+      expect(await queryRumWireFromRollup(scopedSource, { start_time: rangeFrom, end_time: rangeTo })).not.toBeNull();
+      expect(rawNetworkFetches).toBe(4);
+
+      const filteredScoped = await ensureCloudRange(rangeFrom, rangeTo, signal, ["rum"], { serviceId: "svc-1" });
+      expect(await filteredScoped.executeSql("SELECT count(*)::INT AS n FROM client_vitals")).toEqual([{ n: 1 }]);
+      expect(await filteredScoped.executeSql("SELECT count(*)::INT AS n FROM client_errors")).toEqual([{ n: 1 }]);
+      filteredScoped.release?.();
+      expect(rawNetworkFetches).toBe(4);
+
+      const projRead = await ensureCloudRange(rangeFrom, rangeTo, signal, ["request"], {
+        projection: { columns: ["timestamp", "url"] },
+      });
+      expect(await projRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 1 }]);
+      projRead.release?.();
+
+      const engine = getDuckDBEngine();
+      const projScopedKey = JSON.stringify([
+        "fixture-session", "", "request", requestEntry.key, requestEntry.etag, requestEntry.size, "",
+        "strong-etag-v1", "projection", "timestamp", "url",
+      ]);
+      const reqWholeKey = wholeFileIdentity("fixture-session", requestEntry, "request");
+      expect(engine.getFileMeta(projScopedKey)).toBeDefined();
+      expect(engine.getFileMeta(reqWholeKey)).toBeUndefined();
+      expect(derived.has(JSON.stringify([requestEntry.key, projScopedKey]))).toBe(true);
+      expect(derived.has(JSON.stringify([requestEntry.key, reqWholeKey]))).toBe(false);
+    } finally {
+      delete mutableSource.hasFile;
+    }
   });
 });
