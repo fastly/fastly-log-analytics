@@ -352,6 +352,47 @@ def _burst_ordinal_fallback_stride(span_s: float, stride: int) -> int:
     return min(stride, 10) if span_s > 86400 and stride >= 8 else 1
 
 
+def _network_time_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
+    """Return disjoint ``[lo, hi)`` UTC epoch-second windows sampling ~1/``stride`` of ``[start, end)``."""
+    if stride <= 1:
+        return []
+    start_ts, end_ts = _to_utc_epoch_s(start), _to_utc_epoch_s(end)
+    span_s = end_ts - start_ts
+    if span_s <= stride:
+        return []
+    target_sampled_s = max(1, span_s // stride)
+    n_windows = min(16, max(1, target_sampled_s // 120)) if target_sampled_s >= 120 else 1
+    win_s = max(1, target_sampled_s // n_windows)
+    step_s = span_s // n_windows
+    windows: list[tuple[int, int]] = []
+    for i in range(n_windows):
+        slot_lo = start_ts + i * step_s
+        slot_hi = end_ts if i == n_windows - 1 else start_ts + (i + 1) * step_s
+        slot_dur = slot_hi - slot_lo
+        w_dur = min(win_s, slot_dur)
+        if w_dur <= 0:
+            continue
+        slack = slot_dur - w_dur
+        offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
+        windows.append((slot_lo + offset, slot_lo + offset + w_dur))
+    return windows
+
+
+def _pad_and_merge_windows(
+    windows: list[tuple[int, int]], *, pad_s: int, min_ts: int, max_ts: int
+) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for lo, hi in windows:
+        p_lo, p_hi = max(min_ts, lo - pad_s), min(max_ts, hi + pad_s)
+        if p_hi <= p_lo:
+            continue
+        if merged and p_lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], p_hi))
+        else:
+            merged.append((p_lo, p_hi))
+    return merged
+
+
 def _network_time_sample_clause(
     stride: int,
     *,
@@ -426,21 +467,7 @@ def _network_time_sample_clause(
                     f" AND toStartOfInterval(event_timestamp, INTERVAL {win_s} SECOND) IN ({', '.join(slots)}){ord_sql}"
                 )
 
-    target_sampled_s = max(1, span_s // stride)
-    n_windows = min(16, max(1, target_sampled_s // 120)) if target_sampled_s >= 120 else 1
-    win_s = max(1, target_sampled_s // n_windows)
-    step_s = span_s // n_windows
-    windows = []
-    for i in range(n_windows):
-        slot_lo = start_ts + i * step_s
-        slot_hi = end_ts if i == n_windows - 1 else start_ts + (i + 1) * step_s
-        slot_dur = slot_hi - slot_lo
-        w_dur = min(win_s, slot_dur)
-        if w_dur <= 0:
-            continue
-        slack = slot_dur - w_dur
-        offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
-        windows.append((slot_lo + offset, slot_lo + offset + w_dur))
+    windows = _network_time_sample_windows(stride, start=start, end=end)
     return _pk_range_or_clause(windows) if windows else ""
 
 
@@ -496,6 +523,7 @@ _CORE_SECTIONS = frozenset(
 _SCATTER_SAMPLE = 2000
 _SHIELDING_ROUTE_LIMIT = 50
 _SHIELD_EXACT_MAX_ROWS = 10_000
+_SHIELD_EDGE_PAD_SECONDS = 60
 _TRANSPORT_FIELDS = ("tcp_rtt", "retrans", "ploss", "delivery_rate")
 _QUALITY_BAR_SPECS: tuple[tuple[str, str, str], ...] = (
     ("country", "country", ""),
@@ -640,11 +668,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                         ("count", est_shield_rows, shield_prids) if shield_prids else ("count", est_shield_rows)
                     )
         if est_shield_rows > _SHIELD_EXACT_MAX_ROWS and sh_span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
-            sh_join_stride = (
-                100
-                if sh_span_s >= 604800
-                else (50 if sh_span_s >= 172800 else (20 if sh_span_s >= 43200 else (10 if sh_span_s >= 21600 else 4)))
-            )
+            sh_join_stride = max(_network_sample_stride(sh_span_s), 10 if sh_span_s >= 21_600 else 4)
     filter_sql, filter_params = _filter_clause(service.service_id, filters)
     params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
     hop_ms = "coalesce(toFloat64OrNull(custom_fields['ottfb']), toFloat64OrNull(custom_fields['ttfb']) * 1000000.0)"
@@ -658,16 +682,43 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             edge_rid_filter = f" AND custom_fields['rid'] IN ({', '.join(prid_placeholders)})"
         else:
             edge_rid_filter = " AND custom_fields['rid'] != ''"
-        edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0" if sh_join_stride > 1 else ""
-        shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0" if sh_join_stride > 1 else ""
+        shield_time_filter = ""
+        edge_time_filter = ""
+        edge_hash = ""
+        shield_hash = ""
+        sh_count_scale: int | float = 1
+        if sh_join_stride > 1:
+            shield_windows = (
+                _network_time_sample_windows(sh_join_stride, start=start, end=end)
+                if start is not None and end is not None
+                else []
+            )
+            start_ts = _to_utc_epoch_s(start) if start is not None else 0
+            end_ts = _to_utc_epoch_s(end) if end is not None else 0
+            span_s = end_ts - start_ts
+            sampled_s = sum(hi - lo for lo, hi in shield_windows)
+            if shield_windows and span_s > 0 and sampled_s > 0 and span_s / sampled_s <= sh_join_stride * 2:
+                edge_windows = _pad_and_merge_windows(
+                    shield_windows, pad_s=_SHIELD_EDGE_PAD_SECONDS, min_ts=start_ts, max_ts=end_ts
+                )
+                shield_time_filter = _pk_range_or_clause(shield_windows)
+                edge_time_filter = _pk_range_or_clause(edge_windows)
+                raw_scale = span_s / sampled_s
+                sh_count_scale = (
+                    int(round(raw_scale)) if abs(raw_scale - round(raw_scale)) < 1e-6 else round(raw_scale, 4)
+                )
+            else:
+                edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0"
+                shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0"
+                sh_count_scale = sh_join_stride
         edge_sub = (
             f"SELECT custom_fields['rid'] AS rid, custom_fields['pop'] AS edge_pop, {hop_ms} AS hop_us "
-            f"FROM request_facts PREWHERE {_BASE_WHERE}{filter_sql} "
+            f"FROM request_facts PREWHERE {_BASE_WHERE}{edge_time_filter}{filter_sql} "
             f"AND custom_fields['edge'] IN ('true', '1', 'True', 'TRUE'){edge_rid_filter}{edge_hash}"
         )
         shield_sub = (
             f"SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS shield_pop, {hop_ms} AS hop_us "
-            f"FROM request_facts PREWHERE {_BASE_WHERE} "
+            f"FROM request_facts PREWHERE {_BASE_WHERE}{shield_time_filter} "
             f"AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') AND custom_fields['prid'] != ''{shield_hash}"
         )
         pairs = service.client.execute(
@@ -676,7 +727,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             "toFloat64(ifNotFinite(quants[2] / 1000.0, 0)) AS p95_ms, "
             "toFloat64(ifNotFinite(quants[3] / 1000.0, 0)) AS p99_ms "
             "FROM (SELECT e.edge_pop AS edge_pop, s.shield_pop AS shield_pop, "
-            f"count() * {sh_join_stride} AS requests, "
+            f"count() * {sh_count_scale} AS requests, "
             "quantilesTDigest(0.50, 0.95, 0.99)(e.hop_us - s.hop_us) AS quants "
             f"FROM ({edge_sub}) AS e INNER JOIN ({shield_sub}) AS s ON s.prid = e.rid GROUP BY edge_pop, shield_pop)",
             params,

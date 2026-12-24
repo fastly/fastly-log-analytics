@@ -2654,11 +2654,11 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     ((map_sql, _),) = client.matching("AS lat")
     assert "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat" in map_sql
 
-    # Shielding uses PREWHERE + deterministic join-key hash sampling + single-pass quantilesTDigest.
+    # Shielding uses PREWHERE + padded PK time-window sampling + single-pass quantilesTDigest.
     ((shield_sql, _),) = client.matching("INNER JOIN")
     assert "PREWHERE" in shield_sql
-    assert "cityHash64(custom_fields['rid']) % 20 = 0" in shield_sql
-    assert "cityHash64(custom_fields['prid']) % 20 = 0" in shield_sql
+    assert "event_timestamp >= toDateTime(" in shield_sql
+    assert "cityHash64" not in shield_sql
     assert "count() * 20 AS requests" in shield_sql
     assert "quantilesTDigest(0.50, 0.95, 0.99)" in shield_sql
     assert resp.shielding_analysis is not None and resp.shielding_analysis.rows[0].requests == 50
