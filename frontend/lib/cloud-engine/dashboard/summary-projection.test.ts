@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { parquetMetadata } from "hyparquet";
+import { parquetWriteBuffer } from "hyparquet-writer";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ManifestFile } from "./manifest";
 import * as parquetMod from "./parquet";
@@ -333,6 +334,40 @@ describe("readSummaryProjection", () => {
     const want = await groupRows([layoutBytes], spec, ["bundle", "bucket", "field", "value", "truncated", "count", "requests"]);
     expect(await groupRows(read.parts, spec, ["bundle", "bucket", "field", "value", "truncated", "count", "requests"]))
       .toEqual(want);
+  });
+
+  it("soft-merges summary gaps up to 256 KiB and leaves larger gaps separate while honoring wholeAboveShare", async () => {
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0.6 });
+    const buildGapped = (gapBytes: number, tailBytes: number) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{
+        key: "flp_summary_layout",
+        value: JSON.stringify({ v: 1, rg: [["overview"], ["sessions"], ["ins_source"], ["asset_urls"]] }),
+      }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview", "sessions", "ins_source", "asset_urls"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(0), new Date(0), new Date(0), new Date(0)] },
+        { name: "field", type: "STRING", data: ["", "", "", ""] },
+        { name: "value", type: "STRING", data: ["", "", "", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(1), BigInt(2), BigInt(3), BigInt(4)] },
+        { name: "payload", type: "STRING", data: ["a", "x".repeat(gapBytes), "b", "y".repeat(tailBytes)] },
+      ],
+    });
+    const spec = defineSummarySpec({ groups: ["overview", "ins_source"], columns: ["requests"] });
+
+    const mergeable = buildGapped(180 * 1024, 400 * 1024);
+    const mergeSource = fakeSource(mergeable);
+    const mergedRead = await readSummaryProjection(mergeSource, manifestFile(mergeable), spec);
+    expect(mergedRead.whole).toBe(false);
+    expect(dataRanges(mergeSource.net, mergeable)).toHaveLength(1);
+
+    const separate = buildGapped(300 * 1024, 600 * 1024);
+    const separateSource = fakeSource(separate);
+    const separateRead = await readSummaryProjection(separateSource, manifestFile(separate), spec);
+    expect(separateRead.whole).toBe(false);
+    expect(dataRanges(separateSource.net, separate)).toHaveLength(2);
   });
 
   it("reads hour bundles up to 1 MiB whole in one request to avoid multi-range HTTP 206 fan-out", async () => {
