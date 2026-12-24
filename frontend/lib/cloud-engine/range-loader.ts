@@ -11,9 +11,10 @@ import {
   type DerivedFile,
 } from "./dashboard/sources";
 import {
-  assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, parquetFooterIdentity, planParquetProjection,
-  readParquetFooter, readsWholeFirst, readWholeParquetFooter, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole,
-  timestampRowGroupFilter, wholeReadLimits, type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
+  assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, MAX_PASS1_FALLBACK_RANGES,
+  parquetFooterIdentity, planParquetProjection, readParquetFooter, readsWholeFirst, readWholeParquetFooter,
+  requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, timestampRowGroupFilter, wholeReadLimits,
+  type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
 import {
   effectiveProjectedColumnCount,
@@ -749,10 +750,42 @@ export async function ensureCloudRange(
       const preferWholeUpToBytes = projection?.preferWholeUpToBytes ?? 0;
       const rangeWindow = { fromMs: Date.parse(from), toMs: Date.parse(to) };
       const effectiveColumnCount = projectedColumns !== null ? effectiveProjectedColumnCount(projectedColumns) : 0;
+      const projectionNow = Date.now();
       const shouldReadWholeFirst = (file: typeof files[number], nowMs: number) =>
         readsWholeFirst(file, nowMs, projection?.columns ?? null)
         || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
+      const shouldFallbackToWholeForFile = (
+        file: typeof files[number],
+        targetPlan: { ranges: readonly { start: number; end: number }[] },
+        plannedBytes: number,
+        fullPlan: ParquetProjection,
+        cachedSavedBytes = 0,
+      ): boolean => {
+        if (shouldFallbackToWhole(targetPlan, file.size, plannedBytes)) return true;
+        if (fullPlan.rowGroups.length === 0) return false;
+        if (requiredAnyColumns && !fullPlan.presentColumns.some((col) => requiredAnyColumns.has(col))) return false;
+        if (wholeReadLimits.closedHourUpToBytes <= 0 || file.size > wholeReadLimits.closedHourUpToBytes) return false;
+        // Keep ranged Pass 2 reads when cached Pass 1 bytes already cover at least as much as the uncovered delta.
+        if (cachedSavedBytes > 0 && cachedSavedBytes >= plannedBytes) return false;
+        return targetPlan.ranges.length > MAX_PASS1_FALLBACK_RANGES
+          && readsWholeFirst(file, projectionNow, projection?.columns ?? null);
+      };
+      const planWholeFallback = (file: typeof files[number], plan: ParquetProjection) => {
+        const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+        const cachedPlan = file.etag ? uncoveredRangePlan(file.footerKey, plan) : null;
+        const useCached = Boolean(cachedPlan && cachedPlan.savedBytes > 0);
+        const targetRanges = useCached ? cachedPlan!.ranges : plan.ranges;
+        const targetBytes = useCached ? cachedPlan!.bytes : plannedRangeBytes;
+        const fallback = targetRanges.length > 0 && shouldFallbackToWholeForFile(
+          file,
+          { ranges: targetRanges },
+          targetBytes,
+          plan,
+          useCached ? cachedPlan!.savedBytes : 0,
+        );
+        return { fallback, wireBytes: fallback ? file.size : targetBytes };
+      };
       if (projectedColumns) {
         loading.update({ stage: "files" });
         const unknown = files.filter((file) => file.columns !== null && !engine.getFileMeta(file.scopedKey));
@@ -761,7 +794,7 @@ export async function ensureCloudRange(
           (sum, file) => sum + (engine.getFileMeta(file.scopedKey)?.byteLength ?? 0),
           0,
         );
-        const now = Date.now();
+        const now = projectionNow;
         const EARLY_PROBE_BATCH = 16;
         const earlyAbortOnBudget =
           projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > EARLY_PROBE_BATCH;
@@ -934,10 +967,9 @@ export async function ensureCloudRange(
           }
           if (whole) wholes.set(file.scopedKey, whole);
           plans.set(file.scopedKey, plan);
-          const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
           const fileWireBytes = whole
             ? (whole.cached ? 0 : file.size)
-            : (shouldFallbackToWhole(plan, file.size, plannedRangeBytes) ? file.size : plannedRangeBytes);
+            : planWholeFallback(file, plan).wireBytes;
           recordProbeBudget(file, plan.projectedBytes, fileWireBytes);
         };
         const throwEarlyOverBudget = (): never => {
@@ -1024,9 +1056,8 @@ export async function ensureCloudRange(
           if (!plan) return file.columns ? 0 : file.size;
           const held = wholes.get(file.scopedKey);
           if (held?.cached) return 0;
-          const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-          const willFetchWhole = Boolean(held) || shouldFallbackToWhole(plan, file.size, plannedRangeBytes);
-          return willFetchWhole ? file.size : plannedRangeBytes;
+          if (held) return file.size;
+          return planWholeFallback(file, plan).wireBytes;
         };
         const needed = activeFiles.reduce((total, file) => total + projectedBytesOf(file), 0);
         if (needed > byteLimit) {
@@ -1107,14 +1138,10 @@ export async function ensureCloudRange(
               plan = planForFile(file, await readWholeParquetFooter(held.bytes));
             }
             plan ??= planForFile(file, await readFooterWithSignal(file, sharedSignal, canPersist));
-            const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-            // When coalesced ranges already cover most of a file (e.g. heavily compacted multi-row-group
-            // files), fetch the file once via `fileSource.fetchFile` so concurrent page sections share a
-            // single in-flight/cached download instead of each pulling the file separately via ranges.
-            const cachedPlan = file.etag ? uncoveredRangePlan(file.footerKey, plan) : null;
-            const useWholeFallback = cachedPlan && cachedPlan.savedBytes > 0
-              ? cachedPlan.ranges.length > 0 && shouldFallbackToWhole({ ranges: cachedPlan.ranges }, file.size, cachedPlan.bytes)
-              : shouldFallbackToWhole(plan, file.size, plannedRangeBytes);
+            // When coalesced ranges cover most of a file or a closed-hour compact has high sparse
+            // fan-out (> MAX_PASS1_FALLBACK_RANGES), fetch the file once via `fileSource.fetchFile`
+            // so concurrent page sections share a single cached download instead of issuing HTTP 206s.
+            const { fallback: useWholeFallback } = planWholeFallback(file, plan);
             if (held || useWholeFallback) {
               const fetched = held ?? await fetchWholeWithSignal(file, sharedSignal);
               if (file.etag) evictFileRanges(file.footerKey);

@@ -584,10 +584,13 @@ async function enrichTopFlaggedRows(
   if (timestamps.length === 0) return { rows: finalizeRows(baseRows.map((row) => stripTsMs(row))), enrichmentPartial: false };
   const distinctTs = [...new Set(timestamps)].sort((a, b) => a - b);
   const CLUSTER_GAP_MS = 15 * 60_000;
+  const HOUR_MS = 3_600_000;
   const clusters: { minTs: number; maxTs: number; tsList: number[] }[] = [];
   for (const ts of distinctTs) {
     const last = clusters[clusters.length - 1];
-    if (last && ts - last.maxTs <= CLUSTER_GAP_MS) {
+    // Merge hits in the same UTC hour as well as <=15 min gaps so one hourly compact is loaded once;
+    // keep loads serial so only one DuckDB lease stays pinned at a time.
+    if (last && (ts - last.maxTs <= CLUSTER_GAP_MS || Math.floor(ts / HOUR_MS) === Math.floor(last.maxTs / HOUR_MS))) {
       last.maxTs = ts;
       last.tsList.push(ts);
     } else {
