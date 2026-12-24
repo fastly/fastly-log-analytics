@@ -397,13 +397,7 @@ impl FastlyRuntime {
             "level": if status == 200 { "info" } else { "error" },
             "status": status,
             "duration_ms": started.elapsed().as_millis(),
-            "coordination_key": match key {
-                crate::ingest::PLAN_KEY
-                | crate::ingest::WATERMARK_KEY
-                | crate::ingest::compaction::STATE_KEY
-                | "cron:state" => key,
-                _ => "other",
-            },
+            "coordination_key": coordination_key_label(key),
             "generation": response.get_header_str("generation"),
             "expected_written_ms": expected_ts,
             "api_cache": response.get_header_str("x-cache"),
@@ -579,14 +573,7 @@ impl FastlyRuntime {
                 "status": status,
                 "attempt": rest_attempt + 1,
                 "duration_ms": started.elapsed().as_millis(),
-                "coordination_key": match key {
-                    crate::ingest::PLAN_KEY
-                    | crate::ingest::WATERMARK_KEY
-                    | crate::ingest::compaction::STATE_KEY
-                    | "cron:state" => key,
-                    k if k.ends_with(":watermark") || k.ends_with(":plan") => k,
-                    _ => "other",
-                },
+                "coordination_key": coordination_key_label(key),
                 "if_generation_match": generation.to_string(),
                 "generation": gen_hdr,
                 "has_generation": gen_hdr.is_some(),
@@ -886,6 +873,15 @@ impl FastlyRuntime {
         if state.record_dead(g_str, now_ms) {
             self.kv_coord_put(key, &state);
         }
+        self.admin_event(json!({
+            "event": "admin.state.cas_conflict",
+            "level": "warn",
+            "coordination_key": coordination_key_label(key),
+            "dead_generation": g_str,
+            "rest_err": Value::Null,
+            "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
+            "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
+        }));
         Ok((false, None))
     }
 }
@@ -2448,12 +2444,13 @@ impl FastlyRuntime {
             .join("/");
         let mut request = Request::get(format!("https://{host}/fos/{service_id}/{path}"))
             .with_header("x-fastly-key", cdn_key);
+        let is_partial = key.contains("/partial=");
         if let Some((start, end)) = range {
             request.set_header("range", format!("bytes={start}-{end}"));
-        } else {
+        } else if !is_partial {
             request.set_auto_decompress_gzip(true);
         }
-        Ok(request.with_pass(key.contains("/partial=")))
+        Ok(request.with_pass(is_partial))
     }
 
     /// Sends speculative CDN reads of `keys` not already sent and leaves their answers unread,
@@ -2508,11 +2505,56 @@ impl FastlyRuntime {
     }
 }
 
+fn coordination_key_label(key: &str) -> &str {
+    match key {
+        crate::ingest::PLAN_KEY
+        | crate::ingest::WATERMARK_KEY
+        | crate::ingest::compaction::STATE_KEY
+        | crate::ingest::bundle::STATE_KEY
+        | crate::ingest::bundle::CMCD_STATE_KEY
+        | crate::ingest::bundle::RUM_STATE_KEY
+        | "cron:state" => key,
+        k if k.ends_with(":watermark") || k.ends_with(":plan") => k,
+        _ => "other",
+    }
+}
+
+fn validate_cdn_body_length(
+    status: u16,
+    content_length: Option<&str>,
+    content_encoding: Option<&str>,
+    actual_len: usize,
+) -> Result<(), &'static str> {
+    if status != 200 && status != 206 {
+        return Ok(());
+    }
+    let has_encoding = content_encoding
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("identity"));
+    if has_encoding {
+        return Ok(());
+    }
+    let Some(expected) = content_length
+        .map(str::trim)
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return Ok(());
+    };
+    if actual_len as u64 != expected {
+        return Err("cdn_body_truncated");
+    }
+    Ok(())
+}
+
 fn cdn_response(
     mut response: fastly::Response,
     max_bytes: usize,
 ) -> Result<crate::admin::FosResponse, String> {
     let status = response.get_status().as_u16();
+    let content_length = response.get_header_str("content-length").map(str::to_owned);
+    let content_encoding = response
+        .get_header_str("content-encoding")
+        .map(str::to_owned);
     let cdn_cache = response.get_header_str("x-fla-fos-cache").map(|val| {
         if val == "MISS"
             && (response
@@ -2535,6 +2577,12 @@ fn cdn_response(
         max_bytes,
         "cdn_body_too_large",
         "cdn_body_unavailable",
+    )?;
+    validate_cdn_body_length(
+        status,
+        content_length.as_deref(),
+        content_encoding.as_deref(),
+        bytes.len(),
     )?;
     Ok(crate::admin::FosResponse {
         retry_after,
@@ -3123,5 +3171,55 @@ mod platform_metrics_tests {
 
         let err = read_bounded(&data[..], 19_999, "too_large", "unavail").unwrap_err();
         assert_eq!(err, "too_large");
+    }
+}
+
+#[cfg(test)]
+mod cas_and_cdn_tests {
+    use super::{coordination_key_label, validate_cdn_body_length};
+
+    #[test]
+    fn coordination_key_label_maps_known_and_unknown_keys() {
+        for key in [
+            crate::ingest::PLAN_KEY,
+            crate::ingest::WATERMARK_KEY,
+            crate::ingest::compaction::STATE_KEY,
+            crate::ingest::bundle::STATE_KEY,
+            crate::ingest::bundle::CMCD_STATE_KEY,
+            crate::ingest::bundle::RUM_STATE_KEY,
+            "cron:state",
+            "ingest:rum:watermark",
+            "ingest:rum:plan",
+        ] {
+            assert_eq!(coordination_key_label(key), key);
+        }
+        assert_eq!(coordination_key_label("svc:123"), "other");
+        assert_eq!(coordination_key_label("unknown:key"), "other");
+    }
+
+    #[test]
+    fn validate_cdn_body_length_checks_unencoded_200_and_206() {
+        assert_eq!(
+            validate_cdn_body_length(200, Some("100"), None, 100),
+            Ok(())
+        );
+        assert_eq!(
+            validate_cdn_body_length(200, Some("100"), None, 99),
+            Err("cdn_body_truncated")
+        );
+        assert_eq!(
+            validate_cdn_body_length(206, Some("100"), Some("identity"), 99),
+            Err("cdn_body_truncated")
+        );
+        assert_eq!(
+            validate_cdn_body_length(200, Some("100"), Some("gzip"), 250),
+            Ok(())
+        );
+        assert_eq!(validate_cdn_body_length(404, Some("100"), None, 0), Ok(()));
+        assert_eq!(validate_cdn_body_length(200, None, None, 42), Ok(()));
+        assert_eq!(
+            validate_cdn_body_length(200, Some("not-a-number"), None, 42),
+            Ok(())
+        );
     }
 }

@@ -37,6 +37,40 @@ pub(super) fn is_partial_unreadable(error: &str) -> bool {
     error == "partial_unreadable" || error.starts_with("partial_unreadable:")
 }
 
+pub(super) fn zstd_error_token(prefix: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        return "partial_unreadable:eof".to_string();
+    }
+    let msg = err.to_string();
+    let mut sanitized = String::with_capacity(msg.len());
+    let mut prev_underscore = false;
+    for b in msg.bytes() {
+        let ch = b.to_ascii_lowercase();
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            sanitized.push(ch as char);
+            prev_underscore = false;
+        } else if !prev_underscore && !sanitized.is_empty() {
+            sanitized.push('_');
+            prev_underscore = true;
+        }
+    }
+    while sanitized.ends_with('_') {
+        sanitized.pop();
+    }
+    let segment = if sanitized.is_empty() {
+        prefix.to_owned()
+    } else {
+        let max_tail = 40usize.saturating_sub(prefix.len() + 1);
+        let trimmed = sanitized[..sanitized.len().min(max_tail)].trim_end_matches('_');
+        if trimmed.is_empty() {
+            prefix.to_owned()
+        } else {
+            format!("{prefix}_{trimmed}")
+        }
+    };
+    format!("partial_unreadable:{segment}")
+}
+
 fn compute_parts_tag(parts: &[Vec<u8>]) -> u64 {
     use sha2::{Digest, Sha256};
     if parts.is_empty() {
@@ -360,13 +394,13 @@ pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
         &head[header.head_len..],
         &objects[1..],
     ))
-    .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
+    .map_err(|e| zstd_error_token("zstd_init", &e))?;
     let mut raw = Vec::with_capacity((header.raw_len as usize).min(16 << 20));
     decoder
         .by_ref()
         .take(header.raw_len + 1)
         .read_to_end(&mut raw)
-        .map_err(|_| "partial_unreadable:zstd_read".to_string())?;
+        .map_err(|e| zstd_error_token("zstd_read", &e))?;
     if raw.len() as u64 != header.raw_len {
         return Err("partial_unreadable:raw_len_mismatch".into());
     }
@@ -848,7 +882,7 @@ impl Acc {
             .map_err(|_| "partial_unreadable:raw_len_overflow".to_string())?;
         let decoder =
             zstd::stream::read::Decoder::new(ChunkedVecReader::new(objects, header.head_len))
-                .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
+                .map_err(|e| zstd_error_token("zstd_init", &e))?;
         self.absorb_reader(decoder, raw_len)
     }
 
@@ -875,11 +909,7 @@ impl Acc {
                 }
             }
             fn read_error(err: &std::io::Error) -> String {
-                if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                    "partial_unreadable:eof".to_string()
-                } else {
-                    "partial_unreadable:zstd_read".to_string()
-                }
+                zstd_error_token("zstd_read", err)
             }
             fn refill(&mut self) -> Result<usize, String> {
                 self.pos = 0;
@@ -1943,11 +1973,15 @@ mod tests {
         let large = encode_raw_with_session_str(40 * 1024);
         let header_to_session_str = PARTIAL_MAGIC.len() + 8 + 8 + 4 + 4 + 4 + 4 + 4;
         for (raw, limit, non_eof_expected) in [
-            (&small, 10, "partial_unreadable:zstd_read"),
+            (
+                &small,
+                10,
+                "partial_unreadable:zstd_read_synthetic_read_failure",
+            ),
             (
                 &large,
                 header_to_session_str,
-                "partial_unreadable:zstd_read",
+                "partial_unreadable:zstd_read_synthetic_read_failure",
             ),
             (&small, small.len(), "partial_unreadable:trailing"),
         ] {
@@ -2015,9 +2049,63 @@ mod tests {
                     Ok(_) => panic!("expected torn legacy multipart partial to fail"),
                     Err(err) => err,
                 };
-                assert_eq!(legacy_err, "partial_unreadable:zstd_read");
+                assert!(
+                    legacy_err.starts_with("partial_unreadable:zstd_read_"),
+                    "{legacy_err}"
+                );
+                assert_eq!(crate::admin::safe_stage_error_code(&legacy_err), legacy_err);
             }
         }
+    }
+
+    #[test]
+    fn zstd_error_token_sanitizes_caps_and_preserves_eof() {
+        let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "truncated");
+        assert_eq!(
+            zstd_error_token("zstd_read", &eof),
+            "partial_unreadable:eof"
+        );
+
+        let corrupt = io::Error::new(io::ErrorKind::InvalidData, "Corrupted block detected");
+        let corrupt_tok = zstd_error_token("zstd_read", &corrupt);
+        assert_eq!(
+            corrupt_tok,
+            "partial_unreadable:zstd_read_corrupted_block_detected"
+        );
+        assert!(is_partial_unreadable(&corrupt_tok));
+        assert_eq!(
+            crate::admin::safe_stage_error_code(&corrupt_tok),
+            corrupt_tok
+        );
+
+        let alloc = io::Error::new(io::ErrorKind::Other, "Allocation error : not enough memory");
+        let alloc_tok = zstd_error_token("zstd_read", &alloc);
+        assert_eq!(
+            alloc_tok,
+            "partial_unreadable:zstd_read_allocation_error_not_enough_me"
+        );
+        assert_eq!(
+            alloc_tok.strip_prefix("partial_unreadable:").unwrap().len(),
+            40
+        );
+        assert!(is_partial_unreadable(&alloc_tok));
+        assert_eq!(crate::admin::safe_stage_error_code(&alloc_tok), alloc_tok);
+
+        let empty = io::Error::new(io::ErrorKind::Other, "   !!!___   ");
+        assert_eq!(
+            zstd_error_token("zstd_init", &empty),
+            "partial_unreadable:zstd_init"
+        );
+        assert_eq!(
+            zstd_error_token("zstd_read", &empty),
+            "partial_unreadable:zstd_read"
+        );
+
+        let messy = io::Error::new(io::ErrorKind::Other, "foo__BAR: baz!");
+        assert_eq!(
+            zstd_error_token("zstd_read", &messy),
+            "partial_unreadable:zstd_read_foo_bar_baz"
+        );
     }
 
     #[test]

@@ -264,6 +264,9 @@ pub fn is_direct_rest_cas_key(key: &str) -> bool {
         || key == "cron:state"
         || key == crate::ingest::retention::RECONCILE_KEY
         || key == crate::ingest::retention::STATE_KEY
+        || key == crate::ingest::bundle::STATE_KEY
+        || key == crate::ingest::bundle::CMCD_STATE_KEY
+        || key == crate::ingest::bundle::RUM_STATE_KEY
 }
 
 pub fn use_direct_rest_cas(
@@ -2106,6 +2109,9 @@ mod tests {
             "cron:state",
             crate::ingest::retention::RECONCILE_KEY,
             crate::ingest::retention::STATE_KEY,
+            crate::ingest::bundle::STATE_KEY,
+            crate::ingest::bundle::CMCD_STATE_KEY,
+            crate::ingest::bundle::RUM_STATE_KEY,
         ]
         .into_iter()
         .chain(crate::ingest::compaction::RUM_STATE_KEYS)

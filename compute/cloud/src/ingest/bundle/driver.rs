@@ -51,6 +51,7 @@ pub struct BundleReport {
     /// Compact diagnostic context recorded when `stopped` is set inside `build` or `day`.
     pub stop_detail: Option<String>,
     pub backend_calls: u32,
+    pub cas_conflicts: u64,
     pub errors: Vec<String>,
 }
 
@@ -2403,6 +2404,8 @@ pub struct WorkerBundleReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_detail: Option<String>,
     pub backend_calls: u32,
+    #[serde(default)]
+    pub cas_conflicts: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
@@ -2423,6 +2426,7 @@ impl From<BundleReport> for WorkerBundleReport {
             stopped: r.stopped.map(str::to_owned),
             stop_detail: r.stop_detail,
             backend_calls: r.backend_calls,
+            cas_conflicts: r.cas_conflicts,
             errors: r.errors,
         }
     }
@@ -2655,17 +2659,16 @@ fn bump_led<R: Runtime>(
     gen_id: Option<&str>,
     mut state: State,
     now: i64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Some(gen_id) = gen_id else {
-        return Ok(());
+        return Ok(true);
     };
     if state.led == now {
-        return Ok(());
+        return Ok(true);
     }
     state.led = now;
     let value = serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?;
-    let _ = runtime.admin_cas(key, Some(gen_id), &value)?;
-    Ok(())
+    runtime.admin_cas(key, Some(gen_id), &value)
 }
 
 /// Bundles all datasets in one execution. The one that led less recently goes first with the
@@ -3038,7 +3041,20 @@ fn bundle_datasets_inner<R: Runtime>(
             if runtime.admin_remaining_calls() <= reserve {
                 break;
             }
-            let _ = bump_led(runtime, state_key, gen_id.as_deref(), state, now);
+            if matches!(
+                bump_led(runtime, state_key, gen_id.as_deref(), state, now),
+                Ok(false)
+            ) {
+                let slot = match state_key {
+                    STATE_KEY => out.request.as_mut(),
+                    CMCD_STATE_KEY => out.cmcd.as_mut(),
+                    RUM_STATE_KEY => out.rum.as_mut(),
+                    _ => None,
+                };
+                if let Some(Ok(report)) = slot {
+                    report.cas_conflicts = report.cas_conflicts.saturating_add(1);
+                }
+            }
         }
     }
     Ok(out)
@@ -3124,7 +3140,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         return Ok(ctx.report);
     }
     if let Some(usage) = runtime.usage_agg() {
-        usage.set_caller(spec.caller);
+        if !usage.caller().starts_with("worker:") {
+            usage.set_caller(spec.caller);
+        }
     }
     let record = match record {
         Some(record) => record,
@@ -3240,11 +3258,13 @@ pub(super) fn run<R: Runtime, A: Fold>(
     if !ctx.room(2) {
         // Out of calls right after publishing: save that and resume next execution.
         if state_sha256(&state)? != orig_digest {
-            let _ = runtime.admin_cas(
+            if !runtime.admin_cas(
                 state_key,
                 record_gen.as_deref(),
                 &serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?,
-            )?;
+            )? {
+                ctx.report.cas_conflicts = ctx.report.cas_conflicts.saturating_add(1);
+            }
         }
         ctx.report.more_pending = true;
         ctx.report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
@@ -3893,6 +3913,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
     if changed {
         let value = serde_json::to_value(&state).map_err(|_| "bundle_state_encode")?;
         if !runtime.admin_cas(state_key, record_gen.as_deref(), &value)? {
+            ctx.report.cas_conflicts = ctx.report.cas_conflicts.saturating_add(1);
             if state.failed_partials != orig_failed_partials && runtime.admin_remaining_calls() >= 2
             {
                 if let Ok(Some(fresh)) = runtime.admin_get(state_key) {
@@ -3904,8 +3925,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     ) {
                         let merged_value =
                             serde_json::to_value(&merged).map_err(|_| "bundle_state_encode")?;
-                        let _ =
-                            runtime.admin_cas(state_key, Some(&fresh.generation), &merged_value)?;
+                        if !runtime.admin_cas(state_key, Some(&fresh.generation), &merged_value)? {
+                            ctx.report.cas_conflicts = ctx.report.cas_conflicts.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -7236,5 +7258,303 @@ mod tests {
         assert_eq!(fresh.failed_partials.get("new_fail"), Some(&1));
         assert_eq!(fresh.failed_partials.get("other"), Some(&1));
         assert!(!merge_failed_partials(&mut fresh, &orig, &candidate));
+    }
+
+    #[test]
+    fn run_preserves_worker_caller_and_sets_cron_caller() {
+        struct UsageRunRt {
+            inner: RunRt,
+            usage: crate::telemetry::usage::UsageAgg,
+        }
+        impl SetupStores for UsageRunRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for UsageRunRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<serde_json::Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.heap_mib()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                self.inner.admin_cas(key, expected, value)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+            fn admin_cdn_get(
+                &self,
+                service_id: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.inner
+                    .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+            }
+            fn usage_agg(&self) -> Option<&crate::telemetry::usage::UsageAgg> {
+                Some(&self.usage)
+            }
+        }
+
+        let mut svc = test_service();
+        svc.cmcd.enabled = false;
+        svc.rum.enabled = false;
+        let now_s = HOUR + 600;
+        let rt = UsageRunRt {
+            inner: RunRt::new(now_s as u64, 64),
+            usage: crate::telemetry::usage::UsageAgg::default(),
+        };
+        rt.inner.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, serde_json::json!({ "key": "" })),
+        );
+        rt.inner.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    next_hour: Some(HOUR),
+                    revisited_at: now_s,
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let req = crate::http::Request {
+            method: "POST".into(),
+            path: crate::ingest::worker::PATH.into(),
+            body: serde_json::to_vec(&serde_json::json!({ "service": svc })).unwrap(),
+            ..Default::default()
+        };
+        let resp = handle_authorized_worker(&rt, &req, Instant::now());
+        assert_eq!(resp.status, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(parsed["status"], "ok");
+        assert!(parsed["reports"]["request"]["Ok"].is_object());
+        assert!(rt.inner.kv_reads.borrow().iter().any(|k| k == STATE_KEY));
+        assert_eq!(rt.usage.caller(), "worker:summary_bundle");
+
+        rt.inner.remaining.set(64);
+        rt.usage.set_caller("unattributed");
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut cache = PassCache::default();
+        let _ = bundle_datasets_with_pass_cache(&store, "cdn", 6, 6, &mut cache).unwrap();
+        assert_eq!(rt.usage.caller(), "cron:summary_bundle");
+    }
+
+    #[test]
+    fn run_counts_cas_conflicts_and_round_trips_worker_report() {
+        struct ConflictRunRt {
+            inner: RunRt,
+            fail_cas: Cell<bool>,
+        }
+        impl SetupStores for ConflictRunRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for ConflictRunRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<serde_json::Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.heap_mib()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                if self.fail_cas.get() {
+                    return Ok(false);
+                }
+                self.inner.admin_cas(key, expected, value)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+            fn admin_cdn_get(
+                &self,
+                service_id: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.inner
+                    .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+            }
+        }
+
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 1;
+        let now = HOUR + 600;
+        let rt = ConflictRunRt {
+            inner: RunRt::new(now as u64, 64),
+            fail_cas: Cell::new(true),
+        };
+        let raw_key = format!("{}{}minute=05/r.json.gz", raw_prefix(&svc), hour_dir(HOUR));
+        rt.inner.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
+        );
+        rt.inner.kv.borrow_mut().insert(
+            CMCD_STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    next_hour: Some(HOUR),
+                    revisited_at: now,
+                    hours: BTreeMap::from([(0, "expired".into())]),
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm = None;
+        let report = run::<_, FakeFold>(
+            &store,
+            "ck",
+            2,
+            None,
+            false,
+            &mut wm,
+            Spec {
+                dataset: CMCD_TABLE,
+                windows: cmcd_summary::cmcd_summary_prefix(&scope(&svc), TABLE),
+                bundles: bundle_prefix(&scope(&svc), CMCD_TABLE),
+                marker: "window=",
+                state_key: CMCD_STATE_KEY,
+                catalog: false,
+                caller: "cron:summary_bundle",
+                pass: DatasetPass::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.cas_conflicts, 1);
+        assert!(report.more_pending);
+
+        let worker_report = WorkerBundleReport::from(BundleReport {
+            cas_conflicts: 2,
+            ..BundleReport::default()
+        });
+        assert_eq!(worker_report.cas_conflicts, 2);
+        let legacy: WorkerBundleReport = serde_json::from_value(serde_json::json!({
+            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+            "more_pending": false, "backend_calls": 0,
+        }))
+        .unwrap();
+        assert_eq!(legacy.cas_conflicts, 0);
     }
 }

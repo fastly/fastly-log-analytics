@@ -2567,6 +2567,7 @@ fn bundle_stage<R: Runtime>(
                 dst.stopped = src.stopped.clone().or(dst.stopped.take());
                 dst.stop_detail = src.stop_detail.clone().or(dst.stop_detail.take());
                 dst.backend_calls += src.backend_calls;
+                dst.cas_conflicts += src.cas_conflicts;
                 dst.errors.extend(src.errors.iter().cloned());
             };
             let any_pending = |req: &bundle::WorkerBundleReport,
@@ -2726,6 +2727,7 @@ fn bundle_stage<R: Runtime>(
                 combined.stopped = combined.stopped.or_else(|| extra.stopped.clone());
                 combined.stop_detail = combined.stop_detail.or_else(|| extra.stop_detail.clone());
                 combined.backend_calls += extra.backend_calls;
+                combined.cas_conflicts += extra.cas_conflicts;
                 combined.errors.extend(extra.errors.iter().cloned());
             }
             row.listed = combined.sources;
@@ -2745,6 +2747,7 @@ fn bundle_stage<R: Runtime>(
                 "partials": req_report.partials,
                 "discarded": combined.discarded,
                 "inventory_blocks": combined.inventory_blocks,
+                "cas_conflicts": combined.cas_conflicts,
                 "stopped": req_report.stopped,
                 "stop_detail": req_report.stop_detail,
                 "cmcd_first": cmcd_first,
@@ -2752,6 +2755,7 @@ fn bundle_stage<R: Runtime>(
                     "hours": c.hours,
                     "days": c.days,
                     "partials": c.partials,
+                    "cas_conflicts": c.cas_conflicts,
                     "stopped": c.stopped,
                     "more_pending": c.more_pending,
                 })),
@@ -2759,6 +2763,7 @@ fn bundle_stage<R: Runtime>(
                     "hours": r.hours,
                     "days": r.days,
                     "partials": r.partials,
+                    "cas_conflicts": r.cas_conflicts,
                     "stopped": r.stopped,
                     "more_pending": r.more_pending,
                 })),
@@ -4421,7 +4426,7 @@ mod tests {
                         "cmcd": { "Ok": {
                             "hours": 1, "days": 0, "partials": 0, "sources": 1,
                             "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
-                            "more_pending": true, "backend_calls": 2,
+                            "more_pending": true, "backend_calls": 2, "cas_conflicts": 2,
                         }},
                         "rum": null,
                         "cmcd_first": true,
@@ -4435,7 +4440,7 @@ mod tests {
                         "cmcd": { "Ok": {
                             "hours": 1, "days": 0, "partials": 0, "sources": 1,
                             "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
-                            "more_pending": false, "backend_calls": 1,
+                            "more_pending": false, "backend_calls": 1, "cas_conflicts": 1,
                         }},
                         "rum": null,
                         "cmcd_first": true,
@@ -4498,6 +4503,8 @@ mod tests {
         let mut metrics = Vec::new();
         let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
         assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
+        assert_eq!(row.details.as_ref().unwrap()["cas_conflicts"], 3);
+        assert_eq!(row.details.as_ref().unwrap()["cmcd"]["cas_conflicts"], 3);
         assert_eq!(row.error.as_deref(), Some("partial_unreadable:eof"));
         assert!(row.more_pending);
         assert_eq!(row.outcome, "partial");

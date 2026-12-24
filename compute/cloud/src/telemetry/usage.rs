@@ -328,6 +328,10 @@ fn op_class(op: &str, cdn_cache: &str) -> &'static str {
 }
 
 impl UsageAgg {
+    pub fn caller(&self) -> &'static str {
+        self.caller.get()
+    }
+
     pub fn set_caller(&self, caller: &'static str) {
         self.caller.set(caller);
     }
