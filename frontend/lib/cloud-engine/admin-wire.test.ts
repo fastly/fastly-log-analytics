@@ -491,7 +491,27 @@ describe("Cloud administrative wire parity", () => {
     expect(await csv!.text()).toContain(`"'=formula"`);
     expect(queryOpsLogs).toHaveBeenCalledWith("fos_usage", {
       from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z",
-    }, expect.objectContaining({ rangeProject: false, sort: false }));
+    }, expect.objectContaining({
+      signal: expect.any(AbortSignal),
+      columns: [
+        "timestamp",
+        "event_id",
+        "op",
+        "op_class",
+        "op_count",
+        "dataset",
+        "caller",
+        "cdn_cache",
+        "bytes_in",
+        "bytes_out",
+        "bytes_deleted",
+        "bytes_deleted_complete",
+        "est_cost_usd",
+        "sample_key",
+      ],
+      rangeProject: true,
+      sort: false,
+    }));
   });
 
   it("uses native purge actions and never treats numeric evidence IDs as native record keys", async () => {
