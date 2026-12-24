@@ -1015,3 +1015,248 @@ def test_sessions_ja4_dict_cache_isolation_watermark_callable_and_invalidation()
         end.isoformat(),
     )
     assert counts_wm["ja4_dict"] == 2
+
+
+def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 4, tzinfo=UTC), {})
+
+    # Short (<2h) unfiltered minute-aligned window reads request_aggregates_v2 and skips packed scan on IPv6.
+    seen_v6: list[str] = []
+
+    def _ipv6_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            seen_v6.append("ja4_dict")
+            return [{"ja4": "", "has_ipv6": 1}, {"ja4": "j1", "has_ipv6": 0}]
+        if "needs_fallback_row" in sql:
+            seen_v6.append("packed")
+            return []
+        if "sessions:page" in sql:
+            seen_v6.append("general")
+            return [
+                {
+                    "ip": "2001:db8::1",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:00:00.000",
+                    "req_count": 1,
+                    "total_sessions": 1,
+                    "any_ja4": 1,
+                }
+            ]
+        if "sessions:enrich" in sql:
+            seen_v6.append("enrich")
+            return [{"row_idx": 0, "en_unique_urls": 1, "en_country": "US"}]
+        return []
+
+    client_v6 = FakeRealCHClient(_ipv6_handler, pending=pending)
+    svc_v6 = SimpleNamespace(service_id="svc-ja4-v6", client=client_v6)
+    res_v6 = hs_sessions.sessions_endpoint(
+        svc_v6,  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert seen_v6 == ["ja4_dict", "general", "enrich"]
+    assert res_v6["sessions"][0]["ip"] == "2001:db8::1"
+    ja4_sql, ja4_params = next((sql, params) for sql, params, _ in client_v6.calls if "sessions:ja4_dict" in sql)
+    assert "FROM request_facts" not in ja4_sql
+    assert "FROM request_aggregates_v2 " in ja4_sql
+    assert "dimension IN ('ja4', 'is_ipv6')" in ja4_sql
+    assert f"LIMIT {hs_sessions._MAX_PACKED_JA4 + 1} BY has_ipv6" in ja4_sql
+    assert "domain='request_aggregate'" in ja4_sql
+    assert ja4_params["start"] == datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
+    assert ja4_params["end"] == datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
+
+    # Second call with a different sort reuses cached has_ipv6=True without rerunning ja4_dict or packed.
+    seen_v6.clear()
+    hs_sessions.sessions_endpoint(
+        svc_v6,  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="req_count", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert seen_v6 == ["general", "enrich"]
+
+    # >=2h window with edge minutes uses hourly_rollup_sql (1h_v2) + request_aggregates_v2 edge branch.
+    def _long_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            return [{"ja4": "j1", "has_ipv6": 0}]
+        return []
+
+    client_long = FakeRealCHClient(_long_handler, pending=pending)
+    hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id="svc-ja4-long", client=client_long),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:15:00Z",
+        "2026-09-15T03:30:00Z",
+    )
+    long_sql, long_params = next((sql, params) for sql, params, _ in client_long.calls if "sessions:ja4_dict" in sql)
+    assert "request_aggregates_1h_v2" in long_sql
+    assert "request_aggregates_v2" in long_sql
+    assert "FROM request_facts" not in long_sql
+    assert long_params["h_start"] == datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
+    assert long_params["h_end"] == datetime(2026, 9, 15, 3, 0, tzinfo=UTC)
+    _, packed_params = next((sql, params) for sql, params, _ in client_long.calls if "needs_fallback_row" in sql)
+    assert packed_params["jk0"] == "" and packed_params["jk1"] == "j1"
+
+    # Empty rollup result still prepends "" for packed scan and is not cached.
+    empty_calls = {"ja4_dict": 0}
+
+    def _empty_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            empty_calls["ja4_dict"] += 1
+        return []
+
+    client_empty = FakeRealCHClient(_empty_handler, pending=pending)
+    svc_empty = SimpleNamespace(service_id="svc-ja4-empty", client=client_empty)
+    hs_sessions.sessions_endpoint(
+        svc_empty,  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    hs_sessions.sessions_endpoint(
+        svc_empty,  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="req_count", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert empty_calls["ja4_dict"] == 2
+    _, empty_packed_params = next((sql, params) for sql, params, _ in client_empty.calls if "needs_fallback_row" in sql)
+    assert empty_packed_params["jk0"] == ""
+
+
+def test_sessions_ja4_dict_keeps_facts_when_filtered_or_partial_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 2, tzinfo=UTC), {})
+
+    client_flt = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
+    hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id="svc-ja4-flt", client=client_flt),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc", filters={"country": ["US"]}),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    flt_sql = next(sql for sql, _, _ in client_flt.calls if "sessions:ja4_dict" in sql)
+    assert "FROM request_facts PREWHERE " in flt_sql
+
+    client_sec = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
+    hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id="svc-ja4-sec", client=client_sec),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:30Z",
+        "2026-09-15T01:00:00Z",
+    )
+    sec_sql = next(sql for sql, _, _ in client_sec.calls if "sessions:ja4_dict" in sql)
+    assert "FROM request_facts PREWHERE " in sec_sql
+
+
+def test_sessions_ja4_dict_rollup_parity_in_chdb(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.params import _date_value
+    from backend.high_scale import sessions as hs_sessions
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    vis = "00000000-0000-4000-8000-000000000001"
+    pend = "00000000-0000-4000-8000-000000000002"
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            f"""
+            SET session_timezone='UTC';
+            SET date_time_input_format='best_effort';
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UUID,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version)
+                ORDER BY (service_id, domain, generation, batch_id);
+            CREATE TABLE request_aggregates_v2
+                (service_id LowCardinality(String), bucket_start DateTime('UTC'),
+                 dimension LowCardinality(String), value String, request_count UInt64,
+                 batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2))
+                ENGINE = MergeTree()
+                ORDER BY (service_id, dimension, bucket_start, value, batch_id);
+            CREATE TABLE request_aggregates_1h_v2
+                (service_id LowCardinality(String), bucket_start DateTime('UTC'),
+                 dimension LowCardinality(String), value String, request_count UInt64,
+                 generation UInt64)
+                ENGINE = MergeTree()
+                ORDER BY (service_id, dimension, bucket_start, generation, value);
+            CREATE TABLE request_aggregates_1h_v2_marker
+                (service_id LowCardinality(String), bucket_start DateTime('UTC'),
+                 generation UInt64, source_digest String, source_rows UInt64,
+                 source_requests UInt64, built_at UInt64)
+                ENGINE = ReplacingMergeTree(generation)
+                ORDER BY (service_id, bucket_start);
+            CREATE TABLE request_aggregates_1h_v2_dirty
+                (service_id LowCardinality(String), bucket_start DateTime('UTC'), dirty_at UInt64)
+                ENGINE = ReplacingMergeTree(dirty_at)
+                ORDER BY (service_id, bucket_start);
+            INSERT INTO high_scale_batch_publications VALUES
+                ('s_no_ipv6', 'request_aggregate', '1', '{vis}', 'visible', 1),
+                ('s_no_ipv6', 'request_aggregate', '1', '{pend}', 'pending', 1),
+                ('s_ipv6_cap', 'request_aggregate', '1', '{vis}', 'visible', 1);
+            INSERT INTO request_aggregates_1h_v2_marker VALUES
+                ('s_no_ipv6', '2026-09-15 01:00:00', 10, 'd1', 1, 1, 100),
+                ('s_no_ipv6', '2026-09-15 02:00:00', 10, 'd2', 1, 1, 100),
+                ('s_ipv6_cap', '2026-09-15 01:00:00', 10, 'd3', 1, 1, 100);
+            INSERT INTO request_aggregates_1h_v2_dirty VALUES
+                ('s_no_ipv6', '2026-09-15 02:00:00', 100);
+            INSERT INTO request_aggregates_1h_v2 VALUES
+                ('s_no_ipv6', '2026-09-15 01:00:00', 'ja4', 'j_sealed', 5, 10),
+                ('s_no_ipv6', '2026-09-15 01:00:00', 'is_ipv6', 'false', 10, 10),
+                ('s_no_ipv6', '2026-09-15 01:00:00', 'is_ipv6', 'true', 0, 10),
+                ('s_no_ipv6', '2026-09-15 02:00:00', 'is_ipv6', 'true', 99, 10);
+            INSERT INTO request_aggregates_v2 VALUES
+                ('s_no_ipv6', '2026-09-15 02:10:00', 'ja4', 'j_live', 2, '{vis}', 'visible'),
+                ('s_no_ipv6', '2026-09-15 02:10:00', 'ja4', 'j_pending', 3, '{pend}', 'visible'),
+                ('s_no_ipv6', '2026-09-15 02:10:00', 'is_ipv6', 'true', 5, '{pend}', 'visible'),
+                ('s_ipv6_cap', '2026-09-15 03:10:00', 'is_ipv6', 'true', 1, '{vis}', 'visible'),
+                ('s_ipv6_cap', '2026-09-15 03:10:00', 'is_ipv6', '1', 2, '{vis}', 'visible'),
+                ('s_ipv6_cap', '2026-09-15 03:10:00', 'is_ipv6', 't', 1, '{vis}', 'visible'),
+                ('s_ipv6_cap', '2026-09-15 03:10:00', 'is_ipv6', 'yes', 1, '{vis}', 'visible');
+            """
+        )
+        many_ja4 = ", ".join(f"('s_ipv6_cap', '2026-09-15 01:00:00', 'ja4', 'j_{i:03d}', 1, 10)" for i in range(300))
+        db.query(f"INSERT INTO request_aggregates_1h_v2 VALUES {many_ja4}")
+
+        def _query(sid: str, s: datetime, e: datetime) -> list[dict[str, Any]]:
+            client = SimpleNamespace(enable_hourly_rollups=True)
+            sql, q_params = hs_sessions._build_ja4_dict_rollup_sql(client, sid, s, e)
+            bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in q_params.items()}
+            raw = str(db.query(sql, "JSON", params=bound))
+            return json.loads(raw)["data"] if raw.strip() else []
+
+        start_long = datetime(2026, 9, 15, 0, 30, tzinfo=UTC)
+        end_long = datetime(2026, 9, 15, 3, 30, tzinfo=UTC)
+        no_ipv6_rows = _query("s_no_ipv6", start_long, end_long)
+        assert no_ipv6_rows == [
+            {"ja4": "j_live", "has_ipv6": 0},
+            {"ja4": "j_sealed", "has_ipv6": 0},
+        ]
+
+        cap_rows = _query("s_ipv6_cap", start_long, end_long)
+        assert [r for r in cap_rows if int(r["has_ipv6"]) == 1] == [{"ja4": "", "has_ipv6": 1}]
+        assert len([r for r in cap_rows if int(r["has_ipv6"]) == 0]) == hs_sessions._MAX_PACKED_JA4 + 1
+
+        short_rows = _query(
+            "s_no_ipv6",
+            datetime(2026, 9, 15, 2, 0, tzinfo=UTC),
+            datetime(2026, 9, 15, 3, 0, tzinfo=UTC),
+        )
+        assert short_rows == [{"ja4": "j_live", "has_ipv6": 0}]
+    finally:
+        db.close()
