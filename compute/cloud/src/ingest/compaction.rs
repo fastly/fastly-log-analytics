@@ -69,7 +69,7 @@ pub const MAX_DAY_COMPACT_BYTES: u64 = PART_BYTES as u64;
 pub const MAX_SOURCES: usize = 32;
 /// A window this recently written may belong to a plan that is later abandoned.
 pub const MIN_AGE_S: u64 = 15 * 60;
-pub const FILE_TRIGGER: usize = 32;
+pub const FILE_TRIGGER: usize = 8;
 /// Request compaction reads only committed catalog manifests, so windows cannot vanish under it.
 pub const REQUEST_MIN_AGE_S: u64 = 60;
 pub const REQUEST_CLOSE_AGE_S: u64 = 180;
@@ -7037,5 +7037,62 @@ mod tests {
         assert_eq!(rt.base.fresh_plan_gets.get(), 0);
         assert_eq!(rt.base.fresh_wm_gets.get(), 0);
         assert_eq!(rt.secret_reads.get(), 0);
+    }
+
+    #[test]
+    fn rum_open_hour_compacts_at_eight_young_windows() {
+        assert_eq!(FILE_TRIGGER, 8);
+        let hour = 1_699_999_200i64;
+        let now = (hour + 30 * 60) as u64;
+        let svc = test_service();
+        let table = super::super::rum::ERRORS;
+        let state_key = Dataset::Rum(table).state_key();
+        let root = Dataset::Rum(table).root(&svc);
+        let body = test_parquet_bytes(2);
+
+        let rt = TestRt::new(now);
+        for i in 0..(FILE_TRIGGER as i64 - 1) {
+            let start = hour + i * 60;
+            let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
+            rt.fos.borrow_mut().insert(key.clone(), body.clone());
+            rt.fos_mtimes.borrow_mut().insert(key, now as i64 - 60);
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let below = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(table),
+        )
+        .unwrap();
+        assert!(below.errors.is_empty(), "{:?}", below.errors);
+        assert_eq!(below.compacts, 0);
+
+        let start = hour + (FILE_TRIGGER as i64 - 1) * 60;
+        let key = super::super::processed_key(&root, start, start + 60, "abcdef012345s0", 2);
+        rt.fos.borrow_mut().insert(key.clone(), body);
+        rt.fos_mtimes.borrow_mut().insert(key, now as i64 - 60);
+        rt.kv.borrow_mut().remove(state_key);
+        let at_trigger = compact_pass(
+            &store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Rum(table),
+        )
+        .unwrap();
+        assert!(at_trigger.errors.is_empty(), "{:?}", at_trigger.errors);
+        assert_eq!(at_trigger.compacts, 1);
+        assert_eq!(at_trigger.sources, FILE_TRIGGER as u64);
     }
 }
