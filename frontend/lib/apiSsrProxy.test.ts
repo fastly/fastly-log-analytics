@@ -71,6 +71,33 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
     }
   })
 
+  it('supplies the public request origin when browser beacons omit Origin', async () => {
+    let seenHeaders: IncomingMessage['headers'] = {}
+    const server = await withUpstreamServer((req, res) => {
+      seenHeaders = req.headers
+      res.writeHead(204)
+      res.end()
+    })
+
+    try {
+      process.env.ADMIN_GATEWAY_REQUIRED = '1'
+      const req = new Request('https://share.example.com/api/telemetry/query', {
+        method: 'POST',
+        headers: {
+          host: 'share.example.com',
+          'content-type': 'application/json',
+          'x-fla-public-gateway': 'true',
+        },
+        body: '{}',
+      })
+      const res = await proxyUpstreamRequest(req)
+      expect(res.status).toBe(204)
+      expect(seenHeaders.origin).toBe('https://share.example.com')
+    } finally {
+      await server.close()
+    }
+  })
+
   it('ssrUpstreamGet treats X-FLA-Public-Gateway as remote analyst and strips internal trust extraHeaders', async () => {
     let seenHeaders: IncomingMessage['headers'] = {}
     const server = await withUpstreamServer((req, res) => {
