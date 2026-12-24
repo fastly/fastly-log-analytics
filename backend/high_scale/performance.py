@@ -1262,8 +1262,14 @@ def value_summary(
             "splitByRegexp('[,[:space:]]+', custom_fields['waf_sig']))"
         )
         waf_block_cond = f"{waf_cond} AND custom_fields['waf_resp'] = '406'"
-        waf_log_cond = f"{waf_cond} AND custom_fields['waf_resp'] != '406' AND {_has_attack_waf_sig}"
-        waf_pass_cond = f"{waf_cond} AND custom_fields['waf_resp'] = '200' AND NOT ({_has_attack_waf_sig})"
+        waf_log_cond = (
+            f"{waf_cond} AND custom_fields['waf_resp'] != '406' "
+            f"AND custom_fields['waf_sig'] != '' AND {_has_attack_waf_sig}"
+        )
+        waf_pass_cond = (
+            f"{waf_cond} AND custom_fields['waf_resp'] = '200' "
+            f"AND (custom_fields['waf_sig'] = '' OR NOT ({_has_attack_waf_sig}))"
+        )
         elapsed_us_expr = f"({_ELAPSED_MS} * 1000.0)"
         bytes_expr = "toInt64OrZero(coalesce(nullIf(custom_fields['resp_bytes'], ''), custom_fields['bytes']))"
         proto_expr = "upper(trimBoth(coalesce(nullIf(custom_fields['proto'], ''), custom_fields['protocol'])))"
@@ -1287,6 +1293,18 @@ def value_summary(
 
         req_start_dt = parse_iso_utc(start_time) if start_time else None
         req_end_dt = parse_iso_utc(end_time) if end_time else None
+        # Fetch hourly buckets when chart_interval > 1h so hour-aligned Fastly Platform Metrics
+        # windows reuse the single combined_buckets scan instead of issuing a second full scan.
+        use_hourly_for_reported = (
+            "overview" in wanted
+            and not filters
+            and need_bytes
+            and bucket_sec > 3600
+            and req_start_dt is not None
+            and req_end_dt is not None
+            and 0 < (req_end_dt - req_start_dt).total_seconds() <= 31 * 86400
+        )
+        query_bucket_sec = 3600 if use_hourly_for_reported else bucket_sec
 
         def _fetch_fastly_reported() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             try:
@@ -1311,11 +1329,11 @@ def value_summary(
                 if rep_start_dt == req_start_dt and rep_end_dt == req_end_dt:
                     return reported, None
                 if (
-                    bucket_sec <= 3600
+                    query_bucket_sec <= 3600
                     and req_start_dt <= rep_start_dt < rep_end_dt <= req_end_dt
-                    and int(req_start_dt.timestamp()) % bucket_sec == 0
-                    and int(rep_start_dt.timestamp()) % bucket_sec == 0
-                    and int(rep_end_dt.timestamp()) % bucket_sec == 0
+                    and (use_hourly_for_reported or int(req_start_dt.timestamp()) % query_bucket_sec == 0)
+                    and int(rep_start_dt.timestamp()) % query_bucket_sec == 0
+                    and int(rep_end_dt.timestamp()) % query_bucket_sec == 0
                 ):
                     return reported, {"_from_buckets": (rep_start_dt, rep_end_dt)}
             w_where, w_params = _facts_where(
@@ -1342,7 +1360,7 @@ def value_summary(
 
         def _run_bucket_scan() -> list[dict[str, Any]]:
             select_cols = [
-                f"toDateTime(intDiv(toUInt32(event_timestamp), {bucket_sec}) * {bucket_sec}, 'UTC') AS bucket",
+                f"toDateTime(intDiv(toUInt32(event_timestamp), {query_bucket_sec}) * {query_bucket_sec}, 'UTC') AS bucket",
                 "count() AS total",
             ]
             if need_cache:
@@ -1442,6 +1460,30 @@ def value_summary(
             buckets = trace.run("combined_buckets", _run_bucket_scan, source="fact")
             pre_p99_rows = None
 
+        raw_buckets = buckets
+        if use_hourly_for_reported and raw_buckets:
+            from datetime import UTC, datetime
+
+            merged: dict[int, dict[str, Any]] = {}
+            for b in raw_buckets:
+                b_dt = parse_iso_utc(b.get("bucket"))
+                if b_dt is None:
+                    continue
+                coarse_ts = (int(b_dt.timestamp()) // bucket_sec) * bucket_sec
+                acc = merged.get(coarse_ts)
+                if acc is None:
+                    acc = {"bucket": datetime.fromtimestamp(coarse_ts, UTC).strftime("%Y-%m-%d %H:%M:%S")}
+                    merged[coarse_ts] = acc
+                for key, val in b.items():
+                    if key == "bucket" or val is None:
+                        continue
+                    prev = acc.get(key)
+                    if isinstance(val, float) or isinstance(prev, float):
+                        acc[key] = float(prev or 0.0) + float(val)
+                    else:
+                        acc[key] = int(prev or 0) + int(val)
+            buckets = [merged[ts] for ts in sorted(merged)]
+
         total_requests = sum(int(b.get("total", 0) or 0) for b in buckets)
         from backend import config as svcconfig
 
@@ -1486,7 +1528,7 @@ def value_summary(
                     rep_s, rep_e = w_row["_from_buckets"]
                     logged_requests = 0
                     logged_bandwidth_bytes = 0
-                    for b in buckets:
+                    for b in raw_buckets:
                         b_dt = parse_iso_utc(b.get("bucket"))
                         if b_dt is not None and rep_s <= b_dt < rep_e:
                             logged_requests += int(b.get("total") or 0)

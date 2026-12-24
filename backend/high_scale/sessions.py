@@ -100,8 +100,8 @@ def _build_packed_sessions_page_sql(
     WITH gap_buckets AS (
         SELECT
             if(
-                toInt64(toUnixTimestamp(event_timestamp)) >= {base_s}
-                AND toInt64(toUnixTimestamp(event_timestamp)) < {max_s},
+                event_timestamp >= toDateTime({base_s}, 'UTC')
+                AND event_timestamp < toDateTime({max_s}, 'UTC'),
                 bitOr(
                     bitShiftLeft(toUInt64(IPv4StringToNumOrDefault(client_ip)), {ip_shift}),
                     bitOr(
@@ -981,12 +981,16 @@ def sessions_endpoint(
                     return cached_sem
                 raw_page_rows = None
                 if use_slim_index and cte is fast_cte and not precise_bounds:
-                    ja4_dict_sql = (
-                        f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
-                        f"FROM request_facts PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
-                    )
-                    ja4_rows = service.client.execute(ja4_dict_sql, params)
-                    ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
+                    ja4_disabled = svc_cfg is not None and "ja4" not in svcconfig.active_log_field_ids(svc_cfg)
+                    if ja4_disabled:
+                        ja4_values = [""]
+                    else:
+                        ja4_dict_sql = (
+                            f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
+                            f"FROM request_facts PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+                        )
+                        ja4_rows = service.client.execute(ja4_dict_sql, params)
+                        ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
                     packed = _build_packed_sessions_page_sql(
                         eff_where,
                         ja4_values=ja4_values,

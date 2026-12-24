@@ -125,7 +125,33 @@ def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dic
         raise HTTPException(status_code=400, detail={"error": redact_error_text(e)})
 
 
-def _scoring_source(table: str, cols: set[str] | None = None, *, ts_predicate: str | None = None) -> str:
+def _with_src_prewhere(src: str, *clauses: str) -> str:
+    """Push cheap raw ``custom_fields[...]`` prefilters into ``request_facts`` PREWHERE."""
+    if not clauses or not src.startswith("(SELECT ") or not src.endswith(")"):
+        return src
+    marker = " FROM request_facts WHERE "
+    idx = src.rfind(marker)
+    if idx < 0:
+        return src
+    head = src[:idx]
+    inner_where = src[idx + len(marker) : -1]
+    extra = " AND ".join(clauses)
+    return f"{head} FROM request_facts PREWHERE {inner_where} AND {extra})"
+
+
+def _scoring_src_inner_where(src: str) -> str | None:
+    if not src.startswith("(SELECT ") or not src.endswith(")"):
+        return None
+    marker = " FROM request_facts WHERE "
+    idx = src.rfind(marker)
+    if idx < 0:
+        return None
+    return src[idx + len(marker) : -1]
+
+
+def _scoring_source(
+    table: str, cols: set[str] | None = None, *, ts_predicate: str | None = None, extra_prewhere: tuple[str, ...] = ()
+) -> str:
     from backend.high_scale._common import visible_fact_clauses
 
     del table, cols
@@ -133,6 +159,9 @@ def _scoring_source(table: str, cols: set[str] | None = None, *, ts_predicate: s
     if ts_predicate:
         inner_ts = re.sub(r"\btimestamp\b", "event_timestamp", ts_predicate)
         where_clauses.append(f"({inner_ts})")
+    kw = "PREWHERE" if extra_prewhere else "WHERE"
+    if extra_prewhere:
+        where_clauses.extend(extra_prewhere)
     return (
         "("
         "SELECT "
@@ -147,18 +176,17 @@ def _scoring_source(table: str, cols: set[str] | None = None, *, ts_predicate: s
         "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score, "
         "toFloat64OrNull(nullIf(custom_fields['edge_score_l1'], '')) AS edge_score_l1, "
         "toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')) AS edge_score_l2, "
-        "multiIf("
-        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = '', CAST(NULL, 'Nullable(String)'), "
-        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'missin', 'missing', "
-        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'unknow', 'unknown', "
-        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'tamper', 'tampered', "
-        "lower(trimBoth(custom_fields['edge_cookie_compliance'])) = 'expire', 'expired', "
-        "lower(trimBoth(custom_fields['edge_cookie_compliance']))) AS edge_cookie_compliance, "
+        "transform("
+        "lower(trimBoth(custom_fields['edge_cookie_compliance'])), "
+        "['', 'missin', 'unknow', 'tamper', 'expire'], "
+        "[CAST(NULL, 'Nullable(String)'), 'missing', 'unknown', 'tampered', 'expired'], "
+        "CAST(lower(trimBoth(custom_fields['edge_cookie_compliance'])), 'Nullable(String)')"
+        ") AS edge_cookie_compliance, "
         "nullIf(custom_fields['edge_score_reason'], '') AS edge_score_reason, "
         "toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS edge_score_rtt_us, "
         "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
         "FROM request_facts "
-        f"WHERE {' AND '.join(where_clauses)}"
+        f"{kw} {' AND '.join(where_clauses)}"
         ")"
     )
 
@@ -554,6 +582,7 @@ def _cached_scoring_rows(cache_key: tuple, since_hours: int, fetch_fn, ts_field:
 
 
 def _top_flagged_rows(service_id: str, src: str, ts_pred: str, limit: int) -> list[dict]:
+    filtered_src = _with_src_prewhere(src, "custom_fields['edge_score'] != ''")
     sql = f"""
         SELECT
             timestamp,
@@ -568,7 +597,7 @@ def _top_flagged_rows(service_id: str, src: str, ts_pred: str, limit: int) -> li
             url,
             status,
             country
-        FROM {src}
+        FROM {filtered_src}
         WHERE edge_score IS NOT NULL
           AND {ts_pred}
         ORDER BY edge_score DESC, timestamp DESC
@@ -646,11 +675,14 @@ def _latency_timeseries_rows(
 
 
 def _build_reason_sql(src: str, ts_pred: str) -> str:
+    filtered_src = _with_src_prewhere(
+        src, "custom_fields['edge_score'] != ''", "custom_fields['edge_score_reason'] != ''"
+    )
     return f"""
         SELECT
             trimBoth(reason) AS reason,
             count() AS count
-        FROM {src}
+        FROM {filtered_src}
         ARRAY JOIN splitByChar(',', ifNull(edge_score_reason, '')) AS reason
         WHERE edge_score IS NOT NULL
           AND edge_score_reason IS NOT NULL
@@ -773,8 +805,192 @@ def _composite_aggregates_rows(
     lat_bucket: str,
     has_rtt: bool,
     has_exec: bool,
+    *,
+    need_dist: bool = True,
+    need_comp: bool = True,
+    need_lat_health: bool = True,
 ) -> list[dict]:
     lat_fn = "toStartOfMinute" if lat_bucket == "minute" else "toStartOfHour"
+    inner_where = _scoring_src_inner_where(src)
+    if inner_where is not None:
+        # Split into selective PREWHERE scans so sparse score/compliance columns skip empty granules
+        # and health/latency compute each quantile and uniqExact state only once.
+        def _dist_sql() -> str:
+            return f"""/* scoring:composite_dist */
+                SELECT
+                    0 AS g_dist, 1 AS g_comp, 1 AS g_lat,
+                    toStartOfHour(event_timestamp) AS hour,
+                    multiIf(edge_score < 25, '0-25', edge_score < 50, '25-50', edge_score < 75, '50-75', '75-100') AS bucket,
+                    CAST(NULL, 'Nullable(String)') AS compliance,
+                    count() AS dist_count
+                FROM (
+                    SELECT event_timestamp, toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score
+                    FROM request_facts
+                    PREWHERE {inner_where} AND custom_fields['edge_score'] != ''
+                )
+                WHERE edge_score IS NOT NULL
+                GROUP BY hour, bucket
+            """
+
+        def _comp_sql() -> str:
+            return f"""/* scoring:composite_comp */
+                SELECT
+                    1 AS g_dist, 0 AS g_comp, 1 AS g_lat,
+                    toStartOfHour(event_timestamp) AS hour,
+                    CAST(NULL, 'Nullable(String)') AS bucket,
+                    compliance,
+                    count() AS comp_count
+                FROM (
+                    SELECT
+                        event_timestamp,
+                        transform(
+                            lower(trimBoth(custom_fields['edge_cookie_compliance'])),
+                            ['', 'missin', 'unknow', 'tamper', 'expire'],
+                            [CAST(NULL, 'Nullable(String)'), 'missing', 'unknown', 'tampered', 'expired'],
+                            CAST(lower(trimBoth(custom_fields['edge_cookie_compliance'])), 'Nullable(String)')
+                        ) AS compliance
+                    FROM request_facts
+                    PREWHERE {inner_where} AND custom_fields['edge_cookie_compliance'] != ''
+                )
+                WHERE compliance IS NOT NULL AND compliance != ''
+                GROUP BY hour, compliance
+            """
+
+        def _lat_health_sql() -> str:
+            hourly_extra: list[str] = []
+            lat_extra: list[str] = []
+            tot_extra: list[str] = []
+            if has_rtt:
+                hourly_extra += [
+                    "countIf(_rtt IS NOT NULL AND _is_edge) AS rtt_cnt",
+                    "maxIf(_rtt, _rtt IS NOT NULL AND _is_edge) AS rtt_max_us",
+                    "quantileStateIf(0.5)(_rtt, _rtt IS NOT NULL AND _is_edge) AS rtt50_s",
+                    "quantileStateIf(0.95)(_rtt, _rtt IS NOT NULL AND _is_edge) AS rtt95_s",
+                    "quantileStateIf(0.99)(_rtt, _rtt IS NOT NULL AND _is_edge) AS rtt99_s",
+                ]
+                lat_extra += [
+                    "if(rtt_cnt > 0 AND isFinite(finalizeAggregation(rtt50_s)), CAST(finalizeAggregation(rtt50_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS lat_rtt_p50_us",
+                    "if(rtt_cnt > 0 AND isFinite(finalizeAggregation(rtt95_s)), CAST(finalizeAggregation(rtt95_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS lat_rtt_p95_us",
+                    "if(rtt_cnt > 0 AND isFinite(finalizeAggregation(rtt99_s)), CAST(finalizeAggregation(rtt99_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS lat_rtt_p99_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS rtt_p50_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS rtt_p95_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS rtt_p99_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS rtt_max_us",
+                ]
+                tot_extra += [
+                    "CAST(NULL, 'Nullable(Int64)') AS lat_rtt_p50_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS lat_rtt_p95_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS lat_rtt_p99_us",
+                    "if(sum(rtt_cnt) > 0 AND isFinite(quantileMerge(0.5)(rtt50_s)), CAST(quantileMerge(0.5)(rtt50_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS rtt_p50_us",
+                    "if(sum(rtt_cnt) > 0 AND isFinite(quantileMerge(0.95)(rtt95_s)), CAST(quantileMerge(0.95)(rtt95_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS rtt_p95_us",
+                    "if(sum(rtt_cnt) > 0 AND isFinite(quantileMerge(0.99)(rtt99_s)), CAST(quantileMerge(0.99)(rtt99_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS rtt_p99_us",
+                    "if(sum(rtt_cnt) > 0, max(rtt_max_us), CAST(NULL, 'Nullable(Int64)')) AS rtt_max_us",
+                ]
+            if has_exec:
+                hourly_extra += [
+                    "countIf(_has_score AND _exec IS NOT NULL) AS exec_cnt",
+                    "countIf(_exec IS NOT NULL AND _is_edge) AS lat_exec_cnt",
+                    "quantileStateIf(0.5)(_exec, _has_score AND _exec IS NOT NULL) AS ex50_s",
+                    "quantileStateIf(0.95)(_exec, _has_score AND _exec IS NOT NULL) AS ex95_s",
+                    "quantileStateIf(0.5)(_exec, _exec IS NOT NULL AND _is_edge) AS ex50_lat_s",
+                    "quantileStateIf(0.95)(_exec, _exec IS NOT NULL AND _is_edge) AS ex95_lat_s",
+                ]
+                lat_extra += [
+                    "if(lat_exec_cnt > 0 AND isFinite(finalizeAggregation(ex50_lat_s)), CAST(finalizeAggregation(ex50_lat_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS lat_exec_p50_us",
+                    "if(lat_exec_cnt > 0 AND isFinite(finalizeAggregation(ex95_lat_s)), CAST(finalizeAggregation(ex95_lat_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS lat_exec_p95_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS exec_p50_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS exec_p95_us",
+                ]
+                tot_extra += [
+                    "CAST(NULL, 'Nullable(Int64)') AS lat_exec_p50_us",
+                    "CAST(NULL, 'Nullable(Int64)') AS lat_exec_p95_us",
+                    "if(sum(exec_cnt) > 0 AND isFinite(quantileMerge(0.5)(ex50_s)), CAST(quantileMerge(0.5)(ex50_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS exec_p50_us",
+                    "if(sum(exec_cnt) > 0 AND isFinite(quantileMerge(0.95)(ex95_s)), CAST(quantileMerge(0.95)(ex95_s) AS Nullable(Int64)), CAST(NULL, 'Nullable(Int64)')) AS exec_p95_us",
+                ]
+            hx = (", " + ", ".join(hourly_extra)) if hourly_extra else ""
+            lx = (", " + ", ".join(lat_extra)) if lat_extra else ""
+            tx = (", " + ", ".join(tot_extra)) if tot_extra else ""
+            return f"""/* scoring:composite_lat_health */
+                WITH hourly AS (
+                    SELECT
+                        {lat_fn}(event_timestamp) AS lat_bucket,
+                        countIf(_is_edge) AS h_total_count,
+                        countIf(_has_score) AS h_scored_count,
+                        countIf(_is_edge AND _is_unavail) AS h_fail_open_count,
+                        countIf(_has_score AND _is_unavail) AS h_scorer_errors,
+                        countIf(_has_score AND _l2 IS NOT NULL) AS h_l2_evaluated,
+                        countIf(_has_score AND _l2 >= 50) AS h_l2_high_count,
+                        sumIf(edge_score, _has_score) AS h_sum_score,
+                        maxIf(edge_score, _has_score) AS h_max_score,
+                        quantileStateIf(0.5)(edge_score, _has_score) AS p50_s,
+                        quantileStateIf(0.95)(edge_score, _has_score) AS p95_s,
+                        uniqExactStateIf(edge_sid, _has_score AND edge_sid != '') AS sids_s{hx}
+                    FROM (
+                        WITH
+                            (lower(custom_fields['edge']) IN ('1', 'true')) AS _edge,
+                            toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score,
+                            (edge_score IS NOT NULL) AS _has_score,
+                            (_edge OR _has_score) AS _is_edge
+                        SELECT
+                            event_timestamp, edge_score, _has_score, _is_edge,
+                            custom_fields['edge_sid'] AS edge_sid,
+                            (_is_edge AND custom_fields['edge_score_reason'] != '' AND positionCaseInsensitive(custom_fields['edge_score_reason'], 'compute-unavailable') > 0) AS _is_unavail,
+                            toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')) AS _l2,
+                            toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS _rtt,
+                            toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS _exec
+                        FROM request_facts
+                        PREWHERE {inner_where} AND (lower(custom_fields['edge']) IN ('1', 'true') OR custom_fields['edge_score'] != '')
+                    )
+                    GROUP BY lat_bucket
+                )
+                SELECT
+                    1 AS g_dist, 1 AS g_comp, 0 AS g_lat,
+                    lat_bucket,
+                    h_scored_count AS scored_count,
+                    h_fail_open_count AS fail_open_count,
+                    h_total_count AS total_count,
+                    toUInt64(0) AS total_edge_rows, toUInt64(0) AS scored_rows, toUInt64(0) AS distinct_sids,
+                    0.0 AS avg_score, 0.0 AS p50_score, 0.0 AS p95_score, 0.0 AS max_score,
+                    toUInt64(0) AS scorer_errors, toUInt64(0) AS l2_evaluated, toUInt64(0) AS l2_high_count{lx}
+                FROM hourly
+                UNION ALL
+                SELECT
+                    1 AS g_dist, 1 AS g_comp, 1 AS g_lat,
+                    CAST(NULL, 'Nullable(DateTime)') AS lat_bucket,
+                    sum(h_scored_count) AS scored_count,
+                    sum(h_fail_open_count) AS fail_open_count,
+                    sum(h_total_count) AS total_count,
+                    sum(h_total_count) AS total_edge_rows,
+                    sum(h_scored_count) AS scored_rows,
+                    uniqExactMerge(sids_s) AS distinct_sids,
+                    if(sum(h_scored_count) > 0, sum(h_sum_score) / toFloat64(sum(h_scored_count)), 0.0) AS avg_score,
+                    if(sum(h_scored_count) > 0 AND isFinite(quantileMerge(0.5)(p50_s)), quantileMerge(0.5)(p50_s), 0.0) AS p50_score,
+                    if(sum(h_scored_count) > 0 AND isFinite(quantileMerge(0.95)(p95_s)), quantileMerge(0.95)(p95_s), 0.0) AS p95_score,
+                    if(sum(h_scored_count) > 0, max(h_max_score), 0.0) AS max_score,
+                    sum(h_scorer_errors) AS scorer_errors,
+                    sum(h_l2_evaluated) AS l2_evaluated,
+                    sum(h_l2_high_count) AS l2_high_count{tx}
+                FROM hourly
+            """
+
+        queries: list[str] = []
+        if need_dist:
+            queries.append(_dist_sql())
+        if need_comp:
+            queries.append(_comp_sql())
+        if need_lat_health:
+            queries.append(_lat_health_sql())
+        if not queries:
+            return []
+        if len(queries) == 1:
+            return query_logs(service_id, queries[0])
+        with ThreadPoolExecutor(max_workers=len(queries)) as pool:
+            futs = [pool.submit(contextvars.copy_context().run, query_logs, service_id, q) for q in queries]
+            rows: list[dict] = []
+            for fut in futs:
+                rows.extend(fut.result())
+            return rows
+
     edge_cond = "(edge = 1 OR edge_score IS NOT NULL)"
     select_parts = [
         "grouping(bucket) AS g_dist",
@@ -1103,6 +1319,7 @@ def _threshold_preview_counts(
     service_id: str, src: str, ts_pred: str, threshold: int, labeled_pairs: list[tuple[str, str]]
 ) -> dict:
     threshold_int = int(threshold)
+    filtered_src = _with_src_prewhere(src, "custom_fields['edge_score'] != ''", "custom_fields['edge_sid'] != ''")
     params: dict[str, str] = {}
     if labeled_pairs:
         good_placeholders: list[str] = []
@@ -1128,7 +1345,7 @@ def _threshold_preview_counts(
                 countIf(max_score < {threshold_int} AND {bad_cond}) AS passed_bad
             FROM (
                 SELECT edge_sid, max(edge_score) AS max_score
-                FROM {src}
+                FROM {filtered_src}
                 WHERE edge_score IS NOT NULL
                   AND edge_sid != ''
                   AND {ts_pred}
@@ -1142,7 +1359,7 @@ def _threshold_preview_counts(
                 countIf(max_score >= {threshold_int}) AS flagged_total
             FROM (
                 SELECT edge_sid, max(edge_score) AS max_score
-                FROM {src}
+                FROM {filtered_src}
                 WHERE edge_score IS NOT NULL
                   AND edge_sid != ''
                   AND {ts_pred}
@@ -1232,7 +1449,17 @@ def scoring_analytics_composite(
                 "top_flagged": lambda: scoring_top_flagged(
                     request=request, service_id=service_id, since_hours=sh, limit=200, **anchor_kw
                 ),
-                "agg": lambda: _composite_aggregates_rows(service_id, src, ts_pred, bucket, has_rtt, has_exec),
+                "agg": lambda: _composite_aggregates_rows(
+                    service_id,
+                    src,
+                    ts_pred,
+                    bucket,
+                    has_rtt,
+                    has_exec,
+                    need_dist=cached_dist is None,
+                    need_comp=cached_comp is None,
+                    need_lat_health=(cached_lat is None or cached_health is None),
+                ),
             }
             if cached_health is None:
                 agg_tasks["reasons"] = lambda: query_logs(service_id, _build_reason_sql(src, ts_pred))

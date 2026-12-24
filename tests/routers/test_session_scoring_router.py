@@ -2612,12 +2612,12 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     _ss._reconstruct_labeled_sessions_cache.clear()
     sql_calls: list[str] = []
     session_event_calls = 0
-    barrier = threading.Barrier(4, timeout=2.0)
+    barrier = threading.Barrier(6, timeout=2.0)
 
     def _fake_query_logs(_sid: str, sql: str, _params=()):
         nonlocal session_event_calls
         sql_calls.append(sql)
-        if "GROUPING SETS" in sql:
+        if "scoring:composite_dist" in sql:
             barrier.wait()
             return [
                 {
@@ -2628,11 +2628,11 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
                     "bucket": "75-100",
                     "compliance": None,
                     "dist_count": 12,
-                    "comp_count": 0,
-                    "scored_count": 0,
-                    "fail_open_count": 0,
-                    "total_count": 0,
-                },
+                }
+            ]
+        if "scoring:composite_comp" in sql:
+            barrier.wait()
+            return [
                 {
                     "g_dist": 1,
                     "g_comp": 0,
@@ -2640,21 +2640,17 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
                     "hour": "2026-12-11 10:00:00",
                     "bucket": None,
                     "compliance": "ok",
-                    "dist_count": 0,
                     "comp_count": 15,
-                    "scored_count": 0,
-                    "fail_open_count": 0,
-                    "total_count": 0,
-                },
+                }
+            ]
+        if "scoring:composite_lat_health" in sql:
+            barrier.wait()
+            return [
                 {
                     "g_dist": 1,
                     "g_comp": 1,
                     "g_lat": 0,
-                    "hour": "2026-12-11 10:00:00",
-                    "bucket": None,
-                    "compliance": None,
-                    "dist_count": 0,
-                    "comp_count": 0,
+                    "lat_bucket": "2026-12-11 10:00:00",
                     "scored_count": 12,
                     "fail_open_count": 1,
                     "total_count": 20,
@@ -2663,9 +2659,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
                     "g_dist": 1,
                     "g_comp": 1,
                     "g_lat": 1,
-                    "hour": None,
-                    "bucket": None,
-                    "compliance": None,
+                    "lat_bucket": None,
                     "total_edge_rows": 20,
                     "scored_rows": 12,
                     "distinct_sids": 4,
@@ -2720,7 +2714,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         result = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
 
-    assert len(sql_calls) == 4
+    assert len(sql_calls) == 6
     assert session_event_calls == 1
     assert result["top_flagged"]["rows"][0]["edge_sid"] == "s1"
     assert result["score_distribution"]["rows"] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
@@ -2746,7 +2740,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     _ss._reconstruct_labeled_sessions_cache.clear()
 
     def _boom(_sid: str, sql: str, _params=()):
-        if "GROUPING SETS" in sql:
+        if "scoring:composite_lat_health" in sql:
             raise RuntimeError("composite ch failed")
         return []
 
@@ -2755,16 +2749,26 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
         with pytest.raises(RuntimeError, match="composite ch failed"):
             _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
 
-    # Guard fail_open_count with edge_cond in composite SQL.
+    # Guard fail_open_count with _is_edge and push sparse PREWHERE filters into composite/reasons/top_flagged SQL.
     _ss._analytics_cache.clear()
     _ss._reconstruct_labeled_sessions_cache.clear()
     sql_calls.clear()
     monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
-    grouping_sqls = [s for s in sql_calls if "GROUPING SETS" in s]
-    assert grouping_sqls
-    assert "((edge = 1 OR edge_score IS NOT NULL) AND positionCaseInsensitive" in grouping_sqls[0]
+    lh_sqls = [s for s in sql_calls if "scoring:composite_lat_health" in s]
+    dist_sqls = [s for s in sql_calls if "scoring:composite_dist" in s]
+    comp_sqls = [s for s in sql_calls if "scoring:composite_comp" in s]
+    top_sqls = [s for s in sql_calls if "ORDER BY edge_score DESC" in s]
+    reason_sqls = [s for s in sql_calls if "ARRAY JOIN" in s]
+    assert lh_sqls and "countIf(_is_edge AND _is_unavail) AS h_fail_open_count" in lh_sqls[0]
+    assert "PREWHERE " in lh_sqls[0]
+    assert dist_sqls and "PREWHERE " in dist_sqls[0] and "custom_fields['edge_score'] != ''" in dist_sqls[0]
+    assert comp_sqls and "PREWHERE " in comp_sqls[0] and "custom_fields['edge_cookie_compliance'] != ''" in comp_sqls[0]
+    assert top_sqls and "PREWHERE " in top_sqls[0] and "custom_fields['edge_score'] != ''" in top_sqls[0]
+    assert (
+        reason_sqls and "PREWHERE " in reason_sqls[0] and "custom_fields['edge_score_reason'] != ''" in reason_sqls[0]
+    )
 
     # Drop dist/comp/lat cache entries while keeping scoring-health cached: reasons query must be skipped.
     for prefix in ("score-distribution", "compliance-breakdown", "latency-timeseries"):
@@ -2774,14 +2778,14 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
 
     def _warm_health_query_logs(_sid: str, sql: str, _params=()):
         warm_sql_calls.append(sql)
-        if "GROUPING SETS" in sql:
+        if "scoring:composite_lat_health" in sql:
             return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 12, "scored_rows": 12}]
         return []
 
     monkeypatch.setattr(_sa, "query_logs", _warm_health_query_logs)
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
-    assert any("GROUPING SETS" in s for s in warm_sql_calls)
+    assert any("scoring:composite_lat_health" in s for s in warm_sql_calls)
     assert not any("ARRAY JOIN" in s for s in warm_sql_calls)
 
     # Even with scored_rows == 0, an error in reasons query must propagate.
@@ -2791,7 +2795,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     def _reasons_boom(_sid: str, sql: str, _params=()):
         if "ARRAY JOIN" in sql:
             raise RuntimeError("reasons ch failed")
-        if "GROUPING SETS" in sql:
+        if "scoring:composite_lat_health" in sql:
             return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 0, "scored_rows": 0}]
         return []
 
@@ -2848,8 +2852,10 @@ def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monke
         if "WHERE edge_sid IN" in sql:
             counts["ch_reconstruct"] += 1
             return list(reconstruct_rows)
-        if "GROUPING SETS" in sql:
+        if "scoring:composite_lat_health" in sql:
             return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 6, "scored_rows": 6}]
+        if "scoring:composite_" in sql:
+            return []
         if "ORDER BY edge_score DESC" in sql:
             return []
         if "ARRAY JOIN" in sql:

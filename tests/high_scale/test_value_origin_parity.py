@@ -633,6 +633,60 @@ def test_value_summary_prefers_cf_tls_before_tls_version_ready_and_reuses_aligne
     assert res.fastly_reported.logged_bandwidth_bytes == 3000
 
 
+def test_value_summary_daily_chart_reuses_hourly_buckets_for_fastly_reported(monkeypatch) -> None:
+    calls: list[str] = []
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "value:combined_buckets" in sql:
+                return [
+                    {
+                        "bucket": f"2026-11-24T{h:02d}:00:00Z",
+                        "total": tot,
+                        "hit_cnt": tot,
+                        "miss_cnt": 0,
+                        "pass_cnt": 0,
+                        "synth_cnt": 0,
+                        "total_bytes": tot * 100,
+                        "bandwidth_saved": tot * 100,
+                    }
+                    for h, tot in ((0, 10), (1, 20), (2, 30))
+                ]
+            return []
+
+    from backend.repositories import value as value_repo
+
+    monkeypatch.setattr(
+        value_repo,
+        "fetch_fastly_reported",
+        lambda *_a, **_kw: {
+            "window_start": "2026-11-24T01:00:00Z",
+            "window_end": "2026-11-24T03:00:00Z",
+            "requests": 55,
+            "bandwidth_bytes": 5500,
+            "hit_requests": 40,
+        },
+    )
+    svc = _empty_service(_Client(), service_id="svc-daily-reuse")
+    req = ValueSummaryRequest(
+        filters={},
+        sections=["overview", "caching"],
+        chart_interval="1 day",
+        start_time="2026-11-24T00:15:00Z",
+        end_time="2026-11-24T23:45:00Z",
+    )
+    res = value_summary(svc, req, "2026-11-24T00:15:00Z", "2026-11-24T23:45:00Z", sections={"overview", "caching"})
+    bucket_sql = next(sql for sql in calls if "value:combined_buckets" in sql)
+    assert "3600" in bucket_sql
+    assert not any("value:fastly_reported_window" in sql for sql in calls)
+    assert res.fastly_reported is not None
+    assert res.fastly_reported.logged_requests == 50
+    assert res.fastly_reported.logged_bandwidth_bytes == 5000
+    assert res.overview is not None and res.overview.total_requests == 60
+    assert res.caching is not None and {p.time for p in res.caching.cache_state_time_series} == {"2026-11-24T00:00:00Z"}
+
+
 def test_value_summary_io_url_extension_fallback_and_ctype_precedence() -> None:
     calls: list[str] = []
 

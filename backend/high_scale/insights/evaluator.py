@@ -78,6 +78,7 @@ from .sql_queries import (
     Detection,
     _base_sql,
     _detection_for,
+    _pk_range_or_expr,
     build_pk_time_sample_clause,
     compression_snapshot_sql,
     rewrite_materialized_cf,
@@ -718,25 +719,84 @@ def _evaluate(
             ),
         )
 
+    def _compression_sample_clause() -> tuple[str, int]:
+        """Choose PK range windows bounded by populated hour counts so bursts stay under scan limits."""
+        target_rows = max(1, int(COMPRESSION_SCAN_MAX_ROWS * 0.6))
+        raw_hours = proof.get("hours") or []
+        raw_hour_rows = proof.get("hour_rows") or []
+        if raw_hours and raw_hour_rows:
+            b_ts = int(baseline_start.timestamp())
+            w_ts = int(window_start.timestamp())
+            e_ts = int(now.timestamp())
+            populated = [
+                (int(h), int(r))
+                for h, r in zip(raw_hours, raw_hour_rows, strict=False)
+                if int(r) > 0 and max(int(h), b_ts) < min(int(h) + 3600, e_ts)
+            ]
+            total_rows = sum(r for _, r in populated)
+            if total_rows <= COMPRESSION_SCAN_MAX_ROWS:
+                return "", 1
+            baseline_hrs = [(h, r) for h, r in populated if h < w_ts]
+            window_hrs = [(h, r) for h, r in populated if h + 3600 > w_ts]
+
+            def _pick_up_to(items: list[tuple[int, int]], limit: int) -> list[tuple[int, int]]:
+                if len(items) <= limit or limit <= 0:
+                    return items
+                if limit == 1:
+                    return [items[-1]]
+                return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
+
+            # Keep both periods represented within the 16-range PK filter cap.
+            max_slices = 16
+            if baseline_hrs and window_hrs:
+                w_quota = min(len(window_hrs), max(1, round(max_slices * len(window_hrs) / len(populated))))
+                b_quota = min(len(baseline_hrs), max(1, max_slices - w_quota))
+                selected = sorted(
+                    {*_pick_up_to(baseline_hrs, b_quota), *_pick_up_to(window_hrs, w_quota)},
+                    key=lambda item: item[0],
+                )
+            else:
+                selected = _pick_up_to(populated, max_slices)
+            selected_rows = sum(r for _, r in selected)
+            per_slice_budget = max(1, target_rows // len(selected))
+            slices: list[tuple[int, int]] = []
+            for idx, (h, r) in enumerate(selected):
+                lo = max(h, b_ts)
+                hi = min(h + 3600, e_ts)
+                span_s = hi - lo
+                if span_s <= 0:
+                    continue
+                if r <= per_slice_budget:
+                    slices.append((lo, hi))
+                else:
+                    # Shrink slices proportionally inside dense hours so bursts stay below LIMIT and max_rows_to_read.
+                    dur_s = max(1, int(span_s * (per_slice_budget / r)))
+                    slack = span_s - dur_s
+                    offset = ((idx * 13) % 24) * slack // 24 if slack > 0 else 0
+                    slices.append((lo + offset, lo + offset + dur_s))
+            if slices:
+                eff_stride = max(2, math.ceil(total_rows / target_rows))
+                return f" AND {_pk_range_or_expr(slices)}", eff_stride if selected_rows > 0 else 1
+        eff_baseline_hours = min(baseline_hours, history_hours) if history_hours > 0 else 0.0
+        est_span_factor = (window_hours + eff_baseline_hours) / window_hours if window_hours > 0 else 1.0
+        total_est_rows = sum(int(r) for r in raw_hour_rows) or max(round(window_total * est_span_factor), 0)
+        stride = max(2, math.ceil(total_est_rows / target_rows)) if total_est_rows > COMPRESSION_SCAN_MAX_ROWS else 1
+        clause = (
+            build_pk_time_sample_clause(
+                b_stride=stride,
+                w_stride=stride,
+                baseline_start=baseline_start,
+                window_start=window_start,
+                window_end=now,
+            )
+            if stride > 1
+            else ""
+        )
+        return clause, stride
+
     def _prepare_standalone(definition: InsightDefinition, detection: Detection) -> _QueryUnit:
         if definition.id == "payload_compression_regression":
-            total_est_rows = sum(int(r) for r in (proof.get("hour_rows") or [])) or max(window_total, 0)
-            compression_stride = (
-                max(2, math.ceil(total_est_rows / (COMPRESSION_SCAN_MAX_ROWS * 0.75)))
-                if total_est_rows > COMPRESSION_SCAN_MAX_ROWS
-                else 1
-            )
-            compression_sample_clause = (
-                build_pk_time_sample_clause(
-                    b_stride=compression_stride,
-                    w_stride=compression_stride,
-                    baseline_start=baseline_start,
-                    window_start=window_start,
-                    window_end=now,
-                )
-                if compression_stride > 1
-                else ""
-            )
+            compression_sample_clause, compression_stride = _compression_sample_clause()
 
             def _compression_not_evaluated(
                 summary: str, reason: str = "source_coverage"

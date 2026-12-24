@@ -693,3 +693,45 @@ def test_sessions_packed_fallback_reruns_general_page_sql() -> None:
     assert seen[:3] == ["ja4_dict", "packed", "general"]
     assert res["sessions"][0]["ip"] == "2001:db8::1"
     assert res["has_ja4"] is True
+
+
+def test_sessions_skips_ja4_dict_when_ja4_disabled_and_falls_back_if_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.sessions import sessions_endpoint
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"service_id": _sid})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["url", "status", "cache"])
+    seen: list[str] = []
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            seen.append("ja4_dict")
+            return []
+        if "needs_fallback_row" in sql:
+            seen.append("packed")
+            return [
+                {
+                    "ip": "203.0.113.10",
+                    "jid": 0,
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:01:00.000",
+                    "req_count": 3,
+                    "total_sessions": 1,
+                    "needs_fallback": 0,
+                }
+            ]
+        if "sessions:enrich" in sql:
+            seen.append("enrich")
+            return [{"row_idx": 0, "en_unique_urls": 2, "en_country": "US"}]
+        return []
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    client = FakeRealCHClient(_handler, pending=pending)
+    res = sessions_endpoint(
+        SimpleNamespace(service_id="svc-no-ja4-skip", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert seen == ["packed", "enrich"]
+    assert res["sessions"][0]["ip"] == "203.0.113.10"
+    assert res["has_ja4"] is False

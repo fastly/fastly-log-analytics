@@ -249,6 +249,167 @@ def test_evaluator_compression_captured_empty_vs_uncaptured_vs_truncated(monkeyp
     assert card_uncaptured["not_evaluated"] == {"reason": "source_coverage"}
     assert "Content-Encoding" in card_uncaptured["summary"]
 
+
+@pytest.mark.no_postgres
+def test_compression_snapshot_bursty_hours_and_missing_hour_rows_stay_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    from types import SimpleNamespace
+
+    from backend.high_scale.insights.sql_queries import COMPRESSION_SCAN_MAX_ROWS
+
+    now = datetime(2026, 12, 23, 23, 0, 0, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=24)
+    burst_hour = int((now - timedelta(hours=2)).timestamp())
+    window_hour = int(window_start.timestamp())
+    # 20M rows concentrated in a single baseline hour and 5M in the latest window hour.
+    hours = [int((baseline_start + timedelta(hours=i)).timestamp()) for i in range(25)]
+    hour_rows = [0] * 25
+    hour_rows[hours.index(burst_hour)] = 20_000_000
+    hour_rows[hours.index(window_hour)] = 5_000_000
+    captured_sqls: list[str] = []
+
+    class _BurstyClient:
+        def _has_materialized_cf_columns(self) -> bool:
+            return True
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            captured_sqls.append(sql)
+            if "insight:compression_snapshot" in sql:
+                return [
+                    {
+                        "proof": 1,
+                        "url": "",
+                        "scanned": 500_000,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 0.0,
+                        "b_total": 0.0,
+                        "w_rate": None,
+                        "b_rate": None,
+                    }
+                ]
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "has_prior": 1,
+                        "window_total": 5_000_000,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": hours,
+                        "hour_rows": hour_rows,
+                        "hour_checksums": [0] * 25,
+                    }
+                ]
+            return []
+
+    monkeypatch.setattr(evaluator, "is_real_clickhouse_client", lambda _c: False)
+    monkeypatch.setattr(evaluator, "_window", lambda *_a, **_kw: (baseline_start, window_start, now))
+    svc = SimpleNamespace(service_id="svc-bursty", client=_BurstyClient())
+    env, has_err = evaluator._evaluate(
+        svc,  # type: ignore[arg-type]
+        window_hours=1.0,
+        baseline_hours=24.0,
+        clamp_start=None,
+        clamp_end=None,
+        mask_ips=False,
+        filter_clause="",
+        filter_params={},
+        enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+    )
+    assert not has_err
+    card = {c["id"]: c for c in env["insights"]}["payload_compression_regression"]
+    assert "not_evaluated" not in card
+    assert card.get("_approx") is True
+    snap_sql = next(s for s in captured_sqls if "insight:compression_snapshot" in s)
+    ranges = [
+        (int(lo), int(hi))
+        for lo, hi in re.findall(
+            r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)", snap_sql
+        )
+    ]
+    assert len(ranges) == 2
+    assert all(
+        burst_hour <= lo < hi <= burst_hour + 3600 or window_hour <= lo < hi <= window_hour + 3600 for lo, hi in ranges
+    )
+    est_rows = sum(
+        (hi - lo) / 3600 * (20_000_000 if lo >= burst_hour and hi <= burst_hour + 3600 else 5_000_000)
+        for lo, hi in ranges
+    )
+    assert est_rows <= COMPRESSION_SCAN_MAX_ROWS * 0.65
+
+    # Also verify missing hour_rows falls back to full baseline+window estimate rather than window_total alone.
+    captured_sqls.clear()
+    monkeypatch.setattr(evaluator, "_INSIGHTS_HISTORY_CACHE", {})
+
+    class _NoHourRowsClient(_BurstyClient):
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            captured_sqls.append(sql)
+            if "insight:compression_snapshot" in sql:
+                return [
+                    {
+                        "proof": 1,
+                        "url": "",
+                        "scanned": 500_000,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 0.0,
+                        "b_total": 0.0,
+                        "w_rate": None,
+                        "b_rate": None,
+                    }
+                ]
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "has_prior": 1,
+                        "window_total": 200_000,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": [],
+                        "hour_rows": [],
+                        "hour_checksums": [],
+                    }
+                ]
+            return []
+
+    svc2 = SimpleNamespace(service_id="svc-no-hrows", client=_NoHourRowsClient())
+    env2, has_err2 = evaluator._evaluate(
+        svc2,  # type: ignore[arg-type]
+        window_hours=1.0,
+        baseline_hours=24.0,
+        clamp_start=None,
+        clamp_end=None,
+        mask_ips=False,
+        filter_clause="",
+        filter_params={},
+        enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+    )
+    assert not has_err2
+    snap_sql2 = next(s for s in captured_sqls if "insight:compression_snapshot" in s)
+    assert "toDateTime(" in snap_sql2
+    assert {c["id"]: c for c in env2["insights"]}["payload_compression_regression"].get("_approx") is True
+
     # Truncated (> COMPRESSION_SCAN_MAX_ROWS) -> not_evaluated(source_coverage)
     card_truncated, _ = _run_compression_eval(
         monkeypatch,

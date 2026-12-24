@@ -57,10 +57,9 @@ def _stub_config_and_clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -> None:
     def handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "assets:combined" in sql:
+        if "assets:summary_dims" in sql:
             return [
                 dict(
-                    kind="dim",
                     asset_type="JavaScript/CSS",
                     cache_status="MISS",
                     content_encoding_norm="uncompressed",
@@ -70,23 +69,31 @@ def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -
                     bytes=30000,
                     missing_ttl=1,
                     missing_encoding=1,
-                    url="",
-                    metric_float=0,
+                )
+            ]
+        if "assets:large_uncompressed" in sql:
+            return [
+                dict(
+                    kind="large",
+                    metric_float=20000,
+                    url="/app.js",
+                    out_asset_type="JavaScript/CSS",
+                    requests=2,
                     total_bytes=30000,
+                    status=200,
+                )
+            ]
+        if "assets:low_ttl" in sql:
+            return [
+                dict(
+                    kind="low_ttl",
+                    metric_float=60,
+                    url="/app.js",
+                    out_asset_type="JavaScript/CSS",
+                    requests=2,
+                    total_bytes=0,
                     status=0,
-                ),
-                *[
-                    dict(
-                        kind=kind,
-                        metric_float=0,
-                        url="/app.js",
-                        asset_type="JavaScript/CSS",
-                        requests=2,
-                        total_bytes=30000,
-                        status=200,
-                    )
-                    for kind in ("large", "low_ttl")
-                ],
+                )
             ]
         return []
 
@@ -99,7 +106,7 @@ def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -
         assert result.asset_type_breakdown[0].compression_rate is None
         assert result.asset_type_breakdown[0].cache_hit_ratio == 0.0
         assert not result.large_uncompressed_assets and not result.low_ttl_assets and not result.compression_performance
-    assert len(client.calls) == 1
+    assert len(client.calls) == 3
 
 
 def test_asset_extension_uses_only_the_final_path_component() -> None:
@@ -123,10 +130,9 @@ def test_asset_extension_uses_only_the_final_path_component() -> None:
 
 def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> None:
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "assets:combined" in sql:
+        if "assets:summary_dims" in sql:
             return [
                 {
-                    "kind": "dim",
                     "asset_type": "JavaScript/CSS",
                     "cache_status": "MISS",
                     "content_encoding_norm": "uncompressed",
@@ -143,21 +149,26 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
     req_unfiltered = AssetsRequest(filters={}, start_time="2026-11-25T10:00:00Z", end_time="2026-11-25T11:00:00Z")
     hs_service.assets_aggregates(svc_real, req_unfiltered, "2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z")
 
-    assert len(real_client.calls) == 1
-    combined_sql = real_client.calls[0][0]
-    assert "/* assets:combined */" in combined_sql
-    assert "SELECT *" not in combined_sql
-    assert combined_sql.count("FROM request_facts PREWHERE ") == 1
-    assert "custom_fields[" not in combined_sql
-    assert "_cf_cache" in combined_sql
-    assert "_cf_resp_bytes" in combined_sql
-    assert "_cf_resp_header_content_encoding" in combined_sql
-    assert "_cf_ttl" in combined_sql
-    assert "splitByChar(" not in combined_sql
-    assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in combined_sql
-    assert "GROUP BY GROUPING SETS (" in combined_sql
-    assert "ORDER BY kind ASC, rn ASC" in combined_sql
-    assert "url != ''" in combined_sql
+    assert len(real_client.calls) == 3
+    by_marker = {
+        marker: next(sql for sql, _, _ in real_client.calls if f"/* {marker} */" in sql)
+        for marker in ("assets:summary_dims", "assets:large_uncompressed", "assets:low_ttl")
+    }
+    for marker, sql in by_marker.items():
+        assert "SELECT *" not in sql, marker
+        assert sql.count("FROM request_facts PREWHERE ") == 1, marker
+        assert "custom_fields[" not in sql, marker
+        assert "splitByChar(" not in sql, marker
+        assert "GROUP BY GROUPING SETS" not in sql, marker
+    assert "_cf_cache" in by_marker["assets:summary_dims"]
+    assert "_cf_resp_bytes" in by_marker["assets:summary_dims"]
+    assert "_cf_resp_header_content_encoding" in by_marker["assets:summary_dims"]
+    assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in by_marker["assets:summary_dims"]
+    assert "url != ''" in by_marker["assets:summary_dims"]
+    assert "_cf_resp_header_content_encoding" in by_marker["assets:large_uncompressed"]
+    assert "ORDER BY total_bytes DESC, url ASC LIMIT 20" in by_marker["assets:large_uncompressed"]
+    assert "_cf_ttl" in by_marker["assets:low_ttl"]
+    assert "ORDER BY requests DESC, url ASC LIMIT 20" in by_marker["assets:low_ttl"]
 
     # With filters on real CH, base clauses stay in PREWHERE and filter clauses go into WHERE.
     real_client.calls.clear()
@@ -167,8 +178,8 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
         end_time="2026-11-25T11:05:00Z",
     )
     hs_service.assets_aggregates(svc_real, req_filtered, "2026-11-25T10:05:00Z", "2026-11-25T11:05:00Z")
-    filtered_sql = next(sql for sql, _, _ in real_client.calls if "assets:combined" in sql)
-    grouped_raw_sql = filtered_sql.split("FROM request_facts PREWHERE ", 1)[1].split("GROUP BY GROUPING SETS", 1)[0]
+    filtered_dims_sql = next(sql for sql, _, _ in real_client.calls if "assets:summary_dims" in sql)
+    grouped_raw_sql = filtered_dims_sql.split("FROM request_facts PREWHERE ", 1)[1].split("GROUP BY ", 1)[0]
     prewhere_part, where_part = grouped_raw_sql.rsplit(" WHERE ", 1)
     assert "url != ''" in prewhere_part
     assert "country" in where_part
