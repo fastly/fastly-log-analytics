@@ -414,7 +414,7 @@ def ensure_flush_clock(api: Any, base: str) -> None:
     clock = checks.get("fla_clock")
     if clock is None:
         raise ValueError("Front draft has no fla_clock health check; recover the front service first")
-    host = clock["host"]
+    host = public_host_for_domain(clock["host"])
     if "fla_flush" not in checks:
         api.request(
             "POST",
@@ -589,7 +589,7 @@ def resource_plan(
                 backend("api_fastly", "api.fastly.com"),
                 backend("rt_fastly", "rt.fastly.com"),
                 backend("fla_worker", hosts["worker"]),
-                backend("fla_front", hosts["front"]),
+                backend("fla_front", public_host_final),
                 *[
                     backend(
                         "fos_" + region.replace("-", "_"),
@@ -602,7 +602,7 @@ def resource_plan(
                 backend("api_fastly", "api.fastly.com"),
                 backend("rt_fastly", "rt.fastly.com"),
                 backend("fla_compute", hosts["compute"]),
-                backend("fla_front", hosts["front"]),
+                backend("fla_front", public_host_final),
                 *[
                     backend(
                         "fos_" + region.replace("-", "_"),
@@ -621,15 +621,15 @@ def resource_plan(
                     "request_condition": "fla_tick",
                 },
                 {
-                    **backend("fla_clock", hosts["front"]),
+                    **backend("fla_clock", public_host_final),
                     "request_condition": "fla_clock_never",
                     "healthcheck": "fla_clock",
                 },
-                flush_clock_backend(hosts["front"]),
+                flush_clock_backend(public_host_final),
             ],
         },
-        "healthcheck": clock_healthcheck("fla_clock", hosts["front"], "/_tick"),
-        "flush_healthcheck": clock_healthcheck("fla_flush", hosts["front"], "/_flush"),
+        "healthcheck": clock_healthcheck("fla_clock", public_host_final, "/_tick"),
+        "flush_healthcheck": clock_healthcheck("fla_flush", public_host_final, "/_flush"),
         "dictionaries": {key: {"name": value[0], "write_only": value[1]} for key, value in DICTIONARIES.items()},
         "config_defaults": {
             "raw_prefix": raw_prefix,
@@ -655,7 +655,7 @@ def resource_plan(
 def prepare_storage_backends(api: Any, base: str, front_host: str) -> None:
     desired = [
         backend("rt_fastly", "rt.fastly.com"),
-        backend("fla_front", front_host),
+        backend("fla_front", public_host_for_domain(front_host)),
         *[
             backend(
                 "fos_" + region.replace("-", "_"),
@@ -1719,7 +1719,9 @@ def recover_relink(
 
     # Recreated peers have new hosts; repoint every service's peer backends at the final ones.
     peer_hosts = {
-        role: domain(plan["domains"][role])
+        role: (
+            public_host_for_domain(domain(plan["domains"][role])) if role == "front" else domain(plan["domains"][role])
+        )
         for role in ("compute", "worker", "front")
         if role in recreated_services or not plan.get("generated_domains", {}).get(role, False)
     }
