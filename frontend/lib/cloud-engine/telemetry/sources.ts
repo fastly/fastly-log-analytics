@@ -13,6 +13,12 @@ import {
   openCache,
   type BrowserSourceOptions,
 } from "../dashboard/sources";
+import {
+  currentStoreMetaEpoch,
+  describeError,
+  recordStoreError,
+  storageEstimate,
+} from "../dashboard/file-store";
 import { createSharedRequests } from "../shared-request";
 import {
   clearOpsDecodedCache,
@@ -580,15 +586,56 @@ export function browserOpsSource(
               await denied(response);
               throw new Error(`File ${key} failed (${response.status})`);
             }
-            let writePromise: Promise<void> | undefined;
+            const bytes = await response.arrayBuffer();
+            assertOpsActive(callEpoch, controller);
             if (cache && callEpoch === opsCacheEpoch && !controller.signal.aborted) {
-              writePromise = cache.put(url, response.clone()).catch(() => {});
+              const callMetaEpoch = currentStoreMetaEpoch();
+              const cacheHeaders: Record<string, string> = {};
+              const contentType = response.headers.get("content-type");
+              if (contentType) cacheHeaders["content-type"] = contentType;
+              const etag = response.headers.get("etag");
+              if (etag) cacheHeaders.etag = etag;
+              const writePromise = cache
+                .put(
+                  url,
+                  new Response(bytes.slice(0), {
+                    status: 200,
+                    headers: cacheHeaders,
+                  }),
+                )
+                .catch(async (error) => {
+                  if (
+                    callEpoch !== opsCacheEpoch ||
+                    controller.signal.aborted ||
+                    callMetaEpoch !== currentStoreMetaEpoch()
+                  ) {
+                    return;
+                  }
+                  const estimate = await storageEstimate();
+                  if (
+                    callEpoch !== opsCacheEpoch ||
+                    controller.signal.aborted ||
+                    callMetaEpoch !== currentStoreMetaEpoch()
+                  ) {
+                    return;
+                  }
+                  await recordStoreError(
+                    {
+                      at: Date.now(),
+                      cache: name,
+                      key,
+                      bytes: bytes.byteLength,
+                      message: describeError(error),
+                      usage: estimate.usage,
+                      quota: estimate.quota,
+                    },
+                    callMetaEpoch,
+                  );
+                });
               activeOpsWrites.add(writePromise);
-              writePromise.finally(() => activeOpsWrites.delete(writePromise!));
+              writePromise.finally(() => activeOpsWrites.delete(writePromise));
+              await writePromise;
             }
-            const bytes = writePromise
-              ? (await Promise.all([response.arrayBuffer(), writePromise]))[0]
-              : await response.arrayBuffer();
             assertOpsActive(callEpoch, controller);
             const end =
               typeof performance !== "undefined" ? performance.now() : Date.now();

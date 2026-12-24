@@ -2506,6 +2506,7 @@ fn bundle_stage<R: Runtime>(
     let request = match (request, other_ok) {
         (Err(error), true) => {
             row.error = Some(error);
+            pass_cache.idle_datasets.insert("request".to_owned());
             Ok(bundle::BundleReport {
                 more_pending: true,
                 ..bundle::BundleReport::default()
@@ -2516,18 +2517,37 @@ fn bundle_stage<R: Runtime>(
     match request {
         Ok(report) => {
             let mut req_report = bundle::WorkerBundleReport::from(report);
+            let mark_report_errors =
+                |idle_datasets: &mut BTreeSet<String>,
+                 name: &str,
+                 report: &bundle::WorkerBundleReport| {
+                    if !report.errors.is_empty() {
+                        idle_datasets.insert(name.to_owned());
+                    }
+                };
+            mark_report_errors(&mut pass_cache.idle_datasets, "request", &req_report);
             let mut cmcd_report = match cmcd {
-                Some(Ok(cmcd)) => Some(bundle::WorkerBundleReport::from(cmcd)),
+                Some(Ok(cmcd)) => {
+                    let cmcd = bundle::WorkerBundleReport::from(cmcd);
+                    mark_report_errors(&mut pass_cache.idle_datasets, "cmcd_summary", &cmcd);
+                    Some(cmcd)
+                }
                 Some(Err(error)) => {
-                    row.error = Some(error);
+                    row.error = row.error.take().or(Some(error));
+                    pass_cache.idle_datasets.insert("cmcd_summary".to_owned());
                     None
                 }
                 None => None,
             };
             let mut rum_report = match rum {
-                Some(Ok(rum)) => Some(bundle::WorkerBundleReport::from(rum)),
+                Some(Ok(rum)) => {
+                    let rum = bundle::WorkerBundleReport::from(rum);
+                    mark_report_errors(&mut pass_cache.idle_datasets, "rum", &rum);
+                    Some(rum)
+                }
                 Some(Err(error)) => {
                     row.error = row.error.take().or(Some(error));
+                    pass_cache.idle_datasets.insert("rum".to_owned());
                     None
                 }
                 None => None,
@@ -2549,21 +2569,24 @@ fn bundle_stage<R: Runtime>(
                 dst.backend_calls += src.backend_calls;
                 dst.errors.extend(src.errors.iter().cloned());
             };
-            let any_pending =
-                |req: &bundle::WorkerBundleReport,
-                 cmcd: Option<&bundle::WorkerBundleReport>,
-                 rum: Option<&bundle::WorkerBundleReport>| {
-                    req.more_pending
-                        || cmcd.is_some_and(|c| c.more_pending)
-                        || rum.is_some_and(|r| r.more_pending)
-                };
+            let any_pending = |req: &bundle::WorkerBundleReport,
+                               cmcd: Option<&bundle::WorkerBundleReport>,
+                               rum: Option<&bundle::WorkerBundleReport>,
+                               idle: &BTreeSet<String>| {
+                (req.more_pending && !idle.contains("request"))
+                    || cmcd.is_some_and(|c| c.more_pending && !idle.contains("cmcd_summary"))
+                    || rum.is_some_and(|r| r.more_pending && !idle.contains("rum"))
+            };
             let mut passes = 1u32;
             let mut worker_vcpu = 0u64;
             let first_worker = worker_metrics.len();
             while passes <= MAX_BUNDLE_WORKER_PASSES
-                && row.error.is_none()
-                && req_report.errors.is_empty()
-                && any_pending(&req_report, cmcd_report.as_ref(), rum_report.as_ref())
+                && any_pending(
+                    &req_report,
+                    cmcd_report.as_ref(),
+                    rum_report.as_ref(),
+                    &pass_cache.idle_datasets,
+                )
             {
                 let left = crate::ingest::storage::WALL_STOP
                     .saturating_sub(runtime.admin_elapsed(store.started));
@@ -2638,35 +2661,47 @@ fn bundle_stage<R: Runtime>(
                     match res {
                         Ok(r) => {
                             progressed |= worker_pass_progressed(&r);
+                            mark_report_errors(&mut pass_cache.idle_datasets, "request", &r);
                             merge_into(&mut req_report, &r);
                         }
-                        Err(e) => row.error = row.error.take().or(Some(e)),
+                        Err(e) => {
+                            row.error = row.error.take().or(Some(e));
+                            pass_cache.idle_datasets.insert("request".to_owned());
+                        }
                     }
                 }
                 if let Some(res) = next.cmcd {
                     match res {
                         Ok(r) => {
                             progressed |= worker_pass_progressed(&r);
+                            mark_report_errors(&mut pass_cache.idle_datasets, "cmcd_summary", &r);
                             if let Some(dst) = cmcd_report.as_mut() {
                                 merge_into(dst, &r);
                             } else {
                                 cmcd_report = Some(r);
                             }
                         }
-                        Err(e) => row.error = row.error.take().or(Some(e)),
+                        Err(e) => {
+                            row.error = row.error.take().or(Some(e));
+                            pass_cache.idle_datasets.insert("cmcd_summary".to_owned());
+                        }
                     }
                 }
                 if let Some(res) = next.rum {
                     match res {
                         Ok(r) => {
                             progressed |= worker_pass_progressed(&r);
+                            mark_report_errors(&mut pass_cache.idle_datasets, "rum", &r);
                             if let Some(dst) = rum_report.as_mut() {
                                 merge_into(dst, &r);
                             } else {
                                 rum_report = Some(r);
                             }
                         }
-                        Err(e) => row.error = row.error.take().or(Some(e)),
+                        Err(e) => {
+                            row.error = row.error.take().or(Some(e));
+                            pass_cache.idle_datasets.insert("rum".to_owned());
+                        }
                     }
                 }
                 if !progressed {
@@ -4245,6 +4280,231 @@ mod tests {
         assert_eq!(bodies[1]["idle_datasets"], json!(["cmcd_summary"]));
         assert_eq!(bodies[1]["open_partials"], expected_partials);
         assert_eq!(bodies[1]["closed_present"], expected_closed);
+    }
+
+    #[test]
+    fn bundle_stage_chains_past_request_error_with_request_idle() {
+        struct ErrorRt {
+            base: TestRt,
+            remaining: std::cell::Cell<u32>,
+            win_key: String,
+            worker_bodies: RefCell<Vec<Value>>,
+            replies: RefCell<std::collections::VecDeque<Value>>,
+        }
+        impl ErrorRt {
+            fn spend(&self) -> Result<(), String> {
+                let left = self
+                    .remaining
+                    .get()
+                    .checked_sub(1)
+                    .ok_or("backend_budget_exhausted")?;
+                self.remaining.set(left);
+                Ok(())
+            }
+        }
+        impl crate::setup::SetupStores for ErrorRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for ErrorRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(32)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.spend()?;
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.spend()?;
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.spend()?;
+                let prefix = crate::http::query_value(request.query, "prefix").unwrap_or_default();
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                if self.win_key.starts_with(&prefix) {
+                    xml.push_str(&format!(
+                        "<Contents><Key>{}</Key><Size>10</Size></Contents>",
+                        self.win_key
+                    ));
+                }
+                xml.push_str("</ListBucketResult>");
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: xml.into_bytes(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn worker_dispatch(
+                &self,
+                requests: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                self.worker_bodies.borrow_mut().push(requests[0].1.clone());
+                vec![Ok(self.replies.borrow_mut().pop_front().unwrap())]
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let hour = now - now.rem_euclid(3600);
+        let dt = time::OffsetDateTime::from_unix_timestamp(hour + 600).unwrap();
+        let raw_key = format!(
+            "raw/request/year={:04}/month={:02}/day={:02}/hour={:02}/minute={:02}/a.gz",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+        );
+        let win_key = crate::ingest::cmcd_summary::cmcd_summary_key(
+            &crate::ingest::cmcd_summary::cmcd_summary_prefix("", "request"),
+            hour,
+            hour + 60,
+            "r1",
+            1,
+        );
+        let reserve = bundle::STAGE_CALL_RESERVE.max(TAIL + 1);
+        let rt = ErrorRt {
+            base: TestRt::default(),
+            remaining: std::cell::Cell::new(reserve + MIN_BUNDLE_CALLS),
+            win_key,
+            worker_bodies: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": true, "backend_calls": 2,
+                            "errors": ["partial_unreadable:eof"],
+                        }},
+                        "cmcd": { "Ok": {
+                            "hours": 1, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
+                            "more_pending": true, "backend_calls": 2,
+                        }},
+                        "rum": null,
+                        "cmcd_first": true,
+                    },
+                }),
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": null,
+                        "cmcd": { "Ok": {
+                            "hours": 1, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 1,
+                        }},
+                        "rum": null,
+                        "cmcd_first": true,
+                    },
+                }),
+            ])),
+        };
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({ "key": raw_key, "run_id": "req-1" }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::CMCD_STATE_KEY.into(),
+            json!({
+                "led": 0,
+                "next_hour": hour,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "retire": {},
+            }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            json!({
+                "led": 100,
+                "next_hour": hour + 3600,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "retire": { "processed/summary_bundle/request/old.parquet": hour },
+            }),
+        );
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "cmcd": {"enabled": true},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc1", "t1");
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut metrics = Vec::new();
+        let row = bundle_stage(&store, &buffer, &mut metrics).unwrap();
+        assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
+        assert_eq!(row.error.as_deref(), Some("partial_unreadable:eof"));
+        assert!(row.more_pending);
+        assert_eq!(row.outcome, "partial");
+        let bodies = rt.worker_bodies.borrow();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("idle_datasets").is_none());
+        assert_eq!(bodies[1]["idle_datasets"], json!(["request"]));
     }
 
     #[test]
