@@ -115,10 +115,64 @@ export const ELAPSED_FRESHNESS: ElapsedOptions = {
   fractionDigits: { hours: 1 },
 }
 
+const COUNTRY_NAME_OVERRIDES: Record<string, string> = {
+  AX: 'Aland Islands',
+  AG: 'Antigua and Barbuda',
+  BQ: 'Bonaire, Sint Eustatius and Saba',
+  BA: 'Bosnia and Herzegovina',
+  BN: 'Brunei Darussalam',
+  CG: 'Congo',
+  CD: 'Congo, Democratic Republic of the',
+  CI: "Cote d'Ivoire",
+  CW: 'Curacao',
+  CZ: 'Czech Republic',
+  FK: 'Falkland Islands (Malvinas)',
+  TF: 'French Southern Territories',
+  HM: 'Heard Island and McDonald Islands',
+  VA: 'Holy See (Vatican City State)',
+  HK: 'Hong Kong',
+  IR: 'Iran, Islamic Republic of',
+  KP: "Korea, Democratic People's Republic of",
+  KR: 'Korea, Republic of',
+  LA: "Lao People's Democratic Republic",
+  MO: 'Macao',
+  MK: 'Macedonia, the Former Yugoslav Republic of',
+  FM: 'Micronesia, Federated States of',
+  MD: 'Moldova, Republic of',
+  MM: 'Myanmar',
+  PS: 'Palestinian Territory, Occupied',
+  PN: 'Pitcairn',
+  RE: 'Reunion',
+  RU: 'Russian Federation',
+  BL: 'Saint Barthelemy',
+  SH: 'Saint Helena',
+  KN: 'Saint Kitts and Nevis',
+  LC: 'Saint Lucie',
+  MF: 'Saint Martin',
+  PM: 'Saint Pierre and Miquelon',
+  VC: 'Saint Vincent and the Grenadines',
+  ST: 'Sao Tome and Principe',
+  GS: 'South Georgia and the South Sandwich Islands',
+  SJ: 'Svalbard and Jan Mayen',
+  SZ: 'Swaziland',
+  SY: 'Syrian Arab Republic',
+  TZ: 'Tanzania, United Republic of',
+  TT: 'Trinidad and Tobago',
+  TR: 'Turkey',
+  TC: 'Turks and Caicos Islands',
+  UM: 'United States Minor Outlying Islands',
+  VN: 'Viet Nam',
+  VG: 'Virgin Islands, British',
+  VI: 'Virgin Islands, U.S.',
+  WF: 'Wallis and Futuna',
+}
+
 export function resolveCountryName(code: string): string {
   if (!code || code.length !== 2 || typeof Intl === 'undefined') return code
+  const normalized = code.toUpperCase()
+  if (COUNTRY_NAME_OVERRIDES[normalized]) return COUNTRY_NAME_OVERRIDES[normalized]
   try {
-    return new Intl.DisplayNames(['en'], { type: 'region' }).of(code.toUpperCase()) || code
+    return new Intl.DisplayNames(['en'], { type: 'region' }).of(normalized) || code
   } catch {
     return code
   }
