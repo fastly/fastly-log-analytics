@@ -264,3 +264,138 @@ def test_hourly_rollup_routes_clean_hours_to_v2_and_dirty_hours_to_source() -> N
     assert "toStartOfHour(bucket_start) NOT IN" in live
     assert sealed.count("dimension='pop'") == live.count("dimension='pop'") == 1
     assert sealed.endswith("GROUP BY value") and live.endswith("GROUP BY value")
+
+
+@pytest.mark.parametrize("with_edge", [False, True])
+def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with_edge: bool) -> None:
+    from backend.core.clickhouse import client as ch_client
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    heavy_dims = ("client_ip", "ttl", "age", "asn", "city", "url", "ua", "referer")
+
+    class RecordingClient:
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            calls.append((sql, dict(params)))
+            if "WITH _clean_pairs AS (" in sql:
+                return [
+                    {"dimension": dim, "value": f"v-{dim}", "aggregate_count": 10 + i, "total_count": 100 + i}
+                    for i, dim in enumerate(heavy_dims)
+                ]
+            return [{"dimension": "status", "value": "200", "aggregate_count": 80, "total_count": 100}]
+
+    start = datetime(2026, 11, 17, 10, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 11, 17, 16, 30 if with_edge else 0, 0, tzinfo=UTC)
+    res = aq.query_clickhouse_aggregates_batch(
+        RecordingClient(),
+        service_id="svc-1",
+        domain="request",
+        dimensions=["status", *heavy_dims],
+        start=start,
+        end=end,
+        watermark=_wm(),
+    )
+
+    assert len(calls) == 2
+    heavy_calls = [(sql, params) for sql, params in calls if "WITH _clean_pairs AS (" in sql]
+    assert len(heavy_calls) == 1
+    heavy_sql, heavy_params = heavy_calls[0]
+    expected_fences = len(heavy_dims) * (2 if with_edge else 1)
+
+    assert heavy_sql.startswith("WITH _clean_pairs AS (")
+    assert "_visible_batches" not in heavy_sql
+    assert ") SELECT dimension, value, aggregate_count, total_count FROM ((" in heavy_sql
+    assert heavy_sql.count("GROUP BY value") == len(heavy_dims)
+    assert heavy_sql.count("SELECT value, request_count FROM request_aggregates_1h_v2 ") == len(heavy_dims)
+    assert heavy_sql.count("request_aggregates_1h_v2_marker") == 1
+    assert heavy_sql.count("request_aggregates_1h_v2_dirty") == 1
+    assert heavy_sql.count("(bucket_start, generation) IN (SELECT bucket_start, max_generation FROM _clean_pairs)") == (
+        len(heavy_dims)
+    )
+    assert heavy_sql.count("toStartOfHour(bucket_start) NOT IN (SELECT bucket_start FROM _clean_pairs)") == len(
+        heavy_dims
+    )
+    assert heavy_sql.count("batch_id IN (SELECT batch_id FROM high_scale_batch_publications") == expected_fences
+    assert heavy_sql.count("publication_state='visible' AND batch_id IN (") == (len(heavy_dims) if with_edge else 0)
+    assert len(ch_client._PUB_FENCE_RE.findall(heavy_sql)) == expected_fences
+    assert heavy_sql.count("sum(sum(request_count)) OVER () AS total_count") == len(heavy_dims)
+    assert {heavy_params[f"hdim_{i}"] for i in range(len(heavy_dims))} == set(heavy_dims)
+
+    fake_ch = SimpleNamespace(
+        _replicated_profile=lambda: False,
+        _publication_table_replicated=lambda: False,
+        _get_pending_batches=lambda _sid: ch_client.PendingBatchSnapshot(
+            taken_at=datetime(2026, 11, 17, 16, 0, tzinfo=UTC),
+            by_domain={"request_aggregate": ("11111111-1111-1111-1111-111111111111",)},
+        ),
+        _valid_pending_ids=ch_client.ClickHouseClient._valid_pending_ids.__get__(object(), ch_client.ClickHouseClient),
+        _pending_delta_subquery=ch_client.ClickHouseClient._pending_delta_subquery,
+    )
+    rewritten = ch_client.ClickHouseClient.rewrite_publication_fence(
+        fake_ch, heavy_sql, {"service_id": "svc-1"}, rewrite_cf=False
+    )
+    assert not ch_client._PUB_FENCE_RE.search(rewritten)
+    assert (
+        rewritten.count(
+            "(batch_id NOT IN (toUUID('11111111-1111-1111-1111-111111111111')) "
+            "AND batch_id NOT IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications PREWHERE updated_at >= "
+        )
+        == expected_fences
+    )
+
+    assert res["status"].request_count == 100
+    assert res["status"].top_values == (("200", 80),)
+    for i, dim in enumerate(heavy_dims):
+        assert res[dim].request_count == 100 + i
+        assert res[dim].top_values == ((f"v-{dim}", 10 + i),)
+
+
+def test_hourly_heavy_single_dim_hoists_clean_pairs_cte_without_extra_wrapper() -> None:
+    from backend.core.clickhouse import client as ch_client
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class RecordingClient:
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            calls.append((sql, dict(params)))
+            if "{hdim_0:String}" in sql:
+                return [{"dimension": "url", "value": "/home", "aggregate_count": 15, "total_count": 50}]
+            return [{"dimension": "status", "value": "200", "aggregate_count": 50, "total_count": 50}]
+
+    start = datetime(2026, 11, 17, 10, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 11, 17, 16, 30, 0, tzinfo=UTC)
+    res = aq.query_clickhouse_aggregates_batch(
+        RecordingClient(),
+        service_id="svc-1",
+        domain="request",
+        dimensions=["url", "status"],
+        start=start,
+        end=end,
+        watermark=_wm(),
+    )
+
+    assert len(calls) == 2
+    heavy_sql = next(sql for sql, _ in calls if "{hdim_0:String}" in sql)
+    assert heavy_sql.startswith("WITH _clean_pairs AS (")
+    assert "_visible_batches" not in heavy_sql
+    assert ") SELECT {hdim_0:String} AS dimension, value, sum(request_count) AS aggregate_count" in heavy_sql
+    assert "FROM ((" not in heavy_sql
+    assert heavy_sql.count("GROUP BY value") == 1
+    assert heavy_sql.count("request_aggregates_1h_v2_marker") == 1
+    assert heavy_sql.count("request_aggregates_1h_v2_dirty") == 1
+    assert heavy_sql.count("batch_id IN (SELECT batch_id FROM high_scale_batch_publications") == 2
+    assert len(ch_client._PUB_FENCE_RE.findall(heavy_sql)) == 2
+    assert res["url"].request_count == 50
+    assert res["url"].top_values == (("/home", 15),)
+
+
+def test_hourly_rollup_v2_sql_default_shape_unchanged() -> None:
+    sql = aq.hourly_rollup_v2_sql(select="value, sum(request_count) AS n", where="dimension='pop'", group_by="value")
+    assert "WITH _clean_pairs" not in sql
+    assert sql.count("request_aggregates_1h_v2_marker") == 2
+    assert sql.count("request_aggregates_1h_v2_dirty") == 2
+    assert sql.count("GROUP BY value") == 2
+    assert "high_scale_batch_publications" in sql
