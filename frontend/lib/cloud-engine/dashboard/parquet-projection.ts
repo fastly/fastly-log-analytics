@@ -50,6 +50,13 @@ export const SMALL_FOOTPRINT_MERGE_FILE_RATIO = 0.15;
  * HTTP 206 fan-out.
  */
 export const MAX_RANGES_PER_FILE = 64;
+/**
+ * Ceiling for Pass 1 fallback coalescing when Pass 2 inflates a narrow plan past
+ * [`WHOLE_FALLBACK_FANOUT_MIN_RATIO`] or into whole-file fallback. Staying below
+ * [`WHOLE_FALLBACK_HIGH_FANOUT_MIN`] avoids high-fanout fallback while fitting in
+ * one range-concurrency wave.
+ */
+export const MAX_PASS1_FALLBACK_RANGES = 15;
 
 /**
  * Projected reads of files up to these sizes fetch the whole file in one request instead of two
@@ -537,6 +544,19 @@ export type CoalesceOptions = {
   softMergeMaxFileRatio?: number;
 };
 
+function findSmallestGap(ranges: readonly { start: number; end: number }[]): { index: number; gap: number } {
+  let index = 0;
+  let gap = Infinity;
+  for (let i = 0; i < ranges.length - 1; i++) {
+    const candidate = ranges[i + 1].start - ranges[i].end;
+    if (candidate < gap) {
+      gap = candidate;
+      index = i;
+    }
+  }
+  return { index, gap };
+}
+
 /**
  * The cheapest coalescing of the chunks (sorted by start) by bytes plus request cost,
  * subject to at most [`MAX_RANGES_PER_FILE`] ranges.
@@ -574,15 +594,7 @@ function coalesceRanges(
   // coalescing down to a single range only while total bytes stay within the
   // small-footprint ratio (e.g. a single pruned row group in a multi-MiB compact).
   while (ranges.length > 1) {
-    let minIndex = 0;
-    let minGap = Infinity;
-    for (let i = 0; i < ranges.length - 1; i++) {
-      const gap = ranges[i + 1].start - ranges[i].end;
-      if (gap < minGap) {
-        minGap = gap;
-        minIndex = i;
-      }
-    }
+    const { index: minIndex, gap: minGap } = findSmallestGap(ranges);
     const maxBytes = ranges.length > targetRanges ? maxSoftBytes : maxSmallFootprintBytes;
     if (minGap > softMergeMaxGap || totalBytes + minGap > maxBytes) break;
     ranges[minIndex].end = ranges[minIndex + 1].end;
@@ -590,7 +602,8 @@ function coalesceRanges(
     totalBytes += minGap;
   }
   // If Pass 2 could not reduce high fan-out below the fallback threshold and instead
-  // inflated a narrow Pass 1 plan past the floor (or into whole-file fallback), keep Pass 1.
+  // inflated a narrow Pass 1 plan past the floor (or into whole-file fallback), keep the
+  // cheapest safe Pass 1 merges instead of reverting all the way to unmerged Pass 1.
   if (
     pass1Ranges
     && pass1Ranges.length <= MAX_RANGES_PER_FILE
@@ -602,21 +615,54 @@ function coalesceRanges(
         && !shouldFallbackToWhole({ ranges: pass1Ranges }, fileSize, pass1Bytes))
     )
   ) {
-    ranges.splice(0, ranges.length, ...pass1Ranges);
+    const fallback = pass1Ranges.map((r) => ({ ...r }));
+    let fallbackBytes = pass1Bytes;
+    const enforceFloor = pass1Bytes < maxFanoutFloorBytes;
+    while (fallback.length > 1) {
+      const { index, gap } = findSmallestGap(fallback);
+      if (gap > softMergeMaxGap) break;
+      const nextBytes = fallbackBytes + gap;
+      if (fallback.length > targetRanges) {
+        if (enforceFloor && nextBytes >= maxFanoutFloorBytes) break;
+      } else if (nextBytes > maxSmallFootprintBytes) {
+        break;
+      }
+      const prevEnd = fallback[index].end;
+      const prevNext = fallback[index + 1];
+      fallback[index].end = prevNext.end;
+      fallback.splice(index + 1, 1);
+      if (shouldFallbackToWhole({ ranges: fallback }, fileSize, nextBytes)) {
+        fallback[index].end = prevEnd;
+        fallback.splice(index + 1, 0, prevNext);
+        break;
+      }
+      fallbackBytes = nextBytes;
+    }
+    if (enforceFloor && fallback.length > MAX_PASS1_FALLBACK_RANGES) {
+      const fallbackGapCap = softMergeMaxGap * 2;
+      const bounded = fallback.map((r) => ({ ...r }));
+      let boundedBytes = fallbackBytes;
+      while (bounded.length > MAX_PASS1_FALLBACK_RANGES) {
+        const { index, gap } = findSmallestGap(bounded);
+        if (gap > fallbackGapCap || boundedBytes + gap > maxSoftBytes) break;
+        bounded[index].end = bounded[index + 1].end;
+        bounded.splice(index + 1, 1);
+        boundedBytes += gap;
+      }
+      if (
+        bounded.length <= MAX_PASS1_FALLBACK_RANGES
+        && !shouldFallbackToWhole({ ranges: bounded }, fileSize, boundedBytes)
+      ) {
+        fallback.splice(0, fallback.length, ...bounded);
+      }
+    }
+    ranges.splice(0, ranges.length, ...fallback);
   }
   // Pass 3 (hard cap): if still above MAX_RANGES_PER_FILE, greedily merge only the
   // smallest remaining gap. This avoids the power-of-2 cliff that collapses uniform
   // row-group compacts into one whole-file range.
   while (ranges.length > MAX_RANGES_PER_FILE) {
-    let minIndex = 0;
-    let minGap = Infinity;
-    for (let i = 0; i < ranges.length - 1; i++) {
-      const gap = ranges[i + 1].start - ranges[i].end;
-      if (gap < minGap) {
-        minGap = gap;
-        minIndex = i;
-      }
-    }
+    const { index: minIndex } = findSmallestGap(ranges);
     ranges[minIndex].end = ranges[minIndex + 1].end;
     ranges.splice(minIndex + 1, 1);
   }

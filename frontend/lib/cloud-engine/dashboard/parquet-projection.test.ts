@@ -7,9 +7,10 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend } from "./duckdb";
 import {
   assembleProjectedParquet, defaultFooterProbeBytes, fetchProjectedRanges, filterRowGroupFilter, FOOTER_PROBE_BYTES,
-  LARGE_FOOTER_PROBE_BYTES, MAX_RANGES_PER_FILE, parquetFooterIdentity, parquetQuerySchema, planParquetProjection,
-  readParquetFooter, readsWholeFirst, RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES, requireAnyColumnsRowGroupFilter,
-  shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES, TARGET_RANGES_PER_FILE, wholeReadLimits,
+  LARGE_FOOTER_PROBE_BYTES, MAX_PASS1_FALLBACK_RANGES, MAX_RANGES_PER_FILE, parquetFooterIdentity, parquetQuerySchema,
+  planParquetProjection, readParquetFooter, readsWholeFirst, RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES,
+  requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES, TARGET_RANGES_PER_FILE,
+  WHOLE_FALLBACK_FANOUT_MIN_RATIO, wholeReadLimits,
 } from "./parquet-projection";
 import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader } from "./projected-read";
 import { ASSETS_SCAN_COLUMNS, assetsScanColumns } from "../assets";
@@ -678,7 +679,64 @@ describe("query schemas from footers", () => {
     const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
     const plan = planParquetProjection(footer, new Set(["timestamp", "status", "cache", "proto", "edge"]));
     const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-    expect(plannedBytes).toBeLessThan(bytes.byteLength * 0.20);
+    expect(plan.ranges.length).toBeLessThan(40);
+    expect(plannedBytes).toBeLessThan(bytes.byteLength * WHOLE_FALLBACK_FANOUT_MIN_RATIO);
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
+  });
+
+  it("coalesces high-range-count sparse plans to a bounded mid-cap instead of reverting to unmerged Pass 1", async () => {
+    const rgRows = 550;
+    const rowGroups = 16;
+    const totalRows = rgRows * rowGroups;
+    const startMs = Date.parse("2026-12-24T06:00:00Z");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "g1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(62)) },
+        { name: "c2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(20)) },
+        { name: "g2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(62)) },
+        { name: "c3", type: "STRING", data: Array.from({ length: totalRows }, () => noise(20)) },
+        { name: "inter", type: "STRING", data: Array.from({ length: totalRows }, () => noise(316)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    expect(bytes.byteLength).toBeLessThan(8 * 1024 * 1024);
+    const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
+    const plan = planParquetProjection(footer, new Set(["timestamp", "c2", "c3"]));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plan.ranges.length).toBeLessThanOrEqual(MAX_PASS1_FALLBACK_RANGES);
+    expect(plannedBytes).toBeLessThan(bytes.byteLength * 0.45);
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
+    const parts = await fetchProjectedRanges(plan, ranged(bytes).fetchRange);
+    expect(await query({ "s.parquet": assembleProjectedParquet(plan, parts) },
+      "SELECT count(*)::INT AS n FROM 's.parquet'")).toEqual([{ n: totalRows }]);
+  });
+
+  it("keeps high-range-count sparse plans under the 0.30 floor when merging to the mid-cap would exceed 0.45", async () => {
+    const rgRows = 550;
+    const rowGroups = 18;
+    const totalRows = rgRows * rowGroups;
+    const startMs = Date.parse("2026-12-24T06:30:00Z");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "g1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(68)) },
+        { name: "c2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(20)) },
+        { name: "g2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(68)) },
+        { name: "c3", type: "STRING", data: Array.from({ length: totalRows }, () => noise(20)) },
+        { name: "inter", type: "STRING", data: Array.from({ length: totalRows }, () => noise(296)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
+    const plan = planParquetProjection(footer, new Set(["timestamp", "c2", "c3"]));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plan.ranges.length).toBeLessThan(rowGroups * 3);
+    expect(plannedBytes).toBeLessThan(bytes.byteLength * WHOLE_FALLBACK_FANOUT_MIN_RATIO);
     expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
   });
 

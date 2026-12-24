@@ -8,6 +8,7 @@ import { mergeHistogramBytes, mergeHllBytes } from "./rollup-merge";
 import { filesOverlapping, fetchManifest, type ManifestFile } from "./dashboard/manifest";
 import { hasLegacyUncatalogedFiles } from "./dashboard/catalog-manifest";
 import { readColumns } from "./dashboard/parquet";
+import { wholeFileIdentity } from "./dashboard/projected-read";
 import { mapLimit } from "./dashboard/sources";
 import { parseEpochMs, roundTo } from "./engine-utils";
 import { fetchLanes } from "./fetch-lanes";
@@ -27,12 +28,12 @@ const MAX_DECODED_CMCD_FILES = 256;
 export const MAX_CMCD_ROLLUP_FILES = 2048;
 export const MAX_CMCD_WINDOW_BYTES = 32 * 1024 * 1024;
 
-export type CmcdRollupSource = Pick<FileSource, "fetchJson" | "fetchFile">;
+export type CmcdRollupSource = Pick<FileSource, "fetchJson" | "fetchFile"> &
+  Partial<Pick<FileSource, "cacheScope">>;
 
 type DecodedCmcdFile = {
   rows: number;
-  textNum: Map<string, ArrayLike<unknown>>;
-  bin: Map<string, ArrayLike<unknown>>;
+  columns: Map<string, ArrayLike<unknown>>;
 };
 
 const decodedCmcdFileCache = new Map<string, DecodedCmcdFile>();
@@ -90,6 +91,9 @@ const TEXT_AND_NUM_COLS = [
 const BINARY_COLS = [
   "sid_hll", "rebuffer_sid_hll", "v_bl_hist", "bl_hist", "v_mtp_hist", "mtp_hist",
 ] as const;
+
+const BINARY_COL_SET = new Set<string>(BINARY_COLS);
+const ALL_COLS = [...TEXT_AND_NUM_COLS, ...BINARY_COLS] as const;
 
 type BucketAgg = {
   reqs: number;
@@ -435,17 +439,18 @@ async function cmcdFromFiles(
     if (!decoded) {
       const { bytes } = await fetchLanes.run("summary", () => {
         signal?.throwIfAborted();
-        return source.fetchFile(file.key, signal);
+        return source.fetchFile(file.key, signal, {
+          identity: wholeFileIdentity(source.cacheScope, file),
+          expectedEtag: file.etag,
+        });
       });
-      const [textNum, bin] = await Promise.all([
-        readColumns(bytes, TEXT_AND_NUM_COLS, true),
-        readColumns(bytes, BINARY_COLS, false),
-      ]);
-      decoded = { rows: textNum.rows, textNum: textNum.columns, bin: bin.columns };
+      const parsed = await readColumns(bytes, ALL_COLS, true, {
+        binaryColumns: BINARY_COL_SET,
+      });
+      decoded = { rows: parsed.rows, columns: parsed.columns };
       setCachedCmcdFile(cacheKey, decoded);
     }
-    const c = decoded.textNum;
-    const b = decoded.bin;
+    const c = decoded.columns;
     const rowCount = decoded.rows;
     const kindCol = c.get("kind");
     const bucketCol = c.get("bucket");
@@ -453,9 +458,9 @@ async function cmcdFromFiles(
     const labelCol = c.get("label");
     const truncCol = c.get("truncated");
     const reqsCol = c.get("reqs");
-    const sidHllCol = b.get("sid_hll");
+    const sidHllCol = c.get("sid_hll");
     const rebCol = c.get("rebuffer_events");
-    const rebSidHllCol = b.get("rebuffer_sid_hll");
+    const rebSidHllCol = c.get("rebuffer_sid_hll");
     const hasBsCol = c.get("has_bs");
     const hasSuCol = c.get("has_su");
     const hasOtCol = c.get("has_ot");
@@ -486,10 +491,10 @@ async function cmcdFromFiles(
     const suBlNCol = c.get("su_bl_n");
     const suTtfbSumCol = c.get("su_ttfb_sum");
     const suTtfbNCol = c.get("su_ttfb_n");
-    const vBlHistCol = b.get("v_bl_hist");
-    const blHistCol = b.get("bl_hist");
-    const vMtpHistCol = b.get("v_mtp_hist");
-    const mtpHistCol = b.get("mtp_hist");
+    const vBlHistCol = c.get("v_bl_hist");
+    const blHistCol = c.get("bl_hist");
+    const vMtpHistCol = c.get("v_mtp_hist");
+    const mtpHistCol = c.get("mtp_hist");
     const minTsCol = c.get("min_ts");
     const maxTsCol = c.get("max_ts");
     const firstTsCol = c.get("first_ts");

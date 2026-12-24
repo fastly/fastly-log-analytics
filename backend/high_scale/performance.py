@@ -1030,12 +1030,32 @@ def _projection_percentile_batch(
     edges: _MinuteEdges | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute top-N URL and ASN latency percentiles in one ``performance_minute_dimensions`` scan."""
-    where, params = _where(service.service_id, "performance_dimensions", start_time, end_time)
+    prewhere_clauses = ["service_id={service_id:String}"]
+    params: dict[str, Any] = {"service_id": service.service_id}
+    start, end = range_value(start_time), range_value(end_time)
+    if start is not None:
+        prewhere_clauses.append("bucket_start >= {start:DateTime64(3)}")
+        params["start"] = start
+    if end is not None:
+        prewhere_clauses.append("bucket_start < {end:DateTime64(3)}")
+        params["end"] = end
     placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(dimensions)))
     params.update({f"dim_{i}": d for i, d in enumerate(dimensions)})
+    prewhere_clauses.append(f"dimension IN ({placeholders})")
+    proj_prewhere = " AND ".join(prewhere_clauses)
+    proj_where = visible_publication_fence_sql("performance_dimensions")
     params["limit"] = _TOP_N
     params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
-    source = f"performance_minute_dimensions WHERE {where} AND dimension IN ({placeholders})"
+    stage1_proj = (
+        "SELECT dimension, value, latency_count FROM performance_minute_dimensions "
+        f"PREWHERE {proj_prewhere} WHERE {proj_where}"
+    )
+    stage2_proj = (
+        "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
+        "latency_sk_v, latency_sk_w FROM performance_minute_dimensions "
+        f"PREWHERE {proj_prewhere} WHERE {proj_where} "
+        "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
+    )
     if edges:
         params.update(edges.params)
         key_projections = [
@@ -1046,64 +1066,93 @@ def _projection_percentile_batch(
             f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
         )
         val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
-        edge_leg = (
-            "SELECT toDateTime(0, 'UTC') AS bucket_start, out_dim AS dimension, out_val AS value, "
-            "cnt AS latency_count, toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
-            "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w, "
-            "{dimensions_semantic_version:UInt8} AS semantic_version "
+        edge_inner = (
+            f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
+            f"toFloat64OrNull(custom_fields['elapsed']) AS us FROM request_facts WHERE {edges.where}"
+        )
+        edge_counts = (
+            "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
             "FROM ("
-            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
-            "  count() AS cnt, sum(us) AS sum_us, min(us) AS min_us, max(us) AS max_us, "
-            "  sumMap([assumeNotNull(us)], [toUInt32(1)]) AS lat_m "
-            "  FROM ("
-            f"    SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-            f"    toFloat64OrNull(custom_fields['elapsed']) AS us FROM request_facts WHERE {edges.where}"
-            "  ) "
+            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, count() AS cnt "
+            f"  FROM ({edge_inner}) "
             "  WHERE us IS NOT NULL AND isFinite(us) "
             f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
             "  HAVING out_dim != '' AND out_val != ''"
             ")"
         )
-        source = (
-            "(SELECT bucket_start, dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
-            "latency_sk_v, latency_sk_w, semantic_version "
-            f"FROM {source} UNION ALL {edge_leg})"
+        edge_leg = (
+            "SELECT out_dim AS dimension, out_val AS value, "
+            "cnt AS latency_count, toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
+            "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w "
+            "FROM ("
+            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
+            "  count() AS cnt, sum(us) AS sum_us, min(us) AS min_us, max(us) AS max_us, "
+            "  sumMap([assumeNotNull(us)], [toUInt32(1)]) AS lat_m "
+            f"  FROM ({edge_inner}) "
+            "  WHERE us IS NOT NULL AND isFinite(us) "
+            f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+            "  HAVING out_dim != '' AND out_val != ''"
+            ")"
+        )
+        stage1_source = f"({stage1_proj} UNION ALL {edge_counts})"
+        stage2_source = (
+            f"({stage2_proj} UNION ALL "
+            "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
+            f"latency_sk_v, latency_sk_w FROM ({edge_leg}) "
+            "WHERE (dimension, value) IN (SELECT dimension, value FROM eligible))"
+        )
+    else:
+        stage1_source = f"performance_minute_dimensions PREWHERE {proj_prewhere} WHERE {proj_where}"
+        stage2_source = (
+            f"performance_minute_dimensions PREWHERE {proj_prewhere} WHERE {proj_where} "
+            "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
         )
     min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
     tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
-    leg_cond = "semantic_version < {dimensions_semantic_version:UInt8}"
     rows = service.client.execute(
         "/* perf:top_dims */ "
-        "SELECT dimension, value, req_count, "
-        "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
-        f"round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
-        f"round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
-        f"round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms, "
-        "sum(grp_legacy_rows) OVER (PARTITION BY dimension) AS legacy_rows, "
-        "minMap(grp_legacy_lo_map) OVER (PARTITION BY dimension) AS legacy_lo_map, "
-        "maxMap(grp_legacy_hi_map) OVER (PARTITION BY dimension) AS legacy_hi_map "
-        "FROM ("
-        "  SELECT dimension, value, "
-        "  sum(latency_count) AS req_count, "
-        "  sum(latency_sum_ms) AS sum_us, "
-        "  min(latency_min_us) AS min_us, "
-        "  max(latency_max_us) AS max_us, "
-        f"  countIf({leg_cond}) AS grp_legacy_rows, "
-        f"  minMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
-        "  AS grp_legacy_lo_map, "
-        f"  maxMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
-        "  AS grp_legacy_hi_map, "
-        "  sumArray(latency_sk_w) AS total_w, "
-        "  quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
-        f"  FROM {source} GROUP BY dimension, value "
-        f"  HAVING sum(latency_count) > {min_reqs_expr} OR grp_legacy_rows > 0"
+        "WITH "
+        "eligible AS ("
+        f"  SELECT dimension, value FROM {stage1_source} "
+        f"  GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}"
+        "), "
+        "leg AS ("
+        "  SELECT dimension, "
+        "  count() AS legacy_rows, "
+        "  minMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_lo_map, "
+        "  maxMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_hi_map "
+        "  FROM performance_minute_dimensions "
+        f"  PREWHERE {proj_prewhere} "
+        f"  WHERE {proj_where} AND semantic_version < {{dimensions_semantic_version:UInt8}} "
+        "  GROUP BY dimension"
+        "), "
+        "ranked AS ("
+        "  SELECT dimension, value, req_count, "
+        "  round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+        f"  round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
+        f"  round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
+        f"  round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
+        "  FROM ("
+        "    SELECT dimension, value, "
+        "    sum(latency_count) AS req_count, "
+        "    sum(latency_sum_ms) AS sum_us, "
+        "    min(latency_min_us) AS min_us, "
+        "    max(latency_max_us) AS max_us, "
+        "    sumArray(latency_sk_w) AS total_w, "
+        "    quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
+        f"    FROM {stage2_source} GROUP BY dimension, value"
+        "  ) "
+        f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+        "  LIMIT {limit:UInt32} BY dimension"
         ") "
-        f"QUALIFY req_count > {min_reqs_expr} "
-        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
-        "LIMIT {limit:UInt32} BY dimension",
+        "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
+        "ranked.avg_ms AS avg_ms, ranked.p50_ms AS p50_ms, ranked.p95_ms AS p95_ms, ranked.p99_ms AS p99_ms, "
+        "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
+        "FROM ranked FULL OUTER JOIN leg USING (dimension) "
+        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}",
         params,
     )
     grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
@@ -2287,7 +2336,8 @@ def value_summary(
     def _compute() -> dict[str, Any]:
         trace = HighScaleSections(service.service_id, "value_summary")
         filter_sql, filter_params = _build_clickhouse_filters(filters, service_id=service.service_id)
-        prewhere_clauses = ["service_id={service_id:String}", visible_publication_fence_sql("request")]
+        pub_fence = visible_publication_fence_sql("request")
+        prewhere_clauses = ["service_id={service_id:String}"]
         params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
         req_s_bound, req_e_bound = range_value(start_time), range_value(end_time)
         if req_s_bound is not None:
@@ -2297,11 +2347,30 @@ def value_summary(
             prewhere_clauses.append("event_timestamp < {end:DateTime64(3)}")
             params["end"] = req_e_bound
         bucket_prewhere = " AND ".join(prewhere_clauses)
-        bucket_where_clause = f" WHERE {filter_sql}" if filter_sql != "1=1" else ""
-        where = " AND ".join([*prewhere_clauses[:2], filter_sql, *prewhere_clauses[2:]])
-        shield_cond = (
-            "(lower(custom_fields['is_shield']) IN ('true', '1') OR lower(custom_fields['edge']) IN ('false', '0'))"
-        )
+        bucket_where_parts = [filter_sql, pub_fence] if filter_sql != "1=1" else [pub_fence]
+        bucket_where_clause = f" WHERE {' AND '.join(bucket_where_parts)}"
+        where = " AND ".join([prewhere_clauses[0], pub_fence, filter_sql, *prewhere_clauses[1:]])
+        ready_cf_fn = getattr(service.client, "_ready_materialized_cf_keys", None) if is_real_ch else None
+        ready_cf_keys = ready_cf_fn() if callable(ready_cf_fn) else frozenset()
+
+        def _single_cf_or_coalesce(first: str, second: str) -> str:
+            if is_real_ch:
+                has_first = first in ready_cf_keys
+                has_second = second in ready_cf_keys
+                if has_first != has_second:
+                    return f"custom_fields['{first if has_first else second}']"
+            return f"coalesce(nullIf(custom_fields['{first}'], ''), custom_fields['{second}'])"
+
+        has_is_shield = is_real_ch and "is_shield" in ready_cf_keys
+        has_edge = is_real_ch and "edge" in ready_cf_keys
+        if has_is_shield and not has_edge:
+            shield_cond = "lower(custom_fields['is_shield']) IN ('true', '1')"
+        elif has_edge and not has_is_shield:
+            shield_cond = "lower(custom_fields['edge']) IN ('false', '0')"
+        else:
+            shield_cond = (
+                "(lower(custom_fields['is_shield']) IN ('true', '1') OR lower(custom_fields['edge']) IN ('false', '0'))"
+            )
         waf_cond = "lower(custom_fields['waf']) IN ('1', 'true')"
         _info_waf_re = (
             "^(bot-analysis|datacenter|site-flagged-ip|tor-exit|corporate-proxy|"
@@ -2313,16 +2382,11 @@ def value_summary(
             "splitByRegexp('[,[:space:]]+', custom_fields['waf_sig']))"
         )
         elapsed_us_expr = f"({_ELAPSED_MS} * 1000.0)"
-        bytes_expr = "toInt64OrZero(coalesce(nullIf(custom_fields['resp_bytes'], ''), custom_fields['bytes']))"
-        proto_expr = "upper(trimBoth(coalesce(nullIf(custom_fields['proto'], ''), custom_fields['protocol'])))"
-        ready_cf_fn = getattr(service.client, "_ready_materialized_cf_keys", None) if is_real_ch else None
-        ready_cf_keys = ready_cf_fn() if callable(ready_cf_fn) else frozenset()
-        if is_real_ch and "tls" in ready_cf_keys and "tls_version" not in ready_cf_keys:
-            tls_expr = "lower(trimBoth(custom_fields['tls']))"
-        else:
-            tls_expr = "lower(trimBoth(coalesce(nullIf(custom_fields['tls_version'], ''), custom_fields['tls'])))"
+        bytes_expr = f"toInt64OrZero({_single_cf_or_coalesce('resp_bytes', 'bytes')})"
+        proto_expr = f"upper(trimBoth({_single_cf_or_coalesce('proto', 'protocol')}))"
+        tls_expr = f"lower(trimBoth({_single_cf_or_coalesce('tls_version', 'tls')}))"
         ssl_expr = "lower(custom_fields['is_ssl'])"
-        ipv6_expr = "coalesce(nullIf(custom_fields['is_ipv6'], ''), custom_fields['ipv6'])"
+        ipv6_expr = _single_cf_or_coalesce("is_ipv6", "ipv6")
 
         need_cache = bool({"overview", "caching", "performance"} & wanted)
         need_bytes = bool({"overview", "caching"} & wanted)
@@ -2499,7 +2563,8 @@ def value_summary(
                 )
             if need_waf_detail:
                 inner_with.append(
-                    f"if(_is_waf AND custom_fields['waf_sig'] != '', {_has_attack_waf_sig}, 0) AS _has_atk_sig"
+                    f"if(_is_waf AND custom_fields['waf_resp'] != '406' AND custom_fields['waf_sig'] != '', "
+                    f"{_has_attack_waf_sig}, 0) AS _has_atk_sig"
                 )
                 inner_cols.extend(
                     [

@@ -785,7 +785,7 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
         )
 
 
-_memo = ResponseMemo(ttl=30.0, maxsize=128)
+_memo = ResponseMemo(ttl=30.0, maxsize=128, prewarmer=False, invalidate_on_ingest=False)
 _response_cache = _memo.cache
 _CacheRegistry.register("high_scale.assets._response_cache", _response_cache)
 _ASSET_TYPE_CASE = """multiIf(

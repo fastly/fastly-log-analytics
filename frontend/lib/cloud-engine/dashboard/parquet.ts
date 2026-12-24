@@ -10,7 +10,54 @@ export type ReadColumnsOptions = {
   metadata?: FileMetaData;
   /** Zero-based row group indices to decode; rows are returned in ascending row-group order. */
   rowGroups?: readonly number[];
+  /** Column names whose plain BYTE_ARRAY values stay raw bytes even when `utf8` is true. */
+  binaryColumns?: ReadonlySet<string>;
 };
+
+const utf8Decoder = new TextDecoder();
+
+function countSchemaNodes(schema: FileMetaData["schema"], at: number): number {
+  let count = 1;
+  const children = schema[at]?.num_children ?? 0;
+  for (let i = 0; i < children; i++) count += countSchemaNodes(schema, at + count);
+  return count;
+}
+
+function plainByteArrayColumns(
+  metadata: FileMetaData,
+  columns: readonly string[],
+  binaryColumns: ReadonlySet<string>,
+): Set<string> {
+  const wanted = new Set(columns);
+  const out = new Set<string>();
+  const rootChildren = metadata.schema[0]?.num_children ?? 0;
+  let index = 1;
+  for (let i = 0; i < rootChildren; i++) {
+    const el = metadata.schema[index];
+    if (!el) break;
+    if (
+      !el.num_children &&
+      el.type === "BYTE_ARRAY" &&
+      !el.converted_type &&
+      !el.logical_type &&
+      !binaryColumns.has(el.name) &&
+      wanted.has(el.name)
+    ) {
+      out.add(el.name);
+    }
+    index += countSchemaNodes(metadata.schema, index);
+  }
+  return out;
+}
+
+function decodeUtf8Column(data: ArrayLike<unknown>): unknown[] {
+  const out = new Array<unknown>(data.length);
+  for (let i = 0; i < data.length; i++) {
+    const value = data[i];
+    out[i] = value instanceof Uint8Array ? utf8Decoder.decode(value) : value;
+  }
+  return out;
+}
 
 function rowGroupSpans(
   metadata: FileMetaData,
@@ -69,6 +116,14 @@ export async function readColumns(
   if (totalRows === 0 || !columns.length) {
     return { rows: totalRows, columns: new Map() };
   }
+  const binaryColumns = options?.binaryColumns;
+  const keepRawBytes = Boolean(
+    utf8 && binaryColumns && columns.some((name) => binaryColumns.has(name)),
+  );
+  const effectiveUtf8 = utf8 && !keepRawBytes;
+  const decodeUtf8Cols = keepRawBytes
+    ? plainByteArrayColumns(metadata, columns, binaryColumns!)
+    : null;
   const chunks = new Map<
     string,
     { rowStart: number; data: ArrayLike<unknown> }[]
@@ -87,7 +142,10 @@ export async function readColumns(
       list = [];
       chunks.set(columnName, list);
     }
-    list.push({ rowStart, data: columnData });
+    const normalized = decodeUtf8Cols?.has(columnName)
+      ? decodeUtf8Column(columnData)
+      : columnData;
+    list.push({ rowStart, data: normalized });
   };
   if (selected) {
     for (const [rowStart, rowEnd] of selected.spans) {
@@ -96,7 +154,7 @@ export async function readColumns(
         metadata,
         columns,
         compressors,
-        utf8,
+        utf8: effectiveUtf8,
         rowStart,
         rowEnd,
         onChunk,
@@ -108,7 +166,7 @@ export async function readColumns(
       metadata,
       columns,
       compressors,
-      utf8,
+      utf8: effectiveUtf8,
       onChunk,
     });
   }

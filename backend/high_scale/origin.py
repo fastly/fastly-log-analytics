@@ -967,7 +967,27 @@ def _facts_timeseries(service: HighScaleService, facts: FactsScope, req: Any) ->
 def _facts_summary_and_timeseries(
     service: HighScaleService, facts: FactsScope, req: Any
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    column, _, level = _resolve_timeseries_metric(req)
+    column, metric_column, level = _resolve_timeseries_metric(req)
+    lat_levels: tuple[float, ...] = (0.5, 0.75, 0.95, 0.99)
+    ttlb_levels: tuple[float, ...] = (0.5, 0.95)
+    if metric_column == "latency":
+        value_q_key = "latency_q"
+        value_n_key = "requests"
+        if level in lat_levels:
+            value_idx = lat_levels.index(level)
+        else:
+            lat_levels = (*lat_levels, level)
+            value_idx = len(lat_levels) - 1
+    else:
+        value_q_key = "ttlb_q"
+        value_n_key = "ttlb_n"
+        if level in ttlb_levels:
+            value_idx = ttlb_levels.index(level)
+        else:
+            ttlb_levels = (*ttlb_levels, level)
+            value_idx = len(ttlb_levels) - 1
+    lat_levels_sql = ", ".join(str(x) for x in lat_levels)
+    ttlb_levels_sql = ", ".join(str(x) for x in ttlb_levels)
     rows = service.client.execute(
         "/* origin:facts_summary_ts */ SELECT "
         "grouping(ts_bucket) AS out_is_summary, "
@@ -978,16 +998,14 @@ def _facts_summary_and_timeseries(
         f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
         "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
         "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
-        "quantilesExact(0.5, 0.75, 0.95, 0.99)(latency_us) AS latency_q, "
+        f"quantilesExact({lat_levels_sql})(latency_us) AS latency_q, "
         "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_n, "
-        "quantilesExactIf(0.5, 0.95)(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_q, "
+        f"quantilesExactIf({ttlb_levels_sql})(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_q, "
         "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_n, "
         "quantileExactIf(0.5)(elapsed_us - ottlb_us, "
         "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_q, "
         "countIf(latency_us IS NOT NULL AND obytes >= 0) AS bytes_n, "
-        "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q, "
-        f"countIf(latency_us IS NOT NULL AND {column} IS NOT NULL) AS ts_value_n, "
-        f"quantileExactIf({level})({column}, latency_us IS NOT NULL) AS ts_value "
+        "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q "
         "FROM ("
         "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, ottlb_us, elapsed_us, obytes, "
         "toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})) AS ts_bucket "
@@ -997,7 +1015,15 @@ def _facts_summary_and_timeseries(
         {**facts.params, "bucket_minutes": int(req.bucket_minutes)},
     )
     summary_row = next((r for r in rows if int(r.get("out_is_summary") or 0) == 1), None)
-    ts_rows = [r for r in rows if int(r.get("out_is_summary") or 0) == 0 and int(r.get("ts_value_n") or 0) > 0]
+    ts_rows = [
+        {
+            **r,
+            "ts_value_n": int(r.get(value_n_key) or 0),
+            "ts_value": q[value_idx] if (q := r.get(value_q_key) or []) and value_idx < len(q) else None,
+        }
+        for r in rows
+        if int(r.get("out_is_summary") or 0) == 0 and int(r.get(value_n_key) or 0) > 0
+    ]
     global_captured = int(summary_row.get("captured") or 0) if summary_row is not None else 0
     summary = _shape_facts_summary_row(summary_row or {})
     timeseries = _shape_facts_timeseries_rows(

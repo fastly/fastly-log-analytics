@@ -102,6 +102,24 @@ def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -
     assert len(client.calls) == 1
 
 
+def test_assets_memo_survives_ingest_invalidation_and_clears_on_all() -> None:
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    assert hs_service._memo.invalidate_on_ingest is False
+    assert hs_service._memo.prewarmer is False
+    client = _FakeRealClickHouseClient(lambda _sql, _params: [], materialized_cf=True)
+    service = _service(client, "svc-assets-memo")
+    req = AssetsRequest(filters={}, start_time="2026-11-25T10:00:00Z", end_time="2026-11-25T11:00:00Z")
+    hs_service.assets_aggregates(service, req, "2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z")
+    assert len(client.calls) == 1
+    invalidate_service_cache("svc-assets-memo", scope="ingest")
+    hs_service.assets_aggregates(service, req, "2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z")
+    assert len(client.calls) == 1
+    invalidate_service_cache("svc-assets-memo", scope="all")
+    hs_service.assets_aggregates(service, req, "2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z")
+    assert len(client.calls) == 2
+
+
 def test_asset_extension_uses_only_the_final_path_component() -> None:
     chdb = pytest.importorskip("chdb")
     sql = f"""

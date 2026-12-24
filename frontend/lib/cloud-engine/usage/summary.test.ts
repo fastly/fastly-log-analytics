@@ -2002,6 +2002,43 @@ describe("incurredCost", () => {
     expect(summary.bytesWritten).toBe(4_096);
     expect(summary.storage.datasets.find((d) => d.dataset === "pq_ops")?.bytes).toBe(4_096);
   });
+
+  it("counts worker:summary_bundle FOS usage rows in overhead totals", () => {
+    const summary = summarizeUsage({
+      ...fixtureUsageInput,
+      settings,
+      rows: {
+        fos_usage: [
+          {
+            ...fixtureUsageInput.rows.fos_usage[0],
+            timestamp: FIXTURE_NOW - 30_000,
+            op: "PUT",
+            op_class: "A",
+            op_count: 3,
+            est_cost_usd: 0.015,
+            dataset: "pq_request",
+            caller: "worker:summary_bundle",
+          },
+          {
+            ...fixtureUsageInput.rows.fos_usage[0],
+            timestamp: FIXTURE_NOW - 30_000,
+            op: "GET",
+            op_class: "B",
+            op_count: 5,
+            est_cost_usd: 0.002,
+            dataset: "pq_request",
+            caller: "worker:summary_bundle",
+          },
+        ],
+        api_telemetry: [],
+        cron_runs: [],
+        cron_ticks: [],
+      },
+    });
+    expect(summary.overhead.classA).toBe(3);
+    expect(summary.overhead.classB).toBe(5);
+    expect(summary.overhead.usd).toBeCloseTo(0.017, 6);
+  });
 });
 
 describe("deriveFosUsageFromCronRuns summary bundles", () => {

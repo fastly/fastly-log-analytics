@@ -704,6 +704,7 @@ def test_origin_mixed_majority_legacy_routes_to_exact_facts(tmp_path: Path) -> N
     assert len(half_facts) == 1
     assert "origin_minute_summary" not in half_facts[0]
     assert "sumMapIf" not in half_facts[0]
+    assert "ts_value" not in half_facts[0]
     assert half_facts[0].count("toFloat64OrNull(custom_fields['ottfb'])") == 1
     for col in ("custom_fields['pop']", "custom_fields['oip']", "custom_fields['edge']", "url"):
         assert col not in half_facts[0]
@@ -822,3 +823,59 @@ def test_origin_dimensions_batch_inlines_low_count_legacy_url_span(tmp_path: Pat
     assert len(dim_hyb) == 1
     win = [(int(leg_min.timestamp()), int((leg_min + timedelta(minutes=1)).timestamp()))]
     assert pk_range_or_expr(win, column="event_timestamp") in dim_hyb[0]
+
+
+@pytest.mark.parametrize(
+    ("metric", "percentile"),
+    [("ttfb", "p50"), ("ttfb", "p95"), ("ttlb", "p95"), ("ttlb", "p99")],
+)
+def test_origin_facts_summary_ts_reuses_exact_quantiles_with_full_parity(
+    tmp_path: Path, metric: str, percentile: str
+) -> None:
+    from backend.high_scale.origin import (
+        _facts_scope,
+        _facts_summary,
+        _facts_summary_and_timeseries,
+        _facts_timeseries,
+    )
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    rows = [
+        _event(
+            base + timedelta(hours=i * 4, minutes=j),
+            "/exact",
+            ottfb=10_000.0 + i * 7_000.0 + j * 1_500.0,
+            ottlb=30_000.0 + i * 9_000.0 + j * 2_000.0 if (i + j) % 3 else None,
+            elapsed=60_000.0 + i * 11_000.0,
+            obytes=512 + j * 128,
+            ost=502 if j == 0 else 200,
+        )
+        for i in range(6)
+        for j in range(4)
+    ]
+    rows.append(_event(base + timedelta(hours=10), "/hit-only", ottfb=None, ottlb=None, ost=None, cache="HIT"))
+    db = _init_db(tmp_path / f"facts-reuse-{metric}-{percentile}", "svc-facts")
+    try:
+        _seed_dataset(db, "svc-facts", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-facts", b"")
+        req = OriginAggregatesRequest(
+            bucket_minutes=720,
+            timeseries_metric=metric,
+            timeseries_percentile=percentile,
+        )
+        scope = _facts_scope(svc, base.isoformat(), end.isoformat(), {}, summary_only=True)
+        combined_sum, combined_ts = _facts_summary_and_timeseries(svc, scope, req)
+        ref_sum = _facts_summary(svc, scope)
+        ref_ts = _facts_timeseries(svc, scope, req)
+    finally:
+        db.close()
+
+    assert combined_sum == ref_sum
+    assert combined_ts == ref_ts
+    combined_sqls = [s for s in client.calls if "origin:facts_summary_ts" in s]
+    assert len(combined_sqls) == 1
+    assert "ts_value" not in combined_sqls[0]
+    assert "ts_value_n" not in combined_sqls[0]

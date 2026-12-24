@@ -2845,7 +2845,7 @@ mod tests {
             );
         }
         let mut hours1 = BTreeMap::new();
-        for h in 0..2i64 {
+        for h in 0..3i64 {
             let hour = day1 + h * 3600;
             hours1.insert(
                 hour,
@@ -2924,7 +2924,7 @@ mod tests {
         };
         let rt = TransientPutRt {
             inner: MockRt {
-                now: (day1 + 3 * 3600) as u64,
+                now: (day1 + 4 * 3600) as u64,
                 kv: RefCell::new(BTreeMap::from([(
                     WATERMARK_KEY.into(),
                     json!({ "catalog": head }),
@@ -2948,15 +2948,15 @@ mod tests {
         let start = forked_page(
             &store,
             day,
-            day1 + 2 * 3600,
+            day1 + 3 * 3600,
             false,
             false,
-            (day, day1 + 2 * 3600),
+            (day, day1 + 3 * 3600),
         )
         .expect("forked_page must retry transient 503 on forks PUT and succeed");
         assert_eq!(rt.fork_puts.get(), 2);
         let Start::Forks { tokens, .. } = start else {
-            panic!("expected Start::Forks for 26-hour range");
+            panic!("expected Start::Forks for 27-hour range");
         };
         assert!(tokens.len() > 1);
         let forks_key = tokens[0].split('#').next().unwrap();

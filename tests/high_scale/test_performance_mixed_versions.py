@@ -17,6 +17,7 @@ from backend.high_scale.performance import (
     TTL_SEMANTIC_VERSION,
     WATERFALL_SEMANTIC_VERSION,
     _perf_memo,
+    _projection_percentile_batch,
     build_performance_projection_rows,
     performance_aggregates,
 )
@@ -902,6 +903,83 @@ def test_performance_top_dims_inlines_low_count_legacy_and_edge_spans(tmp_path: 
     assert _strip_meta(r_mix.model_dump()) == _strip_meta(r_pure.model_dump())
     assert [r.url for r in r_mix.top_urls] == ["/hi"]
     assert [r.asn for r in r_mix.top_asns] == [64500]
+    assert not any("perf:legacy_windows" in s for s in c_mix.calls)
+    top_dims_sql = next(s for s in c_mix.calls if "perf:top_dims */" in s)
+    assert "PREWHERE service_id={service_id:String}" in top_dims_sql
+    assert "dimension IN (" in top_dims_sql
+    assert "eligible AS (" in top_dims_sql
+    assert "leg AS (" in top_dims_sql
+    assert "(dimension, value) IN (SELECT dimension, value FROM eligible)" in top_dims_sql
+    assert "FULL OUTER JOIN leg USING (dimension)" in top_dims_sql
+    assert "minMap(" in top_dims_sql
+    assert "minMapIf(" not in top_dims_sql
+    fb = [s for s in c_mix.calls if "perf:top_dims_fallback" in s]
+    assert len(fb) == 1
+    win = [(int(m_leg.timestamp()), int((m_leg + timedelta(minutes=1)).timestamp()))]
+    assert pk_range_or_expr(win, column="event_timestamp") in fb[0]
+
+
+def test_performance_top_dims_empty_eligible_with_legacy_rows(tmp_path: Path) -> None:
+    _perf_memo.cache.clear()
+    base = datetime(2027, 1, 1, 14, 0, tzinfo=UTC)
+    end = base + timedelta(days=5)
+    m_leg = base + timedelta(days=2, hours=3, minutes=10)
+    rows = [
+        *[
+            _event(m_leg + timedelta(seconds=i * 5), "/tiny-leg", asn="64599", elapsed=100_000.0 + i * 1_000)
+            for i in range(6)
+        ],
+    ]
+    poison = [_event(base + timedelta(days=3), "/poison", asn="65500", elapsed=99_999_999.0) for _ in range(15)]
+    db = _init_db(tmp_path / "empty-elig-leg")
+    try:
+        _seed_dataset(
+            db,
+            "svc-empty-leg",
+            rows,
+            legacy_dim_minutes={(m_leg, "url"), (m_leg, "asn")},
+            poison_facts_rows=poison,
+        )
+        _seed_dataset(db, "svc-pure", rows)
+        db.query(
+            "ALTER TABLE performance_minute_dimensions UPDATE latency_count = 2 WHERE service_id = 'svc-empty-leg'"
+        )
+        c_direct = _RecordingClient(db, real_ch=True)
+        direct = _projection_percentile_batch(
+            make_ch_test_service(c_direct, "svc-empty-leg", b""),
+            dimensions=["url", "asn"],
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+        )
+        c_mix = _RecordingClient(db, real_ch=True)
+        r_mix = performance_aggregates(
+            make_ch_test_service(c_mix, "svc-empty-leg", b""),
+            PerformanceRequest(sort_by="p95"),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"top_urls", "top_asns"},
+        )
+        r_pure = performance_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-pure", b""),
+            PerformanceRequest(sort_by="p95"),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"top_urls", "top_asns"},
+        )
+    finally:
+        db.close()
+
+    for dim in ("url", "asn"):
+        assert len(direct[dim]) == 1
+        assert direct[dim][0]["value"] == ""
+        assert int(direct[dim][0]["req_count"]) == 0
+        assert int(direct[dim][0]["legacy_rows"]) > 0
+        assert direct[dim][0]["legacy_lo_map"][0]
+        assert direct[dim][0]["legacy_hi_map"][0]
+    assert _strip_meta(r_mix.model_dump()) == _strip_meta(r_pure.model_dump())
+    assert [r.url for r in r_mix.top_urls] == ["/tiny-leg"]
+    assert r_mix.top_asns == []
     assert not any("perf:legacy_windows" in s for s in c_mix.calls)
     fb = [s for s in c_mix.calls if "perf:top_dims_fallback" in s]
     assert len(fb) == 1
