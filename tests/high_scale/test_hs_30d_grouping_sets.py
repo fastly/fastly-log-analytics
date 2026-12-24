@@ -447,6 +447,11 @@ def test_performance_projection_legacy_fallback_batches_urls_and_asns() -> None:
                         "p99_ms": 85.0,
                     },
                 ]
+            if "/* perf:top_dims */" in sql:
+                return [
+                    {"dimension": "url", "value": "/legacy", "req_count": 10, "legacy_rows": 2},
+                    {"dimension": "asn", "value": "13335", "req_count": 15, "legacy_rows": 2},
+                ]
             return [{"value": "/legacy", "req_count": 10, "legacy_rows": 2}]
 
     _perf_memo.cache.clear()

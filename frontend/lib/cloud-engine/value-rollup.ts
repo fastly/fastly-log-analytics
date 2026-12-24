@@ -65,6 +65,26 @@ const CLASS_FIELDS: Partial<Record<keyof ValueSummary, readonly string[]>> = {
 /** Sections with a per-day series: summaries keep `value` rows per UTC day only. */
 const DAILY_SECTIONS = new Set<keyof ValueSummary>(["caching", "performance", "io"]);
 
+/** Raw column aliases from `VALUE_SECTION_COLUMNS` that each summary section must fall back on. */
+const SECTION_RAW_ALIASES: Record<keyof ValueSummary, readonly (typeof RAW_ALIASES)[number][]> = {
+  overview: ["cache_status", "resp_body_size", "resp_body_bytes", "time_elapsed_usec", "waf_action", "ngwaf_decision"],
+  caching: ["cache_status", "resp_body_size", "resp_body_bytes", "fastly_is_shield", "is_shield"],
+  performance: ["cache_status", "time_elapsed_usec"],
+  network: ["protocol", "is_ssl", "tls_version", "ipv6"],
+  security: ["waf_action", "ngwaf_decision"],
+  bots: ["bot_verified", "verified_bot", "ngwaf_bot_name", "bot_category", "is_bot"],
+  io: [
+    "resp_body_size", "resp_body_bytes", "fastly_is_shield", "is_shield",
+    "content_type", "resp_header_content_type", "ofmt", "ifmt",
+  ],
+};
+
+const SUMMARY_TAB_SECTIONS: readonly (keyof ValueSummary)[] = ["overview", "caching", "network"];
+const SUMMARY_TAB_ALL_FIELDS = [
+  ...new Set(SUMMARY_TAB_SECTIONS.flatMap((section) => SECTION_RAW_ALIASES[section])),
+  "waf", "cache", "proto", "tls", "is_ipv6",
+] as const;
+
 const MODERN_FORMATS = new Set(["webp", "avif", "jpegxl", "jxl"]);
 
 const ASCII = /^[\x00-\x7f]*$/;
@@ -183,7 +203,9 @@ export function valueSummaryFromRollup(
   const { fields, truncated, overview } = rollup;
   const sections = (body.sections ?? []) as (keyof ValueSummary)[];
   const want = (section: keyof ValueSummary) => sections.includes(section);
-  if (!overview || RAW_ALIASES.some((alias) => fields.has(alias))) return null;
+  if (!overview || sections.some((section) => (SECTION_RAW_ALIASES[section] ?? RAW_ALIASES).some((alias) => fields.has(alias)))) {
+    return null;
+  }
   const hasValue = (field: string) => rollup.present?.has(`value/${field}`) === true;
   const daily = (CHART_INTERVAL_SECONDS[body.chart_interval ?? "1 day"] ?? 86400) === 86400;
   for (const section of sections) {
@@ -574,7 +596,7 @@ export const VALUE_SUMMARY_TAB_SPEC = defineSummarySpec({
   },
   fields: {
     series5: ["overall", "proto"],
-    all_fields: VALUE_ALL_FIELDS_BASE,
+    all_fields: SUMMARY_TAB_ALL_FIELDS,
     value: ["cache", "shield"],
     ins_source: ["!sampling:unsampled_v2"],
   },

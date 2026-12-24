@@ -9,6 +9,7 @@ import * as manifestModule from "./dashboard/manifest";
 import type { ManifestFile } from "./dashboard/manifest";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { MissingCloudFileError } from "./dashboard/file-errors";
+import { wholeFileIdentity } from "./dashboard/projected-read";
 import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits, type SummarySpec } from "./dashboard/summary-projection";
 import { fixtureSource, projectingSource } from "./dashboard/test-fixtures";
@@ -1374,6 +1375,58 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     });
     expect(r3).not.toBeNull();
     expect(etagFetches).toBe(1);
+  });
+
+  it("checks hasFile and passes canonical wholeFileIdentity and expectedEtag on whole summary reads", async () => {
+    const cases: Array<{ label: string; cacheScope?: string; etag?: string; cached: boolean }> = [
+      { label: "cache miss with strong etag and scope", cacheScope: "sec-scope:svc-1", etag: '"etag-1"', cached: false },
+      { label: "cache hit with strong etag and scope", cacheScope: "sec-scope:svc-1", etag: '"etag-2"', cached: true },
+      { label: "missing etag and cacheScope", cacheScope: undefined, etag: undefined, cached: false },
+    ];
+    for (const tc of cases) {
+      clearSecurityRollupCache();
+      const summaryFile: ManifestFile = {
+        ...SV_LISTS[0][1][0],
+        ...(tc.etag !== undefined ? { etag: tc.etag } : { etag: undefined }),
+      };
+      const expectedIdentity = wholeFileIdentity(tc.cacheScope, summaryFile);
+      const base = fixtureSource(
+        [fixturePage(SV_RAW)],
+        SV.buffers,
+        { json: [], files: [] },
+        [fixturePage([summaryFile])],
+      );
+      base.cacheScope = tc.cacheScope;
+      const calls: string[] = [];
+      const hasFileSpy = vi.fn(async (key: string, mode?: { identity?: string; expectedEtag?: string }) => {
+        calls.push(`hasFile:${key}`);
+        expect(mode).toEqual({ identity: expectedIdentity, expectedEtag: tc.etag });
+        return tc.cached;
+      });
+      const origFetchFile = base.fetchFile.bind(base);
+      const fetchFileSpy = vi.fn(async (
+        key: string,
+        signal?: AbortSignal,
+        mode?: Parameters<typeof origFetchFile>[2],
+      ) => {
+        calls.push(`fetchFile:${key}`);
+        if (key === summaryFile.key) {
+          expect(mode).toEqual({ priority: "high", identity: expectedIdentity, expectedEtag: tc.etag });
+        }
+        return origFetchFile(key, signal, mode);
+      });
+      base.hasFile = hasFileSpy;
+      base.fetchFile = fetchFileSpy;
+
+      const res = await querySecurityRollup(base, {
+        fromMs: Date.parse(summaryFile.start),
+        toMs: Date.parse(summaryFile.end),
+      });
+      expect(res, tc.label).not.toBeNull();
+      expect(hasFileSpy, tc.label).toHaveBeenCalledTimes(1);
+      expect(fetchFileSpy, tc.label).toHaveBeenCalledTimes(1);
+      expect(calls, tc.label).toEqual([`hasFile:${summaryFile.key}`, `fetchFile:${summaryFile.key}`]);
+    }
   });
 
   it("reads raw only for the truncated hour when fingerprint_coverage drops empty tls_ciphers_sha", async () => {

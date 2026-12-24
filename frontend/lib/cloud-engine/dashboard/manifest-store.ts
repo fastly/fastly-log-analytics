@@ -23,6 +23,8 @@ export function manifestSnapshotCacheName(
     : `${MANIFEST_SNAPSHOT_CACHE}:e${metaEpoch}`;
 }
 export const MANIFEST_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const SUMMARY_SNAPSHOT_MAX_AGE_MS = 5 * 60 * 1000;
+const HOUR_MS = 3_600_000;
 const FORMAT_VERSION = 1;
 
 export type ManifestSnapshot = {
@@ -54,8 +56,13 @@ function validIso(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
-/** Whether `value` is a persistable key, and for which summaries setting. */
-function cacheKeySummaries(value: unknown): boolean | null {
+type PersistableKey = {
+  view: "raw" | "summary";
+  summaries: boolean;
+};
+
+/** Whether `value` is a persistable key, and which view/summaries layout it holds. */
+function parsePersistableKey(value: unknown): PersistableKey | null {
   if (typeof value !== "string") return null;
   let key: unknown;
   try {
@@ -63,15 +70,21 @@ function cacheKeySummaries(value: unknown): boolean | null {
   } catch {
     return null;
   }
-  return Array.isArray(key) &&
-    key.length === 4 &&
-    typeof key[0] === "string" &&
-    key[0].length > 0 &&
-    key[1] === "request" &&
-    key[2] === "raw" &&
-    typeof key[3] === "boolean"
-    ? key[3]
-    : null;
+  if (
+    !Array.isArray(key) ||
+    key.length !== 4 ||
+    typeof key[0] !== "string" ||
+    key[0].length === 0 ||
+    key[1] !== "request" ||
+    typeof key[3] !== "boolean"
+  ) {
+    return null;
+  }
+  if (key[2] === "raw") return { view: "raw", summaries: key[3] };
+  if (key[2] === "summary" && key[3] === false) {
+    return { view: "summary", summaries: false };
+  }
+  return null;
 }
 
 function validFile(
@@ -115,19 +128,22 @@ function validFile(
 
 function validSnapshotPayload(
   snapshot: unknown,
-  summaries: boolean,
+  parsed: PersistableKey,
+  savedAt: number,
 ): snapshot is ManifestSnapshot {
   const s = snapshot as Partial<ManifestSnapshot> | undefined;
   const manifest = s?.manifest as Partial<Manifest> | undefined;
   const rangeFrom = s?.from;
   const rangeTo = s?.to;
   const generation = s?.generation;
+  const isSummaryView = parsed.view === "summary";
   if (
     !s ||
     typeof s !== "object" ||
     !validIso(rangeFrom) ||
     !validIso(rangeTo) ||
     Date.parse(rangeFrom) >= Date.parse(rangeTo) ||
+    (isSummaryView && Date.parse(rangeTo) > Math.floor(savedAt / HOUR_MS) * HOUR_MS) ||
     typeof generation !== "number" ||
     !Number.isSafeInteger(generation) ||
     generation < 0 ||
@@ -137,7 +153,7 @@ function validSnapshotPayload(
     manifest.complete !== true ||
     manifest.catalogGeneration !== generation ||
     !Array.isArray(manifest.files) ||
-    (summaries
+    (parsed.summaries
       ? !Array.isArray(manifest.summaryFiles) ||
         manifest.summaryRange?.from !== rangeFrom ||
         manifest.summaryRange?.to !== rangeTo
@@ -149,7 +165,7 @@ function validSnapshotPayload(
   const files = manifest.files;
   const summaryFiles = manifest.summaryFiles ?? [];
   return (
-    files.every((file) => validFile(file, rangeFrom, rangeTo)) &&
+    files.every((file) => validFile(file, rangeFrom, rangeTo, isSummaryView)) &&
     summaryFiles.every((file) => validFile(file, rangeFrom, rangeTo, true))
   );
 }
@@ -159,9 +175,9 @@ function parseSnapshotRecord(
   cacheKey: string,
   now: number,
 ): PersistedManifestSnapshot | null {
-  const summaries = cacheKeySummaries(cacheKey);
+  const parsed = parsePersistableKey(cacheKey);
   if (
-    summaries === null ||
+    parsed === null ||
     !Number.isFinite(now) ||
     !body ||
     typeof body !== "object" ||
@@ -169,20 +185,25 @@ function parseSnapshotRecord(
   )
     return null;
   const record = body as Partial<PersistedManifest>;
+  const maxAgeMs =
+    parsed.view === "summary"
+      ? SUMMARY_SNAPSHOT_MAX_AGE_MS
+      : MANIFEST_SNAPSHOT_MAX_AGE_MS;
   if (
     record.formatVersion !== FORMAT_VERSION ||
     record.cacheKey !== cacheKey ||
     typeof record.savedAt !== "number" ||
     !Number.isFinite(record.savedAt) ||
     record.savedAt > now ||
-    now - record.savedAt >= MANIFEST_SNAPSHOT_MAX_AGE_MS
+    now - record.savedAt >= maxAgeMs
   )
     return null;
-  if (!validSnapshotPayload(record.snapshot, summaries)) return null;
+  if (!validSnapshotPayload(record.snapshot, parsed, record.savedAt)) return null;
   const extra = record.windows;
   if (
     extra !== undefined &&
-    (!Array.isArray(extra) || !extra.every((w) => validSnapshotPayload(w, summaries)))
+    (!Array.isArray(extra) ||
+      !extra.every((w) => validSnapshotPayload(w, parsed, record.savedAt!)))
   )
     return null;
 

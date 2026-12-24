@@ -529,7 +529,11 @@ class RollupMigrationWorker:
                 initial_completed_at=initial_completed_at,
                 audit_completed_at=audit_completed_at,
                 next_full_audit_at=next_full_audit_at,
-                membership_version=desired_version if audit_completed_at is not None else state.membership_version,
+                membership_version=(
+                    desired_version
+                    if (desired_version is not None and (audit_completed_at is not None or audit_due))
+                    else state.membership_version
+                ),
                 frontier_generation=frontier_generation,
                 hours_scanned=state.hours_scanned + scanned,
                 hours_changed=state.hours_changed + changed,

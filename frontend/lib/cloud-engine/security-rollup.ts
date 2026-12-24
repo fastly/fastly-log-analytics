@@ -4,6 +4,7 @@ import { parquetMetadata } from "hyparquet";
 import { fetchLanes } from "./fetch-lanes";
 import type { FileSource } from "./dashboard/engine";
 import { MissingCloudFileError } from "./dashboard/file-errors";
+import { wholeFileIdentity } from "./dashboard/projected-read";
 import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
 import { bucketMs, planSummaryFirstRollup, type PrefetchedRollupManifest } from "./dashboard/rollup-query";
@@ -641,16 +642,26 @@ function fetchWholeSummaryBytes(
     rawSummaryFiles.set(rawKey, hit);
     return Promise.resolve(hit);
   }
-  return getOrLaunchSharedWork(inflightRawSummaryFiles, rawKey, signal, (sharedSignal) =>
-    fetchLanes
-      .run("summary", () => source.fetchFile(file.key, sharedSignal, { priority: "high" }), sharedSignal)
-      .then(({ bytes }) => {
-        sharedSignal.throwIfAborted();
-        if (callEpoch !== securityRollupEpoch) throw abortError();
-        setLruEntry(rawSummaryFiles, rawKey, bytes, RAW_SUMMARY_LIMIT);
-        return bytes;
-      }),
-  );
+  const identity = wholeFileIdentity(source.cacheScope, file);
+  const fetchMode = {
+    priority: "high" as const,
+    identity,
+    expectedEtag: file.etag,
+  };
+  return getOrLaunchSharedWork(inflightRawSummaryFiles, rawKey, signal, async (sharedSignal) => {
+    const hasWhole = source.hasFile
+      ? await source.hasFile(file.key, { identity, expectedEtag: file.etag })
+      : false;
+    sharedSignal.throwIfAborted();
+    if (callEpoch !== securityRollupEpoch) throw abortError();
+    const { bytes } = hasWhole
+      ? await source.fetchFile(file.key, sharedSignal, fetchMode)
+      : await fetchLanes.run("summary", () => source.fetchFile(file.key, sharedSignal, fetchMode), sharedSignal);
+    sharedSignal.throwIfAborted();
+    if (callEpoch !== securityRollupEpoch) throw abortError();
+    setLruEntry(rawSummaryFiles, rawKey, bytes, RAW_SUMMARY_LIMIT);
+    return bytes;
+  });
 }
 
 function decodeCached(

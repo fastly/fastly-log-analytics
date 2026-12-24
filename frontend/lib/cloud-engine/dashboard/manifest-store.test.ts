@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MANIFEST_SNAPSHOT_CACHE,
   MANIFEST_SNAPSHOT_MAX_AGE_MS,
+  SUMMARY_SNAPSHOT_MAX_AGE_MS,
   deleteManifestSnapshot,
   deleteManifestSnapshots,
   manifestSnapshotUrl,
@@ -101,10 +102,11 @@ describe("manifest snapshots", () => {
 
   it.each([
     "not-json",
-    JSON.stringify([scope, "request", "summary", false]),
+    JSON.stringify([scope, "request", "summary", true]),
+    JSON.stringify([scope, "rum", "summary", false]),
     JSON.stringify([scope, "request", "raw", true]),
     JSON.stringify([scope, "request", "raw", false, "extra"]),
-  ])("rejects non-raw-request cache scope %s", async (invalidCacheKey) => {
+  ])("rejects unsupported cache scope %s", async (invalidCacheKey) => {
     const { entries } = fakeCaches();
     await persistManifestSnapshot(invalidCacheKey, snapshot());
     expect(entries.get(MANIFEST_SNAPSHOT_CACHE)?.size ?? 0).toBe(0);
@@ -128,6 +130,67 @@ describe("manifest snapshots", () => {
     );
     expect(await readManifestSnapshot(invalidCacheKey)).toBeNull();
     expect(entries.get(MANIFEST_SNAPSHOT_CACHE)?.has(url)).toBe(false);
+  });
+
+  it("persists and reloads closed-hour request summary snapshots with bounded TTL", async () => {
+    const { entries } = fakeCaches();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const now = Date.parse("2026-01-11T02:30:00.000Z");
+    vi.setSystemTime(now);
+    const summaryKey = JSON.stringify([scope, "request", "summary", false]);
+    const closed: ManifestSnapshot = {
+      from,
+      to,
+      generation: 7,
+      manifest: {
+        files: [
+          {
+            key: "processed/summary_bundle/request/day_bundle=1.parquet",
+            start: from,
+            end: to,
+            size: 10,
+            rows: 1,
+            kind: "day",
+            sources: 24,
+          },
+        ],
+        complete: true,
+        catalogGeneration: 7,
+      },
+    };
+    try {
+      await persistManifestSnapshot(summaryKey, closed);
+      expect(await readManifestSnapshot(summaryKey, now + SUMMARY_SNAPSHOT_MAX_AGE_MS - 1)).toEqual(
+        closed,
+      );
+      expect(await readManifestSnapshot(summaryKey, now + SUMMARY_SNAPSHOT_MAX_AGE_MS)).toBeNull();
+      expect(entries.get(MANIFEST_SNAPSHOT_CACHE)?.has(manifestSnapshotUrl(summaryKey))).toBe(false);
+
+      // Open-hour summary snapshot must be rejected.
+      const openEnd = "2026-01-11T03:00:00.000Z";
+      await persistManifestSnapshot(summaryKey, {
+        ...closed,
+        to: openEnd,
+        manifest: {
+          ...closed.manifest,
+          files: [{ ...closed.manifest.files[0], end: openEnd }],
+        },
+      });
+      expect(await readManifestSnapshot(summaryKey, now)).toBeNull();
+
+      // Summary-view snapshots must not carry raw-mode summaryFiles/summaryRange.
+      await persistManifestSnapshot(summaryKey, {
+        ...closed,
+        manifest: {
+          ...closed.manifest,
+          summaryFiles: [],
+          summaryRange: { from, to },
+        },
+      });
+      expect(await readManifestSnapshot(summaryKey, now)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("persists and reloads compacted raw files carrying nonnegative integer sources", async () => {

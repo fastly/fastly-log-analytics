@@ -3202,3 +3202,110 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
     )
     assert "0 = 1" in empty_sql
     assert "win_ips" not in empty_sql
+
+
+def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
+    from backend.high_scale.insights.batches import _build_beaconing, _build_network_asn, _build_window_url
+    from backend.high_scale.insights.rollup import coverage_sql_for_spans
+
+    now = datetime(2026, 12, 24, 3, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=24)
+    b_start = w_start - timedelta(hours=168)
+
+    # Standalone outlier and ASN health push window-only candidate subqueries into PREWHERE.
+    for iid in ("request_size_anomaly", "connection_abuse", "network_asn_health", "orphaned_deep_crawl"):
+        rendered = sql_queries._base_sql(
+            sql_queries.DETECTIONS[iid],
+            iid,
+            baseline_hours=168.0,
+            window_hours=24.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        assert "__CAND_FILTER__" not in rendered
+        prewhere_part = rendered.split("PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+        assert "IN (SELECT " in prewhere_part or "IN (SELECT " in rendered.split("PREWHERE ", 1)[1]
+        if iid == "orphaned_deep_crawl":
+            assert "startsWith(url, '/')" in rendered
+            assert "countSubstrings(url, '/') >= 3" in rendered
+            assert "position(url, '.') = 0" in rendered
+            assert "LIKE '/%/%/%'" not in rendered
+        if iid == "network_asn_health":
+            assert "quantileTDigest(0.95)(" in rendered
+
+    # low_and_slow checks scope, time bounds, and client_ip sample before probe substring matching.
+    ls_sql = sql_queries._base_sql(
+        sql_queries.DETECTIONS["low_and_slow"],
+        "low_and_slow",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+        row_sample_stride=4,
+    )
+    ls_pre = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE (", 1)[0]
+    assert ls_pre.index("service_id=") < ls_pre.index("multiSearchAnyCaseInsensitive(url,")
+    assert ls_pre.index("cityHash64(client_ip) % 4 = 0") < ls_pre.index("multiSearchAnyCaseInsensitive(url,")
+
+    # Sampled batch_beaconing pushes hash predicate into PREWHERE and filters before ARRAY JOIN.
+    bcn_sql, _ = _build_beaconing(
+        {"repeated_patterns", "repeated_patterns_fp"},
+        present={"ja4"},
+        rollup_span=None,
+        filter_clause="",
+        row_sample_stride=20,
+    )
+    bcn_pre = bcn_sql.split("PREWHERE ", 1)[1].split(" WHERE (", 1)[0]
+    assert "cityHash64(client_ip) % 20 = 0) OR (" in bcn_pre
+    meta_part = bcn_sql.split("meta AS (", 1)[1]
+    assert meta_part.index("SELECT entity FROM cand WHERE g_ip = 0") < meta_part.index("ARRAY JOIN ")
+
+    # batch_window_url guards empty/zero numeric fields and gates resp_bytes/ua behind _IMG_COND.
+    win_sql, _ = _build_window_url(
+        {"tail_latency", "cache_ttl_mismatch", "image_optimization_opportunities", "origin_retries"},
+        present={"url", "elapsed", "ttl", "hits", "age", "status", "resp_bytes", "ua", "oretries"},
+        rollup_span=None,
+        filter_clause="",
+        window_start=w_start,
+        window_end=now,
+    )
+    assert "custom_fields['elapsed'] != ''" in win_sql
+    assert "custom_fields['ttl'] NOT IN ('', '0')" in win_sql
+    assert "custom_fields['oretries'] NOT IN ('', '0')" in win_sql
+    assert "AND custom_fields['resp_bytes'] != ''" in win_sql
+
+    # batch_network_asn gates metric parsing per detector candidate set.
+    cand_p: dict[str, Any] = {}
+    nasn_sql, _ = _build_network_asn(
+        {"network_asn_health", "metro_delivery_degradation"},
+        present={"asn", "ploss", "rtt_var", "retrans", "metro", "delivery_rate"},
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        candidates={
+            "asn": ["64500"],
+            "metro": ["501"],
+            "nah_asn": ["64500"],
+            "amp_asn": [],
+            "amp_metro": [],
+            "mdd_metro": ["501"],
+        },
+        candidate_params=cand_p,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert "cand_nah_asn_0" in cand_p and "cand_mdd_metro_0" in cand_p
+    assert "AND custom_fields['ploss'] != ''" in nasn_sql
+    assert "AND custom_fields['rtt_var'] != ''" in nasn_sql
+
+    # coverage_sql_for_spans pre-aggregates batch_id and emits range OR only for multi-span reads.
+    cov_1 = coverage_sql_for_spans([(1000, 4600)])
+    assert "GROUP BY shape, hour, batch_id" in cov_1
+    assert "toDateTime(" not in cov_1
+    cov_2 = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
+    assert "GROUP BY shape, hour, batch_id" in cov_2
+    assert "toDateTime(1000" in cov_2 and "toDateTime(8200" in cov_2

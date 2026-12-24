@@ -876,22 +876,40 @@ def _exact_card_sql(
     weighted: bool = False,
     include_bots: bool = False,
     include_totals: bool = False,
+    virtual_fields: Sequence[tuple[str, str]] = (),
 ) -> str:
-    pair_exprs = [f"('{f}', {_field_sql_column(f)})" for f in fields]
-    if include_bots:
-        pair_exprs.append(
-            "('__ngwaf_bot__', if(custom_fields['ngwaf_bot'] != '', "
-            "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), ''))"
-        )
-    pairs_sql = ", ".join(pair_exprs)
-    if prewhere:
+    if virtual_fields and prewhere:
+        pair_exprs = [f"(CAST('{f}' AS String), toString({_field_sql_column(f)}))" for f in fields]
+        if include_bots:
+            pair_exprs.append(
+                "(CAST('__ngwaf_bot__' AS String), if(custom_fields['ngwaf_bot'] != '', "
+                "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), ''))"
+            )
+        array_parts = [f"arrayFilter(p -> p.2 != '', [{', '.join(pair_exprs)}])"] if pair_exprs else []
+        for ef, bkey in virtual_fields:
+            array_parts.append(
+                f"arrayMap(s -> (CAST('{ef}' AS String), s), "
+                f"arrayFilter(s -> s != '', arrayMap(x -> trimBoth(x), splitByChar(',', custom_fields['{bkey}']))))"
+            )
+        pairs_expr = array_parts[0] if len(array_parts) == 1 else f"arrayConcat({', '.join(array_parts)})"
         carry_weight = ", custom_fields" if weighted else ""
-        source = (
-            f"FROM (SELECT arrayFilter(p -> p.2 != '', [{pairs_sql}]) AS pairs{carry_weight} "
-            f"FROM request_facts PREWHERE {where}) ARRAY JOIN pairs AS pair"
-        )
+        source = f"FROM (SELECT {pairs_expr} AS pairs{carry_weight} FROM request_facts PREWHERE {where}) ARRAY JOIN pairs AS pair"
     else:
-        source = f"FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair WHERE {where} AND v != ''"
+        pair_exprs = [f"('{f}', {_field_sql_column(f)})" for f in fields]
+        if include_bots:
+            pair_exprs.append(
+                "('__ngwaf_bot__', if(custom_fields['ngwaf_bot'] != '', "
+                "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), ''))"
+            )
+        pairs_sql = ", ".join(pair_exprs)
+        if prewhere:
+            carry_weight = ", custom_fields" if weighted else ""
+            source = (
+                f"FROM (SELECT arrayFilter(p -> p.2 != '', [{pairs_sql}]) AS pairs{carry_weight} "
+                f"FROM request_facts PREWHERE {where}) ARRAY JOIN pairs AS pair"
+            )
+        else:
+            source = f"FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair WHERE {where} AND v != ''"
     count_sql = _weighted_count() if weighted else "count()"
     totals = f", sum({count_sql}) OVER (PARTITION BY field_name) AS nn_total" if include_totals else ""
     return (
@@ -1331,307 +1349,373 @@ def _cache_agg_resp(cache_key: str | None, resp: AggregatesResponse) -> Aggregat
     return resp
 
 
-def dashboard_aggregates(
-    service: HighScaleService, req: AggregatesRequest, start_time: str | None, end_time: str | None
+def _dashboard_aggregates(
+    service: HighScaleService,
+    req: AggregatesRequest,
+    start_time: str | None,
+    end_time: str | None,
+    *,
+    ua_rows_sink: concurrent.futures.Future[list[tuple[str, int]] | None] | None = None,
 ):
-    is_real_ch = is_real_clickhouse_client(service.client)
-    start = _range_value(start_time)
-    end = _range_value(end_time)
-    norm_interval = _normalize_chart_interval(req.chart_interval)
-    if (
-        (req.chart_interval is None or "chart_interval" not in getattr(req, "model_fields_set", set()))
-        and is_real_ch
-        and start is not None
-        and end is not None
-        and (end - start) >= timedelta(hours=24)
-    ):
-        norm_interval = "1 hour"
-    norm_interval = _coarsen_1s_interval(norm_interval, start, end)
-    trace = HighScaleSections(service.service_id, "dashboard")
-    request_watermark = (
-        None
-        if is_real_ch and _HS_DASHBOARD_CACHE_TTL > 0 and start is not None and end is not None
-        else trace.run("watermark", lambda: service.watermark_for("request"), activity="overhead")
-    )
-    cache_key: str | None = None
-    if _HS_DASHBOARD_CACHE_TTL > 0 and start is not None and end is not None:
-        raw_filters = (
-            req.filters.model_dump() if req.filters and hasattr(req.filters, "model_dump") else (req.filters or {})
-        )
-        cache_key = service_digest_key(
-            service.service_id,
-            {
-                "ep": "hs_dashboard_aggregates",
-                "svc": service.service_id,
-                "cid": client_cache_token(service.client),
-                "wm": (
-                    None
-                    if is_real_ch or request_watermark is None
-                    else (_watermark_extent(request_watermark.coverage_end), request_watermark.last_visible_event_id)
-                ),
-                "s": normalize_cache_bound(start),
-                "e": normalize_cache_bound(end),
-                "f": serialize_filters_for_key(raw_filters),
-                "ci": norm_interval,
-                "cm": req.chart_metric,
-                "fl": sorted(req.fields) if req.fields is not None else None,
-                "sec": sorted(req.sections) if req.sections else None,
-                "its": req.include_time_series,
-                "icr": req.include_conn_requests,
-                "imd": req.include_map_data,
-            },
-        )
-        cached = _dashboard_memo.get_with_telemetry(cache_key)
-        if cached is not None:
-            return AggregatesResponse.with_telemetry(**cached)
+    def _finish_ua_sink(val: list[tuple[str, int]] | None) -> None:
+        if ua_rows_sink is not None and not ua_rows_sink.done():
+            ua_rows_sink.set_result(val)
 
-    def _compute_agg() -> AggregatesResponse:
-        nonlocal request_watermark
-        if cache_key is not None and (cached_inner := _dashboard_memo.get_with_telemetry(cache_key)) is not None:
-            return AggregatesResponse.with_telemetry(**cached_inner)
-        if request_watermark is None:
-            request_watermark = trace.run("watermark", lambda: service.watermark_for("request"), activity="overhead")
-        partial_minutes = (
-            start is not None
+    try:
+        is_real_ch = is_real_clickhouse_client(service.client)
+        start = _range_value(start_time)
+        end = _range_value(end_time)
+        norm_interval = _normalize_chart_interval(req.chart_interval)
+        if (
+            (req.chart_interval is None or "chart_interval" not in getattr(req, "model_fields_set", set()))
+            and is_real_ch
+            and start is not None
             and end is not None
-            and any(bound.second != 0 or bound.microsecond != 0 for bound in (start, end))
+            and (end - start) >= timedelta(hours=24)
+        ):
+            norm_interval = "1 hour"
+        norm_interval = _coarsen_1s_interval(norm_interval, start, end)
+        trace = HighScaleSections(service.service_id, "dashboard")
+        request_watermark = (
+            None
+            if is_real_ch and _HS_DASHBOARD_CACHE_TTL > 0 and start is not None and end is not None
+            else trace.run("watermark", lambda: service.watermark_for("request"), activity="overhead")
         )
-        if req.filters or norm_interval == "1 second" or partial_minutes:
-            resp = _filtered_aggregates(
-                service, req, start_time, end_time, trace=trace, request_watermark=request_watermark
+        cache_key: str | None = None
+        if _HS_DASHBOARD_CACHE_TTL > 0 and start is not None and end is not None:
+            raw_filters = (
+                req.filters.model_dump() if req.filters and hasattr(req.filters, "model_dump") else (req.filters or {})
+            )
+            cache_key = service_digest_key(
+                service.service_id,
+                {
+                    "ep": "hs_dashboard_aggregates",
+                    "svc": service.service_id,
+                    "cid": client_cache_token(service.client),
+                    "wm": (
+                        None
+                        if is_real_ch or request_watermark is None
+                        else (
+                            _watermark_extent(request_watermark.coverage_end),
+                            request_watermark.last_visible_event_id,
+                        )
+                    ),
+                    "s": normalize_cache_bound(start),
+                    "e": normalize_cache_bound(end),
+                    "f": serialize_filters_for_key(raw_filters),
+                    "ci": norm_interval,
+                    "cm": req.chart_metric,
+                    "fl": sorted(req.fields) if req.fields is not None else None,
+                    "sec": sorted(req.sections) if req.sections else None,
+                    "its": req.include_time_series,
+                    "icr": req.include_conn_requests,
+                    "imd": req.include_map_data,
+                },
+            )
+            cached = _dashboard_memo.get_with_telemetry(cache_key)
+            if cached is not None:
+                return AggregatesResponse.with_telemetry(**cached)
+
+        def _compute_agg() -> AggregatesResponse:
+            nonlocal request_watermark
+            if cache_key is not None and (cached_inner := _dashboard_memo.get_with_telemetry(cache_key)) is not None:
+                return AggregatesResponse.with_telemetry(**cached_inner)
+            if request_watermark is None:
+                request_watermark = trace.run(
+                    "watermark", lambda: service.watermark_for("request"), activity="overhead"
+                )
+            partial_minutes = (
+                start is not None
+                and end is not None
+                and any(bound.second != 0 or bound.microsecond != 0 for bound in (start, end))
+            )
+            if req.filters or norm_interval == "1 second" or partial_minutes:
+                _finish_ua_sink(None)
+                resp = _filtered_aggregates(
+                    service, req, start_time, end_time, trace=trace, request_watermark=request_watermark
+                )
+                return _cache_agg_resp(cache_key, resp)
+
+            want_time_series, want_map, want_top_n = _panels(req)
+            top_fields, fields_to_query = _fields_to_fetch(req, want_map, want_top_n)
+            dim_fields_to_query = [f for f in fields_to_query if f in _FIELD_DIMENSIONS]
+            extra_fact_fields = dict.fromkeys(f for f in top_fields if f not in _FIELD_DIMENSIONS)
+            if _REQUEST_COUNT_DIMENSION not in dim_fields_to_query:
+                dim_fields_to_query.append(_REQUEST_COUNT_DIMENSION)
+            for vfield, backing_key in _VIRTUAL_CSV_COLUMNS.items():
+                if vfield in top_fields and vfield in _FIELD_DIMENSIONS and backing_key not in dim_fields_to_query:
+                    dim_fields_to_query.append(backing_key)
+
+            agg_limits = {f: _EXPANDED_AGG_LIMITS[f] for f in dim_fields_to_query if f in _EXPANDED_AGG_LIMITS}
+            if want_map and "country" in dim_fields_to_query:
+                agg_limits["country"] = 250
+            ua_bot_limit: int | None = None
+            if ua_rows_sink is not None and "ua" in dim_fields_to_query:
+                from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT
+
+                ua_bot_limit = _BOT_UA_CLASSIFY_LIMIT
+                agg_limits["ua"] = max(agg_limits.get("ua", 10), _BOT_UA_CLASSIFY_LIMIT + 1)
+            else:
+                _finish_ua_sink(None)
+
+            def _run_agg_batch() -> dict[str, Any]:
+                try:
+                    batch_res = _aggregates_batch(
+                        service,
+                        start_time=start_time,
+                        end_time=end_time,
+                        fields=dim_fields_to_query,
+                        watermark=request_watermark,
+                        limits=agg_limits or None,
+                    )
+                except Exception:
+                    _finish_ua_sink(None)
+                    raise
+                if ua_bot_limit is not None:
+                    ua_resp = batch_res.get("ua")
+                    _finish_ua_sink(
+                        [(str(u), int(c)) for u, c in ua_resp.top_values if u][:ua_bot_limit]
+                        if ua_resp is not None
+                        else None
+                    )
+                return batch_res
+
+            parallel_projection_ts = want_time_series and not (req.chart_metric and req.chart_metric != "requests")
+            if parallel_projection_ts and not hasattr(service.client, "responses"):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    batch_fut = trace.submit(pool, "aggregates_batch", _run_agg_batch, source="projection")
+                    ts_fut = trace.submit(
+                        pool,
+                        "time_series",
+                        partial(_time_series, service, start_time, end_time, norm_interval),
+                        source="projection",
+                    )
+                    responses = batch_fut.result()
+                    raw_projection_ts = ts_fut.result()
+            else:
+                responses = trace.run("aggregates_batch", _run_agg_batch, source="projection")
+                raw_projection_ts = None
+
+            total_request_count = responses[_REQUEST_COUNT_DIMENSION].request_count
+
+            extra_responses: dict[str, tuple[list[tuple[Any, int]], int]] = {}
+            if extra_fact_fields and is_real_ch:
+                fence = visible_publication_fence_sql("request")
+                extra_params: dict[str, Any] = {"service_id": service.service_id}
+                fact_clauses = ["service_id={service_id:String}"]
+                if start is not None:
+                    extra_params["start"] = start.astimezone(UTC)
+                    fact_clauses.append("event_timestamp >= {start:DateTime64(3)}")
+                if end is not None:
+                    extra_params["end"] = end.astimezone(UTC)
+                    fact_clauses.append("event_timestamp < {end:DateTime64(3)}")
+                fact_clauses.append(fence)
+                fact_where = " AND ".join(fact_clauses)
+                custom_batches = list(
+                    batched((f for f in extra_fact_fields if f not in _VIRTUAL_CSV_COLUMNS), _CUSTOM_CARD_BATCH_SIZE)
+                )
+                fused_virtual_fields = (
+                    [(ef, bkey) for ef, bkey in _VIRTUAL_CSV_COLUMNS.items() if ef in extra_fact_fields]
+                    if custom_batches
+                    else []
+                )
+                card_tasks = [
+                    (
+                        f"custom_cards.{idx}",
+                        _exact_card_sql(
+                            chunk,
+                            fact_where,
+                            limit=100 if (idx == 0 and fused_virtual_fields) else 10,
+                            prewhere=True,
+                            include_totals=True,
+                            virtual_fields=fused_virtual_fields if idx == 0 else (),
+                        ),
+                    )
+                    for idx, chunk in enumerate(custom_batches)
+                ]
+                virtual_tasks = (
+                    []
+                    if fused_virtual_fields
+                    else [
+                        (
+                            ef,
+                            f"{ef}_fallback",
+                            f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
+                            f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
+                            f"PREWHERE {fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
+                            "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
+                        )
+                        for ef, bkey in _VIRTUAL_CSV_COLUMNS.items()
+                        if ef in extra_fact_fields
+                    ]
+                )
+                all_extra = [*card_tasks, *((name, sql) for _, name, sql in virtual_tasks)]
+                extra_results: dict[str, list[dict[str, Any]]] = {}
+                if len(all_extra) == 1:
+                    name, sql = all_extra[0]
+                    try:
+                        extra_results[name] = trace.run(
+                            name, partial(service.client.execute, sql, extra_params), source="fact"
+                        )
+                    except ClickHouseError:
+                        pass
+                elif all_extra:
+                    with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(8, len(all_extra)), thread_name_prefix="hs-custom-cards"
+                    ) as ex:
+                        extra_futs = [
+                            (
+                                name,
+                                trace.submit(
+                                    ex, name, partial(service.client.execute, sql, extra_params), source="fact"
+                                ),
+                            )
+                            for name, sql in all_extra
+                        ]
+                        for name, fut in extra_futs:
+                            try:
+                                extra_results[name] = fut.result()
+                            except ClickHouseError:
+                                continue
+                virtual_names = {ef for ef, _ in fused_virtual_fields}
+                for name, _ in card_tasks:
+                    if name not in extra_results:
+                        continue
+                    for row in extra_results[name]:
+                        fname = str(row["field_name"])
+                        entries, _ = extra_responses.setdefault(fname, ([], int(row["nn_total"])))
+                        if len(entries) < (100 if fname in virtual_names else 10):
+                            entries.append((str(row["v"]), int(row["c"])))
+                for ef, name, _ in virtual_tasks:
+                    if name not in extra_results:
+                        continue
+                    fb_rows = extra_results[name]
+                    ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
+                    ef_total = int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
+                    extra_responses[ef] = (ef_entries, ef_total)
+
+            data: dict[str, FieldAggregate] = {}
+            for field in top_fields:
+                if field in extra_responses:
+                    raw_entries, raw_total = extra_responses[field]
+                elif field in responses:
+                    raw_entries = responses[field].top_values
+                    raw_total = responses[field].request_count
+                    if field in _VIRTUAL_CSV_COLUMNS:
+                        backing_key = _VIRTUAL_CSV_COLUMNS[field]
+                        if not raw_entries and backing_key in responses:
+                            raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
+                                responses[backing_key].top_values, field_key=field
+                            )  # type: ignore[assignment]
+                        if (
+                            not raw_entries
+                            and is_real_ch
+                            and not hasattr(service.client, "responses")
+                            and start is not None
+                            and end is not None
+                        ):
+                            try:
+                                fence = visible_publication_fence_sql("request")
+
+                                def _fetch_backing(bkey: str = backing_key) -> list[dict[str, Any]]:
+                                    return service.client.execute(
+                                        f"SELECT custom_fields['{bkey}'] AS sig, count() AS cnt "
+                                        "FROM request_facts "
+                                        "PREWHERE service_id={service_id:String} "
+                                        "AND event_timestamp >= {start:DateTime64(3)} "
+                                        "AND event_timestamp < {end:DateTime64(3)} "
+                                        f"AND {fence} AND custom_fields['{bkey}'] != '' "
+                                        "GROUP BY sig ORDER BY cnt DESC LIMIT 200",
+                                        {
+                                            "service_id": service.service_id,
+                                            "start": start.astimezone(UTC),
+                                            "end": end.astimezone(UTC),
+                                        },
+                                    )
+
+                                fb_rows = trace.run(
+                                    f"{field}_fallback",
+                                    _fetch_backing,
+                                    source="fact",
+                                )
+                                raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
+                                    [(r.get("sig"), r.get("cnt")) for r in fb_rows], field_key=field
+                                )  # type: ignore[assignment]
+                            except ClickHouseError:
+                                pass
+                else:
+                    raw_entries, raw_total = [], 0
+                shaped_rows, card_total = _shape_card_aggregate(field, raw_entries, raw_total, limit=10)
+                if field == "asn":
+                    _enrich_asn_card_entries(shaped_rows, service.service_id)
+                data[field] = FieldAggregate(
+                    top=[FieldTopEntry(**row) for row in shaped_rows],
+                    total=card_total,
+                )
+            map_response = responses.get("country")
+            map_top_values = map_response.top_values if map_response is not None else ()
+            map_data = (
+                [MapPoint(country=value, count=count) for value, count in map_top_values if value != ""]
+                if want_map and map_response is not None
+                else []
+            )
+            if not want_time_series:
+                time_series = []
+            elif req.chart_metric and req.chart_metric != "requests":
+                start_ts = _range_value(start_time)
+                end_ts = _range_value(end_time)
+                clauses = list(visible_fact_clauses("request"))
+                params: dict[str, Any] = {"service_id": service.service_id}
+                if start_ts is not None and end_ts is not None:
+                    clauses.append("event_timestamp >= {start:DateTime64(3)}")
+                    clauses.append("event_timestamp < {end_upper:DateTime64(3)}")
+                    params.update({"start": start_ts, "end_upper": end_ts})
+                time_series = trace.run(
+                    "time_series",
+                    lambda: _facts_time_series(
+                        service, start_time, end_time, norm_interval, req.chart_metric, " AND ".join(clauses), params
+                    ),
+                    source="fact",
+                )
+            else:
+                time_series = (
+                    raw_projection_ts
+                    if raw_projection_ts is not None
+                    else trace.run(
+                        "time_series",
+                        lambda: _time_series(service, start_time, end_time, norm_interval),
+                        source="projection",
+                    )
+                )
+            resp = AggregatesResponse.with_telemetry(
+                data=data,
+                time_series=time_series,
+                map_data=map_data,
+                where_clause="high-scale ClickHouse",
+                section_timings=trace.timings(),
+                interval=norm_interval,
+                metric=req.chart_metric,
+                total_rows=total_request_count,
+                total_rows_total=total_request_count,
+                earliest_log_at=_watermark_extent(request_watermark.coverage_start),
+                latest_log_at=_watermark_extent(request_watermark.coverage_end),
             )
             return _cache_agg_resp(cache_key, resp)
 
-        want_time_series, want_map, want_top_n = _panels(req)
-        top_fields, fields_to_query = _fields_to_fetch(req, want_map, want_top_n)
-        dim_fields_to_query = [f for f in fields_to_query if f in _FIELD_DIMENSIONS]
-        extra_fact_fields = dict.fromkeys(f for f in top_fields if f not in _FIELD_DIMENSIONS)
-        if _REQUEST_COUNT_DIMENSION not in dim_fields_to_query:
-            dim_fields_to_query.append(_REQUEST_COUNT_DIMENSION)
-        for vfield, backing_key in _VIRTUAL_CSV_COLUMNS.items():
-            if vfield in top_fields and vfield in _FIELD_DIMENSIONS and backing_key not in dim_fields_to_query:
-                dim_fields_to_query.append(backing_key)
+        if is_real_ch and cache_key is not None:
+            resp_out, is_leader = coalesce(f"hs_dashboard_agg:{cache_key}", _compute_agg)
+            if not is_leader:
+                return resp_out.model_copy(update={"is_cached": True})
+            return resp_out
+        return _compute_agg()
+    finally:
+        _finish_ua_sink(None)
 
-        agg_limits = {f: _EXPANDED_AGG_LIMITS[f] for f in dim_fields_to_query if f in _EXPANDED_AGG_LIMITS}
-        if want_map and "country" in dim_fields_to_query:
-            agg_limits["country"] = 250
 
-        def _run_agg_batch() -> dict[str, Any]:
-            batch_res = _aggregates_batch(
-                service,
-                start_time=start_time,
-                end_time=end_time,
-                fields=dim_fields_to_query,
-                watermark=request_watermark,
-                limits=agg_limits or None,
-            )
-            return batch_res
-
-        parallel_projection_ts = want_time_series and not (req.chart_metric and req.chart_metric != "requests")
-        if parallel_projection_ts and not hasattr(service.client, "responses"):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                batch_fut = trace.submit(pool, "aggregates_batch", _run_agg_batch, source="projection")
-                ts_fut = trace.submit(
-                    pool,
-                    "time_series",
-                    partial(_time_series, service, start_time, end_time, norm_interval),
-                    source="projection",
-                )
-                responses = batch_fut.result()
-                raw_projection_ts = ts_fut.result()
-        else:
-            responses = trace.run("aggregates_batch", _run_agg_batch, source="projection")
-            raw_projection_ts = None
-
-        total_request_count = responses[_REQUEST_COUNT_DIMENSION].request_count
-
-        extra_responses: dict[str, tuple[list[tuple[Any, int]], int]] = {}
-        if extra_fact_fields and is_real_ch:
-            fence = visible_publication_fence_sql("request")
-            extra_params: dict[str, Any] = {"service_id": service.service_id}
-            fact_clauses = ["service_id={service_id:String}"]
-            if start is not None:
-                extra_params["start"] = start.astimezone(UTC)
-                fact_clauses.append("event_timestamp >= {start:DateTime64(3)}")
-            if end is not None:
-                extra_params["end"] = end.astimezone(UTC)
-                fact_clauses.append("event_timestamp < {end:DateTime64(3)}")
-            fact_clauses.append(fence)
-            fact_where = " AND ".join(fact_clauses)
-            custom_fields = (f for f in extra_fact_fields if f not in _VIRTUAL_CSV_COLUMNS)
-            card_tasks = [
-                (
-                    f"custom_cards.{idx}",
-                    _exact_card_sql(chunk, fact_where, limit=10, prewhere=True, include_totals=True),
-                )
-                for idx, chunk in enumerate(batched(custom_fields, _CUSTOM_CARD_BATCH_SIZE))
-            ]
-            virtual_tasks = [
-                (
-                    ef,
-                    f"{ef}_fallback",
-                    f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
-                    f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
-                    f"PREWHERE {fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
-                    "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
-                )
-                for ef, bkey in _VIRTUAL_CSV_COLUMNS.items()
-                if ef in extra_fact_fields
-            ]
-            all_extra = [*card_tasks, *((name, sql) for _, name, sql in virtual_tasks)]
-            extra_results: dict[str, list[dict[str, Any]]] = {}
-            if len(all_extra) == 1:
-                name, sql = all_extra[0]
-                try:
-                    extra_results[name] = trace.run(
-                        name, partial(service.client.execute, sql, extra_params), source="fact"
-                    )
-                except ClickHouseError:
-                    pass
-            elif all_extra:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(8, len(all_extra)), thread_name_prefix="hs-custom-cards"
-                ) as ex:
-                    extra_futs = [
-                        (
-                            name,
-                            trace.submit(ex, name, partial(service.client.execute, sql, extra_params), source="fact"),
-                        )
-                        for name, sql in all_extra
-                    ]
-                    for name, fut in extra_futs:
-                        try:
-                            extra_results[name] = fut.result()
-                        except ClickHouseError:
-                            continue
-            for name, _ in card_tasks:
-                if name not in extra_results:
-                    continue
-                for row in extra_results[name]:
-                    entries, _ = extra_responses.setdefault(str(row["field_name"]), ([], int(row["nn_total"])))
-                    entries.append((str(row["v"]), int(row["c"])))
-            for ef, name, _ in virtual_tasks:
-                if name not in extra_results:
-                    continue
-                fb_rows = extra_results[name]
-                ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
-                ef_total = int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
-                extra_responses[ef] = (ef_entries, ef_total)
-
-        data: dict[str, FieldAggregate] = {}
-        for field in top_fields:
-            if field in extra_responses:
-                raw_entries, raw_total = extra_responses[field]
-            elif field in responses:
-                raw_entries = responses[field].top_values
-                raw_total = responses[field].request_count
-                if field in _VIRTUAL_CSV_COLUMNS:
-                    backing_key = _VIRTUAL_CSV_COLUMNS[field]
-                    if not raw_entries and backing_key in responses:
-                        raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
-                            responses[backing_key].top_values, field_key=field
-                        )  # type: ignore[assignment]
-                    if (
-                        not raw_entries
-                        and is_real_ch
-                        and not hasattr(service.client, "responses")
-                        and start is not None
-                        and end is not None
-                    ):
-                        try:
-                            fence = visible_publication_fence_sql("request")
-
-                            def _fetch_backing(bkey: str = backing_key) -> list[dict[str, Any]]:
-                                return service.client.execute(
-                                    f"SELECT custom_fields['{bkey}'] AS sig, count() AS cnt "
-                                    "FROM request_facts "
-                                    "PREWHERE service_id={service_id:String} "
-                                    "AND event_timestamp >= {start:DateTime64(3)} "
-                                    "AND event_timestamp < {end:DateTime64(3)} "
-                                    f"AND {fence} AND custom_fields['{bkey}'] != '' "
-                                    "GROUP BY sig ORDER BY cnt DESC LIMIT 200",
-                                    {
-                                        "service_id": service.service_id,
-                                        "start": start.astimezone(UTC),
-                                        "end": end.astimezone(UTC),
-                                    },
-                                )
-
-                            fb_rows = trace.run(
-                                f"{field}_fallback",
-                                _fetch_backing,
-                                source="fact",
-                            )
-                            raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
-                                [(r.get("sig"), r.get("cnt")) for r in fb_rows], field_key=field
-                            )  # type: ignore[assignment]
-                        except ClickHouseError:
-                            pass
-            else:
-                raw_entries, raw_total = [], 0
-            shaped_rows, card_total = _shape_card_aggregate(field, raw_entries, raw_total, limit=10)
-            if field == "asn":
-                _enrich_asn_card_entries(shaped_rows, service.service_id)
-            data[field] = FieldAggregate(
-                top=[FieldTopEntry(**row) for row in shaped_rows],
-                total=card_total,
-            )
-        map_response = responses.get("country")
-        map_top_values = map_response.top_values if map_response is not None else ()
-        map_data = (
-            [MapPoint(country=value, count=count) for value, count in map_top_values if value != ""]
-            if want_map and map_response is not None
-            else []
-        )
-        if not want_time_series:
-            time_series = []
-        elif req.chart_metric and req.chart_metric != "requests":
-            start_ts = _range_value(start_time)
-            end_ts = _range_value(end_time)
-            clauses = list(visible_fact_clauses("request"))
-            params: dict[str, Any] = {"service_id": service.service_id}
-            if start_ts is not None and end_ts is not None:
-                clauses.append("event_timestamp >= {start:DateTime64(3)}")
-                clauses.append("event_timestamp < {end_upper:DateTime64(3)}")
-                params.update({"start": start_ts, "end_upper": end_ts})
-            time_series = trace.run(
-                "time_series",
-                lambda: _facts_time_series(
-                    service, start_time, end_time, norm_interval, req.chart_metric, " AND ".join(clauses), params
-                ),
-                source="fact",
-            )
-        else:
-            time_series = (
-                raw_projection_ts
-                if raw_projection_ts is not None
-                else trace.run(
-                    "time_series",
-                    lambda: _time_series(service, start_time, end_time, norm_interval),
-                    source="projection",
-                )
-            )
-        resp = AggregatesResponse.with_telemetry(
-            data=data,
-            time_series=time_series,
-            map_data=map_data,
-            where_clause="high-scale ClickHouse",
-            section_timings=trace.timings(),
-            interval=norm_interval,
-            metric=req.chart_metric,
-            total_rows=total_request_count,
-            total_rows_total=total_request_count,
-            earliest_log_at=_watermark_extent(request_watermark.coverage_start),
-            latest_log_at=_watermark_extent(request_watermark.coverage_end),
-        )
-        return _cache_agg_resp(cache_key, resp)
-
-    if is_real_ch and cache_key is not None:
-        resp_out, is_leader = coalesce(f"hs_dashboard_agg:{cache_key}", _compute_agg)
-        if not is_leader:
-            return resp_out.model_copy(update={"is_cached": True})
-        return resp_out
-    return _compute_agg()
+def dashboard_aggregates(
+    service: HighScaleService, req: AggregatesRequest, start_time: str | None, end_time: str | None
+):
+    return _dashboard_aggregates(service, req, start_time, end_time)
 
 
 aggregates = dashboard_aggregates
@@ -1650,12 +1734,23 @@ def bundle(
     res_aggregates: AggregatesResponse | None
     res_top_bots: Any
     if want_aggregates and want_bots and not hasattr(service.client, "responses") and not (is_real_ch and req.filters):
+        ua_rows_fut: concurrent.futures.Future[list[tuple[str, int]] | None] | None = (
+            concurrent.futures.Future() if is_real_ch and not req.filters else None
+        )
         get_queries()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            agg_fut = pool.submit(contextvars.copy_context().run, aggregates, service, req, start_time, end_time)
-            bots_fut = pool.submit(
-                contextvars.copy_context().run, hs_security.top_bots, service, req, start_time, end_time
+            agg_call = (
+                partial(_dashboard_aggregates, service, req, start_time, end_time, ua_rows_sink=ua_rows_fut)
+                if ua_rows_fut is not None
+                else partial(aggregates, service, req, start_time, end_time)
             )
+            bots_call = (
+                partial(hs_security.top_bots, service, req, start_time, end_time, _prefetched_ua_rows=ua_rows_fut)
+                if ua_rows_fut is not None
+                else partial(hs_security.top_bots, service, req, start_time, end_time)
+            )
+            agg_fut = pool.submit(contextvars.copy_context().run, agg_call)
+            bots_fut = pool.submit(contextvars.copy_context().run, bots_call)
             res_aggregates = agg_fut.result()
             res_top_bots = bots_fut.result()
     else:

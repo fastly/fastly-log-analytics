@@ -72,7 +72,15 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import parse_iso_utc
 
 from .batches import DetectionBatch, plan_execution
-from .rollup import ROLLUP_DETECTIONS, baseline_hours_span, coverage_sql, covered_span, hour_totals, rollup_base_sql
+from .rollup import (
+    ROLLUP_DETECTIONS,
+    ROLLUP_SHAPES,
+    baseline_hours_span,
+    coverage_sql_for_spans,
+    covered_span,
+    hour_totals,
+    rollup_base_sql,
+)
 from .sql_queries import (
     COMPRESSION_SCAN_MAX_ROWS,
     Detection,
@@ -103,12 +111,14 @@ _INSIGHTS_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seco
 # Finished hours of request rows, each with its request total: a different total means logs arrived late for it.
 _INSIGHTS_HOUR_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=24 * 3600)
 _INSIGHTS_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=900)
+_INSIGHTS_HOUR_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=900)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_CACHE", _INSIGHTS_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_TELEMETRY_CACHE", _INSIGHTS_TELEMETRY_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_PARTIAL_CACHE", _INSIGHTS_PARTIAL_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_HISTORY_CACHE", _INSIGHTS_HISTORY_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_HOUR_HISTORY_CACHE", _INSIGHTS_HOUR_HISTORY_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_COVERAGE_CACHE", _INSIGHTS_COVERAGE_CACHE)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_HOUR_COVERAGE_CACHE", _INSIGHTS_HOUR_COVERAGE_CACHE)
 
 
 def _clear_service(service_id: str, *caches: BoundedTTLCache) -> int:
@@ -118,7 +128,7 @@ def _clear_service(service_id: str, *caches: BoundedTTLCache) -> int:
 
 
 def _invalidate_history(service_id: str) -> int:
-    return _clear_service(service_id, _INSIGHTS_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE)
+    return _clear_service(service_id, _INSIGHTS_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE, _INSIGHTS_HOUR_COVERAGE_CACHE)
 
 
 def _invalidate_finished_hours(service_id: str) -> int:
@@ -306,10 +316,9 @@ def _evaluate(
     }
     in_range = "event_timestamp >= {baseline_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)}"
     sample_prob = (
-        "if(isFinite(toFloat64OrNull(custom_fields['sample_prob'])) "
-        "AND toFloat64OrNull(custom_fields['sample_prob']) > 0 "
-        "AND toFloat64OrNull(custom_fields['sample_prob']) <= 1, "
-        "toFloat64OrNull(custom_fields['sample_prob']), 1.0)"
+        "if(custom_fields['sample_prob'] = '', 1.0, "
+        "if(isFinite(toFloat64OrNull(custom_fields['sample_prob']) AS _raw_sp) "
+        "AND _raw_sp > 0 AND _raw_sp <= 1, _raw_sp, 1.0))"
     )
     # The rollup has no per-request columns, so a filtered evaluation always reads raw facts.
     use_rollup = not filter_clause
@@ -392,37 +401,46 @@ def _evaluate(
             "h_invalid_status, h_win_invalid_status, h_captured, h_win_captured, h_mask, h_win_mask FROM ("
             "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
             "min(event_timestamp) AS h_earliest, "
-            f"sum(1.0 / ({sample_prob})) AS h_total, "
-            f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS h_win_total, "
-            f"min({sample_prob}) AS h_min_prob, "
+            "sum(if(_sp = 1.0, 1.0, 1.0 / _sp)) AS h_total, "
+            "sumIf(if(_sp = 1.0, 1.0, 1.0 / _sp), _in_w) AS h_win_total, "
+            "min(_sp) AS h_min_prob, "
             "groupBitAnd(capture_v1) AS h_captured, "
-            "groupBitAndIf(capture_v1, event_timestamp >= {window_start:DateTime64(3)}) AS h_win_captured, "
-            f"groupBitAnd({insight_mask}) AS h_mask, "
-            f"groupBitAndIf({insight_mask}, event_timestamp >= {{window_start:DateTime64(3)}}) AS h_win_mask, "
-            "countIf(isNull(toInt32OrNull(custom_fields['status'])) "
-            "OR toInt32OrNull(custom_fields['status']) <= 0) AS h_invalid_status, "
-            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
-            "OR toInt32OrNull(custom_fields['status']) <= 0) "
-            "AND event_timestamp >= {window_start:DateTime64(3)}) AS h_win_invalid_status, "
+            "groupBitAndIf(capture_v1, _in_w) AS h_win_captured, "
+            "groupBitAnd(_imask) AS h_mask, "
+            "groupBitAndIf(_imask, _in_w) AS h_win_mask, "
+            "countIf(_bad_st) AS h_invalid_status, "
+            "countIf(_bad_st AND _in_w) AS h_win_invalid_status, "
             "count() AS h_rows, sum(cityHash64(batch_id)) AS h_checksum "
-            f"FROM request_facts PREWHERE {scope} AND {in_range_expr} GROUP BY hour_bucket))"
+            "FROM ("
+            "SELECT event_timestamp, batch_id, capture_v1, "
+            "event_timestamp >= {window_start:DateTime64(3)} AS _in_w, "
+            f"{sample_prob} AS _sp, "
+            f"{insight_mask} AS _imask, "
+            "(isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) AS _bad_st "
+            f"FROM request_facts PREWHERE {scope} AND {in_range_expr}"
+            ") GROUP BY hour_bucket))"
         )
     else:
         history_sql = (
             f"/* insight:history */ SELECT {prior}minOrNull(event_timestamp) AS earliest, "
-            f"sumIf(1.0 / ({sample_prob}), event_timestamp >= {{window_start:DateTime64(3)}}) AS window_total, "
-            f"min({sample_prob}) AS min_sample_prob, "
+            "sumIf(if(_sp = 1.0, 1.0, 1.0 / _sp), _in_w) AS window_total, "
+            "min(_sp) AS min_sample_prob, "
             "groupBitAnd(capture_v1) AS captured, "
-            "groupBitAndIf(capture_v1, event_timestamp >= {window_start:DateTime64(3)}) AS window_captured, "
-            f"groupBitAnd({insight_mask}) AS insight_mask, "
-            f"groupBitAndIf({insight_mask}, event_timestamp >= {{window_start:DateTime64(3)}}) AS window_mask, "
-            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
-            "OR toInt32OrNull(custom_fields['status']) <= 0) "
-            "AND event_timestamp >= {window_start:DateTime64(3)}) AS window_invalid_status, "
-            "countIf((isNull(toInt32OrNull(custom_fields['status'])) "
-            "OR toInt32OrNull(custom_fields['status']) <= 0) "
-            "AND event_timestamp < {window_start:DateTime64(3)}) AS baseline_invalid_status "
+            "groupBitAndIf(capture_v1, _in_w) AS window_captured, "
+            "groupBitAnd(_imask) AS insight_mask, "
+            "groupBitAndIf(_imask, _in_w) AS window_mask, "
+            "countIf(_bad_st AND _in_w) AS window_invalid_status, "
+            "countIf(_bad_st AND NOT _in_w) AS baseline_invalid_status "
+            "FROM ("
+            "SELECT event_timestamp, capture_v1, "
+            "event_timestamp >= {window_start:DateTime64(3)} AS _in_w, "
+            f"{sample_prob} AS _sp, "
+            f"{insight_mask} AS _imask, "
+            "(isNull(toInt32OrNull(custom_fields['status'])) "
+            "OR toInt32OrNull(custom_fields['status']) <= 0) AS _bad_st "
             f"FROM request_facts PREWHERE {scope} AND {in_range}"
+            ")"
         )
     history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf)
     hist_settings: Mapping[str, str] | None = (
@@ -568,18 +586,56 @@ def _evaluate(
         else None
     )
 
-    def read_coverage(cache_key: tuple[Any, ...]) -> list[dict[str, Any]]:
+    def _contiguous_hour_spans(hours_list: list[int]) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        for h in sorted(hours_list):
+            if spans and h == spans[-1][1]:
+                spans[-1] = (spans[-1][0], h + 3600)
+            else:
+                spans.append((h, h + 3600))
+        return spans
+
+    def read_coverage(
+        cache_key: tuple[Any, ...],
+        *,
+        cov_sql: str,
+        cov_params: dict[str, Any],
+        cached_rows: list[dict[str, Any]],
+        uncached_hours: list[int],
+        hour_rows_map: dict[int, int],
+        hour_cs_map: dict[int, str],
+    ) -> list[dict[str, Any]]:
         try:
             rows = (
-                service.client.execute(coverage_sql(), coverage_params, settings=cov_settings)
+                service.client.execute(cov_sql, cov_params, settings=cov_settings)
                 if cov_settings is not None
-                else _exec(coverage_sql(), coverage_params)
+                else _exec(cov_sql, cov_params)
             )
         except Exception as exc:
             logger.warning("insights rollup coverage unavailable for %s: %s", service.service_id, exc)
             return []
-        _INSIGHTS_COVERAGE_CACHE[cache_key] = rows
-        return rows
+        by_hour: dict[int, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_hour.setdefault(int(str(row["hour"])), []).append(row)
+        expected_shapes = set(ROLLUP_SHAPES)
+        for h in uncached_hours:
+            h_rows = by_hour.get(h, [])
+            raw_count = hour_rows_map.get(h, 0)
+            raw_cs = hour_cs_map.get(h, "0")
+            if raw_count == 0 and not h_rows:
+                _INSIGHTS_HOUR_COVERAGE_CACHE[(service.service_id, client_tok, del_gen, h, raw_count, raw_cs)] = []
+                continue
+            matched_shapes: set[str] = set()
+            for r in h_rows:
+                cnt = int(str(r["covered_rows"] if "covered_rows" in r else r["row_count"]))
+                cs = int(str(r["batch_checksum"]))
+                if cnt == raw_count and cs == int(raw_cs):
+                    matched_shapes.add(str(r["shape"]))
+            if matched_shapes == expected_shapes:
+                _INSIGHTS_HOUR_COVERAGE_CACHE[(service.service_id, client_tok, del_gen, h, raw_count, raw_cs)] = h_rows
+        combined = [*cached_rows, *rows]
+        _INSIGHTS_COVERAGE_CACHE[cache_key] = combined
+        return combined
 
     # Pending cards need only history; the coverage read finishes behind them.
     history_cache_key = (
@@ -627,17 +683,15 @@ def _evaluate(
         if use_rollup and coverage_start < coverage_end and history_hours >= baseline_hours and history[0].get("hours"):
             cov_start_ts = int(coverage_start.timestamp())
             cov_end_ts = int(coverage_end.timestamp())
-            cov_pairs = tuple(
-                sorted(
-                    (int(h), str(cs))
-                    for h, cs in zip(
-                        history[0].get("hours") or [],
-                        history[0].get("hour_checksums") or [],
-                        strict=False,
-                    )
-                    if cov_start_ts <= int(h) < cov_end_ts
-                )
-            )
+            hour_rows_map = {
+                int(h): int(rc)
+                for h, rc in zip(history[0].get("hours") or [], history[0].get("hour_rows") or [], strict=False)
+            }
+            hour_cs_map = {
+                int(h): str(cs)
+                for h, cs in zip(history[0].get("hours") or [], history[0].get("hour_checksums") or [], strict=False)
+            }
+            cov_pairs = tuple(sorted((h, hour_cs_map[h]) for h in hour_cs_map if cov_start_ts <= h < cov_end_ts))
             coverage_cache_key = (
                 service.service_id,
                 client_tok,
@@ -648,12 +702,52 @@ def _evaluate(
             )
             cached_coverage = None if bypass_history_cache else _INSIGHTS_COVERAGE_CACHE.get(coverage_cache_key)
             if cached_coverage is None:
-                fut_coverage = trace.submit(
-                    meta_pool,
-                    "rollup_coverage",
-                    lambda: read_coverage(coverage_cache_key),
-                    source="projection",
-                )
+                cached_cov_rows: list[dict[str, Any]] = []
+                uncached_cov_hours: list[int] = []
+                for h in range(cov_start_ts, cov_end_ts, 3600):
+                    h_entry = (
+                        None
+                        if bypass_history_cache
+                        else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
+                            (
+                                service.service_id,
+                                client_tok,
+                                del_gen,
+                                h,
+                                hour_rows_map.get(h, 0),
+                                hour_cs_map.get(h, "0"),
+                            )
+                        )
+                    )
+                    if h_entry is not None:
+                        cached_cov_rows.extend(h_entry)
+                    else:
+                        uncached_cov_hours.append(h)
+                if not uncached_cov_hours:
+                    cached_coverage = cached_cov_rows
+                    _INSIGHTS_COVERAGE_CACHE[coverage_cache_key] = cached_coverage
+                else:
+                    uncached_spans = _contiguous_hour_spans(uncached_cov_hours)
+                    cov_sql_text = coverage_sql_for_spans(uncached_spans)
+                    cov_query_params = {
+                        **coverage_params,
+                        "coverage_start": datetime.fromtimestamp(uncached_spans[0][0], UTC),
+                        "coverage_end": datetime.fromtimestamp(uncached_spans[-1][1], UTC),
+                    }
+                    fut_coverage = trace.submit(
+                        meta_pool,
+                        "rollup_coverage",
+                        lambda: read_coverage(
+                            coverage_cache_key,
+                            cov_sql=cov_sql_text,
+                            cov_params=cov_query_params,
+                            cached_rows=cached_cov_rows,
+                            uncached_hours=uncached_cov_hours,
+                            hour_rows_map=hour_rows_map,
+                            hour_cs_map=hour_cs_map,
+                        ),
+                        source="projection",
+                    )
     finally:
         meta_pool.shutdown(wait=False)
     proof = history[0] if history else {}
@@ -925,7 +1019,7 @@ def _evaluate(
                 detection = replace(
                     detection,
                     row_filter=(
-                        "url LIKE '/%/%/%' AND url NOT LIKE '%.%' "
+                        "startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 "
                         "AND ((referer = '' AND bitAnd(capture_v1, 32768) != 0) OR referer = '-')"
                     ),
                 )

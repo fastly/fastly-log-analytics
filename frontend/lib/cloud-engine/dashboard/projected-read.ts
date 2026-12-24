@@ -1,5 +1,8 @@
 import { GENERATED_COLUMN_ALIAS_GROUPS, GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
+import { abortError } from "../abort";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
+import { fnv1a32 } from "../parquet-key";
+import { joinSharedWork, type SharedWork } from "../shared-work";
 import { FIELD_DUCKDB_TYPES } from "./duckdb";
 import type { FileSource } from "./engine";
 import { assertStrongFileRevision } from "./file-errors";
@@ -17,7 +20,237 @@ import type { CustomField } from "./summaries";
 const QUERY_COLUMNS = ["timestamp", "status", "cache", "resp_bytes", "edge"];
 // Projected ranges are mostly a few KiB, so their round trips, not bandwidth, bound a cold load.
 const RANGE_CONCURRENCY = 16;
+const MAX_MEMORY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_MEMORY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
+const MAX_RESIDUAL_LEDGER_ENTRIES = 256;
+const MAX_RESIDUAL_LEDGER_KEYS = 16;
+const RESIDUAL_PROMOTE_BYTE_RATIO = 0.60;
+const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
 export const WIDE_PROJECTION_MIN_COLUMNS = 16;
+
+type CachedRange = {
+  id: string;
+  fileId: string;
+  start: number;
+  end: number;
+  bytes: ArrayBuffer;
+};
+
+type InFlightRange = SharedWork<ArrayBuffer> & {
+  fileId: string;
+  start: number;
+  end: number;
+};
+
+type ResidualLedger = {
+  keys: string[];
+  bytes: number;
+};
+
+const rangeLru = new Map<string, CachedRange>();
+let rangeLruBytes = 0;
+const rangesByFile = new Map<string, Set<CachedRange>>();
+const inflightRangesByFile = new Map<string, Set<InFlightRange>>();
+const residualLedgers = new Map<string, ResidualLedger>();
+
+/** Clears the in-memory projected range cache, in-flight coalescing map, and residual ledger. */
+export function resetProjectedReadCache(): void {
+  for (const flights of inflightRangesByFile.values()) {
+    for (const flight of flights) {
+      flight.controller.abort(abortError());
+    }
+  }
+  inflightRangesByFile.clear();
+  rangeLru.clear();
+  rangesByFile.clear();
+  rangeLruBytes = 0;
+  residualLedgers.clear();
+}
+
+function touchCachedRange(entry: CachedRange): void {
+  rangeLru.delete(entry.id);
+  rangeLru.set(entry.id, entry);
+}
+
+function deleteCachedRange(entry: CachedRange): void {
+  if (!rangeLru.delete(entry.id)) return;
+  rangeLruBytes -= entry.bytes.byteLength;
+  const set = rangesByFile.get(entry.fileId);
+  if (set) {
+    set.delete(entry);
+    if (set.size === 0) rangesByFile.delete(entry.fileId);
+  }
+}
+
+function evictFileRanges(fileId: string): void {
+  const set = rangesByFile.get(fileId);
+  if (!set) return;
+  for (const entry of [...set]) deleteCachedRange(entry);
+}
+
+function rememberRange(fileId: string, start: number, end: number, bytes: ArrayBuffer): void {
+  const length = bytes.byteLength;
+  if (length <= 0 || length !== end - start || length > MAX_MEMORY_RANGE_ENTRY_BYTES) return;
+  const id = `${fileId}\0${start}\0${end}`;
+  const existing = rangeLru.get(id);
+  if (existing) {
+    touchCachedRange(existing);
+    return;
+  }
+  const set = rangesByFile.get(fileId);
+  if (set) {
+    for (const candidate of [...set]) {
+      if (candidate.start >= start && candidate.end <= end) {
+        deleteCachedRange(candidate);
+      } else if (candidate.start <= start && candidate.end >= end) {
+        touchCachedRange(candidate);
+        return;
+      }
+    }
+  }
+  while (rangeLru.size > 0 && rangeLruBytes + length > MAX_MEMORY_RANGE_CACHE_BYTES) {
+    const oldest = rangeLru.values().next().value;
+    if (!oldest) break;
+    deleteCachedRange(oldest);
+  }
+  if (rangeLruBytes + length > MAX_MEMORY_RANGE_CACHE_BYTES) return;
+  const entry: CachedRange = { id, fileId, start, end, bytes: bytes.slice(0) };
+  rangeLru.set(id, entry);
+  rangeLruBytes += length;
+  let fileSet = rangesByFile.get(fileId);
+  if (!fileSet) {
+    fileSet = new Set();
+    rangesByFile.set(fileId, fileSet);
+  }
+  fileSet.add(entry);
+}
+
+function planCachedRange(fileId: string, start: number, end: number): {
+  parts: { start: number; end: number; entry?: CachedRange }[];
+  savedBytes: number;
+} {
+  const entries = rangesByFile.get(fileId);
+  if (!entries || entries.size === 0) return { parts: [{ start, end }], savedBytes: 0 };
+  const overlapping = [...entries].filter((entry) => entry.start < end && entry.end > start);
+  if (overlapping.length === 0) return { parts: [{ start, end }], savedBytes: 0 };
+  const parts: { start: number; end: number; entry?: CachedRange }[] = [];
+  let cursor = start;
+  let savedBytes = 0;
+  while (cursor < end) {
+    let best: CachedRange | undefined;
+    for (const entry of overlapping) {
+      if (entry.start <= cursor && entry.end > cursor && (!best || entry.end > best.end)) {
+        best = entry;
+      }
+    }
+    if (best) {
+      const partEnd = Math.min(best.end, end);
+      parts.push({ start: cursor, end: partEnd, entry: best });
+      savedBytes += partEnd - cursor;
+      cursor = partEnd;
+      continue;
+    }
+    let nextStart = end;
+    for (const entry of overlapping) {
+      if (entry.start > cursor && entry.start < nextStart) nextStart = entry.start;
+    }
+    parts.push({ start: cursor, end: nextStart });
+    cursor = nextStart;
+  }
+  return { parts, savedBytes };
+}
+
+function uncoveredRangeBytes(
+  fileId: string,
+  projection: ParquetProjection,
+): number {
+  const tailStart = projection.footer.tail?.start ?? Infinity;
+  let uncovered = 0;
+  for (const r of projection.ranges) {
+    const end = Math.min(r.end, tailStart);
+    if (end <= r.start) continue;
+    const length = end - r.start;
+    const { savedBytes } = planCachedRange(fileId, r.start, end);
+    const usableSaved = savedBytes === length || savedBytes >= MIN_CACHED_RANGE_SAVINGS_BYTES ? savedBytes : 0;
+    uncovered += length - usableSaved;
+  }
+  return uncovered;
+}
+
+function residualLedgerKey(
+  cacheScope: string | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+): string {
+  const scope = (cacheScope ?? "").replace(/:$/, "");
+  return JSON.stringify([
+    "residual-read-v1",
+    scope,
+    file.key,
+    file.etag ?? "",
+    file.size,
+    file.schema_version ?? "",
+    ...(file.etag ? ["strong-etag-v1"] : []),
+  ]);
+}
+
+function projectionSignature(key: string): string {
+  return fnv1a32(key).toString(16).padStart(8, "0");
+}
+
+function parseResidualLedger(meta: string | undefined): ResidualLedger | null {
+  if (!meta) return null;
+  try {
+    const parsed: unknown = JSON.parse(meta);
+    if (!parsed || typeof parsed !== "object") return null;
+    const { keys, bytes } = parsed as { keys?: unknown; bytes?: unknown };
+    if (!Array.isArray(keys) || !keys.every((k) => typeof k === "string")) return null;
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return null;
+    return { keys: keys.slice(0, MAX_RESIDUAL_LEDGER_KEYS), bytes };
+  } catch {
+    return null;
+  }
+}
+
+function getMemoryLedger(key: string): ResidualLedger | null {
+  const hit = residualLedgers.get(key);
+  if (!hit) return null;
+  residualLedgers.delete(key);
+  residualLedgers.set(key, hit);
+  return hit;
+}
+
+function setMemoryLedger(key: string, ledger: ResidualLedger): void {
+  residualLedgers.delete(key);
+  while (residualLedgers.size >= MAX_RESIDUAL_LEDGER_ENTRIES) {
+    const oldest = residualLedgers.keys().next().value;
+    if (oldest === undefined) break;
+    residualLedgers.delete(oldest);
+  }
+  residualLedgers.set(key, ledger);
+}
+
+function mergeResidualLedgers(a: ResidualLedger | null, b: ResidualLedger | null): ResidualLedger {
+  const keys: string[] = [];
+  for (const src of [a, b]) {
+    if (!src) continue;
+    for (const k of src.keys) {
+      if (keys.length >= MAX_RESIDUAL_LEDGER_KEYS) break;
+      if (!keys.includes(k)) keys.push(k);
+    }
+  }
+  return { keys, bytes: Math.max(a?.bytes ?? 0, b?.bytes ?? 0) };
+}
+
+function shouldPromoteFromLedger(
+  ledger: ResidualLedger,
+  projSig: string,
+  uncoveredBytes: number,
+  fileSize: number,
+): boolean {
+  if (uncoveredBytes <= 0) return false;
+  if (!ledger.keys.some((k) => k !== projSig)) return false;
+  return ledger.bytes + uncoveredBytes >= Math.ceil(fileSize * RESIDUAL_PROMOTE_BYTE_RATIO);
+}
 const VERY_WIDE_PROJECTION_MIN_COLUMNS = 25;
 const WIDE_PROJECTION_MIN_OVERLAP = 0.5;
 const WIDE_PROJECTION_MAX_BYTES = 32 * 1024 * 1024;
@@ -190,19 +423,129 @@ export function projectedReader(
   const columnsKey = [...wanted].sort();
   let slots = RANGE_CONCURRENCY;
   const waiting: (() => void)[] = [];
-  const fetchRange = async (file: ManifestFile, start: number, end: number) => {
-    if (slots === 0) await new Promise<void>((resolve) => waiting.push(resolve));
-    else slots--;
+  const runInSlot = async <T>(flightSignal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> => {
+    flightSignal?.throwIfAborted();
+    if (slots === 0) {
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          flightSignal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = waiting.indexOf(wake);
+          if (idx !== -1) waiting.splice(idx, 1);
+          reject(flightSignal?.reason ?? abortError());
+        };
+        flightSignal?.addEventListener("abort", onAbort, { once: true });
+        waiting.push(wake);
+      });
+    } else {
+      slots--;
+    }
     try {
       return await fetchLanes.run("raw", () => {
-        signal?.throwIfAborted();
-        return fetchFrom(file, start, end, signal, "low");
-      }, signal);
+        flightSignal?.throwIfAborted();
+        return work();
+      }, flightSignal);
     } finally {
       const next = waiting.shift();
       if (next) next();
       else slots++;
     }
+  };
+  const fetchRange = (file: ManifestFile, start: number, end: number) =>
+    runInSlot(signal, () => fetchFrom(file, start, end, signal, "low"));
+  const fetchSingleRange = async (
+    file: ManifestFile,
+    fileId: string,
+    start: number,
+    end: number,
+    storeInCache: boolean,
+  ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
+    signal?.throwIfAborted();
+    let flights = inflightRangesByFile.get(fileId);
+    if (flights) {
+      for (const active of flights) {
+        if (active.start <= start && end <= active.end && !active.settled && !active.controller.signal.aborted) {
+          const buf = await joinSharedWork(active, signal, { abortedSignal: "leave" });
+          return { bytes: buf.slice(start - active.start, end - active.start), networkBytes: 0 };
+        }
+      }
+    }
+    const controller = new AbortController();
+    const created: InFlightRange = {
+      fileId,
+      start,
+      end,
+      controller,
+      waiters: 0,
+      settled: false,
+      promise: undefined as unknown as Promise<ArrayBuffer>,
+    };
+    created.promise = runInSlot(controller.signal, () => fetchFrom(file, start, end, controller.signal, "low"))
+      .then((buf) => {
+        if (storeInCache && !controller.signal.aborted) {
+          rememberRange(fileId, start, end, buf);
+        }
+        return buf;
+      })
+      .finally(() => {
+        created.settled = true;
+        const set = inflightRangesByFile.get(fileId);
+        if (set) {
+          set.delete(created);
+          if (set.size === 0) inflightRangesByFile.delete(fileId);
+        }
+      });
+    created.promise.catch(() => {});
+    if (!flights) {
+      flights = new Set();
+      inflightRangesByFile.set(fileId, flights);
+    }
+    flights.add(created);
+    const buf = await joinSharedWork(created, signal, { abortedSignal: "leave" });
+    return { bytes: buf.slice(0), networkBytes: buf.byteLength };
+  };
+  const fetchCachedRange = async (
+    file: ManifestFile,
+    fileId: string,
+    start: number,
+    end: number,
+  ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
+    const length = end - start;
+    const { parts, savedBytes } = planCachedRange(fileId, start, end);
+    if (parts.length === 1 && parts[0].entry) {
+      touchCachedRange(parts[0].entry);
+      return {
+        bytes: parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start),
+        networkBytes: 0,
+      };
+    }
+    if (savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
+      return fetchSingleRange(file, fileId, start, end, true);
+    }
+    const stitchCacheable = length <= MAX_MEMORY_RANGE_ENTRY_BYTES && parts.every(
+      (part) => !part.entry || (part.entry.start >= start && part.entry.end <= end),
+    );
+    const snapshots = parts.map((part) => {
+      if (!part.entry) return null;
+      touchCachedRange(part.entry);
+      return part.entry.bytes.slice(part.start - part.entry.start, part.end - part.entry.start);
+    });
+    let networkBytes = 0;
+    const resolved = await Promise.all(parts.map(async (part, index) => {
+      const snap = snapshots[index];
+      if (snap) return snap;
+      const fetched = await fetchSingleRange(file, fileId, part.start, part.end, !stitchCacheable);
+      networkBytes += fetched.networkBytes;
+      return fetched.bytes;
+    }));
+    const out = new Uint8Array(length);
+    for (let i = 0; i < parts.length; i++) {
+      out.set(new Uint8Array(resolved[i]), parts[i].start - start);
+    }
+    if (stitchCacheable) rememberRange(fileId, start, end, out.buffer);
+    return { bytes: out.buffer, networkBytes };
   };
   return async (file) => {
     file = { ...file };
@@ -258,6 +601,7 @@ export function projectedReader(
           if (whole.bytes.byteLength !== file.size) {
             throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
           }
+          if (file.etag) evictFileRanges(footerKey);
           const footer = await readWholeParquetFooter(whole.bytes);
           const projection = plan(footer);
           const bytes = assembleProjectedParquet(projection,
@@ -308,47 +652,101 @@ export function projectedReader(
       };
     }
     const plannedRangeBytes = projection.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-    if (fetchFile && projection.ranges.length > 1 && shouldFallbackToWhole(projection, file.size, plannedRangeBytes)) {
-      return {
-        bytes: file.size,
-        read: async () => {
+    const readWholeFallback = async () => {
+      signal?.throwIfAborted();
+      const lane = rawLaneForBytes(file.size);
+      const whole = await fetchLanes.run(
+        lane,
+        () => {
           signal?.throwIfAborted();
-          const lane = rawLaneForBytes(file.size);
-          const whole = await fetchLanes.run(
-            lane,
-            () => {
-              signal?.throwIfAborted();
-              return fetchFile(file.key, signal, {
-                identity: wholeFileIdentity(source.cacheScope, file),
-                expectedEtag: file.etag,
-                ...(lane === "large" ? { priority: "low" as const } : {}),
-              });
-            },
-            signal,
-          );
-          if (whole.bytes.byteLength !== file.size) {
-            throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
-          }
-          const bytes = assembleProjectedParquet(
-            projection,
-            await fetchProjectedRanges(projection, async (start, end) => whole.bytes.slice(start, end)),
-          );
-          void source.writeDerivedFile?.(file.key, key, bytes, JSON.stringify(projection.presentColumns));
-          return {
-            bytes,
-            cached: whole.cached,
-            downloaded: downloaded + (whole.cached ? 0 : whole.bytes.byteLength),
-            schema: schemaOf(projection),
-          };
+          return fetchFile!(file.key, signal, {
+            identity: wholeId,
+            expectedEtag: file.etag,
+            ...(lane === "large" ? { priority: "low" as const } : {}),
+          });
         },
+        signal,
+      );
+      if (whole.bytes.byteLength !== file.size) {
+        throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
+      }
+      if (file.etag) evictFileRanges(footerKey);
+      const bytes = assembleProjectedParquet(
+        projection,
+        await fetchProjectedRanges(projection, async (start, end) => whole.bytes.slice(start, end)),
+      );
+      void source.writeDerivedFile?.(file.key, key, bytes, JSON.stringify(projection.presentColumns));
+      return {
+        bytes,
+        cached: whole.cached,
+        downloaded: downloaded + (whole.cached ? 0 : whole.bytes.byteLength),
+        schema: schemaOf(projection),
       };
+    };
+    const trackResidual = Boolean(
+      fetchFile
+      && file.etag
+      && wholeReadLimits.closedHourUpToBytes > 0
+      && file.size > wholeReadLimits.anyUpToBytes
+      && file.size <= WIDE_PROJECTION_MAX_BYTES
+      && projection.ranges.length > 0,
+    );
+    const ledgerKey = trackResidual ? residualLedgerKey(source.cacheScope, file) : "";
+    const projSig = trackResidual ? projectionSignature(key) : "";
+    const loadLedger = async (): Promise<ResidualLedger> => {
+      const mem = getMemoryLedger(ledgerKey);
+      const storedLedger = await source.readDerivedFile?.(file.key, ledgerKey);
+      const persisted = parseResidualLedger(storedLedger?.meta);
+      const merged = mergeResidualLedgers(mem, persisted);
+      if (merged.keys.length > 0 || merged.bytes > 0) setMemoryLedger(ledgerKey, merged);
+      return merged;
+    };
+    if (fetchFile && projection.ranges.length > 1 && shouldFallbackToWhole(projection, file.size, plannedRangeBytes)) {
+      return { bytes: file.size, read: readWholeFallback };
+    }
+    if (trackResidual) {
+      const ledger = await loadLedger();
+      const uncovered = uncoveredRangeBytes(footerKey, projection);
+      if (shouldPromoteFromLedger(ledger, projSig, uncovered, file.size)) {
+        return { bytes: file.size, read: readWholeFallback };
+      }
     }
     return {
       bytes: projection.projectedBytes,
       read: async () => {
-        const bytes = assembleProjectedParquet(projection, await fetchProjectedRanges(projection, counted));
+        if (trackResidual) {
+          const latestLedger = getMemoryLedger(ledgerKey);
+          const uncovered = uncoveredRangeBytes(footerKey, projection);
+          if (latestLedger && shouldPromoteFromLedger(latestLedger, projSig, uncovered, file.size)) {
+            return readWholeFallback();
+          }
+        }
+        let dataDownloaded = 0;
+        const readRange = file.etag
+          ? async (start: number, end: number) => {
+              const result = await fetchCachedRange(file, footerKey, start, end);
+              dataDownloaded += result.networkBytes;
+              downloaded += result.networkBytes;
+              return result.bytes;
+            }
+          : counted;
+        const bytes = assembleProjectedParquet(projection, await fetchProjectedRanges(projection, readRange));
         void source.writeDerivedFile?.(file.key, key, bytes, JSON.stringify(projection.presentColumns));
-        return { bytes, cached: false, downloaded, schema: schemaOf(projection) };
+        if (trackResidual && dataDownloaded > 0) {
+          const latest = getMemoryLedger(ledgerKey) ?? { keys: [], bytes: 0 };
+          const alreadySeen = latest.keys.includes(projSig);
+          const updated: ResidualLedger = {
+            keys: alreadySeen || latest.keys.length >= MAX_RESIDUAL_LEDGER_KEYS
+              ? latest.keys
+              : [...latest.keys, projSig],
+            bytes: alreadySeen && latest.keys.length < MAX_RESIDUAL_LEDGER_KEYS
+              ? latest.bytes
+              : Math.min(file.size, latest.bytes + dataDownloaded),
+          };
+          setMemoryLedger(ledgerKey, updated);
+          void source.writeDerivedFile?.(file.key, ledgerKey, new ArrayBuffer(0), JSON.stringify(updated));
+        }
+        return { bytes, cached: downloaded === 0, downloaded, schema: schemaOf(projection) };
       },
     };
   };

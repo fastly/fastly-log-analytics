@@ -203,10 +203,20 @@ describe("value rollup vs raw DuckDB over the same rows", () => {
     for (const section of ["caching", "performance", "security", "bots", "io"] as const) {
       expect(valueSummaryFromRollup(with_({ present: old }), body({ sections: [section] })), section).toBeNull();
     }
-    for (const alias of ["fastly_is_shield", "is_bot", "ngwaf_bot_name", "ofmt", "content_type"]) {
+    for (const alias of ["is_bot", "ngwaf_bot_name"]) {
       const aliased = new Map([...rollup.fields, [alias, new Map([["x", 1]])]]);
       expect(valueSummaryFromRollup(with_({ fields: aliased }), body({ sections: ["bots"] })), alias).toBeNull();
     }
+    for (const alias of ["fastly_is_shield", "ofmt", "content_type"]) {
+      const aliased = new Map([...rollup.fields, [alias, new Map([["x", 1]])]]);
+      expect(valueSummaryFromRollup(with_({ fields: aliased }), body({ sections: ["io"] })), alias).toBeNull();
+    }
+    expect(
+      valueSummaryFromRollup(
+        with_({ fields: new Map([...rollup.fields, ["fastly_is_shield", new Map([["x", 1]])]]) }),
+        body({ sections: ["caching"] }),
+      ),
+    ).toBeNull();
   });
 
   it("leaves the overview to the raw scan in summaries without value rows when a cache state's case or variant isn't in the overview row's latency sums", async () => {
@@ -677,6 +687,19 @@ describe("valueFromRollup", () => {
     expect([...(VALUE_SUMMARY_TAB_SPEC.only.get("resp_bytes_sum") ?? [])].sort()).toEqual(["series5", "value"]);
     expect(VALUE_SUMMARY_TAB_SPEC.wholeBelowBytes).toBe(512 * 1024);
     expect(VALUE_SUMMARY_TAB_SPEC.fields?.get("all_fields")?.has("ua")).toBe(false);
+    for (const trimmed of [
+      "content_type", "resp_header_content_type", "bot_verified", "verified_bot",
+      "ngwaf_bot_name", "bot_category", "is_bot", "ofmt", "ifmt", "io_output_format",
+    ]) {
+      expect(VALUE_SUMMARY_TAB_SPEC.fields?.get("all_fields")?.has(trimmed), trimmed).toBe(false);
+    }
+    for (const kept of [
+      "cache_status", "resp_body_size", "resp_body_bytes", "time_elapsed_usec",
+      "protocol", "is_ssl", "tls_version", "ipv6", "waf_action", "ngwaf_decision",
+      "fastly_is_shield", "is_shield", "waf", "cache", "proto", "tls", "is_ipv6",
+    ]) {
+      expect(VALUE_SUMMARY_TAB_SPEC.fields?.get("all_fields")?.has(kept), kept).toBe(true);
+    }
     expect([...(VALUE_SUMMARY_TAB_SPEC.fields?.get("value") ?? [])].sort()).toEqual(["cache", "shield"]);
   });
 
@@ -732,6 +755,45 @@ describe("valueFromRollup", () => {
     expect(out.io?.io_time_series).toEqual(
       [...days].sort().map((day) => ({ time: new Date(day).toISOString(), value: 0 })),
     );
+  });
+
+  it("serves Summary-tab sections when non-Summary-tab raw aliases such as content_type are present", async () => {
+    const net = FIXTURES.network;
+    const result = await rollupOf("network", net.files("window"));
+    const nonSummaryAliases = [
+      "content_type", "resp_header_content_type", "bot_verified", "verified_bot",
+      "ngwaf_bot_name", "bot_category", "is_bot", "ofmt", "ifmt",
+    ];
+    const aliased = new Map([
+      ...result.rollup.fields,
+      ...nonSummaryAliases.map((alias) => [alias, new Map([["text/html", 1]])] as const),
+    ]);
+    const tab = valueSummaryFromRollup(
+      { ...result, rollup: { ...result.rollup, fields: aliased } },
+      body({ sections: ["overview", "caching", "network"] }),
+    );
+    expect(tab).not.toBeNull();
+    expect(tab!.overview!.total_requests).toBeGreaterThan(0);
+
+    // Also verify end-to-end through valueFromRollup when summary Parquet carries all_fields/content_type.
+    const editedBuffers: Record<string, ArrayBuffer> = { ...net.buffers };
+    const editedWindows = await Promise.all(net.files("window").map(async (f) => {
+      const bytes = await editSummaryRows(net.buffers[f.key], (rows) => {
+        const bucket = rows.find((row) => row.bundle === "overview")?.bucket ?? BigInt(T0 * 1000);
+        return [
+          ...rows,
+          { bundle: "all_fields", bucket, field: "content_type", value: "text/html", count: BigInt(10) },
+        ];
+      });
+      editedBuffers[f.key] = bytes;
+      return { ...f, size: bytes.byteLength };
+    }));
+    const src = fixtureSource([fixturePage(net.files("raw"))], editedBuffers, { json: [], files: [] }, [fixturePage(editedWindows)]);
+    const servedTab = await valueFromRollup("/api/value/summary", body({ sections: ["overview", "caching", "network"] }), src);
+    expect(servedTab).not.toBeNull();
+    expect(servedTab!.overview!.total_requests).toBeGreaterThan(0);
+    const servedIo = await valueFromRollup("/api/value/summary", body({ sections: ["io"] }), src);
+    expect(servedIo).toBeNull();
   });
 
   it("uses VALUE_SUMMARY_TAB_SPEC by default for unfiltered Summary-tab section subsets", async () => {

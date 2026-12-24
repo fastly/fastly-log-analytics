@@ -2819,18 +2819,25 @@ fn bundle_datasets_inner<R: Runtime>(
                              cmcd: &Option<Option<crate::admin::Record>>,
                              rum: &Option<Option<crate::admin::Record>>|
      -> bool {
-        let rec = match kind {
-            Kind::Request => req.as_ref().and_then(|r| r.as_ref()),
-            Kind::Cmcd => cmcd.as_ref().and_then(|r| r.as_ref()),
-            Kind::Rum => rum.as_ref().and_then(|r| r.as_ref()),
+        let slot = match kind {
+            Kind::Request => req,
+            Kind::Cmcd => cmcd,
+            Kind::Rum => rum,
         };
-        let Some(rec) = rec else {
+        let Some(maybe_rec) = slot.as_ref() else {
             return false;
         };
+        let Some(rec) = maybe_rec.as_ref() else {
+            return true;
+        };
         let v = &rec.value;
-        v.get("inventory")
-            .and_then(|x| x.get("current"))
-            .is_some_and(|x| !x.is_null())
+        v.get("next_hour").and_then(|x| x.as_i64()).is_none()
+            || v.get("revisited_at")
+                .and_then(|x| x.as_i64())
+                .is_some_and(|t| now_s - t >= REVISIT_INTERVAL_S)
+            || v.get("inventory")
+                .and_then(|x| x.get("current"))
+                .is_some_and(|x| !x.is_null())
             || v.get("open_inventories")
                 .and_then(|x| x.as_object())
                 .is_some_and(|m| {
@@ -6244,5 +6251,95 @@ mod tests {
             detail.ends_with(&format!(":bytes={body_len}")),
             "expected real resumed_bytes={body_len} in stop_detail: {detail}"
         );
+    }
+
+    #[test]
+    fn bundle_datasets_rotates_past_leader_when_unvisited_rum_is_uninitialized_or_revisit_due() {
+        let now_s = DAY + 2 * HOUR_S;
+        let mut svc = test_service();
+        svc.cmcd.enabled = false;
+        svc.rum.enabled = true;
+
+        let run_case = |rum_record: Option<serde_json::Value>| -> (BundleReport, Vec<String>, i64) {
+            let rt = RunRt::new(now_s as u64, 9);
+            rt.kv.borrow_mut().insert(
+                WATERMARK_KEY.to_owned(),
+                (1, serde_json::json!({ "key": "" })),
+            );
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        led: 0,
+                        next_hour: Some(now_s),
+                        revisited_at: now_s,
+                        healed: now_s,
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            if let Some(value) = rum_record {
+                rt.kv
+                    .borrow_mut()
+                    .insert(RUM_STATE_KEY.to_owned(), (1, value));
+            }
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let reports = bundle_datasets(&store, "cdn", 1, 6).unwrap();
+            assert!(reports.rum.is_none());
+            let req = reports.request.unwrap().unwrap();
+            let cas_keys = rt.cas_keys.borrow().clone();
+            let req_led = rt.kv.borrow()[STATE_KEY].1["led"].as_i64().unwrap_or(0);
+            (req, cas_keys, req_led)
+        };
+
+        for (label, rum_record) in [
+            ("missing_record", None),
+            ("missing_next_hour", Some(serde_json::json!({ "led": 100 }))),
+            (
+                "null_next_hour",
+                Some(serde_json::json!({ "led": 100, "next_hour": null })),
+            ),
+            (
+                "revisit_due",
+                Some(
+                    serde_json::to_value(State {
+                        led: 100,
+                        next_hour: Some(now_s),
+                        revisited_at: now_s - REVISIT_INTERVAL_S,
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            ),
+        ] {
+            let (req, cas_keys, req_led) = run_case(rum_record);
+            assert!(req.more_pending, "{label}: expected more_pending");
+            assert_eq!(req.stopped, Some("call_budget"), "{label}");
+            assert_eq!(cas_keys, vec![STATE_KEY.to_owned()], "{label}");
+            assert_eq!(req_led, now_s, "{label}");
+        }
+
+        let (idle_req, idle_cas, idle_led) = run_case(Some(
+            serde_json::to_value(State {
+                led: 100,
+                next_hour: Some(now_s),
+                revisited_at: now_s,
+                ..State::default()
+            })
+            .unwrap(),
+        ));
+        assert!(!idle_req.more_pending);
+        assert_eq!(idle_req.stopped, None);
+        assert!(idle_cas.is_empty());
+        assert_eq!(idle_led, 0);
     }
 }

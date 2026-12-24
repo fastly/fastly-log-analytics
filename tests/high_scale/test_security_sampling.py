@@ -491,3 +491,171 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
         hs_dashboard._header_metrics_cache._cache.clear()
         hs_security._security_memo.cache.clear()
         hs_security._security_memo._telemetry_cache.clear()
+
+
+def test_security_wellknown_bots_moves_client_ip_to_where_and_samples_large_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "backend.utils.bot_sources.build_well_known_bots_matcher",
+        lambda: (
+            lambda ua: [{"id": "googlebot", "name": "Googlebot", "category": "search"}] if "Googlebot" in ua else []
+        ),
+    )
+    monkeypatch.setattr("backend.utils.bot_sources.get_bot_regex_pattern", lambda _n: "(?i)googlebot")
+    monkeypatch.setattr("backend.utils.bot_sources.get_hostnames", lambda _ips: {})
+    monkeypatch.setattr("backend.utils.bot_sources.enqueue", lambda *_a, **_kw: None)
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+
+    end = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
+    start_30d = end - timedelta(days=30)
+
+    def _rollup_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:wellknown_bots_uas */" in sql:
+            return [{"ua": "Googlebot/2.1"}]
+        if "/* hs_security:wellknown_bots */" in sql:
+            return [{"ua": "Googlebot/2.1", "ip": "66.249.66.1", "cnt": 3}]
+        return []
+
+    client = _FakeRealCHClient(_rollup_handler)
+    res = hs_security.security_aggregates(
+        _service(client, "svc-wkb-30d"),
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+        sections={"wellknown_bots"},
+    ).model_dump(by_alias=True)
+
+    assert not any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
+    wkb_sql = next(sql for sql, _ in client.calls if "/* hs_security:wellknown_bots */" in sql)
+    prewhere_part, where_part = wkb_sql.rsplit(" WHERE ", 1)
+    assert "toDateTime(" in prewhere_part
+    assert "custom_fields['ua'] IN ({wkb_ua_0:String})" in prewhere_part
+    assert "client_ip != ''" not in prewhere_part
+    assert "client_ip != ''" in where_part
+    assert res["_approx"] is True
+    assert res["wellknown_bots"][0]["request_count"] == 600
+
+    # Sampled empty result retries unsampled without scaling.
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+
+    def _retry_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:wellknown_bots_uas */" in sql:
+            return [{"ua": "Googlebot/2.1"}]
+        if "/* hs_security:wellknown_bots */" in sql and "toDateTime(" not in sql:
+            return [{"ua": "Googlebot/2.1", "ip": "66.249.66.1", "cnt": 7}]
+        return []
+
+    retry_client = _FakeRealCHClient(_retry_handler)
+    res_retry = hs_security.security_aggregates(
+        _service(retry_client, "svc-wkb-30d-retry"),
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+        sections={"wellknown_bots"},
+    ).model_dump(by_alias=True)
+    wkb_calls = [sql for sql, _ in retry_client.calls if "/* hs_security:wellknown_bots */" in sql]
+    assert len(wkb_calls) == 2
+    assert "toDateTime(" in wkb_calls[0]
+    assert "toDateTime(" not in wkb_calls[1]
+    assert res_retry["wellknown_bots"][0]["request_count"] == 7
+
+    # Regex fallback branch also puts client_ip != '' in WHERE, not PREWHERE.
+    fb_client = _FakeRealCHClient(lambda _sql, _params: [])
+    hs_security._wellknown_bots(
+        _service(fb_client, "svc-wkb-fb"),
+        hs_security._scope(
+            _service(fb_client, "svc-wkb-fb"),
+            SimpleNamespace(filters={"country": ["US"]}),
+            start_30d.isoformat(),
+            end.isoformat(),
+        ),
+        stride=20,
+    )
+    fb_sql = next(sql for sql, _ in fb_client.calls if "/* hs_security:wellknown_bots */" in sql)
+    fb_prewhere, fb_where = fb_sql.rsplit(" WHERE ", 1)
+    assert "toDateTime(" in fb_prewhere
+    assert "client_ip != ''" not in fb_prewhere
+    assert "client_ip != ''" in fb_where
+
+
+def test_security_tls_ciphers_samples_large_windows_without_budget_query() -> None:
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    end = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
+    start_30d = end - timedelta(days=30)
+
+    client = _FakeRealCHClient(
+        lambda sql, _params: (
+            [{"cipher": "TLS_AES_128_GCM_SHA256", "ip_count": 11, "request_count": 5}]
+            if "/* hs_security:tls_ciphers */" in sql
+            else []
+        )
+    )
+    res = hs_security.security_aggregates(
+        _service(client, "svc-ciphers-30d"),
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+        sections={"tls_ciphers"},
+    ).model_dump(by_alias=True)
+
+    assert not any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
+    cipher_sql = next(sql for sql, _ in client.calls if "/* hs_security:tls_ciphers */" in sql)
+    assert "PREWHERE " in cipher_sql and "toDateTime(" in cipher_sql
+    assert res["_approx"] is True
+    assert res["tls_ciphers"] == [
+        {"cipher": "TLS_AES_128_GCM_SHA256", "ip_count": 11, "request_count": 1000, "share_pct": 100.0}
+    ]
+
+    # Empty sampled result falls back to unsampled exact query.
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    retry_client = _FakeRealCHClient(
+        lambda sql, _params: (
+            [{"cipher": "TLS_CHACHA20_POLY1305_SHA256", "ip_count": 4, "request_count": 9}]
+            if "/* hs_security:tls_ciphers */" in sql and "toDateTime(" not in sql
+            else []
+        )
+    )
+    res_retry = hs_security.security_aggregates(
+        _service(retry_client, "svc-ciphers-30d-retry"),
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+        sections={"tls_ciphers"},
+    ).model_dump(by_alias=True)
+    cipher_calls = [sql for sql, _ in retry_client.calls if "/* hs_security:tls_ciphers */" in sql]
+    assert len(cipher_calls) == 2
+    assert "toDateTime(" in cipher_calls[0]
+    assert "toDateTime(" not in cipher_calls[1]
+    assert res_retry["tls_ciphers"] == [
+        {"cipher": "TLS_CHACHA20_POLY1305_SHA256", "ip_count": 4, "request_count": 9, "share_pct": 100.0}
+    ]
+
+
+def test_security_overview_skips_unenriched_vb_when_ngwaf_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+
+    client = _FakeRealCHClient(
+        lambda sql, _params: (
+            [{"bucket_ts": 1_790_002_800, "total_rows": 10, "tls_populated": 5}]
+            if "/* hs_security:overview_5in1 */" in sql
+            else []
+        )
+    )
+    hs_security.security_aggregates(
+        _service(client, "svc-sec-no-ngwaf"),
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        "2026-09-21T15:00:00Z",
+        "2026-09-21T16:00:00Z",
+        sections={"fingerprint_coverage", "req_size_dist"},
+    )
+    overview_sql = next(sql for sql, _ in client.calls if "/* hs_security:overview_5in1 */" in sql)
+    assert "toUInt64(0) AS unenriched_vb" in overview_sql
+    assert "custom_fields['ngwaf_bot']" not in overview_sql
+    assert "custom_fields['waf_sig']" not in overview_sql
