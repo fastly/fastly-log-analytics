@@ -921,6 +921,158 @@ describe("tagged compact files (Rust parity)", () => {
     expect(result.rows[0].raw_key).toBe("raw/f-0.log.gz");
   });
 
+  it("stitches [0, tail.start) with probed footer tail on whole-file fallback instead of re-fetching full file", async () => {
+    clearOpsDecodedCache();
+    const rowCount = 16_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const bigParquet = parquetWriteBuffer({
+      columnData: [
+        {
+          name: "timestamp",
+          type: "TIMESTAMP",
+          data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)),
+        },
+        {
+          name: "event_id",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 9973).toString(16)}-${(i * 2654435761).toString(16)}`),
+        },
+        {
+          name: "raw_key",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) => `raw/f-${i}.log.gz`),
+        },
+      ],
+      codec: "SNAPPY",
+    });
+    expect(bigParquet.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
+
+    const key = "processed/ops/ingest_files/tail-stitch.parquet";
+    const rangeCalls: Array<{ start: number; end: number }> = [];
+    let lastProgress: RunProgress | undefined;
+    const { src, log } = source({
+      live: noLive,
+      manifest: [
+        {
+          files: [
+            {
+              key,
+              start: "2026-10-29T10:00:00Z",
+              end: "2026-10-29T11:00:00Z",
+              size: bigParquet.byteLength,
+              rows: rowCount,
+            },
+          ],
+          next_cursor: null,
+        },
+      ],
+      files: { [key]: bigParquet },
+    });
+    src.fetchRange = async (_file, start, end) => {
+      rangeCalls.push({ start, end });
+      return { bytes: bigParquet.slice(start, end), cached: false, cdn: "HIT" };
+    };
+
+    const result = await readLogs(src, {
+      kind: "ingest_files",
+      ...range,
+      columns: ["timestamp", "event_id", "raw_key"],
+      dedupe: false,
+      sort: false,
+      onProgress: (p) => {
+        lastProgress = p;
+      },
+    });
+
+    expect(log.files).toEqual([]);
+    expect(rangeCalls).toHaveLength(2);
+    expect(rangeCalls[0].start).toBeGreaterThan(0);
+    expect(rangeCalls[0].end).toBe(bigParquet.byteLength);
+    expect(rangeCalls[1]).toEqual({ start: 0, end: rangeCalls[0].start });
+    expect(rangeCalls.reduce((sum, r) => sum + (r.end - r.start), 0)).toBe(bigParquet.byteLength);
+    expect(lastProgress?.downloadedBytes).toBe(bigParquet.byteLength);
+    expect(result.rows).toHaveLength(rowCount);
+    expect(result.rows[0].raw_key).toBe("raw/f-0.log.gz");
+    expect(result.rows[rowCount - 1].raw_key).toBe(`raw/f-${rowCount - 1}.log.gz`);
+    expect(result.stats.read).toBe(1);
+    expect(result.stats.cdnHits).toBe(1);
+  });
+
+  it("falls back to fetchFile when stitching [0, tail.start) returns wrong byte length or OpsRangeUnsupportedError", async () => {
+    clearOpsDecodedCache();
+    const rowCount = 16_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const bigParquet = parquetWriteBuffer({
+      columnData: [
+        {
+          name: "timestamp",
+          type: "TIMESTAMP",
+          data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)),
+        },
+        {
+          name: "event_id",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 9973).toString(16)}-${(i * 2654435761).toString(16)}`),
+        },
+        {
+          name: "raw_key",
+          type: "STRING",
+          data: Array.from({ length: rowCount }, (_, i) => `raw/f-${i}.log.gz`),
+        },
+      ],
+      codec: "SNAPPY",
+    });
+    expect(bigParquet.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
+
+    for (const mode of ["short-head", "range-unsupported"] as const) {
+      clearOpsDecodedCache();
+      const key = `processed/ops/ingest_files/tail-stitch-${mode}.parquet`;
+      const rangeCalls: Array<{ start: number; end: number }> = [];
+      const { src, log } = source({
+        live: noLive,
+        manifest: [
+          {
+            files: [
+              {
+                key,
+                start: "2026-10-29T10:00:00Z",
+                end: "2026-10-29T11:00:00Z",
+                size: bigParquet.byteLength,
+                rows: rowCount,
+              },
+            ],
+            next_cursor: null,
+          },
+        ],
+        files: { [key]: bigParquet },
+      });
+      src.fetchRange = async (_file, start, end) => {
+        rangeCalls.push({ start, end });
+        if (start === 0) {
+          if (mode === "short-head") {
+            return { bytes: bigParquet.slice(0, end - 1), cached: false, cdn: "HIT" };
+          }
+          throw new OpsRangeUnsupportedError("server returned 200");
+        }
+        return { bytes: bigParquet.slice(start, end), cached: false, cdn: "HIT" };
+      };
+
+      const result = await readLogs(src, {
+        kind: "ingest_files",
+        ...range,
+        columns: ["timestamp", "event_id", "raw_key"],
+        dedupe: false,
+        sort: false,
+      });
+
+      expect(rangeCalls).toHaveLength(2);
+      expect(log.files).toEqual([key]);
+      expect(result.rows).toHaveLength(rowCount);
+      expect(result.rows[0].raw_key).toBe("raw/f-0.log.gz");
+      expect(result.stats.read).toBe(1);
+    }
+  });
+
   it("isolates projected decoded cache entries from full reads while letting full reads serve projected reads", async () => {
     clearOpsDecodedCache();
     const key = "processed/ops/fos_usage/proj-cache.parquet";
@@ -1156,8 +1308,8 @@ describe("tagged compact files (Rust parity)", () => {
       return { bytes: largeParquet.slice(start, end), cached: false, cdn: "HIT" };
     };
 
-    // Requesting timestamp + output_keys_json reads > 50% of the file; should fall back to fetchFile
-    // after the footer probe instead of issuing data range requests.
+    // Requesting timestamp + output_keys_json reads > 50% of the file; should stitch [0, tail.start)
+    // onto the probed footer tail instead of issuing data range requests or re-fetching the whole file.
     const result = await readLogs(src, {
       kind: "ingest_files",
       ...range,
@@ -1166,8 +1318,9 @@ describe("tagged compact files (Rust parity)", () => {
       sort: false,
     });
 
-    expect(rangeCalls).toHaveLength(1);
-    expect(log.files).toEqual([key]);
+    expect(rangeCalls).toHaveLength(2);
+    expect(rangeCalls[1]).toEqual({ start: 0, end: rangeCalls[0].start });
+    expect(log.files).toEqual([]);
     expect(result.rows).toHaveLength(rowCount);
     expect(result.rows[0].event_id).toBeUndefined();
   });
@@ -1459,7 +1612,7 @@ describe("tagged compact files (Rust parity)", () => {
     ]);
   });
 
-  it("readFosDeletions projects files > 128 KiB via Range reads while keeping OPS_PROJECTED_MIN_BYTES at 512 KiB", async () => {
+  it("readFosDeletions fetches files < OPS_PROJECTED_MIN_BYTES whole once without Range probes", async () => {
     clearOpsDecodedCache();
     expect(OPS_PROJECTED_MIN_BYTES).toBe(512 * 1024);
     const rowCount = 4_500;
@@ -1509,8 +1662,8 @@ describe("tagged compact files (Rust parity)", () => {
     };
 
     const res = await readFosDeletions(src, range);
-    expect(log.files).toEqual([]);
-    expect(rangeCalls.length).toBeGreaterThan(0);
+    expect(log.files).toEqual([key]);
+    expect(rangeCalls).toEqual([]);
     expect(res.rows).toHaveLength(1);
     expect(res.rows[0].bytes_deleted).toBe(8192);
   });
@@ -1574,8 +1727,10 @@ describe("tagged compact files (Rust parity)", () => {
       }],
       files,
     });
+    const stitchedKeys = new Set<string>();
     src.fetchRange = async (file, start, end) => {
       rangeCallsByKey.set(file.key, (rangeCallsByKey.get(file.key) ?? 0) + 1);
+      if (start === 0) stitchedKeys.add(file.key);
       return { bytes: files[file.key].slice(start, end), cached: false, cdn: "HIT" };
     };
 
@@ -1588,7 +1743,8 @@ describe("tagged compact files (Rust parity)", () => {
 
     expect(rangeCallsByKey.get(histKey)).toBeGreaterThan(0);
     expect(log.files).not.toContain(histKey);
-    expect(log.files).toContain(delKey);
+    expect(stitchedKeys.has(delKey)).toBe(true);
+    expect(log.files).not.toContain(delKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/deleted-part.parquet"]);
     expect(rangeCallsByKey.get(recentKey)).toBeUndefined();
     expect(log.files).toContain(recentKey);
@@ -1794,7 +1950,11 @@ describe("tagged compact files (Rust parity)", () => {
       }],
       files,
     });
-    src.fetchRange = async (file, start, end) => ({ bytes: files[file.key].slice(start, end), cached: false, cdn: "HIT" });
+    const stitchedKeys = new Set<string>();
+    src.fetchRange = async (file, start, end) => {
+      if (start === 0) stitchedKeys.add(file.key);
+      return { bytes: files[file.key].slice(start, end), cached: false, cdn: "HIT" };
+    };
 
     const outputsFromMs = Date.parse("2026-10-29T12:30:00Z");
     const result = await readIngestLifecycle(src, {
@@ -1806,7 +1966,8 @@ describe("tagged compact files (Rust parity)", () => {
     });
 
     expect(log.files).not.toContain(oldDeletedKey);
-    expect(log.files).toContain(recentDeletedKey);
+    expect(stitchedKeys.has(recentDeletedKey)).toBe(true);
+    expect(log.files).not.toContain(recentDeletedKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
     expect(result.intervals.length).toBeGreaterThan(0);
 
@@ -1832,6 +1993,7 @@ describe("tagged compact files (Rust parity)", () => {
     singleSrc.cacheScope = "svc-deleted-isolation";
     singleSrc.fetchRange = async (file, start, end) => {
       singleReads++;
+      if (start === 0) stitchedKeys.add(`${isolatedKey}:head`);
       return { bytes: deletedBuf.slice(start, end), cached: false, cdn: "HIT" };
     };
     singleSrc.readIngestFold = async (k) => (persisted.get(k) as never) ?? null;
@@ -1858,11 +2020,14 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
     expect(fullInMem.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    expect(singleLog.files).toContain(isolatedKey);
+    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(true);
+    expect(singleReads).toBeGreaterThan(afterFilteredReads);
+    expect(singleLog.files).not.toContain(isolatedKey);
 
     // Without `deletedParquetSinceMs` after clearing memory cache, must NOT load persisted `\0raw-no-del`.
     clearOpsDecodedCache();
     singleLog.files.length = 0;
+    stitchedKeys.delete(`${isolatedKey}:head`);
     persisted.delete(isolatedKey);
     persisted.delete(`${isolatedKey}\0raw-only`);
     const fullPersisted = await readIngestLifecycle(singleSrc, {
@@ -1872,7 +2037,8 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
     expect(fullPersisted.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    expect(singleLog.files).toContain(isolatedKey);
+    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(true);
+    expect(singleLog.files).not.toContain(isolatedKey);
     expect(singleReads).toBeGreaterThan(afterFilteredReads);
 
     // `deleteDecodedParquet` must evict `\0raw-no-del` from in-memory fold cache.
@@ -1904,12 +2070,12 @@ describe("tagged compact files (Rust parity)", () => {
     expect(singleReads).toBeGreaterThan(afterWarmFiltered);
   });
 
-  it("readFosDeletions projects multi-row-group files > 128 KiB via Range reads without falling back to whole-file fetch", async () => {
+  it("readFosDeletions projects multi-row-group files > OPS_PROJECTED_MIN_BYTES via Range reads without falling back to whole-file fetch", async () => {
     clearOpsDecodedCache();
-    const rowCount = 5_000;
+    const rowCount = 20_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const multiRgFos = parquetWriteBuffer({
-      rowGroupSize: 1_000,
+      rowGroupSize: 4_000,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
         {
@@ -1929,7 +2095,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(multiRgFos.byteLength).toBeGreaterThan(128 * 1024);
+    expect(multiRgFos.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
     const key = `${DIR}compact=100-200-c2-multirg-n${rowCount}.parquet`;
     const rangeCalls: Array<{ start: number; end: number }> = [];
     const { src, log } = source({
@@ -1960,21 +2126,21 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("readFosDeletions prunes GET/PUT-only compacts from footer statistics with a single range probe and zero full downloads", async () => {
     clearOpsDecodedCache();
-    const rowCount = 4_000;
+    const rowCount = 20_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const getOnlyBuf = parquetWriteBuffer({
-      rowGroupSize: 1_000,
+      rowGroupSize: 4_000,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
         {
           name: "event_id",
           type: "STRING",
-          data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 2654435761).toString(16)}`),
+          data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 2654435761).toString(16)}-${(i * 1597334677).toString(16)}`),
         },
         {
           name: "caller",
           type: "STRING",
-          data: Array.from({ length: rowCount }, (_, i) => `caller-long-string-${(i * 7919).toString(16)}`),
+          data: Array.from({ length: rowCount }, (_, i) => `caller-long-string-${(i * 7919).toString(16)}-${(i * 3571).toString(16)}`),
         },
         { name: "op", type: "STRING", data: Array.from({ length: rowCount }, () => "GET") },
         { name: "dataset", type: "STRING", data: Array.from({ length: rowCount }, () => "pq_request") },
@@ -1983,8 +2149,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(getOnlyBuf.byteLength).toBeGreaterThan(64 * 1024);
-    expect(getOnlyBuf.byteLength).toBeLessThan(OPS_PROJECTED_MIN_BYTES);
+    expect(getOnlyBuf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
 
     const key = `${DIR}compact=100-200-c2-n${rowCount}.parquet`;
     const rangeCalls: Array<{ start: number; end: number }> = [];
@@ -2017,10 +2182,10 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("readFosDeletions skips GET-only row groups inside a multi-row-group compact containing deletions", async () => {
     clearOpsDecodedCache();
-    const rowCount = 5_000;
+    const rowCount = 20_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const multiRgFos = parquetWriteBuffer({
-      rowGroupSize: 1_000,
+      rowGroupSize: 4_000,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
         {
@@ -2040,6 +2205,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
+    expect(multiRgFos.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
     const key = `${DIR}compact=100-200-c2-multirgpruned-n${rowCount}.parquet`;
     const rangeCalls: Array<{ start: number; end: number }> = [];
     let rangeBytes = 0;
@@ -2325,16 +2491,16 @@ describe("tagged compact files (Rust parity)", () => {
     expect(fetchCount).toBe(1);
   });
 
-  it("readFosDeletions uses >= 20 KiB initial footer probe on 160-200 KiB files", async () => {
+  it("readFosDeletions uses >= 20 KiB initial footer probe on files > OPS_PROJECTED_MIN_BYTES", async () => {
     clearOpsDecodedCache();
-    const rowCount = 5_000;
+    const rowCount = 20_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const buf = parquetWriteBuffer({
-      rowGroupSize: 1_000,
+      rowGroupSize: 4_000,
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
         { name: "event_id", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 2654435761).toString(16)}-${(i * 1597334677).toString(16)}`) },
-        { name: "caller", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `caller-long-string-${(i * 7919).toString(16)}`) },
+        { name: "caller", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `caller-long-string-${(i * 7919).toString(16)}-${(i * 3571).toString(16)}`) },
         { name: "op", type: "STRING", data: Array.from({ length: rowCount }, () => "GET") },
         { name: "dataset", type: "STRING", data: Array.from({ length: rowCount }, () => "pq_request") },
         { name: "bytes_deleted", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(0)) },
@@ -2342,7 +2508,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(buf.byteLength).toBeGreaterThanOrEqual(160 * 1024);
+    expect(buf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
     const key = `${DIR}compact=300-400-c2-n${rowCount}.parquet`;
     const firstProbeSizes: number[] = [];
     const { src } = source({
