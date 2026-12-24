@@ -1132,6 +1132,7 @@ def _build_url_perf_candidates(
     url_win_from = _window_from(
         filter_clause=filter_clause,
         row_filter="url != ''",
+        prewhere_clause="custom_fields['elapsed'] != ''",
         sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
@@ -1189,10 +1190,13 @@ def _build_url_perf(
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     url_cands = candidates.get("url") if candidates is not None else None
-    prewhere_clause = (
-        f"{_candidate_in_clause('url', url_cands, 'cand_url', candidate_params)} AND custom_fields['elapsed'] != ''"
+    cand_clause = (
+        _candidate_in_clause("url", url_cands, "cand_url", candidate_params)
         if isinstance(url_cands, list) and url_cands
         else ""
+    )
+    prewhere_clause = (
+        f"custom_fields['elapsed'] != '' AND {cand_clause}" if cand_clause else "custom_fields['elapsed'] != ''"
     )
     cte, source = _base_cte(
         "url_perf",
@@ -1206,7 +1210,7 @@ def _build_url_perf(
         window_start=window_start,
         window_end=window_end,
     )
-    base_filter = "" if prewhere_clause else "WHERE url != '' "
+    base_filter = "" if cand_clause else "WHERE url != '' "
     sql = (
         f"{cte} SELECT url, "
         f"{_P95}(elapsed, is_w AND elapsed IS NOT NULL) / 1000.0 AS l_w_p95, "
@@ -1976,7 +1980,7 @@ def _build_origin_perf(
         f"{cte}, keyed AS (SELECT if(is_w, url, '') AS w_url, ottfb, oconnect_ms, is_w, is_b FROM base) "
         f"SELECT grouping(w_url) AS g_url, w_url, "
         f"{_P95}(ottfb, is_w) / 1000.0 AS w_p95, {_P95}(ottfb, is_b) / 1000.0 AS b_p95, "
-        f"countIf(is_w){w_scale} AS w_reqs, round(quantileTDigestIf(0.95)(ottfb, is_w) / 1000.0, 1) AS url_p95_ms, "
+        f"countIf(is_w){w_scale} AS w_reqs, round(w_p95, 1) AS url_p95_ms, "
         f"{_P95}(oconnect_ms, is_w AND {has_conn}) AS w_conn, {_P95}(oconnect_ms, is_b AND {has_conn}) AS b_conn, "
         f"{_P95}({read_ms}, is_w AND {has_conn}) AS w_read, {_P95}({read_ms}, is_b AND {has_conn}) AS b_read, "
         f"countIf(is_w AND {has_conn}){w_scale} AS ts_w_total, countIf(is_b AND {has_conn}){b_scale} AS ts_b_total "
@@ -2992,6 +2996,10 @@ def _build_beaconing(
     fp = _fp_col(present) or "ja4"
     stride = max(1, row_sample_stride)
     bot_filter = "NOT (ua != '' AND match(ua, {bot_ua_regex:String}))"
+    gaps_expr = (
+        "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
+        "CAST([], 'Array(Int64)')) AS gaps_arr"
+    )
     proj = [("sec", COLUMNS["sec"]), ("ip", COLUMNS["ip"]), ("ua", COLUMNS["ua"]), (fp, COLUMNS[fp])]
     if stride > 1:
         ip_expr = COLUMNS["ip"]
@@ -3011,7 +3019,7 @@ def _build_beaconing(
             "SELECT k.1 AS g_ip, k.2 AS entity, "
             "uniqCombined(if(k.1 = 0, ua, ip)) AS diversity, "
             "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
-            "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
+            f"{gaps_expr} "
             "FROM base "
             "ARRAY JOIN arrayFilter(x -> x.2 != '', [(toUInt8(0), s_ip), (toUInt8(1), s_fp)]) AS k "
             "GROUP BY g_ip, entity "
@@ -3026,7 +3034,7 @@ def _build_beaconing(
             f"SELECT grouping(ip) AS g_ip, if(grouping(ip) = 0, ip, {fp}) AS entity, "
             "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
             "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
-            "arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2) AS gaps_arr "
+            f"{gaps_expr} "
             f"FROM base GROUP BY GROUPING SETS ((ip), ({fp})) "
             "HAVING entity != '' AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
             "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
