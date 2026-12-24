@@ -11,7 +11,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as _wait_futures
 from dataclasses import dataclass, field, replace
@@ -76,12 +76,15 @@ from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour, parse_iso_ut
 
 from .batches import DetectionBatch, plan_execution
 from .rollup import (
+    ROLLUP_BASE_TABLE,
     ROLLUP_DETECTIONS,
     ROLLUP_SHAPES,
+    ROLLUP_TABLE,
     baseline_hours_span,
     coverage_sql_for_spans,
     covered_span,
     hour_totals,
+    repair_marker_exists_sql,
     rollup_base_sql,
 )
 from .sql_queries import (
@@ -640,16 +643,37 @@ def _evaluate(
                 spans.append((h, h + 3600))
         return spans
 
+    def _coverage_table_for_range(min_span: datetime, max_span: datetime) -> str:
+        marker_sql = repair_marker_exists_sql()
+        marker_params = {
+            "service_id": service.service_id,
+            "min_span": min_span,
+            "max_span": max_span,
+        }
+        try:
+            has_markers = bool(_exec(marker_sql, marker_params))
+        except Exception as exc:
+            logger.warning(
+                "insights rollup repair marker check unavailable for %s: %s; falling back to %s",
+                service.service_id,
+                exc,
+                ROLLUP_TABLE,
+            )
+            return ROLLUP_TABLE
+        return ROLLUP_TABLE if has_markers else ROLLUP_BASE_TABLE
+
     def read_coverage(
         cache_key: tuple[Any, ...],
         *,
-        cov_sql: str,
+        cov_spans: Sequence[tuple[int, int]],
         cov_params: dict[str, Any],
         cached_rows: list[dict[str, Any]],
         uncached_hours: list[int],
         hour_rows_map: dict[int, int],
         hour_cs_map: dict[int, str],
     ) -> list[dict[str, Any]]:
+        cov_table = _coverage_table_for_range(cov_params["coverage_start"], cov_params["coverage_end"])
+        cov_sql = coverage_sql_for_spans(cov_spans, table=cov_table)
         try:
             rows = (
                 service.client.execute(cov_sql, cov_params, settings=cov_settings)
@@ -781,7 +805,6 @@ def _evaluate(
                     _INSIGHTS_COVERAGE_CACHE[coverage_cache_key] = cached_coverage
                 else:
                     uncached_spans = _contiguous_hour_spans(uncached_cov_hours)
-                    cov_sql_text = coverage_sql_for_spans(uncached_spans)
                     cov_query_params = {
                         **coverage_params,
                         "coverage_start": datetime.fromtimestamp(uncached_spans[0][0], UTC),
@@ -792,7 +815,7 @@ def _evaluate(
                         "rollup_coverage",
                         lambda: read_coverage(
                             coverage_cache_key,
-                            cov_sql=cov_sql_text,
+                            cov_spans=uncached_spans,
                             cov_params=cov_query_params,
                             cached_rows=cached_cov_rows,
                             uncached_hours=uncached_cov_hours,

@@ -1498,3 +1498,341 @@ def test_rollup_union_queries_preserve_float64_weight_across_branches() -> None:
             assert "toUInt64(" not in batch_sql.split("UNION ALL", 1)[1].split(" FROM ", 1)[0]
 
     _run_chdb_script(_CHDB_FLOAT64_WEIGHT_SCRIPT, marker="CHDB_FLOAT64_WEIGHT_OK")
+
+
+def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
+    from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
+    from backend.high_scale.insights import evaluator
+    from backend.high_scale.insights.rollup import coverage_sql_for_spans, repair_marker_exists_sql
+
+    marker_sql = repair_marker_exists_sql()
+    assert "FINAL" not in marker_sql
+    assert "FROM request_insight_hourly_v2_repair_marker" in marker_sql
+    assert (
+        "WHERE service_id={service_id:String} "
+        "AND bucket_start >= {min_span:DateTime64(3)} "
+        "AND bucket_start < {max_span:DateTime64(3)} LIMIT 1" in marker_sql
+    )
+    assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)])
+    assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
+    assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
+    with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
+        coverage_sql_for_spans([(1000, 4600)], table="request_facts")
+
+    end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
+    w_start = end - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+    cov_hours = [int((b_start + timedelta(hours=i)).timestamp()) for i in range(2)]
+    all_hours = [*cov_hours, int(w_start.timestamp())]
+
+    for mode, expected_table in (
+        ("clean", ROLLUP_BASE_TABLE),
+        ("has_marker", ROLLUP_TABLE),
+        ("marker_error", ROLLUP_TABLE),
+    ):
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeClient:
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                q_params = params or {}
+                calls.append((sql, q_params))
+                if "/* insight:history */" in sql:
+                    return [
+                        {
+                            "earliest": b_start,
+                            "window_total": 100,
+                            "window_invalid_status": 0,
+                            "baseline_invalid_status": 0,
+                            "captured": ALL_CAPTURED,
+                            "insight_mask": insight_capture_mask({"url", "status"}),
+                            "hours": all_hours,
+                            "hour_rows": [5] * len(all_hours),
+                            "hour_checksums": [str(h * 7) for h in all_hours],
+                        }
+                    ]
+                if "/* insight:rollup_repair_markers */" in sql:
+                    if mode == "marker_error":
+                        raise RuntimeError("marker check unavailable")
+                    return [{"1": 1}] if mode == "has_marker" else []
+                if "/* insight:rollup_coverage */" in sql:
+                    return [
+                        {"shape": shape, "hour": str(h), "covered_rows": "5", "batch_checksum": str(h * 7)}
+                        for shape in ROLLUP_SHAPES
+                        for h in cov_hours
+                    ]
+                return []
+
+        service = SimpleNamespace(
+            service_id=f"svc-cov-mode-{mode}",
+            client=_FakeClient(),
+            cursor_secret=b"hs-cov-secret-32-bytes-long!!",
+            request_watermark=lambda: end,
+        )
+        try:
+            evaluator._evaluate(
+                service,  # type: ignore[arg-type]
+                1.0,
+                2.0,
+                None,
+                end.isoformat(),
+                False,
+                "",
+                {},
+                frozenset({"url", "status", "timestamp"}),
+                bypass_history_cache=True,
+            )
+        finally:
+            evaluator._INSIGHTS_HISTORY_CACHE.clear()
+            evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+            evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+            evaluator._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+
+        marker_sql_seen, marker_params = next((q, p) for q, p in calls if "/* insight:rollup_repair_markers */" in q)
+        assert "FINAL" not in marker_sql_seen
+        assert marker_params == {
+            "service_id": f"svc-cov-mode-{mode}",
+            "min_span": b_start,
+            "max_span": w_start,
+        }
+        cov_sql_seen = next(q for q, _ in calls if "/* insight:rollup_coverage */" in q)
+        assert f"FROM {expected_table} WHERE " in cov_sql_seen
+        err_params = next(p for q, p in calls if "/* insight:error_spikes */" in q)
+        assert (err_params["rollup_start"], err_params["rollup_end"]) == (b_start, w_start)
+
+
+_CHDB_COVERAGE_REPAIR_FAST_PATH_SCRIPT = r"""
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import chdb
+
+from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
+from backend.high_scale.insights import evaluator
+from backend.high_scale.insights.rollup import (
+    ROLLUP_BASE_TABLE,
+    ROLLUP_SHAPES,
+    ROLLUP_TABLE,
+    coverage_sql_for_spans,
+)
+from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS fla_cov_fast_path")
+session.query("USE fla_cov_fast_path")
+for stmt in clickhouse_single_node_ddl():
+    session.query(stmt)
+
+b_ok = "00000000-0000-0000-0000-000000000401"
+b_rep = "00000000-0000-0000-0000-000000000402"
+b_pending = "00000000-0000-0000-0000-000000000403"
+for bid, state in ((b_ok, "visible"), (b_rep, "visible"), (b_pending, "pending")):
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+        f"VALUES ('{bid}', 'svc-cov', 'request', 1, 'd', 5, {5 if state == 'visible' else 0}, 1, '{state}', 2)"
+    )
+
+for shape in ROLLUP_SHAPES:
+    session.query(
+        "INSERT INTO request_insight_hourly_v2 "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count) VALUES "
+        f"('svc-cov', '2026-11-25 10:00:00', '{shape}', '{b_ok}', 'visible', '/', 'US', 5.0, 5), "
+        f"('svc-cov', '2026-11-25 10:00:00', '{shape}', '{b_pending}', 'pending', '/', 'US', 99.0, 99), "
+        f"('svc-cov', '2026-11-25 11:00:00', '{shape}', '{b_rep}', 'visible', '/', 'US', 5.0, 5)"
+    )
+
+# Markers outside [10:00, 12:00) or for another service must NOT trigger fallback.
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+    f"('svc-cov', '2026-11-25 09:00:00', '{b_ok}', 1, 'c0'), "
+    f"('svc-cov', '2026-11-25 12:00:00', '{b_ok}', 1, 'c2'), "
+    f"('svc-other', '2026-11-25 10:00:00', '{b_ok}', 1, 'co')"
+)
+
+
+def _bind(sql: str, params: dict) -> str:
+    bound = sql
+    for key, val in params.items():
+        if isinstance(val, datetime):
+            ts = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+            bound = bound.replace(f"{{{key}:DateTime64(3)}}", f"toDateTime64('{ts}', 3, 'UTC')")
+        else:
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            bound = bound.replace(f"{{{key}:String}}", f"'{escaped}'")
+    return bound
+
+
+def _query_rows(sql: str, params: dict, analyzer: int = 1) -> list[dict]:
+    res = session.query(f"{_bind(sql, params)} SETTINGS enable_analyzer = {analyzer}", "JSONEachRow")
+    return [json.loads(line) for line in str(res).splitlines() if line.strip()]
+
+
+def _batch_checksum(batch_id: str, row_count: int) -> str:
+    return str(
+        session.query(
+            f"SELECT cityHash64(toUUID('{batch_id}')) * toUInt64({row_count})",
+            "TabSeparated",
+        )
+    ).strip()
+
+
+def _sorted_cov(rows: list[dict]) -> list[tuple[str, int, int, int]]:
+    return sorted(
+        (str(r["shape"]), int(str(r["hour"])), int(str(r["covered_rows"])), int(str(r["batch_checksum"])))
+        for r in rows
+    )
+
+
+b_start = datetime(2026, 11, 25, 10, 0, tzinfo=UTC)
+w_start = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
+h10 = int(b_start.timestamp())
+h11 = int((b_start + timedelta(hours=1)).timestamp())
+cs_ok_5 = _batch_checksum(b_ok, 5)
+cs_rep_5 = _batch_checksum(b_rep, 5)
+cs_rep_7 = _batch_checksum(b_rep, 7)
+cov_params = {"service_id": "svc-cov", "coverage_start": b_start, "coverage_end": w_start}
+spans = [(h10, int(w_start.timestamp()))]
+
+# (a) Repair-marker-free range: base table matches _effective identically under analyzer 0 and 1.
+for analyzer in (0, 1):
+    base_rows = _sorted_cov(_query_rows(coverage_sql_for_spans(spans, table=ROLLUP_BASE_TABLE), cov_params, analyzer))
+    eff_rows = _sorted_cov(_query_rows(coverage_sql_for_spans(spans, table=ROLLUP_TABLE), cov_params, analyzer))
+    assert base_rows == eff_rows and len(base_rows) == 2 * len(ROLLUP_SHAPES), (analyzer, base_rows, eff_rows)
+    assert all(r[2] == 5 for r in base_rows)
+
+
+def _eval_with_chdb(
+    *,
+    hour_rows: list[int],
+    hour_checksums: list[str],
+    eval_window_hours: float,
+    eval_baseline_hours: float,
+    eval_end: datetime,
+) -> list[tuple[str, dict]]:
+    calls: list[tuple[str, dict]] = []
+    eval_w_start = eval_end - timedelta(hours=eval_window_hours)
+    eval_b_start = eval_w_start - timedelta(hours=eval_baseline_hours)
+    eval_hours = [int((eval_b_start + timedelta(hours=i)).timestamp()) for i in range(int(eval_baseline_hours + eval_window_hours))]
+
+    class _ChdbEvalClient:
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            q_params = params or {}
+            calls.append((sql, q_params))
+            if "/* insight:history */" in sql:
+                return [
+                    {
+                        "earliest": eval_b_start,
+                        "window_total": 100,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": ALL_CAPTURED,
+                        "insight_mask": insight_capture_mask({"url", "status"}),
+                        "hours": eval_hours,
+                        "hour_rows": hour_rows,
+                        "hour_checksums": hour_checksums,
+                    }
+                ]
+            if "/* insight:rollup_repair_markers */" in sql or "/* insight:rollup_coverage */" in sql:
+                return _query_rows(sql, q_params, analyzer=1)
+            return []
+
+    svc = SimpleNamespace(
+        service_id="svc-cov",
+        client=_ChdbEvalClient(),
+        cursor_secret=b"hs-cov-secret-32-bytes-long!!",
+        request_watermark=lambda: eval_end,
+    )
+    try:
+        evaluator._evaluate(
+            svc,
+            eval_window_hours,
+            eval_baseline_hours,
+            None,
+            eval_end.isoformat(),
+            False,
+            "",
+            {},
+            frozenset({"url", "status", "timestamp"}),
+            bypass_history_cache=True,
+        )
+    finally:
+        evaluator._INSIGHTS_HISTORY_CACHE.clear()
+        evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+        evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+        evaluator._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+    return calls
+
+
+clean_calls = _eval_with_chdb(
+    hour_rows=[5, 5, 5],
+    hour_checksums=[cs_ok_5, cs_rep_5, cs_ok_5],
+    eval_window_hours=1.0,
+    eval_baseline_hours=2.0,
+    eval_end=end,
+)
+clean_marker_sql = next(q for q, _ in clean_calls if "/* insight:rollup_repair_markers */" in q)
+assert "FINAL" not in clean_marker_sql
+clean_cov_sql = next(q for q, _ in clean_calls if "/* insight:rollup_coverage */" in q)
+assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in clean_cov_sql
+clean_err_params = next(p for q, p in clean_calls if "/* insight:error_spikes */" in q)
+assert (clean_err_params["rollup_start"], clean_err_params["rollup_end"]) == (b_start, w_start)
+
+# (b) Add two repair generations at 11:00 (gen 1 stale=99, gen 2 latest=7 vs base=5).
+for shape in ROLLUP_SHAPES:
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count, repair_generation, source_checksum) VALUES "
+        f"('svc-cov', '2026-11-25 11:00:00', '{shape}', '{b_rep}', 'visible', '/', 'US', 99.0, 99, 1, 'r1'), "
+        f"('svc-cov', '2026-11-25 11:00:00', '{shape}', '{b_rep}', 'visible', '/', 'US', 7.0, 7, 2, 'r2')"
+    )
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+    f"('svc-cov', '2026-11-25 11:00:00', '{b_rep}', 1, 'r1'), "
+    f"('svc-cov', '2026-11-25 11:00:00', '{b_rep}', 2, 'r2')"
+)
+
+repaired_calls = _eval_with_chdb(
+    hour_rows=[5, 7, 5],
+    hour_checksums=[cs_ok_5, cs_rep_7, cs_ok_5],
+    eval_window_hours=1.0,
+    eval_baseline_hours=2.0,
+    eval_end=end,
+)
+repaired_cov_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_coverage */" in q)
+assert f"FROM {ROLLUP_TABLE} WHERE " in repaired_cov_sql
+repaired_err_params = next(p for q, p in repaired_calls if "/* insight:error_spikes */" in q)
+assert (repaired_err_params["rollup_start"], repaired_err_params["rollup_end"]) == (b_start, w_start)
+
+# Direct _effective parity across analyzer 0 and 1 sees repaired count 7 at 11:00 (not base 5 or stale 99).
+for analyzer in (0, 1):
+    base_rows = _sorted_cov(_query_rows(coverage_sql_for_spans(spans, table=ROLLUP_BASE_TABLE), cov_params, analyzer))
+    eff_rows = _sorted_cov(_query_rows(coverage_sql_for_spans(spans, table=ROLLUP_TABLE), cov_params, analyzer))
+    assert base_rows != eff_rows
+    h10_rows = [r for r in eff_rows if r[1] == h10]
+    h11_rows = [r for r in eff_rows if r[1] == h11]
+    assert len(h10_rows) == len(ROLLUP_SHAPES) and all(r[2] == 5 for r in h10_rows)
+    assert len(h11_rows) == len(ROLLUP_SHAPES) and all(r[2] == 7 for r in h11_rows)
+
+# Single-hour range [10:00, 11:00) excludes the 11:00 repair marker and still uses the base table.
+h10_calls = _eval_with_chdb(
+    hour_rows=[5, 7],
+    hour_checksums=[cs_ok_5, cs_rep_7],
+    eval_window_hours=1.0,
+    eval_baseline_hours=1.0,
+    eval_end=w_start,
+)
+h10_cov_sql = next(q for q, _ in h10_calls if "/* insight:rollup_coverage */" in q)
+assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in h10_cov_sql
+h10_err_params = next(p for q, p in h10_calls if "/* insight:error_spikes */" in q)
+assert (h10_err_params["rollup_start"], h10_err_params["rollup_end"]) == (b_start, datetime(2026, 11, 25, 11, 0, tzinfo=UTC))
+
+print("CHDB_COVERAGE_REPAIR_FAST_PATH_OK")
+"""
+
+
+def test_coverage_sql_repair_marker_fast_path_chdb_parity() -> None:
+    _run_chdb_script(_CHDB_COVERAGE_REPAIR_FAST_PATH_SCRIPT, marker="CHDB_COVERAGE_REPAIR_FAST_PATH_OK")
