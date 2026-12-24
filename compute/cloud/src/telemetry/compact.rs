@@ -910,7 +910,9 @@ fn is_compactable<R: Runtime>(store: &Store<'_, R>, prefix: &str, key: &str) -> 
 
 fn open_day_interval_s(kind: LogKind) -> i64 {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry => OPEN_DAY_INTERVAL_S,
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
+            OPEN_DAY_INTERVAL_S
+        }
         _ => QUIET_OPEN_DAY_INTERVAL_S,
     }
 }
@@ -1932,11 +1934,15 @@ pub(in crate::telemetry) mod tests {
 
         #[test]
         fn quiet_kinds_use_six_hour_open_day_interval() {
-            assert_eq!(open_day_interval_s(LogKind::ApiTelemetry), 3600);
-            assert_eq!(open_day_interval_s(LogKind::FosUsage), 3600);
             for kind in [
+                LogKind::ApiTelemetry,
+                LogKind::FosUsage,
                 LogKind::CronRuns,
                 LogKind::IngestFiles,
+            ] {
+                assert_eq!(open_day_interval_s(kind), 3600);
+            }
+            for kind in [
                 LogKind::AdminAudit,
                 LogKind::PlatformErrors,
                 LogKind::StorageInventory,
@@ -1954,7 +1960,13 @@ pub(in crate::telemetry) mod tests {
                 for d in (day - 2)..day {
                     checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(now));
                 }
-                let at = if matches!(k, LogKind::CronRuns | LogKind::ApiTelemetry) {
+                let at = if matches!(
+                    k,
+                    LogKind::CronRuns
+                        | LogKind::IngestFiles
+                        | LogKind::ApiTelemetry
+                        | LogKind::AdminAudit
+                ) {
                     now - 3600
                 } else {
                     now
@@ -1976,8 +1988,10 @@ pub(in crate::telemetry) mod tests {
             };
             log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
             let lists = rt.list_prefixes.borrow().clone();
+            assert!(lists.iter().any(|p| p.contains("/cron_runs/")));
+            assert!(lists.iter().any(|p| p.contains("/ingest_files/")));
             assert!(lists.iter().any(|p| p.contains("/api_telemetry/")));
-            assert!(lists.iter().all(|p| !p.contains("/cron_runs/")));
+            assert!(lists.iter().all(|p| !p.contains("/admin_audit/")));
         }
 
         #[test]

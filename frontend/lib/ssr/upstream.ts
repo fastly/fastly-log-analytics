@@ -497,7 +497,7 @@ export async function fetchCronRunsServerSide(
 
   return parseSsrJson(
     await ssrUpstreamGet({
-      path: '/api/cron-runs?page=1&per_page=500',
+      path: '/api/cron-runs?page=1&per_page=50',
       logPrefix: 'ssr/logs',
       timeoutMs: 300,
       extraHeaders: { 'X-Fastly-Service-Id': serviceId },
