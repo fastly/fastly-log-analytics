@@ -3557,3 +3557,87 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
 
     lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_city and "WHERE city != '' GROUP BY city, region, country" in lat_city
+
+
+def test_r23_hs_insight_tier2_sql_shape() -> None:
+    from backend.high_scale.insights.batches import (
+        _build_beaconing,
+        _build_origin_perf,
+        _build_url_perf,
+        _build_url_perf_candidates,
+    )
+
+    orig_sql, _ = _build_origin_perf(
+        {"origin_latency_spike", "timeout_split"},
+        present={"ottfb", "url", "oconnect_ms"},
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=168.0,
+    )
+    assert "round(w_p95, 1) AS url_p95_ms" in orig_sql
+    assert orig_sql.count("quantileTDigestIf(0.95)(ottfb, is_w)") == 1
+    assert orig_sql.endswith("HAVING g_url = 1 OR w_reqs >= 10 ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11")
+
+    guarded_gaps = (
+        "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
+        "CAST([], 'Array(Int64)')) AS gaps_arr"
+    )
+    for stride in (1, 20):
+        bcn_sql, _ = _build_beaconing(
+            {"repeated_patterns", "repeated_patterns_fp"},
+            present={"ja4"},
+            rollup_span=None,
+            filter_clause="",
+            row_sample_stride=stride,
+        )
+        assert guarded_gaps in bcn_sql
+
+    url_present = {"url", "elapsed"}
+    url_cand_sql = _build_url_perf_candidates(
+        {"latency_regression"}, present=url_present, rollup_span=None, filter_clause=""
+    )
+    assert "AND (custom_fields['elapsed'] != '') WHERE (url != '')" in url_cand_sql
+
+    url_fallback_sql, _ = _build_url_perf(
+        {"latency_regression"}, present=url_present, rollup_span=None, filter_clause="", candidates={"url": None}
+    )
+    assert "AND (custom_fields['elapsed'] != '') WHERE (url != '')" in url_fallback_sql
+    assert "WHERE url != '' " in url_fallback_sql.split("FROM base", 1)[1]
+
+    c_params: dict[str, Any] = {}
+    url_pre_sql, _ = _build_url_perf(
+        {"latency_regression"},
+        present=url_present,
+        rollup_span=None,
+        filter_clause="",
+        candidates={"url": ["/api/v1"]},
+        candidate_params=c_params,
+    )
+    assert (
+        "AND (custom_fields['elapsed'] != '' AND url IN JSONExtract({cand_url_0:String}, 'Array(String)')) "
+        "WHERE (url != '')"
+    ) in url_pre_sql
+    assert "WHERE url != '' " not in url_pre_sql.split("FROM base", 1)[1]
+
+    assert sql_queries._STALE_CHROME_WIN_FILTER.count("extract(") == 1
+    assert "AS _chrome_ver) != '' AND toInt32OrZero(_chrome_ver) < 131" in sql_queries._STALE_CHROME_WIN_FILTER
+    b_start = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
+    w_start = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
+    now = datetime(2026, 11, 28, 0, 0, tzinfo=UTC)
+    stale_sql = sql_queries._base_sql(
+        sql_queries.DETECTIONS["stale_browser_version"],
+        "stale_browser_version",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    stale_pre, stale_where = stale_sql.split("FROM request_facts PREWHERE ", 1)[1].split(
+        " WHERE (positionCaseInsensitive", 1
+    )
+    assert "AS _chrome_ver) != '' AND toInt32OrZero(_chrome_ver) < 131" in stale_pre
+    assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" in stale_where
+    assert "IN (SELECT extract(custom_fields['ua']" in stale_where
+    assert "chrome_version != ''" not in stale_where
+    assert "toInt32OrZero(chrome_version)" not in stale_where

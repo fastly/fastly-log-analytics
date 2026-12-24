@@ -595,8 +595,8 @@ _CRAWLER_WIN_SCOPE = " AND ".join(visible_fact_clauses("request"))
 _STALE_CHROME_WIN_FILTER = (
     "custom_fields['ua'] != '' AND positionCaseInsensitive(custom_fields['ua'], 'chrome') > 0 "
     "AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], ['bot', 'crawler', 'spider']) "
-    r"AND extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') != '' "
-    r"AND toInt32OrZero(extract(custom_fields['ua'], 'Chrome/([0-9]+)\.')) < 131"
+    r"AND (extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') AS _chrome_ver) != '' "
+    "AND toInt32OrZero(_chrome_ver) < 131"
 )
 _STALE_CHROME_IN_WINDOW = (
     r"chrome_version IN (SELECT extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') FROM request_facts "
@@ -998,7 +998,6 @@ DETECTIONS: dict[str, Detection] = {
         row_filter=(
             "positionCaseInsensitive(ua, 'chrome') > 0 "
             "AND NOT multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider']) "
-            "AND chrome_version != '' AND toInt32OrZero(chrome_version) < 131 "
             f"AND {_STALE_CHROME_IN_WINDOW}"
         ),
         prewhere=_STALE_CHROME_WIN_FILTER,

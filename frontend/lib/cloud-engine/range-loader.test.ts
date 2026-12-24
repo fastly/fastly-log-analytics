@@ -3771,4 +3771,422 @@ describe("Cloud first-page analytical range loading", () => {
       delete mutableSource.hasFile;
     }
   });
+
+  describe("skippedFileMemo", () => {
+    beforeEach(() => {
+      resetRangeLoaderCache();
+    });
+    afterEach(() => {
+      resetRangeLoaderCache();
+    });
+
+    it("memoizes reqAny and emptyFile skips before wholeFirst packing across wider windows and columns", async () => {
+      Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+      const skipBuf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 400,
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 400 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+          { name: "status", type: "INT32", data: Array.from({ length: 400 }, () => 200) },
+          { name: "url", type: "STRING", data: Array.from({ length: 400 }, (_, i) => `/skip/${String(i).padStart(4, "0")}/${"s".repeat(420)}`) },
+        ],
+      });
+      const keepBuf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 200,
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 200 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+          { name: "edge_score", type: "INT32", data: Array.from({ length: 200 }, () => 85) },
+          { name: "url", type: "STRING", data: Array.from({ length: 200 }, (_, i) => `/keep/${String(i).padStart(4, "0")}/${"k".repeat(420)}`) },
+        ],
+      });
+      const allNullBuf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 200,
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 200 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+          { name: "edge_score", type: "INT32", data: Array.from({ length: 200 }, () => null) },
+        ],
+      });
+      const emptyBuf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [] },
+          { name: "status", type: "INT32", data: [] },
+        ],
+      });
+      expect(skipBuf.byteLength).toBeLessThanOrEqual(DEFAULT_WHOLE_READ_LIMITS.anyUpToBytes);
+      expect(keepBuf.byteLength).toBeLessThanOrEqual(DEFAULT_WHOLE_READ_LIMITS.anyUpToBytes);
+      expect(skipBuf.byteLength).toBeGreaterThan(keepBuf.byteLength);
+
+      const skipFile: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-skip-absent.parquet",
+        start: from,
+        end: new Date(Date.parse(from) + 7_200_000).toISOString(),
+        size: skipBuf.byteLength,
+        rows: 400,
+        etag: '"memo-skip-1"',
+      };
+      const keepFile: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-keep-scored.parquet",
+        start: from,
+        end: new Date(Date.parse(from) + 3_600_000).toISOString(),
+        size: keepBuf.byteLength,
+        rows: 200,
+        etag: '"memo-keep-1"',
+      };
+      const allNullFile: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-skip-null.parquet",
+        size: allNullBuf.byteLength,
+        rows: 200,
+        etag: '"memo-null-1"',
+      };
+      const emptyFile: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-skip-empty.parquet",
+        size: emptyBuf.byteLength,
+        rows: 0,
+        etag: '"memo-empty-1"',
+      };
+      const buffers = new Map<string, ArrayBuffer>([
+        [skipFile.key, skipBuf],
+        [keepFile.key, keepBuf],
+        [allNullFile.key, allNullBuf],
+        [emptyFile.key, emptyBuf],
+      ]);
+      const hasFileCalls: string[] = [];
+      const mutableSource = source as unknown as {
+        hasFile?: (key: string, mode?: { identity?: string; expectedEtag?: string }) => Promise<boolean>;
+      };
+      mutableSource.hasFile = async (key: string) => {
+        hasFileCalls.push(key);
+        return false;
+      };
+      try {
+        source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) =>
+          buffers.get(entry.key)!.slice(start, end));
+        source.fetchFile.mockImplementation(async (key: string) => ({
+          bytes: buffers.get(key)!.slice(0), cached: false,
+        }));
+        const maxBytes = Math.ceil((skipBuf.byteLength + 0.3 * keepBuf.byteLength) / 0.85);
+        vi.mocked(fetchManifest).mockResolvedValue({ files: [skipFile, keepFile], complete: true });
+
+        const first = await ensureCloudRange(from, to, signal, ["request"], {
+          serviceId: "fixture-service",
+          projection: {
+            columns: ["timestamp", "edge_score"],
+            requireAnyColumns: ["edge_score"],
+            maxBytes,
+          },
+        });
+        expect(await first.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 200 }]);
+        first.release?.();
+        expect(source.fetchFile.mock.calls.map(([key]) => key)).toContain(skipFile.key);
+        expect(source.fetchFile.mock.calls.map(([key]) => key)).not.toContain(keepFile.key);
+        expect(source.fetchRange.mock.calls.map(([entry]) => (entry as ManifestFile).key)).toContain(keepFile.key);
+
+        await getDuckDBEngine().reset();
+        source.fetchFile.mockClear();
+        source.fetchRange.mockClear();
+        source.readDerivedFile.mockClear();
+        hasFileCalls.length = 0;
+
+        const widerFrom = new Date(Date.parse(from) - 86_400_000).toISOString();
+        const widerTo = new Date(Date.parse(to) + 86_400_000).toISOString();
+        const second = await ensureCloudRange(widerFrom, widerTo, signal, ["request"], {
+          serviceId: "fixture-service",
+          projection: {
+            columns: ["timestamp", "edge_score", "status"],
+            requireAnyColumns: ["edge_score"],
+            maxBytes,
+            wider: { from: new Date(Date.parse(from) - 2 * 86_400_000).toISOString(), columns: ["url"] },
+          },
+        });
+        expect(await second.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 200 }]);
+        second.release?.();
+        expect(source.fetchFile.mock.calls.map(([key]) => key)).not.toContain(skipFile.key);
+        expect(source.fetchRange.mock.calls.map(([entry]) => (entry as ManifestFile).key)).not.toContain(skipFile.key);
+        expect(source.readDerivedFile.mock.calls.map(([key]) => key)).not.toContain(skipFile.key);
+        expect(hasFileCalls).not.toContain(skipFile.key);
+        expect(source.fetchFile.mock.calls.map(([key]) => key)).toContain(keepFile.key);
+        expect(source.fetchRange.mock.calls.map(([entry]) => (entry as ManifestFile).key)).not.toContain(keepFile.key);
+
+        vi.mocked(fetchManifest).mockResolvedValue({ files: [allNullFile, emptyFile], complete: true });
+        await getDuckDBEngine().reset();
+        (await ensureCloudRange(from, to, signal, ["request"], {
+          serviceId: "fixture-service",
+          projection: { columns: ["timestamp", "edge_score"], requireAnyColumns: ["edge_score"] },
+        })).release?.();
+
+        await getDuckDBEngine().reset();
+        source.fetchFile.mockClear();
+        source.fetchRange.mockClear();
+        source.readDerivedFile.mockClear();
+        hasFileCalls.length = 0;
+
+        (await ensureCloudRange(widerFrom, widerTo, signal, ["request"], {
+          serviceId: "fixture-service",
+          projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"] },
+        })).release?.();
+        expect(source.fetchFile).not.toHaveBeenCalled();
+        expect(source.fetchRange).not.toHaveBeenCalled();
+        expect(source.readDerivedFile).not.toHaveBeenCalled();
+        expect(hasFileCalls).toEqual([]);
+      } finally {
+        delete mutableSource.hasFile;
+      }
+    });
+
+    it("scopes rgEmpty memos to per-file time bounds and canonical filters without poisoning wider windows or other filters", async () => {
+      const baseMs = Date.parse(from);
+      const multiBuf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 2,
+        columnData: [
+          {
+            name: "timestamp",
+            type: "TIMESTAMP",
+            data: [
+              new Date(baseMs),
+              new Date(baseMs + 1000),
+              new Date(baseMs + 3_600_000),
+              new Date(baseMs + 3_601_000),
+            ],
+          },
+          { name: "status", type: "INT32", data: [200, 200, 503, 503] },
+        ],
+      });
+      const entry: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-rg-empty.parquet",
+        start: from,
+        end: new Date(baseMs + 7_200_000).toISOString(),
+        size: multiBuf.byteLength,
+        rows: 4,
+        etag: '"memo-rg-1"',
+      };
+      vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+      source.fetchRange.mockImplementation(async (_e: ManifestFile, start: number, end: number) =>
+        multiBuf.slice(start, end));
+
+      const narrowFrom = new Date(baseMs + 1_800_000).toISOString();
+      const narrowTo = new Date(baseMs + 2_400_000).toISOString();
+      const fullTo = new Date(baseMs + 7_200_000).toISOString();
+
+      (await ensureCloudRange(narrowFrom, narrowTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"] },
+      })).release?.();
+
+      source.fetchFile.mockClear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      (await ensureCloudRange(narrowFrom, narrowTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"] },
+      })).release?.();
+      expect(source.fetchFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+
+      const viaWider = await ensureCloudRange(narrowFrom, narrowTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"], wider: { from, columns: ["status"] } },
+      });
+      expect(await viaWider.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 2 }]);
+      viaWider.release?.();
+
+      await getDuckDBEngine().reset();
+      const fullRead = await ensureCloudRange(from, fullTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"] },
+      });
+      expect(await fullRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 4 }]);
+      fullRead.release?.();
+
+      await getDuckDBEngine().reset();
+      (await ensureCloudRange(from, fullTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: {
+          columns: ["timestamp", "status"],
+          filters: [{ field: "status", mode: "include", values: ["404"] }],
+        },
+      })).release?.();
+
+      source.fetchFile.mockClear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      (await ensureCloudRange(from, fullTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: {
+          columns: ["timestamp", "status"],
+          filters: [{ field: "status", mode: "include", values: ["404"] }],
+        },
+      })).release?.();
+      expect(source.fetchFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+
+      const otherFilter = await ensureCloudRange(from, fullTo, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: {
+          columns: ["timestamp", "status"],
+          filters: [{ field: "status", mode: "include", values: ["200"] }],
+        },
+      });
+      expect(await otherFilter.executeSql("SELECT count(*)::INT AS n FROM requests WHERE status = 200")).toEqual([{ n: 2 }]);
+      otherFilter.release?.();
+    });
+
+    it("does not cross-poison different requireAnyColumns sets", async () => {
+      const buf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 10,
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 10 }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+          { name: "prid", type: "STRING", data: Array.from({ length: 10 }, () => null) },
+          { name: "rid", type: "STRING", data: Array.from({ length: 10 }, (_, i) => `rid-${i}`) },
+        ],
+      });
+      const entry: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-reqany-distinct.parquet",
+        size: buf.byteLength,
+        rows: 10,
+        etag: '"memo-reqany-1"',
+      };
+      vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+      source.fetchRange.mockImplementation(async (_e: ManifestFile, start: number, end: number) =>
+        buf.slice(start, end));
+
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "prid", "rid"], requireAnyColumns: ["prid"] },
+      })).release?.();
+
+      source.fetchFile.mockClear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "prid", "rid"], requireAnyColumns: ["prid"] },
+      })).release?.();
+      expect(source.fetchFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+
+      const ridRead = await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "prid", "rid"], requireAnyColumns: ["rid"] },
+      });
+      expect(await ridRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 10 }]);
+      ridRead.release?.();
+    });
+
+    it("skips memoization without etag, clears on resetRangeLoaderCache, and evicts oldest entries past 2048", async () => {
+      const tinyBuf = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(Date.parse(from) + 1000)] },
+          { name: "status", type: "INT32", data: [200] },
+        ],
+      });
+      source.fetchRange.mockImplementation(async (_e: ManifestFile, start: number, end: number) =>
+        tinyBuf.slice(start, end));
+
+      const noEtagFile: ManifestFile = {
+        ...file,
+        key: "processed/request/memo-no-etag.parquet",
+        size: tinyBuf.byteLength,
+        rows: 1,
+      };
+      vi.mocked(fetchManifest).mockResolvedValue({ files: [noEtagFile], complete: true });
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"] },
+      })).release?.();
+      derived.clear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"] },
+      })).release?.();
+      expect(source.readDerivedFile).toHaveBeenCalled();
+      expect(source.fetchRange).toHaveBeenCalledTimes(1);
+
+      const resetFile: ManifestFile = { ...noEtagFile, key: "processed/request/memo-reset.parquet", etag: '"memo-reset-1"' };
+      vi.mocked(fetchManifest).mockResolvedValue({ files: [resetFile], complete: true });
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"] },
+      })).release?.();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"] },
+      })).release?.();
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+
+      resetRangeLoaderCache();
+      derived.clear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      (await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"] },
+      })).release?.();
+      expect(source.readDerivedFile).toHaveBeenCalled();
+      expect(source.fetchRange).toHaveBeenCalledTimes(1);
+
+      resetRangeLoaderCache();
+      derived.clear();
+      const makeLruFile = (i: number): ManifestFile => ({
+        ...file,
+        key: `processed/request/memo-lru-${i}.parquet`,
+        size: tinyBuf.byteLength,
+        rows: 1,
+        etag: `"memo-lru-${i}"`,
+      });
+      const probeBatch = async (entries: ManifestFile[]) => {
+        vi.mocked(fetchManifest).mockResolvedValue({ files: entries, complete: true });
+        (await ensureCloudRange(from, to, signal, ["request"], {
+          serviceId: "fixture-service",
+          projection: { columns: ["timestamp", "status"], requireAnyColumns: ["edge_score"], maxFiles: 1024 },
+        })).release?.();
+      };
+      await probeBatch([makeLruFile(0)]);
+      await probeBatch(Array.from({ length: 1024 }, (_, i) => makeLruFile(i + 1)));
+      await probeBatch(Array.from({ length: 1023 }, (_, i) => makeLruFile(i + 1025)));
+
+      derived.clear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+      await probeBatch([makeLruFile(0)]);
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+
+      await probeBatch([makeLruFile(2048)]);
+      derived.clear();
+      source.fetchRange.mockClear();
+      source.readDerivedFile.mockClear();
+
+      await probeBatch([makeLruFile(0)]);
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+
+      await probeBatch([makeLruFile(2048)]);
+      expect(source.readDerivedFile).not.toHaveBeenCalled();
+      expect(source.fetchRange).not.toHaveBeenCalled();
+
+      await probeBatch([makeLruFile(1)]);
+      expect(source.readDerivedFile).toHaveBeenCalled();
+      expect(source.fetchRange).toHaveBeenCalledTimes(1);
+    });
+  });
 });

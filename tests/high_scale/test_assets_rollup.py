@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -310,7 +310,14 @@ def _sample_events() -> tuple[dict[str, Any], ...]:
     return tuple(base)
 
 
-def _seed_chdb(sess: Any, events: tuple[dict[str, Any], ...], *, include_rollups: bool = True) -> dict[str, str]:
+def _seed_chdb(
+    sess: Any,
+    events: tuple[dict[str, Any], ...],
+    *,
+    include_rollups: bool = True,
+    skip_dim_minutes: frozenset[str] = frozenset(),
+    skip_hotspot_minutes: frozenset[str] = frozenset(),
+) -> dict[str, str]:
     bids = {
         "request": str(uuid4()),
         "request_aggregate": str(uuid4()),
@@ -371,7 +378,8 @@ def _seed_chdb(sess: Any, events: tuple[dict[str, Any], ...], *, include_rollups
         ]
         if agg_values:
             sess.query("INSERT INTO request_aggregates VALUES " + ", ".join(agg_values))
-        if proj.assets.dimension_rows:
+        dim_rows = [r for r in proj.assets.dimension_rows if r["bucket_start"][:16] not in skip_dim_minutes]
+        if dim_rows:
             _insert_publication(sess, bids["assets_dims"], "assets_dims")
             dim_vals = [
                 f"({_sql_lit(_SVC)}, {_sql_lit(datetime.fromisoformat(r['bucket_start']))}, "
@@ -379,17 +387,18 @@ def _seed_chdb(sess: Any, events: tuple[dict[str, Any], ...], *, include_rollups
                 f"{r['is_compressed']}, {r['is_compressible']}, {r['requests']}, {r['bytes']}, "
                 f"{r['missing_ttl']}, {r['missing_encoding']}, {r['capture_v1']}, {r['semantic_version']}, "
                 f"'{bids['assets_dims']}', 'visible')"
-                for r in proj.assets.dimension_rows
+                for r in dim_rows
             ]
             sess.query("INSERT INTO assets_minute_dims VALUES " + ", ".join(dim_vals))
-        if proj.assets.hotspot_rows:
+        hs_rows = [r for r in proj.assets.hotspot_rows if r["bucket_start"][:16] not in skip_hotspot_minutes]
+        if hs_rows:
             _insert_publication(sess, bids["assets_hotspots"], "assets_hotspots")
             hs_vals = [
                 f"({_sql_lit(_SVC)}, {_sql_lit(datetime.fromisoformat(r['bucket_start']))}, "
                 f"{_sql_lit(r['kind'])}, {_sql_lit(r['url'])}, {r['status']}, {_sql_lit(r['asset_type'])}, "
                 f"{r['requests']}, {r['bytes']}, {float(r['ttl_sum'])}, {r['ttl_count']}, {r['semantic_version']}, "
                 f"'{bids['assets_hotspots']}', 'visible')"
-                for r in proj.assets.hotspot_rows
+                for r in hs_rows
             ]
             sess.query("INSERT INTO assets_minute_hotspots VALUES " + ", ".join(hs_vals))
     return bids
@@ -627,15 +636,25 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     assert not any("assets:combined" in s for s in client.calls)
     assert not any("assets:rollup_combined" in s for s in client.calls)
 
-    # Uncovered minute in request_aggregates forces fallback.
+    # Bounded uncovered minute in request_aggregates stays on rollup with raw-leg gap fill.
     sess.query(
         f"INSERT INTO request_aggregates VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
         f"'status', '200', 1, '{bids['request_aggregate']}', 'visible')"
     )
     _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_gap = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:10:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
     client.calls.clear()
-    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:10:00Z")
-    assert any("assets:combined" in s for s in client.calls)
+    rollup_gap = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:10:00Z"
+    )
+    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert not any("assets:combined" in s for s in client.calls)
+    assert _normalized_payload(rollup_gap) == _normalized_payload(raw_gap)
 
     # Legacy semantic_version row in assets_minute_dims forces fallback.
     legacy_bid = str(uuid4())
@@ -766,3 +785,227 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     client.calls.clear()
     hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
     assert any("assets:combined" in s for s in client.calls)
+
+
+def test_assets_rollup_partial_uncovered_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import config as svcconfig
+
+    chdb = pytest.importorskip("chdb")
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {"service_id": _SVC})
+    monkeypatch.setattr(
+        svcconfig,
+        "active_log_field_ids",
+        lambda _cfg: ["url", "cache", "ttl", "resp_header_content_encoding", "resp_bytes", "status"],
+    )
+    events = (
+        *_sample_events(),
+        {
+            "timestamp": "2026-12-20T10:04:15Z",
+            "url": "/assets/gap-four.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "22000",
+            "resp_header_content_encoding": "",
+            "ttl": "90",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:05:25Z",
+            "url": "/assets/gap-five.css",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "18000",
+            "resp_header_content_encoding": "",
+            "ttl": "45",
+            "pop": "LAX",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:06:10Z",
+            "url": "/assets/edge-six.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "14000",
+            "resp_header_content_encoding": "",
+            "ttl": "120",
+            "pop": "SFO",
+            "country": "US",
+        },
+    )
+    sess = chdb.session.Session()
+    _init_chdb_schema(sess)
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "1")
+    # Omit assets_minute_dims for 10:02 (keeping assets_minute_hotspots intact) and 10:04-10:05 (both tables).
+    _seed_chdb(
+        sess,
+        events,
+        skip_dim_minutes=frozenset({"2026-12-20T10:02", "2026-12-20T10:04", "2026-12-20T10:05"}),
+        skip_hotspot_minutes=frozenset({"2026-12-20T10:04", "2026-12-20T10:05"}),
+    )
+    client = _ChdbRealClient(sess)
+    svc = make_ch_test_service(client, _SVC, b"")
+
+    for start, end in (
+        ("2026-12-20T10:01:00Z", "2026-12-20T10:06:00Z"),
+        ("2026-12-20T10:00:30Z", "2026-12-20T10:06:30Z"),
+    ):
+        _clear_assets_memo()
+        monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+        client.calls.clear()
+        raw_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start, end)
+        assert any("assets:combined" in s for s in client.calls)
+
+        _clear_assets_memo()
+        monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+        client.calls.clear()
+        rollup_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start, end)
+        combined_sql = next(s for s in client.calls if "assets:rollup_combined" in s)
+        assert not any("assets:combined" in s for s in client.calls)
+        assert "Array(" not in combined_sql
+        assert "AND NOT (" in combined_sql
+        assert "toDateTime('2026-12-20 10:02:00', 'UTC')" in combined_sql
+        assert "toDateTime('2026-12-20 10:04:00', 'UTC')" in combined_sql
+        assert "toDateTime('2026-12-20 10:06:00', 'UTC')" in combined_sql
+        assert "10:05:00" not in combined_sql
+        assert "toDateTime64('2026-12-20 10:02:00.000', 3, 'UTC')" in combined_sql
+        assert "toDateTime64('2026-12-20 10:04:00.000', 3, 'UTC')" in combined_sql
+        assert "toDateTime64('2026-12-20 10:06:00.000', 3, 'UTC')" in combined_sql
+        assert _normalized_payload(rollup_res) == _normalized_payload(raw_res)
+
+    # All-uncovered subwindow (dim_rows == 0, uncovered_minutes > 0) falls back cleanly.
+    _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_empty_dims = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:04:00Z", "2026-12-20T10:06:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    client.calls.clear()
+    fallback_empty_dims = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:04:00Z", "2026-12-20T10:06:00Z"
+    )
+    assert any("assets:combined" in s for s in client.calls)
+    assert not any("assets:rollup_combined" in s for s in client.calls)
+    assert _normalized_payload(fallback_empty_dims) == _normalized_payload(raw_empty_dims)
+
+
+def test_assets_rollup_uncovered_cap_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    start_dt = datetime.fromisoformat("2026-12-20T10:00:00+00:00")
+    end_dt = datetime.fromisoformat("2026-12-20T14:00:00+00:00")
+    cap = hs_service._ASSETS_MAX_UNCOVERED_MINUTES
+    cap_buckets = [(start_dt + timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ") for i in range(cap)]
+
+    def _run_cov(cov_row: dict[str, Any]) -> tuple[Any, list[str]]:
+        calls: list[str] = []
+
+        def _handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "assets:rollup_coverage" in sql:
+                return [cov_row]
+            return []
+
+        client = SimpleNamespace(execute=_handler, _http=SimpleNamespace(_transport=object()))
+        svc = make_ch_test_service(client, _SVC, b"")
+        return hs_service._assets_rollup_rows(svc, start_dt, end_dt), calls
+
+    ok_res, ok_calls = _run_cov(
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": cap,
+            "uncovered_buckets": cap_buckets,
+        }
+    )
+    assert ok_res == ([], [])
+    assert any("assets:rollup_combined" in s for s in ok_calls)
+    assert f"groupArrayIf({cap})(" in ok_calls[0]
+
+    for bad_cov in (
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": cap + 1,
+            "uncovered_buckets": cap_buckets,
+        },
+        {
+            "dim_rows": 0,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": cap_buckets[:1],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 1,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": cap_buckets[:1],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 1,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": cap_buckets[:1],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 1,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": cap_buckets[:1],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": [],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": ["not-a-timestamp"],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": ["2026-12-20T10:01:30Z"],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": ["2026-12-20T09:59:00Z"],
+        },
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "pending_hotspots": 0,
+            "uncovered_minutes": 2,
+            "uncovered_buckets": [cap_buckets[0], cap_buckets[0]],
+        },
+    ):
+        res, calls = _run_cov(bad_cov)
+        assert res is None
+        assert not any("assets:rollup_combined" in s for s in calls)

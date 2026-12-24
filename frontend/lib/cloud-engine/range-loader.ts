@@ -45,6 +45,7 @@ const RANGE_CONCURRENCY = 16;
 const MAX_MEMORY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_MEMORY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
 const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
+const MAX_SKIPPED_FILE_MEMO_ENTRIES = 2048;
 const source = browserSource("");
 const requestReads = new WeakMap<Request, DuckDBReadContext>();
 const activeRangeDownloads = new Set<AbortController>();
@@ -77,6 +78,24 @@ const inflightProjections = new Map<string, SharedFlight<ProjectedBuild>>();
 const rangeLru = new Map<string, CachedRange>();
 let rangeLruBytes = 0;
 const rangesByFile = new Map<string, Set<CachedRange>>();
+const skippedFileMemo = new Set<string>();
+
+function hasSkippedFileMemo(key: string): boolean {
+  if (!skippedFileMemo.has(key)) return false;
+  skippedFileMemo.delete(key);
+  skippedFileMemo.add(key);
+  return true;
+}
+
+function rememberSkippedFile(key: string): void {
+  if (skippedFileMemo.has(key)) {
+    skippedFileMemo.delete(key);
+  } else if (skippedFileMemo.size >= MAX_SKIPPED_FILE_MEMO_ENTRIES) {
+    const oldest = skippedFileMemo.values().next().value;
+    if (oldest !== undefined) skippedFileMemo.delete(oldest);
+  }
+  skippedFileMemo.add(key);
+}
 
 function touchCachedRange(entry: CachedRange): void {
   rangeLru.delete(entry.id);
@@ -377,6 +396,7 @@ export function resetRangeLoaderCache(): void {
   rangeLru.clear();
   rangesByFile.clear();
   rangeLruBytes = 0;
+  skippedFileMemo.clear();
   resetProjectedReadCache();
   source.clearMemoryCache?.();
 }
@@ -599,9 +619,24 @@ export async function ensureCloudRange(
     const rangeFromMs = Date.parse(from);
     const rangeToMs = Date.parse(to);
     const rowGroupFilters = projection?.filters?.length ? projection.filters : null;
+    const sortedReqAny = requiredAnyColumns ? [...requiredAnyColumns].sort() : null;
+    const canonicalFilters = rowGroupFilters
+      ? [...new Set(rowGroupFilters.map((f) => JSON.stringify([f.field, f.mode, [...new Set(f.values)].sort()])))].sort()
+      : null;
+    const fileWinFrom = (file: typeof files[number]) =>
+      file.isWider && Number.isFinite(widerFromMs) ? Math.min(rangeFromMs, widerFromMs) : rangeFromMs;
+    const timeBoundsForFile = (file: typeof files[number]): [number, number] | null => {
+      const winFrom = fileWinFrom(file);
+      return Number.isFinite(winFrom) && Number.isFinite(rangeToMs) ? [winFrom, rangeToMs] : null;
+    };
+    const emptyFileMemoKey = (file: typeof files[number]) =>
+      JSON.stringify([wholeScope, file.footerKey, "emptyFile"]);
+    const reqAnyMemoKey = (file: typeof files[number]) =>
+      sortedReqAny ? JSON.stringify([wholeScope, file.footerKey, "reqAny", sortedReqAny]) : null;
+    const rgEmptyMemoKey = (file: typeof files[number]) =>
+      JSON.stringify([wholeScope, file.footerKey, "rgEmpty", timeBoundsForFile(file), canonicalFilters, sortedReqAny]);
     const planForFile = (file: typeof files[number], footer: ParquetFooter, bfBitmask: Uint8Array | null = null): ParquetProjection => {
-      const winFrom = file.isWider && Number.isFinite(widerFromMs)
-        ? Math.min(rangeFromMs, widerFromMs) : rangeFromMs;
+      const winFrom = fileWinFrom(file);
       const byTime = Number.isFinite(winFrom) && Number.isFinite(rangeToMs)
         ? timestampRowGroupFilter(footer.metadata, winFrom, rangeToMs) : null;
       const byFilters = rowGroupFilters ? filterRowGroupFilter(footer.metadata, rowGroupFilters) : null;
@@ -788,7 +823,22 @@ export async function ensureCloudRange(
       };
       if (projectedColumns) {
         loading.update({ stage: "files" });
-        const unknown = files.filter((file) => file.columns !== null && !engine.getFileMeta(file.scopedKey));
+        const isMemoSkipped = (file: typeof files[number]): boolean => {
+          if (!file.etag) return false;
+          if (hasSkippedFileMemo(emptyFileMemoKey(file))) return true;
+          const reqAnyKey = reqAnyMemoKey(file);
+          if (reqAnyKey && hasSkippedFileMemo(reqAnyKey)) return true;
+          return hasSkippedFileMemo(rgEmptyMemoKey(file));
+        };
+        const unknown: typeof files = [];
+        for (const file of files) {
+          if (file.columns === null || engine.getFileMeta(file.scopedKey)) continue;
+          if (isMemoSkipped(file)) {
+            skippedKeys.add(file.scopedKey);
+            continue;
+          }
+          unknown.push(file);
+        }
         if (unknown.some((file) => !(file.size > 0))) throw new Error("Cloud file listing has no file size to project");
         const residentPriorBytes = files.reduce(
           (sum, file) => sum + (engine.getFileMeta(file.scopedKey)?.byteLength ?? 0),
@@ -963,6 +1013,27 @@ export async function ensureCloudRange(
           }
           const plan = planForFile(file, footer, bfBitmask);
           if (plan.rowGroups.length === 0) {
+            if (file.etag && canPersistDerived()) {
+              if (footer.metadata.row_groups.length === 0) {
+                rememberSkippedFile(emptyFileMemoKey(file));
+              } else {
+                const reqAnyKey = reqAnyMemoKey(file);
+                let reqAnyEmpty = false;
+                if (reqAnyKey) {
+                  if (!plan.presentColumns.some((col) => requiredAnyColumns!.has(col))) {
+                    reqAnyEmpty = true;
+                  } else {
+                    const byRequiredAny = requireAnyColumnsRowGroupFilter(footer.metadata, requiredAnyColumns!);
+                    reqAnyEmpty = footer.metadata.row_groups.every((_, rg) => !byRequiredAny(rg));
+                  }
+                }
+                if (reqAnyKey && reqAnyEmpty) {
+                  rememberSkippedFile(reqAnyKey);
+                } else if (bfBitmask === null) {
+                  rememberSkippedFile(rgEmptyMemoKey(file));
+                }
+              }
+            }
             skippedKeys.add(file.scopedKey);
             probedCount += 1;
             return;
@@ -1045,8 +1116,10 @@ export async function ensureCloudRange(
         signal.throwIfAborted();
         if (requiredAnyColumns) {
           for (const file of files) {
+            const reqAnyKey = reqAnyMemoKey(file);
             const plan = plans.get(file.scopedKey);
             if (plan && !plan.presentColumns.some((col) => requiredAnyColumns.has(col))) {
+              if (file.etag && reqAnyKey && canPersistDerived()) rememberSkippedFile(reqAnyKey);
               skippedKeys.add(file.scopedKey);
               continue;
             }
@@ -1055,6 +1128,7 @@ export async function ensureCloudRange(
               try {
                 const cols: unknown = JSON.parse(stored.meta);
                 if (Array.isArray(cols) && !cols.some((col) => typeof col === "string" && requiredAnyColumns.has(col))) {
+                  if (file.etag && reqAnyKey && canPersistDerived()) rememberSkippedFile(reqAnyKey);
                   skippedKeys.add(file.scopedKey);
                 }
               } catch {

@@ -24,6 +24,7 @@ from .sql_queries import COLUMNS, Detection, build_pk_time_sample_clause
 
 ROLLUP_BASE_TABLE = "request_insight_hourly_v2"
 ROLLUP_TABLE = "request_insight_hourly_v2_effective"
+ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
 
 # Every rollup key column, in table order. ``url`` and ``country`` are request_facts columns;
 # the rest are ``custom_fields`` keys stored as ``cf_<key>``.
@@ -320,8 +321,25 @@ def coverage_sql() -> str:
     )
 
 
-def coverage_sql_for_spans(hour_spans: Sequence[tuple[int, int]] | None = None) -> str:
+def repair_marker_exists_sql() -> str:
+    """Conservative check for any repair marker in [min_span, max_span) without FINAL."""
+    return (
+        f"/* insight:rollup_repair_markers */ SELECT 1 FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+        "WHERE service_id={service_id:String} "
+        "AND bucket_start >= {min_span:DateTime64(3)} "
+        "AND bucket_start < {max_span:DateTime64(3)} "
+        "LIMIT 1"
+    )
+
+
+def coverage_sql_for_spans(
+    hour_spans: Sequence[tuple[int, int]] | None = None,
+    *,
+    table: str = ROLLUP_TABLE,
+) -> str:
     """Like ``coverage_sql`` but hashes each ``batch_id`` once per hour and prunes to uncached spans."""
+    if table not in (ROLLUP_TABLE, ROLLUP_BASE_TABLE):
+        raise ValueError(f"Unsupported rollup coverage table: {table!r}")
     scope = " AND ".join(visible_fact_clauses("request"))
     span_clause = (
         f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}"
@@ -333,7 +351,7 @@ def coverage_sql_for_spans(hour_spans: Sequence[tuple[int, int]] | None = None) 
         "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
         "FROM (SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, batch_id, "
         "sum(row_count) AS batch_rows "
-        f"FROM {ROLLUP_TABLE} WHERE {scope} "
+        f"FROM {table} WHERE {scope} "
         "AND bucket_start >= {coverage_start:DateTime64(3)} AND bucket_start < {coverage_end:DateTime64(3)}"
         f"{span_clause} GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
     )

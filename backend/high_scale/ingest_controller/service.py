@@ -91,6 +91,7 @@ from backend.repositories.utils.response_cache import (
 )
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 logger = logging.getLogger("backend.high_scale.ingest_controller")
 
@@ -909,6 +910,7 @@ def _with_assets_settings(service_id: str, payload: Mapping[str, Any]) -> dict[s
 
 
 ASSETS_ROLLUP_SEMANTIC_VERSION = 1
+_ASSETS_MAX_UNCOVERED_MINUTES = 120
 _ASSET_TYPE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Images", ("png", "jpg", "jpeg", "gif", "svg", "webp", "ico")),
     (
@@ -939,6 +941,40 @@ def _assets_edge_split(start_dt: datetime, end_dt: datetime) -> tuple[datetime, 
     if full_start >= full_end:
         return None
     return full_start, full_end, edge_params
+
+
+def _assets_uncovered_ranges(
+    cov: Mapping[str, Any], full_start: datetime, full_end: datetime
+) -> list[tuple[datetime, datetime]] | None:
+    uncovered_minutes = int(cov.get("uncovered_minutes") or 0)
+    if uncovered_minutes == 0:
+        return []
+    if uncovered_minutes < 0 or uncovered_minutes > _ASSETS_MAX_UNCOVERED_MINUTES:
+        return None
+    raw_buckets = cov.get("uncovered_buckets")
+    if not isinstance(raw_buckets, list) or len(raw_buckets) != uncovered_minutes:
+        return None
+    win_start = ensure_utc(full_start)
+    win_end = ensure_utc(full_end)
+    parsed: list[datetime] = []
+    for raw in raw_buckets:
+        if not isinstance(raw, str):
+            return None
+        dt = parse_iso_utc(raw)
+        if dt is None or dt.second != 0 or dt.microsecond != 0 or not (win_start <= dt < win_end):
+            return None
+        parsed.append(dt)
+    unique = sorted(set(parsed))
+    if len(unique) != uncovered_minutes:
+        return None
+    ranges: list[tuple[datetime, datetime]] = []
+    one_min = timedelta(minutes=1)
+    for dt in unique:
+        if ranges and ranges[-1][1] == dt:
+            ranges[-1] = (ranges[-1][0], dt + one_min)
+        else:
+            ranges.append((dt, dt + one_min))
+    return ranges
 
 
 def _assets_rollup_rows(
@@ -987,12 +1023,19 @@ def _assets_rollup_rows(
             dim_legacy,
             (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}) AS hs_legacy,
             (SELECT count() FROM (SELECT 1 FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_pending_where} LIMIT 1)) AS pending_hotspots,
-            uncovered_minutes
+            uncovered_minutes,
+            uncovered_buckets
         FROM (
             SELECT
                 sum(d_rows) AS dim_rows,
                 sum(d_legacy) AS dim_legacy,
-                countIf(has_agg = 1 AND has_dim = 0) AS uncovered_minutes
+                countIf(has_agg = 1 AND has_dim = 0) AS uncovered_minutes,
+                arraySort(
+                    groupArrayIf({_ASSETS_MAX_UNCOVERED_MINUTES})(
+                        formatDateTime(bucket_start, '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
+                        has_agg = 1 AND has_dim = 0
+                    )
+                ) AS uncovered_buckets
             FROM (
                 SELECT
                     bucket_start,
@@ -1023,10 +1066,30 @@ def _assets_rollup_rows(
     if not cov_rows:
         return None
     cov = cov_rows[0]
-    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy", "pending_hotspots", "uncovered_minutes")):
+    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy", "pending_hotspots")):
+        return None
+    uncovered_ranges = _assets_uncovered_ranges(cov, full_start, full_end)
+    if uncovered_ranges is None:
         return None
     if int(cov.get("dim_rows") or 0) == 0:
-        return None if edge_params else ([], [])
+        return None if (edge_params or uncovered_ranges) else ([], [])
+
+    if uncovered_ranges:
+        gap_bucket_preds = [
+            f"(bucket_start >= toDateTime('{gap_start:%Y-%m-%d %H:%M:%S}', 'UTC') "
+            f"AND bucket_start < toDateTime('{gap_end:%Y-%m-%d %H:%M:%S}', 'UTC'))"
+            for gap_start, gap_end in uncovered_ranges
+        ]
+        gap_exclude_sql = (
+            f" AND NOT {gap_bucket_preds[0]}"
+            if len(gap_bucket_preds) == 1
+            else f" AND NOT ({' OR '.join(gap_bucket_preds)})"
+        )
+    else:
+        gap_exclude_sql = ""
+    rollup_dims_where = f"{dims_where}{gap_exclude_sql}"
+    # Also exclude uncovered dim minutes from hotspots to prevent double-counting if hotspots landed alone or concurrently.
+    rollup_hs_where = f"{hs_where}{gap_exclude_sql}"
 
     union_legs = [
         (
@@ -1034,29 +1097,32 @@ def _assets_rollup_rows(
             "toString(content_encoding_norm) AS content_encoding_norm, is_compressed, is_compressible, "
             "missing_ttl, missing_encoding, requests, bytes, '' AS url, toInt32(0) AS status, "
             "toFloat64(0) AS ttl_sum, toUInt64(0) AS ttl_count "
-            f"FROM {ASSETS_DIMS_TABLE} WHERE {dims_where}"
+            f"FROM {ASSETS_DIMS_TABLE} WHERE {rollup_dims_where}"
         ),
         (
             "SELECT toString(kind) AS kind, toString(asset_type) AS out_asset_type, '' AS cache_status, "
             "'' AS content_encoding_norm, toUInt8(0) AS is_compressed, toUInt8(0) AS is_compressible, "
             "toUInt64(0) AS missing_ttl, toUInt64(0) AS missing_encoding, requests, bytes, "
             "url, status, ttl_sum, ttl_count "
-            f"FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}"
+            f"FROM {ASSETS_HOTSPOTS_TABLE} WHERE {rollup_hs_where}"
         ),
     ]
-    if edge_params:
-        edge_preds: list[str] = []
-        if "edge_start" in edge_params:
-            edge_preds.append(
-                "(event_timestamp >= {edge_start:DateTime64(3)} AND event_timestamp < {full_start:DateTime64(3)})"
-            )
-        if "edge_end" in edge_params:
-            edge_preds.append(
-                "(event_timestamp >= {full_end:DateTime64(3)} AND event_timestamp < {edge_end:DateTime64(3)})"
-            )
-        edge_time_sql = edge_preds[0] if len(edge_preds) == 1 else f"({' OR '.join(edge_preds)})"
+    raw_preds: list[str] = []
+    if "edge_start" in edge_params:
+        raw_preds.append(
+            "(event_timestamp >= {edge_start:DateTime64(3)} AND event_timestamp < {full_start:DateTime64(3)})"
+        )
+    if "edge_end" in edge_params:
+        raw_preds.append("(event_timestamp >= {full_end:DateTime64(3)} AND event_timestamp < {edge_end:DateTime64(3)})")
+    for gap_start, gap_end in uncovered_ranges:
+        raw_preds.append(
+            f"(event_timestamp >= toDateTime64('{gap_start:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC') "
+            f"AND event_timestamp < toDateTime64('{gap_end:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC'))"
+        )
+    if raw_preds:
+        raw_time_sql = raw_preds[0] if len(raw_preds) == 1 else f"({' OR '.join(raw_preds)})"
         edge_from = _assets_from_clause(
-            [*visible_fact_clauses("request"), edge_time_sql, "url != ''"],
+            [*visible_fact_clauses("request"), raw_time_sql, "url != ''"],
             [],
             [],
             is_real_ch=True,
