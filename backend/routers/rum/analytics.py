@@ -21,7 +21,7 @@ from backend.models.analytics import (
     RumRequestLogResponse,
     RumWaterfallResponse,
 )
-from backend.repositories.utils.response_cache import bucket_time_to_minute, digest_cache_key
+from backend.repositories.utils.response_cache import bucket_time_to_minute, cache_get, cache_put, digest_cache_key
 from backend.utils.auth import mask_ips_for
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.router_utils import make_error, redact_error_text
@@ -45,8 +45,7 @@ def _inject_telemetry(res: dict, *, is_cached: bool = False) -> dict:
     payload = dict(res)
     if not _debug_responses_enabled():
         return payload
-    payload["_is_cached"] = is_cached
-    return debug_envelope(payload, gated=False)
+    return debug_envelope(payload, gated=False, is_cached=is_cached)
 
 
 @rum_analytics_router.get(
@@ -79,7 +78,6 @@ async def rum_analytics(
         raise HTTPException(
             status_code=400, detail=make_error("rum_filters_unsupported", _RUM_FILTERS_MESSAGE)
         ) from exc
-    hs_wm = getattr(high_scale_service, "watermark", None)
     bound_fn = normalize_cache_bound if ctx.analyst_session is not None else bucket_time_to_minute
     hs_cache_key = digest_cache_key(
         {
@@ -90,12 +88,11 @@ async def rum_analytics(
             "f": parsed_hs_filters,
             "fn": id(hs_rum_analytics),
             "cl": id(getattr(high_scale_service, "client", None)),
-            "wm": repr(hs_wm),
         },
         ctx.source,
     )
     should_mask = mask_ips_for(ctx.analyst_session)
-    cached_hs = _analytics_cache.get(hs_cache_key)
+    cached_hs = cache_get(_analytics_cache, hs_cache_key, prewarmer=False)
     if cached_hs is not None:
         payload = _scrub_rum_live_events([dict(cached_hs)])[0] if should_mask else cached_hs
         return _inject_telemetry(payload, is_cached=True)
@@ -108,9 +105,9 @@ async def rum_analytics(
             status_code=400, detail=make_error("rum_filters_unsupported", _RUM_FILTERS_MESSAGE)
         ) from exc
     if not hs_result.get("no_data") and (hs_result.get("beacon_count") or 0) > 0:
-        _analytics_cache[hs_cache_key] = dict(hs_result)
+        cache_put(_analytics_cache, hs_cache_key, hs_result)
     out = _scrub_rum_live_events([dict(hs_result)])[0] if should_mask else hs_result
-    return _inject_telemetry(out, is_cached=False)
+    return _inject_telemetry(out, is_cached=bool(hs_result.get("is_cached") or hs_result.get("_is_cached")))
 
 
 _live_events_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=15)
