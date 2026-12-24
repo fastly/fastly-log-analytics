@@ -17,8 +17,10 @@ import {
   type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
 import {
+  derivedWholeIdentity,
   effectiveProjectedColumnCount,
   prefersWholeForWideProjection,
+  readWholeWithTailStitch,
   resetProjectedReadCache,
   WIDE_PROJECTION_MIN_COLUMNS,
   wholeFileIdentity,
@@ -438,6 +440,14 @@ async function readPersistedFooter(
   if (!tail && footer.tail && canPersist()) {
     void fileSource.writeDerivedFile(file.key, file.footerKey, footer.tail.bytes, String(footer.tail.start));
   }
+  const tailFitsFile = tail !== null
+    && Number.isSafeInteger(tail.start)
+    && tail.start >= 0
+    && tail.start < file.size
+    && tail.bytes.byteLength === file.size - tail.start;
+  if (tailFitsFile && (!footer.tail || tail.start < footer.tail.start)) {
+    return { ...footer, tail };
+  }
   return footer;
 }
 
@@ -610,6 +620,7 @@ export async function ensureCloudRange(
         const columns = datasets[index] === "request" ? (isWider ? widerColumns : projectedColumns) : null;
         return { ...file, dataset: datasets[index], identity, isWider, columns,
           wholeKey: wholeFileIdentity(wholeScope, file, datasets[index]),
+          derivedWholeKey: derivedWholeIdentity(wholeScope, file, datasets[index]),
           footerKey: parquetFooterIdentity(wholeScope, file),
           scopedKey: JSON.stringify([...identity,
             ...columns ? ["projection", ...[...columns].sort()] : []]),
@@ -848,14 +859,17 @@ export async function ensureCloudRange(
         const EARLY_PROBE_BATCH = 16;
         const earlyAbortOnBudget =
           projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > EARLY_PROBE_BATCH;
-        // When `earlyAbortOnBudget` is set, read footers first so over-budget scans abort before
-        // downloading whole files. When `requireAnyColumns` is set, only files up to `anyUpToBytes`
+        // When `earlyAbortOnBudget` is set, read footers first on larger files so over-budget scans
+        // abort before downloading whole compacts. Small files <= `anyUpToBytes` are still admitted
+        // ahead of `earlyAbortOnBudget`, `MAX_NARROW_WHOLE_FIRST_BYTES`, and compact reserves (bounded
+        // by `availableBudget`). When `requireAnyColumns` is set, only files up to `anyUpToBytes`
         // read whole-first so larger files lacking required columns still prune on footer probes.
-        const candidates = earlyAbortOnBudget
+        const isSmallWhole = (file: typeof unknown[number]) =>
+          Number.isSafeInteger(file.size) && file.size > 0 && file.size <= wholeReadLimits.anyUpToBytes;
+        const smallCandidates = unknown.filter(isSmallWhole);
+        const largeCandidates = earlyAbortOnBudget || requiredAnyColumns
           ? []
-          : requiredAnyColumns
-            ? unknown.filter((file) => Number.isSafeInteger(file.size) && file.size > 0 && file.size <= wholeReadLimits.anyUpToBytes)
-            : unknown.filter((file) => shouldReadWholeFirst(file, now));
+          : unknown.filter((file) => !isSmallWhole(file) && shouldReadWholeFirst(file, now));
         const hasWideProjectionFile =
           !requiredAnyColumns &&
           !earlyAbortOnBudget &&
@@ -871,7 +885,9 @@ export async function ensureCloudRange(
                 Math.max(256 * 1024, Math.ceil(file.size * Math.min(0.5, effectiveColumnCount / 32))),
               );
         let remainingReserve = unknown.reduce((sum, file) => sum + reserveOf(file), 0);
-        const candidateBytes = candidates.reduce((total, file) => total + file.size, 0);
+        const smallCandidateBytes = smallCandidates.reduce((total, file) => total + file.size, 0);
+        const largeCandidateBytes = largeCandidates.reduce((total, file) => total + file.size, 0);
+        const candidateBytes = smallCandidateBytes + largeCandidateBytes;
         const isMediumNarrow =
           !requiredAnyColumns &&
           !earlyAbortOnBudget &&
@@ -893,13 +909,25 @@ export async function ensureCloudRange(
           residentPriorBytes + candidateBytes > byteLimit &&
           remainingReserve > availableBudget;
         if (residentPriorBytes + candidateBytes <= byteLimit && !narrowWholeCapExceeded) {
-          for (const file of candidates) wholeFirst.add(file.scopedKey);
+          for (const file of smallCandidates) wholeFirst.add(file.scopedKey);
+          for (const file of largeCandidates) wholeFirst.add(file.scopedKey);
         } else if ((hasWideProjectionFile || mediumNarrowChunkOverflow) && residentPriorBytes + candidateBytes > byteLimit) {
           throw overBudget(
             { unit: "bytes", needed: residentPriorBytes + candidateBytes, limit: byteLimit },
             packFileChunks(files, (file) => file.size, fileLimit, byteLimit, listFrom, listTo),
           );
         } else {
+          let packedBytes = 0;
+          const sortedSmall = [...smallCandidates].sort(
+            (a, b) => (Date.parse(b.end) || 0) - (Date.parse(a.end) || 0),
+          );
+          for (const file of sortedSmall) {
+            if (packedBytes + file.size <= availableBudget) {
+              wholeFirst.add(file.scopedKey);
+              packedBytes += file.size;
+              remainingReserve -= reserveOf(file);
+            }
+          }
           // Greedily pack newest-first whole-file candidates up to a bounded share of availableBudget
           // (and a narrow-projection whole cap so multi-hour filtered scans like /assets-shield project
           // older compacts instead of downloading 70+ MiB whole).
@@ -908,11 +936,10 @@ export async function ensureCloudRange(
             ? MAX_NARROW_WHOLE_FIRST_BYTES
             : MAX_OVER_BUDGET_WHOLE_PACK_BYTES;
           const wholeCap = Math.min(Math.floor(availableBudget * 0.85), capCeiling);
-          let packedBytes = 0;
-          const sortedCandidates = [...candidates].sort(
+          const sortedLarge = [...largeCandidates].sort(
             (a, b) => (Date.parse(b.end) || 0) - (Date.parse(a.end) || 0),
           );
-          for (const file of sortedCandidates) {
+          for (const file of sortedLarge) {
             const nextPacked = packedBytes + file.size;
             const nextReserve = remainingReserve - reserveOf(file);
             if (nextPacked <= wholeCap && nextPacked + nextReserve <= availableBudget) {
@@ -1001,9 +1028,23 @@ export async function ensureCloudRange(
             }
           }
 
-          const hasCachedWhole = wholeFirst.has(file.scopedKey)
-            || Boolean(await fileSource.hasFile?.(file.key, { identity: file.wholeKey, expectedEtag: file.etag }));
-          if (hasCachedWhole) {
+          const hasWhole = Boolean(await fileSource.hasFile?.(file.key, { identity: file.wholeKey, expectedEtag: file.etag }));
+          generation.assertCurrent();
+          downloads.signal.throwIfAborted();
+          const cachedDerivedWhole = hasWhole
+            ? null
+            : await fileSource.readDerivedFile(file.key, file.derivedWholeKey);
+          generation.assertCurrent();
+          downloads.signal.throwIfAborted();
+          const derivedWholeBytes = cachedDerivedWhole && cachedDerivedWhole.byteLength === file.size
+            ? await cachedDerivedWhole.bytes()
+            : null;
+          generation.assertCurrent();
+          downloads.signal.throwIfAborted();
+          if (derivedWholeBytes && derivedWholeBytes.byteLength === file.size) {
+            whole = { bytes: derivedWholeBytes, cached: true, cdn: null };
+            footer = await readWholeParquetFooter(whole.bytes);
+          } else if (wholeFirst.has(file.scopedKey) || hasWhole) {
             whole = await fetchWhole(file);
             generation.assertCurrent();
             downloads.signal.throwIfAborted();
@@ -1236,7 +1277,40 @@ export async function ensureCloudRange(
             // so concurrent page sections share a single cached download instead of issuing HTTP 206s.
             const { fallback: useWholeFallback } = planWholeFallback(file, plan);
             if (held || useWholeFallback) {
-              const fetched = held ?? await fetchWholeWithSignal(file, sharedSignal);
+              let fetched: { bytes: ArrayBuffer; cached: boolean; downloadedBytes: number };
+              if (held) {
+                fetched = { bytes: held.bytes, cached: held.cached, downloadedBytes: held.cached ? 0 : held.bytes.byteLength };
+              } else {
+                const hasWhole = Boolean(await fileSource.hasFile?.(file.key, { identity: file.wholeKey, expectedEtag: file.etag }));
+                sharedSignal.throwIfAborted();
+                if (hasWhole) {
+                  const whole = await fetchWholeWithSignal(file, sharedSignal);
+                  fetched = { bytes: whole.bytes, cached: whole.cached, downloadedBytes: whole.cached ? 0 : whole.bytes.byteLength };
+                } else {
+                  const cachedDerivedWhole = await fileSource.readDerivedFile(file.key, file.derivedWholeKey);
+                  sharedSignal.throwIfAborted();
+                  const derivedWholeBytes = cachedDerivedWhole && cachedDerivedWhole.byteLength === file.size
+                    ? await cachedDerivedWhole.bytes()
+                    : null;
+                  sharedSignal.throwIfAborted();
+                  if (derivedWholeBytes && derivedWholeBytes.byteLength === file.size) {
+                    fetched = { bytes: derivedWholeBytes, cached: true, downloadedBytes: 0 };
+                  } else {
+                    fetched = await readWholeWithTailStitch({
+                      file,
+                      tail: plan.footer.tail,
+                      fetchHead: (start, end) => fetchCachedRange(file, start, end, sharedSignal, canPersist),
+                      fetchWhole: () => fetchWholeWithSignal(file, sharedSignal),
+                      signal: sharedSignal,
+                      onStitched: (stitchedBytes) => {
+                        if (canPersist()) {
+                          void fileSource.writeDerivedFile(file.key, file.derivedWholeKey, stitchedBytes, "whole")?.catch?.(() => {});
+                        }
+                      },
+                    });
+                  }
+                }
+              }
               if (file.etag) evictFileRanges(file.footerKey);
               const parts = await fetchProjectedRanges(plan, async (start, end) => fetched.bytes.slice(start, end));
               const bytes = assembleProjectedParquet(plan, parts);
@@ -1246,7 +1320,7 @@ export async function ensureCloudRange(
               return {
                 bytes,
                 cached: fetched.cached,
-                downloaded: fetched.cached ? 0 : fetched.bytes.byteLength,
+                downloaded: fetched.downloadedBytes,
                 presentColumns: plan.presentColumns,
               };
             }

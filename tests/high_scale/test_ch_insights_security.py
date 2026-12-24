@@ -158,8 +158,9 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
     resp = evaluator.insights_endpoint(_service(client, "svc-ch-cf"), req, None, None, force_refresh=True)
     site_total_q = next(q for q, _ in client.calls if "/* insight:crawler_disparity_site_totals */" in q)
     site_total_frag = site_total_q.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+    site_total_from = site_total_q.split("AS site_resp_total", 1)[1]
     assert "_cf_resp_bytes" in site_total_frag
-    assert "country IN (" in site_total_frag
+    assert "country IN (" in site_total_from
     crawler_card = next(c for c in resp.insights if c.id == "crawler_disparity")
     assert crawler_card.items[0].meta["bandwidth_share_pct"] == 25.0
 

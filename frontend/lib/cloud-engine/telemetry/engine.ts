@@ -524,6 +524,22 @@ async function fetchParquetWithOptionalRange(params: {
           ...tsMeta,
         };
       }
+      const tail = footer.tail;
+      if (
+        tail &&
+        tail.start > 0 &&
+        tail.start < file.size &&
+        tail.bytes.byteLength === file.size - tail.start
+      ) {
+        const head = await fetchRangeBytes(0, tail.start);
+        if (head.byteLength === tail.start) {
+          const whole = new Uint8Array(file.size);
+          whole.set(new Uint8Array(head), 0);
+          whole.set(new Uint8Array(tail.bytes), tail.start);
+          recordRead(!anyNetwork, anyCdnHit, cachedBytes, downloaded);
+          return { kind: "bytes", bytes: whole.buffer, wholeFile: true };
+        }
+      }
     } catch (err) {
       if (loadSignal?.aborted || isAbortOrAuthError(err)) throw err;
     }
@@ -1714,7 +1730,7 @@ export async function readFosDeletions(
         requestedColumns: columns,
         cachedKeys,
         rangeProject: true,
-        minBytes: 64 * 1024,
+        minBytes: OPS_PROJECTED_MIN_BYTES,
         maxRatio: 0.85,
         footerProbeBytes: Math.min(file.size, 32 * 1024),
         rowGroupFilters: [{ field: "op", mode: "include", values: ["DELETE", "DELETE_OBJECTS"] }],

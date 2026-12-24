@@ -74,6 +74,7 @@ const KV_PAGE: u32 = 1000;
 const MAX_SVC_ENTRIES: u64 = 200;
 const FOS_PUT_TIMEOUT: Duration = Duration::from_secs(30);
 const CURSOR_PREFIX: &str = "logs:cursor:";
+const STALE_CONFIRMATION_ERR: &str = "admin_state_confirmation_stale";
 const OUTBOX_HINT_PREFIX: &str = "fla:flush:outbox_hint:v1:";
 const OUTBOX_HINT_SURROGATE: &str = "fla-flush-hint";
 const CACHE_KINDS: [LogKind; 3] = [
@@ -1059,6 +1060,7 @@ enum CursorCommit {
     Committed,
     Fenced,
     Stopped,
+    Deferred,
 }
 
 fn commit_cursor_update<R: Runtime>(
@@ -1072,8 +1074,13 @@ fn commit_cursor_update<R: Runtime>(
     let generation = match lease.known_gen() {
         Some(g) => g,
         None => {
-            let Some(record) = runtime.admin_get(&key)? else {
-                return Ok(CursorCommit::Fenced);
+            let record = match runtime.admin_get(&key) {
+                Ok(Some(record)) => record,
+                Ok(None) => return Ok(CursorCommit::Fenced),
+                Err(err) if err == STALE_CONFIRMATION_ERR => {
+                    return Ok(CursorCommit::Deferred);
+                }
+                Err(err) => return Err(err),
             };
             lease.set_gen(Some(record.generation.clone()));
             record.generation
@@ -1970,6 +1977,9 @@ fn finish_active_txn<R: Runtime>(
             CursorCommit::Stopped => {
                 report.status = FlushStatus::GcPending;
             }
+            CursorCommit::Deferred => {
+                report.status = FlushStatus::Deferred;
+            }
             CursorCommit::Fenced => {
                 return Err("flush_fenced".into());
             }
@@ -2037,7 +2047,14 @@ pub fn log_flush_reserving(
         }
         Ok((record, cursor))
     };
-    let (mut cursor_record, mut cursor) = load_cursor()?;
+    let (mut cursor_record, mut cursor) = match load_cursor() {
+        Ok(loaded) => loaded,
+        Err(err) if err == STALE_CONFIRMATION_ERR => {
+            report.status = FlushStatus::Deferred;
+            return Ok(report);
+        }
+        Err(err) => return Err(err),
+    };
     let mut resumed_committed = false;
 
     if let Some(txn) = cursor.active_txn.clone() {
@@ -2133,6 +2150,10 @@ pub fn log_flush_reserving(
                             report.status = FlushStatus::Stopped;
                             return Ok(false);
                         }
+                        CursorCommit::Deferred => {
+                            report.status = FlushStatus::Deferred;
+                            return Ok(false);
+                        }
                         CursorCommit::Fenced => {
                             report.status = FlushStatus::Busy;
                             return Ok(false);
@@ -2182,7 +2203,14 @@ pub fn log_flush_reserving(
         }
         resumed_committed = !abandoned && report.status == FlushStatus::Committed;
         report.status = FlushStatus::NotDue;
-        (cursor_record, cursor) = load_cursor()?;
+        (cursor_record, cursor) = match load_cursor() {
+            Ok(loaded) => loaded,
+            Err(err) if err == STALE_CONFIRMATION_ERR => {
+                report.status = FlushStatus::Deferred;
+                return Ok(report);
+            }
+            Err(err) => return Err(err),
+        };
     }
 
     if cursor.is_lease_held(runtime.now()) {

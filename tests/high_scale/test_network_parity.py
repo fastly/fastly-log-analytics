@@ -1250,6 +1250,146 @@ def test_shielding_analysis_pushes_prid_filter_only_when_exact_and_bounded(monke
 
 
 @pytest.mark.no_postgres
+def test_shielding_analysis_defers_edge_hop_parsing_and_preserves_fence_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.clickhouse.client import PendingBatchSnapshot
+    from backend.high_scale.network import _shielding_analysis
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start = datetime(2026, 9, 14, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
+    pending_id = "11111111-1111-1111-1111-111111111111"
+    snapshot = PendingBatchSnapshot(taken_at=end, by_domain={"request": (pending_id,)})
+
+    def _responder(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "SELECT count() AS n" in sql:
+            return [{"n": 600, "prids": [f"r-{i}" for i in range(501)]}]
+        return [{"edge_pop": "SJC", "shield_pop": "IAD", "requests": 600, "p50_ms": 2.0, "p95_ms": 3.0, "p99_ms": 4.0}]
+
+    client = FakeRealCHClient(_responder, materialized_cf=True, pending=snapshot)
+    svc = HighScaleService(
+        service_id="svc-shield-defer", client=client, cursor_secret=b"secret", request_watermark=None
+    )
+    resp = _shielding_analysis(svc, start, end, None)
+    assert resp.has_data is True
+
+    join_sql = next(sql for sql, _, _ in client.calls if "INNER JOIN" in sql)
+    assert "WITH visible_batches" not in join_sql
+    _, inner = join_sql.split("FROM (SELECT e.edge_pop", 1)
+    outer_part, rest = inner.split("FROM (", 1)
+    edge_part, shield_part = rest.split("INNER JOIN", 1)
+    assert "toFloat64OrNull" not in edge_part
+    assert "`_cf_ottfb` AS edge_ottfb" in edge_part
+    assert "`_cf_ttfb` AS edge_ttfb" in edge_part
+    assert "coalesce(toFloat64OrNull(e.edge_ottfb), toFloat64OrNull(e.edge_ttfb) * 1000000.0) - s.hop_us" in outer_part
+    assert "toFloat64OrNull(`_cf_ottfb`)" in shield_part
+    assert f"batch_id NOT IN (toUUID('{pending_id}'))" in edge_part
+    assert f"batch_id NOT IN (toUUID('{pending_id}'))" in shield_part
+    assert "PREWHERE updated_at >=" in edge_part
+    assert "PREWHERE updated_at >=" in shield_part
+
+
+@pytest.mark.no_postgres
+def test_shielding_analysis_clamps_bounded_exact_shield_time_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.network import _shielding_analysis
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start = datetime(2026, 9, 8, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
+    burst_lo = int(datetime(2026, 9, 12, 12, 0, tzinfo=UTC).timestamp())
+    burst_hi = int(datetime(2026, 9, 12, 14, 0, tzinfo=UTC).timestamp())
+
+    def _make_client(probe_row: dict[str, Any]) -> _RecordingClient:
+        def _responder(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "SELECT count() AS n" in sql:
+                return [probe_row]
+            return [
+                {"edge_pop": "SJC", "shield_pop": "IAD", "requests": 1, "p50_ms": 2.0, "p95_ms": 3.0, "p99_ms": 4.0}
+            ]
+
+        return _RecordingClient(_responder)
+
+    # Exact 501..10_000 shield set clamps shield_sub tightly and edge_sub with ±60s padding, and stays cached.
+    client = _make_client({"n": 750, "prids": [f"r-{i}" for i in range(501)], "min_ts": burst_lo, "max_ts": burst_hi})
+    svc = HighScaleService(
+        service_id="svc-shield-clamp", client=client, cursor_secret=b"secret", request_watermark=None
+    )
+    assert _shielding_analysis(svc, start, end, None).has_data is True
+    assert _shielding_analysis(svc, start, end, None).has_data is True
+    assert len(client.matching("SELECT count() AS n")) == 1
+    assert "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts" in client.calls[0][0]
+    for join_sql, _ in client.matching("INNER JOIN"):
+        assert "shield_prid_0" not in join_sql
+        assert "cityHash64" not in join_sql
+        edge_part, shield_part = join_sql.split("INNER JOIN", 1)
+        assert (
+            f"event_timestamp >= toDateTime({burst_lo - 60}, 'UTC') "
+            f"AND event_timestamp < toDateTime({burst_hi + 61}, 'UTC')"
+        ) in edge_part
+        assert (
+            f"event_timestamp >= toDateTime({burst_lo}, 'UTC') AND event_timestamp < toDateTime({burst_hi + 1}, 'UTC')"
+        ) in shield_part
+
+    # Truncated probe (n == probe_limit) on a short exact-join window must not clamp to partial min/max timestamps.
+    _clear_network_caches()
+    short_start = datetime(2026, 9, 15, 12, 0, tzinfo=UTC)
+    short_end = datetime(2026, 9, 15, 12, 10, tzinfo=UTC)
+    trunc_client = _make_client(
+        {
+            "n": 10_001,
+            "prids": ["r-0"],
+            "min_ts": int(short_start.timestamp()) + 10,
+            "max_ts": int(short_start.timestamp()) + 20,
+        }
+    )
+    trunc_svc = HighScaleService(
+        service_id="svc-shield-trunc-bounds", client=trunc_client, cursor_secret=b"secret", request_watermark=None
+    )
+    assert _shielding_analysis(trunc_svc, short_start, short_end, None).has_data is True
+    ((trunc_join_sql, _),) = trunc_client.matching("INNER JOIN")
+    assert "event_timestamp >= toDateTime(" not in trunc_join_sql
+
+    # Full-span exact bounds emit no redundant range disjunction.
+    _clear_network_caches()
+    full_client = _make_client(
+        {
+            "n": 750,
+            "prids": [f"r-{i}" for i in range(501)],
+            "min_ts": int(start.timestamp()),
+            "max_ts": int(end.timestamp()) - 1,
+        }
+    )
+    full_svc = HighScaleService(
+        service_id="svc-shield-full-bounds", client=full_client, cursor_secret=b"secret", request_watermark=None
+    )
+    assert _shielding_analysis(full_svc, start, end, None).has_data is True
+    ((full_join_sql, _),) = full_client.matching("INNER JOIN")
+    assert "event_timestamp >= toDateTime(" not in full_join_sql
+
+    # Sub-second end preserves the final partial second in shield_hi.
+    _clear_network_caches()
+    sub_start = datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC)
+    sub_end = datetime(2026, 9, 15, 12, 10, 0, 500_000, tzinfo=UTC)
+    last_sec = int(sub_end.timestamp())
+    sub_client = _make_client(
+        {"n": 750, "prids": [f"r-{i}" for i in range(501)], "min_ts": last_sec, "max_ts": last_sec}
+    )
+    sub_svc = HighScaleService(
+        service_id="svc-shield-subsec", client=sub_client, cursor_secret=b"secret", request_watermark=None
+    )
+    assert _shielding_analysis(sub_svc, sub_start, sub_end, None).has_data is True
+    ((sub_join_sql, _),) = sub_client.matching("INNER JOIN")
+    _, sub_shield_part = sub_join_sql.split("INNER JOIN", 1)
+    assert (
+        f"event_timestamp >= toDateTime({last_sec}, 'UTC') AND event_timestamp < toDateTime({last_sec + 1}, 'UTC')"
+    ) in sub_shield_part
+
+
+@pytest.mark.no_postgres
 def test_network_health_heatmap_excludes_c_speed_from_tdigest_group_and_matches_chdb_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

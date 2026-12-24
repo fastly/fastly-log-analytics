@@ -336,7 +336,7 @@ describe("readSummaryProjection", () => {
       .toEqual(want);
   });
 
-  it("soft-merges summary gaps up to 256 KiB and leaves larger gaps separate while honoring wholeAboveShare", async () => {
+  it("soft-merges summary gaps up to 128 KiB and leaves larger gaps separate while honoring wholeAboveShare", async () => {
     Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0.6 });
     const buildGapped = (gapBytes: number, tailBytes: number) => parquetWriteBuffer({
       codec: "UNCOMPRESSED",
@@ -357,13 +357,13 @@ describe("readSummaryProjection", () => {
     });
     const spec = defineSummarySpec({ groups: ["overview", "ins_source"], columns: ["requests"] });
 
-    const mergeable = buildGapped(180 * 1024, 400 * 1024);
+    const mergeable = buildGapped(100 * 1024, 400 * 1024);
     const mergeSource = fakeSource(mergeable);
     const mergedRead = await readSummaryProjection(mergeSource, manifestFile(mergeable), spec);
     expect(mergedRead.whole).toBe(false);
     expect(dataRanges(mergeSource.net, mergeable)).toHaveLength(1);
 
-    const separate = buildGapped(300 * 1024, 600 * 1024);
+    const separate = buildGapped(180 * 1024, 600 * 1024);
     const separateSource = fakeSource(separate);
     const separateRead = await readSummaryProjection(separateSource, manifestFile(separate), spec);
     expect(separateRead.whole).toBe(false);

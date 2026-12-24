@@ -195,10 +195,51 @@ def _hourly_edge_time_clause(start_utc: datetime, end_utc: datetime, h_start: da
 
 
 _ROLLUP_DOMAIN = "request_aggregate"
+_HOURLY_ROLLUP_HOURS_SQL = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
+
+
+def _hourly_rollup_clean_pairs_sql() -> str:
+    return (
+        "SELECT m.bucket_start, m.max_generation FROM ("
+        "SELECT bucket_start, max(generation) AS max_generation, argMax(built_at, generation) AS built_at "
+        "FROM request_aggregates_1h_v2_marker WHERE service_id={service_id:String} AND "
+        f"{_HOURLY_ROLLUP_HOURS_SQL} GROUP BY bucket_start) AS m "
+        "LEFT JOIN (SELECT bucket_start, max(dirty_at) AS dirty_at "
+        "FROM request_aggregates_1h_v2_dirty WHERE service_id={service_id:String} AND "
+        f"{_HOURLY_ROLLUP_HOURS_SQL} GROUP BY bucket_start) AS d ON m.bucket_start = d.bucket_start "
+        "WHERE ifNull(d.dirty_at, 0) < m.built_at"
+    )
 
 
 def hourly_rollup_params(h_start: datetime, h_end: datetime) -> dict[str, Any]:
     return {"h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN}
+
+
+def _hourly_rollup_v2_sql(
+    *,
+    select: str,
+    where: str,
+    group_by: str = "",
+    clean_pairs_sql: str | None = None,
+    clean_hours_sql: str | None = None,
+) -> str:
+    grouping = f" GROUP BY {group_by}" if group_by else ""
+    clean_pairs = clean_pairs_sql if clean_pairs_sql is not None else _hourly_rollup_clean_pairs_sql()
+    clean_hours = clean_hours_sql if clean_hours_sql is not None else f"SELECT bucket_start FROM ({clean_pairs})"
+    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+    sealed = (
+        f"SELECT {select} FROM request_aggregates_1h_v2 "
+        f"WHERE service_id={{service_id:String}} AND {where} AND {_HOURLY_ROLLUP_HOURS_SQL} "
+        f"AND (bucket_start, generation) IN ({clean_pairs}){grouping}"
+    )
+    live = (
+        f"SELECT {select} FROM ("
+        "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count "
+        f"FROM {request_aggregates_read_table()} "
+        f"WHERE service_id={{service_id:String}} AND {where} AND {_HOURLY_ROLLUP_HOURS_SQL} "
+        f"AND toStartOfHour(bucket_start) NOT IN ({clean_hours}) AND {fence}){grouping}"
+    )
+    return f"{sealed} UNION ALL {live}"
 
 
 def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:
@@ -207,33 +248,7 @@ def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:
     Clean sealed hours carry no ``batch_id`` and no duplicate projection. Any hour without a marker or with
     ``dirty_at >= built_at`` falls back to ``request_aggregates`` (floored to UTC hour) under the publication fence.
     """
-    hours = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
-    grouping = f" GROUP BY {group_by}" if group_by else ""
-    clean_pairs = (
-        "SELECT m.bucket_start, m.max_generation FROM ("
-        "SELECT bucket_start, max(generation) AS max_generation, argMax(built_at, generation) AS built_at "
-        "FROM request_aggregates_1h_v2_marker WHERE service_id={service_id:String} AND "
-        f"{hours} GROUP BY bucket_start) AS m "
-        "LEFT JOIN (SELECT bucket_start, max(dirty_at) AS dirty_at "
-        "FROM request_aggregates_1h_v2_dirty WHERE service_id={service_id:String} AND "
-        f"{hours} GROUP BY bucket_start) AS d ON m.bucket_start = d.bucket_start "
-        "WHERE ifNull(d.dirty_at, 0) < m.built_at"
-    )
-    clean_hours = f"SELECT bucket_start FROM ({clean_pairs})"
-    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
-    sealed = (
-        f"SELECT {select} FROM request_aggregates_1h_v2 "
-        f"WHERE service_id={{service_id:String}} AND {where} AND {hours} "
-        f"AND (bucket_start, generation) IN ({clean_pairs}){grouping}"
-    )
-    live = (
-        f"SELECT {select} FROM ("
-        "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count "
-        f"FROM {request_aggregates_read_table()} "
-        f"WHERE service_id={{service_id:String}} AND {where} AND {hours} "
-        f"AND toStartOfHour(bucket_start) NOT IN ({clean_hours}) AND {fence}){grouping}"
-    )
-    return f"{sealed} UNION ALL {live}"
+    return _hourly_rollup_v2_sql(select=select, where=where, group_by=group_by)
 
 
 def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, group_by: str = "") -> str:
@@ -666,16 +681,17 @@ def query_clickhouse_aggregates_batch(
 
                 def _build_hourly_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     _, sub_params = _dimension_query_params(h_params, ())
+                    clean_pairs_cte = _hourly_rollup_clean_pairs_sql()
                     branches: list[str] = []
                     for idx, dim in enumerate(dims_subset):
                         k = f"hdim_{idx}"
                         sub_params[k] = dim
-                        u_sql = hourly_rollup_sql(
-                            client,
-                            service_id,
-                            select="value, sum(request_count) AS request_count",
+                        u_sql = _hourly_rollup_v2_sql(
+                            select="value, request_count",
                             where=f"dimension={{{k}:String}}",
-                            group_by="value",
+                            group_by="",
+                            clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
+                            clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
                         )
                         if edge_clause is not None:
                             u_sql += (
@@ -683,11 +699,18 @@ def query_clickhouse_aggregates_batch(
                                 f"WHERE service_id={{service_id:String}} AND dimension={{{k}:String}} AND {edge_clause} AND {fence}"
                             )
                         branches.append(
-                            f"(SELECT {{{k}:String}} AS dimension, value, sum(request_count) AS aggregate_count, "
+                            f"SELECT {{{k}:String}} AS dimension, value, sum(request_count) AS aggregate_count, "
                             "sum(sum(request_count)) OVER () AS total_count "
-                            f"FROM ({u_sql}) GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)})"
+                            f"FROM ({u_sql}) GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)}"
                         )
-                    return " UNION ALL ".join(branches), sub_params
+                    cte_prefix = f"WITH _clean_pairs AS ({clean_pairs_cte}) "
+                    if len(branches) == 1:
+                        return f"{cte_prefix}{branches[0]}", sub_params
+                    unioned = " UNION ALL ".join(f"({branch})" for branch in branches)
+                    return (
+                        f"{cte_prefix}SELECT dimension, value, aggregate_count, total_count FROM ({unioned})",
+                        sub_params,
+                    )
 
                 heavy_dims = tuple(d for d in unique_dims if d in _HEAVY_REQUEST_DIMENSIONS)
                 fast_dims = tuple(d for d in unique_dims if d not in _HEAVY_REQUEST_DIMENSIONS)

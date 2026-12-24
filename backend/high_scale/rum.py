@@ -110,6 +110,7 @@ _RUM_EXACT_MAX_ROWS = 1_000_000
 # Rows a sampled read may spend on whole days (see ``_rum_sample``).
 _RUM_WHOLE_DAY_ROWS = 250_000
 _DAY_S = 86_400
+_SLOWEST_RID_PROBE_CAP = 500
 
 
 def _rum_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
@@ -139,6 +140,19 @@ def _rum_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[
     return windows
 
 
+def _req_pk_clause_for_windows(windows: list[tuple[int, int]], *, req_margin_s: int = 600) -> str:
+    if not windows:
+        return "1"
+    req_merged: list[tuple[int, int]] = []
+    for w_start, w_end in windows:
+        rs, re = w_start - req_margin_s, w_end + req_margin_s
+        if req_merged and rs <= req_merged[-1][1]:
+            req_merged[-1] = (req_merged[-1][0], max(req_merged[-1][1], re))
+        else:
+            req_merged.append((rs, re))
+    return pk_range_or_expr(req_merged)
+
+
 def _rum_pk_sample_clauses(
     stride: int,
     *,
@@ -149,15 +163,7 @@ def _rum_pk_sample_clauses(
     rum_windows = _rum_sample_windows(stride, start=start, end=end)
     if not rum_windows:
         return "1", "1"
-    req_merged: list[tuple[int, int]] = []
-    for w_start, w_end in rum_windows:
-        rs, re = w_start - req_margin_s, w_end + req_margin_s
-        if req_merged and rs <= req_merged[-1][1]:
-            req_merged[-1] = (req_merged[-1][0], max(req_merged[-1][1], re))
-        else:
-            req_merged.append((rs, re))
-
-    return pk_range_or_expr(rum_windows), pk_range_or_expr(req_merged)
+    return pk_range_or_expr(rum_windows), _req_pk_clause_for_windows(rum_windows, req_margin_s=req_margin_s)
 
 
 class _RumSample(NamedTuple):
@@ -171,14 +177,22 @@ class _RumSample(NamedTuple):
     def pk_clause(self) -> str:
         return pk_range_or_expr(self.windows) if self.windows else "1"
 
-    @property
-    def weight(self) -> str:
+    def weight_expr(self, *, sub_sampled: bool = True, scalar: bool = False) -> str:
         if not self.day_weights:
-            return _ROW_WEIGHT
+            return _ROW_WEIGHT if sub_sampled else "1.0"
+        if scalar and (uniform := _uniform_day_weight(self)) is not None:
+            if not sub_sampled:
+                return f"{uniform:.6f}"
+            return _ROW_WEIGHT if uniform == 1.0 else f"(({_ROW_WEIGHT}) * {uniform:.6f})"
         days = ", ".join(str(day) for day in self.day_weights)
         weights = ", ".join(f"{weight:.6f}" for weight in self.day_weights.values())
         day = "toUnixTimestamp(toStartOfDay(event_timestamp, 'UTC'))"
-        return f"(({_ROW_WEIGHT}) * transform({day}, [{days}], [{weights}], 1.0))"
+        xform = f"transform({day}, [{days}], [{weights}], 1.0)"
+        return f"(({_ROW_WEIGHT}) * {xform})" if sub_sampled else xform
+
+    @property
+    def weight(self) -> str:
+        return self.weight_expr(sub_sampled=True, scalar=False)
 
 
 _RUM_UNSAMPLED = _RumSample([], {})
@@ -433,7 +447,7 @@ def _rum_analytics_compute(
     errors_prewhere_filters: list[str] | None = None,
     errors_where_filters: list[str] | None = None,
     allow_sampling: bool = True,
-    _known_sub_sampled: tuple[bool, bool] | None = None,
+    _known_sub_sampled: tuple[bool, bool, bool] | None = None,
 ) -> dict[str, Any]:
     params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
     live_ch = _is_live_clickhouse_client(service.client)
@@ -454,11 +468,11 @@ def _rum_analytics_compute(
         )
 
     ran_sample_probe = _known_sub_sampled is not None
-    vitals_sub_sampled, errors_sub_sampled = _known_sub_sampled or (False, False)
+    vitals_sub_sampled, errors_sub_sampled, ttlb_sub_sampled = _known_sub_sampled or (False, False, False)
     if rum_stride > 1:
         ran_sample_probe = True
         windows = _rum_sample_windows(rum_stride, start=start, end=end)
-        in_window, req_pk_clause = _rum_pk_sample_clauses(rum_stride, start=start, end=end)
+        in_window = pk_range_or_expr(windows) if windows else "1"
         by_day = (
             f"toUnixTimestamp(toStartOfDay(event_timestamp, 'UTC')) AS day, count() AS total, "
             f"countIf({in_window}) AS in_sample, "
@@ -516,12 +530,14 @@ def _rum_analytics_compute(
         totals = {kind: sum(total for total, _ in days.values()) for kind, days in rows_by_kind.items()}
         vitals_sub_sampled = sub_sampled_by_kind["vitals"] > 0
         errors_sub_sampled = sub_sampled_by_kind["errors"] > 0
+        ttlb_sub_sampled = sub_sampled_by_kind["ttlb"] > 0
         if totals["vitals"] + totals["errors"] <= _RUM_EXACT_MAX_ROWS:
             rum_stride = 1
             req_pk_clause = "1"
         else:
             vitals_read = _rum_sample(windows, rows_by_kind["vitals"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
             ttlb_read = _rum_sample(windows, rows_by_kind["ttlb"])
+            req_pk_clause = _req_pk_clause_for_windows(ttlb_read.windows)
             if totals["errors"] > _RUM_EXACT_MAX_ROWS:
                 errors_read = _rum_sample(windows, rows_by_kind["errors"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
 
@@ -574,28 +590,39 @@ def _rum_analytics_compute(
 
     req_edge_scope = " AND ".join(visible_fact_clauses("request"))
     req_edge_pk = f"AND {req_pk_clause} " if (live_ch and req_pk_clause != "1") else ""
-    req_edge_cte = (
-        f"req_edge AS (SELECT _cf_rid AS rid, any(toFloat64OrNull(nullIf(_cf_elapsed, ''))) / 1000.0 AS edge_ms, "
-        f"any(_cf_asn) AS req_asn FROM request_facts PREWHERE {req_edge_scope} "
-        "AND event_timestamp >= ({start:DateTime64(3, 'UTC')} - INTERVAL 10 MINUTE) "
-        "AND event_timestamp < ({end:DateTime64(3, 'UTC')} + INTERVAL 10 MINUTE) "
-        f"{req_edge_pk}"
+    req_edge_subquery_filter = (
         "AND _cf_rid != '' "
         f"AND _cf_rid IN (SELECT req_id FROM rum_vitals_facts PREWHERE {ttlb_prewhere}"
-        f"{ttlb_req_where_clause}) "
-        "GROUP BY _cf_rid)"
+        f"{ttlb_req_where_clause})"
     )
-    slowest_agg_select = (
-        "toUInt64(round(sum(w))) AS requests, "
+
+    def _req_edge_cte(rid_filter: str) -> str:
+        return (
+            f"req_edge AS (SELECT _cf_rid AS rid, any(toFloat64OrNull(nullIf(_cf_elapsed, ''))) / 1000.0 AS edge_ms, "
+            f"any(_cf_asn) AS req_asn FROM request_facts PREWHERE {req_edge_scope} "
+            "AND event_timestamp >= ({start:DateTime64(3, 'UTC')} - INTERVAL 10 MINUTE) "
+            "AND event_timestamp < ({end:DateTime64(3, 'UTC')} + INTERVAL 10 MINUTE) "
+            f"{req_edge_pk}"
+            f"{rid_filter} "
+            "GROUP BY _cf_rid)"
+        )
+
+    req_edge_cte = _req_edge_cte(req_edge_subquery_filter)
+    slowest_metrics_select = (
         f"{average('metric_value')} AS avg_ms, "
         f"{quantile(0.5, 'metric_value')} AS p50_ms, "
         f"{quantile(0.95, 'metric_value')} AS p95_ms, "
-        f"{quantile(0.99, 'metric_value')} AS p99_ms, "
-        "toUInt64(round(sumIf(w, edge_ms IS NOT NULL))) AS matched_requests, "
+        f"{quantile(0.99, 'metric_value')} AS p99_ms"
+    )
+    slowest_edge_select = (
         f"{average('edge_ms', when='edge_ms IS NOT NULL')} AS edge_avg_ms, "
         f"{quantile(0.5, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p50_ms, "
         f"{quantile(0.95, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p95_ms, "
         f"{quantile(0.99, 'edge_ms', combine='OrNullIf', when='edge_ms IS NOT NULL')} AS edge_p99_ms"
+    )
+    slowest_agg_select = (
+        f"toUInt64(round(sum(w))) AS requests, {slowest_metrics_select}, "
+        f"toUInt64(round(sumIf(w, edge_ms IS NOT NULL))) AS matched_requests, {slowest_edge_select}"
     )
     identity = _BEACON_IDENTITY
     beacon_expr = _BEACON_HASH if live_ch else identity
@@ -648,6 +675,10 @@ def _rum_analytics_compute(
             "AND sample_rate > 0 AND sample_rate < 1"
             f"{f' WHERE {rem_sql}' if rem_sql else ''} LIMIT 1) "
             "UNION ALL "
+            f"(SELECT 'ttlb' AS kind FROM rum_vitals_facts PREWHERE {ttlb_prewhere} "
+            "AND sample_rate > 0 AND sample_rate < 1"
+            f"{f' WHERE {rem_sql}' if rem_sql else ''} LIMIT 1) "
+            "UNION ALL "
             f"(SELECT 'errors' AS kind FROM rum_error_facts PREWHERE {errors_prewhere} "
             "AND sample_rate > 0 AND sample_rate < 1"
             f"{f' WHERE {err_rem_sql}' if err_rem_sql else ''} LIMIT 1))"
@@ -655,6 +686,7 @@ def _rum_analytics_compute(
         sampled_kinds = {str(r.get("kind") or "") for r in (service.client.execute(rate_probe_sql, params) or ())}
         vitals_sub_sampled = "vitals" in sampled_kinds
         errors_sub_sampled = "errors" in sampled_kinds
+        ttlb_sub_sampled = "ttlb" in sampled_kinds
 
     env_identity = _BEACON_HASH if live_ch else identity
     env_beacons_expr = (
@@ -678,6 +710,15 @@ def _rum_analytics_compute(
         f"ORDER BY count DESC, error_message, error_file, error_line, error_col LIMIT 3"
     )
     ttlb_where_clause = f" WHERE {rem_sql}" if live_ch and rem_sql else ("" if live_ch else f" WHERE {ttlb_where}")
+    slowest_tail = (
+        "FROM ttlb_joined "
+        "ARRAY JOIN [('url', if(resource_url != '', resource_url, '')), "
+        "('asn', if(asn_key != '' AND asn_key != '0', asn_key, ''))] AS kind_k "
+        "WHERE kind_k.2 != '' "
+        "GROUP BY kind_k.1, kind_k.2 "
+        "ORDER BY kind ASC, p50_ms DESC, p95_ms DESC, requests DESC "
+        "LIMIT 20 BY kind"
+    )
     slowest_sql = (
         f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
         f"SELECT req_id, resource_url, asn, metric_value, {ttlb_read.weight} AS w "
@@ -693,13 +734,7 @@ def _rum_analytics_compute(
         f"v.metric_value AS metric_value, v.w AS w, r.edge_ms AS edge_ms "
         f"FROM ttlb_rows AS v LEFT JOIN req_edge AS r ON v.req_id != '' AND r.rid = v.req_id)) "
         f"SELECT kind_k.1 AS kind, kind_k.2 AS k, {slowest_agg_select} "
-        f"FROM ttlb_joined "
-        f"ARRAY JOIN [('url', if(resource_url != '', resource_url, '')), "
-        f"('asn', if(asn_key != '' AND asn_key != '0', asn_key, ''))] AS kind_k "
-        f"WHERE kind_k.2 != '' "
-        f"GROUP BY kind_k.1, kind_k.2 "
-        f"ORDER BY kind ASC, p50_ms DESC, p95_ms DESC, requests DESC "
-        f"LIMIT 20 BY kind"
+        f"{slowest_tail}"
     )
 
     if live_ch:
@@ -819,16 +854,97 @@ def _rum_analytics_compute(
                 "WHERE kind != 'page' OR page_rn <= 5 "
                 "ORDER BY kind ASC, bucket ASC, page_rn ASC"
             )
+        ttlb_unit_weight = rum_stride == 1 and not ttlb_sub_sampled
+        if ttlb_unit_weight:
+            ttlb_w_sel = ""
+            ttlb_w_join = ""
+            ttlb_w_pass = ""
+            live_slowest_agg = (
+                f"toUInt64(count()) AS requests, {slowest_metrics_select}, "
+                f"toUInt64(countIf(edge_ms IS NOT NULL)) AS matched_requests, {slowest_edge_select}"
+            )
+            live_slowest_no_edge_agg = f"toUInt64(count()) AS requests, {slowest_metrics_select}, "
+        else:
+            ttlb_weight_sql = ttlb_read.weight_expr(sub_sampled=ttlb_sub_sampled, scalar=True)
+            ttlb_w_sel = f", {ttlb_weight_sql} AS w"
+            ttlb_w_join = ", w"
+            ttlb_w_pass = ", v.w AS w"
+            live_slowest_agg = slowest_agg_select
+            live_slowest_no_edge_agg = f"toUInt64(round(sum(w))) AS requests, {slowest_metrics_select}, "
+        live_slowest_no_edge_agg += (
+            "toUInt64(0) AS matched_requests, "
+            "CAST(NULL AS Nullable(Float64)) AS edge_avg_ms, "
+            "CAST(NULL AS Nullable(Float64)) AS edge_p50_ms, "
+            "CAST(NULL AS Nullable(Float64)) AS edge_p95_ms, "
+            "CAST(NULL AS Nullable(Float64)) AS edge_p99_ms"
+        )
+        slowest_no_edge_sql = (
+            f"/* rum_analytics_slowest */ WITH ttlb_joined AS ("
+            f"SELECT resource_url, "
+            f"if(startsWith(asn, 'AS'), substring(asn, 3), asn) AS asn_key, "
+            f"metric_value{ttlb_w_sel} "
+            f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}) "
+            f"SELECT kind_k.1 AS kind, kind_k.2 AS k, {live_slowest_no_edge_agg} "
+            f"{slowest_tail}"
+        )
+
+        def _build_slowest_sql(rid_filter: str) -> str:
+            return (
+                f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
+                f"SELECT req_id, resource_url, asn, metric_value{ttlb_w_sel} "
+                f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
+                f"{_req_edge_cte(rid_filter)}, "
+                f"ttlb_joined AS ("
+                f"SELECT resource_url, "
+                f"if(startsWith(raw_asn, 'AS'), substring(raw_asn, 3), raw_asn) AS asn_key, "
+                f"metric_value{ttlb_w_join}, edge_ms "
+                f"FROM ("
+                f"SELECT v.resource_url AS resource_url, "
+                f"if(v.asn != '', v.asn, ifNull(r.req_asn, '')) AS raw_asn, "
+                f"v.metric_value AS metric_value{ttlb_w_pass}, r.edge_ms AS edge_ms "
+                f"FROM ttlb_rows AS v LEFT JOIN req_edge AS r ON v.req_id != '' AND r.rid = v.req_id)) "
+                f"SELECT kind_k.1 AS kind, kind_k.2 AS k, {live_slowest_agg} "
+                f"{slowest_tail}"
+            )
+
+        def _run_slowest() -> list[dict[str, Any]]:
+            rid_probe_sql = (
+                "/* rum_analytics_slowest_rids */ SELECT DISTINCT req_id "
+                f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_req_where_clause} "
+                f"LIMIT {_SLOWEST_RID_PROBE_CAP + 1}"
+            )
+            rid_rows = service.client.execute(rid_probe_sql, params) or ()
+            rids = list(dict.fromkeys(str(r["req_id"]) for r in rid_rows if r.get("req_id")))
+            if not rids:
+                return service.client.execute(slowest_no_edge_sql, params) or []
+            if len(rids) <= _SLOWEST_RID_PROBE_CAP:
+                slowest_params = dict(params)
+                rid_placeholders: list[str] = []
+                for idx, rid_val in enumerate(rids):
+                    pname = f"rid_{idx}"
+                    slowest_params[pname] = rid_val
+                    rid_placeholders.append(f"{{{pname}:String}}")
+                return (
+                    service.client.execute(
+                        _build_slowest_sql(f"AND _cf_rid IN ({', '.join(rid_placeholders)})"),
+                        slowest_params,
+                    )
+                    or []
+                )
+            return service.client.execute(_build_slowest_sql(req_edge_subquery_filter), params) or []
+
         queries: tuple[str, ...] = (
             counts_trends_pages_sql,
             vitals_sql,
             environments_sql,
             exceptions_sql,
-            slowest_sql,
         )
-        with ThreadPoolExecutor(max_workers=len(queries)) as pool:
-            futs = [pool.submit(contextvars.copy_context().run, service.client.execute, q, params) for q in queries]
-            events_rows, rows, environment_rows, error_rows, slowest_rows = (f.result() for f in futs)
+        with ThreadPoolExecutor(max_workers=len(queries) + 1) as pool:
+            ctx = contextvars.copy_context
+            futs = [pool.submit(ctx().run, service.client.execute, q, params) for q in queries]
+            slowest_fut = pool.submit(ctx().run, _run_slowest)
+            events_rows, rows, environment_rows, error_rows = (f.result() for f in futs)
+            slowest_rows = slowest_fut.result()
         count_rows = [r for r in events_rows if r.get("kind") == "count"]
         trend_rows = [r for r in events_rows if r.get("kind") == "trend"]
         page_rows = sorted(
@@ -852,7 +968,11 @@ def _rum_analytics_compute(
                 errors_prewhere_filters=errors_prewhere_filters,
                 errors_where_filters=errors_where_filters,
                 allow_sampling=False,
-                _known_sub_sampled=(sub_sampled_by_kind["vitals"] > 0, sub_sampled_by_kind["errors"] > 0),
+                _known_sub_sampled=(
+                    sub_sampled_by_kind["vitals"] > 0,
+                    sub_sampled_by_kind["errors"] > 0,
+                    sub_sampled_by_kind["ttlb"] > 0,
+                ),
             )
     else:
         events = (

@@ -674,14 +674,16 @@ function coalesceRanges(
     ranges.splice(0, ranges.length, ...fallback);
     totalBytes = fallbackBytes;
   }
-  // Keep 16-23 sparse ranges above softMergeMaxGap untouched so narrow reads avoid wide byte
-  // inflation, while collapsing extreme fan-out (>= 24) to <= MAX_PASS1_FALLBACK_RANGES when
-  // doing so stays strictly within maxSoftBytes and avoids whole-file fallback.
+  // Keep 16-23 sparse ranges above softMergeMaxGap untouched when they stay below
+  // shouldFallbackToWhole (narrow reads), while collapsing them—and extreme fan-out (>= 24)—to
+  // <= fallbackRangeCap when doing so avoids whole-file fallback and stays within maxSoftBytes.
   const fallbackRangeCap = Math.max(MAX_PASS1_FALLBACK_RANGES, targetRanges);
   if (
     !attemptedRangeCap
-    && ranges.length >= WHOLE_FALLBACK_EXTREME_FANOUT_MIN
     && ranges.length > fallbackRangeCap
+    && (ranges.length >= WHOLE_FALLBACK_EXTREME_FANOUT_MIN
+      || (ranges.length >= WHOLE_FALLBACK_HIGH_FANOUT_MIN
+        && shouldFallbackToWhole({ ranges }, fileSize, totalBytes)))
   ) {
     const bounded = mergeToRangeCapWithinBytes(ranges, totalBytes, fallbackRangeCap, maxSoftBytes);
     if (

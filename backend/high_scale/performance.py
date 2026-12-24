@@ -383,7 +383,8 @@ def _ttl_bucket_expr(column: str) -> str:
 
 
 _CACHE = "custom_fields['cache']"
-_ELAPSED_MS = "toFloat64OrNull(custom_fields['elapsed']) / 1000.0"
+_ELAPSED_US = "toFloat64OrNull(custom_fields['elapsed'])"
+_ELAPSED_MS = f"{_ELAPSED_US} / 1000.0"
 _TTFB_MS = "toFloat64OrNull(custom_fields['ttfb']) * 1000.0"
 _OTTFB_MS = "if(toFloat64OrNull(custom_fields['ottfb']) > 0, toFloat64OrNull(custom_fields['ottfb']) / 1000.0, 0.0)"
 _OTTLB_MS = (
@@ -2692,7 +2693,6 @@ def value_summary(
             f"AND NOT match(x, '{_info_waf_prefix_re}'), "
             "arrayMap(t -> lower(trim(BOTH ' \\t\\n\\v\\f\\r' FROM t)), splitByChar(',', custom_fields['waf_sig'])))"
         )
-        elapsed_us_expr = f"({_ELAPSED_MS} * 1000.0)"
         bytes_expr = f"toInt64OrZero({_single_cf_or_coalesce('resp_bytes', 'bytes')})"
         proto_expr = f"upper(trimBoth({_single_cf_or_coalesce('proto', 'protocol')}))"
         tls_expr = f"lower(trimBoth({_single_cf_or_coalesce('tls_version', 'tls')}))"
@@ -2862,10 +2862,11 @@ def value_summary(
                 if need_cache:
                     outer_cols.append("sum(_waf_sample_cnt) AS waf_sample_cnt")
             if need_elapsed:
+                inner_with.append(f"{_ELAPSED_US} AS _elapsed_us")
                 inner_cols.extend(
                     [
-                        f"sum({elapsed_us_expr}) AS _sum_elapsed",
-                        f"count({elapsed_us_expr}) AS _cnt_elapsed",
+                        "sum(_elapsed_us) AS _sum_elapsed",
+                        "count(_elapsed_us) AS _cnt_elapsed",
                     ]
                 )
                 outer_cols.extend(
@@ -2955,7 +2956,7 @@ def value_summary(
                         ]
                     )
             if fold_p99:
-                inner_cols.append(f"quantileTDigestState(0.99)({_ELAPSED_MS}) AS _p99_state")
+                inner_cols.append("quantileTDigestState(0.99)(_elapsed_us / 1000.0) AS _p99_state")
             inner_with_sql = f"WITH {', '.join(inner_with)} " if inner_with else ""
             if need_cache:
                 inner_sql = (

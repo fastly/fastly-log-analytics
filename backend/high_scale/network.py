@@ -568,6 +568,23 @@ def _is_service_edge_only(service_id: str) -> bool:
     return svcconfig.is_edge_only(cfg)
 
 
+def _parse_shield_time_bounds(row: Mapping[str, Any] | None) -> tuple[int, int] | None:
+    if not row:
+        return None
+    raw_min = row.get("min_ts")
+    raw_max = row.get("max_ts")
+    if raw_min is None or raw_max is None or isinstance(raw_min, bool) or isinstance(raw_max, bool):
+        return None
+    try:
+        min_epoch = int(raw_min)
+        max_epoch = int(raw_max)
+    except (TypeError, ValueError):
+        return None
+    if min_epoch <= 0 or max_epoch < min_epoch:
+        return None
+    return (min_epoch, max_epoch + 1)
+
+
 def _shielding_analysis(service: HighScaleService, start: datetime, end: datetime, filters: Any) -> ShieldingAnalysis:
     if _is_service_edge_only(service.service_id):
         return ShieldingAnalysis(
@@ -578,6 +595,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
     sh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
     sh_join_stride = 1
     shield_prids: tuple[str, ...] = ()
+    shield_time_bounds: tuple[int, int] | None = None
     if is_real_ch:
         shield_cache_key = (service.service_id, client_cache_token(service.client))
         shield_win_key = (
@@ -602,10 +620,12 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             return ShieldingAnalysis(
                 **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
             )
-        if isinstance(cached_win, tuple) and len(cached_win) in (2, 3) and cached_win[0] == "count":
+        if isinstance(cached_win, tuple) and len(cached_win) in (2, 3, 4) and cached_win[0] == "count":
             est_shield_rows = int(cached_win[1])
-            if len(cached_win) == 3 and isinstance(cached_win[2], tuple):
+            if len(cached_win) >= 3 and isinstance(cached_win[2], tuple):
                 shield_prids = cached_win[2]
+            if len(cached_win) == 4 and isinstance(cached_win[3], tuple) and len(cached_win[3]) == 2:
+                shield_time_bounds = cached_win[3]
         else:
             probe_stride = 1
             probe_sample = ""
@@ -626,25 +646,28 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 if probe_sample:
                     probe_stride = candidate_stride
 
-            def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any]:
+            def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any, tuple[int, int] | None]:
                 limit = max(1, _SHIELD_EXACT_MAX_ROWS // stride) + 1
                 prewhere = (
                     f"{_BASE_WHERE}{sample} AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') "
                     "AND custom_fields['prid'] != ''"
                 )
                 rows = service.client.execute(
-                    "SELECT count() AS n, groupUniqArray(501)(prid) AS prids FROM "
-                    f"(SELECT custom_fields['prid'] AS prid FROM request_facts PREWHERE {prewhere} LIMIT {limit})",
+                    "SELECT count() AS n, groupUniqArray(501)(prid) AS prids, "
+                    "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts FROM "
+                    "(SELECT custom_fields['prid'] AS prid, event_timestamp AS ts "
+                    f"FROM request_facts PREWHERE {prewhere} LIMIT {limit})",
                     {"service_id": service.service_id, "start": start, "end": end},
                 )
-                n = int(rows[0]["n"]) if rows else 0
-                raw = rows[0].get("prids") if rows else None
-                return n, limit, raw
+                row0 = rows[0] if rows else None
+                n = int(row0["n"]) if row0 else 0
+                raw = row0.get("prids") if row0 else None
+                return n, limit, raw, _parse_shield_time_bounds(row0)
 
-            probed_n, probe_limit, raw_prids = _run_shield_probe(probe_stride, probe_sample)
+            probed_n, probe_limit, raw_prids, raw_bounds = _run_shield_probe(probe_stride, probe_sample)
             if probed_n <= 0 and probe_stride > 1:
                 probe_stride = 1
-                probed_n, probe_limit, raw_prids = _run_shield_probe(1, "")
+                probed_n, probe_limit, raw_prids, raw_bounds = _run_shield_probe(1, "")
             if probed_n <= 0:
                 if use_shield_cache and probe_stride == 1 and shield_win_key is not None:
                     _SHIELD_ACTIVE_CACHE[shield_win_key] = False
@@ -652,21 +675,22 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                     **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
                 )
             est_shield_rows = probed_n * probe_stride
-            if (
-                probe_stride == 1
-                and probed_n < probe_limit
-                and isinstance(raw_prids, (list, tuple))
-                and 1 <= len(raw_prids) <= 500
-            ):
-                cleaned_prids = tuple(str(p) for p in raw_prids if p)
-                if len(cleaned_prids) == len(raw_prids):
-                    shield_prids = cleaned_prids
+            if probe_stride == 1 and probed_n < probe_limit:
+                shield_time_bounds = raw_bounds
+                if isinstance(raw_prids, (list, tuple)) and 1 <= len(raw_prids) <= 500:
+                    cleaned_prids = tuple(str(p) for p in raw_prids if p)
+                    if len(cleaned_prids) == len(raw_prids):
+                        shield_prids = cleaned_prids
             if use_shield_cache:
                 _SHIELD_ACTIVE_CACHE[shield_cache_key] = True
                 if shield_win_key is not None:
-                    _SHIELD_ACTIVE_CACHE[shield_win_key] = (
-                        ("count", est_shield_rows, shield_prids) if shield_prids else ("count", est_shield_rows)
-                    )
+                    if shield_time_bounds is not None:
+                        cache_val: tuple[Any, ...] = ("count", est_shield_rows, shield_prids, shield_time_bounds)
+                    elif shield_prids:
+                        cache_val = ("count", est_shield_rows, shield_prids)
+                    else:
+                        cache_val = ("count", est_shield_rows)
+                    _SHIELD_ACTIVE_CACHE[shield_win_key] = cache_val
         if est_shield_rows > _SHIELD_EXACT_MAX_ROWS and sh_span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
             sh_join_stride = max(_network_sample_stride(sh_span_s), 10 if sh_span_s >= 21_600 else 4)
     filter_sql, filter_params = _filter_clause(service.service_id, filters)
@@ -711,8 +735,27 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0"
                 shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0"
                 sh_count_scale = sh_join_stride
+        elif shield_time_bounds is not None and start is not None and end is not None:
+            start_ts = _to_utc_epoch_s(start)
+            end_utc = ensure_utc(end)
+            end_ceil_ts = _to_utc_epoch_s(end_utc) + (1 if end_utc.microsecond else 0)
+            shield_lo = max(start_ts, shield_time_bounds[0])
+            shield_hi = min(end_ceil_ts, shield_time_bounds[1])
+            if shield_hi > shield_lo:
+                if shield_lo > start_ts or shield_hi < end_ceil_ts:
+                    shield_time_filter = _pk_range_or_clause([(shield_lo, shield_hi)])
+                edge_windows = _pad_and_merge_windows(
+                    [(shield_lo, shield_hi)],
+                    pad_s=_SHIELD_EDGE_PAD_SECONDS,
+                    min_ts=start_ts,
+                    max_ts=end_ceil_ts,
+                )
+                if edge_windows and (edge_windows[0][0] > start_ts or edge_windows[0][1] < end_ceil_ts):
+                    edge_time_filter = _pk_range_or_clause(edge_windows)
+        edge_hop_ms = "coalesce(toFloat64OrNull(e.edge_ottfb), toFloat64OrNull(e.edge_ttfb) * 1000000.0)"
         edge_sub = (
-            f"SELECT custom_fields['rid'] AS rid, custom_fields['pop'] AS edge_pop, {hop_ms} AS hop_us "
+            "SELECT custom_fields['rid'] AS rid, custom_fields['pop'] AS edge_pop, "
+            "custom_fields['ottfb'] AS edge_ottfb, custom_fields['ttfb'] AS edge_ttfb "
             f"FROM request_facts PREWHERE {_BASE_WHERE}{edge_time_filter}{filter_sql} "
             f"AND custom_fields['edge'] IN ('true', '1', 'True', 'TRUE'){edge_rid_filter}{edge_hash}"
         )
@@ -728,7 +771,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             "toFloat64(ifNotFinite(quants[3] / 1000.0, 0)) AS p99_ms "
             "FROM (SELECT e.edge_pop AS edge_pop, s.shield_pop AS shield_pop, "
             f"count() * {sh_count_scale} AS requests, "
-            "quantilesTDigest(0.50, 0.95, 0.99)(e.hop_us - s.hop_us) AS quants "
+            f"quantilesTDigest(0.50, 0.95, 0.99)({edge_hop_ms} - s.hop_us) AS quants "
             f"FROM ({edge_sub}) AS e INNER JOIN ({shield_sub}) AS s ON s.prid = e.rid GROUP BY edge_pop, shield_pop)",
             params,
         )

@@ -1648,4 +1648,75 @@ describe("query schemas from footers", () => {
     expect(planCoalescedProjectedRanges([singlePlan])).toEqual([{ start: 4, end: 4096 }]);
     expect(planCoalescedProjectedRanges([singlePlan], { softMergeMaxFileRatio: 0 })).toEqual([{ start: 4, end: 4096 }]);
   });
+
+  it("collapses 16-23 sparse ranges on 7-8 MiB files when they would trigger shouldFallbackToWhole and fit within maxSoftBytes", () => {
+    const fileSize = 7680 * 1024;
+    const chunkLen = 130 * 1024;
+    const smallGap = 140 * 1024;
+    const largeGap = 240 * 1024;
+    const ranges: { start: number; end: number }[] = [];
+    let cursor = 4;
+    for (let i = 0; i < 20; i++) {
+      ranges.push({ start: cursor, end: cursor + chunkLen });
+      cursor += chunkLen + (i < 5 ? smallGap : largeGap);
+    }
+    expect(ranges[ranges.length - 1].end).toBeLessThan(fileSize);
+    const initialBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(initialBytes / fileSize).toBeGreaterThanOrEqual(WHOLE_FALLBACK_FANOUT_MIN_RATIO);
+    expect(initialBytes / fileSize).toBeLessThanOrEqual(0.44);
+    expect(shouldFallbackToWhole({ ranges }, fileSize, initialBytes)).toBe(true);
+
+    const plan = { footer: { size: fileSize }, ranges } as ParquetProjection;
+    const merged = planCoalescedProjectedRanges([plan]);
+    const mergedBytes = merged.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(merged.length).toBeLessThanOrEqual(MAX_PASS1_FALLBACK_RANGES);
+    expect(mergedBytes).toBeLessThanOrEqual(Math.floor(fileSize * 0.45));
+    expect(shouldFallbackToWhole({ ranges: merged }, fileSize, mergedBytes)).toBe(false);
+    for (const orig of ranges) {
+      expect(merged.some((r) => r.start <= orig.start && orig.end <= r.end)).toBe(true);
+    }
+  });
+
+  it("keeps 16-23 sparse ranges on 7-8 MiB files unmerged when below the 0.30 fallback floor", () => {
+    const fileSize = 7680 * 1024;
+    const chunkLen = 100 * 1024;
+    const smallGap = 140 * 1024;
+    const largeGap = 240 * 1024;
+    const ranges: { start: number; end: number }[] = [];
+    let cursor = 4;
+    for (let i = 0; i < 20; i++) {
+      ranges.push({ start: cursor, end: cursor + chunkLen });
+      cursor += chunkLen + (i < 5 ? smallGap : largeGap);
+    }
+    expect(ranges[ranges.length - 1].end).toBeLessThan(fileSize);
+    const initialBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(initialBytes / fileSize).toBeLessThan(WHOLE_FALLBACK_FANOUT_MIN_RATIO);
+    expect(shouldFallbackToWhole({ ranges }, fileSize, initialBytes)).toBe(false);
+
+    const plan = { footer: { size: fileSize }, ranges } as ParquetProjection;
+    expect(planCoalescedProjectedRanges([plan])).toEqual(ranges);
+  });
+
+  it("keeps 16-23 sparse ranges on 7-8 MiB files unmerged when collapsing to 15 exceeds maxSoftBytes", () => {
+    const fileSize = 7680 * 1024;
+    const chunkLen = 130 * 1024;
+    const gap = 200 * 1024;
+    const ranges: { start: number; end: number }[] = [];
+    let cursor = 4;
+    for (let i = 0; i < 20; i++) {
+      ranges.push({ start: cursor, end: cursor + chunkLen });
+      cursor += chunkLen + gap;
+    }
+    expect(ranges[ranges.length - 1].end).toBeLessThan(fileSize);
+    const initialBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(initialBytes / fileSize).toBeGreaterThanOrEqual(WHOLE_FALLBACK_FANOUT_MIN_RATIO);
+    expect(initialBytes / fileSize).toBeLessThanOrEqual(0.44);
+    expect(initialBytes + 5 * gap).toBeGreaterThan(Math.floor(fileSize * 0.45));
+    expect(shouldFallbackToWhole({ ranges }, fileSize, initialBytes)).toBe(true);
+
+    const plan = { footer: { size: fileSize }, ranges } as ParquetProjection;
+    const result = planCoalescedProjectedRanges([plan]);
+    expect(result).toEqual(ranges);
+    expect(shouldFallbackToWhole({ ranges: result }, fileSize, initialBytes)).toBe(true);
+  });
 });

@@ -356,7 +356,8 @@ def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:
     assert "group_rollup_batches" not in queries
     assert "group_rollup_standalone" not in queries
     assert "group_window_perf" not in queries
-    assert len(client.calls) <= 31, f"Expected <= 31 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
+    # Includes rollup_repair_markers pre-check (avoids FINAL on request_insight_hourly_v2_effective).
+    assert len(client.calls) <= 32, f"Expected <= 32 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
     assert evaluator._MULTIPLEX_GROUPS == ()
     assert evaluator._MAX_WORKERS == 2
     assert evaluator._BACKGROUND_MAX_WORKERS == 2
@@ -2779,7 +2780,8 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
 
         nah_cand = big_q["batch_network_asn_candidates"][0]
         nah_sql = big_q["batch_network_asn"][0]
-        assert "count() * 20 >= 50" in nah_cand
+        assert "countIf(is_nah) * 20 AS nah_cnt" in nah_cand
+        assert "g_asn = 0 AND g_metro = 1 AND nah_cnt >= 50" in nah_cand
         assert "countIf(is_w) * 20 AS nah_w_total" in nah_sql
 
         err_sql = big_q["error_spikes"][0]
