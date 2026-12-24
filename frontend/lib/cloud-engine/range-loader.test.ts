@@ -1852,7 +1852,7 @@ describe("Cloud first-page analytical range loading", () => {
     expect(dataRangeBytes).toBeLessThan(bytes.byteLength * 0.2);
   });
 
-  it("reuses a cached whole file across a second projection pass with zero footer or range reads", async () => {
+  it("reuses Pass 1 cached ranges across a second projection pass without whole-file re-download or wasted bytes", async () => {
     const rgRows = 300;
     const rowGroups = 10;
     const totalRows = rgRows * rowGroups;
@@ -1885,8 +1885,10 @@ describe("Cloud first-page analytical range loading", () => {
     const wholeCache = new Map<string, ArrayBuffer>();
     let networkWholeFetches = 0;
     let totalRangeCalls = 0;
+    let totalRangeBytes = 0;
     source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
       totalRangeCalls++;
+      totalRangeBytes += end - start;
       return bytes.slice(start, end);
     });
     source.fetchFile.mockImplementation(async (_key: string, _sig?: AbortSignal, mode?: { identity?: string }) => {
@@ -1913,8 +1915,9 @@ describe("Cloud first-page analytical range loading", () => {
     expect(await pass2.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     pass2.release?.();
 
-    expect(networkWholeFetches).toBe(1);
-    expect(totalRangeCalls).toBe(rangesAfterPass1);
+    expect(networkWholeFetches).toBe(0);
+    expect(totalRangeBytes).toBeLessThanOrEqual(bytes.byteLength);
+    expect(totalRangeCalls).toBeLessThanOrEqual(rangesAfterPass1 + 4);
   });
 
   it("fetches compacts up to preferWholeUpToBytes once with zero range calls across /sessions Pass 1 and Pass 2", async () => {

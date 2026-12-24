@@ -1860,24 +1860,21 @@ mod tests {
             key: "processed/_catalog/bundle.json".into(),
             generation: 1,
         };
-        let store_for = |rt: &ReserveRt| Store {
-            runtime: rt,
+        let rt_low = ReserveRt {
+            remaining: Cell::new(5),
+            calls: Cell::new(0),
+            body: body.clone(),
+        };
+        let store_low = Store {
+            runtime: &rt_low,
             service: &service,
             access_key: "ak".into(),
             secret_key: "sk".into(),
             started: Instant::now(),
             vcpu_start: 0,
         };
-
-        let rt_low = ReserveRt {
-            remaining: Cell::new(5),
-            calls: Cell::new(0),
-            body: body.clone(),
-        };
         assert_eq!(
-            load_reserving(&store_for(&rt_low), &reference, 4)
-                .err()
-                .as_deref(),
+            load_reserving(&store_low, &reference, 4).err().as_deref(),
             Some("get_http_503")
         );
         assert_eq!(rt_low.calls.get(), 1);
@@ -1888,10 +1885,15 @@ mod tests {
             calls: Cell::new(0),
             body: body.clone(),
         };
-        assert_eq!(
-            load_reserving(&store_for(&rt_ok), &reference, 4).unwrap(),
-            coverage
-        );
+        let store_ok = Store {
+            runtime: &rt_ok,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert_eq!(load_reserving(&store_ok, &reference, 4).unwrap(), coverage);
         assert_eq!(rt_ok.calls.get(), 2);
         assert_eq!(rt_ok.remaining.get(), 4);
 
@@ -1900,7 +1902,15 @@ mod tests {
             calls: Cell::new(0),
             body,
         };
-        assert_eq!(load(&store_for(&rt_default), &reference).unwrap(), coverage);
+        let store_default = Store {
+            runtime: &rt_default,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert_eq!(load(&store_default, &reference).unwrap(), coverage);
         assert_eq!(rt_default.calls.get(), 2);
         assert_eq!(rt_default.remaining.get(), 0);
     }
