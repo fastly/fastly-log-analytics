@@ -1,0 +1,543 @@
+"""chDB tests for scoped legacy (semantic_version < 2) fallback merged with v2 origin projections."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from backend.high_scale._common import pk_range_or_expr
+from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields, prepare_schema_sql
+from backend.high_scale.capture import capture_masks
+from backend.high_scale.origin import (
+    ORIGIN_SEMANTIC_VERSION,
+    _origin_memo,
+    build_origin_projection_rows,
+    origin_aggregates,
+)
+from backend.models.analytics import OriginAggregatesRequest
+from tests.high_scale._ch_test_helpers import EmbeddedInsightClient, make_ch_test_service
+
+pytestmark = pytest.mark.no_postgres
+
+SQL_ROOT = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+_ALL_SECTIONS = {
+    "summary",
+    "timeseries",
+    "slow_urls",
+    "status_codes",
+    "path_breakdown",
+    "pop_latency",
+    "ip_health",
+}
+
+
+def _sql_lit(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    return str(value)
+
+
+def _ch_map(mapping: dict[str, str]) -> str:
+    return "map(" + ", ".join(f"{_sql_lit(k)}, {_sql_lit(v)}" for k, v in mapping.items()) + ")"
+
+
+def _ch_array(values: list[Any], elem_type: str) -> str:
+    return f"CAST([{', '.join(str(v) for v in values)}], 'Array({elem_type})')"
+
+
+def _strip_timing(payload: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        k: v for k, v in payload.items() if k not in ("section_timings", "is_cached", "_is_cached", "_response_cache")
+    }
+    if "status_codes" in out and isinstance(out["status_codes"], dict) and "rows" in out["status_codes"]:
+        out["status_codes"] = {
+            **out["status_codes"],
+            "rows": sorted(out["status_codes"]["rows"], key=lambda r: (-r["count"], r["status"])),
+        }
+    return out
+
+
+class _RecordingClient(EmbeddedInsightClient):
+    def __init__(self, db: Any, *, real_ch: bool = False) -> None:
+        super().__init__(db)
+        self.calls: list[str] = []
+        if real_ch:
+            self._http = SimpleNamespace(_transport=object())
+
+    def execute(self, sql: str, params: dict[str, Any], *, settings: Any = None) -> list[dict[str, Any]]:
+        self.calls.append(sql)
+        return super().execute(sql, params, settings=settings)
+
+
+def _init_db(tmp_path: Path, service_id: str) -> Any:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    db.query("SET session_timezone='UTC', date_time_input_format='best_effort'")
+    for fname in ("publication_schema.sql", "request_schema.sql", "origin_schema.sql"):
+        ddl = prepare_schema_sql((SQL_ROOT / fname).read_text("utf-8"), replicated=False)
+        for stmt in ddl.split(";"):
+            lines = [line for line in stmt.splitlines() if not line.lstrip().startswith("--")]
+            cleaned = "\n".join(lines).strip()
+            if cleaned:
+                db.query(cleaned)
+    return db
+
+
+def _seed_dataset(
+    db: Any,
+    service_id: str,
+    rows: list[dict[str, Any]],
+    *,
+    legacy_summary_minutes: set[datetime],
+    legacy_dim_minutes: set[datetime],
+    poison_facts_rows: list[dict[str, Any]] | None = None,
+) -> None:
+    batch_id = str(uuid4())
+    for domain in ("request", "origin_summary", "origin_dimensions"):
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES ("
+            f"{_sql_lit(batch_id)}, {_sql_lit(service_id)}, {_sql_lit(domain)}, "
+            "'g1', 'dig', 1, 1, 1, 'visible', 1, now64(3))"
+        )
+    all_facts = list(rows) + list(poison_facts_rows or [])
+    fact_values = []
+    for idx, row in enumerate(all_facts):
+        mask = row.get("_capture_mask")
+        if mask is None:
+            mask, _ = capture_masks(row)
+        cf = _extract_custom_fields(row, masks=(mask, 0))
+        ts_str = row["timestamp"].replace("T", " ").replace("Z", "").replace("+00:00", "")
+        fact_values.append(
+            f"({_sql_lit(service_id)}, {_sql_lit(str(uuid4()))}, "
+            f"toDateTime64({_sql_lit(ts_str)}, 3, 'UTC'), toDateTime64({_sql_lit(ts_str)}, 3, 'UTC'), "
+            f"'obj', 'v1', {idx}, 't1', {_sql_lit(batch_id)}, 'visible', "
+            f"'US', '198.51.100.1', {_sql_lit(row['url'])}, "
+            f"CAST({_ch_map(cf)}, 'Map(String, String)'), CAST(map(), 'Map(String, String)'), {mask})"
+        )
+    if fact_values:
+        db.query(
+            "INSERT INTO request_facts (service_id, event_id, event_timestamp, ingest_timestamp, "
+            "source_object_key, source_object_version, line_ordinal, transform_version, batch_id, "
+            "publication_state, country, client_ip, url, custom_fields, cmcd, capture_v1) VALUES "
+            + ", ".join(fact_values)
+        )
+
+    projection = build_origin_projection_rows(tuple(rows))
+    summary_values = []
+    for entry in projection.summary_rows:
+        bucket = datetime.fromisoformat(entry["bucket_start"]).astimezone(UTC)
+        is_legacy = bucket in legacy_summary_minutes
+        sem_ver = 1 if is_legacy else entry["semantic_version"]
+        misses = 99999 if is_legacy else entry["misses"]
+        passes = 88888 if is_legacy else entry["passes"]
+        bucket_str = entry["bucket_start"].replace("T", " ").replace("+00:00", "")
+        summary_values.append(
+            f"({_sql_lit(service_id)}, toDateTime({_sql_lit(bucket_str)}, 'UTC'), "
+            f"{entry['requests']}, {misses}, {passes}, "
+            f"{entry['origin_5xx']}, {entry['status_count']}, {entry['origin_bytes']}, "
+            f"{entry['latency_count']}, {entry['ttlb_count']}, {entry['overhead_count']}, "
+            f"{entry['origin_bytes_count']}, "
+            f"{_sql_lit(entry['latency_p50_us'])}, {_sql_lit(entry['latency_p75_us'])}, "
+            f"{_sql_lit(entry['latency_p95_us'])}, {_sql_lit(entry['latency_p99_us'])}, "
+            f"{_sql_lit(entry['ttlb_p50_us'])}, {_sql_lit(entry['ttlb_p95_us'])}, "
+            f"{_sql_lit(entry['cdn_overhead_p50_us'])}, {_sql_lit(entry['origin_bytes_p50'])}, "
+            f"{_ch_array(entry['latency_sk_v'], 'Float64')}, {_ch_array(entry['latency_sk_w'], 'UInt32')}, "
+            f"{_ch_array(entry['ttlb_sk_v'], 'Float64')}, {_ch_array(entry['ttlb_sk_w'], 'UInt32')}, "
+            f"{_ch_array(entry['overhead_sk_v'], 'Float64')}, {_ch_array(entry['overhead_sk_w'], 'UInt32')}, "
+            f"{_ch_array(entry['origin_bytes_sk_v'], 'Float64')}, {_ch_array(entry['origin_bytes_sk_w'], 'UInt32')}, "
+            f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {sem_ver})"
+        )
+    if summary_values:
+        db.query("INSERT INTO origin_minute_summary VALUES " + ", ".join(summary_values))
+
+    dim_values = []
+    for entry in projection.dimension_rows:
+        bucket = datetime.fromisoformat(entry["bucket_start"]).astimezone(UTC)
+        is_legacy = bucket in legacy_dim_minutes
+        sem_ver = 1 if is_legacy else entry["semantic_version"]
+        reqs = 77777 if is_legacy and entry["dimension"] != "_capture" else entry["requests"]
+        bucket_str = entry["bucket_start"].replace("T", " ").replace("+00:00", "")
+        dim_values.append(
+            f"({_sql_lit(service_id)}, toDateTime({_sql_lit(bucket_str)}, 'UTC'), "
+            f"{_sql_lit(entry['dimension'])}, {_sql_lit(entry['value'])}, "
+            f"{reqs}, {entry['origin_5xx']}, {entry['origin_bytes']}, {entry['latency_count']}, "
+            f"{_sql_lit(entry['latency_p50_us'])}, {_sql_lit(entry['latency_p95_us'])}, "
+            f"{_sql_lit(entry['latency_p99_us'])}, "
+            f"{_ch_array(entry['latency_sk_v'], 'Float64')}, {_ch_array(entry['latency_sk_w'], 'UInt32')}, "
+            f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {sem_ver})"
+        )
+    if dim_values:
+        db.query("INSERT INTO origin_minute_dimensions VALUES " + ", ".join(dim_values))
+
+
+def _event(
+    at: datetime,
+    url: str,
+    *,
+    ottfb: float | None = 50000.0,
+    ottlb: float | None = 80000.0,
+    elapsed: float | None = 120000.0,
+    obytes: int | None = 1024,
+    ost: int | None = 200,
+    cache: str = "MISS",
+    pop: str = "IAD",
+    edge: bool = True,
+    oip: str = "203.0.113.10",
+    ttfb: float | None = None,
+    capture_mask: int | None = None,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "timestamp": at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        "url": url,
+        "cache": cache,
+        "pop": pop,
+        "edge": edge,
+        "oip": oip,
+        "ost": ost,
+        "ottfb": ottfb,
+        "ottlb": ottlb,
+        "elapsed": elapsed,
+        "obytes": obytes,
+        "ttfb": ttfb,
+    }
+    if capture_mask is not None:
+        row["_capture_mask"] = capture_mask
+    return row
+
+
+def _build_30d_rows(base: datetime) -> tuple[list[dict[str, Any]], set[datetime], set[datetime]]:
+    legacy_summary_min = base + timedelta(days=9, hours=5, minutes=3)
+    legacy_dim_min = base + timedelta(days=24, hours=12, minutes=7)
+    rows: list[dict[str, Any]] = []
+
+    # Day 1 (v2): mixed URLs and status codes, shielding leg (edge=False)
+    for i in range(6):
+        rows.append(
+            _event(
+                base + timedelta(days=0, hours=1, minutes=i),
+                "/threshold",
+                ottfb=20000.0 + i * 5000.0,
+                ottlb=35000.0 + i * 5000.0,
+                elapsed=30000.0 + i * 6000.0,  # includes negative overhead (elapsed < ottlb)
+                obytes=0 if i == 0 else 512 * i,
+                ost=502 if i == 0 else 200,
+                cache="MISS" if i < 4 else "PASS",
+                pop="SJC",
+                edge=i % 2 == 0,
+                oip="203.0.113.10",
+            )
+        )
+
+    # Day 10 hour 05: v2 minute at 05:00 + legacy minute at 05:03 (same 5m timeseries bucket!) + v2 at 05:06
+    for i in range(4):
+        rows.append(
+            _event(
+                legacy_summary_min + timedelta(seconds=i * 10),
+                "/threshold",
+                ottfb=150000.0 + i * 25000.0,
+                ottlb=210000.0 + i * 25000.0,
+                elapsed=190000.0 + i * 35000.0,  # includes negative overhead (elapsed < ottlb) in legacy facts
+                obytes=0 if i == 0 else 4096 + i * 256,
+                ost=503 if i == 0 else 200,
+                cache="MISS" if i < 3 else "PASS",
+                pop="SYD",
+                edge=False,
+                oip="203.0.113.10",
+            )
+        )
+    # Row with status & oip but no latency in legacy minute
+    rows.append(
+        _event(
+            legacy_summary_min + timedelta(seconds=50),
+            "/no-lat",
+            ottfb=None,
+            ottlb=None,
+            elapsed=None,
+            obytes=None,
+            ost=500,
+            cache="HIT",
+            pop="IAD",
+            edge=True,
+            oip="203.0.113.20",
+        )
+    )
+    rows.append(
+        _event(
+            base + timedelta(days=9, hours=5, minutes=0, seconds=15),
+            "/same-hour-v2",
+            ottfb=40000.0,
+            ottlb=60000.0,
+            elapsed=80000.0,
+            obytes=1024,
+            ost=200,
+            cache="MISS",
+            pop="IAD",
+            edge=True,
+            oip="203.0.113.20",
+        )
+    )
+    rows.append(
+        _event(
+            base + timedelta(days=9, hours=5, minutes=6, seconds=15),
+            "/same-hour-v2",
+            ottfb=70000.0,
+            ottlb=90000.0,
+            elapsed=110000.0,
+            obytes=2048,
+            ost=204,
+            cache="PASS",
+            pop="IAD",
+            edge=True,
+            oip="203.0.113.20",
+        )
+    )
+
+    # Day 25 hour 12: legacy in dimensions table only, v2 in summary table (different minute from Day 10!)
+    for i in range(8):
+        rows.append(
+            _event(
+                legacy_dim_min + timedelta(seconds=i * 5),
+                "/legacy-dim",
+                ottfb=90000.0 + i * 10000.0,
+                ottlb=120000.0 + i * 10000.0,
+                elapsed=150000.0 + i * 10000.0,
+                obytes=2000 + i * 100,
+                ost=999 if i == 0 else 200,
+                cache="MISS",
+                pop="FRA",
+                edge=True,
+                oip="203.0.113.20",
+            )
+        )
+    # Day 29 (v2): extra rows so OIP 203.0.113.20 crosses >= 10 across legacy + v2
+    for i in range(2):
+        rows.append(
+            _event(
+                base + timedelta(days=28, hours=3, minutes=i),
+                "/legacy-dim",
+                ottfb=50.0 + i * 10.0,  # sub-100us branch of _centroid
+                ottlb=80.0,
+                elapsed=100.0,
+                obytes=75_000_000,  # above 60M branch of _centroid
+                ost=200,
+                cache="MISS",
+                pop="FRA",
+                edge=True,
+                oip="203.0.113.20",
+            )
+        )
+    return rows, {legacy_summary_min}, {legacy_dim_min}
+
+
+@pytest.mark.parametrize("real_ch", [False, True])
+def test_origin_mixed_legacy_and_v2_30d_scopes_facts_scan_and_matches_full_v2(tmp_path: Path, real_ch: bool) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=30)
+    rows, leg_sum, leg_dim = _build_30d_rows(base)
+
+    # Poison a v2 minute in request_facts on Day 15: if the fallback ever scans Day 15, counts & percentiles break.
+    poison = [
+        _event(
+            base + timedelta(days=14, hours=10, minutes=1),
+            "/poison-must-not-be-scanned",
+            ottfb=99_999_999.0,
+            ottlb=99_999_999.0,
+            elapsed=99_999_999.0,
+            obytes=999_999_999,
+            ost=503,
+            cache="MISS",
+            pop="XXX",
+            edge=False,
+            oip="198.51.100.99",
+        )
+        for _ in range(15)
+    ]
+
+    db = _init_db(tmp_path / "db", "svc-mixed")
+    try:
+        _seed_dataset(
+            db,
+            "svc-mixed",
+            rows,
+            legacy_summary_minutes=leg_sum,
+            legacy_dim_minutes=leg_dim,
+            poison_facts_rows=poison,
+        )
+        _seed_dataset(
+            db,
+            "svc-pure",
+            rows,
+            legacy_summary_minutes=set(),
+            legacy_dim_minutes=set(),
+        )
+        req = OriginAggregatesRequest(
+            bucket_minutes=5,
+            slow_urls_min_requests=10,
+            slow_urls_limit=20,
+            pop_latency_limit=20,
+            ip_health_limit=20,
+            timeseries_metric="ttfb",
+            timeseries_percentile="p95",
+        )
+        mixed_client = _RecordingClient(db, real_ch=real_ch)
+        pure_client = _RecordingClient(db, real_ch=real_ch)
+        mixed = origin_aggregates(
+            make_ch_test_service(mixed_client, "svc-mixed", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        pure = origin_aggregates(
+            make_ch_test_service(pure_client, "svc-pure", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+    finally:
+        db.close()
+
+    assert _strip_timing(mixed) == _strip_timing(pure)
+    assert mixed["summary"]["_approx"] is True
+    assert mixed["summary"]["total_misses"] == 18
+    assert mixed["summary"]["total_passes"] == 4
+    # /threshold crosses min_requests=10 only when legacy (4) + v2 (6) merge.
+    assert [r["url"] for r in mixed["slow_urls"]["rows"]] == ["/legacy-dim", "/threshold"]
+    assert {r["oip"]: r["requests"] for r in mixed["ip_health"]["rows"]} == {
+        "203.0.113.10": 10,
+        "203.0.113.20": 13,
+    }
+    assert "/poison-must-not-be-scanned" not in {r["url"] for r in mixed["slow_urls"]["rows"]}
+
+    expected_windows = [
+        (int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in sorted(leg_sum | leg_dim)
+    ]
+    expected_range_sql = pk_range_or_expr(expected_windows, column="event_timestamp")
+    expected_proj_excl_sql = f"NOT ({pk_range_or_expr(expected_windows, column='bucket_start')})"
+    fact_section_sqls = [
+        sql for sql in mixed_client.calls if "request_facts" in sql and "origin:legacy_requests" not in sql
+    ]
+    assert fact_section_sqls
+    for sql in fact_section_sqls:
+        assert expected_range_sql in sql
+        assert expected_proj_excl_sql in sql
+    assert any("origin:legacy_windows" in sql for sql in mixed_client.calls)
+
+
+def test_origin_mixed_capture_zero_in_legacy_or_v2_suppresses_window(tmp_path: Path) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=5)
+    leg_min = base + timedelta(days=1, hours=2, minutes=10)
+    db = _init_db(tmp_path / "cap0", "svc-cap0-leg")
+    try:
+        # Case 1: capture_v1=0 HIT-only row inside legacy minute
+        _seed_dataset(
+            db,
+            "svc-cap0-leg",
+            [
+                _event(base + timedelta(hours=1), "/v2", ottfb=10000.0),
+                _event(leg_min, "/leg", ottfb=None, ost=None, cache="HIT", capture_mask=0),
+            ],
+            legacy_summary_minutes={leg_min},
+            legacy_dim_minutes=set(),
+        )
+        # Case 2: capture_v1=0 row in a v2 minute outside legacy window
+        _seed_dataset(
+            db,
+            "svc-cap0-v2",
+            [
+                _event(base + timedelta(hours=1), "/v2", ottfb=10000.0, capture_mask=0),
+                _event(leg_min, "/leg", ottfb=20000.0),
+            ],
+            legacy_summary_minutes={leg_min},
+            legacy_dim_minutes=set(),
+        )
+        # Case 3: capture_v1=0 row only in request_facts outside legacy window (no projection row at that minute)
+        _seed_dataset(
+            db,
+            "svc-cap0-gap",
+            [
+                _event(base + timedelta(hours=1), "/v2", ottfb=10000.0),
+                _event(leg_min, "/leg", ottfb=20000.0),
+            ],
+            legacy_summary_minutes={leg_min},
+            legacy_dim_minutes=set(),
+            poison_facts_rows=[
+                _event(base + timedelta(days=3, hours=4), "/unproj", ottfb=None, ost=None, cache="HIT", capture_mask=0)
+            ],
+        )
+        client = _RecordingClient(db, real_ch=True)
+        for sid in ("svc-cap0-leg", "svc-cap0-v2", "svc-cap0-gap"):
+            res = origin_aggregates(
+                make_ch_test_service(client, sid, b""),
+                OriginAggregatesRequest(bucket_minutes=5, slow_urls_min_requests=1),
+                base.isoformat(),
+                end.isoformat(),
+                sections={"summary", "timeseries", "slow_urls", "status_codes"},
+            )
+            assert res["has_data"] is False, sid
+            assert all(not res[s]["has_data"] for s in ("summary", "timeseries", "slow_urls", "status_codes")), sid
+    finally:
+        db.close()
+
+
+def test_origin_mixed_full_window_legacy_uses_exact_facts_path(tmp_path: Path) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    rows = [
+        _event(base, "/a", ottfb=10000.0),
+        _event(base + timedelta(minutes=1), "/a", ottfb=20000.0),
+    ]
+    db = _init_db(tmp_path / "full-leg", "svc-full-leg")
+    try:
+        _seed_dataset(
+            db,
+            "svc-full-leg",
+            rows,
+            legacy_summary_minutes={base, base + timedelta(minutes=1)},
+            legacy_dim_minutes={base, base + timedelta(minutes=1)},
+        )
+        client = _RecordingClient(db, real_ch=True)
+        res = origin_aggregates(
+            make_ch_test_service(client, "svc-full-leg", b""),
+            OriginAggregatesRequest(bucket_minutes=1, slow_urls_min_requests=1),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary", "slow_urls"},
+        )
+    finally:
+        db.close()
+
+    assert res["summary"]["has_data"] is True
+    assert res["summary"]["_approx"] is False
+    assert res["summary"]["ottfb_p50_ms"] == 20.0
+    assert ORIGIN_SEMANTIC_VERSION == 2
+
+
+def test_origin_mixed_unbounded_and_gap_window_collapsing(tmp_path: Path) -> None:
+    from backend.high_scale.origin import _collapse_legacy_windows
+
+    base = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    spans = [(base + timedelta(hours=i * 2), base + timedelta(hours=i * 2, minutes=1)) for i in range(40)]
+    # Add two adjacent spans to confirm adjacency merging
+    spans.append((base + timedelta(hours=0, minutes=1), base + timedelta(hours=0, minutes=2)))
+    collapsed = _collapse_legacy_windows(spans, max_windows=32)
+    assert len(collapsed) == 32
+    assert collapsed[0][0] == base
+    assert collapsed[-1][1] == base + timedelta(hours=78, minutes=1)
+    # Every original span must be covered by some collapsed span.
+    for lo, hi in spans:
+        assert any(c_lo <= lo and hi <= c_hi for c_lo, c_hi in collapsed)

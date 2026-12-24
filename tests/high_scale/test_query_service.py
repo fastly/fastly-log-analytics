@@ -3226,7 +3226,7 @@ def test_origin_filter_validation_section_gating_and_bucket_guards() -> None:
 def test_origin_unfiltered_range_with_legacy_projection_rows_reads_request_facts() -> None:
     class _LegacyClient(_OriginClient):
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
-            if "FROM request_facts" in sql:
+            if "FROM request_facts" in sql or "origin:legacy_windows" in sql:
                 self.calls.append((sql, params or {}))
                 return []
             return super().execute(sql, params)
@@ -3239,7 +3239,9 @@ def test_origin_unfiltered_range_with_legacy_projection_rows_reads_request_facts
     )
 
     projection_calls = [
-        (sql, params) for sql, params in client.calls if "origin_minute_" in sql and "request_facts" not in sql
+        (sql, params)
+        for sql, params in client.calls
+        if "origin_minute_" in sql and "request_facts" not in sql and "origin:legacy_windows" not in sql
     ]
     assert projection_calls
     assert all(
@@ -3247,6 +3249,7 @@ def test_origin_unfiltered_range_with_legacy_projection_rows_reads_request_facts
         and params["origin_semantic_version"] == ORIGIN_SEMANTIC_VERSION
         for sql, params in projection_calls
     )
+    assert any("origin:legacy_windows" in sql for sql, _ in client.calls)
     section_sqls = [sql for sql, _ in client.calls if "request_facts" in sql and "origin:legacy_requests" not in sql]
     assert len(section_sqls) == len(sections)
     assert all("request_facts" in sql and "origin_minute_" not in sql for sql in section_sqls)
@@ -3255,6 +3258,38 @@ def test_origin_unfiltered_range_with_legacy_projection_rows_reads_request_facts
         t for t in result["section_timings"] if t["section"] != "origin.legacy_requests" and t["source"] == "fact"
     ]
     assert len(fact_timings) == len(sections)
+
+
+@pytest.mark.no_postgres
+def test_origin_unfiltered_range_with_partial_legacy_windows_uses_hybrid_queries() -> None:
+    class _PartialLegacyClient(_OriginClient):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "origin:legacy_windows" in sql:
+                self.calls.append((sql, params or {}))
+                return [{"hr": "2026-09-14 10:00:00", "lo": "2026-09-14 10:05:00", "hi": "2026-09-14 10:05:00"}]
+            if "request_facts" in sql and "origin:legacy_requests" not in sql:
+                self.calls.append((sql, params or {}))
+                return []
+            return super().execute(sql, params)
+
+    client = _PartialLegacyClient(legacy_rows=1)
+    service = SimpleNamespace(service_id="svc", client=client)
+    sections = {"summary", "timeseries", "slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"}
+    result = origin_aggregates(
+        service, _origin_request(), "2026-09-14T10:00:00Z", "2026-09-14T11:00:00Z", sections=sections
+    )
+    hybrid_sqls = [sql for sql, _ in client.calls if "request_facts" in sql and "origin:legacy_requests" not in sql]
+    assert len(hybrid_sqls) == len(sections)
+    start_ep = int(datetime(2026, 9, 14, 10, 5, tzinfo=UTC).timestamp())
+    end_ep = int(datetime(2026, 9, 14, 10, 6, tzinfo=UTC).timestamp())
+    for sql in hybrid_sqls:
+        assert "origin_minute_" in sql
+        assert f"event_timestamp >= toDateTime({start_ep}, 'UTC')" in sql
+        assert f"event_timestamp < toDateTime({end_ep}, 'UTC')" in sql
+        assert f"NOT (((bucket_start >= toDateTime({start_ep}, 'UTC')" in sql
+    assert result["summary"]["has_data"] is False
+    assert result["timeseries"]["_approx"] is True
+    assert result["slow_urls"]["_approx"] is True
 
 
 @pytest.mark.no_postgres
