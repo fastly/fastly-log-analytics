@@ -433,13 +433,50 @@ async function fetchSnapshot(
       throw new Error("File manifest cache identity changed during discovery");
     }
     if (saved) {
-      // Exact (from, to) match only: slicing a day_bundle across a mid-day boundary drops it.
-      const matched = [saved.snapshot, ...(saved.windows ?? [])].find(
-        (entry) => entry.from === from && entry.to === to,
-      );
-      if (matched) {
+      const fromMs = Date.parse(from);
+      const closedCutoffMs = Math.floor(now / HOUR_MS) * HOUR_MS;
+      let best: ManifestSnapshot | null = null;
+      let bestSpan = Infinity;
+      let bestIsExact = false;
+      for (const entry of [saved.snapshot, ...(saved.windows ?? [])]) {
+        const isExact = entry.from === from && entry.to === to;
+        const entryFromMs = Date.parse(entry.from);
+        const entryToMs = Date.parse(entry.to);
+        if (
+          !entry.manifest.complete ||
+          !Number.isFinite(entryFromMs) ||
+          !Number.isFinite(entryToMs) ||
+          entryToMs > closedCutoffMs ||
+          (!isExact &&
+            (entryFromMs > fromMs ||
+              toMs > entryToMs ||
+              !canSliceSummaryFiles(entry.manifest.files, fromMs, toMs)))
+        ) {
+          continue;
+        }
+        const span = entryToMs - entryFromMs;
+        if (
+          !best ||
+          entry.generation > best.generation ||
+          (entry.generation === best.generation &&
+            (span < bestSpan || (span === bestSpan && isExact && !bestIsExact)))
+        ) {
+          best = entry;
+          bestSpan = span;
+          bestIsExact = isExact;
+        }
+      }
+      if (best) {
         summaryLoadedScopes.add(scopeKey);
-        return matched.manifest;
+        return bestIsExact
+          ? best.manifest
+          : {
+              files: filesOverlapping(best.manifest.files, fromMs, toMs),
+              complete: best.manifest.complete,
+              ...(best.manifest.catalogGeneration !== undefined
+                ? { catalogGeneration: best.manifest.catalogGeneration }
+                : {}),
+            };
       }
     }
     const listing = await listPages(
@@ -619,6 +656,7 @@ import {
 import { sleepWithAbort } from "../fetch-retry";
 import {
   accountManifestPage,
+  canSliceSummaryFiles,
   catalogBaseIdentity,
   catalogReadIdentity,
   clearCatalogManifests,

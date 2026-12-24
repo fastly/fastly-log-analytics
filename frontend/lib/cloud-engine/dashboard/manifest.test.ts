@@ -2448,4 +2448,168 @@ describe("forked catalog listing", () => {
     expect((await pWide2).files).toEqual([day1Bundle, day2Bundle]);
     expect(concurrentCalls).toHaveLength(2);
   });
+
+  it("reuses persisted closed-hour view=summary intervals when no bundle straddles and rejects straddling or open ranges", async () => {
+    fakeManifestCacheStorage();
+    const scope = '["summary-interval-reuse","service"]';
+    const closedStart = T0;
+    const closedEnd = T0 + 4 * H;
+    const hb = (h: number): ManifestFile => ({
+      key: `processed/summary_bundle/request/hour_bundle=${String(h).padStart(2, "0")}.parquet`,
+      start: iso(T0 + h * H),
+      end: iso(T0 + (h + 1) * H),
+      size: 100,
+      rows: 10,
+      kind: "hour",
+      sources: 1,
+    });
+    const hours = [hb(0), hb(1), hb(2), hb(3)];
+    const calls: URLSearchParams[] = [];
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        calls.push(params);
+        const fMs = Date.parse(params.get("from")!);
+        const tMs = Date.parse(params.get("to")!);
+        return {
+          files: hours.filter((f) => Date.parse(f.end) > fMs && Date.parse(f.start) < tMs),
+          next_cursor: null,
+          complete: true,
+          catalog_generation: 40,
+        };
+      }),
+      { manifestCacheScope: () => scope },
+    );
+
+    // Seed persisted closed-hour superset [T0, T0+4H) containing only hour_bundles.
+    await fetchManifest(fetchJson, iso(closedStart), iso(closedEnd), undefined, "request", "summary");
+    expect(calls).toHaveLength(1);
+
+    // Reload: hour-aligned sub-range [T0+H, T0+3H) reuses persisted snapshot with 0 requests.
+    vi.resetModules();
+    let mod = await import("./manifest");
+    calls.length = 0;
+    const sliced = await mod.fetchManifest(
+      fetchJson, iso(T0 + H), iso(T0 + 3 * H), undefined, "request", "summary",
+    );
+    expect(sliced.files).toEqual([hb(1), hb(2)]);
+    expect(sliced.complete).toBe(true);
+    expect(sliced.catalogGeneration).toBe(40);
+    expect(calls).toHaveLength(0);
+
+    // Mid-hour sub-range straddles hour_bundle(1) and hour_bundle(2), so it must re-fetch.
+    vi.resetModules();
+    mod = await import("./manifest");
+    calls.length = 0;
+    await mod.fetchManifest(
+      fetchJson, iso(T0 + H + 30 * 60_000), iso(T0 + 2 * H + 30 * 60_000), undefined, "request", "summary",
+    );
+    expect(calls).toHaveLength(1);
+
+    // Open-hour range must not reuse persisted snapshot.
+    vi.resetModules();
+    mod = await import("./manifest");
+    calls.length = 0;
+    await mod.fetchManifest(
+      fetchJson, iso(T0 + 2 * H), iso(T0 + 7 * H), undefined, "request", "summary",
+    );
+    expect(calls).toHaveLength(1);
+
+    // In-memory recent also reuses non-straddling sub-range with 0 extra requests.
+    const memCalls: URLSearchParams[] = [];
+    const memFetch = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        memCalls.push(params);
+        const fMs = Date.parse(params.get("from")!);
+        const tMs = Date.parse(params.get("to")!);
+        return {
+          files: hours.filter((f) => Date.parse(f.end) > fMs && Date.parse(f.start) < tMs),
+          next_cursor: null,
+          complete: true,
+          catalog_generation: 41,
+        };
+      }),
+      { manifestCacheScope: () => '["summary-interval-reuse-mem","service"]' },
+    );
+    await mod.fetchManifest(memFetch, iso(closedStart), iso(closedEnd), undefined, "request", "summary");
+    const memSliced = await mod.fetchManifest(
+      memFetch, iso(T0 + H), iso(T0 + 3 * H), undefined, "request", "summary",
+    );
+    expect(memSliced.files).toEqual([hb(1), hb(2)]);
+    expect(memCalls).toHaveLength(1);
+    // Straddling mid-hour request still misses in-memory recent.
+    await mod.fetchManifest(
+      memFetch, iso(T0 + H + 30 * 60_000), iso(T0 + 3 * H), undefined, "request", "summary",
+    );
+    expect(memCalls).toHaveLength(2);
+  });
+
+  it("prefers highest generation then narrowest span when multiple persisted closed-hour summary snapshots cover the range", async () => {
+    fakeManifestCacheStorage();
+    const scope = '["summary-interval-rank","service"]';
+    const cacheKey = JSON.stringify([scope, "request", "summary", false]);
+    const hb = (h: number, tag: string): ManifestFile => ({
+      key: `processed/summary_bundle/request/hour_bundle=${String(h).padStart(2, "0")}-${tag}.parquet`,
+      start: iso(T0 + h * H),
+      end: iso(T0 + (h + 1) * H),
+      size: 100,
+      rows: 10,
+      kind: "hour",
+      sources: 1,
+    });
+    const fetchJson = Object.assign(vi.fn(), { manifestCacheScope: () => scope });
+    await persistManifestSnapshot(
+      cacheKey,
+      {
+        from: iso(T0),
+        to: iso(T0 + 4 * H),
+        generation: 10,
+        manifest: { files: [hb(0, "old"), hb(1, "old"), hb(2, "old"), hb(3, "old")], complete: true, catalogGeneration: 10 },
+      },
+      [
+        {
+          from: iso(T0 + H),
+          to: iso(T0 + 3 * H),
+          generation: 10,
+          manifest: { files: [hb(1, "narrow"), hb(2, "narrow")], complete: true, catalogGeneration: 10 },
+        },
+        {
+          from: iso(T0),
+          to: iso(T0 + 5 * H),
+          generation: 12,
+          manifest: { files: [hb(0, "new"), hb(1, "new"), hb(2, "new"), hb(3, "new"), hb(4, "new")], complete: true, catalogGeneration: 12 },
+        },
+      ],
+    );
+
+    const best = await fetchManifest(fetchJson, iso(T0 + H), iso(T0 + 3 * H), undefined, "request", "summary");
+    expect(best.catalogGeneration).toBe(12);
+    expect(best.files).toEqual([hb(1, "new"), hb(2, "new")]);
+    expect(fetchJson).not.toHaveBeenCalled();
+
+    // Same generation tie-break picks the narrowest covering snapshot.
+    const tieKey = JSON.stringify(['["summary-interval-tie","service"]', "request", "summary", false]);
+    const tieFetch = Object.assign(vi.fn(), { manifestCacheScope: () => '["summary-interval-tie","service"]' });
+    await persistManifestSnapshot(
+      tieKey,
+      {
+        from: iso(T0),
+        to: iso(T0 + 4 * H),
+        generation: 10,
+        manifest: { files: [hb(0, "wide"), hb(1, "wide"), hb(2, "wide"), hb(3, "wide")], complete: true, catalogGeneration: 10 },
+      },
+      [
+        {
+          from: iso(T0 + H),
+          to: iso(T0 + 3 * H),
+          generation: 10,
+          manifest: { files: [hb(1, "narrow"), hb(2, "narrow")], complete: true, catalogGeneration: 10 },
+        },
+      ],
+    );
+    const tie = await fetchManifest(tieFetch, iso(T0 + H), iso(T0 + 3 * H), undefined, "request", "summary");
+    expect(tie.files).toEqual([hb(1, "narrow"), hb(2, "narrow")]);
+    expect(tieFetch).not.toHaveBeenCalled();
+  });
 });

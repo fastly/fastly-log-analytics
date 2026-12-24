@@ -1963,6 +1963,8 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_5xx_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_total_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
+    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
   });
 
   const makeHourlyFixture = (alignedEnd: number, extraFiles: { fromMs: number; toMs: number; key: string }[] = []) => {
@@ -2361,11 +2363,46 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     );
     expect(result).not.toBeNull();
     expect(result!.window_total_requests).toBeGreaterThan(0);
-    expect(summaryCalls).toHaveLength(2);
+    // 1 superset call detects the straddling Jan 8 day_bundle, then replaces just Jan 8 with 2 partial-day slices.
+    expect(summaryCalls).toHaveLength(3);
+    const leftParams = new URL(summaryCalls[1], "http://x").searchParams;
+    const rightParams = new URL(summaryCalls[2], "http://x").searchParams;
+    expect(leftParams.get("from")).toBe(new Date(Date.UTC(2025, 0, 8, 0, 0, 0)).toISOString());
+    expect(leftParams.get("to")).toBe(new Date(Date.UTC(2025, 0, 8, 3, 0, 0)).toISOString());
+    expect(rightParams.get("from")).toBe(new Date(Date.UTC(2025, 0, 8, 3, 0, 0)).toISOString());
+    expect(rightParams.get("to")).toBe(new Date(Date.UTC(2025, 0, 9, 0, 0, 0)).toISOString());
     expect(rawCalls).toHaveLength(1);
     const rawParams = new URL(rawCalls[0], "http://x").searchParams;
     expect(rawParams.get("from")).toBe(new Date(END - HOUR).toISOString());
     expect(rawParams.get("to")).toBe(new Date(END).toISOString());
+  });
+
+  it("uses a single view=summary call when fromWindow splits a UTC day with no straddling day_bundle", async () => {
+    const END = Date.UTC(2025, 0, 9, 3, 0, 0);
+    const { src, rawCalls, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      missingHourStartsMs: [Date.UTC(2025, 0, 8, 12, 0, 0)],
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(END - 14 * DAY).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.window_total_requests).toBeGreaterThan(0);
+    expect(summaryCalls).toHaveLength(1);
+    expect(rawCalls).toHaveLength(1);
+    const rawParams = new URL(rawCalls[0], "http://x").searchParams;
+    expect(rawParams.get("from")).toBe(new Date(Date.UTC(2025, 0, 8, 12, 0, 0)).toISOString());
+    expect(rawParams.get("to")).toBe(new Date(Date.UTC(2025, 0, 8, 13, 0, 0)).toISOString());
   });
 
   it("falls back cleanly to null when the uncovered residual tail raw listing is truncated", async () => {
@@ -2736,9 +2773,9 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       expect(result).not.toBeNull();
       expect(result!.window_end).toBe(new Date(MID_HOUR_END).toISOString());
       expect(result!.window_total_requests).toBe(2);
-      // 2 aligned split calls + 1 tail call for [07:00Z, 07:30Z), never re-listing [Jan 7 07:30Z, Jan 9 07:00Z).
-      expect(summaryCalls).toHaveLength(3);
-      const tailParams = new URL(summaryCalls[2], "http://x").searchParams;
+      // 1 aligned superset call (no straddling day_bundle) + 1 tail call for [07:00Z, 07:30Z).
+      expect(summaryCalls).toHaveLength(2);
+      const tailParams = new URL(summaryCalls[1], "http://x").searchParams;
       expect(tailParams.get("from")).toBe(new Date(ALIGNED_END).toISOString());
       expect(tailParams.get("to")).toBe(new Date(MID_HOUR_END).toISOString());
     } finally {
