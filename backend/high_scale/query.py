@@ -650,6 +650,9 @@ def _instant(value: datetime) -> str:
 
 # ClickHouse skips FunctionToSubcolumnsPass inside additional_table_filters, so bracket access reads the full Map.
 _TABLE_FILTER_REQUEST_TIMESTAMP_SQL = REQUEST_TIMESTAMP_SQL.replace("custom_fields['ts_ms']", "custom_fields.key_ts_ms")
+_TABLE_FILTER_CF_REQUEST_TIMESTAMP_SQL = REQUEST_TIMESTAMP_SQL.replace(
+    "custom_fields['ts_ms']", "if(`_cf_ts_ms` != '', `_cf_ts_ms`, custom_fields.key_ts_ms)"
+)
 
 
 def _table_filters(
@@ -660,11 +663,17 @@ def _table_filters(
     *,
     scoped_by_view: bool = False,
     fence_rewriter: Callable[[str], str] | None = None,
+    use_cf_ts_ms: bool = False,
 ) -> str | None:
     """``additional_table_filters`` value for the fact tables the query reads, or None when nothing applies."""
     domains = tables if isinstance(tables, Mapping) else {table: _FACT_DOMAINS[table] for table in tables}
     start = _range_value(start_time)
     end = _range_value(end_time)
+    req_ts_sql = (
+        _TABLE_FILTER_CF_REQUEST_TIMESTAMP_SQL
+        if use_cf_ts_ms and not scoped_by_view
+        else _TABLE_FILTER_REQUEST_TIMESTAMP_SQL
+    )
     entries = []
     for table, domain in domains.items():
         clauses: list[str] = []
@@ -682,13 +691,13 @@ def _table_filters(
             clauses.append(f"event_timestamp >= {_instant(scan_start)}")
             if domain == "request" and start.microsecond:
                 clauses.append(
-                    f"(event_timestamp >= {_instant(scan_start + timedelta(seconds=1))} OR {_TABLE_FILTER_REQUEST_TIMESTAMP_SQL} >= {_instant(start)})"
+                    f"(event_timestamp >= {_instant(scan_start + timedelta(seconds=1))} OR {req_ts_sql} >= {_instant(start)})"
                 )
         if end is not None:
             clauses.append(f"event_timestamp <= {_instant(end)}")
             if domain == "request":
                 clauses.append(
-                    f"(event_timestamp < {_instant(end.replace(microsecond=0))} OR {_TABLE_FILTER_REQUEST_TIMESTAMP_SQL} <= {_instant(end)})"
+                    f"(event_timestamp < {_instant(end.replace(microsecond=0))} OR {req_ts_sql} <= {_instant(end)})"
                 )
         if clauses:
             entries.append(f"{_literal(table)}: {_literal(' AND '.join(clauses))}")
@@ -8095,6 +8104,7 @@ def query_endpoint(
     archive_manifests_truncated = False
     archive_tag: str | None = None
     archive_url = ""
+    ready_cf_keys: frozenset[str] | None = None
     if archive_tables:
         from backend.core.fos_client import get_source_for_service
 
@@ -8182,6 +8192,8 @@ def query_endpoint(
         _assert_table_filters_enforced(client)
         filter_entries: list[str] = []
         if fact_tables:
+            if ready_cf_keys is None and tables is None and "request_facts" in fact_tables:
+                ready_cf_keys = _ready_promoted_cf_keys(client)
             fence_rewriter = (
                 (lambda clause: client.rewrite_publication_fence(clause, {"service_id": service.service_id}))
                 if hasattr(client, "rewrite_publication_fence")
@@ -8194,6 +8206,7 @@ def query_endpoint(
                 fact_tables,
                 scoped_by_view=tables is not None,
                 fence_rewriter=fence_rewriter,
+                use_cf_ts_ms="ts_ms" in (ready_cf_keys or frozenset()),
             )
             if scope is not None:
                 filter_entries.append(scope[1:-1])

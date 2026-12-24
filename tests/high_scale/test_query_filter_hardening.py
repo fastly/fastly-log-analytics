@@ -5991,6 +5991,203 @@ def test_table_filters_uses_key_subcolumn_and_keeps_custom_fields_lazy(tmp_path)
 
 
 @pytest.mark.no_postgres
+def test_table_filters_uses_cf_ts_ms_when_ready_and_falls_back_safely(tmp_path) -> None:
+    from chdb import session as chdb
+
+    from backend.high_scale.query import _table_filters
+
+    start_iso = "2026-12-20T19:12:59.349Z"
+    end_iso = "2026-12-20T19:15:00.500Z"
+    base_ms = 1797793979000  # 2026-12-20T19:12:59.000Z
+    end_ms = 1797794100000  # 2026-12-20T19:15:00.000Z
+
+    def _run_chdb(db: Any, sql: str, settings: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        scope = (settings or {}).get("additional_table_filters")
+        run_sql = f"{sql} SETTINGS additional_table_filters = {scope}" if scope else sql
+        raw = str(db.query(run_sql, "JSONEachRow"))
+        return [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+
+    class _ChdbClient:
+        def __init__(self, db: Any, ready_keys: frozenset[str]) -> None:
+            self._db = db
+            self._ready_keys = ready_keys
+            self._table_filters_verified = True
+            self.last_settings: dict[str, Any] = {}
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return self._ready_keys
+
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, Any] | None = None,
+            rewrite_cf: bool = True,
+        ) -> list[dict[str, Any]]:
+            self.last_settings = dict(settings or {})
+            return _run_chdb(self._db, sql, settings)
+
+    # Ready _cf_ts_ms: filters both direct-CF and legacy rows accurately while keeping custom_fields lazy.
+    db_cf = chdb.Session(str(tmp_path / "with_cf"))
+    try:
+        db_cf.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db_cf.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "batch_id UUID, url String, custom_fields Map(String, String), `_cf_ts_ms` String DEFAULT ''"
+            ") ENGINE = MergeTree() "
+            "PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "
+            "SETTINGS index_granularity = 8192, "
+            "map_serialization_version = 'with_buckets', "
+            "map_serialization_version_for_zero_level_parts = 'with_buckets', "
+            "map_buckets_strategy = 'constant', max_buckets_in_map = 64, map_buckets_min_avg_size = 0"
+        )
+        db_cf.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            "('svc1', 'request', '1', '00000000-0000-0000-0000-000000000001', 'visible', 1)"
+        )
+        rows = [
+            # Direct-CF rows (ts_ms popped out of custom_fields).
+            ("cf_before_348", "2026-12-20 19:12:59.000", "map('status','200')", str(base_ms + 348)),
+            ("cf_at_349", "2026-12-20 19:12:59.000", "map('status','200')", str(base_ms + 349)),
+            ("cf_after_900", "2026-12-20 19:12:59.000", "map('status','200')", str(base_ms + 900)),
+            ("cf_invalid", "2026-12-20 19:12:59.000", "map('status','200')", "abc"),
+            ("cf_invalid_over_leg", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms + 349}')", "abc"),
+            ("cf_below", "2026-12-20 19:12:59.000", "map('status','200')", str(base_ms - 1)),
+            ("cf_above", "2026-12-20 19:12:59.000", "map('status','200')", str(base_ms + 1000)),
+            ("cf_frac_348", "2026-12-20 19:12:59.348", "map('status','200')", str(base_ms + 900)),
+            ("cf_frac_349", "2026-12-20 19:12:59.349", "map('status','200')", str(base_ms + 100)),
+            ("cf_end_500", "2026-12-20 19:15:00.000", "map('status','200')", str(end_ms + 500)),
+            ("cf_end_501", "2026-12-20 19:15:00.000", "map('status','200')", str(end_ms + 501)),
+            ("cf_end_invalid", "2026-12-20 19:15:00.000", "map('status','200')", "bad"),
+            # Legacy rows (_cf_ts_ms is empty, ts_ms stored in custom_fields).
+            ("leg_before_348", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms + 348}')", ""),
+            ("leg_at_349", "2026-12-20 19:12:59.000", f"map('ts_ms','{base_ms + 349}')", ""),
+            ("leg_empty", "2026-12-20 19:12:59.000", "map('ts_ms','')", ""),
+            ("leg_missing", "2026-12-20 19:12:59.000", "map('status','200')", ""),
+            ("leg_invalid", "2026-12-20 19:12:59.000", "map('ts_ms','abc')", ""),
+            ("leg_end_500", "2026-12-20 19:15:00.000", f"map('ts_ms','{end_ms + 500}')", ""),
+            ("leg_end_501", "2026-12-20 19:15:00.000", f"map('ts_ms','{end_ms + 501}')", ""),
+        ]
+        values = ", ".join(
+            f"('svc1', generateUUIDv4(), '{ts}', 'visible', '00000000-0000-0000-0000-000000000001', '{u}', {m}, '{cf}')"
+            for u, ts, m, cf in rows
+        )
+        db_cf.query(f"INSERT INTO request_facts VALUES {values}")
+        db_cf.query(
+            "INSERT INTO request_facts "
+            "SELECT 'svc1', generateUUIDv4(), "
+            "toDateTime64('2026-12-20 19:13:00.000', 3, 'UTC') + toIntervalSecond(number % 60), "
+            "'visible', toUUID('00000000-0000-0000-0000-000000000001'), "
+            "concat('/p/', toString(number)), map('status', '200'), "
+            "toString(1797793980000 + (number % 60) * 1000) "
+            "FROM numbers(24576)"
+        )
+        db_cf.query("OPTIMIZE TABLE request_facts FINAL")
+
+        cf_client = _ChdbClient(db_cf, frozenset({"ts_ms"}))
+        res = hs_query.query_endpoint(
+            SimpleNamespace(service_id="svc1", client=cf_client),
+            DashboardQueryRequest(sql="SELECT url FROM logs WHERE url NOT LIKE '/p/%' ORDER BY url", max_rows=100),
+            start_iso,
+            end_iso,
+            mask_ips=False,
+        )
+        atf = cf_client.last_settings["additional_table_filters"]
+        assert [row["url"] for row in res["data"]] == [
+            "cf_after_900",
+            "cf_at_349",
+            "cf_end_500",
+            "cf_end_invalid",
+            "cf_frac_349",
+            "leg_at_349",
+            "leg_end_500",
+        ]
+        assert "_cf_ts_ms" in atf
+        assert "custom_fields.key_ts_ms" in atf
+        assert "custom_fields['ts_ms']" not in atf
+
+        explain = str(
+            db_cf.query(
+                "EXPLAIN SELECT * FROM (SELECT * FROM request_facts "
+                "WHERE event_timestamp >= toDateTime64('2026-12-20 19:12:59.000', 3, 'UTC') "
+                "ORDER BY event_timestamp DESC LIMIT 100) LIMIT 100 "
+                f"SETTINGS optimize_read_in_order = 1, additional_table_filters = {atf}",
+                "TabSeparated",
+            )
+        )
+        lazy_line = next((ln for ln in explain.splitlines() if "Lazily read columns:" in ln), "")
+        assert "custom_fields" in lazy_line, f"cf_ts_ms filter eagerly read custom_fields:\n{explain}"
+
+        # Analyst views (scoped_by_view=True) never expose _cf_* columns, even when _cf_ts_ms is ready.
+        view_scope = _table_filters(
+            "svc1",
+            start_iso,
+            end_iso,
+            {"request_facts": "request"},
+            scoped_by_view=True,
+            use_cf_ts_ms=True,
+        )
+        assert view_scope is not None
+        assert "_cf_ts_ms" not in view_scope
+        assert "custom_fields.key_ts_ms" in view_scope
+    finally:
+        db_cf.close()
+
+    # When _cf_ts_ms is NOT ready (e.g. only another _cf_* key is ready), fall back cleanly without referencing it.
+    db_legacy = chdb.Session(str(tmp_path / "legacy_only"))
+    try:
+        db_legacy.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db_legacy.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_id UUID, "
+            "event_timestamp DateTime64(3, 'UTC'), "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "batch_id UUID, url String, custom_fields Map(String, String)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        db_legacy.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            "('svc1', 'request', '1', '00000000-0000-0000-0000-000000000001', 'visible', 1)"
+        )
+        db_legacy.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc1', generateUUIDv4(), '2026-12-20 19:12:59.000', 'visible', '00000000-0000-0000-0000-000000000001', 'leg_before', map('ts_ms','{base_ms + 348}')), "
+            f"('svc1', generateUUIDv4(), '2026-12-20 19:12:59.000', 'visible', '00000000-0000-0000-0000-000000000001', 'leg_at_349', map('ts_ms','{base_ms + 349}')), "
+            f"('svc1', generateUUIDv4(), '2026-12-20 19:15:00.000', 'visible', '00000000-0000-0000-0000-000000000001', 'leg_end_500', map('ts_ms','{end_ms + 500}')), "
+            f"('svc1', generateUUIDv4(), '2026-12-20 19:15:00.000', 'visible', '00000000-0000-0000-0000-000000000001', 'leg_end_501', map('ts_ms','{end_ms + 501}'))"
+        )
+        leg_client = _ChdbClient(db_legacy, frozenset({"pop"}))
+        leg_res = hs_query.query_endpoint(
+            SimpleNamespace(service_id="svc1", client=leg_client),
+            DashboardQueryRequest(sql="SELECT url FROM logs ORDER BY url", max_rows=100),
+            start_iso,
+            end_iso,
+            mask_ips=False,
+        )
+        leg_atf = leg_client.last_settings["additional_table_filters"]
+        assert "_cf_ts_ms" not in leg_atf
+        assert "custom_fields.key_ts_ms" in leg_atf
+        assert [row["url"] for row in leg_res["data"]] == ["leg_at_349", "leg_end_500"]
+    finally:
+        db_legacy.close()
+
+
+@pytest.mark.no_postgres
 def test_order_by_timestamp_desc_rewrites_to_in_reverse_order_with_guards() -> None:
     from backend.core.sql_validator import validate_user_sql
     from backend.high_scale.query import _rewrite_console_sql_with_canonicals
