@@ -469,24 +469,28 @@ export function browserOpsSource(
     callEpoch === opsCacheEpoch && !aborted
       ? openCache(foldName)
       : Promise.resolve(null);
-  const fileUrl = (key: string) => `${baseUrl}${fileRequestPath(key)}`;
+  const withService = (url: string) =>
+    resolvedOptions?.serviceId && !/(?:[?&])service_id=/.test(url)
+      ? `${url}${url.includes("?") ? "&" : "?"}service_id=${encodeURIComponent(resolvedOptions.serviceId)}`
+      : url;
+  const fileUrl = (key: string) => withService(`${baseUrl}${fileRequestPath(key)}`);
   const foldUrl = (key: string) =>
-    `${baseUrl}/__fla_ingest_fold?${new URLSearchParams({ v: "1", key })}`;
+    withService(`${baseUrl}/__fla_ingest_fold?${new URLSearchParams({ v: "1", key })}`);
   const dayFoldUrl = (dir: string, mode: string) =>
-    `${baseUrl}/__fla_ingest_day_fold?${new URLSearchParams({ v: "1", dir, mode })}`;
+    withService(`${baseUrl}/__fla_ingest_day_fold?${new URLSearchParams({ v: "1", dir, mode })}`);
   const fosDeletionsFoldUrl = (key: string, etag = "") => {
     const params = new URLSearchParams({ v: "1", key });
     if (etag) params.set("etag", etag);
-    return `${baseUrl}/__fla_fos_deletions_fold?${params}`;
+    return withService(`${baseUrl}/__fla_fos_deletions_fold?${params}`);
   };
   const opsRangeUrl = (key: string, etag: string, start: number, end: number) =>
-    `${baseUrl}/__fla_ops_range?${new URLSearchParams({
+    withService(`${baseUrl}/__fla_ops_range?${new URLSearchParams({
       v: "1",
       key,
       etag,
       start: String(start),
       end: String(end),
-    })}`;
+    })}`);
   const readPersistedFold = async <T>(
     url: string,
     deserialize: (bytes: ArrayBuffer) => T | null,
@@ -583,7 +587,7 @@ export function browserOpsSource(
       throw abortError();
     }
   };
-  const cacheScope = `${opsCacheEpoch}:${baseUrl}:${name}`;
+  const cacheScope = `${opsCacheEpoch}:${baseUrl}:${name}:${resolvedOptions?.serviceId ?? ""}`;
   return {
     cacheScope,
     async fetchJson(url, signal) {
@@ -592,7 +596,7 @@ export function browserOpsSource(
         const pageLoadId = resolvedOptions?.getPageLoadId?.();
         const start =
           typeof performance !== "undefined" ? performance.now() : Date.now();
-        const response = await fetchHttpRetrying(baseUrl + url, {
+        const response = await fetchHttpRetrying(withService(baseUrl + url), {
           credentials: "same-origin",
           ...(headers ? { headers } : {}),
           signal: controller.signal,

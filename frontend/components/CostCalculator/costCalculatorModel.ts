@@ -408,7 +408,7 @@ export function calculate(s: CalcState): CalcResults {
 
   const measured = s.scoringEnabled && s.scorerMeasured != null
   const volume = scorerVolume(s.edgeReqDay, measured ? s.scorerSharePct : 0, s.scorerBandwidthBytesPerReq)
-  const cdnEgressGB = (s.cdnEnabled ? totalGzBytesPerMonth / 1e9 : 0) + volume.egressGb
+  const cdnEgressGB = s.cdnEnabled ? totalGzBytesPerMonth / 1e9 : 0
 
   const { costA, costB, costStorage, costEgress, totalCost } = priceQuantities(s, {
     classAPerMonth, classBPerMonth, gbMonthsStored: totalGBStored, cdnEgressGB,

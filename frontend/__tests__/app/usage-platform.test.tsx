@@ -78,7 +78,7 @@ describe('observed Platform usage', () => {
     render(
       <UsageStatCards {...statProps} highScale bandwidthComplete errorCompute={new Error('unavailable')} />,
     )
-    expect(screen.getByText('Scorer bandwidth measurement unavailable')).toBeInTheDocument()
+    expect(screen.queryByText('Scorer bandwidth measurement unavailable')).not.toBeInTheDocument()
     expect(screen.getByText(/Partial estimate.*Compute \(session scorer\).*excluded/)).toBeInTheDocument()
   })
 
@@ -416,8 +416,8 @@ describe('observed Platform usage', () => {
     const kv = () => screen.getByText('KV Store (session scorer)').closest('[data-estimate-line]')
     expect(kv()).toHaveTextContent('A 120 · B 60 matrix reads')
     expect(kv()).toHaveTextContent('$0.0000')
-    expect(screen.getByText('CDN delivery').closest('[data-estimate-line]')).toHaveTextContent('Scorer bandwidth unavailable')
-    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+    expect(screen.getByText('CDN delivery').closest('[data-estimate-line]')).not.toHaveTextContent('Scorer bandwidth unavailable')
+    expect(screen.getByText('Total Estimated Monthly Cost')).toBeInTheDocument()
     rerender(<CostCalculator prefillData={prefillData} scorerUsage={{ ...scorerCompute, kv_class_b: undefined }} />)
     expect(kv()).toHaveTextContent('Unavailable')
     rerender(<CostCalculator scorerUsage={scorerCompute} />)

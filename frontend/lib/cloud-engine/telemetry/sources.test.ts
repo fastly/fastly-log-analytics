@@ -265,6 +265,21 @@ describe("browserOpsSource fetchFile deduplication", () => {
     expect(new Uint8Array(rBob.bytes)).toEqual(new Uint8Array([2]));
   });
 
+  it("scopes file reads to the explicit service", async () => {
+    const fetchMock = vi.fn((_input: RequestInfo | URL) => Promise.resolve(new Response(new Uint8Array([1]), { status: 200 })));
+    vi.stubGlobal("fetch", fetchMock);
+    const source = browserOpsSource(
+      "http://localhost",
+      { user: "alice", role: "admin" },
+      { serviceId: "service-a" },
+    );
+
+    await source.fetchFile("processed/ops/fos_usage/part-service.parquet");
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain("service_id=service-a");
+    expect(source.cacheScope).toContain("service-a");
+  });
+
   it("aborts shared in-flight fetches on clearOpsCaches and does not cache failures", async () => {
     let observedSignal: AbortSignal | undefined;
     let resolveFirst!: (res: Response) => void;

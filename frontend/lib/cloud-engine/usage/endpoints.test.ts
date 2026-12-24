@@ -80,6 +80,9 @@ describe("buildCloudUsageEndpoints", () => {
       },
     }).currentStorage();
     expect(storage).toMatchObject({ live_bytes: expectedBytes, live_files: 0, total_billed_bytes: expectedBytes });
+    const storageLine = storage.seven_line_table?.find((line) => line.id === "storage");
+    if (complete) expect(storageLine?.usd).toEqual(expect.any(Number));
+    else expect(storageLine?.usd).toBeNull();
   });
 
   it("builds complete snake_case OpenAPI payloads without leaking internal compute requests as CDN traffic", () => {

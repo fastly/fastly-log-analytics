@@ -89,14 +89,12 @@ export function incurredDeliveryLine(input: {
   days: number
   source: 'fastly' | 'logged'
   requestDetail: string
-  scorerBandwidthUnavailable?: boolean
 }, rates: HighScaleRates): IncurredCostLine {
-  const { gb, requests, days, source, requestDetail, scorerBandwidthUnavailable } = input
+  const { gb, requests, days, source, requestDetail } = input
   const label = 'CDN delivery'
   const egressUsd = gb == null ? null : pricePeriodEgress(gb, days, rates.cdn_egress_rate_per_gb)
-  if (scorerBandwidthUnavailable || gb == null || requests == null || egressUsd == null) {
-    const detail = scorerBandwidthUnavailable ? 'Scorer bandwidth measurement unavailable' : 'Delivery measurement unavailable'
-    return { id: 'delivery', label, usd: null, detail, source: 'none' }
+  if (gb == null || requests == null || egressUsd == null) {
+    return { id: 'delivery', label, usd: null, detail: 'Delivery measurement unavailable', source: 'none' }
   }
   const months = billingMonths(days)
   const requestsUsd = priceCdnRequests(
@@ -206,15 +204,13 @@ export function highScaleIncurredLines(input: StorageUsage & {
 }): IncurredCostLine[] {
   const { compute, rates, egressGb, cdnRequests, coveredDays } = input
   const scorer = compute && compute.source !== 'not_applicable' && compute.scope === 'scorer' ? compute : null
-  const scorerBytes = !scorer ? 0 : scorer.source === 'fastly' ? scorer.bandwidth_bytes : null
   const lines = incurredStorageLines(input, rates)
   lines.push(incurredDeliveryLine({
-    gb: egressGb == null || scorerBytes == null ? null : egressGb + scorerBytes / 1e9,
+    gb: egressGb,
     requests: cdnRequests,
     days: coveredDays,
     source: 'fastly',
-    requestDetail: `reqs over ${coveredDays} days${scorerBytes ? ' (includes scorer Fastly stats)' : ''}`,
-    scorerBandwidthUnavailable: scorerBytes == null,
+    requestDetail: `reqs over ${coveredDays} days`,
   }, rates))
   if (scorer) {
     const usage: ScorerUsage = scorer.source === 'fastly'

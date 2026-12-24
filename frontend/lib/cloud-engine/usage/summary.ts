@@ -572,7 +572,10 @@ export async function fetchIngestDeletedBytes(
 }
 
 /** Readers of the usage-logging settings share one request per user. */
-const readUsageLogging = async (signal?: AbortSignal): Promise<unknown> => {
+const readUsageLogging = async (
+  signal?: AbortSignal,
+  serviceId?: string,
+): Promise<unknown> => {
   const startOpsEpoch = currentOpsCacheEpoch();
   const resets = settingsResets;
   assertOpsEpoch(startOpsEpoch, signal);
@@ -580,6 +583,7 @@ const readUsageLogging = async (signal?: AbortSignal): Promise<unknown> => {
     resets,
     dashboardCacheIdentity(),
     activeOpsUser(),
+    serviceId ?? "",
   ]);
   const cached = settledSettings;
   if (cached?.key === key && Date.now() - cached.at < SETTINGS_TTL_MS) {
@@ -596,7 +600,10 @@ const readUsageLogging = async (signal?: AbortSignal): Promise<unknown> => {
     const value = await sharedSettings(
       key,
       (shared) =>
-        adminRequest<unknown>("/api/admin/usage-logging", { signal: shared }),
+        adminRequest<unknown>(
+          `/api/admin/usage-logging${serviceId ? `?service_id=${encodeURIComponent(serviceId)}` : ""}`,
+          { signal: shared },
+        ),
       { signal: controller.signal },
     );
     assertOpsEpoch(startOpsEpoch, signal);
@@ -721,6 +728,8 @@ export interface UsageInput {
   };
   telemetryCoverage?: {
     fos_usage: boolean;
+    api_telemetry?: boolean;
+    cron_runs?: boolean;
   };
   retention_days?: Record<string, number>;
 }
@@ -1748,6 +1757,7 @@ export type UsageLogReader = (
     user: string;
     role: string;
     signal?: AbortSignal;
+    serviceId?: string;
     latestCompleteSnapshotOnly?: boolean;
     columns?: readonly string[];
     rangeProject?: boolean;
@@ -1896,6 +1906,7 @@ export async function fetchUsageInput(
   read: UsageLogReader = readLogs,
   signal?: AbortSignal,
   bounds?: { from: number; to: number },
+  serviceId?: string,
 ): Promise<UsageInput> {
   const startOpsEpoch = currentOpsCacheEpoch();
   assertOpsEpoch(startOpsEpoch, signal);
@@ -1910,7 +1921,7 @@ export async function fetchUsageInput(
   // When reading a live "now" window (quantized down to the minute), extend cron_runs's
   // upper bound to the current minute ceiling so concurrent useLastSync (1h up to Date.now())
   // slices from this 24h read instead of issuing a second cron_runs read. Rows are still
-  // filtered to `<= now` below.
+  // filtered to `< now` below.
   const cronRunsRange =
     now >= wallNow - 60_000 && now <= wallNow
       ? {
@@ -1923,7 +1934,7 @@ export async function fetchUsageInput(
     "api_telemetry",
     "cron_runs",
   ] as const;
-  const settingsPromise = fetchUsageSettings(signal);
+  const settingsPromise = fetchUsageSettings(signal, serviceId);
   // Yield one extra microtask after fetchUsageSettings resolves so a concurrent
   // full-range fos_usage read (or a non-default min_billed_days retry) that awaits
   // fetchUsageSettings registers first and this 24h read slices from it.
@@ -1937,6 +1948,7 @@ export async function fetchUsageInput(
         ? afterStorageBilling.then(() =>
             read(kind, range, {
               ...resolvedIdentity,
+              ...(serviceId ? { serviceId } : {}),
               signal,
               columns: FOS_USAGE_COLUMNS,
               rangeProject: true,
@@ -1946,6 +1958,7 @@ export async function fetchUsageInput(
         : kind === "api_telemetry"
           ? read(kind, range, {
               ...resolvedIdentity,
+              ...(serviceId ? { serviceId } : {}),
               signal,
               columns: API_TELEMETRY_COLUMNS,
               rangeProject: true,
@@ -1953,6 +1966,7 @@ export async function fetchUsageInput(
             })
           : read(kind, cronRunsRange, {
               ...resolvedIdentity,
+              ...(serviceId ? { serviceId } : {}),
               signal,
               columns: CRON_RUN_USAGE_COLUMNS,
               rangeProject: true,
@@ -1964,15 +1978,15 @@ export async function fetchUsageInput(
   const raw = {
     fos_usage: results[0].rows.filter((row) => {
       const at = Number(row.timestamp ?? row.started_at);
-      return !Number.isFinite(at) || (at >= from && at <= now);
+      return !Number.isFinite(at) || (at >= from && at < now);
     }),
     api_telemetry: results[1].rows.filter((row) => {
       const at = Number(row.timestamp ?? row.started_at);
-      return !Number.isFinite(at) || (at >= from && at <= now);
+      return !Number.isFinite(at) || (at >= from && at < now);
     }),
     cron_runs: results[2].rows.filter((row) => {
       const at = Number(row.timestamp ?? row.started_at);
-      return !Number.isFinite(at) || (at >= from && at <= now);
+      return !Number.isFinite(at) || (at >= from && at < now);
     }),
     // cron_ticks is retired in compute/cloud; idle ticks are folded into cron_runs.
     cron_ticks: [],
@@ -1984,6 +1998,8 @@ export async function fetchUsageInput(
     rows: parseRows(raw),
     telemetryCoverage: {
       fos_usage: settings.enabled && results[0].liveTruncated === false,
+      api_telemetry: results[1].liveTruncated === false,
+      cron_runs: results[2].liveTruncated === false,
     },
     counters: { kv_ops: null, cache_replaces: null, purges: null },
   };
@@ -1991,8 +2007,9 @@ export async function fetchUsageInput(
 
 export async function fetchUsageSettings(
   signal?: AbortSignal,
+  serviceId?: string,
 ): Promise<UsageLoggingSettings> {
-  return parseSettings(await readUsageLogging(signal));
+  return parseSettings(await readUsageLogging(signal, serviceId));
 }
 
 /** One log kind over `[from, to]`, so each dashboard section loads on its own. */
@@ -2002,9 +2019,19 @@ export async function fetchUsageKind<K extends UsageKind>(
   identity: { user?: string; role?: string } = currentOpsIdentity(),
   read: UsageLogReader = readLogs,
   signal?: AbortSignal,
+  serviceId?: string,
 ): Promise<UsageInput["rows"][K]> {
-  return (await fetchUsageKindWithCoverage(kind, range, identity, read, signal))
-    .rows;
+  return (
+    await fetchUsageKindWithCoverage(
+      kind,
+      range,
+      identity,
+      read,
+      signal,
+      undefined,
+      serviceId,
+    )
+  ).rows;
 }
 
 export async function fetchUsageKindWithCoverage<K extends UsageKind>(
@@ -2014,6 +2041,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
   read: UsageLogReader = readLogs,
   signal?: AbortSignal,
   options?: { deletionsOnly?: boolean; manifestTo?: string },
+  serviceId?: string,
 ): Promise<{ rows: UsageInput["rows"][K]; complete: boolean }> {
   const startOpsEpoch = currentOpsCacheEpoch();
   assertOpsEpoch(startOpsEpoch, signal);
@@ -2034,7 +2062,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
     );
     assertOpsEpoch(startOpsEpoch, signal);
     const rows: FosUsageRow[] = result.rows
-      .filter((row) => row.timestamp >= range.from && row.timestamp <= range.to)
+      .filter((row) => row.timestamp >= range.from && row.timestamp < range.to)
       .map((row) => ({
         timestamp: row.timestamp,
         op: row.op,
@@ -2065,6 +2093,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
     },
     {
       ...resolvedIdentity,
+      ...(serviceId ? { serviceId } : {}),
       signal,
       rangeProject: kind === "fos_usage" || kind === "api_telemetry" || kind === "cron_runs",
       ...(kind === "fos_usage"
@@ -2083,7 +2112,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
       k === kind
         ? result.rows.filter((row) => {
             const at = Number(row.timestamp ?? row.started_at);
-            return !Number.isFinite(at) || (at >= range.from && at <= range.to);
+            return !Number.isFinite(at) || (at >= range.from && at < range.to);
           })
         : [],
     ]),
@@ -2116,7 +2145,7 @@ export interface ComputeBilling {
   coveredTo: number | null;
   cdnBandwidthBytes?: number;
   cdnBandwidthByHour?: Array<{ t: number; bytes: number }>;
-  /** Delivery bandwidth on all Compute services, including the scorer. */
+  /** Delivery bandwidth on app and worker Compute services. */
   computeBandwidthBytes: number;
   /** Front-service CDN requests; null when the front service was not read. */
   cdnRequests: number | null;
@@ -2199,7 +2228,6 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
     const kvIncomplete = service.kv_store_class_a_operations == null || service.kv_store_class_b_operations == null;
     if (service.role === "scorer") {
       const bandwidth = optNum(service, "bandwidth", "billing.scorer");
-      billing.computeBandwidthBytes += bandwidth ?? 0;
       billing.scorer = {
         requests: num(service, "compute_requests", "billing.scorer"),
         vcpuMs: num(service, "compute_execution_time_ms", "billing.scorer"),
@@ -2368,7 +2396,7 @@ export interface IncurredInput {
   settings: UsageLoggingSettings;
   /** Selected period length in hours. */
   hours: number;
-  billedGbHours: number;
+  billedGbHours: number | null;
   classA: number;
   classB: number;
   /** Front-service requests and bytes this app logged reading through the CDN; used without Fastly figures. */
@@ -2496,7 +2524,6 @@ export function incurredCost(input: IncurredInput): {
         days: input.hours / 24,
         source: frontRead ? "fastly" : "logged",
         requestDetail: frontRead ? "front reqs" : "front reqs (front logged; Compute bandwidth from Fastly stats)",
-        scorerBandwidthUnavailable: Boolean(billing.scorerUnavailable || billing.scorer?.bandwidthIncomplete),
       }, r),
       {
         id: "compute",
@@ -2590,10 +2617,13 @@ export function incurredCost(input: IncurredInput): {
 export async function fetchComputeBilling(
   range: { from: number; to: number },
   signal?: AbortSignal,
+  serviceId?: string,
 ): Promise<ComputeBilling> {
   return parseComputeBilling(
     await adminRequest<unknown>(
-      `/api/admin/usage/compute-billing?from=${Math.floor(range.from)}&to=${Math.ceil(range.to)}`,
+      `/api/admin/usage/compute-billing?from=${Math.floor(range.from)}&to=${Math.ceil(range.to)}${
+        serviceId ? `&service_id=${encodeURIComponent(serviceId)}` : ""
+      }`,
       { signal },
     ),
   );
@@ -2624,6 +2654,7 @@ export async function fetchUsageSummary(options: {
   from: string | number;
   to: string | number;
   signal?: AbortSignal;
+  serviceId?: string;
 }): Promise<UsageSummaryResult> {
   const fromMs =
     typeof options.from === "number" ? options.from : Date.parse(options.from);
@@ -2634,6 +2665,7 @@ export async function fetchUsageSummary(options: {
   const key = JSON.stringify([
     fromMs,
     toMs,
+    options.serviceId ?? "",
     identity.user,
     identity.role,
     activeOpsUser(),
@@ -2656,6 +2688,7 @@ export async function fetchUsageSummary(options: {
         readLogs,
         sharedSignal,
         { from: fromMs, to: toMs },
+        options.serviceId,
       );
       const summary = summarizeUsage(input);
       const incurred = incurredCost({

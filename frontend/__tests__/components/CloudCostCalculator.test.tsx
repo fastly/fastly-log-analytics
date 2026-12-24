@@ -84,8 +84,8 @@ describe('Cloud cost calculator', () => {
     // The scorer's measured per-request KV and vCPU reach the estimate; other units stay canonical.
     expect(screen.getByText(/A 30 · B 3,000,000 matrix reads/)).toBeInTheDocument()
     expect(screen.getByText(/7,500,000 vCPU ms/)).toBeInTheDocument()
-    expect(screen.getByText('CDN delivery').closest('[data-estimate-line]')).toHaveTextContent('Scorer bandwidth unavailable')
-    expect(screen.getByText('Partial Estimated Monthly Cost')).toBeInTheDocument()
+    expect(screen.getByText('CDN delivery').closest('[data-estimate-line]')).not.toHaveTextContent('Scorer bandwidth unavailable')
+    expect(screen.getByText('Total Estimated Monthly Cost')).toBeInTheDocument()
     const share = screen.getByRole('spinbutton', { name: 'Edge requests scored (%)' })
     expect(share).toHaveValue(50)
     expect(screen.getByRole('spinbutton', { name: 'Edge requests per day' })).toHaveValue(1_000_000)
@@ -95,7 +95,7 @@ describe('Cloud cost calculator', () => {
     expect(screen.getByText(/6,000,000 reqs \(20% of edge requests\)/)).toBeInTheDocument()
   })
 
-  it('includes measured scorer bandwidth in delivery', () => {
+  it('keeps measured scorer bandwidth out of delivery', () => {
     const inputs = { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000_000, scorerSharePct: 50 }
     const { rerender } = render(<CloudCostCalculator prefillData={{ inputs }} />)
     const delivery = screen.getByText('CDN delivery').closest('[data-estimate-line]')!
@@ -104,7 +104,7 @@ describe('Cloud cost calculator', () => {
       inputs,
       units: { ...DEFAULT_UNITS, scorerBandwidthBytesPerRequest: 1000 },
     }} />)
-    expect(delivery.textContent).not.toBe(before)
+    expect(delivery.textContent).toBe(before)
   })
 
   it('keeps what-if edits without displaying a complete estimate while prefill is pending', () => {

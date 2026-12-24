@@ -671,6 +671,7 @@ export function readLogs(
   kind: OpsKind,
   range: LogsRange,
   options?: {
+    serviceId?: string;
     user?: string;
     role?: string;
     signal?: AbortSignal;
@@ -685,6 +686,7 @@ export function readLogs(
   kindOrOptions: OpsKind | ReadLogsOptions,
   range?: LogsRange,
   options?: {
+    serviceId?: string;
     user?: string;
     role?: string;
     signal?: AbortSignal;
@@ -701,6 +703,7 @@ export function readLogs(
         kind: kindOrOptions,
         from: range!.from,
         to: range!.to,
+        serviceId: options?.serviceId,
         signal: options?.signal,
         latestCompleteSnapshotOnly: options?.latestCompleteSnapshotOnly,
         columns: options?.columns,

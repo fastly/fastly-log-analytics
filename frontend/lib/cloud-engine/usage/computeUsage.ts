@@ -25,12 +25,17 @@ export function resetComputeBillingCache(): void {
 }
 
 /** Ranges ending at "now" differ by milliseconds between the page's requests. */
-const billingKey = (range: { from: number; to: number }, scope: "full" | "compute") =>
+const billingKey = (
+  range: { from: number; to: number },
+  scope: "full" | "compute",
+  serviceId?: string,
+) =>
   JSON.stringify([
     billingCacheEpoch,
     dashboardCacheIdentity(),
     activeOpsUser(),
     scope,
+    serviceId ?? "",
     Math.floor(range.from / 60_000),
     Math.floor(range.to / 60_000),
   ]);
@@ -44,13 +49,14 @@ async function readBilling(
   signal: AbortSignal | undefined,
   fetchBilling: typeof fetchComputeBilling,
   scope: "full" | "compute",
+  serviceId?: string,
 ): Promise<BillingRead> {
   if (!(range.to > range.from)) return { billing: null, reason: "invalid_range" };
   if (range.to - range.from > MAX_SPAN_MS) {
     return { billing: null, reason: "range_over_31_days" };
   }
   const startEpoch = billingCacheEpoch;
-  const key = billingKey(range, scope);
+  const key = billingKey(range, scope, serviceId);
   const now = Date.now();
   for (const [k, entry] of settledBilling) {
     if (now - entry.at >= BILLING_TTL_MS) settledBilling.delete(k);
@@ -60,7 +66,10 @@ async function readBilling(
   try {
     const billing = await sharedBilling(
       key,
-      (shared) => fetchBilling(range, shared),
+      (shared) =>
+        serviceId
+          ? fetchBilling(range, shared, serviceId)
+          : fetchBilling(range, shared),
       { signal },
     );
     if (startEpoch === billingCacheEpoch) {
@@ -76,8 +85,9 @@ async function readBilling(
 export async function usageComputeBilling(
   range: { from: number; to: number },
   signal?: AbortSignal,
+  serviceId?: string,
 ): Promise<ComputeBilling | null> {
-  return (await readBilling(range, signal, fetchComputeBilling, "full")).billing;
+  return (await readBilling(range, signal, fetchComputeBilling, "full", serviceId)).billing;
 }
 
 const iso = (ms: number | null) =>
@@ -87,11 +97,12 @@ export async function computeUsage(
   range: { from: number; to: number },
   signal?: AbortSignal,
   fetchBilling: typeof fetchComputeBilling = fetchComputeBilling,
+  serviceId?: string,
 ): Promise<ComputeUsageResponse> {
   // The adapter's custom reader uses the shared /usage/platform app+worker payload. Keep that
   // cache separate from the full /usage/compute-billing contract used by current-storage.
   const scope = fetchBilling === fetchComputeBilling ? "full" : "compute";
-  const read = await readBilling(range, signal, fetchBilling, scope);
+  const read = await readBilling(range, signal, fetchBilling, scope, serviceId);
   if (!read.billing) return { source: "unavailable", reason: read.reason };
   const { billing } = read;
   const app = billing.byRole?.app ?? { requests: 0, vcpuMs: 0 };
