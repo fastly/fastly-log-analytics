@@ -94,10 +94,11 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
     assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')" in sql_sampled
     assert "g_bot = 1 AND g_ref = 1" not in sql_sampled
     assert "countIf(is_b) * 8 AS b_cnt" in sql_sampled
-    assert "sumIf(coalesce(resp_bytes, 0), is_b) * 8 AS b_b" in sql_sampled
-    assert (
-        "greatest((SELECT sum(toInt64OrZero(custom_fields['resp_bytes'])) FROM request_facts PREWHERE " in sql_sampled
-    )
+    assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) * 8 AS b_b" in sql_sampled
+    assert "if(is_bot_ua, coalesce(resp_bytes, 0), toInt64(0)) AS bot_resp_bytes" in sql_sampled
+    assert "(NOT is_bot_ua AND ip != '' AND (positionCaseInsensitive(ua, '-user') > 0" in sql_sampled
+    assert "site_totals AS (" not in sql_sampled
+    assert "0.0 AS bandwidth_share_pct" in sql_sampled
 
     base_section = sql_sampled.split("pre AS (")[0]
     assert "OR (referer != '' AND referer != '-')" not in base_section
@@ -109,33 +110,58 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
 
     sql_unsampled = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=0.0)
     assert "countIf(is_b) AS b_cnt" in sql_unsampled
-    assert "sumIf(coalesce(resp_bytes, 0), is_b) AS b_b" in sql_unsampled
+    assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) AS b_b" in sql_unsampled
     assert "__B_SCALE__" not in sql_unsampled
 
-    def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "/* insight:history */" in q:
-            return [
-                {
-                    "earliest": datetime.now(UTC) - timedelta(days=10),
-                    "window_total": 1000,
-                    "hours": [],
-                    "captured": ALL_CAPTURED,
-                }
-            ]
-        if "/* insight:fields */" in q:
-            return [{"fields": ALL_FIELDS}]
-        return []
+    def _make_handler(*, with_bot: bool) -> Any:
+        def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* insight:history */" in q:
+                return [
+                    {
+                        "earliest": datetime.now(UTC) - timedelta(days=10),
+                        "window_total": 1000,
+                        "hours": [],
+                        "captured": ALL_CAPTURED,
+                    }
+                ]
+            if "/* insight:fields */" in q:
+                return [{"fields": ALL_FIELDS}]
+            if with_bot and "/* insight:crawler_disparity */" in q:
+                return [
+                    {
+                        "label": "gptbot",
+                        "w_crawls": 1200,
+                        "w_referrals": 1,
+                        "w_bytes": 250,
+                        "crawls_per_referral": 1200.0,
+                        "baseline_crawls_per_referral": 100.0,
+                        "bytes_per_referral": 250.0,
+                        "baseline_bytes_per_referral": 50.0,
+                        "bandwidth_share_pct": 0.0,
+                    }
+                ]
+            if with_bot and "/* insight:crawler_disparity_site_totals */" in q:
+                return [{"site_resp_total": 1000}]
+            return []
+
+        return _handler
 
     monkeypatch.setattr(evaluator, "_use_materialized_cf", lambda _client: True)
-    client = _FakeRealClickHouseClient(_handler)
     req = InsightsRequest(
         window_size_hrs=24, baseline_hours=168, filters={"country": {"mode": "include", "values": ["US"]}}
     )
-    evaluator.insights_endpoint(_service(client, "svc-ch-cf"), req, None, None, force_refresh=True)
-    crawler_q = next(q for q, _ in client.calls if "/* insight:crawler_disparity */" in q)
-    site_total_frag = crawler_q.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+    empty_client = _FakeRealClickHouseClient(_make_handler(with_bot=False))
+    evaluator.insights_endpoint(_service(empty_client, "svc-ch-cf-empty"), req, None, None, force_refresh=True)
+    assert not any("/* insight:crawler_disparity_site_totals */" in q for q, _ in empty_client.calls)
+
+    client = _FakeRealClickHouseClient(_make_handler(with_bot=True))
+    resp = evaluator.insights_endpoint(_service(client, "svc-ch-cf"), req, None, None, force_refresh=True)
+    site_total_q = next(q for q, _ in client.calls if "/* insight:crawler_disparity_site_totals */" in q)
+    site_total_frag = site_total_q.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
     assert "_cf_resp_bytes" in site_total_frag
     assert "country IN (" in site_total_frag
+    crawler_card = next(c for c in resp.insights if c.id == "crawler_disparity")
+    assert crawler_card.items[0].meta["bandwidth_share_pct"] == 25.0
 
 
 def test_origin_perf_orders_and_limits_to_11_rows() -> None:

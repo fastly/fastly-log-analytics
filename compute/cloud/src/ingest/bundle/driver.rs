@@ -1550,6 +1550,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         end: job.start + HOUR_S,
                         windows: sources[..done].iter().cloned().collect(),
                         hours: BTreeMap::new(),
+                        hour_window_counts: BTreeMap::new(),
                         built_generation: self.catalog.generation,
                     });
                 } else {
@@ -1912,6 +1913,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 end: hour + HOUR_S,
                 windows: windows.iter().cloned().collect(),
                 hours: BTreeMap::new(),
+                hour_window_counts: BTreeMap::new(),
                 built_generation: self.catalog.generation,
             }
         });
@@ -2125,6 +2127,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .map(|(_, key)| key.clone())
             .collect();
         let mut committed_hours = BTreeMap::new();
+        let mut hour_window_counts = BTreeMap::new();
         if self.catalog.version == crate::ingest::catalog::VERSION {
             sources.clear();
             for (hour, reference) in self.catalog.hour_bundles.range(day..day + DAY_S) {
@@ -2145,7 +2148,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         .catalog_hours
                         .insert(*hour, (reference.clone(), coverage.file.key));
                 }
-                sources.push(state.catalog_hours[hour].1.clone());
+                let file_key = &state.catalog_hours[hour].1;
+                if let Some(parsed) =
+                    parse_name(file_key).filter(|n| n.kind == NameKind::Hour && n.count > 0)
+                {
+                    hour_window_counts.insert(*hour, parsed.count as u64);
+                }
+                sources.push(file_key.clone());
                 committed_hours.insert(*hour, reference.clone());
             }
         }
@@ -2200,6 +2209,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         end: day + DAY_S,
                         windows: BTreeSet::new(),
                         hours: committed_hours,
+                        hour_window_counts,
                         built_generation: self.catalog.generation,
                     }
                 }),
@@ -4582,6 +4592,83 @@ mod tests {
         assert_eq!(ctx_calls.report.stopped, Some("call_budget"));
         assert!(ctx_calls.report.more_pending);
         assert_eq!(rt_calls.partial_lists.get(), 0);
+    }
+
+    #[test]
+    fn day_bundle_coverage_records_valid_hour_window_counts_only() {
+        let svc = test_service();
+        let reserve = 1;
+        let folder = format!("{BUNDLES}{}", day_dir(DAY));
+        let h0 = DAY;
+        let h1 = DAY + HOUR_S;
+        let h2 = DAY + 2 * HOUR_S;
+        let h3 = DAY + 3 * HOUR_S;
+        let k0 = format!("{folder}hour_bundle=00-c3-n30-h0000000000000001.parquet");
+        let k1 = format!("{folder}hour_bundle=01-c0-n0-h0000000000000002.parquet");
+        let k2 = format!("{folder}not-a-bundle.parquet");
+        let k3 = format!("{folder}open_bundle=03-1800000000000-c5-n50-h0000000000000003.parquet");
+        let r0 = Reference {
+            key: "processed/_catalog/hb-00.json".into(),
+            generation: 5,
+        };
+        let r1 = Reference {
+            key: "processed/_catalog/hb-01.json".into(),
+            generation: 5,
+        };
+        let r2 = Reference {
+            key: "processed/_catalog/hb-02.json".into(),
+            generation: 5,
+        };
+        let r3 = Reference {
+            key: "processed/_catalog/hb-03.json".into(),
+            generation: 5,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            hour_bundles: BTreeMap::from([
+                (h0, r0.clone()),
+                (h1, r1.clone()),
+                (h2, r2.clone()),
+                (h3, r3.clone()),
+            ]),
+            ..Default::default()
+        };
+        let rt = GateRt::new(32);
+        for key in [&k0, &k1, &k2, &k3] {
+            rt.objects.borrow_mut().insert(key.clone(), b"ok".to_vec());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = make_ctx(&store, reserve, catalog);
+        let mut state = State {
+            catalog_hours: BTreeMap::from([
+                (h0, (r0, k0)),
+                (h1, (r1, k1)),
+                (h2, (r2, k2)),
+                (h3, (r3, k3)),
+            ]),
+            ..Default::default()
+        };
+        let step = ctx.day::<FakeFold>(&mut state, DAY).unwrap();
+        assert!(matches!(step, Step::Pending));
+        let pub_cov = ctx.publication.expect("day bundle publication");
+        assert_eq!(pub_cov.hours.len(), 4);
+        assert_eq!(pub_cov.hour_window_counts, BTreeMap::from([(h0, 3)]));
+        let json = serde_json::to_value(&pub_cov).unwrap();
+        assert_eq!(
+            json["hour_window_counts"],
+            serde_json::Value::Object(serde_json::Map::from_iter([(
+                h0.to_string(),
+                serde_json::json!(3)
+            )]))
+        );
     }
 
     #[test]

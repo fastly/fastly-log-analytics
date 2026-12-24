@@ -423,19 +423,19 @@ describe('FastlyValueClient on Cloud', () => {
     expect(await screen.findByText(/^≈120/)).toBeInTheDocument()
   })
 
-  it('splits overview onto filtered_rollups for a single low-cardinality filter without recomputing overview raw, and keeps one raw read for other filters', async () => {
+  it('keeps SUMMARY_SECTIONS together on the rollup leg for a single low-cardinality filter, and keeps one raw read for other filters', async () => {
     setCloudModeRuntime(true)
     layout.filterPayload = { pop: { mode: 'include', values: ['LIS'] } }
-    const split = recordPosts('/api/value/summary', (asked) =>
-      asked?.length === 1 && asked[0] === 'overview'
-        ? { overview: { ...overview, threats_blocked: null, cache_acceleration_factor: null }, rollup: meta }
-        : { network, caching: null },
-    )
+    const combined = recordPosts('/api/value/summary', () => ({
+      overview: { ...overview, threats_blocked: null, cache_acceleration_factor: null },
+      network,
+      caching: null,
+      rollup: meta,
+    }))
     const { unmount } = renderBootstrapped(<FastlyValueClient />, { withNuqs: true })
 
     expect(await screen.findByText('4.3k')).toBeInTheDocument()
-    expect(split).toEqual(expect.arrayContaining([['overview'], ['caching', 'network']]))
-    expect(split).toHaveLength(2)
+    expect(combined).toEqual([['overview', 'caching', 'network']])
     expect(within(screen.getByTestId('rollup-data-through-slot')).getByText(/Data through 09:45/)).toBeInTheDocument()
     unmount()
 

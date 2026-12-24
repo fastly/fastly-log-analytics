@@ -61,13 +61,19 @@ def test_probe_prewhere_uses_multi_search_before_match() -> None:
 
     for insight_id in ("new_probe_urls", "low_and_slow"):
         assert DETECTIONS[insight_id].prewhere == _PROBE_PREWHERE
-        assert "match(url, {probe_regex:String})" in DETECTIONS[insight_id].row_filter
         sql = _base_sql(DETECTIONS[insight_id], insight_id)
         pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
         assert pre is not None
         assert pre.group(1) == _PROBE_PREWHERE
-        assert sql.count("{probe_regex:String}") == 1
-        assert sql.index("WHERE ") < sql.index("{probe_regex:String}")
+        if insight_id == "new_probe_urls":
+            assert "match(url, {probe_regex:String})" in DETECTIONS[insight_id].row_filter
+            assert sql.count("{probe_regex:String}") == 1
+            assert sql.index("WHERE ") < sql.index("{probe_regex:String}")
+        else:
+            assert DETECTIONS[insight_id].row_filter == "ip != ''"
+            assert "match(" not in sql
+            assert "{probe_regex:String}" not in sql
+            assert "url != ''" not in sql
 
 
 def test_rollup_base_sql_never_samples_long_windows_and_keeps_probe_prewhere() -> None:

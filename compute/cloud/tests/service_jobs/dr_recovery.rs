@@ -7830,6 +7830,7 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
             end: day2 + 3600,
             windows: BTreeSet::from([format!("w{step_i}.parquet")]),
             hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
             built_generation: 2 + step_i - 1,
         };
         match bundles::publish(&store, &cov, 0).unwrap() {
@@ -7998,6 +7999,7 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
             end: post_day + 3600,
             windows: BTreeSet::from([format!("pw{step_i}.parquet")]),
             hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
             built_generation: 10 + step_i,
         };
         assert!(matches!(

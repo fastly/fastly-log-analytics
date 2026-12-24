@@ -420,9 +420,9 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
         in sql_24h_168h
     )
     assert "countIf(is_w) * 4 AS w_cnt" in sql_24h_168h
-    assert "sumIf(coalesce(resp_bytes, 0), is_w) * 4 AS w_b" in sql_24h_168h
+    assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) * 4 AS w_b" in sql_24h_168h
     assert "countIf(is_b) * 8 AS b_cnt" in sql_24h_168h
-    assert "sumIf(coalesce(resp_bytes, 0), is_b) * 8 AS b_b" in sql_24h_168h
+    assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) * 8 AS b_b" in sql_24h_168h
     assert "splitByChar('.', lower(cutWWW(domain(referer))))[1]" in sql_24h_168h
     assert "extract(referer," not in sql_24h_168h
     assert "__W_SCALE__" not in sql_24h_168h
@@ -436,7 +436,7 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
         in sql_12h_168h
     )
     assert "countIf(is_w) AS w_cnt" in sql_12h_168h
-    assert "sumIf(coalesce(resp_bytes, 0), is_w) AS w_b" in sql_12h_168h
+    assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) AS w_b" in sql_12h_168h
 
     sql_24h_12h = _base_sql(
         DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=12.0, window_hours=24.0

@@ -533,7 +533,7 @@ describe('Phase 3 refetch optimizations', () => {
     expect(analyticsQueries.some((u) => new URL(u).searchParams.get('resources_only') === '1')).toBe(false)
   })
 
-  it('P3-9: FastlyValueClient strips overview from rawSections when filteredRollup handles overview', async () => {
+  it('P3-9: FastlyValueClient keeps SUMMARY_SECTIONS together in one POST when filteredRollup is true', async () => {
     setCloudModeRuntime(true)
     layoutState.enabled = true
     layoutState.filterPayload = { pop: { mode: 'include', values: ['LIS'] } }
@@ -544,20 +544,18 @@ describe('Phase 3 refetch optimizations', () => {
       http.post(`${getApiBase()}/api/value/summary`, async ({ request }) => {
         const body = (await request.json()) as { sections: string[] }
         sectionRequests.push(body.sections)
-        if (body.sections.length === 1 && body.sections[0] === 'overview') {
-          return HttpResponse.json({
-            overview: { total_requests: 500, origin_offload_pct: 80, total_bandwidth_bytes: 1024 },
-            rollup: { data_from: '2027-01-15T08:00:00Z', data_through: '2027-01-15T09:45:00Z', approximate: [], lower_bound: [] },
-          })
-        }
-        return HttpResponse.json({ caching: null, network: { http3_pct: 50 } })
+        return HttpResponse.json({
+          overview: { total_requests: 500, origin_offload_pct: 80, total_bandwidth_bytes: 1024 },
+          caching: null,
+          network: { http3_pct: 50 },
+          rollup: { data_from: '2027-01-15T08:00:00Z', data_through: '2027-01-15T09:45:00Z', approximate: [], lower_bound: [] },
+        })
       }),
     )
 
     renderWithQuery(<FastlyValueClient />, { queryClient: qc, withNuqs: true })
-    await waitFor(() => expect(sectionRequests).toHaveLength(2))
-    expect(sectionRequests).toEqual(expect.arrayContaining([['overview'], ['caching', 'network']]))
-    expect(sectionRequests.find((s) => s.includes('caching'))).not.toContain('overview')
+    await waitFor(() => expect(sectionRequests).toHaveLength(1))
+    expect(sectionRequests).toEqual([['overview', 'caching', 'network']])
   })
 
   it('P3-10: SessionDetailModal, SessionDetailPage, and StreamDetailPage share unified query key and send x-service-id header', async () => {

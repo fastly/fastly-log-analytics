@@ -3333,6 +3333,85 @@ describe("Cloud first-page analytical range loading", () => {
     expect(downloadedBytes).toBeLessThan(compactBuf.byteLength * 8 * 0.7);
   });
 
+  it("chunks medium-narrow over-reserve scans before probing footers and keeps closed-hour files whole-first per chunk", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    let seed = 47;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const rgRows = 500;
+    const totalRows = rgRows * 6;
+    const baseStartMs = Date.parse("2026-11-25T00:00:00Z");
+    const compactBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(baseStartMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+        { name: "cache", type: "STRING", data: Array.from({ length: totalRows }, () => "HIT") },
+        { name: "resp_bytes", type: "INT32", data: Array.from({ length: totalRows }, () => 512) },
+        { name: "elapsed", type: "INT32", data: Array.from({ length: totalRows }, () => 1000) },
+        { name: "proto", type: "STRING", data: Array.from({ length: totalRows }, () => "HTTP/2") },
+        { name: "tls", type: "STRING", data: Array.from({ length: totalRows }, () => "TLSv1.3") },
+        { name: "is_ipv6", type: "BOOLEAN", data: Array.from({ length: totalRows }, () => false) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, () => true) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(460)) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(460)) },
+      ],
+    });
+    expect(compactBuf.byteLength).toBeGreaterThan(2.5 * 1024 * 1024);
+    expect(compactBuf.byteLength).toBeLessThan(6 * 1024 * 1024);
+
+    const fileCount = 70;
+    const files: ManifestFile[] = Array.from({ length: fileCount }, (_, i) => {
+      const startMs = baseStartMs + Math.floor((i * 24 * 3_600_000) / fileCount);
+      return {
+        key: `processed/request/year=2026/month=11/day=25/hour=${String(Math.floor((i * 24) / fileCount)).padStart(2, "0")}/compact=chunk-first-${i}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 2_000_000).toISOString(),
+        size: compactBuf.byteLength,
+        rows: totalRows,
+        etag: `"etag-chunk-first-${i}"`,
+      };
+    });
+    vi.mocked(fetchManifest).mockResolvedValue({ files, complete: true });
+    source.fetchFile.mockImplementation(async () => ({ bytes: compactBuf.slice(0), cached: false }));
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) =>
+      compactBuf.slice(start, end),
+    );
+
+    const summaryCols = valueScanColumns({
+      sections: ["overview", "caching", "network"],
+      filters: { status: { mode: "include", values: ["200"] } },
+    })!;
+    const rangeFrom = new Date(baseStartMs).toISOString();
+    const rangeTo = new Date(baseStartMs + 24 * 3_600_000).toISOString();
+    const err = await ensureCloudRange(rangeFrom, rangeTo, signal, ["request"], {
+      projection: { columns: summaryCols },
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CloudBudgetError);
+    const budgetErr = err as CloudBudgetError;
+    expect(budgetErr.chunks?.length).toBeGreaterThanOrEqual(2);
+    expect(source.fetchRange).not.toHaveBeenCalled();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+
+    let rows = 0;
+    for (const chunk of budgetErr.chunks!) {
+      const read = await ensureCloudRange(rangeFrom, rangeTo, signal, ["request"], {
+        fileKeys: chunk.fileKeys,
+        projection: { columns: summaryCols },
+      });
+      const [{ n }] = await read.executeSql("SELECT count(*)::INT AS n FROM requests") as [{ n: number }];
+      rows += n;
+      read.release?.();
+      await getDuckDBEngine().evictUnpinned(signal);
+    }
+    expect(rows).toBe(fileCount * totalRows);
+    expect(source.fetchRange).not.toHaveBeenCalled();
+    expect(source.fetchFile).toHaveBeenCalledTimes(fileCount);
+  });
+
   it("skips wholeFirst downloads on >16-file over-budget scans and persists footers without aborting in-flight probes", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const totalRows = 1200;

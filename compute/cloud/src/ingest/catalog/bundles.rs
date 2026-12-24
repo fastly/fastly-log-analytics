@@ -10,6 +10,8 @@ pub struct Coverage {
     pub end: i64,
     pub windows: BTreeSet<String>,
     pub hours: BTreeMap<i64, Reference>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hour_window_counts: BTreeMap<i64, u64>,
     pub built_generation: u64,
 }
 
@@ -268,7 +270,10 @@ pub fn load_reserving<R: Runtime>(
 
 pub fn parse(bytes: &[u8]) -> Result<Coverage, String> {
     let coverage: Coverage = serde_json::from_slice(bytes).map_err(|_| "catalog_object_invalid")?;
-    if coverage.windows.len() > MAX_SOURCES || coverage.hours.len() > 24 {
+    if coverage.windows.len() > MAX_SOURCES
+        || coverage.hours.len() > 24
+        || coverage.hour_window_counts.len() > 24
+    {
         return Err("catalog_bundle_admission".into());
     }
     Ok(coverage)
@@ -1698,6 +1703,7 @@ mod tests {
             end: hour + 3600,
             windows: BTreeSet::new(),
             hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
             built_generation: 1,
         };
 
@@ -1853,6 +1859,7 @@ mod tests {
             end: 1_800_003_600,
             windows: BTreeSet::new(),
             hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
             built_generation: 1,
         };
         let body = serde_json::to_vec(&coverage).unwrap();
@@ -1913,5 +1920,53 @@ mod tests {
         assert_eq!(load(&store_default, &reference).unwrap(), coverage);
         assert_eq!(rt_default.calls.get(), 2);
         assert_eq!(rt_default.remaining.get(), 0);
+    }
+
+    #[test]
+    fn coverage_hour_window_counts_omits_empty_and_enforces_limit() {
+        let mut cov = Coverage {
+            file: Output {
+                key: format!(
+                    "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h11.parquet",
+                    "a".repeat(64)
+                ),
+                rows: 1,
+                bytes: 10,
+                md5: "md5".into(),
+                metadata: None,
+            },
+            start: 1_800_000_000,
+            end: 1_800_003_600,
+            windows: BTreeSet::from(["w1.parquet".into()]),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let hour_json = serde_json::to_string(&cov).unwrap();
+        assert!(!hour_json.contains("hour_window_counts"));
+        let parsed_legacy = parse(hour_json.as_bytes()).unwrap();
+        assert!(parsed_legacy.hour_window_counts.is_empty());
+
+        cov.file.key = format!(
+            "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/open_bundle=08-1800000120000-c1-n1-h11.parquet",
+            "b".repeat(64)
+        );
+        let open_json = serde_json::to_string(&cov).unwrap();
+        assert!(!open_json.contains("hour_window_counts"));
+
+        cov.hour_window_counts = (0..24i64)
+            .map(|h| (1_800_000_000 + h * 3600, (h + 1) as u64))
+            .collect();
+        let day_json = serde_json::to_vec(&cov).unwrap();
+        let parsed_ok = parse(&day_json).unwrap();
+        assert_eq!(parsed_ok.hour_window_counts.len(), 24);
+        assert_eq!(parsed_ok.hour_window_counts[&1_800_000_000], 1);
+
+        cov.hour_window_counts.insert(1_800_000_000 + 24 * 3600, 1);
+        let too_many = serde_json::to_vec(&cov).unwrap();
+        assert_eq!(
+            parse(&too_many).err().as_deref(),
+            Some("catalog_bundle_admission")
+        );
     }
 }

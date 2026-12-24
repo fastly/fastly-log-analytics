@@ -865,7 +865,7 @@ DETECTIONS: dict[str, Detection] = {
             order_by="distinct_paths DESC, span_s DESC",
             limit=15,
         ),
-        row_filter="ip != '' AND url != '' AND match(url, {probe_regex:String})",
+        row_filter="ip != ''",
         prewhere=_PROBE_PREWHERE,
         baseline_sampled=True,
     ),
@@ -1071,18 +1071,18 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
-        f""" , pre AS (SELECT ua, referer, ip, resp_bytes, _sample_weight, is_w, is_b,
+        f""" , pre AS (SELECT ua, referer, ip, _sample_weight, is_w, is_b,
             multiSearchAnyCaseInsensitive(ua, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua,
-            (positionCaseInsensitive(ua, '-user') > 0 OR positionCaseInsensitive(ua, '-externalfetcher') > 0) AS is_ref_ua
+            if(is_bot_ua, coalesce(resp_bytes, 0), toInt64(0)) AS bot_resp_bytes,
+            (NOT is_bot_ua AND ip != '' AND (positionCaseInsensitive(ua, '-user') > 0 OR positionCaseInsensitive(ua, '-externalfetcher') > 0)) AS is_ref_ua
         FROM base),
-    site_totals AS (SELECT greatest((SELECT sum(toInt64OrZero(custom_fields['resp_bytes'])) FROM request_facts PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__)__W_SCALE__, 1) AS site_resp_total),
-    tagged AS (SELECT ip, referer, resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
+    tagged AS (SELECT ip, referer, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
             toLowCardinality(if(is_bot_ua, extract(lower(ua), {_CRAWLER_TOKEN}), '')) AS raw_tok,
             if(is_bot_ua AND positionCaseInsensitive(ua, 'http') > 0, extract(lower(ua), 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
             if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
                 lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok
         FROM pre),
-    classified AS (SELECT ip, resp_bytes, _sample_weight, is_w, is_b, raw_tok, ua_dom,
+    classified AS (SELECT ip, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua, raw_tok, ua_dom,
             if(is_bot_ua AND raw_tok != '', {_BOT_STEM}, '') AS bot_stem,
             if(ua_ref_tok != '', ua_ref_tok,
                 if(NOT is_bot_ua AND ip != '' AND referer != '' AND referer != '-',
@@ -1092,22 +1092,22 @@ DETECTIONS: dict[str, Detection] = {
             bot_stem, ref_stem, is_w, is_b,
             minIf(raw_tok, raw_tok != '') AS raw_tok, max(ua_dom) AS ua_dom,
             countIf(is_w)__W_SCALE__ AS w_cnt, countIf(is_b)__B_SCALE__ AS b_cnt,
-            sumIf(coalesce(resp_bytes, 0), is_w)__W_SCALE__ AS w_b, sumIf(coalesce(resp_bytes, 0), is_b)__B_SCALE__ AS b_b,
+            sumIf(bot_resp_bytes, is_w AND is_bot_ua)__W_SCALE__ AS w_b,
+            sumIf(bot_resp_bytes, is_b AND is_bot_ua)__B_SCALE__ AS b_b,
             uniqCombinedStateIf(ip, ref_stem != '') AS ip_state
         FROM classified
         GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w, is_b))
         HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')),
     with_bots AS (SELECT g_ref, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons,
             is_w, is_b, ip_state,
-            groupArrayIf((bot_stem, replaceRegexpAll(bot_stem, '[aeiou]', ''), raw_tok, ua_dom, w_cnt, b_cnt, w_b, b_b), g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OVER () AS bots,
-            site_resp_total
-        FROM gs CROSS JOIN site_totals),
-    expanded AS (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state, site_resp_total,
+            groupArrayIf((bot_stem, replaceRegexpAll(bot_stem, '[aeiou]', ''), raw_tok, ua_dom, w_cnt, b_cnt, w_b, b_b), g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OVER () AS bots
+        FROM gs),
+    expanded AS (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state,
             b.1 AS bot_stem, b.2 AS bot_cons, b.3 AS raw_tok, b.4 AS ua_dom,
             b.5 AS w_crawls, b.6 AS b_crawls, b.7 AS w_bytes, b.8 AS b_bytes
         FROM with_bots ARRAY JOIN bots AS b),
     combined AS (SELECT bot_stem, any(raw_tok) AS raw_tok, any(w_crawls) AS w_crawls, any(b_crawls) AS b_crawls,
-            any(w_bytes) AS w_bytes, any(b_bytes) AS b_bytes, any(site_resp_total) AS site_resp_total,
+            any(w_bytes) AS w_bytes, any(b_bytes) AS b_bytes,
             uniqCombinedMergeIf(ip_state, g_ref = 0 AND ref_stem != '' AND toBool(is_w) AND (bot_stem = ref_stem OR (length(bot_cons) >= 3 AND bot_cons = ref_cons) OR (length(bot_stem) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, bot_stem) > 0 OR position(bot_stem, ref_stem) > 0)) OR (ua_dom != '' AND ua_dom = ref_stem))) AS w_referrals,
             uniqCombinedMergeIf(ip_state, g_ref = 0 AND ref_stem != '' AND toBool(is_b) AND (bot_stem = ref_stem OR (length(bot_cons) >= 3 AND bot_cons = ref_cons) OR (length(bot_stem) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, bot_stem) > 0 OR position(bot_stem, ref_stem) > 0)) OR (ua_dom != '' AND ua_dom = ref_stem))) AS b_referrals
         FROM expanded GROUP BY bot_stem)
@@ -1116,7 +1116,7 @@ DETECTIONS: dict[str, Detection] = {
         c.b_crawls * 1.0 / greatest(c.b_referrals, 1) AS baseline_crawls_per_referral,
         c.w_bytes * 1.0 / greatest(c.w_referrals, 1) AS bytes_per_referral,
         c.b_bytes * 1.0 / greatest(c.b_referrals, 1) AS baseline_bytes_per_referral,
-        round(c.w_bytes * 100.0 / c.site_resp_total, 2) AS bandwidth_share_pct
+        0.0 AS bandwidth_share_pct
     FROM combined c
     WHERE c.w_crawls >= 50 AND (c.w_referrals = 0 OR c.w_crawls * 1.0 / greatest(c.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(c.w_referrals, 1) >= 1048576.0)
     ORDER BY crawls_per_referral DESC, c.w_bytes DESC LIMIT 10 """,
@@ -1319,6 +1319,40 @@ def _base_sql(
     if constant_sample_weight:
         sql = sql.replace(f"sum({_INLINE_SAMPLE_WEIGHT})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf)
+
+
+def crawler_disparity_site_total_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+) -> str:
+    """Window egress byte total used only when ``crawler_disparity`` returns candidate rows."""
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    sql = (
+        "/* insight:crawler_disparity_site_totals */ "
+        f"SELECT greatest(sum(toInt64OrZero(custom_fields['resp_bytes'])){w_scale}, 1) AS site_resp_total "
+        f"FROM request_facts PREWHERE {_CRAWLER_WIN_SCOPE} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}"
+    )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf)
 
 

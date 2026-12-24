@@ -25,13 +25,16 @@ if TYPE_CHECKING:
 from backend.core.cache_state import ch_outcome_in
 from backend.core.clickhouse import ClickHouseError
 from backend.core.clickhouse.client import batch_delete_generation
+from backend.core.clickhouse.constants import request_aggregates_read_table
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     REQUEST_TIMESTAMP_SQL,
     build_clickhouse_filters,
+    event_time_order,
     is_real_clickhouse_client,
     normalize_cache_bound,
     visible_fact_clauses,
+    visible_publication_fence_sql,
 )
 from backend.high_scale._common import format_iso_utc_or_empty as _iso_or_empty
 from backend.high_scale.aggregate_query import hourly_rollup_params, hourly_rollup_sql
@@ -69,7 +72,7 @@ from backend.repositories.utils.response_shaping import (
 )
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
-from backend.utils.date_utils import parse_iso_utc
+from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour, parse_iso_utc
 
 from .batches import DetectionBatch, plan_execution
 from .rollup import (
@@ -89,6 +92,7 @@ from .sql_queries import (
     _pk_range_or_expr,
     build_pk_time_sample_clause,
     compression_snapshot_sql,
+    crawler_disparity_site_total_sql,
     rewrite_materialized_cf,
 )
 
@@ -376,17 +380,12 @@ def _evaluate(
         in_range_expr = in_range
 
     insight_mask = "toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))"
-    # The range scan cannot prove the start of a sparse baseline unless a request lands exactly on its boundary.
-    prior_scope = f"{scope} AND event_timestamp < {{baseline_start:DateTime64(3)}}"
+    bad_status = "(isNull(toInt32OrNull(custom_fields['status']) AS _st) OR _st <= 0) AS _bad_st "
     history_floor = parse_iso_utc(clamp_start)
-    if history_floor:
-        params["history_floor"] = history_floor
-        prior_scope += " AND event_timestamp >= {history_floor:DateTime64(3)}"
-    prior = f"EXISTS (SELECT 1 FROM request_facts PREWHERE {prior_scope} LIMIT 1) AS has_prior, "
     if use_rollup:
         # Per-hour row counts and batch checksums let the rollup replace exactly the hours it matches.
         history_sql = (
-            f"/* insight:history */ SELECT {prior}minOrNull(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
+            "/* insight:history */ SELECT minOrNull(h_earliest) AS earliest, sum(h_win_total) AS window_total, "
             "min(h_min_prob) AS min_sample_prob, "
             "groupBitAnd(h_captured) AS captured, groupArray(h_captured) AS hour_captured, "
             "groupBitAndIf(h_win_captured, h_win_total > 0) AS window_captured, "
@@ -420,14 +419,13 @@ def _evaluate(
             "event_timestamp >= {window_start:DateTime64(3)} AS _in_w, "
             f"{sample_prob} AS _sp, "
             f"{insight_mask} AS _imask, "
-            "(isNull(toInt32OrNull(custom_fields['status'])) "
-            "OR toInt32OrNull(custom_fields['status']) <= 0) AS _bad_st "
+            f"{bad_status}"
             f"FROM request_facts PREWHERE {scope} AND {in_range_expr}"
             ") GROUP BY hour_bucket))"
         )
     else:
         history_sql = (
-            f"/* insight:history */ SELECT {prior}minOrNull(event_timestamp) AS earliest, "
+            "/* insight:history */ SELECT minOrNull(event_timestamp) AS earliest, "
             "sumIf(if(_sp = 1.0, 1.0, 1.0 / _sp), _in_w) AS window_total, "
             "min(_sp) AS min_sample_prob, "
             "groupBitAnd(capture_v1) AS captured, "
@@ -441,8 +439,7 @@ def _evaluate(
             "event_timestamp >= {window_start:DateTime64(3)} AS _in_w, "
             f"{sample_prob} AS _sp, "
             f"{insight_mask} AS _imask, "
-            "(isNull(toInt32OrNull(custom_fields['status'])) "
-            "OR toInt32OrNull(custom_fields['status']) <= 0) AS _bad_st "
+            f"{bad_status}"
             f"FROM request_facts PREWHERE {scope} AND {in_range}"
             ")"
         )
@@ -461,6 +458,50 @@ def _evaluate(
         if hist_settings is not None:
             return service.client.execute(history_sql, params, settings=hist_settings)
         return _exec(history_sql, params)
+
+    def _check_has_prior() -> bool:
+        if history_floor is not None and history_floor >= baseline_start:
+            return False
+        full_hour_end = floor_utc_hour(baseline_start)
+        full_hour_start = ceil_utc_hour(history_floor) if history_floor is not None else None
+        has_full_hours = full_hour_start is None or full_hour_start < full_hour_end
+        # Treat the rollup as a fast positive short-circuit only: pre-backfill or un-aggregated hours can be empty
+        # there while request_facts still holds visible prior rows.
+        if use_rollup and has_full_hours:
+            agg_table = request_aggregates_read_table()
+            agg_fence = visible_publication_fence_sql("request_aggregate")
+            agg_params: dict[str, Any] = {
+                "service_id": service.service_id,
+                "prior_full_end": full_hour_end,
+            }
+            agg_where = (
+                "service_id={service_id:String} AND dimension='cache' AND bucket_start < {prior_full_end:DateTime64(3)}"
+            )
+            if full_hour_start is not None:
+                agg_params["prior_full_start"] = full_hour_start
+                agg_where += " AND bucket_start >= {prior_full_start:DateTime64(3)}"
+            agg_sql = (
+                f"/* insight:history_prior */ SELECT 1 AS found FROM {agg_table} "
+                f"WHERE {agg_where} AND {agg_fence} "
+                "ORDER BY bucket_start DESC LIMIT 1"
+            )
+            try:
+                if _exec(agg_sql, agg_params):
+                    return True
+            except Exception as exc:
+                logger.warning("insights prior rollup check unavailable for %s: %s", service.service_id, exc)
+
+        prior_params = dict(params)
+        prior_scope = f"{scope} AND event_timestamp < {{baseline_start:DateTime64(3)}}"
+        if history_floor is not None:
+            prior_params["history_floor"] = history_floor
+            prior_scope += " AND event_timestamp >= {history_floor:DateTime64(3)}"
+        prior_sql = (
+            f"/* insight:history_prior */ SELECT 1 AS found FROM request_facts "
+            f"WHERE {prior_scope} ORDER BY {event_time_order('DESC')} LIMIT 1"
+        )
+        prior_sql = rewrite_materialized_cf(prior_sql, prior_params, use_cf=use_cf)
+        return bool(_exec(prior_sql, prior_params))
 
     def _parse_dt(val: Any) -> datetime | None:
         if isinstance(val, datetime):
@@ -664,7 +705,6 @@ def _evaluate(
         )
         if fut_history is not None:
             history = _merge_hour_history(fut_history.result())
-            _INSIGHTS_HISTORY_CACHE[history_cache_key] = history
         else:
             history = cached_history or []
         earliest = history[0].get("earliest") if history else None
@@ -682,8 +722,17 @@ def _evaluate(
         first = _parse_dt(earliest)
         history_hours = 0.0
         if first and first < window_start:
-            start = baseline_start if int(history[0].get("has_prior") or 0) else max(first, baseline_start)
+            if first > baseline_start:
+                cached_prior = history[0].get("has_prior")
+                has_prior = bool(int(cached_prior)) if cached_prior is not None else _check_has_prior()
+                if cached_prior is None:
+                    history = [{**history[0], "has_prior": int(has_prior)}, *history[1:]]
+                start = baseline_start if has_prior else first
+            else:
+                start = baseline_start
             history_hours = compute_available_history_hours(window_start, start)
+        if fut_history is not None or (history and cached_history is not None and history is not cached_history):
+            _INSIGHTS_HISTORY_CACHE[history_cache_key] = history
         if use_rollup and coverage_start < coverage_end and history_hours >= baseline_hours and history[0].get("hours"):
             cov_start_ts = int(coverage_start.timestamp())
             cov_end_ts = int(coverage_end.timestamp())
@@ -1027,6 +1076,12 @@ def _evaluate(
                         "AND ((referer = '' AND bitAnd(capture_v1, 32768) != 0) OR referer = '-')"
                     ),
                 )
+            is_row_sample_exact = (
+                est_window_rows is not None
+                and row_sample_stride == 1
+                and window_hours <= 24.0
+                and definition.id in row_sampled_ids
+            )
             sql = _base_sql(
                 detection,
                 definition.id,
@@ -1038,12 +1093,7 @@ def _evaluate(
                 weight_counts=(not unsampled_real_ch),
                 constant_sample_weight=unsampled_real_ch,
                 row_sample_stride=row_sample_stride if definition.id in row_sampled_ids else 1,
-                row_sample_exact=(
-                    est_window_rows is not None
-                    and row_sample_stride == 1
-                    and window_hours <= 24.0
-                    and definition.id in row_sampled_ids
-                ),
+                row_sample_exact=is_row_sample_exact,
             )
         if filter_clause:
             sql = sql.replace(
@@ -1057,6 +1107,54 @@ def _evaluate(
                 return [(definition.id, _shape(definition, [tuple(row.values()) for row in raw_rows]))]
             except Exception as exc:
                 return [_error_card(definition, _failure_message(exc))]
+
+        if definition.id == "crawler_disparity" and not (shape and span):
+            site_total_sql = crawler_disparity_site_total_sql(
+                window_hours=window_hours,
+                window_start=window_start,
+                window_end=now,
+                row_sample_stride=row_sample_stride,
+                row_sample_exact=is_row_sample_exact,
+            )
+            if filter_clause:
+                site_total_sql = site_total_sql.replace(
+                    "AND event_timestamp < {window_end:DateTime64(3)}",
+                    f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
+                )
+            site_total_sql = rewrite_materialized_cf(site_total_sql, query_params, use_cf=use_cf)
+
+            def _run_crawler() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
+                    if raw_rows:
+                        total_rows = trace.run(
+                            "crawler_disparity_site_totals",
+                            lambda: _exec(site_total_sql, query_params),
+                            source="fact",
+                        )
+                        site_resp_total = max(int((total_rows[0].get("site_resp_total") if total_rows else 0) or 0), 1)
+                        raw_rows = [
+                            {
+                                **row,
+                                "bandwidth_share_pct": round(
+                                    float(row.get("w_bytes") or 0) * 100.0 / site_resp_total, 2
+                                ),
+                            }
+                            for row in raw_rows
+                        ]
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn=_run_crawler,
+            )
 
         return _QueryUnit(
             key=definition.id,
