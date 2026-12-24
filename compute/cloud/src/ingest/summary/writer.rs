@@ -5,15 +5,15 @@ use super::accumulators::{
     top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol, FilterSlices,
     FilteredAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg,
     InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num,
-    Origin, OriginRow, OriginSeries, Overview, Quality, RowSlots, Rows, Series, Session,
+    Origin, OriginRow, OriginSeries, Overview, Pivot, Quality, RowSlots, Rows, Series, Session,
     ShieldRouteAgg, Tally, Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
     fields, filtered_rollup_cap, ip_sketch_fields, opt_s, push_hists, schema, value_keep, Out,
     OutSink, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS,
     DIMS, DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
-    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY, MINUTE_MS, REF_STEM,
-    SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
+    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
+    REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
     SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
     TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
 };
@@ -260,9 +260,29 @@ pub fn ref_stem(ip: Option<&str>, ua: Option<&str>, referer: Option<&str>) -> Op
 
 fn ref_stems(r: &Rows) -> Vec<(usize, String)> {
     let referer = &r.net.referer;
+    if r.ip.is_none() || (referer.0.is_empty() && r.ua.is_none()) {
+        return Vec::new();
+    }
+    let has_referer = !referer.0.is_empty();
     r.live()
         .filter_map(|i| {
-            let stem = ref_stem(cell(r.ip, i), cell(r.ua, i), referer.get(i, false))?;
+            let ip = cell(r.ip, i)?;
+            if ip.is_empty() {
+                return None;
+            }
+            let ua = cell(r.ua, i);
+            let ref_val = if has_referer {
+                referer.get(i, false)
+            } else {
+                None
+            };
+            if ref_val.unwrap_or("").is_empty() || ref_val == Some("-") {
+                let u = ua.unwrap_or("");
+                if u.is_ascii() && !contains_ci(u, "-user") && !contains_ci(u, "-externalfetcher") {
+                    return None;
+                }
+            }
+            let stem = ref_stem(Some(ip), ua, ref_val)?;
             Some((i, stem))
         })
         .collect()
@@ -341,19 +361,18 @@ fn top_asset_keys<K>(
 /// The service's custom card fields: batch columns outside the catalog, minus system-managed
 /// CMCD, RUM, edge, load-test (`lt_`) and request-id columns, which never get a dashboard card
 /// (fla v3).
-fn custom_fields(batches: &[&RecordBatch]) -> Vec<String> {
-    let catalog: Vec<&str> = convert::columns().iter().map(|c| c.id).collect();
-    let mut names: Vec<String> = Vec::new();
+fn custom_fields<'a>(batches: &[&'a RecordBatch]) -> Vec<&'a str> {
+    let mut names: Vec<&'a str> = Vec::new();
     for b in batches {
-        for f in b.schema().fields() {
+        for f in b.schema_ref().fields() {
             let name = f.name().as_str();
-            if !catalog.contains(&name)
+            if !convert::columns().iter().any(|c| c.id == name)
                 && !fields().contains(&name)
                 && !crate::catalog::is_cloud_system_column(name)
                 && !name.starts_with('_')
-                && !names.iter().any(|n| n == name)
+                && !names.contains(&name)
             {
-                names.push(f.name().clone());
+                names.push(name);
             }
         }
     }
@@ -2671,80 +2690,73 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         }
     }
 
-    let custom = custom_fields(batches);
-    let stems: Vec<Vec<(usize, String)>> = rows.iter().map(ref_stems).collect();
-    let mut extra: Vec<&str> = custom.iter().map(String::as_str).collect();
+    let mut extra: Vec<&str> = custom_fields(batches);
     extra.push(REF_STEM);
     extra.sort_unstable();
+    let has_pivots = pivots.iter().any(|p| !p.values.is_empty());
     let ip_sketch = ip_sketch_fields();
     let mut aggs: FastMap<Key, FieldAgg> = FastMap::default();
-    for field in fields().iter().copied().chain(extra) {
-        let sketched = ip_sketch.contains(&field);
-        for (b, (r, stems)) in rows.iter().zip(&stems).enumerate() {
-            let slots = |i: usize| -> RowSlots { std::array::from_fn(|p| pivots[p].slot[b][i]) };
-            if field == REF_STEM {
-                for (i, stem) in stems {
-                    count_key(&mut aggs, Key::S(stem), r.ip_id[*i], &slots(*i));
+    #[allow(clippy::too_many_arguments)]
+    fn emit_field(
+        out: &mut Out,
+        pivots: &[Pivot<'_>],
+        has_pivots: bool,
+        bucket: i64,
+        field: &str,
+        sketched: bool,
+        ip_entries: &[u32],
+        aggs: &mut FastMap<Key<'_>, FieldAgg>,
+    ) {
+        if has_pivots {
+            let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
+                .iter()
+                .map(|p| vec![Vec::new(); p.values.len()])
+                .collect();
+            for (key, agg) in aggs.iter_mut() {
+                for (id, n) in agg.slices.drain(..) {
+                    sliced[(id >> 16) as usize][(id & 0xffff) as usize].push((*key, n));
                 }
-                continue;
             }
-            let Some(col) = FieldCol::resolve(r.batch, field) else {
-                continue;
-            };
-            for i in r.live() {
-                let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
-                let row = slots(i);
-                col.for_each_key(i, false, |key| count_key(&mut aggs, key, ip_id, &row));
-            }
-        }
-        let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
-            .iter()
-            .map(|p| vec![Vec::new(); p.values.len()])
-            .collect();
-        for (key, agg) in &mut aggs {
-            for (id, n) in agg.slices.drain(..) {
-                sliced[(id >> 16) as usize][(id & 0xffff) as usize].push((*key, n));
-            }
-        }
-        for (p, sliced) in pivots.iter().zip(sliced) {
-            for (value, counts) in p.values.iter().zip(sliced) {
-                let total: i64 = counts.iter().map(|(_, n)| n).sum();
-                if total == 0 {
-                    continue;
-                }
-                let truncated = counts.len() > TOP_K;
-                let mut ranked: Vec<(Cow<str>, i64)> =
-                    counts.into_iter().map(|(k, n)| (k.render(), n)).collect();
-                rank(
-                    &mut ranked,
-                    |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
-                    TOP_K,
-                );
-                out.push(&[
-                    (C::Bundle, V::S("slice_totals")),
-                    (C::Bucket, V::I(bucket)),
-                    (C::Pivot, V::S(p.field)),
-                    (C::PivotValue, V::S(value)),
-                    (C::FieldName, V::S(field)),
-                    (C::Count, V::I(total)),
-                    (C::Truncated, V::B(truncated)),
-                ]);
-                for (v, n) in &ranked {
+            for (p, sliced) in pivots.iter().zip(sliced) {
+                for (value, counts) in p.values.iter().zip(sliced) {
+                    let total: i64 = counts.iter().map(|(_, n)| n).sum();
+                    if total == 0 {
+                        continue;
+                    }
+                    let truncated = counts.len() > TOP_K;
+                    let mut ranked: Vec<(Cow<str>, i64)> =
+                        counts.into_iter().map(|(k, n)| (k.render(), n)).collect();
+                    rank(
+                        &mut ranked,
+                        |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+                        TOP_K,
+                    );
                     out.push(&[
-                        (C::Bundle, V::S("slice_fields")),
+                        (C::Bundle, V::S("slice_totals")),
                         (C::Bucket, V::I(bucket)),
                         (C::Pivot, V::S(p.field)),
                         (C::PivotValue, V::S(value)),
                         (C::FieldName, V::S(field)),
-                        (C::Value, V::S(v)),
-                        (C::Count, V::I(*n)),
+                        (C::Count, V::I(total)),
+                        (C::Truncated, V::B(truncated)),
                     ]);
+                    for (v, n) in &ranked {
+                        out.push(&[
+                            (C::Bundle, V::S("slice_fields")),
+                            (C::Bucket, V::I(bucket)),
+                            (C::Pivot, V::S(p.field)),
+                            (C::PivotValue, V::S(value)),
+                            (C::FieldName, V::S(field)),
+                            (C::Value, V::S(v)),
+                            (C::Count, V::I(*n)),
+                        ]);
+                    }
                 }
             }
         }
         let total: i64 = aggs.values().map(|a| a.count).sum();
         let truncated = aggs.len() > TOP_K;
-        let mut ranked = top(&mut aggs, |a| a.count, TOP_K);
+        let mut ranked = top(aggs, |a| a.count, TOP_K);
         out.push(&[
             (C::Bundle, V::S("field_totals")),
             (C::Bucket, V::I(bucket)),
@@ -2779,7 +2791,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             if agg.ip_rows == 0 {
                 continue;
             }
-            let (hll, observed) = sketch_ids(&mut agg.ips, &ip_table.entries);
+            let (hll, observed) = sketch_ids(&mut agg.ips, ip_entries);
             out.push(&[
                 (C::Bundle, V::S("all_fields_ip")),
                 (C::Bucket, V::I(bucket)),
@@ -2791,6 +2803,63 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::SampleCapped, V::B(observed >= IP_SAMPLE_CAP)),
             ]);
         }
+    }
+    for field in fields().iter().copied().chain(extra) {
+        let sketched = ip_sketch.contains(&field);
+        if field == REF_STEM {
+            let stems: Vec<Vec<(usize, String)>> = rows.iter().map(ref_stems).collect();
+            let mut ref_aggs: FastMap<Key, FieldAgg> = FastMap::default();
+            for (b, (r, stems)) in rows.iter().zip(&stems).enumerate() {
+                let slots = |i: usize| -> RowSlots {
+                    if has_pivots {
+                        std::array::from_fn(|p| pivots[p].slot[b][i])
+                    } else {
+                        [NO_SLICE; PIVOT_FIELDS.len()]
+                    }
+                };
+                for (i, stem) in stems {
+                    count_key(&mut ref_aggs, Key::S(stem), r.ip_id[*i], &slots(*i));
+                }
+            }
+            emit_field(
+                &mut out,
+                pivots,
+                has_pivots,
+                bucket,
+                field,
+                sketched,
+                &ip_table.entries,
+                &mut ref_aggs,
+            );
+            continue;
+        }
+        for (b, r) in rows.iter().enumerate() {
+            let Some(col) = FieldCol::resolve(r.batch, field) else {
+                continue;
+            };
+            let slots = |i: usize| -> RowSlots {
+                if has_pivots {
+                    std::array::from_fn(|p| pivots[p].slot[b][i])
+                } else {
+                    [NO_SLICE; PIVOT_FIELDS.len()]
+                }
+            };
+            for i in r.live() {
+                let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
+                let row = slots(i);
+                col.for_each_key(i, false, |key| count_key(&mut aggs, key, ip_id, &row));
+            }
+        }
+        emit_field(
+            &mut out,
+            pivots,
+            has_pivots,
+            bucket,
+            field,
+            sketched,
+            &ip_table.entries,
+            &mut aggs,
+        );
     }
 
     drop(aggs);

@@ -612,6 +612,7 @@ fn convert_shard<R: Runtime>(
     let mut rum_window_rows: BTreeMap<i64, u64> = BTreeMap::new();
     let mut cmcd_windows: std::collections::BTreeSet<(usize, i64)> =
         std::collections::BTreeSet::new();
+    let mut cmcd_refs: Vec<&RecordBatch> = Vec::new();
     let mut total_puts: usize = 0;
     for (&(table, start), batches) in &by_window {
         if rum {
@@ -619,14 +620,16 @@ fn convert_shard<R: Runtime>(
             *rum_window_rows.entry(start).or_default() += rows;
             total_puts += 1;
         } else {
-            let refs: Vec<&RecordBatch> = batches.iter().collect();
-            let has_cmcd = cmcd_summary::batches_have_cmcd(&refs);
+            cmcd_refs.clear();
+            cmcd_refs.extend(batches.iter());
+            let has_cmcd = cmcd_summary::batches_have_cmcd(&cmcd_refs);
             if has_cmcd {
                 cmcd_windows.insert((table, start));
             }
             total_puts += 2 + usize::from(has_cmcd);
         }
     }
+    drop(cmcd_refs);
     if rum {
         total_puts += rum_window_rows.len();
     }
@@ -727,6 +730,20 @@ fn convert_shard<R: Runtime>(
                 let bytes = bytes?;
                 let size = bytes.len() as u64;
                 remaining_puts = remaining_puts.saturating_sub(1);
+                if !rum && cmcd_key.is_none() {
+                    // Release Arrow buffers before put_verified_retrying clones bytes for retry.
+                    drop(batch_refs);
+                    drop(batches);
+                    let md5 = store.put_verified_retrying(summary_key, bytes, Some(&retry))?;
+                    summary_outputs.push(Output {
+                        key: summary_key.clone(),
+                        rows: *rows,
+                        bytes: size,
+                        md5,
+                        metadata: None,
+                    });
+                    continue;
+                }
                 let md5 = store.put_verified_retrying(summary_key, bytes, Some(&retry))?;
                 summary_outputs.push(Output {
                     key: summary_key.clone(),
@@ -739,9 +756,13 @@ fn convert_shard<R: Runtime>(
             if let Some(cmcd_key) = cmcd_key {
                 may_put()?;
                 let bytes = cmcd_summary::write_cmcd_summary(&batch_refs, window_start)?;
+                drop(batch_refs);
+                drop(batches);
                 remaining_puts = remaining_puts.saturating_sub(1);
                 store.put_verified_retrying(cmcd_key, bytes, Some(&retry))?;
+                continue;
             }
+            drop(batch_refs);
             if rum {
                 if table == 0 {
                     vitals_batches = batches;
@@ -757,6 +778,10 @@ fn convert_shard<R: Runtime>(
             let errors_refs: Vec<&RecordBatch> = errors_batches.iter().collect();
             let bytes = super::rum_summary::write_summary(&vitals_refs, &errors_refs, window_start);
             summary_vcpu.set(summary_vcpu.get() + runtime.vcpu_ms().saturating_sub(vcpu));
+            drop(vitals_refs);
+            drop(errors_refs);
+            drop(vitals_batches);
+            drop(errors_batches);
             let bytes = bytes?;
             let size = bytes.len() as u64;
             remaining_puts = remaining_puts.saturating_sub(1);

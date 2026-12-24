@@ -407,18 +407,18 @@ impl Builder {
         }
     }
 
-    fn push(&mut self, value: Option<&Raw<'_>>) {
+    fn push_ref(&mut self, value: Option<RawRef<'_>>) {
         match (self, value) {
-            (Self::Utf8(b), Some(Raw::Str(s))) => b.append_value(s),
-            (Self::Utf8(b), Some(Raw::Num(n))) => b.append_value(n.to_string()),
-            (Self::Utf8(b), Some(Raw::Bool(v))) => {
-                b.append_value(if *v { "true" } else { "false" })
+            (Self::Utf8(b), Some(RawRef::Str(s))) => b.append_value(s),
+            (Self::Utf8(b), Some(RawRef::Num(n))) => b.append_value(n.to_string()),
+            (Self::Utf8(b), Some(RawRef::Bool(v))) => {
+                b.append_value(if v { "true" } else { "false" })
             }
             (Self::Utf8(b), _) => b.append_null(),
-            (Self::Int64(b), value) => b.append_option(value.and_then(integer)),
-            (Self::Float64(b), value) => b.append_option(value.and_then(float)),
-            (Self::Bool(b), value) => b.append_option(value.and_then(boolean)),
-            (Self::Timestamp(b), value) => b.append_option(value.and_then(timestamp_ms)),
+            (Self::Int64(b), value) => b.append_option(value.and_then(integer_ref)),
+            (Self::Float64(b), value) => b.append_option(value.and_then(float_ref)),
+            (Self::Bool(b), value) => b.append_option(value.and_then(boolean_ref)),
+            (Self::Timestamp(b), value) => b.append_option(value.and_then(timestamp_ms_ref)),
         }
     }
 
@@ -462,31 +462,43 @@ fn number_integer(n: &Number) -> Option<i64> {
 }
 
 fn integer(value: &Raw<'_>) -> Option<i64> {
+    integer_ref(value.as_ref())
+}
+
+fn integer_ref(value: RawRef<'_>) -> Option<i64> {
     match value {
-        Raw::Num(n) => number_integer(n),
-        Raw::Str(s) => s.trim().parse().ok(),
+        RawRef::Num(n) => number_integer(n),
+        RawRef::Str(s) => s.trim().parse().ok(),
         _ => None,
     }
 }
 
 fn float(value: &Raw<'_>) -> Option<f64> {
+    float_ref(value.as_ref())
+}
+
+fn float_ref(value: RawRef<'_>) -> Option<f64> {
     let parsed = match value {
-        Raw::Num(n) => n.as_f64(),
-        Raw::Str(s) => s.trim().parse().ok(),
+        RawRef::Num(n) => n.as_f64(),
+        RawRef::Str(s) => s.trim().parse().ok(),
         _ => None,
     };
     parsed.filter(|v| v.is_finite())
 }
 
 fn boolean(value: &Raw<'_>) -> Option<bool> {
+    boolean_ref(value.as_ref())
+}
+
+fn boolean_ref(value: RawRef<'_>) -> Option<bool> {
     match value {
-        Raw::Bool(b) => Some(*b),
-        Raw::Num(n) => match n.as_i64() {
+        RawRef::Bool(b) => Some(b),
+        RawRef::Num(n) => match n.as_i64() {
             Some(0) => Some(false),
             Some(1) => Some(true),
             _ => None,
         },
-        Raw::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+        RawRef::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
             "1" | "true" => Some(true),
             "0" | "false" => Some(false),
             _ => None,
@@ -497,11 +509,26 @@ fn boolean(value: &Raw<'_>) -> Option<bool> {
 
 /// Text timestamps are parsed; integers (`ts_ms`) are epoch milliseconds.
 fn timestamp_ms(value: &Raw<'_>) -> Option<i64> {
+    timestamp_ms_ref(value.as_ref())
+}
+
+fn timestamp_ms_ref(value: RawRef<'_>) -> Option<i64> {
     match value {
-        Raw::Str(s) => parse_ms(s),
-        Raw::Num(n) => number_integer(n),
+        RawRef::Str(s) => parse_ms(s),
+        RawRef::Num(n) => number_integer(n),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+enum RawRef<'a> {
+    Str(&'a str),
+    Num(&'a Number),
+    Bool(bool),
+    Null,
+    Other,
+    #[allow(dead_code)]
+    SourceFields(&'a str),
 }
 
 /// A log line's field value, decoded without building a `serde_json::Value`. Strings borrow
@@ -514,6 +541,211 @@ enum Raw<'a> {
     Null,
     Other,
     SourceFields(String),
+}
+
+impl Raw<'_> {
+    fn as_ref(&self) -> RawRef<'_> {
+        match self {
+            Self::Str(s) => RawRef::Str(s),
+            Self::Num(n) => RawRef::Num(n),
+            Self::Bool(b) => RawRef::Bool(*b),
+            Self::Null => RawRef::Null,
+            Self::Other => RawRef::Other,
+            Self::SourceFields(s) => RawRef::SourceFields(s),
+        }
+    }
+}
+
+/// Lifetime-free string stored in [`SlotBuf`], borrowing from the current line via byte range.
+#[derive(Clone)]
+enum SlotStr {
+    Range(usize, usize),
+    Static(&'static str),
+    Owned(String),
+}
+
+#[derive(Clone)]
+enum SlotVal {
+    Str(SlotStr),
+    Num(Number),
+    Bool(bool),
+    Null,
+    Other,
+    SourceFields(String),
+}
+
+impl SlotVal {
+    fn str_val<'a>(&'a self, text: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Str(SlotStr::Range(start, end)) => text.and_then(|t| t.get(*start..*end)),
+            Self::Str(SlotStr::Static(s)) => Some(s),
+            Self::Str(SlotStr::Owned(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_ref<'a>(&'a self, text: Option<&'a str>) -> RawRef<'a> {
+        match self {
+            Self::Str(SlotStr::Range(start, end)) => text
+                .and_then(|t| t.get(*start..*end))
+                .map_or(RawRef::Null, RawRef::Str),
+            Self::Str(SlotStr::Static(s)) => RawRef::Str(s),
+            Self::Str(SlotStr::Owned(s)) => RawRef::Str(s),
+            Self::Num(n) => RawRef::Num(n),
+            Self::Bool(b) => RawRef::Bool(*b),
+            Self::Null => RawRef::Null,
+            Self::Other => RawRef::Other,
+            Self::SourceFields(s) => RawRef::SourceFields(s),
+        }
+    }
+
+    fn from_raw(value: Raw<'_>, line_text: Option<&str>) -> Self {
+        match value {
+            Raw::Str(Cow::Borrowed(v)) => Self::Str(match line_text {
+                Some(text) => slot_str_from_slice(text, v),
+                None => SlotStr::Owned(v.to_owned()),
+            }),
+            Raw::Str(Cow::Owned(v)) => Self::Str(SlotStr::Owned(v)),
+            Raw::Num(n) => Self::Num(n),
+            Raw::Bool(b) => Self::Bool(b),
+            Raw::Null => Self::Null,
+            Raw::Other => Self::Other,
+            Raw::SourceFields(s) => Self::SourceFields(s),
+        }
+    }
+}
+
+fn slot_str_from_slice(text: &str, v: &str) -> SlotStr {
+    if v.is_empty() {
+        return SlotStr::Static("");
+    }
+    let base = text.as_ptr() as usize;
+    if let Some(start) = (v.as_ptr() as usize).checked_sub(base) {
+        if let Some(end) = start.checked_add(v.len()) {
+            if end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                return SlotStr::Range(start, end);
+            }
+        }
+    }
+    SlotStr::Owned(v.to_owned())
+}
+
+fn slot_str_from_cow(line_text: Option<&str>, orig: &str, norm: Cow<'_, str>) -> Option<SlotStr> {
+    if norm.as_ref() == orig {
+        return None;
+    }
+    Some(match norm {
+        Cow::Borrowed("") => SlotStr::Static(""),
+        Cow::Borrowed(b) => match line_text {
+            Some(text) => slot_str_from_slice(text, b),
+            None => SlotStr::Owned(b.to_owned()),
+        },
+        Cow::Owned(s) => SlotStr::Owned(s),
+    })
+}
+
+/// Reusable per-object slot buffer hoisted outside the per-line decode loop. Only slots written
+/// during a line are recorded in `touched` and cleared before the next line begins.
+struct SlotBuf {
+    stack: [Option<SlotVal>; 128],
+    heap: Vec<Option<SlotVal>>,
+    use_heap: bool,
+    len: usize,
+    touched: Vec<usize>,
+}
+
+impl SlotBuf {
+    fn new(len: usize) -> Self {
+        let use_heap = len > 128;
+        Self {
+            stack: std::array::from_fn(|_| None),
+            heap: if use_heap {
+                vec![None; len]
+            } else {
+                Vec::new()
+            },
+            use_heap,
+            len,
+            touched: Vec::with_capacity(len),
+        }
+    }
+
+    fn slots(&self) -> &[Option<SlotVal>] {
+        if self.use_heap {
+            &self.heap
+        } else {
+            &self.stack[..self.len]
+        }
+    }
+
+    fn slots_mut(&mut self) -> &mut [Option<SlotVal>] {
+        if self.use_heap {
+            &mut self.heap
+        } else {
+            &mut self.stack[..self.len]
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&SlotVal> {
+        self.slots()[index].as_ref()
+    }
+
+    fn set_val(&mut self, index: usize, value: SlotVal) {
+        let slot = if self.use_heap {
+            &mut self.heap[index]
+        } else {
+            &mut self.stack[index]
+        };
+        if slot.is_none() {
+            self.touched.push(index);
+        }
+        *slot = Some(value);
+    }
+
+    fn clear_slot(&mut self, index: usize) {
+        self.slots_mut()[index] = None;
+    }
+
+    fn clear(&mut self) {
+        if self.use_heap {
+            for idx in self.touched.drain(..) {
+                self.heap[idx] = None;
+            }
+        } else {
+            for idx in self.touched.drain(..) {
+                self.stack[idx] = None;
+            }
+        }
+    }
+}
+
+trait SlotTarget<'de> {
+    fn set(&mut self, index: usize, value: Raw<'de>);
+    fn clear_slot(&mut self, index: usize);
+}
+
+impl<'de> SlotTarget<'de> for [Option<Raw<'de>>] {
+    fn set(&mut self, index: usize, value: Raw<'de>) {
+        self[index] = Some(value);
+    }
+    fn clear_slot(&mut self, index: usize) {
+        self[index] = None;
+    }
+}
+
+struct SlotBufWriter<'a, 'de> {
+    buf: &'a mut SlotBuf,
+    line_text: Option<&'de str>,
+}
+
+impl<'de> SlotTarget<'de> for SlotBufWriter<'_, 'de> {
+    fn set(&mut self, index: usize, value: Raw<'de>) {
+        let val = SlotVal::from_raw(value, self.line_text);
+        self.buf.set_val(index, val);
+    }
+    fn clear_slot(&mut self, index: usize) {
+        self.buf.clear_slot(index);
+    }
 }
 
 impl<'de> de::Deserialize<'de> for Raw<'de> {
@@ -581,9 +813,10 @@ impl<'de> Visitor<'de> for RawVisitor {
 
 /// Decodes one JSON object or positional array line into per-column slots. Like `serde_json::Map`,
 /// a repeated key keeps its last value; unknown keys or extra array elements are validated and skipped.
-struct RowSeed<'s, 'de> {
+struct RowSeed<'s, 'de, T: SlotTarget<'de> + ?Sized> {
     schema: &'s RequestSchema,
-    slots: &'s mut [Option<Raw<'de>>],
+    slots: &'s mut T,
+    _marker: std::marker::PhantomData<fn(&'de ())>,
 }
 
 fn source_bits_for_prefix(encoded: &str, schema: &RequestSchema, count: usize) -> Option<String> {
@@ -611,7 +844,7 @@ fn source_bits_for_prefix(encoded: &str, schema: &RequestSchema, count: usize) -
     Some(hex::encode(bits))
 }
 
-impl<'de> DeserializeSeed<'de> for RowSeed<'_, 'de> {
+impl<'de, T: SlotTarget<'de> + ?Sized> DeserializeSeed<'de> for RowSeed<'_, 'de, T> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -619,7 +852,7 @@ impl<'de> DeserializeSeed<'de> for RowSeed<'_, 'de> {
     }
 }
 
-impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
+impl<'de, T: SlotTarget<'de> + ?Sized> Visitor<'de> for RowSeed<'_, 'de, T> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -634,7 +867,7 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
             match index {
                 Some(i) => {
                     next = i + 1;
-                    self.slots[i] = Some(map.next_value()?);
+                    self.slots.set(i, map.next_value()?);
                 }
                 None => {
                     map.next_value::<IgnoredAny>()?;
@@ -705,7 +938,7 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                                 .zip(&self.schema.wire[..source_len])
                             {
                                 if let Some(i) = col {
-                                    self.slots[i] = Some(val.clone());
+                                    self.slots.set(i, val.clone());
                                 }
                             }
                             let mut known = Vec::new();
@@ -720,15 +953,15 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                                     .any(|c| c.name == name && !c.slot_only)
                                 {
                                     let i = self.schema.index[name];
-                                    self.slots[i] = Some(val.clone());
+                                    self.slots.set(i, val.clone());
                                     known.push(marked_name);
                                 }
                             }
                             let i = self.schema.index["_fla_source_fields_v1"];
-                            self.slots[i] = Some(Raw::Str(Cow::Owned(format!(
-                                "{encoded}:{}",
-                                known.join(",")
-                            ))));
+                            self.slots.set(
+                                i,
+                                Raw::Str(Cow::Owned(format!("{encoded}:{}", known.join(",")))),
+                            );
                             return Ok(());
                         }
                     }
@@ -759,7 +992,7 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                     .zip(&self.schema.wire[..gap_start])
                 {
                     if let Some(i) = col {
-                        self.slots[i] = Some(val.clone());
+                        self.slots.set(i, val.clone());
                     }
                 }
                 for (val, &col) in raw_vals[gap_start..]
@@ -767,13 +1000,13 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                     .zip(&self.schema.wire[gap_start + gap_len..])
                 {
                     if let Some(i) = col {
-                        self.slots[i] = Some(val.clone());
+                        self.slots.set(i, val.clone());
                     }
                 }
             } else {
                 for (val, &col) in raw_vals.into_iter().zip(&self.schema.wire) {
                     if let Some(i) = col {
-                        self.slots[i] = Some(val);
+                        self.slots.set(i, val);
                     }
                 }
             }
@@ -797,12 +1030,14 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                                         for col in
                                             self.schema.wire[source_len..position].iter().flatten()
                                         {
-                                            self.slots[*col] = None;
+                                            self.slots.clear_slot(*col);
                                         }
                                         let marker_index =
                                             self.schema.index["_fla_source_fields_v1"];
-                                        self.slots[marker_index] =
-                                            Some(Raw::Str(Cow::Owned(format!("{encoded}:"))));
+                                        self.slots.set(
+                                            marker_index,
+                                            Raw::Str(Cow::Owned(format!("{encoded}:"))),
+                                        );
                                     }
                                 }
                             }
@@ -810,7 +1045,7 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                         while seq.next_element::<IgnoredAny>()?.is_some() {}
                         return Ok(());
                     }
-                    self.slots[i] = Some(value);
+                    self.slots.set(i, value);
                 }
                 None => {
                     if seq.next_element::<IgnoredAny>()?.is_none() {
@@ -838,10 +1073,11 @@ impl<'de> Visitor<'de> for RowSeed<'_, 'de> {
                             source_bits_for_prefix(encoded, self.schema, source_len)
                         {
                             for col in self.schema.wire[source_len..].iter().flatten() {
-                                self.slots[*col] = None;
+                                self.slots.clear_slot(*col);
                             }
                             let i = self.schema.index["_fla_source_fields_v1"];
-                            self.slots[i] = Some(Raw::Str(Cow::Owned(format!("{encoded}:"))));
+                            self.slots
+                                .set(i, Raw::Str(Cow::Owned(format!("{encoded}:"))));
                         }
                     }
                 }
@@ -883,6 +1119,7 @@ impl Visitor<'_> for KeySeed<'_> {
 
 /// A line validated as UTF-8 once skips serde_json's per-string check. Any other line keeps the
 /// byte reader, which also accepts invalid UTF-8 inside skipped values.
+#[cfg(test)]
 fn decode_row<'de>(
     schema: &RequestSchema,
     line: &'de [u8],
@@ -894,14 +1131,57 @@ fn decode_row<'de>(
     }
 }
 
-fn decode_from<'de, R: serde_json::de::Read<'de>>(
+fn decode_row_into<'de>(
+    schema: &RequestSchema,
+    line: &'de [u8],
+    buf: &mut SlotBuf,
+) -> Result<Option<&'de str>, ()> {
+    match std::str::from_utf8(line) {
+        Ok(text) => {
+            let mut writer = SlotBufWriter {
+                buf,
+                line_text: Some(text),
+            };
+            if decode_from(
+                serde_json::Deserializer::from_str(text),
+                schema,
+                &mut writer,
+            ) {
+                Ok(Some(text))
+            } else {
+                Err(())
+            }
+        }
+        Err(_) => {
+            let mut writer = SlotBufWriter {
+                buf,
+                line_text: None,
+            };
+            if decode_from(
+                serde_json::Deserializer::from_slice(line),
+                schema,
+                &mut writer,
+            ) {
+                Ok(None)
+            } else {
+                Err(())
+            }
+        }
+    }
+}
+
+fn decode_from<'de, R: serde_json::de::Read<'de>, T: SlotTarget<'de> + ?Sized>(
     mut deserializer: serde_json::Deserializer<R>,
     schema: &RequestSchema,
-    slots: &mut [Option<Raw<'de>>],
+    slots: &mut T,
 ) -> bool {
-    RowSeed { schema, slots }
-        .deserialize(&mut deserializer)
-        .is_ok()
+    RowSeed {
+        schema,
+        slots,
+        _marker: std::marker::PhantomData,
+    }
+    .deserialize(&mut deserializer)
+    .is_ok()
         && deserializer.end().is_ok()
 }
 
@@ -1346,10 +1626,10 @@ pub fn normalize_content_type(raw: &str) -> &'static str {
 }
 
 /// Extracts canonical `Cache-Control` directive tokens in fixed order; idempotent.
-pub fn normalize_cc_flags(raw: &str) -> String {
+pub fn normalize_cc_flags(raw: &str) -> Cow<'_, str> {
     let s = raw.trim();
     if s.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let mut flags = [false; 7];
     for tok in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
@@ -1384,7 +1664,53 @@ pub fn normalize_cc_flags(raw: &str) -> String {
         "immutable",
         "swr",
     ];
-    let mut out = String::new();
+    let mut exact_len = 0usize;
+    let mut count = 0usize;
+    let mut single = "";
+    for (present, name) in flags.into_iter().zip(NAMES) {
+        if present {
+            if count > 0 {
+                exact_len += 1;
+            }
+            exact_len += name.len();
+            count += 1;
+            single = name;
+        }
+    }
+    if count == 0 {
+        return Cow::Borrowed("");
+    }
+    if count == 1 {
+        return Cow::Borrowed(single);
+    }
+    if s.len() == exact_len {
+        let mut rest = s.as_bytes();
+        let mut first = true;
+        let mut matches = true;
+        for (present, name) in flags.into_iter().zip(NAMES) {
+            if !present {
+                continue;
+            }
+            if !first {
+                if rest.first() != Some(&b',') {
+                    matches = false;
+                    break;
+                }
+                rest = &rest[1..];
+            }
+            first = false;
+            if let Some(after) = rest.strip_prefix(name.as_bytes()) {
+                rest = after;
+            } else {
+                matches = false;
+                break;
+            }
+        }
+        if matches && rest.is_empty() {
+            return Cow::Borrowed(s);
+        }
+    }
+    let mut out = String::with_capacity(exact_len);
     for (present, name) in flags.into_iter().zip(NAMES) {
         if present {
             if !out.is_empty() {
@@ -1393,14 +1719,37 @@ pub fn normalize_cc_flags(raw: &str) -> String {
             out.push_str(name);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Lowercases, trims around commas, and caps a `Vary` header at 64 characters; idempotent.
-pub fn normalize_resp_vary(raw: &str) -> String {
+pub fn normalize_resp_vary(raw: &str) -> Cow<'_, str> {
     let s = raw.trim();
     if s.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
+    }
+    if s.is_ascii() {
+        if s.len() <= 64
+            && !s.bytes().any(|b| b.is_ascii_uppercase())
+            && s.split(',').all(|part| part.trim().len() == part.len())
+        {
+            return Cow::Borrowed(s);
+        }
+        let mut out = String::with_capacity(s.len().min(64));
+        for (i, part) in s.split(',').enumerate() {
+            if out.len() >= 64 {
+                break;
+            }
+            if i > 0 {
+                out.push(',');
+            }
+            let trimmed = part.trim();
+            let take = trimmed.len().min(64 - out.len());
+            for &b in &trimmed.as_bytes()[..take] {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        return Cow::Owned(out);
     }
     let mut out = String::with_capacity(s.len().min(64));
     for (i, part) in s.split(',').enumerate() {
@@ -1409,7 +1758,7 @@ pub fn normalize_resp_vary(raw: &str) -> String {
         }
         out.push_str(part.trim());
     }
-    out.to_lowercase().chars().take(64).collect()
+    Cow::Owned(out.to_lowercase().chars().take(64).collect())
 }
 
 /// Like [`convert_object_capped`] for the lines starting in `segment`; `max_decompressed` caps
@@ -1465,6 +1814,7 @@ pub(super) fn convert_windowed(
     let mut bad_lines = 0u64;
     let mut lines_read = 0u64;
     let mut bad_sample = None;
+    let mut slot_buf = SlotBuf::new(schema.kinds.len());
     let decompressed = read_segment(gzip, segment, max_decompressed, stop, |line| {
         lines_read += 1;
         let Some(trimmed) = line.good() else {
@@ -1472,88 +1822,100 @@ pub(super) fn convert_windowed(
             bad_sample.get_or_insert_with(|| sample_of(line.bytes()));
             return Ok(());
         };
-        let mut stack_slots: [Option<Raw<'_>>; 128] = std::array::from_fn(|_| None);
-        let mut heap_slots: Vec<Option<Raw<'_>>> = Vec::new();
-        let slots: &mut [Option<Raw<'_>>] = if schema.kinds.len() <= stack_slots.len() {
-            &mut stack_slots[..schema.kinds.len()]
-        } else {
-            heap_slots.resize_with(schema.kinds.len(), || None);
-            &mut heap_slots
-        };
-        if !decode_row(schema, trimmed, slots) {
-            bad_lines += 1;
-            bad_sample.get_or_insert_with(|| sample_of(trimmed));
-            return Ok(());
-        }
-        if trimmed.first() == Some(&b'[') {
-            if let (Some(ts_idx), Some(ms_idx)) = (timestamp_index, ts_ms_index) {
-                if matches!(slots[ts_idx], None | Some(Raw::Null))
-                    && !matches!(slots[ms_idx], None | Some(Raw::Null))
-                {
-                    slots[ts_idx] = slots[ms_idx].clone();
-                }
-            }
-        }
-        let slot_ms =
-            |index: Option<usize>| index.and_then(|i| slots[i].as_ref().and_then(timestamp_ms));
-        let routed = route(
-            slot_ms(ts_ms_index).or_else(|| slot_ms(timestamp_index)),
-            object_time_s,
-        );
-        let window_start = window_of(routed, window_s);
-        if !assigned.contains(&window_start) {
-            return Ok(());
-        }
-        if !windows.contains_key(&window_start) && windows.len() >= super::MAX_WINDOWS_PER_OBJECT {
-            return Err(ConvertError::TooManyWindows);
-        }
-        for &(field_id, idx) in &enum_cols {
-            let decoded_opt = match &slots[idx] {
-                Some(Raw::Str(s)) => lookup_enum_decode(field_id, s),
-                _ => None,
+        let res = (|| -> Result<(), ConvertError> {
+            let Ok(line_text) = decode_row_into(schema, trimmed, &mut slot_buf) else {
+                bad_lines += 1;
+                bad_sample.get_or_insert_with(|| sample_of(trimmed));
+                return Ok(());
             };
-            if let Some(decoded) = decoded_opt {
-                slots[idx] = Some(Raw::Str(Cow::Borrowed(decoded)));
-            }
-        }
-        if let Some(idx) = content_type_index {
-            if let Some(Raw::Str(s)) = &slots[idx] {
-                let norm = normalize_content_type(s);
-                if norm != s.as_ref() {
-                    slots[idx] = Some(Raw::Str(Cow::Borrowed(norm)));
+            if trimmed.first() == Some(&b'[') {
+                if let (Some(ts_idx), Some(ms_idx)) = (timestamp_index, ts_ms_index) {
+                    if matches!(slot_buf.get(ts_idx), None | Some(SlotVal::Null))
+                        && !matches!(slot_buf.get(ms_idx), None | Some(SlotVal::Null))
+                    {
+                        if let Some(val) = slot_buf.get(ms_idx).cloned() {
+                            slot_buf.set_val(ts_idx, val);
+                        }
+                    }
                 }
             }
-        }
-        if let Some(idx) = cc_flags_index {
-            if let Some(Raw::Str(s)) = &slots[idx] {
-                let norm = normalize_cc_flags(s);
-                if norm != s.as_ref() {
-                    slots[idx] = Some(Raw::Str(Cow::Owned(norm)));
+            let slot_ms = |index: Option<usize>| {
+                index.and_then(|i| {
+                    slot_buf
+                        .get(i)
+                        .and_then(|v| timestamp_ms_ref(v.as_ref(line_text)))
+                })
+            };
+            let routed = route(
+                slot_ms(ts_ms_index).or_else(|| slot_ms(timestamp_index)),
+                object_time_s,
+            );
+            let window_start = window_of(routed, window_s);
+            if !assigned.contains(&window_start) {
+                return Ok(());
+            }
+            if !windows.contains_key(&window_start)
+                && windows.len() >= super::MAX_WINDOWS_PER_OBJECT
+            {
+                return Err(ConvertError::TooManyWindows);
+            }
+            for &(field_id, idx) in &enum_cols {
+                let decoded_opt = slot_buf
+                    .get(idx)
+                    .and_then(|v| v.str_val(line_text))
+                    .and_then(|s| lookup_enum_decode(field_id, s));
+                if let Some(decoded) = decoded_opt {
+                    slot_buf.set_val(idx, SlotVal::Str(SlotStr::Static(decoded)));
                 }
             }
-        }
-        if let Some(idx) = resp_vary_index {
-            if let Some(Raw::Str(s)) = &slots[idx] {
-                let norm = normalize_resp_vary(s);
-                if norm != s.as_ref() {
-                    slots[idx] = Some(Raw::Str(Cow::Owned(norm)));
+            if let Some(idx) = content_type_index {
+                let norm_opt = slot_buf
+                    .get(idx)
+                    .and_then(|v| v.str_val(line_text))
+                    .and_then(|s| {
+                        let norm = normalize_content_type(s);
+                        (norm != s).then_some(norm)
+                    });
+                if let Some(norm) = norm_opt {
+                    slot_buf.set_val(idx, SlotVal::Str(SlotStr::Static(norm)));
                 }
             }
-        }
-        push_row(
-            windows
-                .entry(window_start)
-                .or_insert_with(|| WindowBuilders {
-                    columns: schema
-                        .kinds
-                        .iter()
-                        .map(|&kind| Builder::new(kind))
-                        .collect(),
-                    rows: 0,
-                }),
-            slots,
-        );
-        Ok(())
+            if let Some(idx) = cc_flags_index {
+                let norm_opt = slot_buf
+                    .get(idx)
+                    .and_then(|v| v.str_val(line_text))
+                    .and_then(|s| slot_str_from_cow(line_text, s, normalize_cc_flags(s)));
+                if let Some(norm) = norm_opt {
+                    slot_buf.set_val(idx, SlotVal::Str(norm));
+                }
+            }
+            if let Some(idx) = resp_vary_index {
+                let norm_opt = slot_buf
+                    .get(idx)
+                    .and_then(|v| v.str_val(line_text))
+                    .and_then(|s| slot_str_from_cow(line_text, s, normalize_resp_vary(s)));
+                if let Some(norm) = norm_opt {
+                    slot_buf.set_val(idx, SlotVal::Str(norm));
+                }
+            }
+            push_row_slots(
+                windows
+                    .entry(window_start)
+                    .or_insert_with(|| WindowBuilders {
+                        columns: schema
+                            .kinds
+                            .iter()
+                            .map(|&kind| Builder::new(kind))
+                            .collect(),
+                        rows: 0,
+                    }),
+                slot_buf.slots(),
+                line_text,
+            );
+            Ok(())
+        })();
+        slot_buf.clear();
+        res
     })?;
     let mut rows = 0;
     let mut batches = BTreeMap::new();
@@ -1576,9 +1938,9 @@ pub(super) fn convert_windowed(
     })
 }
 
-fn push_row(window: &mut WindowBuilders, slots: &[Option<Raw<'_>>]) {
+fn push_row_slots(window: &mut WindowBuilders, slots: &[Option<SlotVal>], line_text: Option<&str>) {
     for (builder, value) in window.columns.iter_mut().zip(slots) {
-        builder.push(value.as_ref());
+        builder.push_ref(value.as_ref().map(|v| v.as_ref(line_text)));
     }
     window.rows += 1;
 }
@@ -2641,7 +3003,7 @@ mod tests {
             let slow_ok = decode_from(
                 serde_json::Deserializer::from_slice(&line),
                 &prior,
-                &mut slow,
+                slow.as_mut_slice(),
             );
             let text = String::from_utf8_lossy(&line);
             assert_eq!((fast_ok, slow_ok), (ok, ok), "{text}");
@@ -3071,7 +3433,36 @@ mod tests {
         assert_eq!(got_vary.chars().count(), 64);
         assert!(got_vary.starts_with("accept-encoding,user-agent,x-custom-header"));
         assert_eq!(super::normalize_resp_vary(&got_vary), got_vary);
-        assert_eq!(super::normalize_resp_vary("   "), "");
+        assert!(matches!(
+            super::normalize_resp_vary(&got_vary),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            super::normalize_resp_vary("   "),
+            std::borrow::Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            super::normalize_resp_vary("accept-encoding,origin"),
+            std::borrow::Cow::Borrowed("accept-encoding,origin")
+        ));
+        assert_eq!(super::normalize_resp_vary("a, "), "a,");
+        assert_eq!(super::normalize_resp_vary("X-Σ, Origin"), "x-σ,origin");
+        assert!(matches!(
+            super::normalize_cc_flags("private,swr"),
+            std::borrow::Cow::Borrowed("private,swr")
+        ));
+        assert!(matches!(
+            super::normalize_cc_flags("public, max-age=60"),
+            std::borrow::Cow::Borrowed("public")
+        ));
+        assert!(matches!(
+            super::normalize_cc_flags("max-age=60"),
+            std::borrow::Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            super::normalize_cc_flags("Public, No-Store"),
+            std::borrow::Cow::Owned(_)
+        ));
 
         let schema = super::RequestSchema::base();
         let line = format!(
@@ -3103,5 +3494,84 @@ mod tests {
         assert_eq!(col_str("content_type"), "html");
         assert_eq!(col_str("cc_flags"), "public,swr");
         assert_eq!(col_str("resp_vary"), "accept-encoding,origin");
+    }
+
+    #[test]
+    fn hoisted_slot_buf_never_leaks_across_lines_for_stack_or_heap_schemas() {
+        let custom: Vec<super::CustomColumn> = (0..35)
+            .map(|i| super::CustomColumn {
+                name: format!("c_{i:02}"),
+                kind: super::Kind::Utf8,
+                slot_only: false,
+                legacy_slot: None,
+            })
+            .collect();
+        let wide_schema = super::RequestSchema::new(custom);
+        assert!(wide_schema.kinds.len() > 128);
+        for (schema, extra_kv) in [
+            (super::RequestSchema::base(), ""),
+            (&wide_schema, ",\"c_00\":\"leak0\",\"c_34\":\"leak34\""),
+        ] {
+            let lines = format!(
+                "{{\"ts_ms\":{t0}000,\"host\":\"a.example\",\"status\":200,\"cc_flags\":\"public,swr\",\"resp_vary\":\"accept-encoding\"{extra_kv}}}\n\
+                 {{\"ts_ms\":{t0}000,\"host\":\"bad.example\",\"status\":500{extra_kv}\n\
+                 {{\"ts_ms\":{t_skip}000,\"host\":\"skip.example\",\"status\":404{extra_kv}}}\n\
+                 {{\"ts_ms\":{t0}000}}\n",
+                t0 = BASE,
+                t_skip = BASE + 120,
+            );
+            let data = zstd::stream::encode_all(lines.as_bytes(), 1).unwrap();
+            let rows = super::convert_windowed(
+                &data,
+                60,
+                BASE,
+                super::Segment::WHOLE,
+                1024 * 1024,
+                schema,
+                &|| false,
+                BASE..BASE + 60,
+            )
+            .unwrap();
+            assert_eq!(rows.bad_lines, 1);
+            assert_eq!(rows.rows, 2);
+            let batch = rows.windows.values().next().unwrap();
+            let host = batch
+                .column(schema.index["host"])
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            assert_eq!(host.value(0), "a.example");
+            assert!(host.is_null(1));
+            let status = batch
+                .column(schema.index["status"])
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            assert_eq!(status.value(0), 200);
+            assert!(status.is_null(1));
+            let cc = batch
+                .column(schema.index["cc_flags"])
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            assert_eq!(cc.value(0), "public,swr");
+            assert!(cc.is_null(1));
+            let vary = batch
+                .column(schema.index["resp_vary"])
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap();
+            assert_eq!(vary.value(0), "accept-encoding");
+            assert!(vary.is_null(1));
+            if let Some(&c34) = schema.index.get("c_34") {
+                let col = batch
+                    .column(c34)
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .unwrap();
+                assert_eq!(col.value(0), "leak34");
+                assert!(col.is_null(1));
+            }
+        }
     }
 }

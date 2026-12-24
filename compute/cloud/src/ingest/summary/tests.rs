@@ -1040,4 +1040,65 @@ mod accessor_tests {
         assert!(row0_has_join, "row 0 (overview) must carry {SHIELD_JOIN}");
         assert_eq!(join_rows, 1, "only row 0 should carry {SHIELD_JOIN}");
     }
+
+    #[test]
+    fn summary_empty_pivots_absent_referer_and_borrowed_custom_fields() {
+        use super::super::schema::REF_STEM;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let start = 1_700_000_040i64;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![start * 1000, start * 1000 + 1])
+                        .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "ip",
+                Arc::new(StringArray::from(vec!["198.51.100.1", "198.51.100.2"])),
+            ),
+            (
+                "ua",
+                Arc::new(StringArray::from(vec![
+                    "Mozilla/5.0 (Macintosh)",
+                    "ChatGPT-User/1.0",
+                ])),
+            ),
+            (
+                "my_custom",
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut ref_stem_values = Vec::new();
+        let mut custom_values = Vec::new();
+        let mut slice_rows = 0usize;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field_name = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "slice_totals" | "slice_fields" => slice_rows += 1,
+                    "all_fields" if !field_name.is_null(r) => match field_name.value(r) {
+                        REF_STEM => ref_stem_values.push(value.value(r).to_owned()),
+                        "my_custom" => custom_values.push(value.value(r).to_owned()),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(slice_rows, 0);
+        assert_eq!(ref_stem_values, vec!["chatgpt"]);
+        assert_eq!(custom_values, vec!["alpha", "beta"]);
+    }
 }
