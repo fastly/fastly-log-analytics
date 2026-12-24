@@ -2,8 +2,15 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend } from "./duckdb";
-import { planParquetProjection, readParquetFooter, readsWholeFirst, wholeReadLimits } from "./parquet-projection";
 import {
+  parquetFooterIdentity,
+  planParquetProjection,
+  readParquetFooter,
+  readsWholeFirst,
+  wholeReadLimits,
+} from "./parquet-projection";
+import {
+  derivedWholeIdentity,
   effectiveProjectedColumnCount,
   prefersWholeForWideProjection,
   projectedReader,
@@ -276,12 +283,15 @@ describe("projectedReader residual compact deduplication", () => {
     expect(r2.stats.wholeCalls).toBe(0);
     expect(r2.stats.dataRangeCalls.length).toBeGreaterThan(0);
 
-    // Route 3 (~25%, cumulative ~75% >= 60%): promotes to a single shared fetchFile.
+    // Route 3 (~25%, cumulative ~75% >= 60%): promotes via tail-stitch [0, tail.start) and persists derived whole.
     const r3 = await visitRoute(["timestamp", "status", "col_b"]);
-    expect(r3.stats.wholeCalls).toBe(1);
-    expect(r3.stats.dataRangeCalls.length).toBe(0);
+    expect(r3.stats.wholeCalls).toBe(0);
+    expect(r3.stats.dataRangeCalls).toHaveLength(1);
+    expect(r3.stats.dataRangeCalls[0].start).toBe(0);
+    expect(r3.stats.dataRangeCalls[0].end).toBeGreaterThan(0);
+    expect(r3.stats.dataRangeCalls[0].end).toBeLessThan(bytes.byteLength);
 
-    // Routes 4 and 5: reuse the cached whole file with zero network reads.
+    // Routes 4 and 5: reuse the cached derived whole file with zero network reads.
     const r4 = await visitRoute(["timestamp", "status", "col_c"]);
     const r5 = await visitRoute(["timestamp", "shared_wide", "col_b"]);
     expect(r4.stats.wholeCalls).toBe(0);
@@ -291,10 +301,10 @@ describe("projectedReader residual compact deduplication", () => {
     expect(r5.stats.dataRangeCalls.length).toBe(0);
     expect(r5.projected.downloaded).toBe(0);
 
-    expect(totalWholeCalls).toBe(1);
-    expect(totalWholeBytes).toBe(bytes.byteLength);
-    expect(totalNetworkRangeCalls).toBe(r1.stats.dataRangeCalls.length + r2.stats.dataRangeCalls.length);
-    expect(totalNetworkRangeBytes + totalWholeBytes).toBeLessThan(bytes.byteLength * 2);
+    expect(totalWholeCalls).toBe(0);
+    expect(totalWholeBytes).toBe(0);
+    expect(totalNetworkRangeCalls).toBe(r1.stats.dataRangeCalls.length + r2.stats.dataRangeCalls.length + 1);
+    expect(totalNetworkRangeBytes).toBeLessThan(bytes.byteLength * 2);
 
     expect(await query({ "r5.parquet": r5.projected.bytes }, "SELECT count(*)::INT AS n FROM 'r5.parquet'"))
       .toEqual([{ n: totalRows }]);
@@ -397,5 +407,116 @@ describe("projectedReader residual compact deduplication", () => {
     const beforeOldest = stats.dataRangeBytes;
     await (await projectedReader(source, ["timestamp", "shared_wide"], undefined, window)(entries[0])).read();
     expect(stats.dataRangeBytes).toBeGreaterThan(beforeOldest);
+  });
+
+  it("stitches [0, tail.start) on shouldFallbackToWhole, persists byte-identical derived whole, and reuses it across reloads", async () => {
+    const { bytes, startMs, endMs, totalRows } = makeLargeCompact({ rowGroups: 8, rowGroupSize: 250, noiseWidth: 600 });
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=stitch.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-stitch"',
+    };
+    const allCols = ["timestamp", "status", "shared_wide", "col_b", "col_c"];
+    const footer = await readParquetFooter(bytes.byteLength, async (s, e) => bytes.slice(s, e));
+    const expectedTailStart = footer.tail!.start;
+    expect(expectedTailStart).toBeGreaterThan(0);
+    expect(expectedTailStart).toBeLessThan(bytes.byteLength);
+
+    const sharedDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const sharedWhole = new Map<string, ArrayBuffer>();
+    const first = createMockCacheSource({ current: bytes }, "sess:svc-stitch", { sharedDerived, sharedWhole });
+    const res1 = await (await projectedReader(first.source, allCols, undefined, undefined)(entry)).read();
+    expect(first.stats.wholeCalls).toBe(0);
+    expect(first.stats.dataRangeCalls).toEqual([{ start: 0, end: expectedTailStart }]);
+    expect(res1.downloaded).toBe(bytes.byteLength);
+    expect(res1.cached).toBe(false);
+
+    const derivedId = derivedWholeIdentity("sess:svc-stitch", entry, "request");
+    const persisted = sharedDerived.get(JSON.stringify([entry.key, derivedId]));
+    expect(persisted?.meta).toBe("whole");
+    expect(new Uint8Array(persisted!.bytes)).toEqual(new Uint8Array(bytes));
+    expect(await query({ "s1.parquet": res1.bytes }, "SELECT count(*)::INT AS n FROM 's1.parquet'"))
+      .toEqual([{ n: totalRows }]);
+
+    // Reload: fresh in-memory cache reuses derived whole with zero range or whole fetches.
+    resetProjectedReadCache();
+    const second = createMockCacheSource({ current: bytes }, "sess:svc-stitch", { sharedDerived, sharedWhole });
+    const res2 = await (await projectedReader(second.source, ["timestamp", "status"], undefined, undefined)(entry)).read();
+    expect(second.stats.wholeCalls).toBe(0);
+    expect(second.stats.rangeCalls).toEqual([]);
+    expect(res2.cached).toBe(true);
+    expect(res2.downloaded).toBe(0);
+    expect(await query({ "s2.parquet": res2.bytes }, "SELECT count(*)::INT AS n FROM 's2.parquet'"))
+      .toEqual([{ n: totalRows }]);
+  });
+
+  it("falls back to fetchFile when tail.start <= 0 or head range fails or mismatches, and stops on abort", async () => {
+    const { bytes, startMs, endMs, totalRows } = makeLargeCompact({ rowGroups: 8, rowGroupSize: 250, noiseWidth: 600 });
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    const allCols = ["timestamp", "status", "shared_wide", "col_b", "col_c"];
+
+    // 1. Cached tail with start === 0 must not stitch; falls back to fetchFile.
+    const zeroTailEntry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=zero-tail.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-zero-tail"',
+    };
+    const zeroDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>([
+      [JSON.stringify([zeroTailEntry.key, parquetFooterIdentity("sess:svc-fb", zeroTailEntry)]), { bytes: bytes.slice(0), meta: "0" }],
+    ]);
+    const zeroCase = createMockCacheSource({ current: bytes }, "sess:svc-fb", { sharedDerived: zeroDerived });
+    const zeroRes = await (await projectedReader(zeroCase.source, allCols)(zeroTailEntry)).read();
+    expect(zeroCase.stats.wholeCalls).toBe(1);
+    expect(zeroCase.stats.dataRangeCalls).toEqual([]);
+    expect(zeroDerived.has(JSON.stringify([zeroTailEntry.key, derivedWholeIdentity("sess:svc-fb", zeroTailEntry, "request")]))).toBe(false);
+    expect(await query({ "z.parquet": zeroRes.bytes }, "SELECT count(*)::INT AS n FROM 'z.parquet'")).toEqual([{ n: totalRows }]);
+
+    // 2. Non-206 / error on head range falls back to fetchFile.
+    const errEntry = { ...zeroTailEntry, key: "processed/request/year=2026/month=12/day=24/compact=head-err.parquet", etag: '"etag-head-err"' };
+    const errCase = createMockCacheSource({ current: bytes }, "sess:svc-fb", {
+      async onFetchRange(start, end) {
+        if (start === 0) throw new Error("Range read failed (200): the exact 206 Content-Range is required");
+        return bytes.slice(start, end);
+      },
+    });
+    const errRes = await (await projectedReader(errCase.source, allCols)(errEntry)).read();
+    expect(errCase.stats.wholeCalls).toBe(1);
+    expect(await query({ "e.parquet": errRes.bytes }, "SELECT count(*)::INT AS n FROM 'e.parquet'")).toEqual([{ n: totalRows }]);
+
+    // 3. Byte-length mismatch on head range falls back to fetchFile.
+    const shortEntry = { ...zeroTailEntry, key: "processed/request/year=2026/month=12/day=24/compact=head-short.parquet", etag: '"etag-head-short"' };
+    const shortCase = createMockCacheSource({ current: bytes }, "sess:svc-fb", {
+      async onFetchRange(start, end) {
+        if (start === 0) return bytes.slice(0, Math.max(0, end - 17));
+        return bytes.slice(start, end);
+      },
+    });
+    const shortRes = await (await projectedReader(shortCase.source, allCols)(shortEntry)).read();
+    expect(shortCase.stats.wholeCalls).toBe(1);
+    expect(await query({ "s.parquet": shortRes.bytes }, "SELECT count(*)::INT AS n FROM 's.parquet'")).toEqual([{ n: totalRows }]);
+
+    // 4. Signal abort during head range rethrows without calling fetchFile or persisting derived whole.
+    const abortEntry = { ...zeroTailEntry, key: "processed/request/year=2026/month=12/day=24/compact=head-abort.parquet", etag: '"etag-head-abort"' };
+    const controller = new AbortController();
+    const abortCase = createMockCacheSource({ current: bytes }, "sess:svc-fb", {
+      async onFetchRange(start, end) {
+        if (start === 0) {
+          controller.abort(new Error("head-aborted"));
+          throw controller.signal.reason;
+        }
+        return bytes.slice(start, end);
+      },
+    });
+    await expect((await projectedReader(abortCase.source, allCols, controller.signal)(abortEntry)).read())
+      .rejects.toThrow("head-aborted");
+    expect(abortCase.stats.wholeCalls).toBe(0);
+    expect(abortCase.derived.has(JSON.stringify([abortEntry.key, derivedWholeIdentity("sess:svc-fb", abortEntry, "request")]))).toBe(false);
   });
 });

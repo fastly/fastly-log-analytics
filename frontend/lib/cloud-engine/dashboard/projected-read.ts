@@ -367,6 +367,79 @@ export function wholeFileIdentity(
   return JSON.stringify([scope, dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? ""]);
 }
 
+/** Canonical derived whole-file cache identity shared between projectedReader and range-loader. */
+export function derivedWholeIdentity(
+  cacheScope: string | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+  dataset = "request",
+): string {
+  const scope = (cacheScope ?? "").replace(/:$/, "");
+  return JSON.stringify([
+    "parquet-whole-v1",
+    scope,
+    dataset,
+    file.key,
+    file.etag ?? "",
+    file.size,
+    file.schema_version ?? "",
+    ...(file.etag ? ["strong-etag-v1"] : []),
+  ]);
+}
+
+/**
+ * Fetches only `[0, tail.start)` and stitches it with a verified Parquet footer tail,
+ * falling back to `fetchWhole` when the tail is invalid or the range fetch fails or mismatches.
+ */
+export async function readWholeWithTailStitch(params: {
+  file: Pick<ManifestFile, "key" | "size" | "etag">;
+  tail: ParquetFooter["tail"] | null | undefined;
+  fetchHead: (start: number, end: number) => Promise<{ bytes: ArrayBuffer; networkBytes: number }>;
+  fetchWhole: () => Promise<{ bytes: ArrayBuffer; cached: boolean }>;
+  signal?: AbortSignal;
+  onStitched?: (bytes: ArrayBuffer) => void;
+}): Promise<{ bytes: ArrayBuffer; cached: boolean; downloadedBytes: number }> {
+  const { file, tail, fetchHead, fetchWhole, signal, onStitched } = params;
+  if (
+    tail
+    && Number.isSafeInteger(tail.start)
+    && tail.start > 0
+    && tail.start < file.size
+    && tail.bytes.byteLength === file.size - tail.start
+  ) {
+    let head: { bytes: ArrayBuffer; networkBytes: number } | null = null;
+    try {
+      signal?.throwIfAborted();
+      head = await fetchHead(0, tail.start);
+      signal?.throwIfAborted();
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      head = null;
+    }
+    if (head && head.bytes.byteLength === tail.start) {
+      const combined = new Uint8Array(file.size);
+      combined.set(new Uint8Array(head.bytes), 0);
+      combined.set(new Uint8Array(tail.bytes), tail.start);
+      onStitched?.(combined.buffer);
+      return {
+        bytes: combined.buffer,
+        cached: head.networkBytes === 0,
+        downloadedBytes: head.networkBytes,
+      };
+    }
+  }
+  signal?.throwIfAborted();
+  const whole = await fetchWhole();
+  signal?.throwIfAborted();
+  if (whole.bytes.byteLength !== file.size) {
+    throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
+  }
+  return {
+    bytes: whole.bytes,
+    cached: whole.cached,
+    downloadedBytes: whole.cached ? 0 : whole.bytes.byteLength,
+  };
+}
+
 /**
  * The raw columns a selective dashboard query reads for these cards and
  * filters, or null when one names a column it can't type, so the caller reads
@@ -578,10 +651,43 @@ export function projectedReader(
       projectionKey(rowGroups.length < footer.metadata.row_groups.length ? rowGroups : undefined);
     const fetchFile = source.fetchFile;
     const wholeId = wholeFileIdentity(source.cacheScope, file, dataset);
+    const derivedWholeId = derivedWholeIdentity(source.cacheScope, file, dataset);
+    const projectWholeBytes = async (wholeBytes: ArrayBuffer, cached: boolean, totalDownloaded: number) => {
+      if (wholeBytes.byteLength !== file.size) {
+        throw new Error(`Whole-file read of ${file.key} returned ${wholeBytes.byteLength} bytes, not ${file.size}`);
+      }
+      if (file.etag) evictFileRanges(footerKey);
+      const footer = await readWholeParquetFooter(wholeBytes);
+      const projection = plan(footer);
+      const bytes = assembleProjectedParquet(
+        projection,
+        await fetchProjectedRanges(projection, async (start, end) => wholeBytes.slice(start, end)),
+      );
+      if (!signal?.aborted) {
+        void source.writeDerivedFile?.(file.key, keyOf(footer, projection.rowGroups), bytes,
+          JSON.stringify(projection.presentColumns))?.catch?.(() => {});
+      }
+      return { bytes, cached, downloaded: totalDownloaded, schema: schemaOf(projection) };
+    };
+    const [hasWhole, cachedDerivedWhole] = await Promise.all([
+      fetchFile ? source.hasFile?.(file.key, { identity: wholeId, expectedEtag: file.etag }) ?? false : false,
+      source.readDerivedFile?.(file.key, derivedWholeId) ?? null,
+    ]);
+    if (!hasWhole && cachedDerivedWhole && cachedDerivedWhole.byteLength === file.size) {
+      return {
+        bytes: file.size,
+        read: async () => {
+          signal?.throwIfAborted();
+          const wholeBytes = await cachedDerivedWhole.bytes();
+          signal?.throwIfAborted();
+          return projectWholeBytes(wholeBytes, true, 0);
+        },
+      };
+    }
     if (fetchFile && (
       (readsWholeFirst(file) && !(file.size > wholeReadLimits.anyUpToBytes && isPartialDayCompactWindow(file, window)))
       || prefersWholeForWideProjection(file, effectiveColumnCount, window)
-      || Boolean(await source.hasFile?.(file.key, { identity: wholeId, expectedEtag: file.etag }))
+      || Boolean(hasWhole)
     )) {
       return {
         bytes: file.size,
@@ -600,19 +706,7 @@ export function projectedReader(
             },
             signal,
           );
-          if (whole.bytes.byteLength !== file.size) {
-            throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
-          }
-          if (file.etag) evictFileRanges(footerKey);
-          const footer = await readWholeParquetFooter(whole.bytes);
-          const projection = plan(footer);
-          const bytes = assembleProjectedParquet(projection,
-            await fetchProjectedRanges(projection, async (start, end) => whole.bytes.slice(start, end)));
-          void source.writeDerivedFile?.(file.key, keyOf(footer, projection.rowGroups), bytes,
-            JSON.stringify(projection.presentColumns));
-          return {
-            bytes, cached: whole.cached, downloaded: whole.cached ? 0 : whole.bytes.byteLength, schema: schemaOf(projection),
-          };
+          return projectWholeBytes(whole.bytes, whole.cached, whole.cached ? 0 : whole.bytes.byteLength);
         },
       };
     }
@@ -656,32 +750,67 @@ export function projectedReader(
     const plannedRangeBytes = projection.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
     const readWholeFallback = async () => {
       signal?.throwIfAborted();
-      const lane = rawLaneForBytes(file.size);
-      const whole = await fetchLanes.run(
-        lane,
-        () => {
-          signal?.throwIfAborted();
-          return fetchFile!(file.key, signal, {
-            identity: wholeId,
-            expectedEtag: file.etag,
-            ...(lane === "large" ? { priority: "low" as const } : {}),
-          });
-        },
-        signal,
-      );
-      if (whole.bytes.byteLength !== file.size) {
-        throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
+      const hasCachedWhole = Boolean(await source.hasFile?.(file.key, { identity: wholeId, expectedEtag: file.etag }));
+      signal?.throwIfAborted();
+      const fetchWhole = () => {
+        const lane = rawLaneForBytes(file.size);
+        return fetchLanes.run(
+          lane,
+          () => {
+            signal?.throwIfAborted();
+            return fetchFile!(file.key, signal, {
+              identity: wholeId,
+              expectedEtag: file.etag,
+              ...(lane === "large" ? { priority: "low" as const } : {}),
+            });
+          },
+          signal,
+        );
+      };
+      let resolved: { bytes: ArrayBuffer; cached: boolean; downloadedBytes: number };
+      if (hasCachedWhole) {
+        const whole = await fetchWhole();
+        if (whole.bytes.byteLength !== file.size) {
+          throw new Error(`Whole-file read of ${file.key} returned ${whole.bytes.byteLength} bytes, not ${file.size}`);
+        }
+        resolved = { bytes: whole.bytes, cached: whole.cached, downloadedBytes: whole.cached ? 0 : whole.bytes.byteLength };
+      } else {
+        const tailFitsFile = tail !== null
+          && Number.isSafeInteger(tail.start)
+          && tail.start >= 0
+          && tail.start < file.size
+          && tail.bytes.byteLength === file.size - tail.start;
+        const knownTail = tailFitsFile && (!footer.tail || tail.start < footer.tail.start) ? tail : footer.tail;
+        const fetchHead = async (start: number, end: number) => {
+          if (file.etag) return fetchCachedRange(file, footerKey, start, end);
+          const bytes = await fetchRange(file, start, end);
+          return { bytes, networkBytes: bytes.byteLength };
+        };
+        resolved = await readWholeWithTailStitch({
+          file,
+          tail: knownTail,
+          fetchHead,
+          fetchWhole,
+          signal,
+          onStitched: (stitchedBytes) => {
+            if (!signal?.aborted) {
+              void source.writeDerivedFile?.(file.key, derivedWholeId, stitchedBytes, "whole")?.catch?.(() => {});
+            }
+          },
+        });
       }
       if (file.etag) evictFileRanges(footerKey);
       const bytes = assembleProjectedParquet(
         projection,
-        await fetchProjectedRanges(projection, async (start, end) => whole.bytes.slice(start, end)),
+        await fetchProjectedRanges(projection, async (start, end) => resolved.bytes.slice(start, end)),
       );
-      void source.writeDerivedFile?.(file.key, key, bytes, JSON.stringify(projection.presentColumns));
+      if (!signal?.aborted) {
+        void source.writeDerivedFile?.(file.key, key, bytes, JSON.stringify(projection.presentColumns))?.catch?.(() => {});
+      }
       return {
         bytes,
-        cached: whole.cached,
-        downloaded: downloaded + (whole.cached ? 0 : whole.bytes.byteLength),
+        cached: hasCachedWhole ? resolved.cached : downloaded === 0 && resolved.downloadedBytes === 0,
+        downloaded: downloaded + resolved.downloadedBytes,
         schema: schemaOf(projection),
       };
     };

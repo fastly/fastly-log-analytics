@@ -31,8 +31,13 @@ import * as sqlBuilder from "../sqlBuilder";
 import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollup";
 import { clearRollupQueryCache, emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { dashboardManifestCacheScope } from "./dashboard/sources";
-import { planParquetProjection, readWholeParquetFooter, wholeReadLimits } from "./dashboard/parquet-projection";
-import { wholeFileIdentity } from "./dashboard/projected-read";
+import {
+  parquetFooterIdentity,
+  planParquetProjection,
+  readWholeParquetFooter,
+  wholeReadLimits,
+} from "./dashboard/parquet-projection";
+import { derivedWholeIdentity, wholeFileIdentity } from "./dashboard/projected-read";
 import { queryRumWireFromRollup } from "./rum-rollup";
 import { valueScanColumns } from "./value";
 import { assetsScanColumns } from "./assets";
@@ -1201,8 +1206,8 @@ describe("Cloud first-page analytical range loading", () => {
       },
     });
     expect(footerRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
-    expect(wholeKeys).toContain(files[0].key);
-    expect(dataRangeKeys.filter((k) => k === files[0].key)).toHaveLength(0);
+    expect(wholeKeys).not.toContain(files[0].key);
+    expect(dataRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
     expect(footerRangeKeys.filter((k) => k === files[1].key)).toHaveLength(1);
     expect(wholeKeys).not.toContain(files[1].key);
     expect(dataRangeKeys.filter((k) => k === files[1].key)).toHaveLength(0);
@@ -1294,15 +1299,12 @@ describe("Cloud first-page analytical range loading", () => {
       pass1.release?.();
 
       expect(footerRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
-      expect(dataRangeKeys.filter((k) => k === files[0].key)).toHaveLength(0);
-      expect(wholeNetworkCalls).toHaveLength(1);
-      expect(wholeNetworkCalls[0].key).toBe(files[0].key);
-      expect(wholeNetworkCalls[0].expectedEtag).toBe('"ss1"');
-      expect(wholeNetworkCalls[0].identity).toContain(files[0].key);
+      expect(dataRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
+      expect(wholeNetworkCalls).toHaveLength(0);
       expect(footerRangeKeys.filter((k) => k === files[1].key)).toHaveLength(1);
       expect(dataRangeKeys.filter((k) => k === files[1].key)).toHaveLength(0);
 
-      // Pass 2 reuses the persisted whole file with zero additional footer, range, or network whole GET calls.
+      // Pass 2 reuses the persisted derived whole file with zero additional footer, range, or network whole GET calls.
       const pass2 = await ensureCloudRange(from, to, signal, ["request"], {
         serviceId: "fixture-service",
         projection: {
@@ -1312,9 +1314,9 @@ describe("Cloud first-page analytical range loading", () => {
       });
       expect(await pass2.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
       pass2.release?.();
-      expect(wholeNetworkCalls).toHaveLength(1);
+      expect(wholeNetworkCalls).toHaveLength(0);
       expect(footerRangeKeys.filter((k) => k === files[0].key)).toHaveLength(1);
-      expect(dataRangeKeys).toHaveLength(0);
+      expect(dataRangeKeys).toHaveLength(1);
     } finally {
       if (prevHasFile === undefined) delete mutableSource.hasFile;
       else mutableSource.hasFile = prevHasFile;
@@ -1629,8 +1631,15 @@ describe("Cloud first-page analytical range loading", () => {
 
     const wholeCache = new Map<string, ArrayBuffer>();
     let networkWholeFetches = 0;
+    let stitchedHeadFetches = 0;
     let activeBytes = bytesV1;
-    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => activeBytes.slice(start, end));
+    source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) => {
+      if (entry.key === "processed/request/truncated.parquet" && start === 0) {
+        throw new Error("Range read failed (200): the exact 206 Content-Range is required");
+      }
+      if (start === 0) stitchedHeadFetches++;
+      return activeBytes.slice(start, end);
+    });
     source.fetchFile.mockImplementation(async (_key: string, _sig?: AbortSignal, mode?: { identity?: string }) => {
       const id = mode?.identity ?? "";
       const hit = wholeCache.get(id);
@@ -1643,29 +1652,29 @@ describe("Cloud first-page analytical range loading", () => {
     const entryV1 = { ...file, key: "processed/request/shared.parquet", etag: "\"etag-v1\"", size: bytesV1.byteLength };
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entryV1], complete: true });
 
-    const expectedWholeKeyA = JSON.stringify(["fixture-session:svc-a", "request", entryV1.key, "\"etag-v1\"", bytesV1.byteLength, ""]);
+    const expectedDerivedWholeKeyA = derivedWholeIdentity("fixture-session:svc-a", entryV1, "request");
     const read1 = await ensureCloudRange(from, to, signal, ["request"], {
       serviceId: "svc-a",
       projection: { columns: ["timestamp", "url", "ua"] },
     });
     expect(source.withOptions).toHaveBeenCalledWith({ serviceId: "svc-a" });
-    expect(source.fetchFile).toHaveBeenLastCalledWith(entryV1.key, expect.any(AbortSignal), {
-      identity: expectedWholeKeyA, expectedEtag: entryV1.etag,
-    });
-    expect(networkWholeFetches).toBe(1);
+    expect(derived.has(JSON.stringify([entryV1.key, expectedDerivedWholeKeyA]))).toBe(true);
+    expect(networkWholeFetches).toBe(0);
+    expect(stitchedHeadFetches).toBe(1);
     read1.release?.();
 
     const read2 = await ensureCloudRange(from, to, signal, ["request"], {
       serviceId: "svc-a",
       projection: { columns: ["timestamp", "url", "ua", "status"] },
     });
-    expect(networkWholeFetches).toBe(1);
+    expect(networkWholeFetches).toBe(0);
+    expect(stitchedHeadFetches).toBe(1);
     expect((await read2.executeSql("SELECT min(url) AS u FROM requests"))[0]).toMatchObject({
       u: expect.stringContaining("/svc-a-v1/"),
     });
     read2.release?.();
 
-    // 2. Switching serviceId (svc-a -> svc-b) must NOT reuse svc-a's whole-file cache!
+    // 2. Switching serviceId (svc-a -> svc-b) must NOT reuse svc-a's derived whole-file cache!
     activeBytes = bytesSvcB;
     const entrySvcB = { ...file, key: entryV1.key, etag: "\"etag-v1\"", size: bytesSvcB.byteLength };
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entrySvcB], complete: true });
@@ -1674,13 +1683,14 @@ describe("Cloud first-page analytical range loading", () => {
       projection: { columns: ["timestamp", "url", "ua"] },
     });
     expect(source.withOptions).toHaveBeenCalledWith({ serviceId: "svc-b" });
-    expect(networkWholeFetches).toBe(2);
+    expect(networkWholeFetches).toBe(0);
+    expect(stitchedHeadFetches).toBe(2);
     expect((await readB.executeSql("SELECT min(url) AS u FROM requests"))[0]).toMatchObject({
       u: expect.stringContaining("/svc-b-v1/"),
     });
     readB.release?.();
 
-    // 3. Rotating dashboardCacheScope (logout / user switch) must NOT reuse previous identity's whole-file cache!
+    // 3. Rotating dashboardCacheScope (logout / user switch) must NOT reuse previous identity's derived whole-file cache!
     scopeState.value = "bob-analyst-no-pii-session";
     activeBytes = bytesV1;
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entryV1], complete: true });
@@ -1688,10 +1698,11 @@ describe("Cloud first-page analytical range loading", () => {
       serviceId: "svc-a",
       projection: { columns: ["timestamp", "url", "ua"] },
     });
-    expect(networkWholeFetches).toBe(3);
+    expect(networkWholeFetches).toBe(0);
+    expect(stitchedHeadFetches).toBe(3);
     readBob.release?.();
 
-    // 4. Rotating ETag / size must NOT reuse stale ETag whole-file bytes, and byteLength !== file.size rejects!
+    // 4. Rotating ETag / size must NOT reuse stale ETag derived whole-file bytes, and byteLength !== file.size rejects!
     activeBytes = bytesV2;
     const entryV2 = { ...file, key: entryV1.key, etag: "\"etag-v2\"", size: bytesV2.byteLength };
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entryV2], complete: true });
@@ -1699,13 +1710,20 @@ describe("Cloud first-page analytical range loading", () => {
       serviceId: "svc-a",
       projection: { columns: ["timestamp", "url", "ua"] },
     });
-    expect(networkWholeFetches).toBe(4);
+    expect(networkWholeFetches).toBe(0);
+    expect(stitchedHeadFetches).toBe(4);
     expect((await readV2.executeSql("SELECT count(*) AS n FROM requests"))[0]).toEqual({ n: 820 });
     readV2.release?.();
 
+    const truncatedEntry = { ...entryV2, key: "processed/request/truncated.parquet" };
+    const expectedTruncatedWholeKey = wholeFileIdentity(
+      "bob-analyst-no-pii-session:svc-a",
+      truncatedEntry,
+      "request",
+    );
     source.fetchFile.mockResolvedValueOnce({ bytes: new ArrayBuffer(12), cached: false });
     vi.mocked(fetchManifest).mockResolvedValueOnce({
-      files: [{ ...entryV2, key: "processed/request/truncated.parquet" }],
+      files: [truncatedEntry],
       complete: true,
     });
     await expect(
@@ -1714,6 +1732,9 @@ describe("Cloud first-page analytical range loading", () => {
         projection: { columns: ["timestamp", "url", "ua"] },
       }),
     ).rejects.toThrow(/Whole-file read .* returned 12 bytes, not/);
+    expect(source.fetchFile).toHaveBeenLastCalledWith(truncatedEntry.key, expect.any(AbortSignal), {
+      identity: expectedTruncatedWholeKey, expectedEtag: truncatedEntry.etag,
+    });
   });
 
   it("skips writeDerivedFile across footer, whole-file, and range paths when signal aborts in flight", async () => {
@@ -1746,23 +1767,37 @@ describe("Cloud first-page analytical range loading", () => {
     expect(source.writeDerivedFile).not.toHaveBeenCalled();
 
     const wholeEntry = { ...file, key: "processed/request/abort-whole.parquet", size: oneGroupBytes.byteLength };
+    const savedLimits = { ...wholeReadLimits };
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [wholeEntry], complete: true });
     const wholeAbort = new AbortController();
-    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) =>
-      oneGroupBytes.slice(start, end),
-    );
-    source.fetchFile.mockImplementationOnce(async () => {
-      wholeAbort.abort(new DOMException("Logged out during whole-file", "AbortError"));
-      return { bytes: oneGroupBytes.slice(0), cached: false };
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      if (start === 0) {
+        wholeAbort.abort(new DOMException("Logged out during stitched head", "AbortError"));
+      }
+      return oneGroupBytes.slice(start, end);
     });
-    await expect(
-      ensureCloudRange(from, to, wholeAbort.signal, ["request"], {
-        serviceId: "svc-a",
-        projection: { columns: ["timestamp", "status", "ua"] },
-      }),
-    ).rejects.toThrow();
+    const prevFetchFile = source.fetchFile.getMockImplementation();
+    const wholeFetchFileCallsBefore = source.fetchFile.mock.calls.length;
+    source.fetchFile.mockImplementation(async () => {
+      throw new Error("fetchFile should not run after abort during stitched head");
+    });
+    try {
+      await expect(
+        ensureCloudRange(from, to, wholeAbort.signal, ["request"], {
+          serviceId: "svc-a",
+          projection: { columns: ["timestamp", "status", "ua"] },
+        }),
+      ).rejects.toThrow();
+      expect(source.fetchFile.mock.calls.length).toBe(wholeFetchFileCallsBefore);
+    } finally {
+      if (prevFetchFile) source.fetchFile.mockImplementation(prevFetchFile);
+      Object.assign(wholeReadLimits, savedLimits);
+    }
     expect(
-      source.writeDerivedFile.mock.calls.filter(([, id]) => String(id).includes("\"projection\"")),
+      source.writeDerivedFile.mock.calls.filter(
+        ([, id]) => String(id).includes("\"projection\"") || String(id).includes("\"parquet-whole-v1\""),
+      ),
     ).toEqual([]);
     source.writeDerivedFile.mockClear();
 
@@ -1898,8 +1933,8 @@ describe("Cloud first-page analytical range loading", () => {
     const read = await ensureCloudRange(from, to, signal, ["request"], {
       projection: { columns: ["timestamp", "url", "status"] },
     });
-    expect(source.fetchFile).toHaveBeenCalledTimes(1);
-    expect(dataRangeCalls).toBe(0);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(dataRangeCalls).toBe(1);
     expect(await read.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     read.release?.();
   });
@@ -1968,8 +2003,8 @@ describe("Cloud first-page analytical range loading", () => {
     expect(await pass2.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     pass2.release?.();
 
-    expect(networkWholeFetches).toBe(1);
-    expect(dataRangeCalls).toBe(0);
+    expect(networkWholeFetches).toBe(0);
+    expect(dataRangeCalls).toBe(1);
   });
 
   it("keeps a narrow ~5% multi-row-group projection ranged on a 6-8 MiB compact instead of downloading it whole", async () => {
@@ -4188,5 +4223,244 @@ describe("Cloud first-page analytical range loading", () => {
       expect(source.readDerivedFile).toHaveBeenCalled();
       expect(source.fetchRange).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("admits small <= anyUpToBytes files to wholeFirst ahead of MAX_NARROW_WHOLE_FIRST_BYTES, earlyAbortOnBudget, and compact reserves within availableBudget", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const baseMs = Date.parse("2026-11-25T00:00:00Z");
+    const makeCompact = (seedStart: number) => {
+      let seed = seedStart;
+      const randStr = (len: number) => Array.from({ length: len }, () => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return String.fromCharCode(33 + (seed % 90));
+      }).join("");
+      const rgRows = 500;
+      const totalRows = rgRows * 6;
+      return parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: rgRows,
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(baseMs + i * 1000)) },
+          { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+          { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(460)) },
+          { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(460)) },
+        ],
+      });
+    };
+    const tinyBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 100,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 100 }, (_, i) => new Date(baseMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: 100 }, () => 200) },
+        { name: "url", type: "STRING", data: Array.from({ length: 100 }, (_, i) => `/small/${i}/${"s".repeat(120)}`) },
+      ],
+    });
+    const compactBuf = makeCompact(101);
+    expect(tinyBuf.byteLength).toBeLessThanOrEqual(DEFAULT_WHOLE_READ_LIMITS.anyUpToBytes);
+    expect(compactBuf.byteLength).toBeGreaterThan(2.5 * 1024 * 1024);
+
+    // 1. Narrow projection with 5 compacts (> 10 MiB MAX_NARROW_WHOLE_FIRST_BYTES) + 2 tiny open-hour window files.
+    const compacts: ManifestFile[] = Array.from({ length: 5 }, (_, i) => ({
+      key: `processed/request/year=2026/month=11/day=25/hour=${String(i).padStart(2, "0")}/compact=mix-${i}.parquet`,
+      start: new Date(baseMs + i * 3_600_000).toISOString(),
+      end: new Date(baseMs + i * 3_600_000 + 3_000_000).toISOString(),
+      size: compactBuf.byteLength,
+      rows: 3000,
+      etag: `"etag-mix-c-${i}"`,
+    }));
+    const openEnd = new Date(Date.now() + 600_000).toISOString();
+    const tinies: ManifestFile[] = Array.from({ length: 2 }, (_, i) => ({
+      key: `processed/request/year=2026/month=11/day=25/hour=23/window=tiny-${i}.parquet`,
+      start: new Date(baseMs + 23 * 3_600_000 + i * 60_000).toISOString(),
+      end: new Date(Date.parse(openEnd) - (1 - i) * 60_000).toISOString(),
+      size: tinyBuf.byteLength,
+      rows: 100,
+      etag: `"etag-mix-t-${i}"`,
+    }));
+    const buffers = new Map<string, ArrayBuffer>([
+      ...compacts.map((f) => [f.key, compactBuf] as const),
+      ...tinies.map((f) => [f.key, tinyBuf] as const),
+    ]);
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [...compacts, ...tinies], complete: true });
+    const wholeKeys: string[] = [];
+    const rangedKeys = new Set<string>();
+    source.fetchFile.mockImplementation(async (key: string) => {
+      wholeKeys.push(key);
+      return { bytes: buffers.get(key)!.slice(0), cached: false };
+    });
+    source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) => {
+      rangedKeys.add(entry.key);
+      return buffers.get(entry.key)!.slice(start, end);
+    });
+
+    const narrowRead = await ensureCloudRange(
+      new Date(baseMs).toISOString(),
+      openEnd,
+      signal,
+      ["request"],
+      { projection: { columns: ["timestamp", "status"] } },
+    );
+    expect(await narrowRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: 5 * 3000 + 2 * 100 }]);
+    narrowRead.release?.();
+    for (const tiny of tinies) {
+      expect(wholeKeys).toContain(tiny.key);
+      expect(rangedKeys.has(tiny.key)).toBe(false);
+    }
+    expect(rangedKeys.has(compacts[0].key)).toBe(true);
+
+    // 2. earlyAbortOnBudget (> 16 unknown files with projection.maxBytes) still admits tiny files bounded by availableBudget.
+    await getDuckDBEngine().reset();
+    derived.clear();
+    wholeKeys.length = 0;
+    rangedKeys.clear();
+    const manyCompacts: ManifestFile[] = Array.from({ length: 16 }, (_, i) => ({
+      key: `processed/request/year=2026/month=11/day=24/hour=${String(i).padStart(2, "0")}/compact=ea-${i}.parquet`,
+      start: new Date(baseMs - 86_400_000 + i * 3_600_000).toISOString(),
+      end: new Date(baseMs - 86_400_000 + i * 3_600_000 + 3_000_000).toISOString(),
+      size: compactBuf.byteLength,
+      rows: 3000,
+      etag: `"etag-ea-c-${i}"`,
+    }));
+    const manyBuffers = new Map<string, ArrayBuffer>([
+      ...manyCompacts.map((f) => [f.key, compactBuf] as const),
+      ...tinies.map((f) => [f.key, tinyBuf] as const),
+    ]);
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [...manyCompacts, ...tinies], complete: true });
+    source.fetchFile.mockImplementation(async (key: string) => {
+      wholeKeys.push(key);
+      return { bytes: manyBuffers.get(key)!.slice(0), cached: false };
+    });
+    source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) => {
+      rangedKeys.add(entry.key);
+      return manyBuffers.get(entry.key)!.slice(start, end);
+    });
+    const budget = Math.floor(tinyBuf.byteLength * 1.5);
+    await expect(
+      ensureCloudRange(
+        new Date(baseMs - 86_400_000).toISOString(),
+        openEnd,
+        signal,
+        ["request"],
+        { projection: { columns: ["timestamp", "url", "ua"], maxBytes: budget } },
+      ),
+    ).rejects.toBeInstanceOf(CloudBudgetError);
+    // Only the newest tiny file fits within availableBudget; the second tiny and all compacts stay out of wholeFirst.
+    expect(wholeKeys).toEqual([tinies[1].key]);
+    expect(rangedKeys.has(tinies[1].key)).toBe(false);
+    expect(manyCompacts.every((c) => !wholeKeys.includes(c.key))).toBe(true);
+  });
+
+  it("tail-stitches [0, tail.start) on whole fallback in range-loader, persists derived whole, and falls back safely on error or tail.start <= 0", async () => {
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    const rows = 800;
+    const makeParquet = (tag: string) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 400,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rows }, (_, i) => new Date(Date.parse(from) + i)) },
+        { name: "url", type: "STRING", data: Array.from({ length: rows }, (_, i) => `/${tag}/${i}/${"x".repeat(80)}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: rows }, (_, i) => `Agent-${tag}-${i}-${"y".repeat(80)}`) },
+        { name: "status", type: "INT32", data: Array.from({ length: rows }, () => 200) },
+      ],
+    });
+    const bytes = makeParquet("stitch");
+    const tailStart = (await readWholeParquetFooter(bytes)).tail!.start;
+    expect(tailStart).toBeGreaterThan(0);
+
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=11/day=01/compact=rl-stitch.parquet",
+      size: bytes.byteLength,
+      rows,
+      etag: '"rl-stitch-1"',
+    };
+    const rangeCalls: Array<{ start: number; end: number }> = [];
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      rangeCalls.push({ start, end });
+      return bytes.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    const pass1 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "url", "ua"] },
+    });
+    expect(await pass1.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: rows }]);
+    pass1.release?.();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(rangeCalls).toEqual([
+      { start: tailStart, end: bytes.byteLength },
+      { start: 0, end: tailStart },
+    ]);
+    const derivedKey = derivedWholeIdentity("fixture-session:fixture-service", entry, "request");
+    const storedWhole = derived.get(JSON.stringify([entry.key, derivedKey]));
+    expect(storedWhole?.meta).toBe("whole");
+    expect(new Uint8Array(storedWhole!.bytes)).toEqual(new Uint8Array(bytes));
+
+    // Reload hits derived whole with zero range or whole fetches.
+    await getDuckDBEngine().reset();
+    resetRangeLoaderCache();
+    rangeCalls.length = 0;
+    source.fetchFile.mockClear();
+    const pass2 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "status"] },
+    });
+    expect(await pass2.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: rows }]);
+    pass2.release?.();
+    expect(rangeCalls).toEqual([]);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+
+    // Non-206 failure on [0, tail.start) falls back to fetchFile with wholeKey + expectedEtag.
+    await getDuckDBEngine().reset();
+    resetRangeLoaderCache();
+    derived.clear();
+    source.fetchFile.mockClear();
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      if (start === 0) throw new Error("Range read failed (200): the exact 206 Content-Range is required");
+      return bytes.slice(start, end);
+    });
+    const fallbackRead = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "url", "ua"] },
+    });
+    expect(await fallbackRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: rows }]);
+    fallbackRead.release?.();
+    expect(source.fetchFile).toHaveBeenCalledTimes(1);
+    expect(source.fetchFile).toHaveBeenCalledWith(entry.key, expect.any(AbortSignal), {
+      identity: wholeFileIdentity("fixture-session:fixture-service", entry, "request"),
+      expectedEtag: entry.etag,
+    });
+    expect(derived.has(JSON.stringify([entry.key, derivedKey]))).toBe(false);
+
+    // Cached tail with tail.start <= 0 falls back to fetchFile instead of stitching.
+    await getDuckDBEngine().reset();
+    resetRangeLoaderCache();
+    derived.clear();
+    rangeCalls.length = 0;
+    source.fetchFile.mockClear();
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      rangeCalls.push({ start, end });
+      return bytes.slice(start, end);
+    });
+    derived.set(
+      JSON.stringify([entry.key, parquetFooterIdentity("fixture-session:fixture-service", entry)]),
+      { bytes: bytes.slice(0), meta: "0" },
+    );
+    const zeroTailRead = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "url", "ua"] },
+    });
+    expect(await zeroTailRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: rows }]);
+    zeroTailRead.release?.();
+    expect(rangeCalls).toEqual([]);
+    expect(source.fetchFile).toHaveBeenCalledTimes(1);
+    expect(source.fetchFile).toHaveBeenCalledWith(entry.key, expect.any(AbortSignal), {
+      identity: wholeFileIdentity("fixture-session:fixture-service", entry, "request"),
+      expectedEtag: entry.etag,
+    });
+    expect(derived.has(JSON.stringify([entry.key, derivedKey]))).toBe(false);
   });
 });
