@@ -21,9 +21,11 @@ from backend.repositories.insights.definitions.errors_and_cache import (
     cacheability_regression_processor,
     city_error_spikes_processor,
     error_spikes_processor,
+    fastly_error_spike_processor,
     origin_error_rate_processor,
     origin_ip_failure_processor,
     origin_retries_processor,
+    vary_fragmentation_processor,
 )
 from backend.repositories.insights.definitions.performance import (
     asn_metro_performance_processor,
@@ -49,6 +51,7 @@ from backend.repositories.insights.definitions.security import (
     content_discovery_processor,
     crawler_disparity_processor,
     credential_enumeration_processor,
+    ddos_detection_events_processor,
     low_and_slow_processor,
     new_probe_urls_processor,
     orphaned_deep_crawl_processor,
@@ -149,6 +152,9 @@ _ORIGINAL_REGISTRATION_ORDER = (
     "stale_browser_version",
     "orphaned_deep_crawl",
     "residential_fingerprint_dispersion",
+    "vary_fragmentation",
+    "ddos_detection_events",
+    "fastly_error_spike",
 )
 
 _ordered = {k: registry._definitions[k] for k in _ORIGINAL_REGISTRATION_ORDER if k in registry._definitions}
@@ -191,7 +197,9 @@ __all__ = [
     "content_discovery_processor",
     "crawler_disparity_processor",
     "credential_enumeration_processor",
+    "ddos_detection_events_processor",
     "error_spikes_processor",
+    "fastly_error_spike_processor",
     "http3_fallback_processor",
     "image_optimization_processor",
     "impossible_distance_processor",
@@ -226,5 +234,6 @@ __all__ = [
     "tail_latency_processor",
     "timeout_split_processor",
     "ua_monoculture_processor",
+    "vary_fragmentation_processor",
     "waf_signal_spikes_processor",
 ]

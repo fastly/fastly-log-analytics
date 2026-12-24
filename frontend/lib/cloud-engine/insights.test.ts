@@ -22,9 +22,9 @@ import {
 } from "./insights";
 
 describe("cloud-engine insights module", () => {
-  it("exports all 51 insight detector definitions and 8 coalesced scans", () => {
-    expect(INSIGHT_DEFINITIONS).toHaveLength(51);
-    expect(INSIGHT_CARDS).toHaveLength(51);
+  it("exports all 54 insight detector definitions and 8 coalesced scans", () => {
+    expect(INSIGHT_DEFINITIONS).toHaveLength(54);
+    expect(INSIGHT_CARDS).toHaveLength(54);
     expect(COALESCED_SCAN_NAMES).toHaveLength(8);
     expect(INSIGHTS_ROLLUP_MIN_COVERAGE).toBe(0.8);
 
@@ -52,7 +52,7 @@ describe("cloud-engine insights module", () => {
     const complete = handleInsightAvailability("svc-1", allFields);
     expect(complete.insights.filter((d) => d.available).map((d) => d.id).sort())
       .toEqual([...CLOUD_INSIGHT_DETECTORS].sort());
-    expect(CLOUD_INSIGHT_DETECTORS.size).toBe(51);
+    expect(CLOUD_INSIGHT_DETECTORS.size).toBe(54);
     expect(complete.unavailable).toHaveLength(0);
     expect(handleInsightAvailability("svc-1").available).toBe(false);
     const edgeSidAvail = handleInsightAvailability("svc-1", ["ip", "edge_sid"]);
@@ -718,6 +718,9 @@ describe("cloud-engine insights module", () => {
             mode_gap: 10,
           },
         ],
+        varyFragmentationRows: [],
+        ddosDetectionEventsRows: [],
+        fastlyErrorRows: [],
       },
     );
 

@@ -590,7 +590,6 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
                 Some(v) => add(field, v.to_string()),
             }
         }
-        add("age", f(row, "age").unwrap().to_string());
         for token in s(row, "waf_sig").unwrap().split(',') {
             if !token.trim().is_empty() {
                 add("waf_sig_ind", token.trim().to_owned());
@@ -619,7 +618,9 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
     }
     assert!(expected["edge"].contains_key("true"));
     assert!(expected["pop"].contains_key(""));
-    assert!(expected["age"].contains_key("0.5"));
+    for excluded in ["age", "ttl", "hits", "conn_requests", "waf_ms"] {
+        assert!(!totals.iter().any(|r| r["field"] == excluded), "{excluded} must not be summarized");
+    }
     assert!(expected["waf_sig_ind"].keys().eq(["a", "b", "c"]));
 
     // all_fields_ip: only the fields a page reads sketches of, with exact distinct IPs per

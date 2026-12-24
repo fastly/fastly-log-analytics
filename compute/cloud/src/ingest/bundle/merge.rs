@@ -433,7 +433,7 @@ pub(super) const GROUPS: [Group; 23] = [
         name: "bins",
         cols: BIN_COLS,
         timed: true,
-        fields: &["req_header_size", "verified_bot"],
+        fields: &["req_header_size", "verified_bot", "conn_reuse"],
         gated: &[],
     },
     Group {

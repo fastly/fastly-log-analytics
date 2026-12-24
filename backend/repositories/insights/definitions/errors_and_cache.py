@@ -193,3 +193,66 @@ _reg(
     required_fields=["cache", "timestamp"],
     row_processor=cache_hit_cliff_processor,
 )
+
+
+def vary_fragmentation_processor(row: tuple, definition: InsightDefinition, context: dict) -> dict:
+    url = str(row[0] or "(unknown)")
+    vary = str(row[1] or "")
+    total, hits, cacheable = int(row[2] or 0), int(row[3] or 0), int(row[4] or 0)
+    hit_pct = round(ratio_value(hits, cacheable, scale=100.0) or 0.0, 1)
+    severity = "critical" if vary.strip() == "*" or (cacheable > 0 and hit_pct < 20.0) else "warning"
+    return _item(
+        url,
+        hit_pct,
+        None,
+        "% HIT",
+        {
+            "vary": vary,
+            "requests": total,
+            "hits": hits,
+            "cacheable": cacheable,
+            "filters": {"url": url, "resp_vary": vary},
+        },
+        severity,
+    )
+
+
+_reg(
+    id="vary_fragmentation",
+    category=InsightCategory.edge,
+    title="Vary Cache Fragmentation",
+    description="URLs returning high-cardinality Vary headers (Cookie, User-Agent, or *) that fragment cache keys and reduce hit ratio",
+    required_fields=["resp_vary", "url", "cache", "timestamp"],
+    row_processor=vary_fragmentation_processor,
+)
+
+
+def fastly_error_spike_processor(row: tuple, definition: InsightDefinition, context: dict) -> dict:
+    code = str(row[0] or "(unknown)")
+    w_cnt = int(row[1] or 0)
+    b_cnt = int(row[2] or 0)
+    w_hrs = float(context.get("window_hours") or 24.0)
+    b_hrs = float(context.get("baseline_hours") or 168.0)
+    b_scaled = round(b_cnt / max(b_hrs, 1.0) * w_hrs, 1) if b_cnt > 0 else 0.0
+    severity = "critical" if w_cnt >= 50 or (b_cnt == 0 and w_cnt >= 20) else "warning"
+    return _item(
+        code,
+        w_cnt,
+        b_scaled,
+        "errors",
+        {
+            "baseline_errors": b_cnt,
+            "filters": {"fastly_error": code},
+        },
+        severity,
+    )
+
+
+_reg(
+    id="fastly_error_spike",
+    category=InsightCategory.origin,
+    title="Fastly Error Code Spikes",
+    description="Non-empty Fastly VCL error codes (fastly.error) spiking in the current window vs. baseline",
+    required_fields=["fastly_error", "timestamp"],
+    row_processor=fastly_error_spike_processor,
+)

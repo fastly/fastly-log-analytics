@@ -102,7 +102,8 @@
       "required_by": [
         "cache_collapse",
         "cache_hit_cliff",
-        "cache_pressure"
+        "cache_pressure",
+        "vary_fragmentation"
       ]
     },
     {
@@ -159,7 +160,8 @@
         "credential_enumeration",
         "content_discovery",
         "tail_latency",
-        "image_optimization_opportunities"
+        "image_optimization_opportunities",
+        "vary_fragmentation"
       ]
     },
     {
@@ -885,8 +887,8 @@
       "label": "WAF Executed",
       "description": "Whether NGWAF inspected this request (waf.inspection.verdict or waf.executed is set). NGWAF runs only on cache misses and passes, so hits are false.",
       "wire_slot": 51,
-      "vcl": "\"waf\":%{if(waf.inspection.verdict != \"\" || waf.executed || (req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse != \"\"), \"1\", \"0\")}V",
-      "vcl_format": "\"waf\":%{if(waf.inspection.verdict != \"\" || waf.executed || (req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse != \"\"), \"1\", \"0\")}V",
+      "vcl": "\"waf\":%{if(waf.inspection.verdict !~ \"(?i)^(none)?$\" || waf.executed || (req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse != \"\"), \"1\", \"0\")}V",
+      "vcl_format": "\"waf\":%{if(waf.inspection.verdict !~ \"(?i)^(none)?$\" || waf.executed || (req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse != \"\"), \"1\", \"0\")}V",
       "duckdb_type": "BOOLEAN",
       "typical_bytes": 8,
       "required_by": [
@@ -901,8 +903,8 @@
       "description": "NGWAF decision code: waf.inspection.agentresponse when set, else resp.status for a block verdict, else x-sigsci-agentresponse for VCL NGWAF, else 200 for allow; null when uninspected.",
       "formatter": "status",
       "wire_slot": 52,
-      "vcl": "\"waf_resp\":%{if(waf.inspection.verdict != \"\" && waf.inspection.agentresponse > 0, std.itoa(waf.inspection.agentresponse), if(waf.inspection.verdict == \"block\", std.itoa(resp.status), if(req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse ~ \"^[0-9]+$\", req.http.x-sigsci-agentresponse, if(waf.inspection.verdict == \"allow\", \"200\", \"null\"))))}V",
-      "vcl_format": "\"waf_resp\":%{if(waf.inspection.verdict != \"\" && waf.inspection.agentresponse > 0, std.itoa(waf.inspection.agentresponse), if(waf.inspection.verdict == \"block\", std.itoa(resp.status), if(req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse ~ \"^[0-9]+$\", req.http.x-sigsci-agentresponse, if(waf.inspection.verdict == \"allow\", \"200\", \"null\"))))}V",
+      "vcl": "\"waf_resp\":%{if(waf.inspection.verdict !~ \"(?i)^(none)?$\" && waf.inspection.agentresponse > 0, std.itoa(waf.inspection.agentresponse), if(waf.inspection.verdict ~ \"(?i)^block$\", std.itoa(resp.status), if(req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse ~ \"^[0-9]+$\", req.http.x-sigsci-agentresponse, if(waf.inspection.verdict ~ \"(?i)^allow$\", \"200\", \"null\"))))}V",
+      "vcl_format": "\"waf_resp\":%{if(waf.inspection.verdict !~ \"(?i)^(none)?$\" && waf.inspection.agentresponse > 0, std.itoa(waf.inspection.agentresponse), if(waf.inspection.verdict ~ \"(?i)^block$\", std.itoa(resp.status), if(req.http.x-sigsci-agentresponse && req.http.x-sigsci-agentresponse ~ \"^[0-9]+$\", req.http.x-sigsci-agentresponse, if(waf.inspection.verdict ~ \"(?i)^allow$\", \"200\", \"null\"))))}V",
       "duckdb_type": "USMALLINT",
       "typical_bytes": 16,
       "required_by": [
@@ -918,8 +920,8 @@
       "formatter": "number",
       "unit": "ms",
       "wire_slot": 53,
-      "vcl": "\"waf_ms\":%{if(waf.inspection.verdict != \"\" && waf.inspection.decision_ms > 0, std.itoa(waf.inspection.decision_ms), if(req.http.x-sigsci-decision-ms && req.http.x-sigsci-decision-ms ~ \"^[0-9]+$\", req.http.x-sigsci-decision-ms, if(waf.inspection.verdict != \"\" && waf.inspection.decision_ms >= 0, std.itoa(waf.inspection.decision_ms), \"null\")))}V",
-      "vcl_format": "\"waf_ms\":%{if(waf.inspection.verdict != \"\" && waf.inspection.decision_ms > 0, std.itoa(waf.inspection.decision_ms), if(req.http.x-sigsci-decision-ms && req.http.x-sigsci-decision-ms ~ \"^[0-9]+$\", req.http.x-sigsci-decision-ms, if(waf.inspection.verdict != \"\" && waf.inspection.decision_ms >= 0, std.itoa(waf.inspection.decision_ms), \"null\")))}V",
+      "vcl": "\"waf_ms\":%{if(waf.inspection.verdict !~ \"(?i)^(none)?$\" && waf.inspection.decision_ms > 0, std.itoa(waf.inspection.decision_ms), if(req.http.x-sigsci-decision-ms && req.http.x-sigsci-decision-ms ~ \"^[0-9]+$\", req.http.x-sigsci-decision-ms, if(waf.inspection.verdict !~ \"(?i)^(none)?$\" && waf.inspection.decision_ms >= 0, std.itoa(waf.inspection.decision_ms), \"null\")))}V",
+      "vcl_format": "\"waf_ms\":%{if(waf.inspection.verdict !~ \"(?i)^(none)?$\" && waf.inspection.decision_ms > 0, std.itoa(waf.inspection.decision_ms), if(req.http.x-sigsci-decision-ms && req.http.x-sigsci-decision-ms ~ \"^[0-9]+$\", req.http.x-sigsci-decision-ms, if(waf.inspection.verdict !~ \"(?i)^(none)?$\" && waf.inspection.decision_ms >= 0, std.itoa(waf.inspection.decision_ms), \"null\")))}V",
       "duckdb_type": "UINTEGER",
       "typical_bytes": 13,
       "required_by": []
@@ -1275,6 +1277,117 @@
       "required_by": []
     },
     {
+      "id": "content_type",
+      "name": "content_type",
+      "group": "B",
+      "label": "Content Type",
+      "description": "Normalized response Content-Type category (html, json, js, css, image, video, font, xml, text, binary, other; empty when absent). Low-cardinality.",
+      "wire_slot": 77,
+      "vcl": "\"content_type\":\"%{if(resp.http.Content-Type == \"\", \"\", if(resp.http.Content-Type ~ \"(?i)^\\s*(text/html|application/xhtml)\", \"html\", if(resp.http.Content-Type ~ \"(?i)^\\s*(application/([a-z0-9.+-]+\\+)?json|text/json)\", \"json\", if(resp.http.Content-Type ~ \"(?i)^\\s*(text|application)/(x-)?(java|ecma)script\", \"js\", if(resp.http.Content-Type ~ \"(?i)^\\s*text/css\", \"css\", if(resp.http.Content-Type ~ \"(?i)^\\s*image/\", \"image\", if(resp.http.Content-Type ~ \"(?i)^\\s*video/\", \"video\", if(resp.http.Content-Type ~ \"(?i)^\\s*(font/|application/(font|x-font|vnd\\.ms-fontobject|([a-z0-9.+-]*-)?(woff2?|ttf|otf)))\", \"font\", if(resp.http.Content-Type ~ \"(?i)^\\s*(text/xml|application/([a-z0-9.+-]+\\+)?xml)\", \"xml\", if(resp.http.Content-Type ~ \"(?i)^\\s*text/\", \"text\", if(resp.http.Content-Type ~ \"(?i)^\\s*application/(octet-stream|pdf|zip|gzip|wasm)\", \"binary\", \"other\")))))))))))}V\"",
+      "vcl_format": "\"content_type\":\"%{if(resp.http.Content-Type == \"\", \"\", if(resp.http.Content-Type ~ \"(?i)^\\s*(text/html|application/xhtml)\", \"html\", if(resp.http.Content-Type ~ \"(?i)^\\s*(application/([a-z0-9.+-]+\\+)?json|text/json)\", \"json\", if(resp.http.Content-Type ~ \"(?i)^\\s*(text|application)/(x-)?(java|ecma)script\", \"js\", if(resp.http.Content-Type ~ \"(?i)^\\s*text/css\", \"css\", if(resp.http.Content-Type ~ \"(?i)^\\s*image/\", \"image\", if(resp.http.Content-Type ~ \"(?i)^\\s*video/\", \"video\", if(resp.http.Content-Type ~ \"(?i)^\\s*(font/|application/(font|x-font|vnd\\.ms-fontobject|([a-z0-9.+-]*-)?(woff2?|ttf|otf)))\", \"font\", if(resp.http.Content-Type ~ \"(?i)^\\s*(text/xml|application/([a-z0-9.+-]+\\+)?xml)\", \"xml\", if(resp.http.Content-Type ~ \"(?i)^\\s*text/\", \"text\", if(resp.http.Content-Type ~ \"(?i)^\\s*application/(octet-stream|pdf|zip|gzip|wasm)\", \"binary\", \"other\")))))))))))}V\"",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 22,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": []
+    },
+    {
+      "id": "fastly_error",
+      "name": "fastly_error",
+      "group": "C",
+      "label": "Fastly Error Code",
+      "description": "Fastly VCL error code raised during the request (fastly.error); empty when no error occurred.",
+      "wire_slot": 78,
+      "vcl": "\"fastly_error\":\"%{json.escape(if(fastly.error, fastly.error, \"\"))}V\"",
+      "vcl_format": "\"fastly_error\":\"%{json.escape(if(fastly.error, fastly.error, \"\"))}V\"",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 18,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": [
+        "fastly_error_spike"
+      ]
+    },
+    {
+      "id": "resp_vary",
+      "name": "resp_vary",
+      "group": "B",
+      "label": "Response Vary",
+      "description": "Normalized response Vary header (lowercased, trimmed around commas, capped at 64 chars); empty when absent.",
+      "wire_slot": 79,
+      "vcl": "\"resp_vary\":\"%{json.escape(substr(std.tolower(regsuball(regsub(regsub(resp.http.Vary, \"^\\s+\", \"\"), \"\\s+$\", \"\"), \"\\s*,\\s*\", \",\")), 0, 64))}V\"",
+      "vcl_format": "\"resp_vary\":\"%{json.escape(substr(std.tolower(regsuball(regsub(regsub(resp.http.Vary, \"^\\s+\", \"\"), \"\\s+$\", \"\"), \"\\s*,\\s*\", \",\")), 0, 64))}V\"",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 22,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": [
+        "vary_fragmentation"
+      ]
+    },
+    {
+      "id": "cc_flags",
+      "name": "cc_flags",
+      "group": "B",
+      "label": "Cache-Control Flags",
+      "description": "Compact response Cache-Control directive summary (no-store, private, public, no-cache, must-revalidate, immutable, swr); empty when absent.",
+      "wire_slot": 80,
+      "vcl": "\"cc_flags\":\"%{json.escape(if(resp.http.Cache-Control == \"\", \"\", regsub(if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)no-store(,|\\s|$)\", \",no-store\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)private(,|\\s|$)\", \",private\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)public(,|\\s|$)\", \",public\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)no-cache(,|\\s|=|$)\", \",no-cache\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)must-revalidate(,|\\s|$)\", \",must-revalidate\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)immutable(,|\\s|$)\", \",immutable\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)stale-while-revalidate(,|\\s|=|$)\", \",swr\", \"\"), \"^,\", \"\")))}V\"",
+      "vcl_format": "\"cc_flags\":\"%{json.escape(if(resp.http.Cache-Control == \"\", \"\", regsub(if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)no-store(,|\\s|$)\", \",no-store\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)private(,|\\s|$)\", \",private\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)public(,|\\s|$)\", \",public\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)no-cache(,|\\s|=|$)\", \",no-cache\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)must-revalidate(,|\\s|$)\", \",must-revalidate\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)immutable(,|\\s|$)\", \",immutable\", \"\") + if(resp.http.Cache-Control ~ \"(?i)(^|,|\\s)stale-while-revalidate(,|\\s|=|$)\", \",swr\", \"\"), \"^,\", \"\")))}V\"",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 24,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": []
+    },
+    {
+      "id": "ddos_detected",
+      "name": "ddos_detected",
+      "group": "C",
+      "label": "DDoS Detected",
+      "description": "True when Fastly DDoS detection flagged the request (fastly.ddos_detected).",
+      "wire_slot": 81,
+      "vcl": "\"ddos_detected\":%{if(fastly.ddos_detected, \"1\", \"0\")}V",
+      "vcl_format": "\"ddos_detected\":%{if(fastly.ddos_detected, \"1\", \"0\")}V",
+      "duckdb_type": "BOOLEAN",
+      "typical_bytes": 18,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": [
+        "ddos_detection_events"
+      ]
+    },
+    {
+      "id": "req_is_range",
+      "name": "req_is_range",
+      "group": "A",
+      "label": "Range Request",
+      "description": "True when the request included a non-empty Range header.",
+      "wire_slot": 82,
+      "vcl": "\"req_is_range\":%{if(req.http.Range != \"\", \"1\", \"0\")}V",
+      "vcl_format": "\"req_is_range\":%{if(req.http.Range != \"\", \"1\", \"0\")}V",
+      "duckdb_type": "BOOLEAN",
+      "typical_bytes": 17,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": []
+    },
+    {
+      "id": "vcl_generation",
+      "name": "vcl_generation",
+      "group": "C",
+      "label": "VCL Generation",
+      "description": "Currently executing VCL purge generation number (req.vcl.generation); increments on purge-all.",
+      "wire_slot": 83,
+      "vcl": "\"vcl_generation\":%{if(req.vcl.generation > 0, std.itoa(req.vcl.generation), \"0\")}V",
+      "vcl_format": "\"vcl_generation\":%{if(req.vcl.generation > 0, std.itoa(req.vcl.generation), \"0\")}V",
+      "duckdb_type": "UINTEGER",
+      "typical_bytes": 20,
+      "individually_toggleable": true,
+      "default_off": true,
+      "required_by": []
+    },
+    {
       "id": "requests",
       "name": "requests",
       "group": "METRICS",
@@ -1567,7 +1680,8 @@
       "required_by": [
         "cache_collapse",
         "cache_hit_cliff",
-        "cache_pressure"
+        "cache_pressure",
+        "vary_fragmentation"
       ],
       "formatter": null,
       "unit": null,
@@ -1618,7 +1732,8 @@
         "credential_enumeration",
         "content_discovery",
         "tail_latency",
-        "image_optimization_opportunities"
+        "image_optimization_opportunities",
+        "vary_fragmentation"
       ],
       "formatter": null,
       "unit": null,
@@ -2574,6 +2689,110 @@
       "default_off": true
     },
     {
+      "id": "content_type",
+      "group": "B",
+      "label": "Content Type",
+      "description": "Normalized response Content-Type category (html, json, js, css, image, video, font, xml, text, binary, other; empty when absent). Low-cardinality.",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 22,
+      "required_by": [],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
+      "id": "fastly_error",
+      "group": "C",
+      "label": "Fastly Error Code",
+      "description": "Fastly VCL error code raised during the request (fastly.error); empty when no error occurred.",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 18,
+      "required_by": [
+        "fastly_error_spike"
+      ],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
+      "id": "resp_vary",
+      "group": "B",
+      "label": "Response Vary",
+      "description": "Normalized response Vary header (lowercased, trimmed around commas, capped at 64 chars); empty when absent.",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 22,
+      "required_by": [
+        "vary_fragmentation"
+      ],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
+      "id": "cc_flags",
+      "group": "B",
+      "label": "Cache-Control Flags",
+      "description": "Compact response Cache-Control directive summary (no-store, private, public, no-cache, must-revalidate, immutable, swr); empty when absent.",
+      "duckdb_type": "VARCHAR",
+      "typical_bytes": 24,
+      "required_by": [],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
+      "id": "ddos_detected",
+      "group": "C",
+      "label": "DDoS Detected",
+      "description": "True when Fastly DDoS detection flagged the request (fastly.ddos_detected).",
+      "duckdb_type": "BOOLEAN",
+      "typical_bytes": 18,
+      "required_by": [
+        "ddos_detection_events"
+      ],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
+      "id": "req_is_range",
+      "group": "A",
+      "label": "Range Request",
+      "description": "True when the request included a non-empty Range header.",
+      "duckdb_type": "BOOLEAN",
+      "typical_bytes": 17,
+      "required_by": [],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
+      "id": "vcl_generation",
+      "group": "C",
+      "label": "VCL Generation",
+      "description": "Currently executing VCL purge generation number (req.vcl.generation); increments on purge-all.",
+      "duckdb_type": "UINTEGER",
+      "typical_bytes": 20,
+      "required_by": [],
+      "formatter": null,
+      "unit": null,
+      "precision": null,
+      "individually_toggleable": true,
+      "default_off": true
+    },
+    {
       "id": "requests",
       "group": "METRICS",
       "label": "Requests",
@@ -2789,7 +3008,7 @@
       "requires": null,
       "note": null,
       "recommended_with": null,
-      "total_bytes": 298,
+      "total_bytes": 315,
       "default_bytes": 298,
       "fields": [
         "host",
@@ -2800,7 +3019,8 @@
         "referer",
         "req_bytes",
         "req_header_bytes",
-        "resp_header_content_encoding"
+        "resp_header_content_encoding",
+        "req_is_range"
       ]
     },
     {
@@ -2811,13 +3031,16 @@
       "requires": null,
       "note": null,
       "recommended_with": null,
-      "total_bytes": 96,
+      "total_bytes": 164,
       "default_bytes": 96,
       "fields": [
         "ttl",
         "age",
         "hits",
-        "digest"
+        "digest",
+        "content_type",
+        "resp_vary",
+        "cc_flags"
       ]
     },
     {
@@ -2828,7 +3051,7 @@
       "requires": null,
       "note": null,
       "recommended_with": null,
-      "total_bytes": 124,
+      "total_bytes": 180,
       "default_bytes": 124,
       "fields": [
         "pop",
@@ -2838,7 +3061,10 @@
         "server_region",
         "is_ipv6",
         "conn_requests",
-        "tls"
+        "tls",
+        "fastly_error",
+        "ddos_detected",
+        "vcl_generation"
       ]
     },
     {
@@ -4050,6 +4276,57 @@
         ],
         "initially_deferred": true
       }
+    },
+    {
+      "id": "vary_fragmentation",
+      "category": "edge",
+      "title": "Vary Cache Fragmentation",
+      "description": "URLs returning high-cardinality Vary headers (Cookie, User-Agent, or *) that fragment cache keys and reduce hit ratio",
+      "required_fields": [
+        "resp_vary",
+        "url",
+        "cache"
+      ],
+      "required_groups": [
+        "A",
+        "B"
+      ],
+      "result_limit": 15,
+      "cloud_rollup": {
+        "raw_only": true
+      }
+    },
+    {
+      "id": "ddos_detection_events",
+      "category": "security",
+      "title": "DDoS Detection Events",
+      "description": "Time windows where Fastly DDoS detection flagged requests (fastly.ddos_detected)",
+      "required_fields": [
+        "ddos_detected"
+      ],
+      "required_groups": [
+        "C"
+      ],
+      "result_limit": 15,
+      "cloud_rollup": {
+        "raw_only": true
+      }
+    },
+    {
+      "id": "fastly_error_spike",
+      "category": "origin",
+      "title": "Fastly Error Code Spikes",
+      "description": "Non-empty Fastly VCL error codes (fastly.error) spiking in the current window vs. baseline",
+      "required_fields": [
+        "fastly_error"
+      ],
+      "required_groups": [
+        "C"
+      ],
+      "result_limit": 15,
+      "cloud_rollup": {
+        "raw_only": true
+      }
     }
   ],
   "presets": {
@@ -4204,9 +4481,7 @@
     "proto",
     "ua",
     "referer",
-    "ttl",
-    "age",
-    "hits",
+    "req_is_range",
     "digest",
     "city",
     "region",
@@ -4221,12 +4496,12 @@
     "server_region",
     "tls",
     "is_ipv6",
-    "conn_requests",
+    "ddos_detected",
+    "vcl_generation",
     "waf_sig_ind",
     "edge_score_reason_ind",
     "waf",
     "waf_resp",
-    "waf_ms",
     "p_type",
     "p_desc",
     "ja3",
@@ -4254,6 +4529,38 @@
       "nulls": "omit",
       "coverage": "all_source_markers_v1",
       "position": 10
+    },
+    "content_type": {
+      "version": 1,
+      "kind": "categorical_count",
+      "empty": "include",
+      "nulls": "omit",
+      "coverage": "all_source_markers_v1",
+      "position": 13
+    },
+    "resp_vary": {
+      "version": 1,
+      "kind": "categorical_count",
+      "empty": "include",
+      "nulls": "omit",
+      "coverage": "all_source_markers_v1",
+      "position": 14
+    },
+    "cc_flags": {
+      "version": 1,
+      "kind": "categorical_count",
+      "empty": "include",
+      "nulls": "omit",
+      "coverage": "all_source_markers_v1",
+      "position": 15
+    },
+    "fastly_error": {
+      "version": 1,
+      "kind": "categorical_count",
+      "empty": "include",
+      "nulls": "omit",
+      "coverage": "all_source_markers_v1",
+      "position": 29
     }
   },
   "ip_sketch_fields": [

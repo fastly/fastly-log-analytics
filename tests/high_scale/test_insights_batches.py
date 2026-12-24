@@ -354,7 +354,7 @@ def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:
     assert "group_rollup_batches" not in queries
     assert "group_rollup_standalone" not in queries
     assert "group_window_perf" not in queries
-    assert len(client.calls) <= 28, f"Expected <= 28 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
+    assert len(client.calls) <= 31, f"Expected <= 31 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
     assert evaluator._MULTIPLEX_GROUPS == ()
     assert evaluator._MAX_WORKERS == 2
     assert evaluator._BACKGROUND_MAX_WORKERS == 2

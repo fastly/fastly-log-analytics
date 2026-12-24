@@ -24,11 +24,12 @@ pytestmark = pytest.mark.no_postgres
 _EXPECTED_HASHES = {
     "minimal": "sha256:d98b0aa865c766dadc1e4f957b3333c20ec697f1cd08f38db646023e0139072b",
     "standard": "sha256:e1a1b8533e060cf0854753471cbafb57cb193203f2fb9f596782a037cabeff49",
-    "security": "sha256:952000125d31847a898e79fa57403fc8f04a17b3fbe7a015078a8e4211e739d4",
+    "security": "sha256:5e124e665875234f44f9724e2b1b866049e9faa6c59f9c8258559665808405ef",
     "performance": "sha256:328dfbee6ed66b926285293bd1e047a19a370b80ab4c65230f8602266d9d7657",
     "streaming": "sha256:050d584c669f4bb8d975e543e7fcb2fe38290b6b4ebb780ddb430b17729da4d4",
-    "full": "sha256:3172ebc57a2f108d224f02c26013d54a8b183af2076999f9eac070a926f51801",
-    "all_with_tls_cipher": "sha256:8e6e55884e99cd767e1cd8d809cd00e4e67d96ea4635a9e555a1b59a9c8693c0",
+    "full": "sha256:11210267aa848f9595bc44207b4e683a153118d0e9a3e4c02c9a6e7ef52aae4a",
+    "all_with_tls_cipher": "sha256:0edc6f36c6e95ec977cf1a3578807391226d502e499b3f39f2c9a083770ca3ff",
+    "all_with_new_7": "sha256:15a87019ad0c427b91539d376613fa6e3d26786f6b044733c89ca6407aa2f5c0",
 }
 
 
@@ -37,6 +38,19 @@ def test_preset_log_formats_and_hashes_are_byte_identical() -> None:
     configs["all_with_tls_cipher"] = {
         "groups": list(PRESETS["full"]["groups"]),
         "field_overrides": {"tls_cipher": True},
+    }
+    configs["all_with_new_7"] = {
+        "groups": list(PRESETS["full"]["groups"]),
+        "field_overrides": {
+            "tls_cipher": True,
+            "content_type": True,
+            "fastly_error": True,
+            "resp_vary": True,
+            "cc_flags": True,
+            "ddos_detected": True,
+            "req_is_range": True,
+            "vcl_generation": True,
+        },
     }
     for name, cfg in configs.items():
         _ = generate_log_format(cfg)

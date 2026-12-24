@@ -591,6 +591,11 @@ def _field_sql_column(field: str) -> str:
     col_name = _FIELD_DIMENSIONS.get(field)
     if col_name is None:
         if VALID_NAME_RE.fullmatch(field) and field not in _UNSUPPORTED:
+            if field in _ROUNDED_INT_DIMENSIONS:
+                return (
+                    f"if(toFloat64OrNull(custom_fields['{field}']) IS NULL, '', "
+                    f"toString(toInt64(round(toFloat64OrNull(custom_fields['{field}'])))))"
+                )
             return f"custom_fields['{field}']"
         raise ValueError(f"unsupported dashboard card field for high-scale: {field}")
     if col_name in {"client_ip", "country", "url", "cmcd", "custom_fields"}:

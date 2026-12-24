@@ -289,7 +289,7 @@ impl RequestSchema {
             .into_iter()
             .map(|(_, id, col, _)| (id, col))
             .collect();
-        const LEGACY_SHIPPED_WIRE_SLOTS: &[usize] = &[56, 73, 76];
+        const LEGACY_SHIPPED_WIRE_SLOTS: &[usize] = &[56, 73, 76, 77, 83];
         let mut legacy_tail_gaps = Vec::new();
         if !custom.is_empty() {
             for &gap_start in LEGACY_SHIPPED_WIRE_SLOTS.iter().rev() {
@@ -1947,7 +1947,7 @@ mod tests {
             }))
         };
         let original = schema(fields);
-        assert_eq!(original.hash(), "b70dc4ba3f003e52");
+        assert_eq!(original.hash(), "48a14023cce69484");
         assert_eq!(schema(committed).hash(), original.hash());
         assert_eq!(schema(sql_only).hash(), original.hash());
     }

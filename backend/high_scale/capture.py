@@ -71,6 +71,13 @@ _INSIGHT_FIELDS_V1 = (
     "transport",
     "waf_sig",
     None,  # Bit 21: Threat Intel needs a non-null proxy type, not just the key.
+    "content_type",
+    "fastly_error",
+    "resp_vary",
+    "cc_flags",
+    "ddos_detected",
+    "req_is_range",
+    "vcl_generation",
 )
 _INSIGHT_BITS = {name: 1 << index for index, name in enumerate(_INSIGHT_FIELDS_V1) if name is not None}
 PROXY_TYPE_OBSERVED = 1 << 21

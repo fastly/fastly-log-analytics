@@ -1455,4 +1455,38 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
       Object.assign(summaryProjectionLimits, prevLimits);
     }
   });
+
+  it("merges conn_reuse bins from new summaries with legacy all_fields/conn_requests", async () => {
+    const legacy = await decodeSecuritySummary(summaryParquet([
+      { ts: Date.UTC(2027, 0, 16, 0, 1, 0), ip: "10.0.0.1", tls: "fp", cipher: "c", hdr: 128, conn: 1, v6: false, ptype: "", waf: null },
+      { ts: Date.UTC(2027, 0, 16, 0, 2, 0), ip: "10.0.0.2", tls: "fp", cipher: "c", hdr: 128, conn: 25, v6: false, ptype: "", waf: null },
+    ]));
+    const binned = await decodeSecuritySummary(summaryParquet([
+      { ts: Date.UTC(2027, 0, 16, 1, 1, 0), ip: "10.0.0.3", tls: "fp", cipher: "c", hdr: 128, conn: null, v6: false, ptype: "", waf: null },
+    ]));
+    expect(legacy).not.toBeNull();
+    expect(binned).not.toBeNull();
+    binned!.groups.add("bins/conn_reuse");
+    binned!.bins.set("conn_reuse", new Map([
+      ["1 (New)", new Map([[Date.UTC(2027, 0, 16, 1, 0, 0), 3]])],
+      [">100", new Map([[Date.UTC(2027, 0, 16, 1, 0, 0), 2]])],
+    ]));
+    const out = await securityAggregatesFromRollup(
+      {
+        files: [
+          { key: "legacy.parquet", summary: legacy! },
+          { key: "binned.parquet", summary: binned! },
+        ],
+        dataFromMs: Date.UTC(2027, 0, 16, 0, 0, 0),
+        dataThroughMs: Date.UTC(2027, 0, 16, 2, 0, 0),
+      },
+      { sections: ["conn_reuse_dist"] },
+    );
+    expect(out?.conn_reuse_dist).toEqual([
+      { bucket: "1 (New)", count: 4 },
+      { bucket: "21-100", count: 1 },
+      { bucket: ">100", count: 2 },
+    ]);
+    expect(out?.rollup.lower_bound).toEqual([]);
+  });
 });

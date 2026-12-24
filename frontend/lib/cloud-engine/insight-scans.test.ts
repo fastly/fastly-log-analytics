@@ -20,6 +20,7 @@ const SEEDED_FIELDS = [
   "resp_bytes", "ttl", "hits", "age", "oretries", "resp_header_content_encoding",
   "server_region", "ttfb", "req_bytes", "req_header_bytes", "oconnect_ms", "ploss", "rtt_var", "retrans",
   "metro", "tcp_rtt", "c_type", "c_speed", "delivery_rate", "conn_requests", "lat", "lon", "is_shield", "edge_sid",
+  "resp_vary", "ddos_detected", "fastly_error",
 ];
 
 const engine = getDuckDBEngine();
@@ -142,6 +143,8 @@ async function seedRichHistory(nonAuth403 = false, includeAllCloudExtras = false
     SELECT 'current', epoch_ms(${current}), ${current}, '/ok', '198.51.100.22', 200, 'GB', 't13_dist_fp', 'IAD', -33.87, 151.21, 5000, FALSE FROM range(3)`);
   await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, ip, status, country, ua, ja4)
     SELECT 'current', epoch_ms(${current} - 200000 + range * 10000), ${current} - 200000 + range * 10000, '/poll', '198.51.100.23', 200, 'GB', 'CustomClient/1.0', 't13_cadence_fp' FROM range(15)`);
+  await engine.executeSql(`INSERT INTO requests (scoped_key, timestamp, ts_ms, url, status, cache, resp_vary, ddos_detected, fastly_error)
+    SELECT 'current', epoch_ms(${current}), ${current}, '/vary-frag', 200, 'MISS', 'cookie,accept-encoding', TRUE, 'ERANGE' FROM range(25)`);
 }
 
 describe("local Parquet insight scans", () => {
@@ -479,7 +482,7 @@ describe("local Parquet insight scans", () => {
       expect(card.items.length, `${card.id} should detect the seeded anomaly`).toBeGreaterThan(0);
       expect(card.severity).not.toBe("clean");
     }
-    expect(result.window_total_requests).toBe(1034);
+    expect(result.window_total_requests).toBe(1059);
     expect(result.insights.find((card) => card.id === "cache_collapse")?.items[0])
       .toMatchObject({ label: "/login", current_val: 0, baseline_val: 100 });
     expect(result.insights.find((card) => card.id === "latency_regression")?.items[0].current_val).toBe(3000);
