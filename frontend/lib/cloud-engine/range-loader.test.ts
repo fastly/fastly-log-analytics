@@ -1741,6 +1741,7 @@ describe("Cloud first-page analytical range loading", () => {
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
         { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `198.51.100.${i % 250}`) },
+        { name: "meta", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(150)) },
         { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(260)) },
         { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(260)}`) },
         { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
@@ -1754,8 +1755,11 @@ describe("Cloud first-page analytical range loading", () => {
       size: bytes.byteLength,
       etag: "\"etag-sess\"",
     };
-    const pass1Plan = planParquetProjection(await readWholeParquetFooter(bytes), new Set(["timestamp", "ip", "status"]));
+    const pass1Plan = planParquetProjection(await readWholeParquetFooter(bytes), new Set(["timestamp", "ip", "meta", "status"]));
+    const pass1Bytes = pass1Plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
     expect(pass1Plan.ranges.length).toBeGreaterThanOrEqual(20);
+    expect(pass1Bytes / bytes.byteLength).toBeGreaterThanOrEqual(0.2);
+    expect(pass1Bytes / bytes.byteLength).toBeLessThan(0.45);
     vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
 
     const wholeCache = new Map<string, ArrayBuffer>();
@@ -1775,7 +1779,7 @@ describe("Cloud first-page analytical range loading", () => {
     });
 
     const pass1 = await ensureCloudRange(from, to, signal, ["request"], {
-      projection: { columns: ["timestamp", "ip", "status"] },
+      projection: { columns: ["timestamp", "ip", "meta", "status"] },
     });
     expect(await pass1.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     pass1.release?.();
@@ -1788,6 +1792,64 @@ describe("Cloud first-page analytical range loading", () => {
 
     expect(networkWholeFetches).toBe(1);
     expect(dataRangeCalls).toBe(0);
+  });
+
+  it("keeps a narrow ~5% multi-row-group projection ranged on a 6-8 MiB compact instead of downloading it whole", async () => {
+    const rgRows = 500;
+    const rowGroups = 20;
+    const totalRows = rgRows * rowGroups;
+    let seed = 23;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `198.51.100.${i % 250}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(330)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/${randStr(330)}`) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(6 * 1024 * 1024);
+    expect(bytes.byteLength).toBeLessThan(8 * 1024 * 1024);
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=12/day=24/hour=04/compact=c20-narrow.parquet",
+      end: new Date(Date.now() + 60_000).toISOString(),
+      size: bytes.byteLength,
+      etag: "\"etag-narrow-c20\"",
+    };
+    const plan = planParquetProjection(await readWholeParquetFooter(bytes), new Set(["timestamp", "ip", "status"]));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plan.ranges.length).toBeGreaterThanOrEqual(20);
+    expect(plannedBytes / bytes.byteLength).toBeLessThan(0.1);
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    let dataRangeCalls = 0;
+    let dataRangeBytes = 0;
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      if (end < bytes.byteLength) {
+        dataRangeCalls++;
+        dataRangeBytes += end - start;
+      }
+      return bytes.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+
+    const read = await ensureCloudRange(from, to, signal, ["request"], {
+      projection: { columns: ["timestamp", "ip", "status"] },
+    });
+    expect(await read.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+    read.release?.();
+
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(dataRangeCalls).toBeLessThanOrEqual(plan.ranges.length);
+    expect(dataRangeCalls).toBeGreaterThan(0);
+    expect(dataRangeBytes).toBeLessThan(bytes.byteLength * 0.2);
   });
 
   it("reuses a cached whole file across a second projection pass with zero footer or range reads", async () => {
