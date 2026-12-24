@@ -813,6 +813,7 @@ def network_health(
             "sec": sorted(sections) if sections is not None else None,
             "m": str(getattr(req, "metric", "health_score") or "health_score"),
             "eo": _is_service_edge_only(service.service_id),
+            "t": request_aggregates_read_table(),
         },
     )
     if (hit := _fast_model_hit(memo_key)) is not None:

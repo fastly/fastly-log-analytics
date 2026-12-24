@@ -2116,6 +2116,52 @@ def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings,
 
 
 @pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("dual_write", "read_v2", "expected_tables"),
+    [
+        (None, None, ("request_aggregates",)),
+        ("1", None, ("request_aggregates", "request_aggregates_v2")),
+        (None, "1", ("request_aggregates", "request_aggregates_v2")),
+        ("1", "1", ("request_aggregates", "request_aggregates_v2")),
+    ],
+)
+def test_stale_batch_probe_includes_agg_v2_when_flag_enabled(
+    settings,
+    monkeypatch,
+    dual_write: str | None,
+    read_v2: str | None,
+    expected_tables: tuple[str, ...],
+) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    if dual_write is None:
+        monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
+    else:
+        monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", dual_write)
+    if read_v2 is None:
+        monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    else:
+        monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", read_v2)
+
+    probe_sqls: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        probe_sqls.append(data["query"])
+        return []
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        assert c._filter_empty_stale_batches("svc_alpha", "request_aggregate", {bid: 1}) == {bid}
+    finally:
+        c.close()
+
+    assert len(probe_sqls) == len(expected_tables)
+    for table, sql in zip(expected_tables, probe_sqls, strict=True):
+        assert f"FROM `{table}` " in sql
+        assert f"PREWHERE dimension = 'status' AND batch_id IN (toUUID('{bid}'))" in sql
+
+
+@pytest.mark.no_postgres
 def test_request_aggregates_v2_dual_write_delete_and_derived_cleanup(settings, monkeypatch) -> None:
     bid = "123e4567-e89b-12d3-a456-426614174000"
     recent_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")

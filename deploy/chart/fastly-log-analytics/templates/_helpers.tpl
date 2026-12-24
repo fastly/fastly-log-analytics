@@ -116,6 +116,14 @@ plus ClickHouse analytical store settings.
 - name: CLICKHOUSE_SECURE
   value: {{ .Values.config.clickhouseSecure | quote }}
 {{- end }}
+{{- if .Values.config.highScaleAggV2DualWrite }}
+- name: HIGH_SCALE_AGG_V2_DUAL_WRITE
+  value: "true"
+{{- end }}
+{{- if .Values.config.highScaleAggV2Read }}
+- name: HIGH_SCALE_AGG_V2_READ
+  value: "true"
+{{- end }}
 {{- if include "fastly-log-analytics.hasSecret" . }}
 - name: VALKEY_URL
   valueFrom:

@@ -1154,6 +1154,7 @@ def security_aggregates(
             "b": int(bucket_seconds),
             "sec": sorted(sections) if sections is not None else None,
             "m": bool(mask_ips),
+            "t": request_aggregates_read_table(),
         },
     )
     if (cached := _security_memo.get_with_telemetry(memo_key)) is not None:
@@ -1175,6 +1176,7 @@ def security_aggregates(
                     "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
                     "b": int(bucket_seconds),
                     "m": bool(mask_ips),
+                    "t": request_aggregates_read_table(),
                 },
             )
             if is_real_ch
@@ -1530,6 +1532,7 @@ def _top_bots(
                 "n": n,
                 "w": scope.where,
                 "p": sorted((k, str(v)) for k, v in scope.params.items() if k not in ("start", "end")),
+                "t": request_aggregates_read_table(),
             },
         )
         if (cached := _security_memo.get(memo_key)) is not None:
@@ -1656,6 +1659,7 @@ def top_bots(
             "s": normalize_cache_bound(scope.start) if is_real_ch else scope.start.isoformat(),
             "e": normalize_cache_bound(scope.end) if is_real_ch else scope.end.isoformat(),
             "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
+            "t": request_aggregates_read_table(),
         },
     )
     if (cached := _security_memo.get_with_telemetry(memo_key)) is not None:
