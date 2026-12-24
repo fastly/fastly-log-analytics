@@ -313,6 +313,11 @@ _TTL_BOUNDARY_GRACE = timedelta(minutes=10)
 # (113 columns) a Wide insert allocates ~460–500 MiB of per-file I/O buffers and trips the 512 MiB limit.
 _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 6 * 1024 * 1024
 _ESTIMATED_REQUEST_FACTS_ROW_BYTES = 1024
+_MIN_REQUEST_FACTS_ROW_BYTES = 256
+_MAX_REQUEST_FACTS_ROW_BYTES = 65536
+_REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR = 0.90
+_REQUEST_FACTS_ROW_BYTES_EMA_ALPHA_UP = 0.50
+_REQUEST_FACTS_ROW_BYTES_EMA_ALPHA_DOWN = 0.10
 _CH_MEMORY_LIMIT_EXCEEDED = 241
 
 
@@ -333,7 +338,7 @@ def _zstd_content_size(payload: bytes) -> int | None:
     return size
 
 
-def _insert_chunk_limits(table: str) -> tuple[int, int | None]:
+def _insert_chunk_limits(table: str, *, row_bytes_ema: float | None = None) -> tuple[int, int | None]:
     chunk_rows = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
     if table != "request_facts":
         return chunk_rows, None
@@ -341,7 +346,11 @@ def _insert_chunk_limits(table: str) -> tuple[int, int | None]:
         1,
         int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
     )
-    return min(chunk_rows, max(1, max_chunk_bytes // _ESTIMATED_REQUEST_FACTS_ROW_BYTES)), max_chunk_bytes
+    if row_bytes_ema is None:
+        est_rows = max(1, max_chunk_bytes // _ESTIMATED_REQUEST_FACTS_ROW_BYTES)
+    else:
+        est_rows = max(1, int(max_chunk_bytes * _REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR / row_bytes_ema))
+    return min(chunk_rows, est_rows), max_chunk_bytes
 
 
 def _count_ttl_expired_rows(
@@ -379,6 +388,30 @@ class BaseClickHouseBatchAdapter:
         self._client = client
         self._batch_locks: LRUCache[str, threading.Lock] = LRUCache(maxsize=_MAX_CACHED_BATCH_LOCKS)
         self._batch_locks_guard = threading.Lock()
+        self._row_bytes_ema_lock = threading.Lock()
+        self._request_facts_row_bytes_ema: float | None = None
+
+    def _get_request_facts_row_bytes_ema(self) -> float | None:
+        with self._row_bytes_ema_lock:
+            return self._request_facts_row_bytes_ema
+
+    def _record_request_facts_row_bytes(self, uncomp_bytes: int, row_count: int) -> None:
+        if row_count <= 0 or uncomp_bytes <= 0:
+            return
+        observed = min(
+            _MAX_REQUEST_FACTS_ROW_BYTES,
+            max(_MIN_REQUEST_FACTS_ROW_BYTES, uncomp_bytes / row_count),
+        )
+        with self._row_bytes_ema_lock:
+            prev = (
+                float(_ESTIMATED_REQUEST_FACTS_ROW_BYTES)
+                if self._request_facts_row_bytes_ema is None
+                else self._request_facts_row_bytes_ema
+            )
+            alpha = (
+                _REQUEST_FACTS_ROW_BYTES_EMA_ALPHA_UP if observed > prev else _REQUEST_FACTS_ROW_BYTES_EMA_ALPHA_DOWN
+            )
+            self._request_facts_row_bytes_ema = prev + alpha * (observed - prev)
 
     def delete_batch_rows(self, table: str, batch_id: str) -> None:
         self._client.delete_batch_rows(table, batch_id)
@@ -465,7 +498,8 @@ class BaseClickHouseBatchAdapter:
                 last_publication_at = _monotonic()
                 self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
                 self._client.delete_derived_batch_rows(table, batch_uuid, service_id=batch.service_id)
-            effective_rows, max_chunk_bytes = _insert_chunk_limits(table)
+            row_bytes_ema = self._get_request_facts_row_bytes_ema() if table == "request_facts" else None
+            effective_rows, max_chunk_bytes = _insert_chunk_limits(table, row_bytes_ema=row_bytes_ema)
             inserted_any = False
             ts_min: datetime | None = None
             ts_max: datetime | None = None
@@ -494,15 +528,25 @@ class BaseClickHouseBatchAdapter:
                         encoded = native_rb_encoder(row_chunk) if row_chunk else None
                         if encoded is not None and insert_rb is not None:
                             rb_zstd, chunk_min, chunk_max = encoded
-                            if max_chunk_bytes is not None and len(row_chunk) > 1:
+                            if max_chunk_bytes is not None and row_chunk:
                                 uncomp_bytes = _zstd_content_size(rb_zstd)
-                                if uncomp_bytes is not None and uncomp_bytes > max_chunk_bytes:
-                                    mid = len(row_chunk) // 2
-                                    est_rows = max(1, int(len(row_chunk) * max_chunk_bytes * 0.95 / uncomp_bytes))
-                                    effective_rows = min(effective_rows, est_rows)
-                                    pending_rows.append(row_chunk[mid:])
-                                    pending_rows.append(row_chunk[:mid])
-                                    continue
+                                if uncomp_bytes is not None:
+                                    self._record_request_facts_row_bytes(uncomp_bytes, len(row_chunk))
+                                    if len(row_chunk) > 1 and uncomp_bytes > max_chunk_bytes:
+                                        mid = len(row_chunk) // 2
+                                        est_rows = max(
+                                            1,
+                                            int(
+                                                len(row_chunk)
+                                                * max_chunk_bytes
+                                                * _REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR
+                                                / uncomp_bytes
+                                            ),
+                                        )
+                                        effective_rows = min(effective_rows, est_rows)
+                                        pending_rows.append(row_chunk[mid:])
+                                        pending_rows.append(row_chunk[:mid])
+                                        continue
                             _maybe_heartbeat()
                             try:
                                 insert_rb(
