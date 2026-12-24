@@ -2138,22 +2138,50 @@ fn streaming_partial_roundtrips_and_matches_legacy_pack() {
     let packed_owned = acc.encode_packed_owned(4096).unwrap();
     assert_eq!(packed_owned, packed_ref);
 
-    let mut truncated = packed_ref.clone();
-    truncated.last_mut().unwrap().truncate(1);
+    let mut tagged_truncated = packed_ref.clone();
+    tagged_truncated.last_mut().unwrap().truncate(1);
     assert_eq!(
-        Acc::decode_packed_partial(truncated, Unit::Hour)
+        Acc::decode_packed_partial(tagged_truncated, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable:parts_tag")
+    );
+
+    let mut tagged_trailing = packed_ref.clone();
+    tagged_trailing
+        .last_mut()
+        .unwrap()
+        .extend_from_slice(b"corrupt-trailing-frame");
+    assert_eq!(
+        Acc::decode_packed_partial(tagged_trailing, Unit::Hour)
+            .err()
+            .as_deref(),
+        Some("partial_unreadable:parts_tag")
+    );
+
+    let mut legacy_truncated = packed_ref;
+    let parsed = parse_packed_header(&legacy_truncated[0]).unwrap();
+    let mut legacy_head = vec![0u8; PACKED_LEGACY_HEAD];
+    legacy_head[..PACKED_LEGACY_MAGIC.len()].copy_from_slice(PACKED_LEGACY_MAGIC);
+    legacy_head[5..9].copy_from_slice(&(parsed.parts as u32).to_le_bytes());
+    legacy_head[9..17].copy_from_slice(&parsed.raw_len.to_le_bytes());
+    legacy_head.extend_from_slice(&legacy_truncated[0][parsed.head_len..]);
+    legacy_truncated[0] = legacy_head;
+    let mut legacy_with_trailing = legacy_truncated.clone();
+    legacy_truncated.last_mut().unwrap().truncate(1);
+    assert_eq!(
+        Acc::decode_packed_partial(legacy_truncated, Unit::Hour)
             .err()
             .as_deref(),
         Some("partial_unreadable:eof")
     );
 
-    let mut with_trailing = packed_ref;
-    with_trailing
+    legacy_with_trailing
         .last_mut()
         .unwrap()
         .extend_from_slice(b"corrupt-trailing-frame");
     assert_eq!(
-        Acc::decode_packed_partial(with_trailing, Unit::Hour)
+        Acc::decode_packed_partial(legacy_with_trailing, Unit::Hour)
             .err()
             .as_deref(),
         Some("partial_unreadable:trailing")

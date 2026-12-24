@@ -2008,7 +2008,9 @@ mod tests {
                 let parsed_v5 = parse_packed_header(&packed[0]).expect("parse v5");
                 legacy_head[9..17].copy_from_slice(&parsed_v5.raw_len.to_le_bytes());
                 legacy_head.extend_from_slice(&packed[0][parsed_v5.head_len..]);
-                let legacy_torn = vec![legacy_head, rebuilt[1].clone()];
+                let mut corrupt_p1 = rebuilt[1].clone();
+                corrupt_p1[0] ^= 0xff;
+                let legacy_torn = vec![legacy_head, corrupt_p1];
                 let legacy_err = match Acc::decode_packed_partial(legacy_torn, Unit::Hour) {
                     Ok(_) => panic!("expected torn legacy multipart partial to fail"),
                     Err(err) => err,
