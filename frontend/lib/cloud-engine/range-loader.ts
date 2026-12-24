@@ -18,6 +18,7 @@ import {
 import {
   effectiveProjectedColumnCount,
   prefersWholeForWideProjection,
+  resetProjectedReadCache,
   WIDE_PROJECTION_MIN_COLUMNS,
   wholeFileIdentity,
 } from "./dashboard/projected-read";
@@ -232,6 +233,7 @@ export function resetRangeLoaderCache(): void {
   activeFlightControllers.clear();
   inflightFooters.clear();
   inflightProjections.clear();
+  resetProjectedReadCache();
   source.clearMemoryCache?.();
 }
 
