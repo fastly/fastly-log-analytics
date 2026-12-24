@@ -99,7 +99,7 @@ def _network_from_records(records: list[tuple[str, dict[str, Any]]]) -> Any:
                 "SELECT toDateTime('2026-11-24 16:00:00', 'UTC') AS event_timestamp, "
                 "CAST(map(), 'Map(String, String)') AS custom_fields WHERE 0"
             )
-            select, _ = sql.split(" FROM request_facts WHERE ", 1)
+            select, _ = sql.split(" FROM request_facts PREWHERE ", 1)
             query = f"{select} FROM ({source}) GROUP BY bucket ORDER BY bucket"
             output = str(chdb.query(query, "JSONEachRow"))
             return [json.loads(line) for line in output.splitlines()]
@@ -228,10 +228,14 @@ def test_value_summary_performance_only_prefix_cache_waf_null_and_half_open() ->
     assert res_perf.performance.p99_latency_ms == 42.5
 
     bucket_sql = next(sql for sql, _ in calls if "value:combined_buckets" in sql)
+    assert "PREWHERE service_id={service_id:String}" in bucket_sql
     assert "event_timestamp < {end:DateTime64(3)}" in bucket_sql
-    cache = "custom_fields['cache']"
-    assert f"countIf({ch_outcome_in(cache, 'hit')}) AS hit_cnt" in bucket_sql
-    assert f"countIf({ch_outcome_in(cache, 'miss')}) AS miss_cnt" in bucket_sql
+    assert "1=1" not in bucket_sql
+    assert "GROUP BY bucket, _cache_raw" in bucket_sql
+    assert f"{ch_outcome_in('_cache_raw', 'hit')} AS _is_hit" in bucket_sql
+    assert f"{ch_outcome_in('_cache_raw', 'miss')} AS _is_miss" in bucket_sql
+    assert "sumIf(_rows, _is_hit) AS hit_cnt" in bucket_sql
+    assert "sumIf(_rows, _is_miss) AS miss_cnt" in bucket_sql
 
     req_sec = ValueSummaryRequest(
         filters={},
@@ -748,3 +752,378 @@ def test_assets_aggregates_strips_query_includes_zstd_and_reports_missing_fields
     assert "url_lower LIKE '%.js'" not in dims_sql
     assert "'zstd'" in dims_sql
     assert res.missing_fields == ["ttl", "resp_header_content_encoding"]
+
+
+def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
+    pytest.importorskip("chdb")
+    import re
+
+    from chdb.session import Session
+
+    from backend.core.cache_state import ch_ratio_predicates
+    from backend.high_scale._common import build_published_facts_where
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    def _legacy_combined_buckets_sql(
+        service_id: str,
+        start_time: str,
+        end_time: str,
+        filters: dict[str, Any],
+        bucket_sec: int,
+        wanted: set[str],
+    ) -> tuple[str, dict[str, Any]]:
+        where, params = build_published_facts_where(service_id, start_time, end_time, filters, end_inclusive=False)
+        cache = "custom_fields['cache']"
+        hit_cond = ch_outcome_in(cache, "hit")
+        miss_cond = ch_outcome_in(cache, "miss")
+        pass_cond = ch_outcome_in(cache, "pass")
+        synth_cond = ch_outcome_in(cache, "synthetic")
+        origin_cond = ch_outcome_in(cache, "miss", "pass", "error")
+        hit_ratio_num, hit_ratio_den = ch_ratio_predicates("hit_ratio", cache)
+        shield_cond = (
+            "(lower(custom_fields['is_shield']) IN ('true', '1') OR lower(custom_fields['edge']) IN ('false', '0'))"
+        )
+        waf_cond = "lower(custom_fields['waf']) IN ('1', 'true')"
+        info_waf_re = (
+            "^(bot-analysis|datacenter|site-flagged-ip|tor-exit|corporate-proxy|"
+            "residential-proxy|public-proxy|vpn|verified-bot([.][a-z0-9_.-]+)?|"
+            "suspected-(bad-)?bot([.][a-z0-9_.-]+)?|site[.][a-z0-9_.-]+)$"
+        )
+        has_attack_waf_sig = (
+            f"arrayExists(t -> t != '' AND NOT match(lower(t), '{info_waf_re}'), "
+            "splitByRegexp('[,[:space:]]+', custom_fields['waf_sig']))"
+        )
+        waf_block_cond = f"{waf_cond} AND custom_fields['waf_resp'] = '406'"
+        waf_log_cond = (
+            f"{waf_cond} AND custom_fields['waf_resp'] != '406' "
+            f"AND custom_fields['waf_sig'] != '' AND {has_attack_waf_sig}"
+        )
+        waf_pass_cond = (
+            f"{waf_cond} AND custom_fields['waf_resp'] = '200' "
+            f"AND (custom_fields['waf_sig'] = '' OR NOT ({has_attack_waf_sig}))"
+        )
+        elapsed_us_expr = "(toFloat64OrNull(custom_fields['elapsed']) / 1000.0 * 1000.0)"
+        bytes_expr = "toInt64OrZero(coalesce(nullIf(custom_fields['resp_bytes'], ''), custom_fields['bytes']))"
+        proto_expr = "upper(trimBoth(coalesce(nullIf(custom_fields['proto'], ''), custom_fields['protocol'])))"
+        tls_expr = "lower(trimBoth(coalesce(nullIf(custom_fields['tls_version'], ''), custom_fields['tls'])))"
+        ssl_expr = "lower(custom_fields['is_ssl'])"
+        ipv6_expr = "coalesce(nullIf(custom_fields['is_ipv6'], ''), custom_fields['ipv6'])"
+        cols = [
+            f"toDateTime(intDiv(toUInt32(event_timestamp), {bucket_sec}) * {bucket_sec}, 'UTC') AS bucket",
+            "count() AS total",
+        ]
+        if {"overview", "caching", "performance"} & wanted:
+            cols.extend(
+                [
+                    f"countIf({hit_cond}) AS hit_cnt",
+                    f"countIf({miss_cond}) AS miss_cnt",
+                    f"countIf({pass_cond}) AS pass_cnt",
+                    f"countIf({synth_cond}) AS synth_cnt",
+                ]
+            )
+        if {"overview", "caching"} & wanted:
+            cols.extend(
+                [
+                    f"sumIf({bytes_expr}, {hit_cond}) AS bandwidth_saved",
+                    f"sum({bytes_expr}) AS total_bytes",
+                    f"countIf({origin_cond}) AS origin_cnt",
+                ]
+            )
+        if "caching" in wanted:
+            cols.extend(
+                [
+                    f"countIf({shield_cond} AND {hit_ratio_num}) AS shield_hit",
+                    f"countIf({shield_cond} AND {hit_ratio_den}) AS shield_cacheable",
+                ]
+            )
+        if {"overview", "security", "bots"} & wanted:
+            cols.extend(
+                [
+                    f"countIf({waf_block_cond}) AS threats_cnt",
+                    "countIf(custom_fields['waf'] != '' AND custom_fields['waf'] != '-') AS waf_sample_cnt",
+                    f"countIf({waf_cond}) AS waf_inspected",
+                ]
+            )
+        if {"overview", "performance"} & wanted:
+            cols.extend(
+                [
+                    f"sumIf({elapsed_us_expr}, {hit_cond}) AS sum_hit_elapsed",
+                    f"countIf({elapsed_us_expr} IS NOT NULL AND {hit_cond}) AS cnt_hit_elapsed",
+                    f"sumIf({elapsed_us_expr}, {miss_cond}) AS sum_miss_elapsed",
+                    f"countIf({elapsed_us_expr} IS NOT NULL AND {miss_cond}) AS cnt_miss_elapsed",
+                ]
+            )
+        if {"security", "bots"} & wanted:
+            cols.extend(
+                [
+                    f"countIf({waf_block_cond}) AS waf_blocked",
+                    f"countIf({waf_log_cond}) AS waf_logged",
+                    f"countIf({waf_pass_cond}) AS waf_passed",
+                    "countIf(custom_fields['waf_sig'] != '') AS waf_sig_cnt",
+                ]
+            )
+        if "network" in wanted:
+            cols.extend(
+                [
+                    f"countIf({proto_expr} NOT IN ('', '-', 'NULL')) AS proto_sample_cnt",
+                    f"countIf({proto_expr} IN ('3.0', '3', 'HTTP/3', 'HTTP/3.0', 'H3')) AS http3_cnt",
+                    f"countIf({proto_expr} IN ('2.0', '2', 'HTTP/2', 'HTTP/2.0', 'H2')) AS h2_cnt",
+                    f"countIf({proto_expr} IN ('1.1', 'HTTP/1.1')) AS h11_cnt",
+                    "total - http3_cnt - h2_cnt - h11_cnt AS other_proto_cnt",
+                    f"countIf({ssl_expr} IN ('true', '1', 'false', '0') OR {tls_expr} NOT IN ('', '-', 'null')) AS tls_sample_cnt",
+                    f"countIf({ssl_expr} IN ('true', '1') OR ({ssl_expr} NOT IN ('false', '0') AND {tls_expr} NOT IN ('', '-', 'null'))) AS tls_cnt",
+                    f"countIf(lower({ipv6_expr}) IN ('true', '1')) AS ipv6_cnt",
+                    f"countIf(lower({ipv6_expr}) IN ('true', '1', 'false', '0')) AS ipv6_sample_cnt",
+                ]
+            )
+        if "bots" in wanted:
+            cols.extend(
+                [
+                    "countIf(custom_fields['_bot_name'] != '') AS bot_requests",
+                    "countIf(positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0) AS verified_bots",
+                    "countIf(custom_fields['ua'] != '') AS ua_cnt",
+                ]
+            )
+        return (f"SELECT {', '.join(cols)} FROM request_facts WHERE {where} GROUP BY bucket ORDER BY bucket", params)
+
+    rows = [
+        (
+            "2026-11-24 16:00:10",
+            "US",
+            {
+                "cache": "HIT",
+                "resp_bytes": "100",
+                "elapsed": "1200",
+                "is_shield": "true",
+                "waf": "1",
+                "waf_resp": "406",
+                "waf_sig": "sqli",
+                "proto": "HTTP/3",
+                "tls": "TLSv1.3",
+                "is_ipv6": "true",
+                "_bot_name": "BotA",
+                "ua": "ua1",
+            },
+        ),
+        (
+            "2026-11-24 16:00:20",
+            "US",
+            {
+                "cache": " hit-cluster ",
+                "resp_bytes": "200",
+                "elapsed": "",
+                "edge": "false",
+                "waf": "true",
+                "waf_resp": "200",
+                "waf_sig": "bot-analysis,sqli",
+                "proto": "2.0",
+                "is_ssl": "true",
+                "ipv6": "1",
+            },
+        ),
+        (
+            "2026-11-24 16:00:30",
+            "US",
+            {
+                "cache": "HIT-WAIT-CLUSTER",
+                "bytes": "300",
+                "elapsed": "2500",
+                "edge": "0",
+                "waf": "1",
+                "waf_resp": "200",
+                "waf_sig": "verified-bot.search",
+                "protocol": "1.1",
+                "is_ssl": "false",
+                "is_ipv6": "0",
+                "ua": "ua2",
+            },
+        ),
+        (
+            "2026-11-24 16:00:40",
+            "US",
+            {
+                "cache": "HIT-STALE-REFRESH",
+                "resp_bytes": "400",
+                "elapsed": "notnum",
+                "is_shield": "1",
+                "waf": "true",
+                "waf_resp": "200",
+                "waf_sig": "",
+                "proto": "1.0",
+                "tls_version": "TLSv1.2",
+                "is_ipv6": "false",
+            },
+        ),
+        (
+            "2026-11-24 16:00:50",
+            "US",
+            {
+                "cache": "MISS-WAIT-CLUSTER",
+                "resp_bytes": "500",
+                "elapsed": "9000",
+                "edge": "false",
+                "waf": "0",
+                "proto": "-",
+                "tls": "-",
+            },
+        ),
+        (
+            "2026-11-24 16:01:05",
+            "US",
+            {
+                "cache": "MISS-REFRESH",
+                "resp_bytes": "600",
+                "elapsed": "null",
+                "is_shield": "true",
+                "waf": "1",
+                "waf_resp": "200",
+                "waf_sig": "bot-analysis",
+                "proto": "HTTP/2",
+            },
+        ),
+        (
+            "2026-11-24 16:01:15",
+            "US",
+            {
+                "cache": "PASS-CLUSTER",
+                "resp_bytes": "700",
+                "elapsed": "4000",
+                "edge": "true",
+                "waf": "1",
+                "waf_resp": "406",
+                "waf_sig": "xss",
+            },
+        ),
+        (
+            "2026-11-24 16:01:25",
+            "CA",
+            {
+                "cache": "HIT-SYNTH-CLUSTER",
+                "resp_bytes": "800",
+                "elapsed": "500",
+                "is_shield": "1",
+                "proto": "HTTP/3.0",
+            },
+        ),
+        (
+            "2026-11-24 16:01:35",
+            "US",
+            {
+                "cache": "ERROR-LOSTHDR",
+                "resp_bytes": "900",
+                "elapsed": "3000",
+                "edge": "false",
+                "waf": "-",
+                "proto": "H3",
+            },
+        ),
+        ("2026-11-24 16:01:45", "US", {"cache": "BG-ERROR-PASS", "resp_bytes": "50", "elapsed": "700"}),
+        ("2026-11-24 16:01:55", "US", {"cache": "NONE", "resp_bytes": "60"}),
+        (
+            "2026-11-24 16:02:05",
+            "US",
+            {"cache": "", "resp_bytes": "70", "waf": "true", "waf_resp": "200", "waf_sig": "VERIFIED-BOT.crawler"},
+        ),
+        ("2026-11-24 16:02:15", "US", {"cache": "FOO-CLUSTER", "resp_bytes": "80", "proto": "QUIC"}),
+        ("2026-11-24 16:02:25", "US", {"resp_bytes": "90", "elapsed": ""}),
+    ]
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-val-par', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, country String, url String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            """
+        )
+        values_sql = []
+        for ts, country, cf in rows:
+            pairs = ", ".join(f"'{k}', '{v}'" for k, v in cf.items())
+            values_sql.append(
+                f"('svc-val-par', '{ts}', 1, 'visible', '{country}', '/a', CAST(map({pairs}), 'Map(String, String)'))"
+            )
+        db.query(f"INSERT INTO request_facts VALUES {', '.join(values_sql)}")
+
+        for wanted, filters in (
+            ({"overview", "caching", "security", "bots", "performance", "network"}, {}),
+            (
+                {"overview", "caching", "security", "bots", "performance", "network"},
+                {"country": {"values": ["US"], "mode": "include"}},
+            ),
+            ({"security", "network"}, {}),
+        ):
+            captured: list[tuple[str, dict[str, Any]]] = []
+
+            class _ChdbClient:
+                def __init__(self) -> None:
+                    self._http = type("_H", (), {"_transport": object()})()
+
+                def _ready_materialized_cf_keys(self) -> frozenset[str]:
+                    return frozenset()
+
+                def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+                    if "value:combined_buckets" in sql:
+                        captured.append((sql, dict(params or {})))
+                        out = str(db.query(_bind(sql, params or {}), "JSONEachRow"))
+                        return [json.loads(line) for line in out.splitlines() if line.strip()]
+                    return []
+
+            req = ValueSummaryRequest(
+                filters=filters,
+                sections=sorted(wanted),
+                chart_interval="1 minute",
+                start_time="2026-11-24T16:00:00Z",
+                end_time="2026-11-24T16:05:00Z",
+            )
+            value_summary(
+                _empty_service(_ChdbClient(), service_id="svc-val-par"),
+                req,
+                "2026-11-24T16:00:00Z",
+                "2026-11-24T16:05:00Z",
+                sections=wanted,
+            )
+            assert len(captured) == 1
+            new_sql, new_params = captured[0]
+            assert "PREWHERE service_id={service_id:String}" in new_sql
+            assert "1=1" not in new_sql
+            if filters:
+                assert " WHERE (" in new_sql
+            else:
+                assert " WHERE (" not in new_sql
+                assert " WHERE 1=1" not in new_sql
+            if "overview" in wanted:
+                assert "GROUP BY bucket, _cache_raw" in new_sql
+            else:
+                assert "_cache_raw" not in new_sql
+            new_out = [
+                json.loads(line)
+                for line in str(db.query(_bind(new_sql, new_params), "JSONEachRow")).splitlines()
+                if line.strip()
+            ]
+            old_sql, old_params = _legacy_combined_buckets_sql(
+                "svc-val-par", "2026-11-24T16:00:00Z", "2026-11-24T16:05:00Z", filters, 60, wanted
+            )
+            old_out = [
+                json.loads(line)
+                for line in str(db.query(_bind(old_sql, old_params), "JSONEachRow")).splitlines()
+                if line.strip()
+            ]
+            assert new_out == old_out

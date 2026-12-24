@@ -202,7 +202,10 @@ def test_pop_health_quality_transport_and_shielding_use_granule_skipping_and_fas
     sh_join_sql = sh_client.calls[1][0]
     assert "lower(custom_fields['edge'])" not in sh_join_sql
     assert "custom_fields['edge'] IN ('true', '1', 'True', 'TRUE')" in sh_join_sql
-    assert sh_join_sql.index("custom_fields['rid'] != ''") < sh_join_sql.index("cityHash64(custom_fields['rid']) % 100")
+    assert "cityHash64" not in sh_join_sql
+    assert "custom_fields['rid'] != ''" in sh_join_sql
+    assert "event_timestamp >= toDateTime(" in sh_join_sql
+    assert "count() * 100 AS requests" in sh_join_sql
     assert "ifNotFinite(" in sh_join_sql
 
     sparse_client = _RecordingCHClient(
@@ -364,3 +367,200 @@ def test_background_insights_throttles_clickhouse_max_threads(monkeypatch: pytes
     for _, _, call_settings in client.calls:
         assert call_settings is not None
         assert call_settings.get("max_threads") == hs_evaluator._BACKGROUND_QUERY_MAX_THREADS
+
+
+def test_shielding_analysis_pk_time_windows_padded_edge_tiers_and_hash_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+
+    from backend.high_scale import network as hs_network
+
+    range_re = re.compile(
+        r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)"
+    )
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+
+    for days, expected_stride in ((7, 100), (14, 500), (20, 1000), (30, 1000)):
+        _clear_network_caches()
+        start = end - timedelta(days=days)
+        client = _RecordingCHClient(
+            lambda sql, _p: (
+                [{"n": 10_001}]
+                if "SELECT count() AS n" in sql
+                else [
+                    {
+                        "edge_pop": "SJC",
+                        "shield_pop": "IAD",
+                        "requests": expected_stride,
+                        "p50_ms": 10.0,
+                        "p95_ms": 20.0,
+                        "p99_ms": 30.0,
+                    }
+                ]
+            )
+        )
+        svc = HighScaleService(
+            service_id=f"svc-sh-pk-{days}d", client=client, cursor_secret=b"s", request_watermark=None
+        )
+        _shielding_analysis(svc, start, end, None)
+        join_sql = next(sql for sql, _, _ in client.calls if "INNER JOIN" in sql)
+        assert "cityHash64" not in join_sql
+        edge_part, shield_part = join_sql.split("INNER JOIN", 1)
+        shield_wins = [(int(a), int(b)) for a, b in range_re.findall(shield_part)]
+        edge_wins = [(int(a), int(b)) for a, b in range_re.findall(edge_part)]
+        assert 1 <= len(shield_wins) <= 16
+        assert edge_wins
+        start_ts, end_ts = int(start.timestamp()), int(end.timestamp())
+        sampled_s = sum(b - a for a, b in shield_wins)
+        raw_scale = (end_ts - start_ts) / sampled_s
+        expected_scale = int(round(raw_scale)) if abs(raw_scale - round(raw_scale)) < 1e-6 else round(raw_scale, 4)
+        assert f"count() * {expected_scale} AS requests" in join_sql
+        expected_edge: list[tuple[int, int]] = []
+        for lo, hi in shield_wins:
+            p_lo, p_hi = max(start_ts, lo - 60), min(end_ts, hi + 60)
+            if expected_edge and p_lo <= expected_edge[-1][1]:
+                expected_edge[-1] = (expected_edge[-1][0], max(expected_edge[-1][1], p_hi))
+            else:
+                expected_edge.append((p_lo, p_hi))
+        assert edge_wins == expected_edge
+
+    # Sparse 30d traffic stays exact (no PK window sampling or cityHash64).
+    _clear_network_caches()
+    start_30d = end - timedelta(days=30)
+    sparse_client = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"n": 18, "prids": [f"r-{i}" for i in range(18)]}]
+            if "SELECT count() AS n" in sql
+            else [
+                {
+                    "edge_pop": "CHI",
+                    "shield_pop": "IAD",
+                    "requests": 18,
+                    "p50_ms": 15.0,
+                    "p95_ms": 25.0,
+                    "p99_ms": 30.0,
+                }
+            ]
+        )
+    )
+    sparse_svc = HighScaleService(
+        service_id="svc-sh-pk-30d-sparse", client=sparse_client, cursor_secret=b"s", request_watermark=None
+    )
+    _shielding_analysis(sparse_svc, start_30d, end, None)
+    sparse_join_sql = next(sql for sql, _, _ in sparse_client.calls if "INNER JOIN" in sql)
+    assert "cityHash64" not in sparse_join_sql
+    assert "event_timestamp >= toDateTime(" not in sparse_join_sql
+    assert "count() * 1 AS requests" in sparse_join_sql
+
+    # Hash fallback preserves rid != '' before cityHash64(...) % stride when PK windows are unavailable.
+    _clear_network_caches()
+    start_7d = end - timedelta(days=7)
+    monkeypatch.setattr(hs_network, "_network_time_sample_windows", lambda *_a, **_kw: [])
+    fb_client = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"n": 10_001}]
+            if "SELECT count() AS n" in sql
+            else [
+                {
+                    "edge_pop": "SJC",
+                    "shield_pop": "IAD",
+                    "requests": 100,
+                    "p50_ms": 10.0,
+                    "p95_ms": 20.0,
+                    "p99_ms": 30.0,
+                }
+            ]
+        )
+    )
+    fb_svc = HighScaleService(service_id="svc-sh-fb", client=fb_client, cursor_secret=b"s", request_watermark=None)
+    _shielding_analysis(fb_svc, start_7d, end, None)
+    fb_join_sql = next(sql for sql, _, _ in fb_client.calls if "INNER JOIN" in sql)
+    assert fb_join_sql.index("custom_fields['rid'] != ''") < fb_join_sql.index("cityHash64(custom_fields['rid']) % 100")
+    assert "cityHash64(custom_fields['prid']) % 100 = 0" in fb_join_sql
+    assert "count() * 100 AS requests" in fb_join_sql
+
+
+def test_shielding_analysis_padded_boundary_join_parity_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("chdb")
+    import json
+    import re
+
+    from chdb.session import Session
+
+    from backend.high_scale import network as hs_network
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    start_7d = end - timedelta(days=7)
+    # Use window[1] (offset > 0) so w_lo - 30s and w_lo - 90s stay inside [start_7d, end).
+    w0_lo, w0_hi = hs_network._network_time_sample_windows(100, start=start_7d, end=end)[1]
+
+    def _ts(epoch_s: int) -> str:
+        return datetime.fromtimestamp(epoch_s, tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+    fact_rows = [
+        # Inside window: included (overhead = 20ms)
+        (_ts(w0_lo + 10), "true", "rid", "pair-in", "SJC", "30000"),
+        (_ts(w0_lo + 11), "false", "prid", "pair-in", "IAD", "10000"),
+        # Edge 30s before w0_lo, shield 5s inside w0: included via ±60s edge padding (overhead = 40ms)
+        (_ts(w0_lo - 30), "true", "rid", "pair-cross-in", "SJC", "50000"),
+        (_ts(w0_lo + 5), "false", "prid", "pair-cross-in", "IAD", "10000"),
+        # Shield 30s after w0_hi: excluded (shield_sub is unpadded)
+        (_ts(w0_hi - 5), "true", "rid", "pair-shield-out", "SJC", "90000"),
+        (_ts(w0_hi + 30), "false", "prid", "pair-shield-out", "IAD", "10000"),
+        # Edge 90s before w0_lo: excluded (outside ±60s edge padding)
+        (_ts(w0_lo - 90), "true", "rid", "pair-edge-far", "SJC", "80000"),
+        (_ts(w0_lo + 5), "false", "prid", "pair-edge-far", "IAD", "10000"),
+    ]
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-sh-par', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            """
+        )
+        values_sql = [
+            f"('svc-sh-par', '{ts}', 1, 'visible', map('edge', '{edge}', '{id_key}', '{id_val}', 'pop', '{pop}', 'ottfb', '{ottfb}'))"
+            for ts, edge, id_key, id_val, pop, ottfb in fact_rows
+        ]
+        db.query(f"INSERT INTO request_facts VALUES {', '.join(values_sql)}")
+
+        def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "SELECT count() AS n" in sql:
+                return [{"n": 10_001}]
+            out = str(db.query(_bind(sql, params), "JSONEachRow"))
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+        client = _RecordingCHClient(_handler)
+        svc = HighScaleService(service_id="svc-sh-par", client=client, cursor_secret=b"s", request_watermark=None)
+        resp = _shielding_analysis(svc, start_7d, end, None)
+        assert resp.has_data is True
+        assert len(resp.rows) == 1
+        row = resp.rows[0]
+        assert (row.edge_pop, row.shield_pop, row.requests) == ("SJC", "IAD", 200)
+        assert (row.p50_ms, row.p95_ms, row.p99_ms) == (20.0, 40.0, 40.0)

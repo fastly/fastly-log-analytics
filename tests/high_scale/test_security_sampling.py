@@ -151,8 +151,8 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
                     "tls_populated": 80,
                     "ipv6_rows": 25,
                     "ipv6_observed": 50,
-                    "h_map": {"0-256B": 100},
-                    "c_map": {"1 (New)": 100},
+                    "h_b_0": 100,
+                    "c_b_0": 100,
                     "p_map": {"hosting": 10},
                     "vb_map": {},
                 },
@@ -202,7 +202,11 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     ).model_dump()
 
     overview_sql = next(q for q, _ in client.calls if "/* hs_security:overview_5in1 */" in q)
-    assert "AND line_ordinal % 200 = 0" in overview_sql
+    assert "line_ordinal %" not in overview_sql
+    assert "h_map" not in overview_sql and "c_map" not in overview_sql
+    assert "countIf(h <= 256) AS h_b_0" in overview_sql
+    assert "countIf(c > 0 AND c <= 1) AS c_b_0" in overview_sql
+    assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
 
     tls_sql = next(q for q, _ in client.calls if "/* hs_security:tls_and_ips */" in q)
     assert tls_sql.count("toDateTime(") >= 4
@@ -214,7 +218,12 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert proxies_sql.count("FROM request_facts") == 1
     assert "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
     _, proxy_scan = proxies_sql.split("FROM request_facts PREWHERE", 1)
-    assert _RANGE_RE.findall(proxy_scan) == _RANGE_RE.findall(fps_part) == _RANGE_RE.findall(ips_part)
+    assert (
+        _RANGE_RE.findall(overview_sql)
+        == _RANGE_RE.findall(proxy_scan)
+        == _RANGE_RE.findall(fps_part)
+        == _RANGE_RE.findall(ips_part)
+    )
 
     assert res_30d["ipv6_adoption"] == [
         {"time": "2026-09-21T15:00:00Z", "pct": 50.0},
@@ -277,7 +286,8 @@ def test_security_escalates_1h_burst_over_exact_budget_when_not_under_pytest_gua
     ).model_dump()
     assert any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
     overview_sql = next(sql for sql, _ in client.calls if "/* hs_security:overview_5in1 */" in sql)
-    assert "line_ordinal % 4 = 0" in overview_sql
+    assert "line_ordinal %" not in overview_sql
+    assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
     assert res_1h["fingerprint_coverage"] == {"tls_ciphers_sha": 1.0}
 
 
@@ -395,8 +405,8 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
                     "tls_populated": 80,
                     "ipv6_rows": 25,
                     "ipv6_observed": 50,
-                    "h_map": {"0-256B": 100},
-                    "c_map": {"1 (New)": 100},
+                    "h_b_0": 100,
+                    "c_b_0": 100,
                     "p_map": {"hosting": 10},
                     "vb_map": {},
                 }
@@ -435,7 +445,8 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
             sections=sections,
         ).model_dump(by_alias=True)
         dense_sql = next(sql for sql, _ in dense_client.calls if "/* hs_security:overview_5in1 */" in sql)
-        assert "AND line_ordinal % 20 = 0" in dense_sql
+        assert "line_ordinal %" not in dense_sql
+        assert 1 <= len(_RANGE_RE.findall(dense_sql)) <= 16
         assert dense_res["_approx"] is True
         assert dense_res["_approx_note"] == "Security counts are sampled at 1/20 and scaled."
         assert dense_res["req_size_dist"] == [{"bucket": "0-256B", "count": 2000}]
@@ -455,7 +466,8 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
             sections=sections,
         ).model_dump(by_alias=True)
         wide_sql = next(sql for sql, _ in wide_client.calls if "/* hs_security:overview_5in1 */" in sql)
-        assert "AND line_ordinal % 200 = 0" in wide_sql
+        assert "line_ordinal %" not in wide_sql
+        assert 1 <= len(_RANGE_RE.findall(wide_sql)) <= 16
         assert wide_res["_approx_note"] == "Security counts are sampled at 1/200 and scaled."
 
         # (c2) 504M est rows in 30d escalates max(span_stride=200, row_stride=500) = 500
@@ -469,7 +481,8 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
             sections=sections,
         ).model_dump(by_alias=True)
         huge_sql = next(sql for sql, _ in huge_client.calls if "/* hs_security:overview_5in1 */" in sql)
-        assert "AND line_ordinal % 500 = 0" in huge_sql
+        assert "line_ordinal %" not in huge_sql
+        assert 1 <= len(_RANGE_RE.findall(huge_sql)) <= 16
         assert huge_res["_approx_note"] == "Security counts are sampled at 1/500 and scaled."
 
         # (d) Cache miss falls back cleanly to window_budget (stride=4) outside pytest guard
@@ -484,7 +497,8 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
         ).model_dump(by_alias=True)
         assert any("/* hs_security:window_budget */" in sql for sql, _ in miss_client.calls)
         miss_sql = next(sql for sql, _ in miss_client.calls if "/* hs_security:overview_5in1 */" in sql)
-        assert "AND line_ordinal % 4 = 0" in miss_sql
+        assert "line_ordinal %" not in miss_sql
+        assert 1 <= len(_RANGE_RE.findall(miss_sql)) <= 16
         assert miss_res["_approx"] is True
         assert miss_res["_approx_note"] == "Security counts are sampled at 1/4 and scaled."
     finally:

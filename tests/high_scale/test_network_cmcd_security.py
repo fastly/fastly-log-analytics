@@ -642,8 +642,8 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
                     "total_rows": 100,
                     "tls_populated": 80,
                     "ipv6_rows": 25,
-                    "h_map": {"0-256B": 100},
-                    "c_map": {"1 (New)": 100},
+                    "h_b_0": 100,
+                    "c_b_0": 100,
                     "p_map": {"hosting": 10},
                     "vb_map": {},
                 }
@@ -705,7 +705,8 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
     ).model_dump()
 
     overview_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:overview_5in1 */" in q)
-    assert "AND line_ordinal % 4 = 0" in overview_sql
+    assert "line_ordinal %" not in overview_sql
+    assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
 
     bot_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:bot_efficiency */" in q)
     ua_part, ref_part = bot_sql.split("ref_extracted AS", 1)

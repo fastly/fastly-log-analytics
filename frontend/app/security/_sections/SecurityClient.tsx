@@ -2,11 +2,13 @@
 
 import React from 'react'
 import dynamic from 'next/dynamic'
+import { useQueryClient } from '@tanstack/react-query'
 import { parseAsStringLiteral, useQueryState } from 'nuqs'
 import { useTimezone, useColumnVisibility } from '@/hooks/useSSE'
 import { useActiveLogFields, useBootstrapSettled, useFieldLabel } from '@/hooks/useBootstrap'
 import { areCatalogRequirementsMet } from '@/lib/generated/catalogMeta.generated'
-import { useTimeLayout, type RangeWire } from '@/lib/utils'
+import { resolveRangeWire, useTimeLayout, type RangeWire } from '@/lib/utils'
+import { analyticsReportQueryKey } from '@/lib/report-query-key'
 import { useAnalyticsReportQuery, useReportRangeAnchor } from '@/hooks/useDashboardCards'
 import { ReportLayout } from '@/components/ReportLayout'
 import { client, extractApiError } from '@/lib/api'
@@ -98,9 +100,31 @@ function SecurityBody({
     [activeOptInKey],
   )
 
+  const queryClient = useQueryClient()
   const cloudMode = isCloudMode()
   const unfiltered = !hasFilterValues(filterPayload)
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
+  const { rangeKey } = resolveRangeWire(range)
+  const baseQueryKey = React.useMemo(
+    () =>
+      analyticsReportQueryKey({
+        namespace: ['security', 'aggregates'],
+        serviceId: activeServiceId,
+        rangeToken: rangeKey,
+        anchor,
+        filterPayload,
+        keyParts: [bucketSeconds, false],
+      }),
+    [activeServiceId, rangeKey, anchor, filterPayload, bucketSeconds],
+  )
+  // Reuse an SSR-seeded base cache entry when present; otherwise coalesce opt-in sections into Call 1.
+  const hasBaseCacheData = !cloudMode && queryClient.getQueryData(baseQueryKey) !== undefined
+  const useSeparateOptIn = hasBaseCacheData && activeOptInSections.length > 0
+  const mergeOptInIntoMain = !cloudMode && !useSeparateOptIn && activeOptInSections.length > 0
+  const mainSections = cloudMode || mergeOptInIntoMain ? wafActivitySections : WAF_ACTIVITY_SECTIONS
+  const mainKeyParts = cloudMode
+    ? [bucketSeconds, wafActivitySections]
+    : [bucketSeconds, mergeOptInIntoMain ? activeOptInKey : false]
   const fetchSecurity = async (sections: SecuritySections, rangeBody: RangeWire['rangeBody'], signal: AbortSignal | undefined) => {
     if (!cloudMode && unfiltered) {
       type BundleQuery = NonNullable<
@@ -131,12 +155,9 @@ function SecurityBody({
     serviceId: activeServiceId,
     filterPayload,
     range,
-    keyParts: cloudMode
-      ? [bucketSeconds, wafActivitySections]
-      : [bucketSeconds, false],
-    queryOptions: { enabled: cloudMode ? activeFieldsSettled : true },
-    queryFn: ({ rangeBody, signal }) =>
-      fetchSecurity(cloudMode ? wafActivitySections : WAF_ACTIVITY_SECTIONS, rangeBody, signal),
+    keyParts: mainKeyParts,
+    queryOptions: { enabled: activeFieldsSettled || hasBaseCacheData },
+    queryFn: ({ rangeBody, signal }) => fetchSecurity(mainSections, rangeBody, signal),
   })
 
   const optInQuery = useAnalyticsReportQuery<SecurityData | undefined>({
@@ -145,7 +166,7 @@ function SecurityBody({
     filterPayload,
     range,
     keyParts: [bucketSeconds, activeOptInKey],
-    queryOptions: { enabled: !cloudMode && activeOptInSections.length > 0 },
+    queryOptions: { enabled: useSeparateOptIn },
     queryFn: ({ rangeBody, signal }) => fetchSecurity(activeOptInSections, rangeBody, signal),
   })
 
@@ -162,7 +183,7 @@ function SecurityBody({
 
   const rawData = securityQuery.data
   const data = React.useMemo(() => {
-    if (cloudMode || !optInQuery.data) return rawData
+    if (!useSeparateOptIn || !optInQuery.data) return rawData
     const merged: Record<string, unknown> = { ...(rawData ?? {}) }
     const optIn = optInQuery.data as Record<string, unknown>
     for (const section of activeOptInSections) {
@@ -171,7 +192,7 @@ function SecurityBody({
       }
     }
     return merged as SecurityData
-  }, [cloudMode, rawData, optInQuery.data, activeOptInSections])
+  }, [useSeparateOptIn, rawData, optInQuery.data, activeOptInSections])
   const isCloudUnfiltered = cloudMode && unfiltered
   const rollup = isCloudUnfiltered ? readRollupMeta(rawData) : undefined
   const summary: SummaryQueryState | undefined = isCloudUnfiltered
@@ -231,9 +252,9 @@ function SecurityBody({
           setBotEfficiencyVisibility={setBotEfficiencyVisibility}
           onBotEfficiencyVisChange={onBotEfficiencyVisChange}
           activeOptInSections={activeOptInSections}
-          optInLoading={!cloudMode && activeOptInSections.length > 0 ? optInQuery.isLoading : undefined}
-          optInFetching={!cloudMode && activeOptInSections.length > 0 ? optInQuery.isFetching : undefined}
-          optInError={!cloudMode && activeOptInSections.length > 0 ? (optInQuery.error ?? null) : undefined}
+          optInLoading={useSeparateOptIn ? optInQuery.isLoading : undefined}
+          optInFetching={useSeparateOptIn ? optInQuery.isFetching : undefined}
+          optInError={useSeparateOptIn ? (optInQuery.error ?? null) : undefined}
         />
         <HeaderAnomaliesSection
           {...qCommon}
