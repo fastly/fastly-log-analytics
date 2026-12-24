@@ -643,3 +643,164 @@ def test_usage_rum_breakdown_coalesces_concurrent_requests_and_invalidates(monke
     r4 = usage.usage_rum_breakdown(start="2026-11-24T10:00:45Z", end="2026-11-24T11:00:45Z", by="day", source=src)
     assert ch_calls == 2
     assert r4.total_beacons == 333
+
+
+def test_round_fastly_epoch_window_aligns_start_without_pushing_end_future():
+    base = int(datetime(2026, 12, 24, 10, 15, 35, tzinfo=UTC).timestamp())
+    end = base + 3600
+    assert usage._round_fastly_epoch_window(base, end, "minute") == (
+        int(datetime(2026, 12, 24, 10, 15, 0, tzinfo=UTC).timestamp()),
+        int(datetime(2026, 12, 24, 11, 15, 0, tzinfo=UTC).timestamp()),
+    )
+    assert usage._round_fastly_epoch_window(base, end, "hour") == (
+        int(datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC).timestamp()),
+        int(datetime(2026, 12, 24, 11, 15, 0, tzinfo=UTC).timestamp()),
+    )
+    assert usage._round_fastly_epoch_window(base, end, "day") == (
+        int(datetime(2026, 12, 24, 0, 0, 0, tzinfo=UTC).timestamp()),
+        int(datetime(2026, 12, 24, 11, 15, 0, tzinfo=UTC).timestamp()),
+    )
+    sub_min_from = int(datetime(2026, 12, 24, 10, 0, 5, tzinfo=UTC).timestamp())
+    sub_min_to = sub_min_from + 40
+    assert usage._round_fastly_epoch_window(sub_min_from, sub_min_to, "minute") == (
+        int(datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC).timestamp()),
+        sub_min_to,
+    )
+    assert usage._round_fastly_epoch_window(sub_min_from, sub_min_from, "minute") == (
+        int(datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC).timestamp()),
+        sub_min_from,
+    )
+    exact_min = int(datetime(2026, 12, 24, 10, 0, 0, tzinfo=UTC).timestamp())
+    assert usage._round_fastly_epoch_window(exact_min, exact_min, "minute") == (
+        exact_min,
+        int(datetime(2026, 12, 24, 10, 1, 0, tzinfo=UTC).timestamp()),
+    )
+
+
+def test_usage_log_activity_rolling_swr_shared_pool_and_contextvars(monkeypatch):
+    import contextvars
+    import threading
+    import time
+    from datetime import timedelta
+
+    from backend.utils.bounded_cache import SWRTTLCache
+    from backend.utils.date_utils import iso_z
+
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("act_marker", default="unset")
+    seen_ctx: list[str] = []
+    submitted_pool_calls: list[Any] = []
+    orig_submit = usage._LOG_ACTIVITY_POOL.submit
+
+    def _tracking_submit(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        submitted_pool_calls.append(fn)
+        return orig_submit(fn, *args, **kwargs)
+
+    src = {"name": "svc-act-roll", "service_id": "svc-act-roll", "logging_service_id": "log-roll"}
+    pg_calls = 0
+    fastly_windows: list[tuple[int, int]] = []
+    refreshed = threading.Event()
+
+    class _FakeActivityPG:
+        def source_activity(self, sid: str, start: Any, end: Any, by: str) -> list[tuple[str, int, int]]:
+            nonlocal pg_calls
+            pg_calls += 1
+            seen_ctx.append(marker.get())
+            if pg_calls == 2:
+                refreshed.set()
+            return [("2026-12-24T10:00", 10 * pg_calls, 100 * pg_calls)]
+
+    def _fake_fastly(
+        entity_id: str | None,
+        granularity: str,
+        from_epoch: int,
+        to_epoch: int,
+        metrics: tuple[str, ...],
+        api_key: str,
+    ) -> dict[str, Any]:
+        seen_ctx.append(marker.get())
+        fastly_windows.append((from_epoch, to_epoch))
+        raise RuntimeError("fastly unavailable")
+
+    short_rolling = SWRTTLCache(maxsize=16, ttl_seconds=0.05, stale_ttl_seconds=60.0)
+    monkeypatch.setattr(usage, "_USAGE_ROLLING_LOG_ACTIVITY_CACHE", short_rolling)
+    monkeypatch.setattr(usage, "_LOG_ACTIVITY_POOL", SimpleNamespace(submit=_tracking_submit))
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_registry({"svc-act-roll"}))
+    monkeypatch.setattr(postgres_control, "PostgresControlPlane", _FakeActivityPG)
+    monkeypatch.setattr(usage, "get_fastly_api_key", lambda _sid: "tok-roll")
+    monkeypatch.setattr(usage, "api_key_or_mock", lambda k: k)
+    monkeypatch.setattr(usage, "_fastly_api", _fake_fastly)
+
+    invalidate_service_cache("svc-act-roll")
+    now = datetime.now(UTC)
+    tok = marker.set("req-1")
+    try:
+        r1 = usage.usage_log_activity(
+            source=src,
+            start=iso_z(now - timedelta(hours=1)),
+            end=iso_z(now),
+            by="minute",
+        )
+        assert r1.total_rows == 10
+        assert len(submitted_pool_calls) == 2
+        assert seen_ctx == ["req-1", "req-1"]
+        assert fastly_windows[0][0] % 60 == 0
+        assert fastly_windows[0][1] % 60 == 0
+
+        r2 = usage.usage_log_activity(
+            source=src,
+            start=iso_z(now - timedelta(hours=1, minutes=2)),
+            end=iso_z(now - timedelta(minutes=2)),
+            by="minute",
+        )
+        assert r2.total_rows == 10
+        assert r2.is_cached is True
+        assert pg_calls == 1
+
+        time.sleep(0.08)
+        usage._USAGE_RESPONSE_MEMO.cache.clear()
+        usage._USAGE_LOG_ACTIVITY_CACHE.clear()
+        r3 = usage.usage_log_activity(
+            source=src,
+            start=iso_z(now - timedelta(hours=1, minutes=2)),
+            end=iso_z(now - timedelta(minutes=2)),
+            by="minute",
+        )
+        assert r3.total_rows == 10
+        assert r3.is_cached is True
+        assert refreshed.wait(timeout=2.0)
+    finally:
+        marker.reset(tok)
+        invalidate_service_cache("svc-act-roll")
+
+
+def test_prewarm_usage_storage_warms_log_activity_windows_fail_soft(monkeypatch):
+    src = {"name": "svc-act-pw", "service_id": "svc-act-pw", "bucket": "bkt", "prefix": ""}
+    source_activity_calls: list[tuple[str, int]] = []
+    log_activity_calls: list[tuple[str, int]] = []
+
+    class _FakePG:
+        def source_activity(self, sid: str, start: Any, end: Any, by: str) -> list[tuple[str, int, int]]:
+            hours = round((end - start).total_seconds() / 3600.0)
+            source_activity_calls.append((by, hours))
+            if by == "day":
+                raise RuntimeError("30d backfill failed")
+            return []
+
+    def _fake_log_activity(*, source: dict[str, Any], start: str, end: str, by: str) -> Any:
+        s_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        e_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        hours = round((e_dt - s_dt).total_seconds() / 3600.0)
+        log_activity_calls.append((by, hours))
+        if hours == 6:
+            raise RuntimeError("6h window failed")
+        return None
+
+    monkeypatch.setattr("backend.core.fos_client.get_source_for_service", lambda _sid: src)
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_registry({"svc-act-pw"}))
+    monkeypatch.setattr(postgres_control, "PostgresControlPlane", _FakePG)
+    monkeypatch.setattr(usage, "usage_current_storage", lambda **_kw: None)
+    monkeypatch.setattr(usage, "usage_log_activity", _fake_log_activity)
+
+    usage.prewarm_usage_storage("svc-act-pw")
+    assert source_activity_calls == [("day", 720)]
+    assert log_activity_calls == [("minute", 1), ("minute", 6), ("hour", 168)]

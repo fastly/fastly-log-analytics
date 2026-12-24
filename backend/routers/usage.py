@@ -76,9 +76,14 @@ _LOG_SIZE_NONE = object()
 _RUM_BREAKDOWN_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0)
 _USAGE_RESPONSE_MEMO = ResponseMemo(ttl=330.0, maxsize=256, prewarmer=False, invalidate_on_ingest=False)
 _USAGE_ROLLING_STORAGE_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
+_USAGE_LOG_ACTIVITY_CACHE: SWRTTLCache = SWRTTLCache(maxsize=128, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
+_USAGE_ROLLING_LOG_ACTIVITY_CACHE: SWRTTLCache = SWRTTLCache(maxsize=128, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
 _SOURCE_STORAGE_WINDOW_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
 _ARCHIVE_STORAGE_SUMMARY_CACHE: SWRTTLCache = SWRTTLCache(maxsize=64, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
 _PG_BILLING_SUMMARY_CACHE: SWRTTLCache = SWRTTLCache(maxsize=128, ttl_seconds=330.0, stale_ttl_seconds=86400.0)
+_LOG_ACTIVITY_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="usage-log-activity")
+_PREWARM_LOG_ACTIVITY_WINDOWS: tuple[tuple[int, str], ...] = ((1, "minute"), (6, "minute"), (168, "hour"))
+_ACTIVITY_NEVER_CACHE_KEYS = frozenset({"is_cached", "_is_cached", "response_cache", "_response_cache"})
 _rolling_storage_bg_guard = threading.Lock()
 _rolling_storage_bg_inflight: set[Any] = set()
 _CacheRegistry.register("routers.usage._FASTLY_STATS_CACHE", _FASTLY_STATS_CACHE)
@@ -88,6 +93,8 @@ _CacheRegistry.register("routers.usage._PREFILL_LOG_SIZE_CACHE", _PREFILL_LOG_SI
 _CacheRegistry.register("routers.usage._EDGE_RATIO_CACHE", _EDGE_RATIO_CACHE)
 _CacheRegistry.register("routers.usage._RUM_BREAKDOWN_CACHE", _RUM_BREAKDOWN_CACHE)
 _CacheRegistry.register("routers.usage._USAGE_ROLLING_STORAGE_CACHE", _USAGE_ROLLING_STORAGE_CACHE)
+_CacheRegistry.register("routers.usage._USAGE_LOG_ACTIVITY_CACHE", _USAGE_LOG_ACTIVITY_CACHE)
+_CacheRegistry.register("routers.usage._USAGE_ROLLING_LOG_ACTIVITY_CACHE", _USAGE_ROLLING_LOG_ACTIVITY_CACHE)
 _CacheRegistry.register("routers.usage._SOURCE_STORAGE_WINDOW_CACHE", _SOURCE_STORAGE_WINDOW_CACHE)
 _CacheRegistry.register("routers.usage._ARCHIVE_STORAGE_SUMMARY_CACHE", _ARCHIVE_STORAGE_SUMMARY_CACHE)
 _CacheRegistry.register("routers.usage._PG_BILLING_SUMMARY_CACHE", _PG_BILLING_SUMMARY_CACHE)
@@ -114,6 +121,8 @@ def _invalidate_rolling_storage_cache(service_id: str) -> int:
     removed = 0
     for cache in (
         _USAGE_ROLLING_STORAGE_CACHE,
+        _USAGE_LOG_ACTIVITY_CACHE,
+        _USAGE_ROLLING_LOG_ACTIVITY_CACHE,
         _SOURCE_STORAGE_WINDOW_CACHE,
         _ARCHIVE_STORAGE_SUMMARY_CACHE,
         _PG_BILLING_SUMMARY_CACHE,
@@ -655,6 +664,31 @@ def _get_log_activity(src: dict[str, Any], start_str: str, end_str: str, by: str
     return {**out, "_debug_queries": [], "_debug_calls": []}
 
 
+def _round_fastly_epoch_window(from_ts: int, to_ts: int, by: str) -> tuple[int, int]:
+    bucket_seconds = {"minute": 60, "hour": 3600, "day": 86400}.get(by, 60)
+    rounded_from = (from_ts // bucket_seconds) * bucket_seconds
+    rounded_to = (to_ts // 60) * 60
+    if rounded_to <= rounded_from:
+        rounded_to = to_ts if to_ts > rounded_from else rounded_from + 60
+    return rounded_from, rounded_to
+
+
+def _rolling_window_bucket(start_dt: datetime, end_dt: datetime, now: datetime) -> int | tuple[str, int] | None:
+    """Return a rolling window bucket when [start_dt, end_dt] is a live window ending near ``now``."""
+    if abs((now - end_dt).total_seconds()) > 180.0:
+        return None
+    duration_seconds = (end_dt - start_dt).total_seconds()
+    if duration_seconds < 300.0:
+        return None
+    if duration_seconds < 3600.0:
+        bucket_5m = round(duration_seconds / 300.0)
+        return ("5m", int(bucket_5m)) if bucket_5m >= 1 else None
+    rounded_hours = round(duration_seconds / 3600.0)
+    if rounded_hours < 1 or abs(duration_seconds - rounded_hours * 3600.0) > 180.0:
+        return None
+    return int(rounded_hours)
+
+
 def _rolling_storage_cache_key(
     service_id: str,
     src: dict[str, Any],
@@ -666,21 +700,9 @@ def _rolling_storage_cache_key(
     retention_days: int,
 ) -> tuple[Any, ...] | None:
     """Return a rolling-window SWR key when [start_dt, end_dt] is a live window ending near ``now``."""
-    if abs((now - end_dt).total_seconds()) > 180.0:
+    window_key = _rolling_window_bucket(start_dt, end_dt, now)
+    if window_key is None:
         return None
-    duration_seconds = (end_dt - start_dt).total_seconds()
-    if duration_seconds < 300.0:
-        return None
-    if duration_seconds < 3600.0:
-        bucket_5m = round(duration_seconds / 300.0)
-        if bucket_5m < 1:
-            return None
-        window_key: int | tuple[str, int] = ("5m", int(bucket_5m))
-    else:
-        rounded_hours = round(duration_seconds / 3600.0)
-        if rounded_hours < 1 or abs(duration_seconds - rounded_hours * 3600.0) > 180.0:
-            return None
-        window_key = int(rounded_hours)
     return (
         service_id,
         src.get("name"),
@@ -692,8 +714,33 @@ def _rolling_storage_cache_key(
     )
 
 
+def _rolling_activity_cache_key(
+    service_id: str,
+    src: dict[str, Any],
+    logging_svc: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    now: datetime,
+    *,
+    by: str,
+    token_scope: str,
+) -> tuple[Any, ...] | None:
+    window_key = _rolling_window_bucket(start_dt, end_dt, now)
+    if window_key is None:
+        return None
+    return (service_id, src.get("name"), logging_svc, window_key, by, token_scope)
+
+
+def _is_cacheable_activity(res: dict[str, Any]) -> bool:
+    return bool(res.get("data") or res.get("total_rows") or res.get("total_bytes"))
+
+
+def _strip_activity_cache_meta(res: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in res.items() if k not in _ACTIVITY_NEVER_CACHE_KEYS}
+
+
 def prewarm_usage_storage(service_id: str) -> None:
-    """Best-effort startup pre-warm of the rolling current-storage billing summaries and the month's log activity."""
+    """Best-effort startup pre-warm of the rolling current-storage billing summaries and log activity."""
     try:
         from backend.core import fos_client as _fos
         from backend.high_scale import postgres_control as _pg_ctrl
@@ -726,7 +773,26 @@ def prewarm_usage_storage(service_id: str) -> None:
             usage_current_storage(start=iso_z(now - timedelta(hours=hours)), end=end_iso, source=src)
         if hs_service is not None:
             # Stores the month's finished hours, so /log-activity never counts them from the ledger on a view.
-            _pg_ctrl.PostgresControlPlane().source_activity(resolved_sid, now - timedelta(days=30), now, "day")
+            try:
+                _pg_ctrl.PostgresControlPlane().source_activity(resolved_sid, now - timedelta(days=30), now, "day")
+            except Exception:
+                logger.debug("[usage] source_activity 30d pre-warm skipped for %s", service_id, exc_info=True)
+            for act_hours, act_by in _PREWARM_LOG_ACTIVITY_WINDOWS:
+                try:
+                    usage_log_activity(
+                        source=src,
+                        start=iso_z(now - timedelta(hours=act_hours)),
+                        end=end_iso,
+                        by=act_by,
+                    )
+                except Exception:
+                    logger.debug(
+                        "[usage] log-activity %sh (%s) pre-warm skipped for %s",
+                        act_hours,
+                        act_by,
+                        service_id,
+                        exc_info=True,
+                    )
     except Exception:
         logger.debug("[usage] current-storage pre-warm skipped for %s", service_id, exc_info=True)
     finally:
@@ -1337,11 +1403,12 @@ def usage_bandwidth(
 
         if cdn_svc:
             try:
+                api_from_ts, api_to_ts = _round_fastly_epoch_window(from_ts, to_ts, by)
                 payload = _fastly_api(
                     cdn_svc,
                     by,
-                    from_ts,
-                    to_ts,
+                    api_from_ts,
+                    api_to_ts,
                     ("bandwidth", "requests"),
                     api_key,
                 )
@@ -1395,9 +1462,13 @@ def usage_log_activity(
     if by not in ("second", "minute", "hour", "day"):
         by = "hour"
 
-    from backend.utils.date_utils import parse_date_window
+    from backend.utils.date_utils import parse_date_window, parse_window_str_to_dt
 
     start_str, end_str = parse_date_window(start, end)
+    start_dt = parse_window_str_to_dt(start_str)
+    end_dt = parse_window_str_to_dt(end_str)
+    start_min = bucket_time_to_minute(start_str)
+    end_min = bucket_time_to_minute(end_str)
 
     service_id = str(source.get("service_id") or source.get("name") or "")
     api_key = api_key_or_mock(get_fastly_api_key(source.get("logging_service_id", "")))
@@ -1410,33 +1481,41 @@ def usage_log_activity(
             "ep": "usage_log_activity",
             "name": source.get("name"),
             "log_svc": logging_svc,
-            "s": bucket_time_to_minute(start_str),
-            "e": bucket_time_to_minute(end_str),
+            "s": start_min,
+            "e": end_min,
             "by": by,
             "tok": token_scope,
         },
         {"service_id": service_id},
     )
     act_memo_key = f"{service_id}:{act_digest}"
+    act_swr_key = (service_id, source.get("name"), logging_svc, start_min, end_min, by, token_scope)
+    rolling_act_key = _rolling_activity_cache_key(
+        service_id,
+        source,
+        logging_svc,
+        start_dt,
+        end_dt,
+        datetime.now(UTC),
+        by=by,
+        token_scope=token_scope,
+    )
+
     cached_act = _USAGE_RESPONSE_MEMO.get_with_telemetry(act_memo_key)
     if cached_act is not None:
         return UsageLogActivityResponse.with_telemetry(**cached_act)
+    if rolling_act_key is not None:
+        fresh_rolling = _USAGE_ROLLING_LOG_ACTIVITY_CACHE.get(rolling_act_key)
+        if fresh_rolling is not None:
+            return UsageLogActivityResponse.with_telemetry(**{**fresh_rolling, "is_cached": True})
+    fresh_swr = _USAGE_LOG_ACTIVITY_CACHE.get(act_swr_key)
+    if fresh_swr is not None:
+        return UsageLogActivityResponse.with_telemetry(**{**fresh_swr, "is_cached": True})
 
     def _compute_activity() -> dict[str, Any]:
-        if (cached_inner := _USAGE_RESPONSE_MEMO.get_with_telemetry(act_memo_key)) is not None:
-            return dict(cached_inner)
-
         payload: dict[str, Any] | None = None
         if can_fetch_fastly:
-            import concurrent.futures
-            import contextvars
-
-            from backend.utils.date_utils import parse_window_str_to_dt
-
-            start_dt = parse_window_str_to_dt(start_str)
-            end_dt = parse_window_str_to_dt(end_str)
-            from_ts = int(start_dt.timestamp())
-            to_ts = int(end_dt.timestamp())
+            api_from_ts, api_to_ts = _round_fastly_epoch_window(int(start_dt.timestamp()), int(end_dt.timestamp()), by)
             ctx_repo = contextvars.copy_context()
             ctx_api = contextvars.copy_context()
 
@@ -1448,24 +1527,23 @@ def usage_log_activity(
                 finally:
                     pg_pool.release_thread_connection()
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                fut_repo = pool.submit(ctx_repo.run, _run_log_activity)
-                fut_api = pool.submit(
-                    ctx_api.run,
-                    _fastly_api,
-                    logging_svc,
-                    by,
-                    from_ts,
-                    to_ts,
-                    ("requests", *FASTLY_LOG_FIELDS),
-                    str(api_key),
-                )
-                res = fut_repo.result()
-                try:
-                    payload = fut_api.result()
-                except Exception:
-                    logger.debug("usage_log_activity: step failed (ignored)", exc_info=True)
-                    payload = None
+            fut_repo = _LOG_ACTIVITY_POOL.submit(ctx_repo.run, _run_log_activity)
+            fut_api = _LOG_ACTIVITY_POOL.submit(
+                ctx_api.run,
+                _fastly_api,
+                logging_svc,
+                by,
+                api_from_ts,
+                api_to_ts,
+                ("requests", *FASTLY_LOG_FIELDS),
+                str(api_key),
+            )
+            res = fut_repo.result()
+            try:
+                payload = fut_api.result()
+            except Exception:
+                logger.debug("usage_log_activity: step failed (ignored)", exc_info=True)
+                payload = None
         else:
             res = _get_log_activity(source, start_str, end_str, by)
 
@@ -1512,11 +1590,51 @@ def usage_log_activity(
             except Exception:
                 logger.debug("usage_log_activity: step failed (ignored)", exc_info=True)
 
-        if res.get("data") or res.get("total_rows") or res.get("total_bytes"):
+        if _is_cacheable_activity(res):
+            clean = _strip_activity_cache_meta(res)
             _USAGE_RESPONSE_MEMO.put(act_memo_key, res)
+            _USAGE_LOG_ACTIVITY_CACHE[act_swr_key] = clean
+            if rolling_act_key is not None:
+                _USAGE_ROLLING_LOG_ACTIVITY_CACHE[rolling_act_key] = clean
+            return clean
         return res
 
-    act_payload = _USAGE_RESPONSE_MEMO.coalesce(f"usage_log_activity:{act_memo_key}", _compute_activity)
+    if rolling_act_key is not None and _USAGE_ROLLING_LOG_ACTIVITY_CACHE.get_stale(rolling_act_key) is not None:
+        stale_payload = _swr_storage_fetch(
+            _USAGE_ROLLING_LOG_ACTIVITY_CACHE,
+            rolling_act_key,
+            _compute_activity,
+            label="log-activity-rolling",
+            should_cache=_is_cacheable_activity,
+        )
+        return UsageLogActivityResponse.with_telemetry(**{**stale_payload, "is_cached": True})
+
+    if _USAGE_LOG_ACTIVITY_CACHE.get_stale(act_swr_key) is not None:
+        stale_payload = _swr_storage_fetch(
+            _USAGE_LOG_ACTIVITY_CACHE,
+            act_swr_key,
+            _compute_activity,
+            label="log-activity",
+            should_cache=_is_cacheable_activity,
+        )
+        return UsageLogActivityResponse.with_telemetry(**{**stale_payload, "is_cached": True})
+
+    def _compute_coalesced() -> dict[str, Any]:
+        if (cached_inner := _USAGE_RESPONSE_MEMO.get_with_telemetry(act_memo_key)) is not None:
+            return dict(cached_inner)
+        if rolling_act_key is not None:
+            if (rolling_inner := _USAGE_ROLLING_LOG_ACTIVITY_CACHE.get(rolling_act_key)) is not None:
+                return {**rolling_inner, "is_cached": True}
+        if (swr_inner := _USAGE_LOG_ACTIVITY_CACHE.get(act_swr_key)) is not None:
+            return {**swr_inner, "is_cached": True}
+        return _compute_activity()
+
+    flight_key = (
+        f"usage_log_activity_rolling:{rolling_act_key}"
+        if rolling_act_key is not None
+        else f"usage_log_activity:{act_memo_key}"
+    )
+    act_payload = _USAGE_RESPONSE_MEMO.coalesce(flight_key, _compute_coalesced)
     resp: UsageLogActivityResponse = UsageLogActivityResponse.with_telemetry(**act_payload)
     return resp
 
