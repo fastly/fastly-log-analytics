@@ -994,6 +994,30 @@ def _facts_histogram_percentile_batch(
     return grouped
 
 
+def _inline_legacy_dim_spans(
+    dim_rows_by_name: dict[str, list[dict[str, Any]]],
+    legacy_dims: list[str],
+    start_time: str | None,
+    end_time: str | None,
+    edges: _MinuteEdges | None,
+) -> list[tuple[datetime, datetime]] | None:
+    eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
+    rs = range_value(eff_start) if eff_start is not None else None
+    re = range_value(eff_end) if eff_end is not None else None
+    range_start = ensure_utc(rs) if rs is not None else None
+    range_end = ensure_utc(re) if re is not None else None
+    spans: list[tuple[datetime, datetime]] = []
+    for dim in legacy_dims:
+        rows = dim_rows_by_name.get(dim) or []
+        if not rows:
+            continue
+        sample = rows[0]
+        if "legacy_lo_map" not in sample or "legacy_hi_map" not in sample:
+            return None
+        _append_map_spans(spans, sample.get("legacy_lo_map"), sample.get("legacy_hi_map"), range_start, range_end)
+    return _collapse_legacy_windows(spans)
+
+
 def _projection_percentile_batch(
     service: HighScaleService,
     *,
@@ -1021,8 +1045,8 @@ def _projection_percentile_batch(
         )
         val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
         edge_leg = (
-            "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count, "
-            "toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
+            "SELECT toDateTime(0, 'UTC') AS bucket_start, out_dim AS dimension, out_val AS value, "
+            "cnt AS latency_count, toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
             "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w, "
             "{dimensions_semantic_version:UInt8} AS semantic_version "
             "FROM ("
@@ -1039,7 +1063,7 @@ def _projection_percentile_batch(
             ")"
         )
         source = (
-            "(SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
+            "(SELECT bucket_start, dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
             "latency_sk_v, latency_sk_w, semantic_version "
             f"FROM {source} UNION ALL {edge_leg})"
         )
@@ -1048,6 +1072,7 @@ def _projection_percentile_batch(
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+    leg_cond = "semantic_version < {dimensions_semantic_version:UInt8}"
     rows = service.client.execute(
         "/* perf:top_dims */ "
         "SELECT dimension, value, req_count, "
@@ -1055,19 +1080,26 @@ def _projection_percentile_batch(
         f"round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
         f"round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
         f"round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms, "
-        "sum(grp_legacy_rows) OVER (PARTITION BY dimension) AS legacy_rows "
+        "sum(grp_legacy_rows) OVER (PARTITION BY dimension) AS legacy_rows, "
+        "minMap(grp_legacy_lo_map) OVER (PARTITION BY dimension) AS legacy_lo_map, "
+        "maxMap(grp_legacy_hi_map) OVER (PARTITION BY dimension) AS legacy_hi_map "
         "FROM ("
         "  SELECT dimension, value, "
         "  sum(latency_count) AS req_count, "
         "  sum(latency_sum_ms) AS sum_us, "
         "  min(latency_min_us) AS min_us, "
         "  max(latency_max_us) AS max_us, "
-        "  countIf(semantic_version < {dimensions_semantic_version:UInt8}) AS grp_legacy_rows, "
+        f"  countIf({leg_cond}) AS grp_legacy_rows, "
+        f"  minMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
+        "  AS grp_legacy_lo_map, "
+        f"  maxMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
+        "  AS grp_legacy_hi_map, "
         "  sumArray(latency_sk_w) AS total_w, "
         "  quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
         f"  FROM {source} GROUP BY dimension, value "
-        f"  HAVING req_count > {min_reqs_expr}"
+        f"  HAVING sum(latency_count) > {min_reqs_expr} OR grp_legacy_rows > 0"
         ") "
+        f"QUALIFY req_count > {min_reqs_expr} "
         f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
         "LIMIT {limit:UInt32} BY dimension",
         params,
@@ -1835,6 +1867,15 @@ def _waterfall_and_ttl_dist_summary(
     wf_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in wf_windows]
     ttl_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in ttl_windows]
     if wf_hybrid and ttl_hybrid:
+        wf_span = sum(hi - lo for lo, hi in wf_pairs)
+        ttl_span = sum(hi - lo for lo, hi in ttl_pairs)
+        if wf_pairs != ttl_pairs and ttl_span > 2 * wf_span:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-perf-hyb") as pool:
+                ttl_fut = pool.submit(_hybrid_ttl_dist, service, start_time, end_time, ttl_pairs, edges)
+                wf_fut = pool.submit(
+                    _hybrid_waterfall, service, start_time, end_time, wf_pairs, edges, bucket_sec=bucket_sec
+                )
+                return ttl_fut.result(), _aggregate_waterfall_buckets(wf_fut.result())
         return _hybrid_waterfall_and_ttl_dist(
             service, start_time, end_time, wf_pairs, ttl_pairs, edges, bucket_sec=bucket_sec
         )
@@ -2086,12 +2127,18 @@ def performance_aggregates(
             ]
             if legacy_dims:
                 eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
-                windows = trace.run(
-                    "legacy_windows",
-                    lambda: _legacy_dim_windows(service, start_time, end_time, dimensions=legacy_dims, edges=edges),
-                    source="projection",
-                    activity="overhead",
+                inline_windows = _inline_legacy_dim_spans(
+                    {"url": url_rows, "asn": asn_rows}, legacy_dims, start_time, end_time, edges
                 )
+                if inline_windows is not None:
+                    windows = inline_windows
+                else:
+                    windows = trace.run(
+                        "legacy_windows",
+                        lambda: _legacy_dim_windows(service, start_time, end_time, dimensions=legacy_dims, edges=edges),
+                        source="projection",
+                        activity="overhead",
+                    )
                 use_hybrid = bool(windows) and not _covers_full_window(windows, eff_start, eff_end)
                 epoch_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in windows] if use_hybrid else []
                 if len(legacy_dims) >= 2:

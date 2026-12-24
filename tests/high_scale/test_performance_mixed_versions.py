@@ -466,7 +466,11 @@ def test_performance_mixed_legacy_and_current_30d_scopes_facts_and_matches_pure(
     hybrid_sqls = [sql for sql in mixed_client.calls if "request_facts" in sql]
     assert hybrid_sqls
     assert all("performance_minute_" in sql for sql in hybrid_sqls)
-    assert any("perf:legacy_windows" in sql for sql in mixed_client.calls)
+    if real_ch:
+        assert not any("perf:legacy_windows" in sql for sql in mixed_client.calls)
+        assert len(mixed_client.calls) == 4
+    else:
+        assert any("perf:legacy_windows" in sql for sql in mixed_client.calls)
 
     dim_wins = sorted({(int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m, _ in leg_dims})
     dim_facts_sqls = [sql for sql in hybrid_sqls if "performance_minute_dimensions" in sql]
@@ -764,3 +768,142 @@ def test_performance_summary_only_legacy_30d_skips_legacy_windows(tmp_path: Path
     ttl_wins = sorted((int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in leg_ttl)
     assert pk_range_or_expr(wf_wins, column="event_timestamp") in c_sum.calls[1]
     assert pk_range_or_expr(ttl_wins, column="event_timestamp") in c_sum.calls[1]
+
+
+def test_performance_mixed_wide_ttl_splits_hybrid_queries_in_parallel(tmp_path: Path) -> None:
+    _perf_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=30)
+    m_clean = base + timedelta(hours=1)
+    m_wf = base + timedelta(days=5, hours=2)
+    m_ttl1 = base + timedelta(days=10, hours=3)
+    m_ttl2 = base + timedelta(days=18, hours=4)
+    m_ttl3 = base + timedelta(days=25, hours=5)
+    rows = [
+        _event(m_clean, "/clean", elapsed=20_000.0, ttfb=0.02, ottfb=5_000, ottlb=12_000, ttl="30"),
+        _event(m_wf, "/wf", elapsed=100_000.0, ttfb=0.05, ottfb=20_000, ottlb=60_000, ttl="120"),
+        _event(m_ttl1, "/t1", elapsed=40_000.0, ttfb=0.03, ottfb=10_000, ottlb=25_000, ttl="3600"),
+        _event(m_ttl2, "/t2", elapsed=60_000.0, ttfb=0.04, ottfb=15_000, ottlb=35_000, ttl="90000"),
+        _event(m_ttl3, "/t3", elapsed=80_000.0, ttfb=0.05, ottfb=20_000, ottlb=45_000, ttl="45"),
+    ]
+    poison = [
+        _event(
+            base + timedelta(days=14, hours=10),
+            "/poison",
+            elapsed=99_999_999.0,
+            ttfb=9.0,
+            ottfb=1_000_000,
+            ottlb=2_000_000,
+            ttl="10",
+        )
+        for _ in range(10)
+    ]
+    leg_wf = {m_wf}
+    leg_ttl = {m_ttl1, m_ttl2, m_ttl3}
+    db = _init_db(tmp_path / "wide-ttl")
+    try:
+        _seed_dataset(
+            db,
+            "svc-wide",
+            rows,
+            legacy_wf_minutes=leg_wf,
+            legacy_ttl_minutes=leg_ttl,
+            poison_facts_rows=poison,
+        )
+        _seed_dataset(db, "svc-pure", rows)
+        c_mix = _RecordingClient(db, real_ch=True)
+        r_mix = performance_aggregates(
+            make_ch_test_service(c_mix, "svc-wide", b""),
+            PerformanceRequest(sort_by="p95"),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"ttl_dist", "waterfall"},
+        )
+        r_pure = performance_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-pure", b""),
+            PerformanceRequest(sort_by="p95"),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"ttl_dist", "waterfall"},
+        )
+    finally:
+        db.close()
+
+    assert _strip_meta(r_mix.model_dump()) == _strip_meta(r_pure.model_dump())
+    assert not any("perf:legacy_windows" in s for s in c_mix.calls)
+    assert not any("perf:ttl_waterfall_fallback" in s for s in c_mix.calls)
+    ttl_fb = [s for s in c_mix.calls if "perf:ttl_dist_fallback" in s]
+    wf_fb = [s for s in c_mix.calls if "perf:waterfall_fallback" in s]
+    assert len(ttl_fb) == 1
+    assert len(wf_fb) == 1
+    assert "raw_ttl" in ttl_fb[0]
+    assert "ottfb" not in ttl_fb[0] and "ottlb" not in ttl_fb[0] and "elapsed" not in ttl_fb[0]
+    wf_wins = [(int(m_wf.timestamp()), int((m_wf + timedelta(minutes=1)).timestamp()))]
+    ttl_wins = sorted((int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in leg_ttl)
+    assert pk_range_or_expr(wf_wins, column="event_timestamp") in wf_fb[0]
+    for m in leg_ttl:
+        assert str(int(m.timestamp())) not in wf_fb[0]
+    assert pk_range_or_expr(ttl_wins, column="event_timestamp") in ttl_fb[0]
+
+
+def test_performance_top_dims_inlines_low_count_legacy_and_edge_spans(tmp_path: Path) -> None:
+    _perf_memo.cache.clear()
+    base = datetime(2027, 1, 1, 14, 0, tzinfo=UTC)
+    start = base + timedelta(seconds=30)
+    end = base + timedelta(days=5, minutes=5, seconds=30)
+    m_leg = base + timedelta(days=2, hours=3, minutes=10)
+    rows = [
+        *[
+            _event(base + timedelta(days=1, minutes=i), "/hi", asn="64500", elapsed=20_000.0 + i * 500)
+            for i in range(12)
+        ],
+        *[
+            _event(m_leg + timedelta(seconds=i * 5), "/tiny-leg", asn="64599", elapsed=100_000.0 + i * 1_000)
+            for i in range(2)
+        ],
+        *[_event(m_leg + timedelta(seconds=20 + i), "/hi", asn="64500", elapsed=50_000.0 + i * 100) for i in range(4)],
+        _event(base + timedelta(seconds=45), "/hi", asn="64500", elapsed=15_000.0),
+    ]
+    poison = [_event(base + timedelta(days=3), "/poison", asn="65500", elapsed=99_999_999.0) for _ in range(15)]
+    db = _init_db(tmp_path / "low-cnt-perf")
+    try:
+        _seed_dataset(
+            db,
+            "svc-low",
+            rows,
+            legacy_dim_minutes={(m_leg, "url"), (m_leg, "asn")},
+            skip_projection_minutes={base},
+            poison_facts_rows=poison,
+        )
+        _seed_dataset(db, "svc-pure", rows, skip_projection_minutes={base})
+        # Mark only the low-count rows legacy so QUALIFY must not drop their spans from the window aggregates.
+        db.query(
+            "ALTER TABLE performance_minute_dimensions UPDATE semantic_version = 2 "
+            "WHERE service_id = 'svc-low' AND NOT (value IN ('/tiny-leg', '64599'))"
+        )
+        c_mix = _RecordingClient(db, real_ch=True)
+        r_mix = performance_aggregates(
+            make_ch_test_service(c_mix, "svc-low", b""),
+            PerformanceRequest(sort_by="p95"),
+            start.isoformat(),
+            end.isoformat(),
+            sections={"top_urls", "top_asns"},
+        )
+        r_pure = performance_aggregates(
+            make_ch_test_service(_RecordingClient(db, real_ch=True), "svc-pure", b""),
+            PerformanceRequest(sort_by="p95"),
+            start.isoformat(),
+            end.isoformat(),
+            sections={"top_urls", "top_asns"},
+        )
+    finally:
+        db.close()
+
+    assert _strip_meta(r_mix.model_dump()) == _strip_meta(r_pure.model_dump())
+    assert [r.url for r in r_mix.top_urls] == ["/hi"]
+    assert [r.asn for r in r_mix.top_asns] == [64500]
+    assert not any("perf:legacy_windows" in s for s in c_mix.calls)
+    fb = [s for s in c_mix.calls if "perf:top_dims_fallback" in s]
+    assert len(fb) == 1
+    win = [(int(m_leg.timestamp()), int((m_leg + timedelta(minutes=1)).timestamp()))]
+    assert pk_range_or_expr(win, column="event_timestamp") in fb[0]

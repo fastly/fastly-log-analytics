@@ -88,22 +88,33 @@ ORIGIN_SEMANTIC_VERSION = 2
 _LEGACY_MAX_WINDOWS = 32
 _SUMMARY_SECTIONS = frozenset({"summary", "timeseries"})
 _DIM_SECTIONS = frozenset({"slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"})
-_BASE_COLUMNS = (
-    "event_timestamp, url, capture_v1, "
-    "multiIf(toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL, toFloat64OrNull(custom_fields['ottfb']), "
-    f"NOT {ch_origin_is(_CACHE, 'none')}, "
-    "toFloat64OrNull(custom_fields['ttfb']) * 1000000.0, CAST(NULL, 'Nullable(Float64)')) "
-    "AS latency_us, "
+_LATENCY_US_EXPR = (
+    "multiIf(_ottfb_us IS NOT NULL, _ottfb_us, "
+    f"NOT {ch_origin_is('cache_state', 'none')}, "
+    "toFloat64OrNull(_ttfb_s) * 1000000.0, CAST(NULL, 'Nullable(Float64)')) "
+    "AS latency_us"
+)
+_SUMMARY_INNER_COLUMNS = (
+    "event_timestamp, capture_v1, "
+    "toFloat64OrNull(custom_fields['ottfb']) AS _ottfb_us, "
+    "custom_fields['ttfb'] AS _ttfb_s, "
     "toInt32OrNull(custom_fields['ost']) AS status, "
     "custom_fields['cache'] AS cache_state, "
     "toFloat64OrNull(custom_fields['ottlb']) AS ottlb_us, "
     "toFloat64OrNull(custom_fields['elapsed']) AS elapsed_us, "
-    "toInt64OrNull(custom_fields['obytes']) AS obytes, "
+    "toInt64OrNull(custom_fields['obytes']) AS obytes"
+)
+_BASE_INNER_COLUMNS = (
+    f"{_SUMMARY_INNER_COLUMNS}, url, "
     "custom_fields['pop'] AS pop, "
     "multiIf(lower(custom_fields['edge']) IN ('true', '1'), 'true', "
     "lower(custom_fields['edge']) IN ('false', '0'), 'false', '') AS edge_s, "
     "custom_fields['oip'] AS oip"
 )
+_SUMMARY_BASE_COLUMNS = (
+    f"event_timestamp, capture_v1, {_LATENCY_US_EXPR}, status, cache_state, ottlb_us, elapsed_us, obytes"
+)
+_BASE_COLUMNS = f"{_SUMMARY_BASE_COLUMNS}, url, pop, edge_s, oip"
 _ORDER_BY_P95 = "ifNotFinite(latency_q[2], -1.0) DESC"
 _ORDER_BY_P50 = "ifNotFinite(latency_q[1], -1.0) DESC, requests DESC, value ASC"
 _RANGE_CAPTURE = "groupBitAnd(groupBitAnd(capture_v1)) OVER () AS captured"
@@ -128,12 +139,22 @@ class FactsScope:
 
 
 def _facts_scope(
-    service: HighScaleService, start_time: str | None, end_time: str | None, filters: Mapping[str, Any] | None
+    service: HighScaleService,
+    start_time: str | None,
+    end_time: str | None,
+    filters: Mapping[str, Any] | None,
+    *,
+    summary_only: bool = False,
 ) -> FactsScope:
     where_sql, params = build_published_facts_where(
         service.service_id, start_time, end_time, filters, end_inclusive=False
     )
-    return FactsScope(f"(SELECT {_BASE_COLUMNS} FROM request_facts WHERE {where_sql})", params)
+    inner_cols = _SUMMARY_INNER_COLUMNS if summary_only else _BASE_INNER_COLUMNS
+    outer_cols = _SUMMARY_BASE_COLUMNS if summary_only else _BASE_COLUMNS
+    return FactsScope(
+        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM request_facts WHERE {where_sql}))",
+        params,
+    )
 
 
 def _legacy_projection_rows(service: HighScaleService, start_time: str | None, end_time: str | None) -> int:
@@ -254,18 +275,48 @@ def _covers_full_window(windows: list[tuple[datetime, datetime]], start_time: st
     return windows[0][0] <= range_start and windows[0][1] >= range_end
 
 
+def _is_majority_legacy(
+    windows: list[tuple[datetime, datetime]],
+    start_time: str | None,
+    end_time: str | None,
+) -> bool:
+    if start_time is None or end_time is None or not windows:
+        return False
+    rs = range_value(start_time)
+    re = range_value(end_time)
+    if rs is None or re is None:
+        return False
+    range_start = ensure_utc(rs)
+    range_end = ensure_utc(re)
+    total_s = (range_end - range_start).total_seconds()
+    if total_s <= 0:
+        return False
+    covered_s = sum(
+        max(0.0, (min(hi, range_end) - max(lo, range_start)).total_seconds())
+        for lo, hi in _collapse_legacy_windows(windows)
+    )
+    return covered_s >= total_s * 0.5
+
+
 def _legacy_facts_scope(
     service: HighScaleService,
     start_time: str | None,
     end_time: str | None,
     filters: Mapping[str, Any] | None,
     epoch_pairs: list[tuple[int, int]],
+    *,
+    summary_only: bool = False,
 ) -> FactsScope:
     where_sql, params = build_published_facts_where(
         service.service_id, start_time, end_time, filters, end_inclusive=False
     )
     win_sql = pk_range_or_expr(epoch_pairs, column="event_timestamp")
-    return FactsScope(f"(SELECT {_BASE_COLUMNS} FROM request_facts WHERE {where_sql} AND {win_sql})", params)
+    inner_cols = _SUMMARY_INNER_COLUMNS if summary_only else _BASE_INNER_COLUMNS
+    outer_cols = _SUMMARY_BASE_COLUMNS if summary_only else _BASE_COLUMNS
+    return FactsScope(
+        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM request_facts WHERE {where_sql} AND {win_sql}))",
+        params,
+    )
 
 
 def _centroid_expr(col: str, bounds_name: str = "_hist_bounds") -> str:
@@ -487,7 +538,23 @@ def _hybrid_summary_and_timeseries(
     facts: FactsScope,
     epoch_pairs: list[tuple[int, int]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    fact_col, metric_column, level = _resolve_timeseries_metric(req)
+    _, metric_column, level = _resolve_timeseries_metric(req)
+    lat_levels: tuple[float, ...] = (0.5, 0.75, 0.95, 0.99)
+    ttlb_levels: tuple[float, ...] = (0.5, 0.95)
+    if metric_column == "latency":
+        value_alias = "latency"
+        if level in lat_levels:
+            value_idx = lat_levels.index(level)
+        else:
+            lat_levels = (*lat_levels, level)
+            value_idx = len(lat_levels) - 1
+    else:
+        value_alias = "ttlb"
+        if level in ttlb_levels:
+            value_idx = ttlb_levels.index(level)
+        else:
+            ttlb_levels = (*ttlb_levels, level)
+            value_idx = len(ttlb_levels) - 1
     proj_where, proj_params = _where(service.service_id, "origin_summary", start_time, end_time)
     proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
     params = {**proj_params, **facts.params, "bucket_minutes": int(req.bucket_minutes)}
@@ -498,9 +565,7 @@ def _hybrid_summary_and_timeseries(
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w, "
         "ttlb_sk_v, CAST(ttlb_sk_w, 'Array(UInt64)') AS ttlb_sk_w, "
         "overhead_sk_v, CAST(overhead_sk_w, 'Array(UInt64)') AS overhead_sk_w, "
-        "origin_bytes_sk_v, CAST(origin_bytes_sk_w, 'Array(UInt64)') AS origin_bytes_sk_w, "
-        f"{metric_column}_sk_v AS value_sk_v, "
-        f"CAST({metric_column}_sk_w, 'Array(UInt64)') AS value_sk_w "
+        "origin_bytes_sk_v, CAST(origin_bytes_sk_w, 'Array(UInt64)') AS origin_bytes_sk_w "
         f"FROM origin_minute_summary WHERE {proj_where} AND NOT ({proj_excl})"
     )
     facts_leg = (
@@ -508,8 +573,7 @@ def _hybrid_summary_and_timeseries(
         "lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w, "
         "ttlb_m.1 AS ttlb_sk_v, ttlb_m.2 AS ttlb_sk_w, "
         "ovh_m.1 AS overhead_sk_v, ovh_m.2 AS overhead_sk_w, "
-        "byt_m.1 AS origin_bytes_sk_v, byt_m.2 AS origin_bytes_sk_w, "
-        "val_m.1 AS value_sk_v, val_m.2 AS value_sk_w "
+        "byt_m.1 AS origin_bytes_sk_v, byt_m.2 AS origin_bytes_sk_w "
         "FROM ("
         "SELECT "
         "groupBitAnd(capture_v1) AS capture_v1, "
@@ -522,16 +586,14 @@ def _hybrid_summary_and_timeseries(
         "sumMapIf([lat_c], [toUInt64(1)], lat_ok) AS lat_m, "
         "sumMapIf([ttlb_c], [toUInt64(1)], ttlb_ok) AS ttlb_m, "
         "sumMapIf([ovh_c], [toUInt64(1)], ovh_ok) AS ovh_m, "
-        "sumMapIf([byt_c], [toUInt64(1)], byt_ok) AS byt_m, "
-        "sumMapIf([val_c], [toUInt64(1)], val_ok) AS val_m "
+        "sumMapIf([byt_c], [toUInt64(1)], byt_ok) AS byt_m "
         "FROM ("
         f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
-        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, lat_ok, ttlb_ok, ovh_ok, byt_ok, val_ok, "
+        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, lat_ok, ttlb_ok, ovh_ok, byt_ok, "
         f"{_centroid_expr('lat_v')} AS lat_c, "
         f"{_centroid_expr('ttlb_v')} AS ttlb_c, "
         f"{_centroid_expr('ovh_v')} AS ovh_c, "
-        f"{_centroid_expr('byt_v')} AS byt_c, "
-        f"{_centroid_expr('val_v')} AS val_c "
+        f"{_centroid_expr('byt_v')} AS byt_c "
         "FROM ("
         "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, "
         "latency_us IS NOT NULL AND isFinite(ifNull(latency_us, 0.0)) AS lat_ok, "
@@ -539,12 +601,10 @@ def _hybrid_summary_and_timeseries(
         "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL "
         "AND isFinite(ifNull(elapsed_us - ottlb_us, 0.0)) AS ovh_ok, "
         "latency_us IS NOT NULL AND obytes >= 0 AS byt_ok, "
-        f"latency_us IS NOT NULL AND {fact_col} IS NOT NULL AND isFinite(ifNull({fact_col}, 0.0)) AS val_ok, "
         f"{_safe_float_expr('latency_us')} AS lat_v, "
         f"{_safe_float_expr('ottlb_us')} AS ttlb_v, "
         f"{_safe_float_expr('elapsed_us - ottlb_us')} AS ovh_v, "
-        "toFloat64(if(obytes >= 0, ifNull(obytes, 0), 0)) AS byt_v, "
-        f"{_safe_float_expr(fact_col)} AS val_v "
+        "toFloat64(if(obytes >= 0, ifNull(obytes, 0), 0)) AS byt_v "
         f"FROM {facts.base}"
         ")"
         ") GROUP BY time"
@@ -557,11 +617,10 @@ def _hybrid_summary_and_timeseries(
         "groupBitAnd(captured) AS captured, "
         "sum(requests) AS requests, sum(misses) AS misses, sum(passes) AS passes, "
         "sum(origin_5xx) AS origin_5xx, sum(status_count) AS status_count, "
-        f"{_sketch_select('latency', 'latency', (0.5, 0.75, 0.95, 0.99))}, "
-        f"{_sketch_select('ttlb', 'ttlb', (0.5, 0.95))}, "
+        f"{_sketch_select('latency', 'latency', lat_levels)}, "
+        f"{_sketch_select('ttlb', 'ttlb', ttlb_levels)}, "
         f"{_sketch_select('overhead', 'overhead', (0.5,))}, "
-        f"{_sketch_select('bytes', 'origin_bytes', (0.5,))}, "
-        f"{_sketch_select('value', 'value', (level,))} "
+        f"{_sketch_select('bytes', 'origin_bytes', (0.5,))} "
         f"FROM ({proj_leg} UNION ALL {facts_leg}) "
         "GROUP BY GROUPING SETS ((time), ()) "
         "ORDER BY out_is_summary ASC, time ASC",
@@ -569,10 +628,18 @@ def _hybrid_summary_and_timeseries(
     )
     summary_row = next((r for r in rows if int(r.get("out_is_summary") or 0) == 1), None)
     global_captured = int(summary_row.get("captured") or 0) if summary_row is not None else 0
+    val_n_key = f"{value_alias}_n"
+    val_q_key = f"{value_alias}_q"
     ts_rows = [
-        {**r, "captured": global_captured, "miss_count": int(r.get("misses") or 0)}
+        {
+            **r,
+            "captured": global_captured,
+            "miss_count": int(r.get("misses") or 0),
+            "value_n": r.get(val_n_key),
+            "value_q": [q[value_idx]] if (q := r.get(val_q_key) or []) and value_idx < len(q) else [],
+        }
         for r in rows
-        if int(r.get("out_is_summary") or 0) == 0 and int(r.get("value_n") or 0) > 0
+        if int(r.get("out_is_summary") or 0) == 0 and int(r.get(val_n_key) or 0) > 0
     ]
     return (
         _shape_origin_summary_row(summary_row or {}),
@@ -1099,7 +1166,7 @@ def _covered_dimension(rows: list[dict[str, Any]], dimension: str) -> list[dict[
 def _dimension_source(where: str, dimensions: str) -> str:
     # Older minutes have no sentinel. Fold their rows into one before filtering or applying thresholds.
     return (
-        "(SELECT if(capture_v1 = 0, '_capture', src.dimension) AS dimension, "
+        "(SELECT bucket_start, if(capture_v1 = 0, '_capture', src.dimension) AS dimension, "
         "if(capture_v1 = 0, '', src.value) AS value, capture_v1, semantic_version, requests, origin_5xx, "
         "if(capture_v1 = 0 OR src.dimension = 'status', [], src.latency_sk_v) AS latency_sk_v, "
         "if(capture_v1 = 0 OR src.dimension = 'status', [], src.latency_sk_w) AS latency_sk_w "
@@ -1230,51 +1297,87 @@ def _dimensions_batch_rows(
     per_dim_limit: int,
     legacy_event: threading.Event | None = None,
     hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
-) -> dict[str, list[dict[str, Any]]]:
+) -> tuple[dict[str, list[dict[str, Any]]], list[tuple[datetime, datetime]] | None]:
     if not dimensions:
-        return {}
+        return {}, None
     where, params = _where(service.service_id, "origin_dimensions", start_time, end_time)
     dim_placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(dimensions)))
     for i, dim in enumerate(dimensions):
         params[f"dim_{i}"] = dim
     params["min_requests"] = int(min_requests)
     limit_val = max(1, int(per_dim_limit))
+    order_clause = (
+        "ORDER BY dimension ASC, "
+        "multiIf(dimension = 'status', toFloat64(requests), "
+        "dimension = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
+        "toFloat64(ifNotFinite(latency_q[2], -1.0))) DESC, "
+        "requests DESC, value ASC "
+        f"LIMIT {limit_val} BY dimension"
+    )
     if hybrid is not None:
         hybrid_facts, epoch_pairs = hybrid
         params.update(hybrid_facts.params)
         source = _hybrid_dim_source(where, dim_placeholders, hybrid_facts, epoch_pairs, dimensions)
-        legacy_col = ""
+        sql = (
+            "/* origin:dimensions_batch */ "
+            "SELECT dimension, value, "
+            f"{_RANGE_CAPTURE}, "
+            "sum(origin_minute_dimensions.requests) AS requests, "
+            "sum(origin_5xx) AS origin_5xx, "
+            f"{_sketch_select('latency', 'latency', (0.5, 0.95, 0.99))} "
+            f"FROM {source} "
+            "GROUP BY dimension, value "
+            "HAVING (dimension != 'url' OR sum(origin_minute_dimensions.requests) >= {min_requests:UInt64}) "
+            "AND (dimension != 'oip' OR sum(origin_minute_dimensions.requests) >= 10) "
+            "QUALIFY dimension != '_capture' "
+            f"{order_clause}"
+        )
     else:
         params["origin_semantic_version"] = ORIGIN_SEMANTIC_VERSION
+        leg_cond = "semantic_version < {origin_semantic_version:UInt8}"
         source = _dimension_source(where, dim_placeholders)
-        legacy_col = "sum(countIf(semantic_version < {origin_semantic_version:UInt8})) OVER () AS legacy_rows, "
-    rows = service.client.execute(
-        "/* origin:dimensions_batch */ "
-        "SELECT dimension, value, "
-        f"{_RANGE_CAPTURE}, "
-        f"{legacy_col}"
-        "sum(origin_minute_dimensions.requests) AS requests, "
-        "sum(origin_5xx) AS origin_5xx, "
-        f"{_sketch_select('latency', 'latency', (0.5, 0.95, 0.99))} "
-        f"FROM {source} "
-        "GROUP BY dimension, value "
-        "HAVING (dimension != 'url' OR sum(origin_minute_dimensions.requests) >= {min_requests:UInt64}) "
-        "AND (dimension != 'oip' OR sum(origin_minute_dimensions.requests) >= 10) "
-        "QUALIFY dimension != '_capture' "
-        "ORDER BY dimension ASC, "
-        "multiIf(dimension = 'status', toFloat64(requests), dimension = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), toFloat64(ifNotFinite(latency_q[2], -1.0))) DESC, "
-        "requests DESC, value ASC "
-        f"LIMIT {limit_val} BY dimension",
-        params,
-    )
-    if hybrid is None and legacy_event is not None and any(int(row.get("legacy_rows") or 0) > 0 for row in rows):
-        legacy_event.set()
+        sql = (
+            "/* origin:dimensions_batch */ "
+            "SELECT dimension, value, "
+            "groupBitAnd(grp_captured) OVER () AS captured, "
+            "sum(grp_legacy_rows) OVER () AS legacy_rows, "
+            "minMap(grp_legacy_lo_map) OVER () AS legacy_lo_map, "
+            "maxMap(grp_legacy_hi_map) OVER () AS legacy_hi_map, "
+            "requests, origin_5xx, latency_q, latency_n "
+            "FROM ("
+            "SELECT dimension, value, "
+            "groupBitAnd(capture_v1) AS grp_captured, "
+            f"countIf({leg_cond}) AS grp_legacy_rows, "
+            f"minMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
+            "AS grp_legacy_lo_map, "
+            f"maxMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
+            "AS grp_legacy_hi_map, "
+            "sum(origin_minute_dimensions.requests) AS requests, "
+            "sum(origin_5xx) AS origin_5xx, "
+            f"{_sketch_select('latency', 'latency', (0.5, 0.95, 0.99))} "
+            f"FROM {source} "
+            "GROUP BY dimension, value "
+            "HAVING ((dimension != 'url' OR sum(origin_minute_dimensions.requests) >= {min_requests:UInt64}) "
+            "AND (dimension != 'oip' OR sum(origin_minute_dimensions.requests) >= 10)) "
+            "OR grp_legacy_rows > 0"
+            ") "
+            "QUALIFY dimension != '_capture' "
+            "AND (dimension != 'url' OR requests >= {min_requests:UInt64}) "
+            "AND (dimension != 'oip' OR requests >= 10) "
+            f"{order_clause}"
+        )
+    rows = service.client.execute(sql, params)
+    inline_legacy_spans: list[tuple[datetime, datetime]] | None = None
+    if hybrid is None and any(int(row.get("legacy_rows") or 0) > 0 for row in rows):
+        if legacy_event is not None:
+            legacy_event.set()
+        inline_legacy_spans = _inline_legacy_spans_from_rows(rows[:1], start_time, end_time)
     grouped: dict[str, list[dict[str, Any]]] = {dim: [] for dim in dimensions}
     for row in rows:
         dim = str(row.get("dimension") or "")
         if dim in grouped and covers(int(row.get("captured") or 0), *_DIM_FIELDS[dim]):
             grouped[dim].append(row)
-    return grouped
+    return grouped, inline_legacy_spans
 
 
 def _shape_slow_urls(rows: list[dict[str, Any]], *, approx: dict[str, Any]) -> dict[str, Any]:
@@ -1420,7 +1523,9 @@ def origin_aggregates(
             for bound in (range_value(start_time), range_value(end_time))
         )
         facts = (
-            _facts_scope(service, start_time, end_time, req.filters) if filter_sql != "1=1" or partial_minutes else None
+            _facts_scope(service, start_time, end_time, req.filters, summary_only=sections <= _SUMMARY_SECTIONS)
+            if filter_sql != "1=1" or partial_minutes
+            else None
         )
 
         _DIM_SECTION_MAP = (
@@ -1721,8 +1826,9 @@ def origin_aggregates(
             summary_ts: bool,
             proj_summary_ts: bool,
             facts_mode: bool,
-        ) -> list[tuple[datetime, datetime]] | None:
+        ) -> tuple[list[tuple[datetime, datetime]] | None, list[tuple[datetime, datetime]] | None]:
             inline_sum_spans: list[tuple[datetime, datetime]] | None = None
+            inline_dims_spans: list[tuple[datetime, datetime]] | None = None
             if summary_ts and "facts_summary_ts" in res:
                 res["summary"], res["timeseries"] = res.pop("facts_summary_ts")
             if proj_summary_ts and "summary_ts" in res:
@@ -1732,8 +1838,11 @@ def origin_aggregates(
                 else:
                     res["summary"], res["timeseries"] = unpacked
             if dim_batch:
+                dim_val = res.get("dimensions_batch")
+                if isinstance(dim_val, tuple) and len(dim_val) == 2:
+                    res["dimensions_batch"], inline_dims_spans = dim_val
                 _shape_dim_batch(res, approx_flags, facts_mode=facts_mode)
-            return inline_sum_spans
+            return inline_sum_spans, inline_dims_spans
 
         approx = _APPROX if facts is None else _NOT_APPROX
         summary_legacy_event = threading.Event() if facts is None else None
@@ -1764,7 +1873,7 @@ def origin_aggregates(
             result = trace.run_parallel(tasks, source="fact")
 
         legacy_requests = result.pop("legacy_requests", None)
-        inline_sum_spans = _unpack_batched(
+        inline_sum_spans, inline_dims_spans = _unpack_batched(
             result,
             approx,
             dim_batch=use_dim_batch,
@@ -1776,61 +1885,45 @@ def origin_aggregates(
         sum_is_legacy = facts is None and summary_legacy_event is not None and summary_legacy_event.is_set()
         dims_is_legacy = facts is None and dims_legacy_event is not None and dims_legacy_event.is_set()
         if sum_is_legacy or dims_is_legacy:
-            sum_windows: list[tuple[datetime, datetime]] = []
-            dims_windows: list[tuple[datetime, datetime]] = []
-            if sum_is_legacy and dims_is_legacy:
-                if inline_sum_spans is not None:
-                    sum_windows = inline_sum_spans
-                    dims_windows = trace.run(
-                        "legacy_windows",
-                        lambda: _legacy_windows(
-                            service, start_time, end_time, include_summary=False, include_dimensions=True
-                        ),
-                        source="projection",
-                        activity="overhead",
-                    )
-                else:
-                    shared_windows = trace.run(
-                        "legacy_windows",
-                        lambda: _legacy_windows(
-                            service,
-                            start_time,
-                            end_time,
-                            include_summary=bool(sections & _SUMMARY_SECTIONS),
-                            include_dimensions=bool(sections & _DIM_SECTIONS),
-                        ),
-                        source="projection",
-                        activity="overhead",
-                    )
-                    sum_windows = shared_windows
-                    dims_windows = shared_windows
-            elif sum_is_legacy:
-                if inline_sum_spans is not None:
-                    sum_windows = inline_sum_spans
-                else:
-                    sum_windows = trace.run(
-                        "legacy_windows",
-                        lambda: _legacy_windows(
-                            service, start_time, end_time, include_summary=True, include_dimensions=False
-                        ),
-                        source="projection",
-                        activity="overhead",
-                    )
-            else:
-                dims_windows = trace.run(
+            sum_windows: list[tuple[datetime, datetime]] = (
+                inline_sum_spans if sum_is_legacy and inline_sum_spans is not None else []
+            )
+            dims_windows: list[tuple[datetime, datetime]] = (
+                inline_dims_spans if dims_is_legacy and inline_dims_spans is not None else []
+            )
+            need_sum_windows = sum_is_legacy and inline_sum_spans is None
+            need_dims_windows = dims_is_legacy and inline_dims_spans is None
+            if need_sum_windows or need_dims_windows:
+                fetched_windows = trace.run(
                     "legacy_windows",
                     lambda: _legacy_windows(
-                        service, start_time, end_time, include_summary=False, include_dimensions=True
+                        service,
+                        start_time,
+                        end_time,
+                        include_summary=need_sum_windows and bool(sections & _SUMMARY_SECTIONS),
+                        include_dimensions=need_dims_windows and bool(sections & _DIM_SECTIONS),
                     ),
                     source="projection",
                     activity="overhead",
+                )
+                if need_sum_windows:
+                    sum_windows = fetched_windows
+                if need_dims_windows:
+                    dims_windows = fetched_windows
+
+            def _use_full_facts(group_windows: list[tuple[datetime, datetime]]) -> bool:
+                return (
+                    not group_windows
+                    or _covers_full_window(group_windows, start_time, end_time)
+                    or _is_majority_legacy(group_windows, start_time, end_time)
                 )
 
             def _run_group(group_sections: set[str], group_windows: list[tuple[datetime, datetime]]) -> bool:
                 if not group_sections:
                     return False
-                if not group_windows or _covers_full_window(group_windows, start_time, end_time):
-                    group_facts = _facts_scope(service, start_time, end_time, req.filters)
+                summary_only = group_sections <= _SUMMARY_SECTIONS
+                if _use_full_facts(group_windows):
+                    group_facts = _facts_scope(service, start_time, end_time, req.filters, summary_only=summary_only)
                     g_tasks, g_dim_batch, g_fact_sum_ts, g_proj_sum_ts = _build_tasks(
                         group_facts, _NOT_APPROX, None, None, include_sections=group_sections
                     )
@@ -1846,7 +1939,9 @@ def origin_aggregates(
                     result.update(g_res)
                     return False
                 epoch_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in group_windows]
-                hybrid_facts = _legacy_facts_scope(service, start_time, end_time, req.filters, epoch_pairs)
+                hybrid_facts = _legacy_facts_scope(
+                    service, start_time, end_time, req.filters, epoch_pairs, summary_only=summary_only
+                )
                 g_tasks, g_dim_batch, g_fact_sum_ts, g_proj_sum_ts = _build_tasks(
                     None,
                     _APPROX,
@@ -1876,15 +1971,18 @@ def origin_aggregates(
                 combined_tasks: list[tuple[str, Any]] = []
                 group_meta: list[tuple[bool, bool, bool, bool, bool]] = []
                 for g_secs, g_wins in ((sum_secs, sum_windows), (dim_secs, dims_windows)):
-                    if not g_wins or _covers_full_window(g_wins, start_time, end_time):
-                        g_facts = _facts_scope(service, start_time, end_time, req.filters)
+                    g_summary_only = g_secs <= _SUMMARY_SECTIONS
+                    if _use_full_facts(g_wins):
+                        g_facts = _facts_scope(service, start_time, end_time, req.filters, summary_only=g_summary_only)
                         g_tasks, g_db, g_fst, g_pst = _build_tasks(
                             g_facts, _NOT_APPROX, None, None, include_sections=g_secs
                         )
                         group_meta.append((g_db, g_fst, g_pst, True, False))
                     else:
                         g_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in g_wins]
-                        g_hf = _legacy_facts_scope(service, start_time, end_time, req.filters, g_pairs)
+                        g_hf = _legacy_facts_scope(
+                            service, start_time, end_time, req.filters, g_pairs, summary_only=g_summary_only
+                        )
                         g_tasks, g_db, g_fst, g_pst = _build_tasks(
                             None, _APPROX, None, None, hybrid=(g_hf, g_pairs), include_sections=g_secs
                         )
