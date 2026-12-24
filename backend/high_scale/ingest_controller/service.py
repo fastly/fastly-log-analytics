@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from backend.high_scale.query_service import QueryClient
 
-from backend.core.cache_state import ch_outcome_in
+from backend.core.cache_state import _CH_WHITESPACE, _SUFFIX_RUN, _base_regex, ch_outcome_in
 from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse.constants import (
     REQUEST_AGGREGATES_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
 )
+from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (  # noqa: F401
     _BOOLEAN,
     _COLUMNS,
@@ -795,11 +796,24 @@ _ASSET_TYPE_CASE = """multiIf(
     _asset_ext IN ('m3u8', 'ts', 'mp4', 'm4s', 'webm'), 'Video',
     'API/Dynamic'
 )"""
+
+
+def _asset_miss_sql(column: str) -> str:
+    """ClickHouse miss predicate for a value already uppercased and trimmed of ``_CH_WHITESPACE``."""
+    suffix_esc = escape_sql_literal(_SUFFIX_RUN)
+    regex = _base_regex(lambda outcome, _: outcome == "miss")
+    if regex == "^(?:(?:MISS)$)":
+        return f"({column} = 'MISS' OR (startsWith({column}, 'MISS-') AND match({column}, '^MISS{suffix_esc}+$')))"
+    if regex is None:
+        return "0"
+    return f"match(replaceRegexpOne({column}, '{suffix_esc}+$', ''), '{escape_sql_literal(regex)}')"
+
+
 _EXT_WITH_CTE = f"""WITH
     substringIndex(substringIndex(url, '?', 1), '#', 1) AS _asset_path,
     substringIndex(_asset_path, '/', -1) AS _asset_fname,
     if(position(_asset_fname, '.') > 0, lower(substringIndex(_asset_fname, '.', -1)), '') AS _asset_ext,
-    if(trimBoth(custom_fields['cache']) != '', upper(trimBoth(custom_fields['cache'])), 'UNKNOWN') AS _asset_cache,
+    if(trimBoth(custom_fields['cache'], {_CH_WHITESPACE}) != '', upper(trimBoth(custom_fields['cache'], {_CH_WHITESPACE})), 'UNKNOWN') AS _asset_cache,
     {_ASSET_TYPE_CASE} AS asset_type"""
 _COMPRESSIBLE_EXTS = "('js', 'mjs', 'css', 'svg', 'html', 'json')"
 _STATIC_ASSET_EXTS = (
@@ -895,16 +909,16 @@ def assets_aggregates(
             combined_sql = f"""
                 /* assets:combined */
                 SELECT kind, out_asset_type AS asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
-                       missing_ttl, missing_encoding, requests, bytes, url, metric_float, total_bytes, status
+                       missing_ttl, missing_encoding, requests, bytes, url, metric_float, bytes AS total_bytes, status
                 FROM (
                     SELECT kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
-                           missing_ttl, missing_encoding, requests, bytes, url, metric_float, total_bytes, status,
+                           missing_ttl, missing_encoding, requests, bytes, url, metric_float, status,
                            row_number() OVER (
                                PARTITION BY kind
                                ORDER BY multiIf(
-                                   kind = 'large', toFloat64(total_bytes),
-                                   kind = 'low_ttl', toFloat64(requests),
-                                   0.0
+                                   kind = 'large', bytes,
+                                   kind = 'low_ttl', requests,
+                                   toInt64(0)
                                ) DESC, url ASC
                            ) AS rn
                     FROM (
@@ -934,12 +948,10 @@ def assets_aggregates(
                             ) AS url,
                             multiIf(
                                 grouping(_large_url) = 0, toFloat64(sum(_resp_bytes)) / nullIf(toFloat64(count()), 0.0),
-                                grouping(_ttl_url) = 0, toFloat64(sum(coalesce(_ttl_val, 0.0))) / nullIf(toFloat64(countIf(_ttl_val IS NOT NULL)), 0.0),
+                                grouping(_ttl_url) = 0, avg(_ttl_val),
                                 toFloat64(0)
                             ) AS metric_float,
-                            toInt64(sum(_resp_bytes)) AS total_bytes,
-                            toInt32(if(grouping(_large_url) = 0, _large_status, toInt32(0))) AS status,
-                            countIf(_ttl_val IS NOT NULL) AS ttl_cnt
+                            toInt32(if(grouping(_large_url) = 0, _large_status, toInt32(0))) AS status
                         FROM (
                             {_EXT_WITH_CTE},
                             custom_fields['resp_header_content_encoding'] AS _enc_raw,
@@ -948,7 +960,7 @@ def assets_aggregates(
                             if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS _is_compressible,
                             toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS _status_code,
                             (_is_compressible = 1 AND _is_compressed = 0 AND _status_code NOT IN (304, 204)) AS _is_large,
-                            ({ch_outcome_in("_asset_cache", "miss")} AND _asset_ext IN {_STATIC_ASSET_EXTS} AND asset_type != 'API/Dynamic') AS _is_low_ttl
+                            ({_asset_miss_sql("_asset_cache")} AND asset_type != 'API/Dynamic') AS _is_low_ttl
                             SELECT
                                 url,
                                 asset_type,
@@ -962,10 +974,10 @@ def assets_aggregates(
                                 ) AS content_encoding_norm,
                                 _is_compressed AS is_compressed,
                                 _is_compressible AS is_compressible,
-                                toUInt64(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
-                                toUInt64(custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
+                                (bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
+                                (custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
                                 toInt64OrZero(custom_fields['resp_bytes']) AS _resp_bytes,
-                                if(_is_low_ttl, toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
+                                if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
                                 if(_is_large, url, '') AS _large_url,
                                 toInt32(if(_is_large, _status_code, 0)) AS _large_status,
                                 if(_is_low_ttl, url, '') AS _ttl_url,
@@ -980,7 +992,7 @@ def assets_aggregates(
                     )
                     WHERE (kind = 'dim')
                        OR (kind = 'large' AND url != '' AND metric_float >= 10240)
-                       OR (kind = 'low_ttl' AND url != '' AND ttl_cnt > 0 AND metric_float < 3600)
+                       OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
                 )
                 WHERE kind = 'dim' OR rn <= 20
                 ORDER BY kind ASC, rn ASC

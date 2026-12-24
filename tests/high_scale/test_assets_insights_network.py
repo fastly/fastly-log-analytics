@@ -239,6 +239,153 @@ def test_assets_combined_sql_runs_single_scan_in_chdb() -> None:
     assert any(int(r["missing_ttl"]) == 1 and int(r["missing_encoding"]) == 1 for r in rows if r["kind"] == "dim")
 
 
+def test_assets_combined_sql_parity_with_cache_state_and_ttl_guards() -> None:
+    import json
+
+    from backend.core.cache_state import ch_outcome_in, classify
+
+    chdb = pytest.importorskip("chdb")
+    captured: list[str] = []
+    client = _FakeRealClickHouseClient(lambda sql, _params: (captured.append(sql), [])[1], materialized_cf=True)
+    svc = _service(client, "svc1")
+    req = AssetsRequest(filters={}, start_time="2026-12-01T00:00:00Z", end_time="2026-12-01T06:00:00Z")
+    hs_service.assets_aggregates(svc, req, "2026-12-01T00:00:00Z", "2026-12-01T06:00:00Z")
+    assert len(captured) == 1
+    combined_sql = captured[0]
+
+    assert "replaceRegexpOne(" not in combined_sql
+    assert "ttl_cnt" not in combined_sql
+    assert "toFloat64(total_bytes)" not in combined_sql
+    assert "toFloat64(requests)" not in combined_sql
+    assert hs_service._STATIC_ASSET_EXTS not in combined_sql
+    assert "startsWith(_asset_cache, 'MISS-')" in combined_sql
+    assert "match(_asset_cache, '^MISS(?:-(?:CLUSTER|WAIT|REFRESH))+$')" in combined_sql
+    assert "avg(_ttl_val)" in combined_sql
+    assert "if(_is_low_ttl AND `_cf_ttl` != '', toFloat64OrNull(`_cf_ttl`)," in combined_sql
+    assert "GROUP BY GROUPING SETS (" in combined_sql
+    assert "ORDER BY kind ASC, rn ASC" in combined_sql
+    assert "upper(trimBoth(" in combined_sql
+    assert "asset_type != 'API/Dynamic'" in combined_sql
+    assert "metric_float < 3600" in combined_sql
+
+    cache_states = [
+        "MISS",
+        "miss",
+        "  MISS  ",
+        "\tmiss-cluster\r\n",
+        "\vMISS-WAIT\f",
+        "MISS-REFRESH",
+        "MISS-WAIT-CLUSTER-REFRESH",
+        "MISS-CLUSTER-CLUSTER",
+        "MISS-",
+        "MISS-FOO",
+        "MISS-CLUSTER-FOO",
+        "MISS -CLUSTER",
+        "MISSHIT",
+        "MISSX",
+        "HIT",
+        "HIT-CLUSTER",
+        "PASS",
+        "ERROR",
+        "NONE",
+        "",
+        "\t",
+        "\u00a0MISS",
+    ]
+    sess = chdb.session.Session()
+    sess.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "service_id String, domain String, generation UInt64, batch_id UUID, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+    )
+    sess.query(
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), url String, custom_fields Map(String, String), "
+        "capture_v1 UInt32 DEFAULT 0, _cf_cache LowCardinality(String) DEFAULT '', _cf_resp_bytes String DEFAULT '', "
+        "_cf_resp_header_content_encoding LowCardinality(String) DEFAULT '', _cf_status LowCardinality(String) DEFAULT '', "
+        "_cf_ttl String DEFAULT '', _cf__fla_encoding_captured_v1 LowCardinality(String) DEFAULT ''"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    bid = "11111111-1111-1111-1111-111111111111"
+    sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+
+    def _esc(val: str) -> str:
+        return (
+            "'"
+            + val.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\t", "\\t")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\v", "\\v")
+            .replace("\f", "\\f")
+            + "'"
+        )
+
+    values_rows: list[str] = []
+    for i, state in enumerate(cache_states):
+        values_rows.append(
+            f"('svc1', '2026-12-01 01:00:00', '{bid}', 'visible', '/state/{i}.js', map(), "
+            f"{ALL_CAPTURED}, {_esc(state)}, '20000', '', '200', '120', '1')"
+        )
+    values_rows.extend(
+        [
+            f"('svc1', '2026-12-01 01:01:00', '{bid}', 'visible', '/bad-ttl.js', map(), {ALL_CAPTURED}, 'MISS', '15000', '', '200', 'bad', '1')",
+            f"('svc1', '2026-12-01 01:02:00', '{bid}', 'visible', '/bad-ttl.js', map(), {ALL_CAPTURED}, 'MISS-CLUSTER', '15000', '', '200', '', '1')",
+            f"('svc1', '2026-12-01 01:03:00', '{bid}', 'visible', '/zero-ttl.css', map(), {ALL_CAPTURED}, 'MISS-REFRESH', '12000', '', '200', '0', '1')",
+            f"('svc1', '2026-12-01 01:04:00', '{bid}', 'visible', '/neg-ttl.png', map(), {ALL_CAPTURED}, 'MISS-WAIT', '12000', '', '200', '-5', '1')",
+            f"('svc1', '2026-12-01 01:05:00', '{bid}', 'visible', '/edge-ttl.woff2', map(), {ALL_CAPTURED}, 'MISS', '12000', '', '200', '3599.9', '1')",
+            f"('svc1', '2026-12-01 01:06:00', '{bid}', 'visible', '/high-ttl.pdf', map(), {ALL_CAPTURED}, 'MISS', '12000', '', '200', '3600', '1')",
+            f"('svc1', '2026-12-01 01:07:00', '{bid}', 'visible', '/api/dynamic', map(), {ALL_CAPTURED}, 'MISS', '25000', '', '200', '10', '1')",
+            f"('svc1', '2026-12-01 01:08:00', '{bid}', 'visible', '/gap.js', map(), 0, 'HIT', '20000', 'br', '304', '10', '0')",
+            f"('svc1', '2026-12-01 01:09:00', '{bid}', 'visible', '/gap.js', map(), 0, 'HIT', '20000', 'br', '204', '10', '0')",
+        ]
+    )
+    sess.query("INSERT INTO request_facts VALUES " + ", ".join(values_rows))
+
+    sql = (
+        combined_sql.replace("{service_id:String}", "'svc1'")
+        .replace("{start_time:DateTime64(3)}", "toDateTime64('2026-12-01 00:00:00', 3, 'UTC')")
+        .replace("{end_time:DateTime64(3)}", "toDateTime64('2026-12-01 06:00:00', 3, 'UTC')")
+    )
+    explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
+    assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
+    rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
+
+    low_ttl_urls = {r["url"]: float(r["metric_float"]) for r in rows if r["kind"] == "low_ttl"}
+    expected_state_urls = {
+        f"/state/{i}.js": 120.0 for i, state in enumerate(cache_states) if classify(state).outcome == "miss"
+    }
+    assert low_ttl_urls == {
+        **expected_state_urls,
+        "/zero-ttl.css": 0.0,
+        "/neg-ttl.png": -5.0,
+        "/edge-ttl.woff2": 3599.9,
+    }
+
+    miss_check_sql = (
+        f"SELECT _cf_cache, toUInt8({hs_service._asset_miss_sql('_asset_cache')}) AS fast_miss, "
+        f"toUInt8({ch_outcome_in('_cf_cache', 'miss')}) AS ref_miss "
+        f"FROM (SELECT _cf_cache, "
+        f"if(trimBoth(_cf_cache, ' \\t\\n\\v\\f\\r') != '', upper(trimBoth(_cf_cache, ' \\t\\n\\v\\f\\r')), 'UNKNOWN') AS _asset_cache "
+        f"FROM request_facts)"
+    )
+    miss_rows = [json.loads(line) for line in str(sess.query(miss_check_sql, "JSONEachRow")).splitlines() if line]
+    assert all(r["fast_miss"] == r["ref_miss"] for r in miss_rows)
+
+    gap_dims = [r for r in rows if r["kind"] == "dim" and r["content_encoding_norm"] == "br"]
+    assert len(gap_dims) == 1
+    assert int(gap_dims[0]["missing_ttl"]) == 2
+    assert int(gap_dims[0]["missing_encoding"]) == 2
+
+    large_urls = {(r["url"], int(r["status"])) for r in rows if r["kind"] == "large"}
+    assert ("/gap.js", 304) not in large_urls
+    assert ("/gap.js", 204) not in large_urls
+    assert ("/bad-ttl.js", 200) in large_urls
+
+
 def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert window_sample_stride(0.0) == 1
     assert window_sample_stride(12.0) == 1
