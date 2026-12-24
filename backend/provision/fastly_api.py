@@ -93,6 +93,7 @@ _SCRUB_HEADERS = (
     "x-req-id",
     "x-skip-rum-logging",
     "X-FOS-Request",
+    "x-fla-log",
 )
 
 
@@ -319,7 +320,11 @@ def generate_capture_vcl(
     scrub_lines.append("}")
     recv_vcl = VclBuilder.join_lines(scrub_lines)
 
-    base_unset_lines = ["if (req.backend.is_origin) {", "  unset bereq.http.x-fos-edge-data;"]
+    base_unset_lines = [
+        "if (req.backend.is_origin) {",
+        "  unset bereq.http.x-fos-edge-data;",
+        "  unset bereq.http.x-fla-log;",
+    ]
     if scoring_enabled:
         base_unset_lines.extend(["  unset bereq.http.x-edge-score;", "  unset bereq.http.X-Edge-Scoring-Pass;"])
     base_unset_lines.append("}")
@@ -507,6 +512,14 @@ def generate_capture_vcl(
             deliver_lines.append("# --- Custom Deliver Fields End ---")
 
         snippets["deliver"] = VclBuilder.join_lines(deliver_lines)
+
+    log_lines = [
+        f"set req.http.x-fla-log:{subfield} = {expr};"
+        for field_id, subfield, expr in lf.LOG_PACKED_HEADERS
+        if field_id in enabled_fields
+    ]
+    if log_lines:
+        snippets["log"] = VclBuilder.join_lines(log_lines)
 
     return snippets
 

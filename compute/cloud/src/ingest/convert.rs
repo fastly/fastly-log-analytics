@@ -1222,6 +1222,196 @@ pub fn decode_enum_value<'a>(field_id: &str, value: &'a str) -> &'a str {
     lookup_enum_decode(field_id, value).unwrap_or(value)
 }
 
+fn is_media_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-')
+}
+
+fn strip_plus_suffix_match(sub: &str, target: &str) -> bool {
+    if sub.len() >= target.len() && sub[..target.len()].eq_ignore_ascii_case(target) {
+        return true;
+    }
+    if let Some((prefix, rest)) = sub.rsplit_once('+') {
+        return !prefix.is_empty()
+            && prefix.bytes().all(is_media_token_byte)
+            && rest.len() >= target.len()
+            && rest[..target.len()].eq_ignore_ascii_case(target);
+    }
+    false
+}
+
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// Classifies a raw `Content-Type` header into a low-cardinality category; idempotent.
+pub fn normalize_content_type(raw: &str) -> &'static str {
+    let s = raw.trim();
+    if s.is_empty() {
+        return "";
+    }
+    for label in [
+        "html", "json", "js", "css", "image", "video", "font", "xml", "text", "binary", "other",
+    ] {
+        if s.eq_ignore_ascii_case(label) {
+            return label;
+        }
+    }
+    if starts_with_ci(s, "text/html") || starts_with_ci(s, "application/xhtml") {
+        return "html";
+    }
+    if let Some(sub) = s
+        .get(..12)
+        .filter(|p| p.eq_ignore_ascii_case("application/"))
+        .and_then(|_| s.get(12..))
+    {
+        if strip_plus_suffix_match(sub, "json") {
+            return "json";
+        }
+        if let Some(rest) = sub
+            .get(..2)
+            .filter(|p| p.eq_ignore_ascii_case("x-"))
+            .and_then(|_| sub.get(2..))
+            .or(Some(sub))
+        {
+            if starts_with_ci(rest, "javascript") || starts_with_ci(rest, "ecmascript") {
+                return "js";
+            }
+        }
+        if starts_with_ci(sub, "font")
+            || starts_with_ci(sub, "x-font")
+            || starts_with_ci(sub, "vnd.ms-fontobject")
+            || starts_with_ci(sub, "woff2")
+            || starts_with_ci(sub, "woff")
+            || starts_with_ci(sub, "ttf")
+            || starts_with_ci(sub, "otf")
+        {
+            return "font";
+        }
+        if let Some((prefix, rest)) = sub.rsplit_once('-') {
+            if prefix.bytes().all(is_media_token_byte)
+                && (starts_with_ci(rest, "woff2")
+                    || starts_with_ci(rest, "woff")
+                    || starts_with_ci(rest, "ttf")
+                    || starts_with_ci(rest, "otf"))
+            {
+                return "font";
+            }
+        }
+        if strip_plus_suffix_match(sub, "xml") {
+            return "xml";
+        }
+        if starts_with_ci(sub, "octet-stream")
+            || starts_with_ci(sub, "pdf")
+            || starts_with_ci(sub, "zip")
+            || starts_with_ci(sub, "gzip")
+            || starts_with_ci(sub, "wasm")
+        {
+            return "binary";
+        }
+    }
+    if let Some(sub) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("text/"))
+        .and_then(|_| s.get(5..))
+    {
+        if starts_with_ci(sub, "json") {
+            return "json";
+        }
+        let js_sub = sub
+            .get(..2)
+            .filter(|p| p.eq_ignore_ascii_case("x-"))
+            .and_then(|_| sub.get(2..))
+            .unwrap_or(sub);
+        if starts_with_ci(js_sub, "javascript") || starts_with_ci(js_sub, "ecmascript") {
+            return "js";
+        }
+        if starts_with_ci(sub, "css") {
+            return "css";
+        }
+        if starts_with_ci(sub, "xml") {
+            return "xml";
+        }
+        return "text";
+    }
+    if starts_with_ci(s, "image/") {
+        return "image";
+    }
+    if starts_with_ci(s, "video/") {
+        return "video";
+    }
+    if starts_with_ci(s, "font/") {
+        return "font";
+    }
+    "other"
+}
+
+/// Extracts canonical `Cache-Control` directive tokens in fixed order; idempotent.
+pub fn normalize_cc_flags(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut flags = [false; 7];
+    for tok in s.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("no-store") {
+            flags[0] = true;
+        } else if tok.eq_ignore_ascii_case("private") {
+            flags[1] = true;
+        } else if tok.eq_ignore_ascii_case("public") {
+            flags[2] = true;
+        } else if tok.eq_ignore_ascii_case("no-cache") || starts_with_ci(tok, "no-cache=") {
+            flags[3] = true;
+        } else if tok.eq_ignore_ascii_case("must-revalidate") {
+            flags[4] = true;
+        } else if tok.eq_ignore_ascii_case("immutable") {
+            flags[5] = true;
+        } else if tok.eq_ignore_ascii_case("stale-while-revalidate")
+            || tok.eq_ignore_ascii_case("swr")
+            || starts_with_ci(tok, "stale-while-revalidate=")
+        {
+            flags[6] = true;
+        }
+    }
+    const NAMES: [&str; 7] = [
+        "no-store",
+        "private",
+        "public",
+        "no-cache",
+        "must-revalidate",
+        "immutable",
+        "swr",
+    ];
+    let mut out = String::new();
+    for (present, name) in flags.into_iter().zip(NAMES) {
+        if present {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(name);
+        }
+    }
+    out
+}
+
+/// Lowercases, trims around commas, and caps a `Vary` header at 64 characters; idempotent.
+pub fn normalize_resp_vary(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len().min(64));
+    for (i, part) in s.split(',').enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(part.trim());
+    }
+    out.to_lowercase().chars().take(64).collect()
+}
+
 /// Like [`convert_object_capped`] for the lines starting in `segment`; `max_decompressed` caps
 /// their bytes, and `decompressed` reports them.
 pub fn convert_object_range(
@@ -1258,6 +1448,9 @@ pub(super) fn convert_windowed(
 ) -> Result<ObjectRows, ConvertError> {
     let timestamp_index = schema.index.get("timestamp").copied();
     let ts_ms_index = schema.index.get("ts_ms").copied();
+    let content_type_index = schema.index.get("content_type").copied();
+    let cc_flags_index = schema.index.get("cc_flags").copied();
+    let resp_vary_index = schema.index.get("resp_vary").copied();
     let enum_cols: Vec<(&'static str, usize)> = enum_decode_maps()
         .keys()
         .filter_map(|&field_id| {
@@ -1321,6 +1514,30 @@ pub(super) fn convert_windowed(
             };
             if let Some(decoded) = decoded_opt {
                 slots[idx] = Some(Raw::Str(Cow::Borrowed(decoded)));
+            }
+        }
+        if let Some(idx) = content_type_index {
+            if let Some(Raw::Str(s)) = &slots[idx] {
+                let norm = normalize_content_type(s);
+                if norm != s.as_ref() {
+                    slots[idx] = Some(Raw::Str(Cow::Borrowed(norm)));
+                }
+            }
+        }
+        if let Some(idx) = cc_flags_index {
+            if let Some(Raw::Str(s)) = &slots[idx] {
+                let norm = normalize_cc_flags(s);
+                if norm != s.as_ref() {
+                    slots[idx] = Some(Raw::Str(Cow::Owned(norm)));
+                }
+            }
+        }
+        if let Some(idx) = resp_vary_index {
+            if let Some(Raw::Str(s)) = &slots[idx] {
+                let norm = normalize_resp_vary(s);
+                if norm != s.as_ref() {
+                    slots[idx] = Some(Raw::Str(Cow::Owned(norm)));
+                }
             }
         }
         push_row(
@@ -2808,5 +3025,83 @@ mod tests {
             empty_meta,
             crate::ingest::file_metadata::from_parquet(&empty_bytes).unwrap()
         );
+    }
+
+    #[test]
+    fn normalizes_content_type_cc_flags_and_resp_vary_idempotently() {
+        for (raw, expected) in [
+            ("", ""),
+            ("   ", ""),
+            ("text/html; charset=utf-8", "html"),
+            ("Application/VND.api+JSON", "json"),
+            ("application/x-javascript", "js"),
+            ("text/css", "css"),
+            ("image/webp", "image"),
+            ("video/mp4", "video"),
+            ("application/font-woff2", "font"),
+            ("application/atom+xml", "xml"),
+            ("text/plain", "text"),
+            ("application/octet-stream", "binary"),
+            ("application/x-custom", "other"),
+        ] {
+            let got = super::normalize_content_type(raw);
+            assert_eq!(got, expected, "{raw}");
+            assert_eq!(super::normalize_content_type(got), expected);
+        }
+        for (raw, expected) in [
+            ("", ""),
+            ("max-age=60", ""),
+            (
+                "Public, max-age=300, stale-while-revalidate=60, No-Store",
+                "no-store,public,swr",
+            ),
+            (
+                "private, no-cache=\"Set-Cookie\", immutable, must-revalidate",
+                "private,no-cache,must-revalidate,immutable",
+            ),
+            ("private,swr", "private,swr"),
+        ] {
+            let got = super::normalize_cc_flags(raw);
+            assert_eq!(got, expected, "{raw}");
+            assert_eq!(super::normalize_cc_flags(&got), expected);
+        }
+        let long_vary =
+            "Accept-Encoding , User-Agent , X-Custom-Header-Name-Exceeding-Sixty-Four-Characters";
+        let got_vary = super::normalize_resp_vary(long_vary);
+        assert_eq!(got_vary.chars().count(), 64);
+        assert!(got_vary.starts_with("accept-encoding,user-agent,x-custom-header"));
+        assert_eq!(super::normalize_resp_vary(&got_vary), got_vary);
+        assert_eq!(super::normalize_resp_vary("   "), "");
+
+        let schema = super::RequestSchema::base();
+        let line = format!(
+            "{{\"ts_ms\":{}000,\"content_type\":\"text/html; charset=utf-8\",\"cc_flags\":\"public, stale-while-revalidate=30\",\"resp_vary\":\"Accept-Encoding , Origin\"}}\n",
+            BASE
+        );
+        let data = zstd::stream::encode_all(line.as_bytes(), 1).unwrap();
+        let rows = super::convert_windowed(
+            &data,
+            60,
+            BASE,
+            super::Segment::WHOLE,
+            1024 * 1024,
+            schema,
+            &|| false,
+            ..,
+        )
+        .unwrap();
+        let batch = rows.windows.values().next().unwrap();
+        let col_str = |name: &str| {
+            batch
+                .column(schema.index[name])
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .value(0)
+                .to_owned()
+        };
+        assert_eq!(col_str("content_type"), "html");
+        assert_eq!(col_str("cc_flags"), "public,swr");
+        assert_eq!(col_str("resp_vary"), "accept-encoding,origin");
     }
 }

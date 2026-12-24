@@ -111,10 +111,17 @@ pub fn reconcile_fields(
     let submitted = fields["custom_fields"]
         .as_array()
         .ok_or("Invalid custom fields")?;
+    let is_cmcd_name = |name: &str| {
+        reference()["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|f| f["name"] == name)
+    };
     let old: Vec<&Value> = previous
         .into_iter()
         .flat_map(|v| v["custom_fields"].as_array().into_iter().flatten())
-        .filter(|f| managed_field(f))
+        .filter(|f| f["name"].as_str().is_some_and(is_cmcd_name))
         .collect();
     let mut seen = BTreeSet::new();
     for field in submitted {
@@ -151,4 +158,57 @@ pub fn reconcile_fields(
     }
     fields["custom_fields"] = custom.into();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_fields_allows_unchanged_legacy_roundtrip_and_blocks_tampering() {
+        let cfg = Config {
+            enabled: true,
+            mode: Mode::QueryString,
+            version: 1,
+        };
+        let legacy_sid = json!({
+            "name": "cmcd_sid",
+            "label": "CMCD Session ID",
+            "description": "Legacy stored description",
+            "vcl_log_expression": "req.http.x-cmcd:sid",
+            "collection_stage": "edge",
+            "sql_type": "VARCHAR",
+            "value_type": "string",
+            "bytes_estimate": 40,
+            "byte_limit": 288,
+            "enabled": true
+        });
+        let previous = json!({
+            "groups": ["A"],
+            "field_overrides": {},
+            "custom_fields": [legacy_sid.clone()],
+        });
+        let mut patch = json!({
+            "groups": ["A"],
+            "field_overrides": {"content_type": true},
+            "custom_fields": [legacy_sid.clone()],
+        });
+        reconcile_fields(&mut patch, &cfg, Some(&previous), false).unwrap();
+        assert_eq!(patch["custom_fields"].as_array().unwrap().len(), 14);
+        assert_eq!(patch["custom_fields"][0]["name"], "cmcd_sid");
+        assert_eq!(patch["custom_fields"][0]["system_managed"], true);
+
+        let mut tampered = legacy_sid;
+        tampered["vcl_log_expression"] = json!("req.http.Evil");
+        let mut bad_patch = json!({
+            "groups": ["A"],
+            "field_overrides": {"content_type": true},
+            "custom_fields": [tampered],
+        });
+        assert!(reconcile_fields(&mut bad_patch, &cfg, Some(&previous), false).is_err());
+
+        let mut bad_enabled = previous.clone();
+        bad_enabled["custom_fields"][0]["enabled"] = json!(false);
+        assert!(reconcile_fields(&mut bad_enabled, &cfg, Some(&previous), false).is_err());
+    }
 }

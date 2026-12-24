@@ -540,6 +540,82 @@ def conn_requests_bucket(val: Any) -> str | None:
     return "21+"
 
 
+_NORMALIZED_CONTENT_TYPES: frozenset[str] = frozenset(
+    {"html", "json", "js", "css", "image", "video", "font", "xml", "text", "binary", "other"}
+)
+_CONTENT_TYPE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:text/html|application/xhtml)", re.IGNORECASE), "html"),
+    (re.compile(r"^(?:application/(?:[a-z0-9.+-]+\+)?json|text/json)", re.IGNORECASE), "json"),
+    (re.compile(r"^(?:text|application)/(?:x-)?(?:java|ecma)script", re.IGNORECASE), "js"),
+    (re.compile(r"^text/css", re.IGNORECASE), "css"),
+    (re.compile(r"^image/", re.IGNORECASE), "image"),
+    (re.compile(r"^video/", re.IGNORECASE), "video"),
+    (
+        re.compile(
+            r"^(?:font/|application/(?:font|x-font|vnd\.ms-fontobject|(?:[a-z0-9.+-]*-)?(?:woff2?|ttf|otf)))",
+            re.IGNORECASE,
+        ),
+        "font",
+    ),
+    (re.compile(r"^(?:text/xml|application/(?:[a-z0-9.+-]+\+)?xml)", re.IGNORECASE), "xml"),
+    (re.compile(r"^text/", re.IGNORECASE), "text"),
+    (re.compile(r"^application/(?:octet-stream|pdf|zip|gzip|wasm)", re.IGNORECASE), "binary"),
+)
+_CC_TOKEN_SPLIT = re.compile(r"[,\s]+")
+_VARY_COMMA_WS = re.compile(r"\s*,\s*")
+
+
+def normalize_content_type(raw: str) -> str:
+    """Classify a raw Content-Type header into a low-cardinality category; idempotent."""
+    s = raw.strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if low in _NORMALIZED_CONTENT_TYPES:
+        return low
+    for pattern, label in _CONTENT_TYPE_RULES:
+        if pattern.match(s):
+            return label
+    return "other"
+
+
+def normalize_cc_flags(raw: str) -> str:
+    """Extract canonical Cache-Control flags in fixed order; idempotent."""
+    s = raw.strip()
+    if not s:
+        return ""
+    found: set[str] = set()
+    for tok in _CC_TOKEN_SPLIT.split(s.lower()):
+        if not tok:
+            continue
+        if tok in ("no-store", "private", "public", "must-revalidate", "immutable"):
+            found.add(tok)
+        elif tok == "no-cache" or tok.startswith("no-cache="):
+            found.add("no-cache")
+        elif tok in ("stale-while-revalidate", "swr") or tok.startswith("stale-while-revalidate="):
+            found.add("swr")
+    return ",".join(
+        flag
+        for flag in ("no-store", "private", "public", "no-cache", "must-revalidate", "immutable", "swr")
+        if flag in found
+    )
+
+
+def normalize_resp_vary(raw: str) -> str:
+    """Lowercase, trim around commas, and cap a Vary header at 64 chars; idempotent."""
+    s = raw.strip()
+    if not s:
+        return ""
+    return _VARY_COMMA_WS.sub(",", s).lower()[:64]
+
+
+REQUEST_FIELD_NORMALIZERS: dict[str, Any] = {
+    "content_type": normalize_content_type,
+    "cc_flags": normalize_cc_flags,
+    "resp_vary": normalize_resp_vary,
+}
+
+
 def is_plain_request_dimension(dimension: str) -> bool:
     """Return True when ``dimension`` uses plain sentinel-filtering normalization."""
     return (
@@ -548,6 +624,7 @@ def is_plain_request_dimension(dimension: str) -> bool:
         and dimension not in _BOOLEAN_DIMENSIONS
         and dimension not in _ROUNDED_INT_DIMENSIONS
         and dimension not in _VCL_ENUM_DECODE_MAP
+        and dimension not in REQUEST_FIELD_NORMALIZERS
     )
 
 
@@ -606,6 +683,12 @@ def normalize_request_dimension_values(dimension: str, val: Any) -> tuple[str, .
         if s in _SENTINEL_EMPTY_VALUES:
             return ()
         return (_VCL_ENUM_DECODE_MAP[dimension].get(s, s),)
+    if dimension in REQUEST_FIELD_NORMALIZERS:
+        s = str(val).strip()
+        if s in _SENTINEL_EMPTY_VALUES:
+            return ()
+        norm = REQUEST_FIELD_NORMALIZERS[dimension](s)
+        return (norm,) if norm else ()
     plain = normalize_plain_request_dimension_value(val)
     return (plain,) if plain is not None else ()
 

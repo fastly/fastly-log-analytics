@@ -65,9 +65,16 @@ def test_registry_invariants_and_parity() -> None:
     assert fr.get("tls_cipher").default_off is True
     assert "cookie_session" not in BY_CODE
 
-    for fid in ("waf", "waf_resp", "waf_ms"):
+    for fid in ("waf",):
         vcl = fr.get(fid).vcl or ""
         assert 'waf.inspection.verdict !~ "(?i)^(none)?$"' in vcl
+    packed_by_id = {fid: (sub, expr) for fid, sub, expr in fr.LOG_PACKED_HEADERS}
+    for fid, sub in (("waf_resp", "wr"), ("waf_ms", "wm")):
+        assert (
+            fr.get(fid).vcl or ""
+        ) == f'"{fid}":%{{if(req.http.x-fla-log:{sub}, req.http.x-fla-log:{sub}, "null")}}V'
+        assert packed_by_id[fid][0] == sub
+        assert 'waf.inspection.verdict !~ "(?i)^(none)?$"' in packed_by_id[fid][1]
     for fid in (
         "content_type",
         "fastly_error",
@@ -179,3 +186,29 @@ def test_log_field_nested_profiles_and_validation() -> None:
             cloud=Cloud(categorical_rollup="categorical_count_v1"),
             presentation=Presentation(),
         )
+
+
+@pytest.mark.no_postgres
+def test_full_se_demo_log_format_under_11800_and_packs_log_headers() -> None:
+    from backend.core.system_custom_fields import SYSTEM_FEATURE_CUSTOM_FIELDS
+    from backend.core.vcl_generator import generate_log_format
+    from backend.provision.fastly_api import generate_capture_vcl
+
+    new7 = ["content_type", "fastly_error", "resp_vary", "cc_flags", "ddos_detected", "req_is_range", "vcl_generation"]
+    cfg = {
+        "groups": list("ABCDEFGHIJKLM"),
+        "field_overrides": {fid: True for fid in ["tls_cipher", *new7]},
+        "custom_fields": [
+            *[dict(f) for f in SYSTEM_FEATURE_CUSTOM_FIELDS["cmcd"]],
+            *[dict(f) for f in SYSTEM_FEATURE_CUSTOM_FIELDS["scoring"]],
+        ],
+    }
+    fmt = generate_log_format(cfg)
+    assert len(fmt.encode("utf-8")) < 11_800, f"got {len(fmt.encode('utf-8'))} B"
+    capture = generate_capture_vcl(cfg)
+    assert "unset req.http.x-fla-log;" in capture["recv"]
+    assert "unset bereq.http.x-fla-log;" in capture["miss"]
+    assert "set req.http.x-fla-log:wr = " in capture["log"]
+    assert "set req.http.x-fla-log:wm = " in capture["log"]
+    assert "set req.http.x-fla-log:rt = " in capture["log"]
+    assert "retrans" in fr.get_required_edge_headers(cfg)

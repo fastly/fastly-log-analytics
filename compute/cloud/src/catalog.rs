@@ -346,6 +346,11 @@ pub fn get_required_edge_headers(config: &Value) -> BTreeSet<String> {
                 required.insert(key);
             }
         }
+        if let Some(key) = field["edge_capture_key"].as_str() {
+            if !key.is_empty() {
+                required.insert(key.to_owned());
+            }
+        }
     }
     required
 }

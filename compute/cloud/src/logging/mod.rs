@@ -516,7 +516,13 @@ fn scalar_macro(field: &Value, mut expr: String, limit: i64) -> String {
         );
     }
     // Keep zero fractions outside the capture so JSON never rounds a BIGINT through a float.
-    let pattern = if matches!(field["duckdb_type"].as_str(), Some("BIGINT" | "INTEGER")) {
+    let integral = matches!(field["duckdb_type"].as_str(), Some("BIGINT" | "INTEGER"));
+    if integral && limit == 20 {
+        return format!(
+            r#"%{{if({guard}{expr} ~ "^(-?(0|[1-9][0-9]\{{0,18\}}))([.]0+)?$", re.group.1, "null")}}V"#
+        );
+    }
+    let pattern = if integral {
         "^(-?(0|[1-9][0-9]*))([.]0+)?$"
     } else {
         "^(-?(0|[1-9][0-9]*)([.][0-9]+)?)$"
@@ -1234,6 +1240,22 @@ pub fn generate_capture_vcl_with_cmcd(
     if !deliver_lines.is_empty() {
         snippets.insert("deliver".into(), json!(deliver_lines.join("\n")));
     }
+    let log_lines: Vec<String> = templates()["log_packed_headers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry["id"].as_str()?;
+            let subfield = entry["subfield"].as_str()?;
+            let expr = entry["expr"].as_str()?;
+            resolved
+                .contains(id)
+                .then(|| format!("set req.http.x-fla-log:{subfield} = {expr};"))
+        })
+        .collect();
+    if !log_lines.is_empty() {
+        snippets.insert("log".into(), json!(log_lines.join("\n")));
+    }
     Ok(Value::Object(snippets))
 }
 
@@ -1523,6 +1545,16 @@ set bereq.http.traceparent = req.http.traceparent;"#
         };
         snippets.push(json!({"name": format!("Fastly Log Analytics - {subroutine}"), "priority": 10, "body": body, "subroutine": subroutine}));
     }
+    if enabled {
+        if let Some(log_body) = capture["log"].as_str().filter(|s| !s.trim().is_empty()) {
+            snippets.push(json!({
+                "name": "Fastly Log Analytics - vcl_log",
+                "priority": 10,
+                "body": format!("# Section 6: Log Field Capture (vcl_log)\n{log_body}"),
+                "subroutine": "vcl_log"
+            }));
+        }
+    }
     Ok(json!(snippets))
 }
 
@@ -1543,6 +1575,7 @@ pub fn logging_service_snippets(state: &Value) -> Result<Value, String> {
         ("fetch", "Fastly Log Analysis Origin Fetch", 10),
         ("deliver", "Fastly Log Analysis Origin Deliver", 10),
         ("error", "Fastly Log Analysis Origin Error", 10),
+        ("log", "Fastly Log Analysis Log", 10),
     ] {
         if let Some(body) = capture.get(routine) {
             snippets.push(json!({"name":name, "priority":priority, "body":body,
@@ -1886,6 +1919,54 @@ mod edge_capture_tests {
             assert!(format.contains("req.http.X-Region), 0, 3)"));
             assert!(format.len() <= catalog::LOG_FORMAT_MAX_BYTES);
         }
+    }
+
+    #[test]
+    fn full_se_demo_with_all_optional_fields_fits_under_11800_bytes() {
+        let mut custom = Vec::new();
+        for f in serde_json::from_str::<Value>(include_str!("cmcd.json")).unwrap()["fields"]
+            .as_array()
+            .unwrap()
+        {
+            custom.push(f.clone());
+        }
+        for f in catalog::data()["scoring_fields"].as_array().unwrap() {
+            custom.push(f.clone());
+        }
+        let config_fields = json!({
+            "groups": ["A","B","C","D","E","F","G","H","I","J","K","L","M"],
+            "field_overrides": {
+                "tls_cipher": true,
+                "content_type": true,
+                "fastly_error": true,
+                "resp_vary": true,
+                "cc_flags": true,
+                "ddos_detected": true,
+                "req_is_range": true,
+                "vcl_generation": true,
+            },
+            "custom_fields": custom,
+        });
+        for wire_format in ["object", "array"] {
+            let mut cfg = config_fields.clone();
+            cfg["wire_format"] = json!(wire_format);
+            let fmt = generate_log_format(&cfg).unwrap();
+            assert!(
+                fmt.len() < 11_800,
+                "{wire_format} format is {} B (expected < 11800 B)",
+                fmt.len()
+            );
+        }
+        let capture = generate_capture_vcl(&config_fields).unwrap();
+        let log_body = capture["log"].as_str().unwrap();
+        assert!(log_body.contains("set req.http.x-fla-log:wr = "));
+        assert!(log_body.contains("set req.http.x-fla-log:wm = "));
+        assert!(log_body.contains("set req.http.x-fla-log:rt = "));
+        assert!(capture["recv"]
+            .as_str()
+            .unwrap()
+            .contains("unset req.http.x-fla-log;"));
+        assert!(catalog::get_required_edge_headers(&config_fields).contains("retrans"));
     }
 
     #[test]

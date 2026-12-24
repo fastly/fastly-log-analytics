@@ -41,6 +41,7 @@ from backend.core.sql_validator import SAFE_IDENT_RE, SQLValidationError, valida
 from backend.high_scale._common import (
     _FIELD_DIMENSIONS,
     _VCL_ENUM_DECODE_MAP,
+    REQUEST_FIELD_NORMALIZERS,
     REQUEST_TIMESTAMP_SQL,
     clickhouse_string_literal,
     decode_pct,
@@ -382,6 +383,13 @@ def _normalize_serving_fields(event: dict[str, Any], domain: str) -> None:
             raw_cf = custom_fields.get(field_name)
             if isinstance(raw_cf, str) and raw_cf in decode_map:
                 custom_fields[field_name] = decode_map[raw_cf]
+        for field_name, normalizer in REQUEST_FIELD_NORMALIZERS.items():
+            raw_top = event.get(field_name)
+            if isinstance(raw_top, str):
+                event[field_name] = normalizer(raw_top)
+            raw_cf = custom_fields.get(field_name)
+            if isinstance(raw_cf, str):
+                custom_fields[field_name] = normalizer(raw_cf)
     elif domain == "rum_vitals":
         client_id = event.get("rum_cid") or event.get("client_id") or ""
         metric_name = event.get("rum_metric_name") or event.get("metric_name") or ""

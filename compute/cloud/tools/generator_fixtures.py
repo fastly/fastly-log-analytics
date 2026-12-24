@@ -1006,6 +1006,9 @@ def sync_catalog_and_templates(
             },
             "edge_mapping": dict(namespace["EDGE_DATA_MAPPING"]),
             "scrub_headers": list(namespace["_SCRUB_HEADERS"]),
+            "log_packed_headers": [
+                {"id": fid, "subfield": subfield, "expr": expr} for fid, subfield, expr in catalog.LOG_PACKED_HEADERS
+            ],
             "rum_recv": rum_vcl[fastly_client_ns["RUM_RECV_NAME"]],
             "rum_deliver": rum_vcl[fastly_client_ns["RUM_DELIVER_SET_COOKIE_NAME"]],
             "rum_error": fastly_client_ns["_generate_vcl_error_handler"](),
@@ -1064,11 +1067,63 @@ def sync_catalog_and_templates(
                             and "unset req.http.x-req-id;" not in body_str
                         ):
                             snippet["body"] = body_str.replace(fos_line, rum_req_lines)
+        if "x-fla-log" in scrub_headers:
+            fos_line = "  unset req.http.X-FOS-Request;\n"
+            fla_log_line = fos_line + "  unset req.http.x-fla-log;\n"
+            old_miss_unset = "  unset bereq.http.x-fos-edge-data;\n"
+            new_miss_unset = old_miss_unset + "  unset bereq.http.x-fla-log;\n"
+            for bucket in ("cases", "cmcd_cases"):
+                for case in fixtures_data.get(bucket, []):
+                    cap = case.get("capture") or {}
+                    recv_str = cap.get("recv")
+                    if (
+                        isinstance(recv_str, str)
+                        and fos_line in recv_str
+                        and "unset req.http.x-fla-log;" not in recv_str
+                    ):
+                        cap["recv"] = recv_str.replace(fos_line, fla_log_line)
+                    for routine in ("miss", "pass"):
+                        r_str = cap.get(routine)
+                        if (
+                            isinstance(r_str, str)
+                            and old_miss_unset in r_str
+                            and "unset bereq.http.x-fla-log;" not in r_str
+                        ):
+                            cap[routine] = r_str.replace(old_miss_unset, new_miss_unset)
+                    for snippet in case.get("snippets", []):
+                        body_str = snippet.get("body")
+                        if not isinstance(body_str, str):
+                            continue
+                        if (
+                            snippet.get("subroutine") == "vcl_recv"
+                            and fos_line in body_str
+                            and "unset req.http.x-fla-log;" not in body_str
+                        ):
+                            snippet["body"] = body_str.replace(fos_line, fla_log_line)
+                        elif (
+                            snippet.get("subroutine") in ("vcl_miss", "vcl_pass")
+                            and old_miss_unset in body_str
+                            and "unset bereq.http.x-fla-log;" not in body_str
+                        ):
+                            snippet["body"] = body_str.replace(old_miss_unset, new_miss_unset)
         ep_ns = dict(namespace)
         definitions(repo_root / "backend/provision/fastly_api.py", {"load_log_format"}, ep_ns)
         load_log_format = ep_ns["load_log_format"]
         for case in fixtures_data.get("cmcd_cases", []):
             case["format"] = namespace["generate_log_format"](fixtures_data["cmcd_default_config"])
+            cmcd_cap = capture(fixtures_data["cmcd_default_config"])
+            if "log" in cmcd_cap:
+                case["capture"]["log"] = cmcd_cap["log"]
+                snippets = [s for s in case.get("snippets", []) if s.get("subroutine") != "vcl_log"]
+                snippets.append(
+                    {
+                        "name": "Fastly Log Analytics - vcl_log",
+                        "priority": 10,
+                        "body": f"# Section 6: Log Field Capture (vcl_log)\n{cmcd_cap['log']}",
+                        "subroutine": "vcl_log",
+                    }
+                )
+                case["snippets"] = snippets
         for case in fixtures_data.get("cases", []):
             raw_cfg = case.get("config") or {}
             cfg = dict(raw_cfg)
@@ -1109,15 +1164,27 @@ def sync_catalog_and_templates(
                         body["format"] = target_fmt
                     if canon_key in case:
                         case[canon_key] = [json.dumps(b, sort_keys=True, separators=(",", ":")) for b in bodies]
-            if "M" in groups:
-                updated_capture = capture(cfg)
-                if "deliver" in updated_capture:
-                    case["capture"]["deliver"] = updated_capture["deliver"]
-                    for snippet in case.get("snippets", []):
-                        if snippet.get("subroutine") == "vcl_deliver":
-                            snippet["body"] = (
-                                f"# Section 6: Log Field Capture (vcl_deliver)\n{updated_capture['deliver']}"
-                            )
+            updated_capture = capture(cfg)
+            if "M" in groups and "deliver" in updated_capture:
+                case["capture"]["deliver"] = updated_capture["deliver"]
+                for snippet in case.get("snippets", []):
+                    if snippet.get("subroutine") == "vcl_deliver":
+                        snippet["body"] = f"# Section 6: Log Field Capture (vcl_deliver)\n{updated_capture['deliver']}"
+            if "log" in updated_capture:
+                case["capture"]["log"] = updated_capture["log"]
+                case_snips = [s for s in case.get("snippets", []) if s.get("subroutine") != "vcl_log"]
+                case_snips.append(
+                    {
+                        "name": "Fastly Log Analytics - vcl_log",
+                        "priority": 10,
+                        "body": f"# Section 6: Log Field Capture (vcl_log)\n{updated_capture['log']}",
+                        "subroutine": "vcl_log",
+                    }
+                )
+                case["snippets"] = case_snips
+            else:
+                case["capture"].pop("log", None)
+                case["snippets"] = [s for s in case.get("snippets", []) if s.get("subroutine") != "vcl_log"]
         for vcase in fixtures_data.get("validations", []):
             raw_field = vcase.get("field") or {}
             if raw_field.get("collection_stage") == "deliver" or raw_field.get("name") == "select":

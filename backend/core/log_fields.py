@@ -42,6 +42,7 @@ from backend.core.catalog import (  # noqa: F401
     GROUP_DEPENDENCIES,
     GROUP_INFO,
     LOG_FIELD_CATALOG,
+    LOG_PACKED_HEADERS,
     PROXY_DESC_ENCODE,
     PROXY_TYPE_ENCODE,
     REGISTRY,

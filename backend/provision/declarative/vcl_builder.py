@@ -87,6 +87,7 @@ def logging_service_snippets(state: FeatureState) -> list[VCLSnippet]:
         "fetch": ("Fastly Log Analysis Origin Fetch", 10),
         "deliver": ("Fastly Log Analysis Origin Deliver", 10),
         "error": ("Fastly Log Analysis Origin Error", 10),
+        "log": ("Fastly Log Analysis Log", 10),
     }
     return [
         VCLSnippet(
@@ -125,6 +126,11 @@ def desired_snippets(state: FeatureState) -> list[VCLSnippet]:
         if duplicates:
             raise RuntimeError(f"{subroutine}: duplicate var declarations {duplicates}")
     if state.logging_enabled:
+        log_body = generate_consolidated_snippet(state, "vcl_log")
+        if log_body.strip():
+            snippets.append(
+                VCLSnippet(name="Fastly Log Analytics - vcl_log", priority=10, body=log_body, subroutine="vcl_log")
+            )
         snippets.append(
             VCLSnippet(
                 name=_RESET_CLIENT_IP_SNIPPET_NAME,

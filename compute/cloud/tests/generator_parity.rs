@@ -607,7 +607,8 @@ fn rum_generator_parity_covers_shared_and_rum_only_vcl_endpoints_and_tracker_js(
             "Fastly Log Analytics - vcl_pass",
             "Fastly Log Analytics - vcl_fetch",
             "Fastly Log Analytics - vcl_deliver",
-            "Fastly Log Analytics - vcl_error"
+            "Fastly Log Analytics - vcl_error",
+            "Fastly Log Analytics - vcl_log"
         ]
     );
     let recv = snippets[0]["body"].as_str().unwrap();

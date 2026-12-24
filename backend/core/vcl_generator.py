@@ -170,10 +170,14 @@ def generate_log_format(log_fields_config: dict) -> str:
             else:
                 # Keep zero fractions outside the capture so JSON never rounds a BIGINT through a float.
                 integral = (cf.get("sql_type") or cf.get("duckdb_type")) in ("INTEGER", "BIGINT")
-                pattern = "^(-?(0|[1-9][0-9]*))([.]0+)?$" if integral else "^(-?(0|[1-9][0-9]*)([.][0-9]+)?)$"
-                vcl_macro = (
-                    f'if({guard}{expr} ~ "{pattern}" && std.strlen(re.group.1) <= {cf_limit}, re.group.1, "null")'
-                )
+                if integral and cf_limit == _NUMERIC_FIELD_MAX_LEN:
+                    pattern = r"^(-?(0|[1-9][0-9]\{0,18\}))([.]0+)?$"
+                    vcl_macro = f'if({guard}{expr} ~ "{pattern}", re.group.1, "null")'
+                else:
+                    pattern = "^(-?(0|[1-9][0-9]*))([.]0+)?$" if integral else "^(-?(0|[1-9][0-9]*)([.][0-9]+)?)$"
+                    vcl_macro = (
+                        f'if({guard}{expr} ~ "{pattern}" && std.strlen(re.group.1) <= {cf_limit}, re.group.1, "null")'
+                    )
             parts.append(f'"{name}":%{{{vcl_macro}}}V')
         elif stage == "deliver":
             vcl_macro = f'json.escape(if(fastly.ff.visits_this_service == 0, substr({expr}, 0, {cf_limit // 6}), ""))'
@@ -405,7 +409,7 @@ def lint_log_format(format_str: str, snippets: dict[str, str] | None = None) -> 
         f"sub vcl_fetch   {{\n  #FASTLY fetch\n{snip.get('fetch', '')}\n}}\n"
         f"sub vcl_error   {{\n  #FASTLY error\n{snip.get('error', '')}\n}}\n"
         f"sub vcl_deliver {{\n  #FASTLY deliver\n{snip.get('deliver', '')}\n}}\n"
-        f"sub vcl_log     {{\n  #FASTLY log\n  log {log_body};\n}}\n"
+        f"sub vcl_log     {{\n  #FASTLY log\n{snip.get('log', '')}\n  log {log_body};\n}}\n"
     )
 
     try:

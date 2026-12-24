@@ -280,3 +280,73 @@ def test_orphaned_deep_crawl_requires_captured_referer_for_empty_string() -> Non
     )
     assert legacy_res is not None
     assert "multiIf(capture_v1 = 0, mapContains(custom_fields, 'referer'), toUInt8(0)) != 0" in legacy_res[0]
+
+
+@pytest.mark.no_postgres
+def test_content_type_cc_flags_and_resp_vary_normalize_idempotently() -> None:
+    from backend.high_scale._common import (
+        normalize_cc_flags,
+        normalize_content_type,
+        normalize_request_dimension_values,
+        normalize_resp_vary,
+    )
+    from backend.high_scale.query import _normalize_serving_fields
+
+    for raw, expected in [
+        ("", ""),
+        ("   ", ""),
+        ("text/html; charset=utf-8", "html"),
+        ("Application/VND.api+JSON", "json"),
+        ("application/x-javascript", "js"),
+        ("text/css", "css"),
+        ("image/webp", "image"),
+        ("video/mp4", "video"),
+        ("application/font-woff2", "font"),
+        ("application/atom+xml", "xml"),
+        ("text/plain", "text"),
+        ("application/octet-stream", "binary"),
+        ("application/x-custom", "other"),
+    ]:
+        got = normalize_content_type(raw)
+        assert got == expected, raw
+        assert normalize_content_type(got) == expected
+
+    for raw, expected in [
+        ("", ""),
+        ("max-age=60", ""),
+        ("Public, max-age=300, stale-while-revalidate=60, No-Store", "no-store,public,swr"),
+        ('private, no-cache="Set-Cookie", immutable, must-revalidate', "private,no-cache,must-revalidate,immutable"),
+        ("private,swr", "private,swr"),
+    ]:
+        got = normalize_cc_flags(raw)
+        assert got == expected, raw
+        assert normalize_cc_flags(got) == expected
+
+    long_vary = "Accept-Encoding , User-Agent , X-Custom-Header-Name-Exceeding-Sixty-Four-Characters"
+    got_vary = normalize_resp_vary(long_vary)
+    assert len(got_vary) == 64
+    assert got_vary.startswith("accept-encoding,user-agent,x-custom-header")
+    assert normalize_resp_vary(got_vary) == got_vary
+    assert normalize_resp_vary("  ") == ""
+
+    assert normalize_request_dimension_values("content_type", "text/html") == ("html",)
+    assert normalize_request_dimension_values("cc_flags", "max-age=60") == ()
+    assert normalize_request_dimension_values("resp_vary", "Accept-Encoding , Origin") == ("accept-encoding,origin",)
+
+    event = {
+        "content_type": "text/html; charset=utf-8",
+        "cc_flags": "public, stale-while-revalidate=30",
+        "resp_vary": "Accept-Encoding , User-Agent",
+        "custom_fields": {
+            "content_type": "application/ld+json",
+            "cc_flags": "no-store, private",
+            "resp_vary": "Origin , Host",
+        },
+    }
+    _normalize_serving_fields(event, "request")
+    assert event["content_type"] == "html"
+    assert event["cc_flags"] == "public,swr"
+    assert event["resp_vary"] == "accept-encoding,user-agent"
+    assert event["custom_fields"]["content_type"] == "json"
+    assert event["custom_fields"]["cc_flags"] == "no-store,private"
+    assert event["custom_fields"]["resp_vary"] == "origin,host"
