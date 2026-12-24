@@ -535,7 +535,13 @@ def test_clickhouse_visible_receipts_inlines_only_validated_uuids() -> None:
     check = clickhouse_visible_receipts(client)
     assert check("svc", frozenset({good})) == {good}
     sql, params = client.execute.call_args.args
-    assert f"'{good}'" in sql and "publication_state='visible'" in sql and params == {"service_id": "svc"}
+    assert (
+        f"'{good}'" in sql
+        and "PREWHERE batch_id IN (" in sql
+        and "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
+        and "FINAL" not in sql
+        and params == {"service_id": "svc"}
+    )
     with pytest.raises(ValueError):
         check("svc", frozenset({"x') OR 1=1 --"}))
     client.execute.reset_mock()

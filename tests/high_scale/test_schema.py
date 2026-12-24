@@ -227,9 +227,13 @@ def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
         "ReplicatedMergeTree",
     ):
         assert required in sql
-    for table in ("origin_minute_summary", "origin_minute_dimensions"):
+    expected_sk_v = {
+        "origin_minute_summary": "latency_sk_v Array(Float64)",
+        "origin_minute_dimensions": "latency_sk_v Array(Float64) CODEC(ZSTD(1))",
+    }
+    for table, sk_v_col in expected_sk_v.items():
         body = _create_body(sql, table)
-        assert "\n    latency_sk_v Array(Float64),\n" in body
+        assert f"\n    {sk_v_col},\n" in body
         assert "\n    semantic_version UInt8 DEFAULT 1\n" in body
     assert "ALTER TABLE" not in sql
 
@@ -1686,6 +1690,7 @@ def traffic(fixture: _Fixture) -> _Fixture:
         edge_sid="cs", asn=64510, metro=807, city="San Jose", region="CA", delivery_rate=1000000, resp_bytes=2048,
         req_header_bytes=400, conn_requests=3, tcp_rtt=20000, lat=37.3, lon=-121.9, ploss=0.0, rtt_var=1000, retrans=0,
         ttl=3600, hits=1, age=10, edge="1", rid="r1", prid="", resp_header_content_encoding="gzip", waf_sig="XSS",
+        resp_vary="", ddos_detected="", fastly_error="",
     )  # fmt: skip
     for index in range(5):
         add(fixture.request(NOW - timedelta(seconds=30 + index), "/all-fields", **full))
@@ -2527,7 +2532,13 @@ def test_register_high_scale_services_exposes_and_updates_clickhouse_watermark()
     assert wm.coverage_start == datetime(2026, 9, 1, tzinfo=UTC)
     assert wm.coverage_end == datetime(2026, 9, 12, tzinfo=UTC)
     assert wm.last_visible_event_id == "00000000-0000-0000-0000-000000000123"
-    assert len(client.calls) == 1 and "argMax" not in client.calls[0]
+    fence = "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'"
+    assert (
+        len(client.calls) == 1
+        and fence in client.calls[0]
+        and "high_scale_batch_publications FINAL" not in client.calls[0]
+        and "argMax" not in client.calls[0].replace(fence, "")
+    )
 
     client.request_coverage_end = datetime(2026, 9, 22, 4, 20, tzinfo=UTC)
     assert svc.watermark().coverage_end == datetime(2026, 9, 22, 4, 20, tzinfo=UTC)
