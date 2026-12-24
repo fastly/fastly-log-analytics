@@ -26,6 +26,7 @@ const RUM_FETCH_CONCURRENCY = 16;
 const RESIDUAL_READ_CONCURRENCY = 6;
 /** Largest summed size of raw files to summarize here; past it, the raw scan answers the whole range. */
 const RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
+const DAY_FALLBACK_MAX_PAGES = 64;
 /** `BUCKET_MS` and `MAX_METRIC_ENTRIES` of `compute/cloud/src/ingest/rum_summary.rs`. */
 const BUCKET_MS = 300_000;
 const MAX_METRIC_ENTRIES = 512;
@@ -1010,6 +1011,46 @@ async function summarizeRawRum(
   return out;
 }
 
+async function fetchRumDayWithoutDayBundle(
+  fetchJson: RumRollupSource["fetchJson"],
+  startMs: number,
+  endMs: number,
+  signal?: AbortSignal,
+): Promise<Manifest> {
+  const from = new Date(startMs).toISOString();
+  const to = new Date(endMs).toISOString();
+  const files = new Map<string, ManifestFile>();
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let page = 0; page < DAY_FALLBACK_MAX_PAGES; page++) {
+    const params = new URLSearchParams({
+      from,
+      to,
+      dataset: "rum",
+      view: "summary",
+      allow_day: "0",
+    });
+    if (cursor) params.set("cursor", cursor);
+    const body = (await fetchJson(`/api/files?${params}`, signal)) as {
+      files?: ManifestFile[];
+      next_cursor?: string | null;
+      complete?: boolean;
+    } | null;
+    signal?.throwIfAborted();
+    if (!body || !Array.isArray(body.files)) return { files: [], complete: false };
+    for (const file of body.files) files.set(file.key, file);
+    if (!body.next_cursor) {
+      return body.complete
+        ? { files: [...files.values()], complete: true }
+        : { files: [], complete: false };
+    }
+    if (seen.has(body.next_cursor)) return { files: [], complete: false };
+    seen.add(body.next_cursor);
+    cursor = body.next_cursor;
+  }
+  return { files: [], complete: false };
+}
+
 async function loadMergedRumSummary(
   source: RumRollupSource,
   params: RumQueryParams,
@@ -1031,6 +1072,7 @@ async function loadMergedRumSummary(
   ]);
   if (!raw.complete || !summaries.complete) return null;
 
+  const summaryByKey = new Map(summaries.files.map((file) => [file.key, file]));
   const decoded = new Map<string, Promise<RumSummary | null>>();
   const decode = ({ file }: WindowedFile) => {
     let summary = decoded.get(file.key);
@@ -1048,7 +1090,8 @@ async function loadMergedRumSummary(
   const cutShort = new Set<string>();
   try {
     for (;;) {
-      const selected = selectRumSummaryFiles(summaries.files.filter((file) => !cutShort.has(file.key)), fromMs, toMs);
+      const available = [...summaryByKey.values()].filter((file) => !cutShort.has(file.key));
+      const selected = selectRumSummaryFiles(available, fromMs, toMs);
       const plan = selected && splitRumRange(raw.files, selected, fromMs, toMs);
       if (!plan) return null;
       if (plan.summaries.length === 0) return plan.residual.length ? null : emptyRumSummary();
@@ -1063,10 +1106,27 @@ async function loadMergedRumSummary(
       }
       const parts = await mapLimit([...plan.summaries], RUM_FETCH_CONCURRENCY, decode);
       if (parts.some((part) => part === null)) return null;
-      // A day has far more 5-minute metrics than fit, so its quieter periods are missing: read that day's rows.
+      // Legacy day bundles drop quieter 5-minute metrics at the cap; ask for that day's hour bundles before falling back to raw rows.
       const cut = plan.summaries.filter(({ file }, i) => isDayBundleKey(file) && parts[i]!.metricsTruncated);
       if (!cut.length) return mergeRumSummaries([...(parts as RumSummary[]), ...(await Promise.all(rows))]);
       for (const { file } of cut) cutShort.add(file.key);
+      await mapLimit(cut, RUM_FETCH_CONCURRENCY, async ({ file, start, end }) => {
+        const dayListing = await fetchRumDayWithoutDayBundle(source.fetchJson, start, end, params.signal);
+        const hasDayBundle = dayListing.files.some((f) => {
+          if (f.key === file.key) return true;
+          if (!isDayBundleKey(f)) return false;
+          const win = fileWindow(f);
+          return win !== null && win[0] < end && win[1] > start;
+        });
+        if (!dayListing.complete || hasDayBundle) return;
+        const replacements = dayListing.files.filter((f) => {
+          if (isDayBundleKey(f)) return false;
+          const win = fileWindow(f);
+          return win !== null && win[0] >= start && win[1] <= end;
+        });
+        if (!replacements.some(isHourBundleKey)) return;
+        for (const replacement of replacements) summaryByKey.set(replacement.key, replacement);
+      });
     }
   } catch (error) {
     params.signal?.throwIfAborted();
