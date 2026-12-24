@@ -427,9 +427,10 @@ def test_minute_top_values_do_not_mix_dimensions_in_clickhouse() -> None:
             SET session_timezone='UTC';
             SET date_time_input_format='best_effort';
             CREATE TABLE high_scale_batch_publications
-                (service_id String, domain String, batch_id UInt64, publication_state String)
-                ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id);
-            INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request_aggregate', 1, 'visible');
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request_aggregate', '1', 1, 'visible', 1);
             CREATE TABLE request_aggregates
                 (dimension String, value String, request_count UInt64, service_id String DEFAULT 'svc-cards',
                  bucket_start DateTime64(3) DEFAULT '2026-09-15 00:00:00', batch_id UInt64 DEFAULT 1,
@@ -822,7 +823,8 @@ def test_field_values_falls_back_to_request_facts_when_watermark_is_none_and_no_
     )
     assert [(v.value, v.count) for v in resp.values] == [("US", 5)]
     ((sql, _params),) = calls
-    assert "high_scale_batch_publications FINAL" in sql
+    assert "high_scale_batch_publications FINAL" not in sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
     assert "event_timestamp >= {start:DateTime64(3)}" in sql
     assert "event_timestamp < {end_upper:DateTime64(3)}" in sql
 
@@ -857,9 +859,10 @@ def test_projection_custom_cards_share_bounded_exact_fact_scans() -> None:
         db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
         db.query("""
             CREATE TABLE high_scale_batch_publications
-                (service_id String, domain String, batch_id UInt64, publication_state String)
-                ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id);
-            INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request', 1, 'visible');
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request', '1', 1, 'visible', 1);
             CREATE TABLE request_facts
                 (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
                  publication_state String, custom_fields Map(String, String))
@@ -913,7 +916,7 @@ def test_unfiltered_real_ch_extra_fact_virtual_csv_separates_prewhere_from_array
             calls.append(sql)
             if "ARRAY JOIN" in sql and "PREWHERE" in sql:
                 assert " WHERE " in sql, f"Missing WHERE clause in: {sql}"
-                after_prewhere = sql.split("PREWHERE ", 1)[1].split(" GROUP BY", 1)[0]
+                after_prewhere = sql.split("PREWHERE ", 1)[1].rsplit(" GROUP BY ", 1)[0]
                 prewhere_part, where_part = after_prewhere.rsplit(" WHERE ", 1)
                 assert "custom_fields['edge_score_reason'] != ''" in prewhere_part
                 assert "sig" not in prewhere_part
@@ -1017,4 +1020,8 @@ def test_filtered_breakdown_uses_prewhere_approx_top_k_once_the_final_fence_is_r
 def test_filtered_breakdown_keeps_the_where_path_while_the_final_fence_remains() -> None:
     calls = _filtered_url_breakdown(FakeRealCHClient(lambda _sql, _params: []))
     assert not any("approx_top_kIf" in sql for sql in calls)
-    assert any("high_scale_batch_publications FINAL" in sql for sql in calls)
+    assert not any("high_scale_batch_publications FINAL" in sql for sql in calls)
+    assert any(
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
+        for sql in calls
+    )

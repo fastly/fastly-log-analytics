@@ -376,8 +376,9 @@ def _row_timestamp(row: Mapping[str, Any]) -> datetime | None:
 _DOMAIN_IDENT_RE = re.compile(r"^[a-z0-9_]+$")
 VISIBLE_PUBLICATION_FENCE_SQL = (
     "publication_state='visible' AND batch_id IN ("
-    "SELECT batch_id FROM high_scale_batch_publications FINAL "
-    "WHERE service_id={service_id:String} AND publication_state='visible')"
+    "SELECT batch_id FROM high_scale_batch_publications "
+    "WHERE service_id={service_id:String} "
+    "GROUP BY domain, generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
 )
 
 
@@ -391,8 +392,9 @@ def visible_publication_fence_sql(
         raise ValueError(f"Invalid publication domain identifier: {domain!r}")
     return (
         "publication_state='visible' AND batch_id IN ("
-        "SELECT batch_id FROM high_scale_batch_publications FINAL "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' AND publication_state='visible')"
+        "SELECT batch_id FROM high_scale_batch_publications "
+        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
     )
 
 
@@ -401,8 +403,9 @@ def visible_rollup_publication_fence_sql(domain: str) -> str:
     if not _DOMAIN_IDENT_RE.fullmatch(domain):
         raise ValueError(f"Invalid publication domain identifier: {domain!r}")
     return (
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' AND publication_state='visible')"
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
     )
 
 
@@ -413,8 +416,9 @@ def visible_fact_clauses(domain: str, *, client: Any = None, service_id: str | N
     return [
         "service_id={service_id:String}",
         "publication_state='visible'",
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' AND publication_state='visible')",
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')",
     ]
 
 
@@ -960,8 +964,9 @@ def build_published_projection_where(
     clauses = [
         "service_id={service_id:String}",
         "publication_state='visible'",
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id={service_id:String} AND domain={publication_domain:String} AND publication_state='visible')",
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain={publication_domain:String} "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')",
     ]
     params: dict[str, Any] = {"service_id": service_id, "publication_domain": domain}
     start, end = range_value(start_time), range_value(end_time)

@@ -502,3 +502,89 @@ def test_visible_receipts_uses_non_final_argmax_on_replacing_merge_tree(tmp_path
         assert " FINAL" not in sql
         assert "PREWHERE batch_id IN" in sql
         assert "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
+
+
+def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_tree(tmp_path: Path) -> None:
+    from backend.high_scale._common import (
+        VISIBLE_PUBLICATION_FENCE_SQL,
+        build_published_projection_where,
+        visible_fact_clauses,
+        visible_publication_fence_sql,
+        visible_rollup_publication_fence_sql,
+    )
+
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
+            "generation String, batch_digest String, expected_rows UInt64, visible_rows UInt64, "
+            "quorum_acked UInt8, publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) "
+            "ORDER BY (service_id, domain, generation, batch_id) "
+            "TTL toDateTime(updated_at) + INTERVAL 120 DAY"
+        )
+        db.query(
+            "CREATE TABLE request_facts (service_id String, batch_id String, publication_state String) "
+            "ENGINE = MergeTree ORDER BY (service_id, batch_id)"
+        )
+        b_prom, b_dem, b_pend, b_xdom, b_xgen, b_xsvc = (str(UUID(int=i)) for i in range(1, 7))
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_prom}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3)), "
+            f"('{b_dem}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, now64(3)), "
+            f"('{b_pend}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3)), "
+            f"('{b_xdom}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, now64(3)), "
+            f"('{b_xgen}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, now64(3)), "
+            f"('{b_xsvc}', 'svc-b', 'request', '1', 'd', 1, 1, 1, 'visible', 1, now64(3))"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_prom}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 2, now64(3)), "
+            f"('{b_dem}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 2, now64(3)), "
+            f"('{b_xdom}', 'svc-a', 'cmcd', '1', 'd', 1, 0, 0, 'pending', 2, now64(3)), "
+            f"('{b_xgen}', 'svc-a', 'request', '2', 'd', 1, 0, 0, 'pending', 2, now64(3)), "
+            f"('{b_xsvc}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))"
+        )
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            + ", ".join(f"('svc-a', '{b}', 'visible')" for b in (b_prom, b_dem, b_pend, b_xdom, b_xgen, b_xsvc))
+        )
+
+        def _query(where_sql: str) -> list[str]:
+            bound = where_sql.replace("{service_id:String}", "'svc-a'").replace(
+                "{publication_domain:String}", "'request'"
+            )
+            raw = db.query(f"SELECT batch_id FROM request_facts WHERE {bound} ORDER BY batch_id", "TabSeparated")
+            return raw.bytes().decode().splitlines()
+
+        expected_domain = sorted([b_prom, b_xdom, b_xgen])
+        final_domain = (
+            "publication_state='visible' AND batch_id IN ("
+            "SELECT batch_id FROM high_scale_batch_publications FINAL "
+            "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible')"
+        )
+        final_any_domain = (
+            "publication_state='visible' AND batch_id IN ("
+            "SELECT batch_id FROM high_scale_batch_publications FINAL "
+            "WHERE service_id={service_id:String} AND publication_state='visible')"
+        )
+        assert _query(final_domain) == expected_domain
+        assert _query(final_any_domain) == expected_domain
+
+        proj_where, _ = build_published_projection_where("svc-a", "request", None, None)
+        predicates = [
+            VISIBLE_PUBLICATION_FENCE_SQL,
+            visible_publication_fence_sql(),
+            visible_publication_fence_sql("request"),
+            visible_rollup_publication_fence_sql("request"),
+            " AND ".join(visible_fact_clauses("request")),
+            proj_where,
+        ]
+        for pred in predicates:
+            assert " FINAL" not in pred
+            assert _query(pred) == expected_domain
+    finally:
+        db.close()

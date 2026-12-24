@@ -439,6 +439,7 @@ def test_hourly_rollup_fence_admits_only_published_receipts() -> None:
     fence = visible_rollup_publication_fence_sql("request_aggregate")
 
     assert fence == (
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id={service_id:String} AND domain='request_aggregate' AND publication_state='visible')"
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='request_aggregate' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
     )

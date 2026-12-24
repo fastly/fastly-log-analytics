@@ -128,11 +128,12 @@ def test_rum_request_queries_enforce_precise_boundaries_and_order(tmp_path):
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id String, domain String, batch_id UUID, publication_state String) "
-            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         batch = "00000000-0000-0000-0000-000000000001"
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc-test','request','{batch}','visible')")
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc-test','request','1','{batch}','visible',1)")
         rows = [
             ("2026-09-11T20:05:00.500+00:00", "/after"),
             ("2026-09-11T20:05:00.499+00:00", "/end"),

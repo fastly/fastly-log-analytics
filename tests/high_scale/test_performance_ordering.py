@@ -59,13 +59,14 @@ def test_partial_day_combines_clipped_events_with_complete_minutes_before_rankin
     service = make_ch_test_service(EmbeddedInsightClient(db), "svc", b"")
     try:
         db.query(
-            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, batch_id UInt8, "
-            "publication_state String) ENGINE = ReplacingMergeTree ORDER BY domain"
+            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, generation String, "
+            "batch_id UInt8, publication_state String, manifest_version UInt64) "
+            "ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         shared = "'svc' AS service_id, 1 AS batch_id, 'visible' AS publication_state"
         db.query(
             "INSERT INTO high_scale_batch_publications SELECT 'svc', arrayJoin(['request', 'performance_dimensions', "
-            "'performance_summary', 'request_aggregate', 'performance_scatter']), 1, 'visible'"
+            "'performance_summary', 'request_aggregate', 'performance_scatter']), '1', 1, 'visible', 1"
         )
         db.query(
             "CREATE TABLE request_facts ENGINE = MergeTree ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "

@@ -153,7 +153,10 @@ _BATCH_DERIVED_TABLES: Mapping[str, tuple[str, ...]] = {
     ),
 }
 _PUB_FENCE_RE = re.compile(
-    r"batch_id\s+IN\s*\(\s*SELECT\s+batch_id\s+FROM\s+high_scale_batch_publications\s+FINAL\s+WHERE\s+([^()]+?)\)"
+    r"batch_id\s+IN\s*\(\s*SELECT\s+batch_id\s+FROM\s+high_scale_batch_publications\s+"
+    r"(?:FINAL\s+WHERE\s+([^()]+?)"
+    r"|WHERE\s+([^()]+?)\s+GROUP\s+BY\s+(?:domain\s*,\s*)?generation\s*,\s*batch_id\s+"
+    r"HAVING\s+argMax\(\s*publication_state\s*,\s*manifest_version\s*\)\s*=\s*'visible')\)"
 )
 # Writers refresh a pending row every heartbeat; the rest absorbs pod clock skew and the snapshot query's runtime.
 _PUB_FENCE_DELTA_MARGIN_S = PUBLICATION_HEARTBEAT_S + 60
@@ -751,7 +754,7 @@ class ClickHouseClient:
         if (
             isinstance(svc_id, str)
             and svc_id
-            and "high_scale_batch_publications FINAL" in sql
+            and "high_scale_batch_publications" in sql
             and _PUB_FENCE_RE.search(sql)
             and not self._replicated_profile()
             and (snapshot := self._get_pending_batches(svc_id)) is not None
@@ -759,7 +762,7 @@ class ClickHouseClient:
         ):
 
             def _replace_fence(match: re.Match[str]) -> str:
-                where_body = match.group(1)
+                where_body = match.group(1) or match.group(2)
                 services = list(_PUB_FENCE_SERVICE_RE.finditer(where_body))
                 domains = list(_PUB_FENCE_DOMAIN_RE.finditer(where_body))
                 if len(services) != 1 or len(domains) != 1:

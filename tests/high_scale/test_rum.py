@@ -834,7 +834,9 @@ def test_live_events_query_is_bounded_visible_and_parameterised() -> None:
 
     sql, params = client.sql("rum_live_events")
     assert "FROM rum_vitals_facts" in sql and "FROM rum_error_facts" in sql
-    assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
+    assert "publication_state='visible'" in sql
+    assert "high_scale_batch_publications FINAL" not in sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
     assert "domain='rum_vitals'" in sql and "domain='rum_errors'" in sql
     assert "SELECT * FROM (" in sql and sql.index("SELECT * FROM (") < sql.index("UNION ALL")
     assert sql.index("UNION ALL") < sql.index(")\n    ORDER BY timestamp DESC")

@@ -2062,6 +2062,11 @@ _FENCE_SNAPSHOT_AT = datetime(2026, 12, 14, 10, 0, 0, 250000, tzinfo=UTC)
 _BATCH_A = str(UUID(int=1))
 _BATCH_B = str(UUID(int=2))
 _REQUEST_FENCE = (
+    "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+    "WHERE service_id={service_id:String} AND domain='request' "
+    "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+)
+_REQUEST_FENCE_FINAL = (
     "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
     "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible')"
 )
@@ -2252,6 +2257,15 @@ def test_publication_fence_rewrite_copies_literal_service_predicate_into_delta(f
     assert f"batch_id NOT IN (toUUID('{_BATCH_A}')) AND " in out
     other_service = literal_fence.replace("'svc_alpha'", "'svc_beta'")
     assert c.rewrite_publication_fence(_fenced(other_service), {"service_id": "svc_alpha"}) == _fenced(other_service)
+
+
+@pytest.mark.no_postgres
+def test_publication_fence_rewrite_handles_both_argmax_and_legacy_final_forms(fence_client) -> None:
+    c = fence_client(_snapshot({"request": (_BATCH_A,)}))
+    expected = _fenced(f"(batch_id NOT IN (toUUID('{_BATCH_A}')) AND {_REQUEST_DELTA})")
+    assert c.rewrite_publication_fence(_fenced(_REQUEST_FENCE), {"service_id": "svc_alpha"}) == expected
+    assert c.rewrite_publication_fence(_fenced(_REQUEST_FENCE_FINAL), {"service_id": "svc_alpha"}) == expected
+    assert ch.client.has_non_publication_subquery(expected.split(" WHERE ", 1)[1]) is False
 
 
 @pytest.mark.no_postgres

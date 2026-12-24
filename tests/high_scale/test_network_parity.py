@@ -89,6 +89,21 @@ class _TransportSQLiteClient:
         with closing(sqlite3.connect(":memory:")) as db:
             db.row_factory = sqlite3.Row
             db.create_aggregate("countIf", 1, _CountIf)
+            db.create_aggregate(
+                "argMax",
+                2,
+                type(
+                    "_ArgMax",
+                    (),
+                    {
+                        "__init__": lambda s: setattr(s, "_best", None),
+                        "step": lambda s, v, k: (
+                            setattr(s, "_best", (k, v)) if s._best is None or k >= s._best[0] else None
+                        ),
+                        "finalize": lambda s: s._best[1] if s._best is not None else None,
+                    },
+                ),
+            )
             db.create_function("toFloat64OrNull", 1, as_float)
             db.create_function("trimBoth", 1, str.strip)
             db.create_function("bitAnd", 2, int.__and__)
@@ -99,10 +114,11 @@ class _TransportSQLiteClient:
             )
             db.execute(
                 "CREATE TABLE high_scale_batch_publications "
-                "(service_id TEXT, domain TEXT, publication_state TEXT, batch_id TEXT)"
+                "(service_id TEXT, domain TEXT, generation TEXT, publication_state TEXT, "
+                "batch_id TEXT, manifest_version INTEGER)"
             )
             db.execute(
-                "INSERT INTO high_scale_batch_publications VALUES ('svc-tr-coverage', 'request', 'visible', 'b')"
+                "INSERT INTO high_scale_batch_publications VALUES ('svc-tr-coverage', 'request', '1', 'visible', 'b', 1)"
             )
             db.executemany(
                 "INSERT INTO request_facts VALUES (?, ?, ?, 'b', 'visible', ?, ?)",

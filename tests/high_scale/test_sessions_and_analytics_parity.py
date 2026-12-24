@@ -382,7 +382,8 @@ def test_sessions_use_the_slim_prewhere_index_once_the_final_fence_is_rewritten(
 def test_sessions_keep_the_where_index_while_the_final_fence_remains() -> None:
     page_sql = _sessions_page_sql(None)
     assert "FROM request_facts\n        PREWHERE " not in page_sql
-    assert "high_scale_batch_publications FINAL" in page_sql
+    assert "high_scale_batch_publications FINAL" not in page_sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in page_sql
 
 
 def test_sessions_real_ch_uses_event_timestamp_and_fast_prewhere_without_final_fence() -> None:

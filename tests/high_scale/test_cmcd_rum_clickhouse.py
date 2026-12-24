@@ -868,15 +868,16 @@ def test_assets_and_cmcd_folded_queries_execute_in_chdb() -> None:
                 batch_id UUID,
                 service_id LowCardinality(String),
                 domain LowCardinality(String),
+                generation String,
                 publication_state Enum8('pending' = 1, 'visible' = 2),
                 manifest_version UInt64
-            ) ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, batch_id)
+            ) ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)
             """
         )
         sess.query(
             "INSERT INTO high_scale_batch_publications VALUES "
-            "('00000000-0000-0000-0000-000000000001', 'svc', 'request', 'visible', 1), "
-            "('00000000-0000-0000-0000-000000000001', 'svc', 'cmcd', 'visible', 1)"
+            "('00000000-0000-0000-0000-000000000001', 'svc', 'request', '1', 'visible', 1), "
+            "('00000000-0000-0000-0000-000000000001', 'svc', 'cmcd', '1', 'visible', 1)"
         )
         sess.query(
             """

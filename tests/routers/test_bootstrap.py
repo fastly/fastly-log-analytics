@@ -2203,7 +2203,8 @@ def test_correlate_filters_to_4xx_5xx_error_cohort_in_standard_and_high_scale():
     top_sql, top_params = captured_ch[0]
     assert "FROM request_facts" in top_sql
     assert "toInt32OrZero(custom_fields['status']) BETWEEN 400 AND 599" in top_sql
-    assert "high_scale_batch_publications FINAL" in top_sql and "publication_state='visible'" in top_sql
+    assert "high_scale_batch_publications FINAL" not in top_sql and "publication_state='visible'" in top_sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in top_sql
     assert top_params["service_id"] == MOCK_SERVICE_ID and top_params["limit"] == 10
 
 

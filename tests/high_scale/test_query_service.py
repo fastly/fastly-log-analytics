@@ -257,11 +257,12 @@ def test_request_facts_uses_prewhere_and_bounded_scan_upper_subquery(tmp_path) -
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
-            "service_id String, domain String, batch_id UUID, publication_state String"
-            ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+            "service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         bid = "00000000-0000-0000-0000-000000000099"
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc', 'request', '{bid}', 'visible')")
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc', 'request', '1', '{bid}', 'visible', 1)")
         db.query(
             "INSERT INTO request_facts VALUES "
             f"('svc','2026-09-11 20:00:00.000','00000000-0000-0000-0000-000000000001','visible','{bid}','k1','v1',1,'US','198.51.100.1','/a',map('ts_ms','1789156800900'),map()),"
@@ -542,7 +543,8 @@ def test_dashboard_fact_readers_preserve_exact_bounds(start: str | None, end: st
     dashboard.field_values(service, FieldValuesRequest(field="country", search="US"), start, end)
     ((sql, params),) = client.calls
     assert params["service_id"] == service.service_id
-    assert "high_scale_batch_publications FINAL" in sql
+    assert "high_scale_batch_publications FINAL" not in sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
     if start is not None:
         assert "event_timestamp >= {start:DateTime64(3)}" in sql
         assert params["start"] == datetime.fromisoformat(start)
@@ -679,7 +681,9 @@ def test_session_filters_fencing_sorting_paging_and_flags() -> None:
     sql, params = client.sql("sessions:page")
     assert "country IN ({flt_0_0:String})" in sql and "custom_fields[{flt_k1:String}] NOT IN ({flt_1_0:String})" in sql
     assert params["flt_0_0"] == "US" and params["flt_k1"] == "pop" and params["flt_1_0"] == "SJC" and params["service_id"] == "svc"  # fmt: skip
-    assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
+    assert "publication_state='visible'" in sql
+    assert "high_scale_batch_publications FINAL" not in sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
     assert "domain='request'" in sql and "event_timestamp >= {scan_start:DateTime64(3)}" in sql
     assert (
         "lower(custom_fields['edge']) IN ('1', 'true')" in sql
@@ -777,11 +781,12 @@ def test_session_detail_executes_and_returns_cmcd_fields(tmp_path) -> None:
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id String, domain String, batch_id UUID, publication_state String) "
-            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         batch = "00000000-0000-0000-0000-000000000001"
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','{batch}','visible')")
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','1','{batch}','visible',1)")
         db.query(
             "INSERT INTO request_facts VALUES "
             f"('svc','visible','{batch}','2026-09-11 20:00:00',map('ja4','ja4-x'),"
@@ -909,11 +914,12 @@ def test_session_detail_empty_ja4_token_scopes_identity_and_cache(tmp_path, monk
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id String, domain String, batch_id UUID, publication_state String) "
-            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         batch = "00000000-0000-0000-0000-000000000001"
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','{batch}','visible')")
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','1','{batch}','visible',1)")
         db.query(
             "INSERT INTO request_facts VALUES "
             f"('svc','visible','{batch}','2026-09-11 20:00:00',map(),"
@@ -1060,7 +1066,9 @@ def test_detail_and_two_phase_session_enrichment() -> None:
     client.execute = lambda sql, params=None: client.calls.append((sql, params or {})) or []  # type: ignore[method-assign]
     sessions_detail(SimpleNamespace(service_id="svc", client=client), SessionDetailRequest(), _SESS_START, _SESS_END, "203.0.113.7", "ja4-x")  # type: ignore[arg-type]  # fmt: skip
     sql, params = client.calls[0]
-    assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
+    assert "publication_state='visible'" in sql
+    assert "high_scale_batch_publications FINAL" not in sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
     assert "client_ip = {ip:String}" in sql and "custom_fields['ja4'] = {ja4:String}" in sql
     assert "FROM request_facts\n    WHERE " in sql
     assert all(
@@ -1125,9 +1133,11 @@ class PredicateClient:
             "CREATE TABLE request_facts "
             "(event_timestamp TEXT, url TEXT, country TEXT, service_id TEXT, batch_id TEXT, publication_state TEXT);"
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id TEXT, batch_id TEXT, domain TEXT, publication_state TEXT);"
+            "(service_id TEXT, batch_id TEXT, domain TEXT, generation TEXT, "
+            "publication_state TEXT, manifest_version INTEGER);"
             "INSERT INTO high_scale_batch_publications VALUES "
-            "('svc', 'facts', 'request', 'visible'), ('svc', 'projection', 'request_aggregate', 'visible');"
+            "('svc', 'facts', 'request', '1', 'visible', 1), "
+            "('svc', 'projection', 'request_aggregate', '1', 'visible', 1);"
         )
         self.db.executemany(
             "INSERT INTO request_facts VALUES (?, '/a', 'US', 'svc', 'facts', 'visible')",
@@ -1651,11 +1661,12 @@ def _waterfall_chdb_client(tmp_path, *, legacy_row: bool):
     db = chdb.Session(str(tmp_path))
     bid = "00000000-0000-0000-0000-0000000000aa"
     db.query(
-        "CREATE TABLE high_scale_batch_publications (service_id String, domain String, batch_id UUID, "
-        "publication_state String) ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+        "CREATE TABLE high_scale_batch_publications (service_id String, domain String, generation String, "
+        "batch_id UUID, publication_state String, manifest_version UInt64) "
+        "ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
     )
     for domain in ("request", "performance_summary"):
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '{bid}', 'visible')")
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '1', '{bid}', 'visible', 1)")
     db.query(
         "CREATE TABLE request_facts (service_id String, event_timestamp DateTime64(3, 'UTC'), event_id String, "
         "publication_state String, batch_id UUID, line_ordinal UInt64, country String, client_ip String, url String, "
@@ -2757,7 +2768,9 @@ def test_unfiltered_subminute_windows_use_scoped_facts(start_time: str, end_time
     start, end = datetime.fromisoformat(start_time), datetime.fromisoformat(end_time)
     assert client.calls
     for sql, params in client.calls:
-        assert "FROM request_facts" in sql and "high_scale_batch_publications FINAL" in sql
+        assert "FROM request_facts" in sql
+        assert "high_scale_batch_publications FINAL" not in sql
+        assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert (
             "event_timestamp >= {start:DateTime64(3)}" in sql and "event_timestamp < {end_upper:DateTime64(3)}" in sql
         )
@@ -2781,7 +2794,8 @@ def test_filtered_aggregates_translation_fence_and_unsupported_fields():
         assert (
             "country IN ({flt_0_0:String})" in sql and "custom_fields[{flt_k1:String}] NOT IN ({flt_1_0:String})" in sql
         )
-        assert "high_scale_batch_publications FINAL" in sql and "domain='request'" in sql
+        assert "high_scale_batch_publications FINAL" not in sql and "domain='request'" in sql
+        assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert params["flt_0_0"] == "US" and params["flt_1_0"] == "SJC"
 
     client.calls.clear()
@@ -3110,7 +3124,10 @@ def test_shapes_all_origin_sections_from_bounded_projection_queries() -> None:
     )
     assert result["ip_health"]["rows"][0]["error_pct"] == 14.3
     assert all(
-        "high_scale_batch_publications FINAL" in sql and params["service_id"] == "svc" for sql, params in client.calls
+        "high_scale_batch_publications FINAL" not in sql
+        and "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
+        and params["service_id"] == "svc"
+        for sql, params in client.calls
     )
     assert next(p for s, p in client.calls if "origin:slow_urls" in s)["limit"] == 20
     assert not any("origin:semantic_versions" in sql for sql, _ in client.calls)
@@ -3269,11 +3286,14 @@ def test_origin_legacy_projection_probe_counts_rows_in_both_tables(tmp_path) -> 
     bid = "00000000-0000-0000-0000-0000000000bb"
     try:
         db.query(
-            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, batch_id UUID, "
-            "publication_state String) ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, generation String, "
+            "batch_id UUID, publication_state String, manifest_version UInt64) "
+            "ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         for domain in ("origin_summary", "origin_dimensions"):
-            db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '{bid}', 'visible')")
+            db.query(
+                f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '1', '{bid}', 'visible', 1)"
+            )
         for table in ("origin_minute_summary", "origin_minute_dimensions"):
             db.query(
                 f"CREATE TABLE {table} (service_id String, bucket_start DateTime('UTC'), batch_id UUID, "
@@ -3670,7 +3690,8 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
             and "service_id={service_id:String}" in sql
             and "publication_state='visible'" in sql
         )
-        assert "high_scale_batch_publications FINAL" in sql and "domain='request'" in sql
+        assert "high_scale_batch_publications FINAL" not in sql and "domain='request'" in sql
+        assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert "event_timestamp < {window_end:DateTime64(3)}" in sql
         window_only = (
             qkey in {"batch_window_url", "batch_beaconing"}
@@ -3791,7 +3812,11 @@ def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
     expected = (_ceil_hour(params["baseline_start"]), _floor_hour(params["window_start"]))
     coverage_sql, coverage_params = queries["rollup_coverage"]
     assert (coverage_params["coverage_start"], coverage_params["coverage_end"]) == expected
-    assert "high_scale_batch_publications FINAL" in coverage_sql and "FROM request_insight_hourly" in coverage_sql
+    assert "high_scale_batch_publications FINAL" not in coverage_sql
+    assert (
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in coverage_sql
+    )
+    assert "FROM request_insight_hourly" in coverage_sql
     for insight_id in EVERY_CARD:
         sql, detection_params = queries[_query_key_for(insight_id, queries)]
         if insight_id in ROLLUP_DETECTIONS:
@@ -4526,7 +4551,9 @@ def test_cache_collapse_detail_timeline_misses_scoping_and_empty() -> None:
     assert "custom_fields['ts_ms']" in miss_sql
     for sql, params in client.calls:
         assert "url = {url:String}" in sql and params["url"] == "/hot"
-        assert "publication_state='visible'" in sql and "high_scale_batch_publications FINAL" in sql
+        assert "publication_state='visible'" in sql
+        assert "high_scale_batch_publications FINAL" not in sql
+        assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert "event_timestamp >= {scan_start:DateTime64(3)}" in sql and params["service_id"] == "svc"
 
     empty_res = _collapse_detail(_InsightsDetailClient(empty=True))
@@ -4547,11 +4574,12 @@ def test_cache_collapse_recent_misses_respect_precise_window(tmp_path) -> None:
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id String, domain String, batch_id UUID, publication_state String) "
-            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         batch = "00000000-0000-0000-0000-000000000001"
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','{batch}','visible')")
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc','request','1','{batch}','visible',1)")
         for value in (
             "2026-09-11T18:00:00.499+00:00",
             "2026-09-11T18:00:00.500+00:00",
@@ -4949,7 +4977,10 @@ def test_hourly_rollup_stitching_and_fallback() -> None:
     rollup_queries = [q for q in queries if "FROM request_aggregates_1h" in q]
     assert rollup_queries
     assert all(
-        "batch_id = toUUID(" not in q and "batch_id IN" in q and "high_scale_batch_publications FINAL" in q
+        "batch_id = toUUID(" not in q
+        and "batch_id IN" in q
+        and "high_scale_batch_publications FINAL" not in q
+        and "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in q
         for q in rollup_queries
     )
 
@@ -4960,8 +4991,9 @@ def test_hourly_rollup_fence_has_no_nil_batch_exemption() -> None:
 
     fence = visible_rollup_publication_fence_sql("request_aggregate")
 
-    assert fence.startswith("batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL ")
-    assert fence.count("publication_state='visible'") == 1
+    assert fence.startswith("batch_id IN (SELECT batch_id FROM high_scale_batch_publications ")
+    assert "FINAL" not in fence
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in fence
     assert "domain='request_aggregate'" in fence
 
 
@@ -5078,14 +5110,16 @@ def test_fast_publication_fence_sessions_index_fast_and_filtered_bundle_optimiza
     assert clauses == [
         "service_id={service_id:String}",
         "publication_state='visible'",
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible')",
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='request' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')",
     ]
     assert (
         hs_common.visible_publication_fence_sql("request", client=client, service_id="svc-fast")
         == "publication_state='visible' AND batch_id IN (SELECT batch_id FROM "
-        "high_scale_batch_publications FINAL WHERE service_id={service_id:String} "
-        "AND domain='request' AND publication_state='visible')"
+        "high_scale_batch_publications WHERE service_id={service_id:String} "
+        "AND domain='request' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
     )
 
     wm = SimpleNamespace(
@@ -5103,7 +5137,8 @@ def test_fast_publication_fence_sessions_index_fast_and_filtered_bundle_optimiza
     )
     assert bundle_res["aggregates"].total_rows == 50
     assert all(
-        "high_scale_batch_publications FINAL" in q
+        "high_scale_batch_publications FINAL" not in q
+        and "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in q
         for q in queries
         if "FROM request_facts" in q or "FROM request_aggregates" in q
     )
