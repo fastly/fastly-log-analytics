@@ -239,6 +239,7 @@ def test_performance_projection_falls_back_to_facts_when_legacy_dimension_rows_e
                     "legacy_rows": 2,
                 }
             ],
+            [],
             [
                 {
                     "value": "/recomputed",
@@ -262,9 +263,10 @@ def test_performance_projection_falls_back_to_facts_when_legacy_dimension_rows_e
         min_requests=5,
     )
     assert [r["value"] for r in rows] == ["/recomputed"]
-    assert len(legacy_client.calls) == 2
-    assert "/* perf:top_urls_fallback */" in legacy_client.calls[1][0]
-    assert "FROM request_facts" in legacy_client.calls[1][0]
+    assert len(legacy_client.calls) == 3
+    assert "/* perf:legacy_windows */" in legacy_client.calls[1][0]
+    assert "/* perf:top_urls_fallback */" in legacy_client.calls[2][0]
+    assert "FROM request_facts" in legacy_client.calls[2][0]
 
     clean_client = _Client(
         [

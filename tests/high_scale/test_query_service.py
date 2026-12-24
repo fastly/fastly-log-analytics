@@ -1667,8 +1667,9 @@ def _waterfall_chdb_client(tmp_path, *, legacy_row: bool):
         fields = {k: str(event[k]) for k in ("cache", "elapsed", "ttfb", "ottfb", "ottlb") if event[k] is not None}
         cf = ", ".join(f"'{k}', '{v}'" for k, v in fields.items())
         country = "CA" if event["event_id"] == "w6" else "US"
+        ts = "2026-09-16 14:01:01" if event["event_id"] == "w6" else "2026-09-16 14:00:01"
         db.query(
-            f"INSERT INTO request_facts VALUES ('svc', '2026-09-16 14:00:01', '{event['event_id']}', 'visible', "
+            f"INSERT INTO request_facts VALUES ('svc', '{ts}', '{event['event_id']}', 'visible', "
             f"'{bid}', {i}, '{country}', '198.51.100.1', '/a', map({cf}))"
         )
     db.query(
@@ -1937,9 +1938,12 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
             start="2026-09-16T14:00:00Z",
             end="2026-09-16T14:02:00Z",
         )
-        assert len(fused_ttl_leg.calls) == 2
+        assert len(fused_ttl_leg.calls) == 3
         assert "/* perf:ttl_waterfall */" in fused_ttl_leg.calls[0]
-        assert "/* perf:ttl_dist_fallback */" in fused_ttl_leg.calls[1]
+        assert "/* perf:legacy_windows */" in fused_ttl_leg.calls[1]
+        assert "/* perf:ttl_dist_fallback */" in fused_ttl_leg.calls[2]
+        assert "performance_minute_summary" in fused_ttl_leg.calls[2]
+        assert "NOT (" in fused_ttl_leg.calls[2]
         assert r_fused_ttl_leg.ttl_dist == r_raw.ttl_dist
         assert r_fused_ttl_leg.waterfall.total_requests == 2
 
@@ -1957,9 +1961,12 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
             start="2026-09-16T14:00:00Z",
             end="2026-09-16T14:02:00Z",
         )
-        assert len(fused_wf_leg.calls) == 2
+        assert len(fused_wf_leg.calls) == 3
         assert "/* perf:ttl_waterfall */" in fused_wf_leg.calls[0]
-        assert "/* perf:waterfall_fallback */" in fused_wf_leg.calls[1]
+        assert "/* perf:legacy_windows */" in fused_wf_leg.calls[1]
+        assert "/* perf:waterfall_fallback */" in fused_wf_leg.calls[2]
+        assert "performance_minute_summary" in fused_wf_leg.calls[2]
+        assert "NOT (" in fused_wf_leg.calls[2]
         assert r_fused_wf_leg.ttl_dist == r_raw.ttl_dist
         assert r_fused_wf_leg.waterfall.total_requests == 2
     finally:
