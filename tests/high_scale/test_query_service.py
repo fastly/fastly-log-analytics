@@ -1462,12 +1462,16 @@ def test_perf_latencies_thresholds_sections_ttl_and_unfiltered_projections() -> 
     assert (url.avg, url.p50, url.p95, url.p99) == (12.5, 10.0, 20.0, 30.0) and client.sql_for("top_urls")[0].count("/ 1000.0") == 4  # fmt: skip
     assert "HAVING req_count > 5" in client.sql_for("top_urls")[0] and "HAVING req_count > 10" in client.sql_for("top_asns")[0]  # fmt: skip
 
-    c_ttl = _PerfClient({"ttl_dist": [{"bucket": "< 60s", "count": 3, "min_ttl": 0}, {"bucket": "1m - 1h", "count": 7, "min_ttl": 1201}]})  # fmt: skip
+    c_ttl = _PerfClient(
+        {"ttl_dist": [{"ttl_legacy_rows": 0, "ttl_lt_60s": 3, "ttl_1m_1h": 7, "ttl_1h_1d": 0, "ttl_gt_1d": 0}]}
+    )
     res_ttl = _run_perf(c_ttl, sections={"ttl_dist"})
     assert c_ttl.markers == {"ttl_dist"} and res_ttl.top_urls == [] and res_ttl.top_asns == [] and res_ttl.scatter == [] and res_ttl.waterfall.avg is None  # fmt: skip
     assert [(b.bucket, b.count) for b in res_ttl.ttl_dist] == [("< 60s", 3), ("1m - 1h", 7)]
-    ttl_sql, _ = c_ttl.sql_for("ttl_dist")
-    assert "FROM request_facts" in ttl_sql and "LIMIT" not in ttl_sql and all(edge in ttl_sql for edge in ("'< 60s'", "'1m - 1h'", "'1h - 1d'", "'> 1d'"))  # fmt: skip
+    ttl_sql, ttl_params = c_ttl.sql_for("ttl_dist")
+    assert "FROM performance_minute_summary" in ttl_sql and "request_facts" not in ttl_sql
+    assert "LIMIT" not in ttl_sql and "ttl_semantic_version < {ttl_semantic_version:UInt8}" in ttl_sql
+    assert ttl_params["ttl_semantic_version"] == 1
 
     c_all = _PerfClient(
         {
@@ -1753,6 +1757,233 @@ def test_waterfall_never_mixes_a_legacy_summary_row_into_the_average(tmp_path) -
 
 
 @pytest.mark.no_postgres
+def test_ttl_projection_counts_outside_waterfall_and_respects_boundaries() -> None:
+    events = (
+        _perf_event(event_id="t-neg", ttfb=None, elapsed=None, ttl=-5),
+        _perf_event(event_id="t-zero", ttfb=None, elapsed=100_000, ttl="0"),
+        _perf_event(event_id="t-59", ttfb=0.01, elapsed=None, ttl=59.999),
+        _perf_event(event_id="t-60", ttfb=None, elapsed=None, ttl=60),
+        _perf_event(event_id="t-3599", ttfb=None, elapsed=None, ttl="3599.5"),
+        _perf_event(event_id="t-3600", ttfb=None, elapsed=None, ttl=3600),
+        _perf_event(event_id="t-86399", ttfb=None, elapsed=None, ttl=86399.5),
+        _perf_event(event_id="t-86400", ttfb=None, elapsed=None, ttl="86400"),
+        _perf_event(event_id="t-big", ttfb=None, elapsed=None, ttl=172800),
+        _perf_event(event_id="t-nan", ttfb=None, elapsed=None, ttl="NaN"),
+        _perf_event(event_id="t-inf", ttfb=None, elapsed=None, ttl="Inf"),
+        _perf_event(event_id="t-ninf", ttfb=None, elapsed=None, ttl="-Inf"),
+        _perf_event(event_id="t-dash", ttfb=None, elapsed=None, ttl="-"),
+        _perf_event(event_id="t-empty", ttfb=None, elapsed=None, ttl=""),
+        _perf_event(event_id="t-none", ttfb=None, elapsed=None, ttl=None),
+        _perf_event(event_id="t-bool", ttfb=None, elapsed=None, ttl=True),
+        _perf_event(event_id="t-bad-only", timestamp="2026-09-16T14:05:01Z", ttfb=None, elapsed=None, ttl="NaN"),
+    )
+    proj = build_performance_projection_rows(events)
+    assert len(proj.summary_rows) == 1
+    row = proj.summary_rows[0]
+    assert row["bucket_start"] == "2026-09-16T14:00:00+00:00"
+    assert (row["component_count"], row["first_byte_count"], row["last_byte_count"]) == (0, 0, 0)
+    assert (row["ttl_lt_60s"], row["ttl_1m_1h"], row["ttl_1h_1d"], row["ttl_gt_1d"]) == (3, 2, 2, 2)
+    assert row["ttl_semantic_version"] == 1
+    assert row["semantic_version"] == WATERFALL_SEMANTIC_VERSION == 3
+
+
+@pytest.mark.no_postgres
+def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    bid = "00000000-0000-0000-0000-0000000000bb"
+    try:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, generation String, "
+            "batch_id UUID, publication_state String, manifest_version UInt64) "
+            "ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        for domain in ("request", "performance_summary"):
+            db.query(
+                f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '1', '{bid}', 'visible', 1)"
+            )
+        db.query(
+            "CREATE TABLE request_facts (service_id String, event_timestamp DateTime64(3, 'UTC'), event_id String, "
+            "publication_state String, batch_id UUID, line_ordinal UInt64, country String, client_ip String, url String, "
+            "custom_fields Map(String, String)) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp, event_id)"
+        )
+        db.query(
+            "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
+            "component_count UInt64, edge_processing_sum_ms Float64, origin_wait_sum_ms Float64, "
+            "origin_download_sum_ms Float64, client_download_sum_ms Float64, batch_id UUID, publication_state String, "
+            "first_byte_count UInt64 DEFAULT 0, last_byte_count UInt64 DEFAULT 0, semantic_version UInt8 DEFAULT 1, "
+            "ttl_lt_60s UInt64 DEFAULT 0, ttl_1m_1h UInt64 DEFAULT 0, ttl_1h_1d UInt64 DEFAULT 0, "
+            "ttl_gt_1d UInt64 DEFAULT 0, ttl_semantic_version UInt8 DEFAULT 0"
+            ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
+        )
+        # 14:00: waterfall + TTL-only (missing ttfb/elapsed) + NaN/Inf/- + boundary TTLs
+        min0 = (
+            _perf_event(event_id="m0-1", timestamp="2026-09-16T14:00:10Z", cache="MISS", elapsed=200_000, ttfb=0.08, ottfb=50_000, ottlb=120_000, ttl="0"),
+            _perf_event(event_id="m0-2", timestamp="2026-09-16T14:00:20Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="60"),
+            _perf_event(event_id="m0-3", timestamp="2026-09-16T14:00:30Z", cache="HIT", elapsed=100_000, ttfb=None, ottfb=None, ottlb=None, ttl="3600"),
+            _perf_event(event_id="m0-4", timestamp="2026-09-16T14:00:40Z", cache="HIT", elapsed=None, ttfb=0.01, ottfb=None, ottlb=None, ttl="86400"),
+            _perf_event(event_id="m0-5", timestamp="2026-09-16T14:00:41Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="NaN"),
+            _perf_event(event_id="m0-6", timestamp="2026-09-16T14:00:42Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="Inf"),
+            _perf_event(event_id="m0-7", timestamp="2026-09-16T14:00:43Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="-Inf"),
+            _perf_event(event_id="m0-8", timestamp="2026-09-16T14:00:44Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="-"),
+        )  # fmt: skip
+        # 14:01: complete minute with waterfall row + TTL
+        min1 = (
+            _perf_event(event_id="m1-1", timestamp="2026-09-16T14:01:10Z", cache="HIT", elapsed=100_000, ttfb=0.02, ottfb=None, ottlb=None, ttl="120"),
+        )  # fmt: skip
+        # 14:02: partial-minute edge only (not in summary table for 14:02:00..14:02:30 query)
+        edge_events = (
+            _perf_event(event_id="e-1", timestamp="2026-09-16T14:02:10Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="30"),
+            _perf_event(event_id="e-2", timestamp="2026-09-16T14:02:15Z", cache="HIT", elapsed=None, ttfb=None, ottfb=None, ottlb=None, ttl="NaN"),
+        )  # fmt: skip
+        all_events = (*min0, *min1, *edge_events)
+        for i, ev in enumerate(all_events):
+            fields = {k: str(ev[k]) for k in ("cache", "elapsed", "ttfb", "ottfb", "ottlb", "ttl") if ev[k] is not None}
+            cf = ", ".join(f"'{k}', '{v}'" for k, v in fields.items())
+            ts = ev["timestamp"].replace("T", " ").replace("Z", "")
+            db.query(
+                f"INSERT INTO request_facts VALUES ('svc', '{ts}', '{ev['event_id']}', 'visible', "
+                f"'{bid}', {i}, 'US', '198.51.100.1', '/a', map({cf}))"
+            )
+        for s in build_performance_projection_rows((*min0, *min1)).summary_rows:
+            ts = s["bucket_start"].replace("T", " ").replace("+00:00", "")
+            db.query(
+                "INSERT INTO performance_minute_summary VALUES ('svc', "
+                f"'{ts}', {s['component_count']}, {s['edge_processing_sum_ms']}, {s['origin_wait_sum_ms']}, "
+                f"{s['origin_download_sum_ms']}, {s['client_download_sum_ms']}, '{bid}', 'visible', "
+                f"{s['first_byte_count']}, {s['last_byte_count']}, {s['semantic_version']}, "
+                f"{s['ttl_lt_60s']}, {s['ttl_1m_1h']}, {s['ttl_1h_1d']}, {s['ttl_gt_1d']}, {s['ttl_semantic_version']})"
+            )
+
+        def _param(value: Any) -> str:
+            if isinstance(value, datetime):
+                return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            if isinstance(value, list | tuple):
+                return "[" + ", ".join("'" + str(v).replace("'", "\\'") + "'" for v in value) + "]"
+            return str(value)
+
+        class _ChdbClient:
+            def __init__(self, *, real: bool = False) -> None:
+                self.calls: list[str] = []
+                if real:
+                    self._http = SimpleNamespace(_transport=object())
+
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                self.calls.append(sql)
+                out = db.query(
+                    f"{sql} SETTINGS session_timezone = 'UTC'",
+                    "JSONEachRow",
+                    params={k: _param(v) for k, v in (params or {}).items()},
+                )
+                return [json.loads(line) for line in str(out).splitlines() if line.strip()]
+
+        # 1. Clean whole-minute rollup matches raw filtered facts exactly (same country='US' on all rows).
+        hs_performance._perf_memo.cache.clear()
+        rollup_c = _ChdbClient()
+        raw_c = _ChdbClient()
+        r_rollup = _run_perf(rollup_c, sections={"ttl_dist"}, start="2026-09-16T14:00:00Z", end="2026-09-16T14:02:00Z")
+        hs_performance._perf_memo.cache.clear()
+        r_raw = _run_perf(
+            raw_c,
+            _perf_req(filters={"country": FilterSpec(mode="include", values=["US"])}),
+            sections={"ttl_dist"},
+            start="2026-09-16T14:00:00Z",
+            end="2026-09-16T14:02:00Z",
+        )
+        assert [(b.bucket, b.count) for b in r_rollup.ttl_dist] == [
+            ("< 60s", 1),
+            ("1m - 1h", 2),
+            ("1h - 1d", 1),
+            ("> 1d", 1),
+        ]
+        assert r_rollup.ttl_dist == r_raw.ttl_dist
+        assert len(rollup_c.calls) == 1 and "performance_minute_summary" in rollup_c.calls[0]
+        assert "request_facts" not in rollup_c.calls[0]
+
+        # 2. Partial-minute _MinuteEdges unions clipped TTL-only row (and ignores NaN) cleanly.
+        hs_performance._perf_memo.cache.clear()
+        edge_c = _ChdbClient()
+        r_edge = _run_perf(edge_c, sections={"ttl_dist"}, start="2026-09-16T14:00:00Z", end="2026-09-16T14:02:30Z")
+        assert [(b.bucket, b.count) for b in r_edge.ttl_dist] == [
+            ("< 60s", 2),
+            ("1m - 1h", 2),
+            ("1h - 1d", 1),
+            ("> 1d", 1),
+        ]
+        assert len(edge_c.calls) == 1
+
+        # 3. Fused real-CH clean unfiltered call runs a single /* perf:ttl_waterfall */ scan with _MinuteEdges.
+        hs_performance._perf_memo.cache.clear()
+        fused_c = _ChdbClient(real=True)
+        r_fused = _run_perf(
+            fused_c,
+            sections={"ttl_dist", "waterfall"},
+            start="2026-09-16T14:00:00Z",
+            end="2026-09-16T14:02:30Z",
+        )
+        assert len(fused_c.calls) == 1 and "/* perf:ttl_waterfall */" in fused_c.calls[0]
+        assert "performance_minute_summary" in fused_c.calls[0]
+        assert r_fused.ttl_dist == r_edge.ttl_dist
+        assert r_fused.waterfall.total_requests == 2
+
+        # 4. Mixed ttl_semantic_version=0 + 1 with semantic_version=3: ttl_dist falls back, waterfall stays on rollup!
+        db.query(
+            "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:01:00', "
+            f"0, 0.0, 0.0, 0.0, 0.0, '{bid}', 'visible', 0, 0, 3, 999, 0, 0, 0, 0)"
+        )
+        hs_performance._perf_memo.cache.clear()
+        mixed_c = _ChdbClient()
+        r_mixed_ttl = _run_perf(
+            mixed_c, sections={"ttl_dist"}, start="2026-09-16T14:00:00Z", end="2026-09-16T14:02:00Z"
+        )
+        hs_performance._perf_memo.cache.clear()
+        mixed_wf_c = _ChdbClient()
+        r_mixed_wf = _run_perf(
+            mixed_wf_c, sections={"waterfall"}, start="2026-09-16T14:00:00Z", end="2026-09-16T14:02:00Z"
+        )
+        assert r_mixed_ttl.ttl_dist == r_raw.ttl_dist
+        assert any("/* perf:ttl_dist_fallback */" in s for s in mixed_c.calls)
+        assert len(mixed_wf_c.calls) == 1 and "request_facts" not in mixed_wf_c.calls[0]
+        assert r_mixed_wf.waterfall.total_requests == 2
+
+        hs_performance._perf_memo.cache.clear()
+        fused_ttl_leg = _ChdbClient(real=True)
+        r_fused_ttl_leg = _run_perf(
+            fused_ttl_leg,
+            sections={"ttl_dist", "waterfall"},
+            start="2026-09-16T14:00:00Z",
+            end="2026-09-16T14:02:00Z",
+        )
+        assert len(fused_ttl_leg.calls) == 2
+        assert "/* perf:ttl_waterfall */" in fused_ttl_leg.calls[0]
+        assert "/* perf:ttl_dist_fallback */" in fused_ttl_leg.calls[1]
+        assert r_fused_ttl_leg.ttl_dist == r_raw.ttl_dist
+        assert r_fused_ttl_leg.waterfall.total_requests == 2
+
+        # 5. Also verify waterfall-only legacy (semantic_version=2, ttl_semantic_version=1) keeps ttl_dist on rollup.
+        db.query("DELETE FROM performance_minute_summary WHERE ttl_semantic_version = 0")
+        db.query(
+            "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:01:00', "
+            f"1, 500.0, 0.0, 0.0, 0.0, '{bid}', 'visible', 1, 1, 2, 0, 0, 0, 0, 1)"
+        )
+        hs_performance._perf_memo.cache.clear()
+        fused_wf_leg = _ChdbClient(real=True)
+        r_fused_wf_leg = _run_perf(
+            fused_wf_leg,
+            sections={"ttl_dist", "waterfall"},
+            start="2026-09-16T14:00:00Z",
+            end="2026-09-16T14:02:00Z",
+        )
+        assert len(fused_wf_leg.calls) == 2
+        assert "/* perf:ttl_waterfall */" in fused_wf_leg.calls[0]
+        assert "/* perf:waterfall_fallback */" in fused_wf_leg.calls[1]
+        assert r_fused_wf_leg.ttl_dist == r_raw.ttl_dist
+        assert r_fused_wf_leg.waterfall.total_requests == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.no_postgres
 def test_build_performance_projection_rows() -> None:
     events = (
         _perf_event(),
@@ -1763,8 +1994,8 @@ def test_build_performance_projection_rows() -> None:
     projection = build_performance_projection_rows(events)
     assert events == original
     assert projection.summary_rows == (
-        {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 3, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0},
-        {"bucket_start": "2026-09-16T14:01:00+00:00", "component_count": 1, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 3, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0},
+        {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 3, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "ttl_1m_1h": 0, "ttl_1h_1d": 0, "ttl_gt_1d": 0, "ttl_semantic_version": 1},
+        {"bucket_start": "2026-09-16T14:01:00+00:00", "component_count": 1, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 3, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "ttl_1m_1h": 0, "ttl_1h_1d": 0, "ttl_gt_1d": 0, "ttl_semantic_version": 1},
     )  # fmt: skip
 
     clamped = build_performance_projection_rows(

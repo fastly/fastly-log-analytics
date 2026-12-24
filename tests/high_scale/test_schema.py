@@ -250,6 +250,11 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
         "origin_ms Float64",
         "edge_ms Float64",
         "semantic_version UInt8 DEFAULT 1",
+        "ttl_lt_60s UInt64 DEFAULT 0",
+        "ttl_1m_1h UInt64 DEFAULT 0",
+        "ttl_1h_1d UInt64 DEFAULT 0",
+        "ttl_gt_1d UInt64 DEFAULT 0",
+        "ttl_semantic_version UInt8 DEFAULT 0",
         "latency_sk_v",
         "latency_sk_w",
         "publication_state",
@@ -267,6 +272,15 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
     ):
         assert f"\n    {column},\n" in dimensions
     assert "\n    semantic_version UInt8 DEFAULT 1,\n" in _create_body(sql, "performance_scatter_samples")
+    summary = _create_body(sql, "performance_minute_summary")
+    for column in (
+        "ttl_lt_60s UInt64 DEFAULT 0",
+        "ttl_1m_1h UInt64 DEFAULT 0",
+        "ttl_1h_1d UInt64 DEFAULT 0",
+        "ttl_gt_1d UInt64 DEFAULT 0",
+        "ttl_semantic_version UInt8 DEFAULT 0",
+    ):
+        assert column in summary
     assert "ALTER TABLE" not in sql
     assert sql.count("CREATE TABLE IF NOT EXISTS") == 3
 
@@ -2811,6 +2825,85 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
             ]
         else:
             assert alters == []
+
+
+@pytest.mark.no_postgres
+def test_performance_summary_ttl_columns_upgrade_is_safe_and_idempotent(tmp_path: Path) -> None:
+    import json
+
+    from backend.high_scale.archive.clickhouse_batch import promote_cf_columns_and_mvs
+
+    expected_alters = (
+        "ADD COLUMN IF NOT EXISTS `ttl_lt_60s` UInt64 DEFAULT 0",
+        "ADD COLUMN IF NOT EXISTS `ttl_1m_1h` UInt64 DEFAULT 0",
+        "ADD COLUMN IF NOT EXISTS `ttl_1h_1d` UInt64 DEFAULT 0",
+        "ADD COLUMN IF NOT EXISTS `ttl_gt_1d` UInt64 DEFAULT 0",
+        "ADD COLUMN IF NOT EXISTS `ttl_semantic_version` UInt8 DEFAULT 0",
+    )
+    all_names = ("ttl_lt_60s", "ttl_1m_1h", "ttl_1h_1d", "ttl_gt_1d", "ttl_semantic_version")
+    for existing, should_alter in (
+        ([], False),
+        (["service_id", "component_count"], True),
+        (["service_id", *all_names[:3]], True),
+        (["service_id", *all_names], False),
+    ):
+        executed: list[str] = []
+
+        class _FakeClient:
+            def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+                executed.append(sql)
+                if "FROM system.columns" in sql and "performance_minute_summary" in sql:
+                    return [{"name": n} for n in existing]
+                return []
+
+        promote_cf_columns_and_mvs(_FakeClient())  # type: ignore[arg-type]
+        alters = [s for s in executed if "ALTER TABLE performance_minute_summary" in s]
+        if should_alter:
+            assert len(alters) == 1
+            for name, clause in zip(all_names, expected_alters, strict=True):
+                assert (clause in alters[0]) is (name not in existing)
+        else:
+            assert alters == []
+
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session(str(tmp_path))
+    try:
+        db.query(
+            "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
+            "component_count UInt64, edge_processing_sum_ms Float64, origin_wait_sum_ms Float64, "
+            "origin_download_sum_ms Float64, client_download_sum_ms Float64, batch_id UUID, "
+            "publication_state String, first_byte_count UInt64 DEFAULT 0, last_byte_count UInt64 DEFAULT 0, "
+            "semantic_version UInt8 DEFAULT 1) ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
+        )
+        db.query(
+            "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:00:00', "
+            "5, 10.0, 20.0, 5.0, 15.0, '00000000-0000-0000-0000-0000000000aa', 'visible', 5, 5, 3)"
+        )
+
+        class _ChdbClient:
+            def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+                out = db.query(sql, "JSONEachRow")
+                return [json.loads(line) for line in str(out).splitlines() if line.strip()]
+
+        ch = _ChdbClient()
+        promote_cf_columns_and_mvs(ch)  # type: ignore[arg-type]
+        promote_cf_columns_and_mvs(ch)  # type: ignore[arg-type]
+        rows = ch.execute(
+            "SELECT semantic_version, ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
+            "FROM performance_minute_summary"
+        )
+        assert rows == [
+            {
+                "semantic_version": 3,
+                "ttl_lt_60s": 0,
+                "ttl_1m_1h": 0,
+                "ttl_1h_1d": 0,
+                "ttl_gt_1d": 0,
+                "ttl_semantic_version": 0,
+            }
+        ]
+    finally:
+        db.close()
 
 
 @pytest.mark.no_postgres

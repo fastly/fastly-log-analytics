@@ -611,7 +611,7 @@ def _stub_perf_service(monkeypatch):
         if "perf:scatter" in s:
             return [{"origin_ms": 40.0, "edge_ms": 80.0, "cache": "HIT"}]
         if "perf:ttl_dist" in s:
-            return [{"bucket": "1h - 6h", "count": 20, "min_ttl": 3600}]
+            return [{"ttl_legacy_rows": 0, "ttl_lt_60s": 0, "ttl_1m_1h": 0, "ttl_1h_1d": 20, "ttl_gt_1d": 0}]
         return []
 
     svc = SimpleNamespace(service_id=MOCK_SERVICE_ID, client=SimpleNamespace(execute=_exec), watermark=lambda: None)

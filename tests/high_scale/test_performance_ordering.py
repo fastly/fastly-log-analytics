@@ -91,7 +91,8 @@ def test_partial_day_combines_clipped_events_with_complete_minutes_before_rankin
         db.query(
             f"CREATE VIEW performance_minute_summary AS SELECT {core}, 3 AS semantic_version, 9 AS component_count, "
             "9 AS first_byte_count, 9 AS last_byte_count, 8.5 AS edge_processing_sum_ms, 0.5 AS origin_wait_sum_ms, "
-            "0.5 AS origin_download_sum_ms, 0. AS client_download_sum_ms"
+            "0.5 AS origin_download_sum_ms, 0. AS client_download_sum_ms, "
+            "9 AS ttl_lt_60s, 0 AS ttl_1m_1h, 0 AS ttl_1h_1d, 0 AS ttl_gt_1d, 1 AS ttl_semantic_version"
         )
         db.query(
             f"CREATE VIEW request_aggregates AS SELECT {core}, 'ttl' AS dimension, '30' AS value, 9 AS request_count"

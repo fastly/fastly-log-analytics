@@ -158,10 +158,49 @@ def _ensure_publication_table_ttl(client: HttpClickHouseClient, log: logging.Log
         log.warning("Failed to apply TTL to high_scale_batch_publications: %s", exc)
 
 
+_PERFORMANCE_SUMMARY_TTL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("ttl_lt_60s", "UInt64 DEFAULT 0"),
+    ("ttl_1m_1h", "UInt64 DEFAULT 0"),
+    ("ttl_1h_1d", "UInt64 DEFAULT 0"),
+    ("ttl_gt_1d", "UInt64 DEFAULT 0"),
+    ("ttl_semantic_version", "UInt8 DEFAULT 0"),
+)
+
+
+def _ensure_performance_summary_ttl_columns(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        rows = (
+            client.execute(
+                "SELECT name FROM system.columns "
+                "WHERE database = currentDatabase() AND table = 'performance_minute_summary'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect performance_minute_summary columns: %s", exc)
+        return
+    if not rows:
+        return
+    existing = {str(row.get("name") or "") for row in rows if isinstance(row, Mapping)}
+    alters = [
+        f"ADD COLUMN IF NOT EXISTS `{name}` {col_type}"
+        for name, col_type in _PERFORMANCE_SUMMARY_TTL_COLUMNS
+        if name not in existing
+    ]
+    if not alters:
+        return
+    try:
+        client.execute(f"ALTER TABLE performance_minute_summary {', '.join(alters)}")
+        log.info("Added %d TTL columns to performance_minute_summary", len(alters))
+    except Exception as exc:
+        log.warning("Failed to add TTL columns to performance_minute_summary: %s", exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
     _ensure_publication_table_ttl(client, active_log)
+    _ensure_performance_summary_ttl_columns(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (

@@ -36,7 +36,12 @@ CREATE TABLE IF NOT EXISTS performance_minute_summary
     publication_state Enum8('pending' = 1, 'visible' = 2),
     first_byte_count UInt64 DEFAULT 0,
     last_byte_count UInt64 DEFAULT 0,
-    semantic_version UInt8 DEFAULT 1
+    semantic_version UInt8 DEFAULT 1,
+    ttl_lt_60s UInt64 DEFAULT 0,
+    ttl_1m_1h UInt64 DEFAULT 0,
+    ttl_1h_1d UInt64 DEFAULT 0,
+    ttl_gt_1d UInt64 DEFAULT 0,
+    ttl_semantic_version UInt8 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

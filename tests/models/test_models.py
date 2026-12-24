@@ -418,7 +418,7 @@ class _HsClient:
         if "perf:top_asns" in sql:
             return [{**row, "value": "7922"}]
         if "perf:ttl_dist" in sql:
-            return [{"bucket": "0s", "count": 3, "min_ttl": 0.0}, {"bucket": "<1h", "count": 4, "min_ttl": 45.0}]
+            return [{"ttl_legacy_rows": 0, "ttl_lt_60s": 3, "ttl_1m_1h": 4, "ttl_1h_1d": 0, "ttl_gt_1d": 0}]
         if "perf:waterfall" in sql:
             return [
                 {

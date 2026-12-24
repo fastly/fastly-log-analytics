@@ -643,6 +643,11 @@ _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
             "origin_wait_sum_ms",
             "origin_download_sum_ms",
             "client_download_sum_ms",
+            "ttl_lt_60s",
+            "ttl_1m_1h",
+            "ttl_1h_1d",
+            "ttl_gt_1d",
+            "ttl_semantic_version",
         ),
     ),
     "performance_scatter": (
@@ -704,7 +709,16 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
             defaults: dict[str, Any] = (
-                {"first_byte_count": 0, "last_byte_count": 0, "semantic_version": 1}
+                {
+                    "first_byte_count": 0,
+                    "last_byte_count": 0,
+                    "semantic_version": 1,
+                    "ttl_lt_60s": 0,
+                    "ttl_1m_1h": 0,
+                    "ttl_1h_1d": 0,
+                    "ttl_gt_1d": 0,
+                    "ttl_semantic_version": 0,
+                }
                 if batch.domain == "performance_summary"
                 else {"latency_min_us": None, "latency_max_us": None, "semantic_version": 1}
                 if batch.domain == "performance_dimensions"

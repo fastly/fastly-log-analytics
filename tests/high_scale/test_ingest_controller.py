@@ -2548,8 +2548,18 @@ def test_maps_performance_projection_domains_to_allowlisted_tables(domain, table
     assert inserted_table == table and column in columns and len(rows[0]) == len(columns)
     if domain == "performance_summary":
         assert [
-            rows[0][columns.index(name)] for name in ("first_byte_count", "last_byte_count", "semantic_version")
-        ] == [0, 0, 1]
+            rows[0][columns.index(name)]
+            for name in (
+                "first_byte_count",
+                "last_byte_count",
+                "semantic_version",
+                "ttl_lt_60s",
+                "ttl_1m_1h",
+                "ttl_1h_1d",
+                "ttl_gt_1d",
+                "ttl_semantic_version",
+            )
+        ] == [0, 0, 1, 0, 0, 0, 0, 0]
     if domain == "performance_scatter":
         assert rows[0][columns.index("semantic_version")] == 2
 
@@ -2576,6 +2586,8 @@ def test_performance_summary_projection_passes_real_clickhouse_insert_validation
     sent_row = json.loads(requests[0].content)
     assert sent_row[columns.index("first_byte_count")] == 0
     assert sent_row[columns.index("last_byte_count")] == 0
+    assert sent_row[columns.index("ttl_lt_60s")] == 0
+    assert sent_row[columns.index("ttl_semantic_version")] == 0
 
 
 START = "2026-10-18T00:00:00Z"

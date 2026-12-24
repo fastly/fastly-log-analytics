@@ -137,3 +137,18 @@ def test_datetime_encoding_uses_utc_helpers_for_strings_naive_and_dates() -> Non
         "request_aggregates", ["bucket_start"], [(datetime(2026, 12, 22, 0, 0, tzinfo=UTC),)]
     )
     assert encode_rowbinary("request_aggregates", ["bucket_start"], [(date(2026, 12, 22),)]) == expected_date
+
+
+def test_performance_summary_ttl_columns_rowbinary_encoding() -> None:
+    import struct
+
+    cols = ["ttl_lt_60s", "ttl_1m_1h", "ttl_1h_1d", "ttl_gt_1d", "ttl_semantic_version"]
+    assert can_encode_rowbinary("performance_minute_summary", cols)
+    body = encode_rowbinary("performance_minute_summary", cols, [(1, 2, 3, 4, 1)])
+    assert body == struct.pack("<QQQQB", 1, 2, 3, 4, 1)
+    with pytest.raises(ValueError):
+        encode_rowbinary("performance_minute_summary", ["ttl_lt_60s"], [(-1,)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("performance_minute_summary", ["ttl_semantic_version"], [(256,)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("performance_minute_summary", ["ttl_gt_1d"], [(True,)])

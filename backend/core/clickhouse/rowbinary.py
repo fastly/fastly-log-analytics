@@ -307,6 +307,11 @@ _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
         "first_byte_count": _enc_u64,
         "last_byte_count": _enc_u64,
         "semantic_version": _enc_u8,
+        "ttl_lt_60s": _enc_u64,
+        "ttl_1m_1h": _enc_u64,
+        "ttl_1h_1d": _enc_u64,
+        "ttl_gt_1d": _enc_u64,
+        "ttl_semantic_version": _enc_u8,
     },
     "performance_scatter_samples": {
         "service_id": _enc_str,

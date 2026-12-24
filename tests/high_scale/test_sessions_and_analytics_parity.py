@@ -213,6 +213,8 @@ def test_performance_ttl_dist_uses_canonical_four_buckets() -> None:
 
     def _handle(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         seen_sql.append(sql)
+        if "FROM performance_minute_summary" in sql:
+            return [{"ttl_legacy_rows": 0, "ttl_lt_60s": 5, "ttl_1m_1h": 7, "ttl_1h_1d": 0, "ttl_gt_1d": 0}]
         return [{"bucket": "< 60s", "count": 5, "min_ttl": -1.0}, {"bucket": "1m - 1h", "count": 7, "min_ttl": 60.0}]
 
     svc = _service(_PredicateClient(_handle))
@@ -223,12 +225,26 @@ def test_performance_ttl_dist_uses_canonical_four_buckets() -> None:
         "2026-10-23T18:00:00Z",
         sections={"ttl_dist"},
     )
-    ttl_sql = seen_sql[0]
+    summary_sql = seen_sql[0]
+    assert "FROM performance_minute_summary" in summary_sql
+    for col in ("ttl_lt_60s", "ttl_1m_1h", "ttl_1h_1d", "ttl_gt_1d"):
+        assert col in summary_sql
+    assert [(b.bucket, b.count) for b in res.ttl_dist] == [("< 60s", 5), ("1m - 1h", 7)]
+
+    res_filtered = hs_performance.performance_aggregates(
+        svc,
+        SimpleNamespace(filters={"country": ["US"]}, bucket_seconds=300, sort_by="p99"),
+        "2026-10-23T12:00:00Z",
+        "2026-10-23T18:00:00Z",
+        sections={"ttl_dist"},
+    )
+    ttl_sql = seen_sql[1]
     for label in ("'< 60s'", "'1m - 1h'", "'1h - 1d'", "'> 1d'"):
         assert label in ttl_sql
     assert "< 60" in ttl_sql and "< 3600" in ttl_sql and "< 86400" in ttl_sql
+    assert "isFinite(ttl)" in ttl_sql
     assert "<10s" not in ttl_sql and "<30m" not in ttl_sql
-    assert [(b.bucket, b.count) for b in res.ttl_dist] == [("< 60s", 5), ("1m - 1h", 7)]
+    assert [(b.bucket, b.count) for b in res_filtered.ttl_dist] == [("< 60s", 5), ("1m - 1h", 7)]
 
 
 def test_cmcd_half_open_window_and_direct_request_filters() -> None:
