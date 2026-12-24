@@ -542,6 +542,7 @@ export type CoalesceOptions = {
   targetRanges?: number;
   softMergeMaxGap?: number;
   softMergeMaxFileRatio?: number;
+  smallFootprintMaxFileRatio?: number;
 };
 
 function findSmallestGap(ranges: readonly { start: number; end: number }[]): { index: number; gap: number } {
@@ -570,6 +571,7 @@ function coalesceRanges(
   const targetRanges = options?.targetRanges ?? TARGET_RANGES_PER_FILE;
   const softMergeMaxGap = options?.softMergeMaxGap ?? Math.min(SOFT_MERGE_MAX_GAP, Math.floor(fileSize * 0.10));
   const softMergeMaxFileRatio = options?.softMergeMaxFileRatio ?? SOFT_MERGE_MAX_FILE_RATIO;
+  const smallFootprintMaxFileRatio = options?.smallFootprintMaxFileRatio ?? SMALL_FOOTPRINT_MERGE_FILE_RATIO;
   // Merging any gap <= max(RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES) strictly lowers or
   // preserves `bytes + ranges * RANGE_REQUEST_COST_BYTES` without pulling in large gaps.
   const baseGap = Math.max(RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES);
@@ -586,7 +588,7 @@ function coalesceRanges(
   const pass1Ranges = options ? null : ranges.map((r) => ({ ...r }));
   const pass1Bytes = totalBytes;
   const maxSoftBytes = Math.floor(fileSize * softMergeMaxFileRatio);
-  const maxSmallFootprintBytes = Math.floor(fileSize * SMALL_FOOTPRINT_MERGE_FILE_RATIO);
+  const maxSmallFootprintBytes = Math.floor(fileSize * smallFootprintMaxFileRatio);
   const maxFanoutFloorBytes = Math.floor(fileSize * WHOLE_FALLBACK_FANOUT_MIN_RATIO);
   // Pass 2 (soft target): while above targetRanges, merge the smallest
   // remaining gap as long as it stays <= softMergeMaxGap and planned bytes stay

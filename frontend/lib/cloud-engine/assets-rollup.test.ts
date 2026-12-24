@@ -8,6 +8,7 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { ASSETS_RESIDUAL } from "./assets-residual";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { ASSETS_SUMMARY_SPEC, assetsAggregatesFromRollup, assetsFromRollup, assetsRollupEligible } from "./assets-rollup";
+import { readSummaryProjection } from "./dashboard/summary-projection";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import { MissingCloudFileError } from "./dashboard/file-errors";
@@ -541,17 +542,40 @@ describe("assetsFromRollup", () => {
     expect(legacySource.log.files.some((key) => rawKeys.has(key))).toBe(true);
   });
 
-  it("scopes ASSETS_SUMMARY_SPEC columns, preserves cache_status fallback detection, and sets 512 KiB projection threshold", async () => {
+  it("scopes ASSETS_SUMMARY_SPEC columns, preserves cache_status fallback detection, and inherits the 1 MiB whole-file threshold", async () => {
     expect([...(ASSETS_SUMMARY_SPEC.only.get("requests") ?? [])]).toEqual(["assets", "overview"]);
     expect([...(ASSETS_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["assets"]);
     expect([...(ASSETS_SUMMARY_SPEC.only.get("ttfb_sum") ?? [])]).toEqual(["assets"]);
     expect([...(ASSETS_SUMMARY_SPEC.only.get("origin_wait_sum") ?? [])]).toEqual(["assets"]);
     expect([...(ASSETS_SUMMARY_SPEC.only.get("origin_requests") ?? [])]).toEqual(["assets"]);
     expect([...(ASSETS_SUMMARY_SPEC.fields?.get("all_fields") ?? [])].sort()).toEqual(["cache", "cache_status"]);
-    expect(ASSETS_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
+    expect(ASSETS_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
 
     const net = FIXTURES.origin;
     const win = net.files("window")[0];
+    const wholeCalls: string[] = [];
+    const rangeCalls: [number, number][] = [];
+    const read = await readSummaryProjection(
+      {
+        cacheScope: "assets-threshold-test",
+        fetchFile: async (key) => {
+          wholeCalls.push(key);
+          return { bytes: net.buffers[win.key].slice(0), cached: false };
+        },
+        fetchRange: async (_file, start, end) => {
+          rangeCalls.push([start, end]);
+          return net.buffers[win.key].slice(start, end);
+        },
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      },
+      { ...win, size: 768 * 1024 },
+      ASSETS_SUMMARY_SPEC,
+    );
+    expect(read.whole).toBe(true);
+    expect(wholeCalls).toEqual([win.key]);
+    expect(rangeCalls).toEqual([]);
+
     const withCacheStatus = await withSummaryLayout(await editSummaryRows(
       net.buffers[win.key],
       (rows) => [

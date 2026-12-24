@@ -77,8 +77,146 @@ const effectiveWholeBelowBytes = (spec: SummarySpec): number =>
  */
 export const summaryProjectionLimits = { wholeBelowBytes: 1024 * 1024, wholeAboveShare: 0.6 };
 
-const SUMMARY_TARGET_RANGES = 4;
+const SUMMARY_TARGET_RANGES = 1;
 const SUMMARY_SOFT_MERGE_MAX_GAP = 128 * 1024;
+const MAX_SUMMARY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_SUMMARY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
+const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
+
+type CachedRange = {
+  id: string;
+  fileId: string;
+  start: number;
+  end: number;
+  bytes: ArrayBuffer;
+};
+
+const summaryRangeLru = new Map<string, CachedRange>();
+let summaryRangeLruBytes = 0;
+const summaryRangesByFile = new Map<string, Set<CachedRange>>();
+let cachedRangeStoreEpoch = currentStoreMetaEpoch();
+
+function clearSummaryRangeEntries(): void {
+  summaryRangeLru.clear();
+  summaryRangesByFile.clear();
+  summaryRangeLruBytes = 0;
+}
+
+function syncRangeCacheEpoch(): void {
+  const current = currentStoreMetaEpoch();
+  if (current !== cachedRangeStoreEpoch) {
+    clearSummaryRangeEntries();
+    cachedRangeStoreEpoch = current;
+  }
+}
+
+/** Clears the in-memory summary byte-range LRU cache. */
+export function resetSummaryProjectionRangeCache(): void {
+  clearSummaryRangeEntries();
+  cachedRangeStoreEpoch = currentStoreMetaEpoch();
+}
+
+function touchCachedRange(entry: CachedRange): void {
+  summaryRangeLru.delete(entry.id);
+  summaryRangeLru.set(entry.id, entry);
+}
+
+function deleteCachedRange(entry: CachedRange): void {
+  if (!summaryRangeLru.delete(entry.id)) return;
+  summaryRangeLruBytes -= entry.bytes.byteLength;
+  const set = summaryRangesByFile.get(entry.fileId);
+  if (set) {
+    set.delete(entry);
+    if (set.size === 0) summaryRangesByFile.delete(entry.fileId);
+  }
+}
+
+function evictFileRanges(fileId: string): void {
+  const set = summaryRangesByFile.get(fileId);
+  if (!set) return;
+  for (const entry of [...set]) deleteCachedRange(entry);
+}
+
+function rememberRange(
+  fileId: string,
+  start: number,
+  end: number,
+  bytes: ArrayBuffer,
+  entryStoreEpoch: number,
+  signal?: AbortSignal,
+): void {
+  if (signal?.aborted || entryStoreEpoch !== currentStoreMetaEpoch()) return;
+  syncRangeCacheEpoch();
+  const length = bytes.byteLength;
+  if (length <= 0 || length !== end - start || length > MAX_SUMMARY_RANGE_ENTRY_BYTES) return;
+  const id = `${fileId}\0${start}\0${end}`;
+  const existing = summaryRangeLru.get(id);
+  if (existing) {
+    touchCachedRange(existing);
+    return;
+  }
+  const set = summaryRangesByFile.get(fileId);
+  if (set) {
+    for (const candidate of [...set]) {
+      if (candidate.start >= start && candidate.end <= end) {
+        deleteCachedRange(candidate);
+      } else if (candidate.start <= start && candidate.end >= end) {
+        touchCachedRange(candidate);
+        return;
+      }
+    }
+  }
+  while (summaryRangeLru.size > 0 && summaryRangeLruBytes + length > MAX_SUMMARY_RANGE_CACHE_BYTES) {
+    const oldest = summaryRangeLru.values().next().value;
+    if (!oldest) break;
+    deleteCachedRange(oldest);
+  }
+  if (summaryRangeLruBytes + length > MAX_SUMMARY_RANGE_CACHE_BYTES) return;
+  const entry: CachedRange = { id, fileId, start, end, bytes: bytes.slice(0) };
+  summaryRangeLru.set(id, entry);
+  summaryRangeLruBytes += length;
+  let fileSet = summaryRangesByFile.get(fileId);
+  if (!fileSet) {
+    fileSet = new Set();
+    summaryRangesByFile.set(fileId, fileSet);
+  }
+  fileSet.add(entry);
+}
+
+function planCachedRange(fileId: string, start: number, end: number): {
+  parts: { start: number; end: number; entry?: CachedRange }[];
+  savedBytes: number;
+} {
+  const entries = summaryRangesByFile.get(fileId);
+  if (!entries || entries.size === 0) return { parts: [{ start, end }], savedBytes: 0 };
+  const overlapping = [...entries].filter((entry) => entry.start < end && entry.end > start);
+  if (overlapping.length === 0) return { parts: [{ start, end }], savedBytes: 0 };
+  const parts: { start: number; end: number; entry?: CachedRange }[] = [];
+  let cursor = start;
+  let savedBytes = 0;
+  while (cursor < end) {
+    let best: CachedRange | undefined;
+    for (const entry of overlapping) {
+      if (entry.start <= cursor && entry.end > cursor && (!best || entry.end > best.end)) {
+        best = entry;
+      }
+    }
+    if (best) {
+      const partEnd = Math.min(best.end, end);
+      parts.push({ start: cursor, end: partEnd, entry: best });
+      savedBytes += partEnd - cursor;
+      cursor = partEnd;
+      continue;
+    }
+    let nextStart = end;
+    for (const entry of overlapping) {
+      if (entry.start > cursor && entry.start < nextStart) nextStart = entry.start;
+    }
+    parts.push({ start: cursor, end: nextStart });
+    cursor = nextStart;
+  }
+  return { parts, savedBytes };
+}
 
 const LAYOUT_KEY = "flp_summary_layout";
 
@@ -183,10 +321,12 @@ function planSummary(footer: ParquetFooter, spec: SummarySpec): Read {
     planParquetProjection(footer, new Set(columnsOf(indexes[0])), (index) => indexes.includes(index)));
   const projected = plans.reduce((sum, plan) => sum + plan.projectedBytes, 0);
   const maxShare = summaryProjectionLimits.wholeAboveShare;
+  const softMergeMaxFileRatio = Number.isFinite(maxShare) ? Math.min(maxShare, 0.6) : SOFT_MERGE_MAX_FILE_RATIO;
   const coalesceOptions: CoalesceOptions = {
     targetRanges: SUMMARY_TARGET_RANGES,
     softMergeMaxGap: SUMMARY_SOFT_MERGE_MAX_GAP,
-    softMergeMaxFileRatio: Number.isFinite(maxShare) ? Math.min(maxShare, 0.6) : SOFT_MERGE_MAX_FILE_RATIO,
+    softMergeMaxFileRatio,
+    smallFootprintMaxFileRatio: softMergeMaxFileRatio,
   };
   const unified = planCoalescedProjectedRanges(plans, coalesceOptions);
   const coalescedBytes = unified.reduce((sum, r) => sum + (r.end - r.start), 0) + footer.footerLength + 12;
@@ -272,13 +412,74 @@ export async function readSummaryProjection(
     return { parts: splitParts(rawStored, stored.meta, file.key), whole: false, cached: true, downloadedBytes: 0 };
   }
   let downloadedBytes = 0;
-  const read = (start: number, end: number) => fetchLanes.run("summary", async () => {
+  const read = async (start: number, end: number): Promise<ArrayBuffer> => {
     assertProjectionActive();
-    const bytes = await fetchRange(file, start, end, signal, "high");
+    const fetchUncached = (rangeStart: number, rangeEnd: number, cacheResult: boolean) =>
+      fetchLanes.run("summary", async () => {
+        assertProjectionActive();
+        let bytes: ArrayBuffer;
+        try {
+          bytes = await fetchRange(file, rangeStart, rangeEnd, signal, "high");
+        } catch (error) {
+          if (file.etag && !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
+            evictFileRanges(footerId);
+          }
+          throw error;
+        }
+        assertProjectionActive();
+        downloadedBytes += bytes.byteLength;
+        if (cacheResult) {
+          rememberRange(footerId, rangeStart, rangeEnd, bytes, entryStoreEpoch, signal);
+        }
+        return bytes;
+      });
+    // Untracked revisions without a strong ETag bypass the shared byte-range cache.
+    if (!file.etag) return fetchUncached(start, end, false);
+    syncRangeCacheEpoch();
+    const length = end - start;
+    const { parts, savedBytes } = planCachedRange(footerId, start, end);
+    if (parts.length === 1 && parts[0].entry) {
+      touchCachedRange(parts[0].entry);
+      return parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start);
+    }
+    if (parts.length === 1 && !parts[0].entry) {
+      return fetchUncached(start, end, true);
+    }
+    const missCount = parts.reduce((count, part) => count + (part.entry ? 0 : 1), 0);
+    if (missCount > 1 && savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
+      return fetchUncached(start, end, true);
+    }
+    const stitchCacheable = length <= MAX_SUMMARY_RANGE_ENTRY_BYTES && parts.every(
+      (part) => !part.entry || (part.entry.start >= start && part.entry.end <= end),
+    );
+    const snapshots = parts.map((part) => {
+      if (!part.entry) return null;
+      touchCachedRange(part.entry);
+      return part.entry.bytes.slice(part.start - part.entry.start, part.end - part.entry.start);
+    });
+    const resolved = await Promise.all(parts.map(async (part, index) => {
+      const snap = snapshots[index];
+      if (snap) return snap;
+      const buf = await fetchUncached(part.start, part.end, !stitchCacheable);
+      const expected = part.end - part.start;
+      if (buf.byteLength !== expected) {
+        if (!signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
+          evictFileRanges(footerId);
+        }
+        throw new Error(`Range read of ${file.key} [${part.start}, ${part.end}) returned ${buf.byteLength} bytes, not ${expected}`);
+      }
+      return buf;
+    }));
     assertProjectionActive();
-    downloadedBytes += bytes.byteLength;
-    return bytes;
-  });
+    const out = new Uint8Array(length);
+    for (let i = 0; i < parts.length; i++) {
+      out.set(new Uint8Array(resolved[i]), parts[i].start - start);
+    }
+    if (stitchCacheable) {
+      rememberRange(footerId, start, end, out.buffer, entryStoreEpoch, signal);
+    }
+    return out.buffer;
+  };
   const tailStart = cachedFooter ? Number(cachedFooter.meta) : NaN;
   const tail = cachedFooter && Number.isSafeInteger(tailStart) && tailStart >= 0
     ? { start: tailStart, bytes: await cachedFooter.bytes() } : null;
