@@ -804,7 +804,7 @@ def test_w2_4a_orchestrate_cdn_and_infra_reconcile_redact_status_cb(tmp_path) ->
     assert "[redacted]" in cdn_joined and "<path>" in cdn_joined
 
     infra_cb: list[str] = []
-    fake_desired = SimpleNamespace(compute_scorer=SimpleNamespace(domains=["demo.global.ssl.fastly.net"]))
+    fake_desired = SimpleNamespace(compute_scorer=SimpleNamespace(domains=["demo.freetls.fastly.net"]))
     with (
         patch.object(orch_mod, "build_desired_state", return_value=fake_desired),
         patch.object(orch_mod, "discover_current_state", return_value={"compute_scorer": None, "kv_stores": {}}),

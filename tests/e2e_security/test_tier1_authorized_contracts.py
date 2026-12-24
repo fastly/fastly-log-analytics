@@ -619,7 +619,7 @@ def test_f4_valid_public_domain_check_with_global_ip_succeeds() -> None:
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("151.101.1.57", 443))]
 
     fastly_unclaimed_err = urllib.error.HTTPError(
-        url="https://my-new-cdn.global.ssl.fastly.net",
+        url="https://my-new-cdn.freetls.fastly.net",
         code=500,
         msg="Domain Not Found",
         hdrs=None,  # type: ignore[arg-type]

@@ -202,7 +202,7 @@ def test_downloads_enforce_admin_auth_traversal_root_allowlist_and_safe_cdn(tmp_
             assert r_ssrf.json()["detail"]["error"] == "invalid_cdn_url"
 
         handler = admin_helpers.SafeRedirectHandler()
-        dummy_req = urllib.request.Request("https://mycdn.global.ssl.fastly.net/raw/missing.log")
+        dummy_req = urllib.request.Request("https://mycdn.freetls.fastly.net/raw/missing.log")
         with pytest.raises(urllib.error.URLError, match="redirects are not allowed"):
             handler.redirect_request(dummy_req, MagicMock(), 302, "Found", {}, "http://127.0.0.1:8000/admin")
 
@@ -502,16 +502,16 @@ def test_real_tcp_wire_302_redirect_blocked_and_download_all_scoped(tmp_path: Pa
         assert hits == {"redir": 1, "target": 0, "leaked_secret": False}
 
         for bad_cdn in (
-            "https://user:pass@legit.global.ssl.fastly.net",
-            "https://legit.global.ssl.fastly.net:9443/x",
-            "https://legit.global.ssl.fastly.net?tok=1",
-            "https://legit.global.ssl.fastly.net#frag",
-            "https://legit.global.ssl.fastly.net/../admin",
+            "https://user:pass@legit.freetls.fastly.net",
+            "https://legit.freetls.fastly.net:9443/x",
+            "https://legit.freetls.fastly.net?tok=1",
+            "https://legit.freetls.fastly.net#frag",
+            "https://legit.freetls.fastly.net/../admin",
         ):
             assert admin_helpers._validated_admin_cdn_url(bad_cdn) is None, bad_cdn
         assert (
-            admin_helpers._validated_admin_cdn_url("https://legit.global.ssl.fastly.net")
-            == "https://legit.global.ssl.fastly.net"
+            admin_helpers._validated_admin_cdn_url("https://legit.freetls.fastly.net")
+            == "https://legit.freetls.fastly.net"
         )
 
         cache_dir = tmp_path / "dl_cache"
@@ -527,7 +527,7 @@ def test_real_tcp_wire_302_redirect_blocked_and_download_all_scoped(tmp_path: Pa
             "service_id": "svc-wire",
             "bucket": "wire-bkt",
             "prefix": "",
-            "cdn_url": "https://mycdn.global.ssl.fastly.net",
+            "cdn_url": "https://mycdn.freetls.fastly.net",
             "cdn_secret": "SUPER_SECRET_FASTLY_KEY",
         }
 
