@@ -89,6 +89,7 @@ from .sql_queries import (
     _pk_range_or_expr,
     build_pk_time_sample_clause,
     compression_snapshot_sql,
+    crawler_disparity_site_total_sql,
     rewrite_materialized_cf,
 )
 
@@ -1027,6 +1028,12 @@ def _evaluate(
                         "AND ((referer = '' AND bitAnd(capture_v1, 32768) != 0) OR referer = '-')"
                     ),
                 )
+            is_row_sample_exact = (
+                est_window_rows is not None
+                and row_sample_stride == 1
+                and window_hours <= 24.0
+                and definition.id in row_sampled_ids
+            )
             sql = _base_sql(
                 detection,
                 definition.id,
@@ -1038,12 +1045,7 @@ def _evaluate(
                 weight_counts=(not unsampled_real_ch),
                 constant_sample_weight=unsampled_real_ch,
                 row_sample_stride=row_sample_stride if definition.id in row_sampled_ids else 1,
-                row_sample_exact=(
-                    est_window_rows is not None
-                    and row_sample_stride == 1
-                    and window_hours <= 24.0
-                    and definition.id in row_sampled_ids
-                ),
+                row_sample_exact=is_row_sample_exact,
             )
         if filter_clause:
             sql = sql.replace(
@@ -1057,6 +1059,54 @@ def _evaluate(
                 return [(definition.id, _shape(definition, [tuple(row.values()) for row in raw_rows]))]
             except Exception as exc:
                 return [_error_card(definition, _failure_message(exc))]
+
+        if definition.id == "crawler_disparity" and not (shape and span):
+            site_total_sql = crawler_disparity_site_total_sql(
+                window_hours=window_hours,
+                window_start=window_start,
+                window_end=now,
+                row_sample_stride=row_sample_stride,
+                row_sample_exact=is_row_sample_exact,
+            )
+            if filter_clause:
+                site_total_sql = site_total_sql.replace(
+                    "AND event_timestamp < {window_end:DateTime64(3)}",
+                    f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
+                )
+            site_total_sql = rewrite_materialized_cf(site_total_sql, query_params, use_cf=use_cf)
+
+            def _run_crawler() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
+                    if raw_rows:
+                        total_rows = trace.run(
+                            "crawler_disparity_site_totals",
+                            lambda: _exec(site_total_sql, query_params),
+                            source="fact",
+                        )
+                        site_resp_total = max(int((total_rows[0].get("site_resp_total") if total_rows else 0) or 0), 1)
+                        raw_rows = [
+                            {
+                                **row,
+                                "bandwidth_share_pct": round(
+                                    float(row.get("w_bytes") or 0) * 100.0 / site_resp_total, 2
+                                ),
+                            }
+                            for row in raw_rows
+                        ]
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn=_run_crawler,
+            )
 
         return _QueryUnit(
             key=definition.id,

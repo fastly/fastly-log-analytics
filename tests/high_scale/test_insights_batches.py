@@ -2250,8 +2250,23 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         )
 
     class _RealBatchFakeClient(_BatchFakeClient):
-        def __init__(self) -> None:
-            super().__init__(rows={"batch_origin_perf": [{"ok": 1}]})
+        def __init__(self, *, with_crawler_row: bool = True) -> None:
+            rows: dict[str, list[dict[str, Any]]] = {"batch_origin_perf": [{"ok": 1}]}
+            if with_crawler_row:
+                rows["crawler_disparity"] = [
+                    {
+                        "label": "gptbot",
+                        "w_crawls": 100,
+                        "w_referrals": 0,
+                        "w_bytes": 1000,
+                        "crawls_per_referral": 100.0,
+                        "baseline_crawls_per_referral": 0.0,
+                        "bytes_per_referral": 1000.0,
+                        "baseline_bytes_per_referral": 0.0,
+                        "bandwidth_share_pct": 0.0,
+                    }
+                ]
+            super().__init__(rows=rows)
             self._http = SimpleNamespace(_transport=object())
 
     def _run_window(
@@ -2285,10 +2300,12 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "sumIf(_sample_weight, is_w) AS w_cnt" in shield_exact
 
         crawler_exact = exact_q["crawler_disparity"][0]
-        crawler_exact_site = crawler_exact.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+        crawler_exact_site = (
+            exact_q["crawler_disparity_site_totals"][0].split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+        )
         assert "toDateTime(" not in crawler_exact_site
         assert "sumIf(_sample_weight, is_w) AS w_cnt" in crawler_exact
-        assert "sumIf(coalesce(resp_bytes, 0), is_w) AS w_b" in crawler_exact
+        assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) AS w_b" in crawler_exact
 
         low_exact = exact_q["low_and_slow"][0]
         assert "toDateTime(" not in low_exact
@@ -2311,7 +2328,13 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "toDateTime(" not in exact_24h_q["shield_path_degradation"][0]
         assert "sumIf(_sample_weight, is_w) AS w_cnt" in exact_24h_q["shield_path_degradation"][0]
         assert "sumIf(_sample_weight, is_w) AS w_cnt" in exact_24h_q["crawler_disparity"][0]
-        assert "sumIf(coalesce(resp_bytes, 0), is_w) AS w_b" in exact_24h_q["crawler_disparity"][0]
+        assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) AS w_b" in exact_24h_q["crawler_disparity"][0]
+
+        # Empty crawler result skips the site_totals full scan.
+        empty_crawler_client = _RealBatchFakeClient(with_crawler_row=False)
+        _seed(empty_crawler_client, "svc-rem-row-empty-crawler", total_rows=1_000_000, earliest=start_24h, latest=end)
+        empty_crawler_q = _run_window(empty_crawler_client, "svc-rem-row-empty-crawler", window_hours=24.0)
+        assert "crawler_disparity_site_totals" not in empty_crawler_q
 
         # (c) 21M est rows in 1h escalates to stride=20 across all 5 targets
         dense_client = _RealBatchFakeClient()
@@ -2328,13 +2351,13 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in shield_sql
 
         crawler_sql = dense_q["crawler_disparity"][0]
-        crawler_site = crawler_sql.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+        crawler_site = dense_q["crawler_disparity_site_totals"][0]
         crawler_site_wins = _RANGE_RE_INS.findall(crawler_site)
         assert crawler_site_wins
         assert sum(int(b) - int(a) for a, b in crawler_site_wins) == 180
         assert ") * 20, 1)" in crawler_site
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in crawler_sql
-        assert "sumIf(coalesce(resp_bytes, 0), is_w) * 20 AS w_b" in crawler_sql
+        assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) * 20 AS w_b" in crawler_sql
 
         low_sql = dense_q["low_and_slow"][0]
         assert "toDateTime(" not in low_sql

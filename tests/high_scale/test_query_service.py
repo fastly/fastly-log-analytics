@@ -3992,17 +3992,25 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
     prewhere = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
     assert prewhere, sql
     assert prewhere.group(1) == _PROBE_PREWHERE
-    assert sql.count("{probe_regex:String}") == 1
+    if insight_id == "new_probe_urls":
+        assert sql.count("{probe_regex:String}") == 1
+    else:
+        assert sql.count("{probe_regex:String}") == 0
+        assert "match(" not in sql
+        assert "url != ''" not in sql
 
 
 def test_crawler_disparity_guard_reads_only_window_rows() -> None:
     client = _InsightsClient()
     _run_insights(client)
-    sql, _ = client.queries()["crawler_disparity"]
+    queries = client.queries()
+    sql, _ = queries["crawler_disparity"]
     assert sql.count("FROM base") == 1
-    assert sql.count("FROM request_facts") == 2
+    assert sql.count("FROM request_facts") == 1
     assert "GROUP BY GROUPING SETS" in sql
-    assert "site_totals AS (" in sql
+    assert "site_totals AS (" not in sql
+    assert "crawler_disparity_site_totals" not in queries
+    assert "0.0 AS bandwidth_share_pct" in sql
     assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50)" in sql
     assert "event_timestamp >= {window_start:DateTime64(3)}" in sql
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in sql

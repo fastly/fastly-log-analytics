@@ -98,14 +98,21 @@ def test_probe_prewhere_excludes_pcre_and_keeps_match_in_row_filter() -> None:
     for insight_id in ("new_probe_urls", "low_and_slow"):
         det = DETECTIONS[insight_id]
         assert det.prewhere == _PROBE_PREWHERE
-        assert "match(url, {probe_regex:String})" in det.row_filter
         sql = _base_sql(det, insight_id)
         pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
         assert pre is not None
         assert pre.group(1) == _PROBE_PREWHERE
         assert "match(" not in pre.group(1)
-        assert sql.count("match(url, {probe_regex:String})") == 1
-        assert sql.index("WHERE ") < sql.index("match(url, {probe_regex:String})")
+        if insight_id == "new_probe_urls":
+            assert "match(url, {probe_regex:String})" in det.row_filter
+            assert sql.count("match(url, {probe_regex:String})") == 1
+            assert sql.index("WHERE ") < sql.index("match(url, {probe_regex:String})")
+        else:
+            assert det.row_filter == "ip != ''"
+            assert "match(" not in sql
+            assert "{probe_regex:String}" not in sql
+            assert "url != ''" not in sql
+    assert all(p and p.isascii() and "'" not in p and "\\" not in p for p in NEW_PROBES)
 
     rollup_sql = rollup_base_sql(DETECTIONS["new_probe_urls"], "new_probe_urls", "url_status")
     raw_part, rollup_part = rollup_sql.split("UNION ALL", 1)

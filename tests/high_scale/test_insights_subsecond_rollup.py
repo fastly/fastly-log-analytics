@@ -396,12 +396,16 @@ def test_new_probe_urls_prunes_recurring_urls_and_url_cache_samples_rollup_hours
 
 
 def test_crawler_disparity_sql_structure_and_regex():
-    from backend.high_scale.insights.sql_queries import DETECTIONS
+    from backend.high_scale.insights.sql_queries import DETECTIONS, crawler_disparity_site_total_sql
 
     sql = DETECTIONS["crawler_disparity"].sql
-    assert "site_totals AS (" in sql
-    assert "CROSS JOIN site_totals" in sql
+    assert "site_totals AS (" not in sql
+    assert "CROSS JOIN site_totals" not in sql
+    assert "0.0 AS bandwidth_share_pct" in sql
     assert r"\s)" not in sql
+    site_sql = crawler_disparity_site_total_sql()
+    assert "/* insight:crawler_disparity_site_totals */" in site_sql
+    assert "AS site_resp_total" in site_sql
 
 
 @pytest.mark.parametrize(

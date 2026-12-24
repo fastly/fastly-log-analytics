@@ -11,6 +11,7 @@ from backend.high_scale.insights.sql_queries import (
     DETECTIONS,
     _base_sql,
     baseline_sample_stride,
+    crawler_disparity_site_total_sql,
     window_sample_stride,
 )
 from backend.high_scale.sampling import clickhouse_sample_weight_sql
@@ -44,12 +45,8 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
     now = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
     w_start_720 = now - timedelta(hours=720)
     b_start_720 = w_start_720 - timedelta(hours=720)
-    sql_720 = _base_sql(
-        DETECTIONS["crawler_disparity"],
-        "crawler_disparity",
-        baseline_hours=720.0,
+    sql_720 = crawler_disparity_site_total_sql(
         window_hours=720.0,
-        baseline_start=b_start_720,
         window_start=w_start_720,
         window_end=now,
     )
@@ -60,13 +57,8 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
     assert "__W_SCALE__" not in sql_720
 
     w_start_12 = now - timedelta(hours=12)
-    b_start_12 = w_start_12 - timedelta(hours=168)
-    sql_12 = _base_sql(
-        DETECTIONS["crawler_disparity"],
-        "crawler_disparity",
-        baseline_hours=168.0,
+    sql_12 = crawler_disparity_site_total_sql(
         window_hours=12.0,
-        baseline_start=b_start_12,
         window_start=w_start_12,
         window_end=now,
     )
@@ -75,6 +67,7 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
     assert "* " not in site_total_12
 
     calls: list[tuple[str, dict[str, Any]]] = []
+    return_bot = {"enabled": False}
 
     class _FakeCH:
         _enable_cf_rewrite_in_tests = True
@@ -95,28 +88,46 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
                 ]
             if "/* insight:fields */" in sql:
                 return [{"fields": ["ua", "referer", "ip", "resp_bytes", "country"]}]
+            if return_bot["enabled"] and "/* insight:crawler_disparity */" in sql:
+                return [
+                    {
+                        "label": "gptbot",
+                        "w_crawls": 500,
+                        "w_referrals": 0,
+                        "w_bytes": 250,
+                        "crawls_per_referral": 500.0,
+                        "baseline_crawls_per_referral": 0.0,
+                        "bytes_per_referral": 250.0,
+                        "baseline_bytes_per_referral": 0.0,
+                        "bandwidth_share_pct": 0.0,
+                    }
+                ]
+            if return_bot["enabled"] and "/* insight:crawler_disparity_site_totals */" in sql:
+                return [{"site_resp_total": 1000}]
             return []
 
     class _Svc:
         service_id = "svc-ch-crawler"
         client = _FakeCH()
 
-    evaluator.insights_endpoint(
-        _Svc(),  # type: ignore[arg-type]
-        InsightsRequest(
-            window_size_hrs=168,
-            baseline_hours=720,
-            filters={"country": {"mode": "include", "values": ["US"]}},
-        ),
-        None,
-        None,
-        force_refresh=True,
+    req = InsightsRequest(
+        window_size_hrs=168,
+        baseline_hours=720,
+        filters={"country": {"mode": "include", "values": ["US"]}},
     )
-    crawler_q = next(q for q, _ in calls if "/* insight:crawler_disparity */" in q)
-    eval_site_total = crawler_q.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+    evaluator.insights_endpoint(_Svc(), req, None, None, force_refresh=True)  # type: ignore[arg-type]
+    assert not any("/* insight:crawler_disparity_site_totals */" in q for q, _ in calls)
+
+    calls.clear()
+    return_bot["enabled"] = True
+    resp = evaluator.insights_endpoint(_Svc(), req, None, None, force_refresh=True)  # type: ignore[arg-type]
+    site_total_q = next(q for q, _ in calls if "/* insight:crawler_disparity_site_totals */" in q)
+    eval_site_total = site_total_q.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
     assert "_cf_resp_bytes" in eval_site_total
     assert "country IN (" in eval_site_total
     assert "* 12" in eval_site_total
+    crawler_card = next(c for c in resp.insights if c.id == "crawler_disparity")
+    assert crawler_card.items[0].meta["bandwidth_share_pct"] == 25.0
 
 
 def test_stale_browser_version_samples_window_and_guard_on_24h_plus() -> None:
