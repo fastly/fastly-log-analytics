@@ -30,6 +30,10 @@ pub struct Inventory {
     pub pending_windows: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_head: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub prior_visited: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_current: Option<Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_head: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -55,27 +59,64 @@ impl Inventory {
             visited_blocks: BTreeSet::new(),
             pending_windows: BTreeSet::new(),
             walk_head,
+            prior_visited: BTreeSet::new(),
+            prior_current: None,
             synced_head: None,
             synced_blocks: BTreeSet::new(),
         }
     }
 
-    /// Starts an incremental walk from `head` down to any already-synced block.
+    /// Starts an incremental walk from `head` down to any already-synced block, preserving an
+    /// unfinished walk's immutable content-addressed blocks so they are not re-read.
     pub fn refresh(&mut self, generation: u64, head: Option<Reference>, closed: bool) {
-        self.pending_windows.clear();
-        self.visited_blocks.clear();
-        self.generation = generation;
-        self.closed = closed;
         let head_key = head.as_ref().map(|r| r.key.clone());
-        if (!self.synced_blocks.is_empty() && head_key == self.synced_head)
-            || (head.is_none() && self.synced_head.is_none() && self.synced_blocks.is_empty())
-        {
+        let already_synced = (!self.synced_blocks.is_empty() && head_key == self.synced_head)
+            || (head.is_none() && self.synced_head.is_none() && self.synced_blocks.is_empty());
+        if already_synced {
+            self.pending_windows.clear();
+            self.visited_blocks.clear();
+            self.prior_visited.clear();
+            self.prior_current = None;
+            self.generation = generation;
+            self.closed = closed;
             self.walk_head = None;
             self.current = None;
-        } else {
-            self.walk_head = head_key;
-            self.current = head;
+            return;
         }
+        if self.current.is_some() && head.is_some() && head_key == self.walk_head {
+            self.generation = self.generation.max(generation);
+            self.closed = closed;
+            return;
+        }
+        let head_in_synced = head_key
+            .as_deref()
+            .is_some_and(|key| self.synced_blocks.contains(key));
+        let can_preserve = self.current.is_some()
+            && head.is_some()
+            && !head_in_synced
+            && generation >= self.generation;
+        if can_preserve {
+            // Keep the larger already-read segment as a continuation when a newer head arrives
+            // before the prior walk finishes; block keys are SHA-256 content-addressed and
+            // immutable, so reaching any key in `prior_visited` safely skips to `prior_current`.
+            if !self.visited_blocks.is_empty()
+                && self.visited_blocks.len() >= self.prior_visited.len()
+            {
+                self.prior_visited = std::mem::take(&mut self.visited_blocks);
+                self.prior_current = self.current.take();
+            } else {
+                self.visited_blocks.clear();
+            }
+        } else {
+            self.pending_windows.clear();
+            self.visited_blocks.clear();
+            self.prior_visited.clear();
+            self.prior_current = None;
+        }
+        self.generation = generation;
+        self.closed = closed;
+        self.walk_head = head_key;
+        self.current = head;
     }
 }
 
@@ -120,6 +161,14 @@ pub fn collect_counting<R: Runtime>(
             inventory.current = None;
             break;
         }
+        if inventory.prior_visited.contains(&reference.key) {
+            inventory
+                .visited_blocks
+                .append(&mut inventory.prior_visited);
+            inventory.current = inventory.prior_current.take();
+            size_bound = None;
+            continue;
+        }
         if store.runtime.admin_remaining_calls() <= reserve + 1 || !admitted(store) {
             return Ok((false, read_count));
         }
@@ -145,7 +194,11 @@ pub fn collect_counting<R: Runtime>(
         if inventory.visited_blocks.insert(reference.key.clone()) {
             upper_bytes = upper_bytes.saturating_add(json_str_len(&reference.key) + 1);
         }
-        if inventory.visited_blocks.len() + inventory.synced_blocks.len() > MAX_SOURCES {
+        if inventory.visited_blocks.len()
+            + inventory.prior_visited.len()
+            + inventory.synced_blocks.len()
+            > MAX_SOURCES
+        {
             return Err("catalog_identity_admission".into());
         }
         if block.previous.as_ref().is_some_and(|parent| {
@@ -181,6 +234,8 @@ pub fn collect_counting<R: Runtime>(
         read_count += 1;
         inventory.current = block.previous;
     }
+    inventory.prior_visited.clear();
+    inventory.prior_current = None;
     inventory.windows.append(&mut inventory.pending_windows);
     inventory
         .synced_blocks
@@ -955,6 +1010,262 @@ mod tests {
             }),
             true,
         );
+        assert_eq!(
+            collect_counting(&store, &mut inv, 0).err().as_deref(),
+            Some("catalog_parent_invalid")
+        );
+    }
+
+    #[test]
+    fn refresh_preserves_in_progress_walk_across_close_advance_and_resets() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let mk_sum = |i: i64| Output {
+            key: format!(
+                "processed/summary/request/{}summary={}-{}-s{i}-n1.parquet",
+                crate::ingest::hour_dir(hour),
+                hour + i * 60,
+                hour + (i + 1) * 60
+            ),
+            rows: 1,
+            bytes: 100,
+            ..Default::default()
+        };
+        let mk_block = |gen: u64, prev: Option<Reference>, sum_ids: &[i64]| Block {
+            version: VERSION,
+            service_id: svc.service_id.clone(),
+            generation: gen,
+            hour,
+            previous: prev,
+            files: Vec::new(),
+            summaries: sum_ids.iter().copied().map(mk_sum).collect(),
+            replaces: Vec::new(),
+            committed_at: BTreeMap::new(),
+        };
+        let make_chain = |count: usize| {
+            let mut objects = BTreeMap::new();
+            let mut refs = Vec::new();
+            let mut prev = None;
+            for i in 0..count {
+                let key = format!("processed/_catalog/blk-{i}.json");
+                let gen = (i + 1) as u64;
+                objects.insert(
+                    key.clone(),
+                    serde_json::to_vec(&mk_block(gen, prev, &[i as i64])).unwrap(),
+                );
+                let r = Reference {
+                    key,
+                    generation: gen,
+                };
+                refs.push(r.clone());
+                prev = Some(r);
+            }
+            (objects, refs)
+        };
+        let make_store = |rt: &MockRt| Store {
+            runtime: rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // 1. Open hour closes at unchanged head mid-walk: keeps visited blocks and cursor.
+        let (objects, refs) = make_chain(8);
+        let rt = MockRt {
+            objects: RefCell::new(objects),
+            remaining: Cell::new(2),
+            gets: Cell::new(0),
+        };
+        let store = make_store(&rt);
+        let mut inv = Inventory::new(hour, None, 4, Some(refs[3].clone()), false);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 1)));
+        assert_eq!(inv.visited_blocks, BTreeSet::from([refs[3].key.clone()]));
+        assert_eq!(inv.current, Some(refs[2].clone()));
+        inv.refresh(4, Some(refs[3].clone()), true);
+        assert!(inv.closed);
+        assert_eq!(inv.visited_blocks, BTreeSet::from([refs[3].key.clone()]));
+        assert_eq!(inv.current, Some(refs[2].clone()));
+        rt.remaining.set(10);
+        rt.gets.set(0);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 3)));
+        assert_eq!(rt.gets.get(), 3);
+        assert_eq!(inv.windows.len(), 4);
+        assert_eq!(inv.synced_blocks.len(), 4);
+        assert_eq!(inv.synced_head.as_deref(), Some(refs[3].key.as_str()));
+        assert!(inv.prior_visited.is_empty());
+        assert!(inv.prior_current.is_none());
+
+        // 2. Head advances mid-walk with duplicate summary: skips prior_visited across roundtrip.
+        let b4_dup_key = "processed/_catalog/blk-4-dup.json".to_owned();
+        rt.objects.borrow_mut().insert(
+            b4_dup_key.clone(),
+            serde_json::to_vec(&mk_block(5, Some(refs[3].clone()), &[3, 4])).unwrap(),
+        );
+        let b4_dup = Reference {
+            key: b4_dup_key,
+            generation: 5,
+        };
+        let mut inv = Inventory::new(hour, None, 4, Some(refs[3].clone()), false);
+        rt.remaining.set(3);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 2)));
+        inv.refresh(5, Some(b4_dup.clone()), true);
+        let mut inv: Inventory =
+            serde_json::from_slice(&serde_json::to_vec(&inv).unwrap()).unwrap();
+        assert_eq!(
+            inv.prior_visited,
+            BTreeSet::from([refs[3].key.clone(), refs[2].key.clone()])
+        );
+        assert_eq!(inv.prior_current, Some(refs[1].clone()));
+        assert!(inv.visited_blocks.is_empty());
+        rt.remaining.set(10);
+        rt.gets.set(0);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 3)));
+        assert_eq!(rt.gets.get(), 3);
+        assert_eq!(inv.windows.len(), 5);
+        assert_eq!(inv.synced_blocks.len(), 5);
+        assert_eq!(inv.synced_head.as_deref(), Some(b4_dup.key.as_str()));
+        assert!(inv.prior_visited.is_empty());
+        assert!(inv.prior_current.is_none());
+
+        // 3. Repeated refresh before hitting prior_visited retains the larger read segment.
+        let mut inv = Inventory::new(hour, None, 5, Some(refs[4].clone()), false);
+        rt.remaining.set(4);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 3)));
+        inv.refresh(7, Some(refs[6].clone()), false);
+        rt.remaining.set(2);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 1)));
+        inv.refresh(8, Some(refs[7].clone()), true);
+        assert_eq!(
+            inv.prior_visited,
+            BTreeSet::from([
+                refs[4].key.clone(),
+                refs[3].key.clone(),
+                refs[2].key.clone(),
+            ])
+        );
+        assert_eq!(inv.prior_current, Some(refs[1].clone()));
+        rt.remaining.set(20);
+        rt.gets.set(0);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 5)));
+        assert_eq!(rt.gets.get(), 5);
+        assert_eq!(inv.windows.len(), 8);
+        assert_eq!(inv.synced_blocks.len(), 8);
+        assert_eq!(inv.synced_head.as_deref(), Some(refs[7].key.as_str()));
+
+        // 4. Coalesced head skipping prior_visited finishes without adding skipped blocks to synced.
+        let skip_key = "processed/_catalog/blk-skip.json".to_owned();
+        rt.objects.borrow_mut().insert(
+            skip_key.clone(),
+            serde_json::to_vec(&mk_block(6, Some(refs[1].clone()), &[2, 3, 4, 5])).unwrap(),
+        );
+        let skip_ref = Reference {
+            key: skip_key.clone(),
+            generation: 6,
+        };
+        let mut inv = Inventory::new(hour, None, 4, Some(refs[3].clone()), false);
+        rt.remaining.set(3);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 2)));
+        inv.refresh(6, Some(skip_ref), true);
+        rt.remaining.set(10);
+        rt.gets.set(0);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((true, 3)));
+        assert_eq!(rt.gets.get(), 3);
+        assert_eq!(
+            inv.synced_blocks,
+            BTreeSet::from([skip_key.clone(), refs[1].key.clone(), refs[0].key.clone()])
+        );
+        assert_eq!(inv.windows.len(), 6);
+        assert_eq!(inv.synced_head.as_deref(), Some(skip_key.as_str()));
+
+        // 5a. Generation rollback clears unfinished walk state.
+        let mut inv = Inventory::new(hour, None, 4, Some(refs[3].clone()), false);
+        rt.remaining.set(2);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 1)));
+        inv.refresh(2, Some(refs[1].clone()), false);
+        assert!(inv.pending_windows.is_empty());
+        assert!(inv.visited_blocks.is_empty());
+        assert!(inv.prior_visited.is_empty());
+        assert!(inv.prior_current.is_none());
+        assert_eq!(inv.current, Some(refs[1].clone()));
+
+        // 5b. Missing block after skipping prior_visited fails without advancing synced_head.
+        rt.objects.borrow_mut().remove(&refs[2].key);
+        let mut inv = Inventory::new(hour, None, 4, Some(refs[3].clone()), false);
+        rt.remaining.set(2);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 1)));
+        inv.refresh(5, Some(b4_dup), true);
+        rt.remaining.set(10);
+        assert_eq!(
+            collect_counting(&store, &mut inv, 0).err().as_deref(),
+            Some("catalog_object_not_visible")
+        );
+        assert!(inv.synced_head.is_none());
+        assert!(inv.synced_blocks.is_empty());
+        assert!(inv.windows.is_empty());
+
+        // 5c. Cross-segment equal-generation cycle is still rejected.
+        let c1 = "processed/_catalog/cyc-1.json".to_owned();
+        let c2 = "processed/_catalog/cyc-2.json".to_owned();
+        let c3 = "processed/_catalog/cyc-3.json".to_owned();
+        rt.objects.borrow_mut().insert(
+            c1.clone(),
+            serde_json::to_vec(&mk_block(
+                5,
+                Some(Reference {
+                    key: c2.clone(),
+                    generation: 5,
+                }),
+                &[],
+            ))
+            .unwrap(),
+        );
+        rt.objects.borrow_mut().insert(
+            c2.clone(),
+            serde_json::to_vec(&mk_block(
+                5,
+                Some(Reference {
+                    key: c3.clone(),
+                    generation: 5,
+                }),
+                &[],
+            ))
+            .unwrap(),
+        );
+        rt.objects.borrow_mut().insert(
+            c3.clone(),
+            serde_json::to_vec(&mk_block(
+                5,
+                Some(Reference {
+                    key: c1.clone(),
+                    generation: 5,
+                }),
+                &[],
+            ))
+            .unwrap(),
+        );
+        let mut inv = Inventory::new(
+            hour,
+            None,
+            5,
+            Some(Reference {
+                key: c1,
+                generation: 5,
+            }),
+            false,
+        );
+        rt.remaining.set(2);
+        assert_eq!(collect_counting(&store, &mut inv, 0), Ok((false, 1)));
+        inv.refresh(
+            5,
+            Some(Reference {
+                key: c3,
+                generation: 5,
+            }),
+            false,
+        );
+        rt.remaining.set(10);
         assert_eq!(
             collect_counting(&store, &mut inv, 0).err().as_deref(),
             Some("catalog_parent_invalid")
