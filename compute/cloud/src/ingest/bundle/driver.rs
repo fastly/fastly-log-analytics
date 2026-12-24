@@ -64,6 +64,7 @@ pub struct OpenCheck {
 
 const OPEN_CHECK_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(7200);
 const OPEN_CHECK_CACHE_RESERVE: u32 = 4;
+const HEAL_RETRY_COOLDOWN_S: i64 = 300;
 
 fn open_check_cache_key(service: &crate::admin::Service, dataset: &str, hour: i64) -> String {
     let digest = Sha256::digest(
@@ -221,6 +222,9 @@ pub(super) struct State {
     /// When [`Ctx::heal`] last checked every catalog bundle's file.
     #[serde(default)]
     pub(super) healed: i64,
+    /// Earliest time (seconds) to retry an incomplete [`Ctx::drop_missing`] scan.
+    #[serde(default)]
+    pub(super) heal_retry_at: i64,
     /// The catalog generation of this bundler's last commit. A KV read can lag it by seconds, and
     /// a catalog from before it says nothing about what is listed now.
     #[serde(default)]
@@ -694,6 +698,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         folder: &str,
         start_s: i64,
         partials: Vec<String>,
+        partial_sizes: &BTreeMap<String, u64>,
         coverage: Option<crate::ingest::catalog::bundles::Coverage>,
         sources: &[String],
         names: &[&str],
@@ -726,6 +731,45 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 continue;
             }
             match existing.entry((sub.level, sub.start)) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert((sub, key.clone()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if sub.count > o.get().0.count {
+                        o.insert((sub, key.clone()));
+                    }
+                }
+            }
+        }
+        // Seed a valid single-object linear partial at (0, 0) when switching to tree-fold so
+        // already-folded prefix windows are absorbed at level 1 instead of re-fetched.
+        for key in &partials {
+            let Some(name) = parse_name(key) else {
+                continue;
+            };
+            if name.kind != NameKind::Partial
+                || name.count == 0
+                || name.count > names.len()
+                || has_multipart_partial(key, &partials)
+                || linear_partial_bytes(key, partial_sizes) >= PARTIAL_PART_LIMIT as u64
+                || failed_partials
+                    .as_deref()
+                    .is_some_and(|failures| failures.get(key).copied().unwrap_or(0) >= 1)
+            {
+                continue;
+            }
+            let expected = partial_fp(layout, names[..name.count].iter().copied());
+            if name.fp != expected {
+                continue;
+            }
+            let sub = SubName {
+                level: 0,
+                start: 0,
+                count: name.count,
+                rows: name.rows,
+                fp: name.fp,
+            };
+            match existing.entry((0, 0)) {
                 std::collections::btree_map::Entry::Vacant(v) => {
                     v.insert((sub, key.clone()));
                 }
@@ -1048,6 +1092,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &job.folder,
                     job.start,
                     job.partials,
+                    partial_sizes,
                     job.coverage,
                     &sources,
                     &names,
@@ -1655,8 +1700,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     /// [`Ctx::delete_retired`]. [`Ctx::requeue_lost`] then rebuilds what the catalog lost.
     /// Runs after the execution's bundling, so it only spends what bundling left over.
     fn heal(&mut self, state: &mut State) -> Result<(), String> {
-        if self.now - state.healed >= HEAL_INTERVAL_S && self.drop_missing(state)? {
-            state.healed = self.now;
+        if self.now - state.healed >= HEAL_INTERVAL_S && self.now >= state.heal_retry_at {
+            if self.drop_missing(state)? {
+                state.healed = self.now;
+                state.heal_retry_at = 0;
+            } else {
+                state.heal_retry_at = self.now + HEAL_RETRY_COOLDOWN_S;
+            }
         }
         Ok(())
     }
@@ -2444,6 +2494,8 @@ pub struct PassCache {
     pub closed_present: BTreeMap<String, BTreeMap<i64, BTreeSet<i64>>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub idle_datasets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub attempted_datasets: BTreeSet<String>,
 }
 
 impl PassCache {
@@ -2502,6 +2554,8 @@ pub struct WorkerDatasetReports {
     pub open_partials: BTreeMap<String, BTreeMap<i64, Vec<String>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closed_present: BTreeMap<String, BTreeMap<i64, BTreeSet<i64>>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub attempted_datasets: BTreeSet<String>,
 }
 
 impl From<DatasetReports> for WorkerDatasetReports {
@@ -2514,6 +2568,7 @@ impl From<DatasetReports> for WorkerDatasetReports {
             open_checks: BTreeMap::new(),
             open_partials: BTreeMap::new(),
             closed_present: BTreeMap::new(),
+            attempted_datasets: BTreeSet::new(),
         }
     }
 }
@@ -2603,6 +2658,15 @@ pub(in crate::ingest) fn handle_authorized_worker<R: Runtime>(
             },
             _ => BTreeSet::new(),
         },
+        attempted_datasets: match body.get("attempted_datasets") {
+            Some(v) if !v.is_null() => match Deserialize::deserialize(v) {
+                Ok(attempted) => attempted,
+                Err(_) => {
+                    return crate::http::Response::new(400, "Invalid attempted_datasets").private()
+                }
+            },
+            _ => BTreeSet::new(),
+        },
     };
     let store = Store {
         runtime,
@@ -2619,6 +2683,7 @@ pub(in crate::ingest) fn handle_authorized_worker<R: Runtime>(
             worker_reports.open_checks = pass_cache.open_checks;
             worker_reports.open_partials = pass_cache.open_partials;
             worker_reports.closed_present = pass_cache.closed_present;
+            worker_reports.attempted_datasets = pass_cache.attempted_datasets;
             response(serde_json::json!({
                 "status": "ok",
                 "reports": worker_reports,
@@ -2737,12 +2802,14 @@ fn bundle_datasets_inner<R: Runtime>(
             cache.open_partials.remove(CMCD_TABLE);
             cache.closed_present.remove(CMCD_TABLE);
             cache.idle_datasets.remove(CMCD_TABLE);
+            cache.attempted_datasets.remove(CMCD_TABLE);
         }
         if !rum_configured {
             cache.open_checks.remove(RUM_TABLE);
             cache.open_partials.remove(RUM_TABLE);
             cache.closed_present.remove(RUM_TABLE);
             cache.idle_datasets.remove(RUM_TABLE);
+            cache.attempted_datasets.remove(RUM_TABLE);
         }
     }
     let request_enabled = !pass_cache
@@ -2784,9 +2851,15 @@ fn bundle_datasets_inner<R: Runtime>(
     let led = |record: Option<&crate::admin::Record>| {
         record.and_then(|r| r.value["led"].as_i64()).unwrap_or(0)
     };
-    let mut order: Vec<(i64, usize, Kind)> = Vec::new();
+    let attempted = |name: &str| {
+        pass_cache
+            .as_deref()
+            .is_some_and(|c| c.attempted_datasets.contains(name))
+    };
+    let mut order: Vec<(bool, i64, usize, Kind)> = Vec::new();
     if request_enabled {
         order.push((
+            attempted(TABLE),
             led(request_record.as_ref().and_then(|r| r.as_ref())),
             0,
             Kind::Request,
@@ -2794,6 +2867,7 @@ fn bundle_datasets_inner<R: Runtime>(
     }
     if cmcd_enabled {
         order.push((
+            attempted(CMCD_TABLE),
             led(cmcd_record.as_ref().and_then(|r| r.as_ref())),
             1,
             Kind::Cmcd,
@@ -2801,13 +2875,14 @@ fn bundle_datasets_inner<R: Runtime>(
     }
     if rum_enabled {
         order.push((
+            attempted(RUM_TABLE),
             led(rum_record.as_ref().and_then(|r| r.as_ref())),
             2,
             Kind::Rum,
         ));
     }
-    order.sort_by_key(|&(ts, idx, _)| (ts, idx));
-    let cmcd_first = order.first().is_some_and(|&(_, _, k)| k == Kind::Cmcd);
+    order.sort_by_key(|&(att, ts, idx, _)| (att, ts, idx));
+    let cmcd_first = order.first().is_some_and(|&(_, _, _, k)| k == Kind::Cmcd);
     let mut out = DatasetReports {
         cmcd_first,
         ..DatasetReports::default()
@@ -2819,7 +2894,8 @@ fn bundle_datasets_inner<R: Runtime>(
                 .is_some_and(|b| b >= FINAL_LINEAR_MEMORY_STOP_BYTES)
     };
     let follows = |prev: &Result<BundleReport, String>| {
-        prev.as_ref().map_or(true, |r| r.stopped.is_none())
+        prev.as_ref()
+            .is_ok_and(|r| r.stopped.is_none() && !r.more_pending)
             && runtime.admin_remaining_calls() >= reserve + min_calls
             && runtime.vcpu_ms() < VCPU_STOP_MS / 2
             && !memory_exceeded()
@@ -2879,9 +2955,9 @@ fn bundle_datasets_inner<R: Runtime>(
     };
     let mut pending_flags: Vec<bool> = order
         .iter()
-        .map(|&(_, _, k)| has_pending_state(k, &request_record, &cmcd_record, &rum_record))
+        .map(|&(_, _, _, k)| has_pending_state(k, &request_record, &cmcd_record, &rum_record))
         .collect();
-    for (idx, &(_, _, kind)) in order.iter().enumerate() {
+    for (idx, &(_, _, _, kind)) in order.iter().enumerate() {
         let lead = !led_taken;
         let sibling_pending = pending_flags
             .iter()
@@ -2991,6 +3067,22 @@ fn bundle_datasets_inner<R: Runtime>(
                 (RUM_STATE_KEY, rep)
             }
         };
+        let dataset_name = match kind {
+            Kind::Request => TABLE,
+            Kind::Cmcd => CMCD_TABLE,
+            Kind::Rum => RUM_TABLE,
+        };
+        if let Some(c) = pass_cache.as_deref_mut() {
+            match &report {
+                Ok(r) if r.cas_conflicts > 0 => {
+                    c.attempted_datasets.insert(dataset_name.to_owned());
+                }
+                Ok(_) => {
+                    c.attempted_datasets.remove(dataset_name);
+                }
+                Err(_) => {}
+            }
+        }
         let active = report_active(&report);
         pending_flags[idx] = active;
         if active {
@@ -3003,20 +3095,24 @@ fn bundle_datasets_inner<R: Runtime>(
         let mut keep_going = follows(&report);
         if idx + 1 < order.len() && !keep_going {
             let mem = memory_exceeded();
-            let unvisited_work = order[idx + 1..].iter().any(|&(_, _, next_kind)| {
+            let unvisited_work = order[idx + 1..].iter().any(|&(_, _, _, next_kind)| {
                 has_pending_state(next_kind, &request_record, &cmcd_record, &rum_record)
             });
             if mem || unvisited_work {
                 let stop_reason = if mem {
-                    "heap"
+                    Some("heap")
                 } else if runtime.vcpu_ms() >= VCPU_STOP_MS / 2 {
-                    "vcpu"
+                    Some("vcpu")
+                } else if runtime.admin_remaining_calls() < reserve + min_calls {
+                    Some("call_budget")
                 } else {
-                    "call_budget"
+                    None
                 };
                 if let Ok(ref mut r) = report {
                     r.more_pending = true;
-                    r.stopped.get_or_insert(stop_reason);
+                    if let Some(reason) = stop_reason {
+                        r.stopped.get_or_insert(reason);
+                    }
                 }
                 if unvisited_work {
                     stopped_with_unvisited = true;
@@ -3045,14 +3141,17 @@ fn bundle_datasets_inner<R: Runtime>(
                 bump_led(runtime, state_key, gen_id.as_deref(), state, now),
                 Ok(false)
             ) {
-                let slot = match state_key {
-                    STATE_KEY => out.request.as_mut(),
-                    CMCD_STATE_KEY => out.cmcd.as_mut(),
-                    RUM_STATE_KEY => out.rum.as_mut(),
-                    _ => None,
+                let (slot, dataset) = match state_key {
+                    STATE_KEY => (out.request.as_mut(), Some(TABLE)),
+                    CMCD_STATE_KEY => (out.cmcd.as_mut(), Some(CMCD_TABLE)),
+                    RUM_STATE_KEY => (out.rum.as_mut(), Some(RUM_TABLE)),
+                    _ => (None, None),
                 };
                 if let Some(Ok(report)) = slot {
                     report.cas_conflicts = report.cas_conflicts.saturating_add(1);
+                }
+                if let (Some(dataset), Some(cache)) = (dataset, pass_cache.as_deref_mut()) {
+                    cache.attempted_datasets.insert(dataset.to_owned());
                 }
             }
         }
@@ -3098,6 +3197,40 @@ fn merge_failed_partials(
         }
     }
     updated
+}
+
+fn record_published_file(
+    state: &mut State,
+    committed: &crate::ingest::catalog::Head,
+    is_open_pub: bool,
+    publication: &crate::ingest::catalog::bundles::Coverage,
+) {
+    let published_ref = if is_open_pub {
+        committed.open_bundles.get(&publication.start)
+    } else if publication.end - publication.start == DAY_S {
+        committed.day_bundles.get(&publication.start)
+    } else {
+        committed.hour_bundles.get(&publication.start)
+    };
+    if let Some(reference) = published_ref {
+        state
+            .files
+            .insert(reference.key.clone(), publication.file.key.clone());
+    }
+    let total_listed =
+        committed.open_bundles.len() + committed.hour_bundles.len() + committed.day_bundles.len();
+    if state.files.len() > total_listed {
+        let listed: BTreeSet<&str> = committed
+            .open_bundles
+            .values()
+            .chain(committed.hour_bundles.values())
+            .chain(committed.day_bundles.values())
+            .map(|r| r.key.as_str())
+            .collect();
+        state
+            .files
+            .retain(|coverage, _| listed.contains(coverage.as_str()));
+    }
 }
 
 /// `record` is the dataset's state when the caller already read it; a `lead` run that had work
@@ -3197,6 +3330,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 fresh_wm,
             )) => {
                 state.committed = committed.generation;
+                record_published_file(&mut state, &committed, is_open_pub, publication);
                 published_catalog = Some(committed);
                 if let Some(rec) = fresh_wm {
                     *watermark_cache = Some(Some(rec));
@@ -3705,6 +3839,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     fresh_wm,
                 )) => {
                     state.committed = committed.generation;
+                    record_published_file(&mut state, &committed, is_open_pub, &publication);
                     ctx.catalog = committed;
                     if let Some(rec) = fresh_wm {
                         *watermark_cache = Some(Some(rec));
@@ -3840,7 +3975,16 @@ pub(super) fn run<R: Runtime, A: Fold>(
             state.publication = Some(publication);
         }
     }
-    if healing && ctx.report.stopped.is_none() {
+    let has_due_cataloged_retire = state.retire.iter().any(|(key, at)| {
+        *at <= ctx.now
+            && key.starts_with(&ctx.bundles)
+            && ctx.cataloged(key)
+            && !ctx.catalog.bundle_retired.contains_key(key)
+    });
+    if healing
+        && ctx.report.stopped.is_none()
+        && (!ctx.report.more_pending || has_due_cataloged_retire)
+    {
         if let Err(error) = ctx.heal(&mut state) {
             ctx.report.errors.push(error);
         }
@@ -5908,7 +6052,12 @@ mod tests {
             body: serde_json::to_vec(&body).unwrap(),
             ..Default::default()
         };
-        for field in ["open_partials", "closed_present", "idle_datasets"] {
+        for field in [
+            "open_partials",
+            "closed_present",
+            "idle_datasets",
+            "attempted_datasets",
+        ] {
             let mut body = serde_json::json!({ "service": svc });
             body[field] = serde_json::json!(123);
             let resp = handle_authorized_worker(&rt, &make_req(body), Instant::now());
@@ -5919,6 +6068,7 @@ mod tests {
             "open_partials": { TABLE: { HOUR.to_string(): ["p1"] } },
             "closed_present": { TABLE: { (DAY - DAY_S).to_string(): [DAY - DAY_S] } },
             "idle_datasets": [TABLE],
+            "attempted_datasets": [CMCD_TABLE],
         });
         let resp = handle_authorized_worker(&rt, &make_req(body), Instant::now());
         assert_eq!(resp.status, 200);
@@ -5932,6 +6082,10 @@ mod tests {
         assert_eq!(
             parsed["reports"]["closed_present"][TABLE][(DAY - DAY_S).to_string()],
             serde_json::json!([DAY - DAY_S])
+        );
+        assert_eq!(
+            parsed["reports"]["attempted_datasets"],
+            serde_json::json!([CMCD_TABLE])
         );
     }
 
@@ -7556,5 +7710,438 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.cas_conflicts, 0);
+    }
+
+    #[test]
+    fn heal_gated_on_more_pending_unless_due_cataloged_retire_and_backs_off_incomplete() {
+        let svc = test_service();
+        let now_s = HOUR + HOUR_S + 1200;
+        let run_case = |more_pending: bool,
+                        retire: BTreeMap<String, i64>,
+                        remaining: u32,
+                        heal_retry_at: i64| {
+            let rt = RunRt::new(now_s as u64, remaining);
+            let head = Head {
+                version: VERSION,
+                generation: 1,
+                recent: vec![crate::ingest::catalog::Event {
+                    cursor: String::new(),
+                    generation: 1,
+                    committed_at: None,
+                    manifest: None,
+                }],
+                days: BTreeMap::from([(DAY, "processed/_catalog/day-1.json".into())]),
+                hour_bundles: BTreeMap::from([(
+                    HOUR,
+                    Reference {
+                        key: "processed/_catalog/cov-1.json".into(),
+                        generation: 1,
+                    },
+                )]),
+                ..Default::default()
+            };
+            let bundle_key = format!(
+                "{BUNDLES}sha256=abc/{}hour_bundle=08-c1-n1-h1.parquet",
+                day_dir(DAY)
+            );
+            rt.objects
+                .borrow_mut()
+                .insert(bundle_key.clone(), b"b".to_vec());
+            let mut state = State {
+                next_hour: Some(HOUR + HOUR_S),
+                revisited_at: now_s,
+                healed: 0,
+                heal_retry_at,
+                retire,
+                files: BTreeMap::from([("processed/_catalog/cov-1.json".into(), bundle_key)]),
+                ..State::default()
+            };
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let mut ctx = Ctx {
+                store: &store,
+                cdn_key: "ck",
+                reserve: 2,
+                windows: WINDOWS.into(),
+                bundles: BUNDLES.into(),
+                marker: "summary=",
+                now: now_s,
+                present: HashMap::new(),
+                report: BundleReport {
+                    more_pending,
+                    ..BundleReport::default()
+                },
+                catalog: head,
+                catalog_day_cache: HashMap::new(),
+                publication: None,
+                referenced: None,
+                vcpu_seen: 0,
+            };
+            let has_due_cataloged_retire = state.retire.iter().any(|(key, at)| {
+                *at <= ctx.now
+                    && key.starts_with(&ctx.bundles)
+                    && ctx.cataloged(key)
+                    && !ctx.catalog.bundle_retired.contains_key(key)
+            });
+            if !ctx.report.more_pending || has_due_cataloged_retire {
+                ctx.heal(&mut state).unwrap();
+            }
+            (rt.folder_lists.get(), state.healed, state.heal_retry_at)
+        };
+
+        let due_cat = format!(
+            "{BUNDLES}sha256=old/{}hour_bundle=07-c1-n1-h1.parquet",
+            day_dir(DAY)
+        );
+        // Pending pass without due cataloged retire skips heal via run() too.
+        let run_pending = |retire: BTreeMap<String, i64>| -> u32 {
+            let open_now_s = HOUR + 1200;
+            let rt = RunRt::new(open_now_s as u64, 8);
+            let windows: BTreeSet<String> = (0..OPEN_BUNDLE_MIN as i64).map(win_key).collect();
+            let head = Head {
+                version: VERSION,
+                generation: 1,
+                recent: vec![crate::ingest::catalog::Event {
+                    cursor: String::new(),
+                    generation: 1,
+                    committed_at: None,
+                    manifest: None,
+                }],
+                days: BTreeMap::from([(DAY, "processed/_catalog/day-1.json".into())]),
+                ..Default::default()
+            };
+            let dt = time::OffsetDateTime::from_unix_timestamp(open_now_s).unwrap();
+            let raw_key = format!(
+                "raw/request/year={:04}/month={:02}/day={:02}/hour={:02}/minute={:02}/a.gz",
+                dt.year(),
+                u8::from(dt.month()),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+            );
+            let wm_val = serde_json::json!({ "key": raw_key, "catalog": head });
+            rt.kv
+                .borrow_mut()
+                .insert(WATERMARK_KEY.to_owned(), (1, wm_val.clone()));
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        next_hour: Some(HOUR),
+                        revisited_at: open_now_s,
+                        healed: 0,
+                        retire,
+                        open_inventories: BTreeMap::from([(
+                            HOUR,
+                            completed_inventory(windows, false),
+                        )]),
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            let mut wm_cache = Some(Some(crate::admin::Record {
+                generation: "1".into(),
+                value: wm_val,
+            }));
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep = run_request_fake(&store, false, &mut wm_cache, DatasetPass::default());
+            assert!(rep.more_pending);
+            assert_eq!(rep.stopped, None);
+            rt.folder_lists.get()
+        };
+        assert_eq!(run_pending(BTreeMap::new()), 0);
+        assert_eq!(
+            run_pending(BTreeMap::from([(due_cat.clone(), HOUR + 1200)])),
+            1
+        );
+
+        // Pending pass without due cataloged retire skips heal; with due retire it runs.
+        assert_eq!(run_case(true, BTreeMap::new(), 32, 0), (0, 0, 0));
+        let (lists, healed, retry_at) = run_case(true, BTreeMap::from([(due_cat, now_s)]), 32, 0);
+        assert_eq!(lists, 1);
+        assert_eq!(healed, now_s);
+        assert_eq!(retry_at, 0);
+        // Incomplete drop_missing (no budget for list_all) persists cooldown.
+        let (lists_low, healed_low, retry_low) = run_case(false, BTreeMap::new(), 2, 0);
+        assert_eq!(lists_low, 0);
+        assert_eq!(healed_low, 0);
+        assert_eq!(retry_low, now_s + HEAL_RETRY_COOLDOWN_S);
+        // Retry before cooldown expiry is skipped.
+        assert_eq!(
+            run_case(false, BTreeMap::new(), 32, now_s + 1),
+            (0, 0, now_s + 1)
+        );
+        // Retry at cooldown expiry succeeds and clears heal_retry_at.
+        let (lists_ok, healed_ok, retry_ok) = run_case(false, BTreeMap::new(), 32, now_s);
+        assert_eq!(lists_ok, 1);
+        assert_eq!(healed_ok, now_s);
+        assert_eq!(retry_ok, 0);
+    }
+
+    #[test]
+    fn publish_caches_coverage_file_and_prunes_stale_entries() {
+        let svc = test_service();
+        let now_s = HOUR + HOUR_S + 1200;
+        let rt = RunRt::new(now_s as u64, 64);
+        let wm_rec = seed_closed_hour_run(&rt, now_s, HOUR);
+        {
+            let mut kv = rt.kv.borrow_mut();
+            let entry = kv.get_mut(STATE_KEY).unwrap();
+            let mut seeded: State = serde_json::from_value(entry.1.clone()).unwrap();
+            seeded
+                .files
+                .insert("processed/_catalog/stale-cov.json".into(), "stale".into());
+            entry.1 = serde_json::to_value(seeded).unwrap();
+        }
+        let mut wm_cache = Some(Some(wm_rec));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let report = run_request_fake(&store, false, &mut wm_cache, DatasetPass::default());
+        assert_eq!(report.hours, 1);
+        assert!(!report.more_pending);
+        let saved: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        let head = crate::ingest::catalog::head(&rt.kv.borrow()[WATERMARK_KEY].1).unwrap();
+        let hour_ref = &head.hour_bundles[&HOUR];
+        let cov: crate::ingest::catalog::bundles::Coverage =
+            serde_json::from_slice(&rt.objects.borrow()[&hour_ref.key]).unwrap();
+        assert_eq!(saved.files.get(&hour_ref.key), Some(&cov.file.key));
+        assert!(cov.file.key.contains("sha256="));
+        assert!(!saved
+            .files
+            .contains_key("processed/_catalog/stale-cov.json"));
+        assert_eq!(saved.healed, now_s);
+    }
+
+    #[test]
+    fn follows_stops_on_more_pending_or_error_and_rotates_after_cas_conflict() {
+        struct SelectiveRt {
+            inner: RunRt,
+            fail_cas_key: RefCell<Option<String>>,
+        }
+        impl SetupStores for SelectiveRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for SelectiveRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<serde_json::Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.heap_mib()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                if self.fail_cas_key.borrow().as_deref() == Some(key) {
+                    self.inner.spend()?;
+                    return Ok(false);
+                }
+                self.inner.admin_cas(key, expected, value)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+            fn admin_cdn_get(
+                &self,
+                service_id: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.inner
+                    .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+            }
+        }
+
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 1;
+        svc.cmcd.enabled = true;
+        svc.rum.enabled = false;
+        let now_s = HOUR + 600;
+        let raw_key = format!("{}{}minute=05/r.json.gz", raw_prefix(&svc), hour_dir(HOUR));
+        let rt = SelectiveRt {
+            inner: RunRt::new(now_s as u64, 64),
+            fail_cas_key: RefCell::new(Some(STATE_KEY.to_owned())),
+        };
+        rt.inner.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
+        );
+        rt.inner.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 0,
+                    next_hour: Some(HOUR),
+                    revisited_at: now_s,
+                    healed: now_s,
+                    hours: BTreeMap::from([(0, "expired".into())]),
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        rt.inner.kv.borrow_mut().insert(
+            CMCD_STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 100,
+                    next_hour: Some(HOUR),
+                    revisited_at: now_s,
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut cache = PassCache::default();
+        // Pass 1: request CAS fails -> more_pending == true, stopped == None -> cmcd is NOT run,
+        // and request is recorded in attempted_datasets.
+        let r1 = bundle_datasets_with_pass_cache(&store, "ck", 2, 4, &mut cache).unwrap();
+        assert!(!r1.cmcd_first);
+        let req1 = r1.request.unwrap().unwrap();
+        assert!(req1.more_pending);
+        assert_eq!(req1.cas_conflicts, 1);
+        assert_eq!(req1.stopped, None);
+        assert!(r1.cmcd.is_none());
+        assert!(cache.attempted_datasets.contains(TABLE));
+
+        // Pass 2: same PassCache rotates to cmcd first despite request.led == 0.
+        rt.inner.remaining.set(64);
+        let r2 = bundle_datasets_with_pass_cache(&store, "ck", 2, 4, &mut cache).unwrap();
+        assert!(r2.cmcd_first);
+        assert!(r2.cmcd.unwrap().is_ok());
+
+        // Leader returning Err must not run sibling datasets.
+        let rt_err = SelectiveRt {
+            inner: RunRt::new(now_s as u64, 64),
+            fail_cas_key: RefCell::new(None),
+        };
+        rt_err.inner.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (
+                1,
+                serde_json::json!({ "key": raw_key, "run_id": "r1", "catalog": { "version": 99, "generation": 1 } }),
+            ),
+        );
+        rt_err.inner.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 0,
+                    next_hour: Some(HOUR),
+                    revisited_at: now_s,
+                    healed: now_s,
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        rt_err.inner.kv.borrow_mut().insert(
+            CMCD_STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 100,
+                    next_hour: Some(HOUR),
+                    revisited_at: now_s,
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let store_err = Store {
+            runtime: &rt_err,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut cache_err = PassCache::default();
+        let r_err =
+            bundle_datasets_with_pass_cache(&store_err, "ck", 2, 4, &mut cache_err).unwrap();
+        assert!(!r_err.cmcd_first);
+        assert!(r_err.request.unwrap().is_err());
+        assert!(r_err.cmcd.is_none());
     }
 }

@@ -5644,6 +5644,72 @@ fn closed_hour_switches_from_a_lagging_linear_partial_to_tree_fold_and_deletes_i
 }
 
 #[test]
+fn closed_hour_tree_fold_reuses_valid_linear_partial_and_skips_failed_or_oversized() {
+    let make_hour = || {
+        let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN + 16));
+        let linear = hour.linear_partial(16);
+        let mut acc = Acc::fresh(Unit::Hour);
+        for _ in 0..16 {
+            acc.fold(window(0, false), 1).unwrap();
+        }
+        let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+        let body = objects.pop().unwrap();
+        let size = body.len() as u64;
+        assert!(size < PARTIAL_PART_LIMIT as u64);
+        hour.rt.objects.borrow_mut().insert(linear.clone(), body);
+        (hour, linear, size)
+    };
+
+    // Valid single-object linear partial < PARTIAL_PART_LIMIT is seeded at (0, 0) and reused.
+    let (hour, linear, size) = make_hour();
+    let sizes = BTreeMap::from([(linear.clone(), size)]);
+    let (step1, _) = hour.pass(32, &sizes);
+    assert!(matches!(step1, Step::Pending));
+    assert!(!hour.rt.fetched.borrow().contains(&linear));
+    let after_1 = hour.rt.partials();
+    assert!(after_1.iter().any(|k| k.contains("partial=sub-L0-s16-")));
+    assert!(!after_1.iter().any(|k| k.contains("partial=sub-L0-s0-")));
+    let mut fetched_all = Vec::new();
+    fetched_all.extend(hour.rt.fetched.borrow().iter().cloned());
+    let mut done = false;
+    for _ in 0..2 * hour.sources.len() + 8 {
+        let (step, _) = hour.pass(32, &sizes);
+        fetched_all.extend(hour.rt.fetched.borrow().iter().cloned());
+        if matches!(step, Step::Done) {
+            done = true;
+            break;
+        }
+    }
+    assert!(done, "tree fold never completed");
+    assert!(hour.sources[..16].iter().all(|w| !fetched_all.contains(w)));
+    assert!(hour.rt.partials().is_empty());
+    assert_eq!(hour.rt.objects.borrow()[&hour.final_key], hour.one_fold());
+
+    // Oversized (>= PARTIAL_PART_LIMIT) linear partial is not seeded into build_tree.
+    let (hour_big, linear_big, _) = make_hour();
+    let big_sizes = BTreeMap::from([(linear_big, PARTIAL_PART_LIMIT as u64)]);
+    hour_big.pass(32, &big_sizes);
+    assert!(hour_big
+        .rt
+        .partials()
+        .iter()
+        .any(|k| k.contains("partial=sub-L0-s0-")));
+
+    // Linear partial already recorded in failed_partials (>= 1) is not seeded into build_tree.
+    let (hour_fail, linear_fail, fail_size) = make_hour();
+    let fail_sizes = BTreeMap::from([(linear_fail.clone(), fail_size)]);
+    let mut failed_partials = BTreeMap::from([(linear_fail, 1)]);
+    hour_fail
+        .pass_with_failures(32, &fail_sizes, &mut failed_partials)
+        .unwrap();
+    assert!(hour_fail
+        .rt
+        .partials()
+        .iter()
+        .any(|k| k.contains("partial=sub-L0-s0-")));
+}
+
+#[test]
 fn closed_hour_switches_from_oversized_late_linear_partial_to_tree_fold() {
     let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK + 16));
     let head = hour.linear_partial(100);

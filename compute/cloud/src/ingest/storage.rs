@@ -529,8 +529,20 @@ impl<R: Runtime> Store<'_, R> {
     /// Direct GET; `Ok(None)` is a missing object. On Wasm (`FastlyRuntime`), routes write-once
     /// object reads through the Front VCL CDN (`/fos/<service>/<key>`) when `cdn_key` is present.
     pub fn get_direct(&self, key: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
-        let retry = (self.within_wall() && self.runtime.admin_remaining_calls() >= 2)
-            .then(|| Retry::new(1, WALL_STOP));
+        self.get_direct_with_reserve(key, limit, 0)
+    }
+
+    /// [`Self::get_direct`], allowing a transient retry only while at least `reserve` backend
+    /// calls remain after it.
+    pub fn get_direct_with_reserve(
+        &self,
+        key: &str,
+        limit: usize,
+        reserve: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let retry = (self.within_wall()
+            && self.runtime.admin_remaining_calls() >= reserve.saturating_add(2))
+        .then(|| Retry::new(1, WALL_STOP));
         #[cfg(target_arch = "wasm32")]
         {
             let cdn_key = self
@@ -596,8 +608,10 @@ impl<R: Runtime> Store<'_, R> {
                 .runtime
                 .secret("cdn_key")
                 .map_err(|_| "cdn_key_unavailable".to_owned())
-                .and_then(|k| k.filter(|s| !s.is_empty()).ok_or_else(|| "cdn_key_missing".to_owned()))
-            {
+                .and_then(|k| {
+                    k.filter(|s| !s.is_empty())
+                        .ok_or_else(|| "cdn_key_missing".to_owned())
+                }) {
                 Ok(key) => key,
                 Err(err) => return requests.iter().map(|_| Err(err.clone())).collect(),
             };
@@ -1023,5 +1037,116 @@ mod tests {
                 "cdn {key}"
             );
         }
+    }
+
+    #[test]
+    fn get_direct_with_reserve_skips_retry_below_reserve_floor() {
+        struct ReserveRt {
+            remaining: Cell<u32>,
+            calls: Cell<u32>,
+        }
+        impl crate::setup::SetupStores for ReserveRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ReserveRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_wait(&self, _: u64) {}
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                let left = self.remaining.get().checked_sub(1).expect("call budget");
+                self.remaining.set(left);
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                Ok(if n == 1 {
+                    FosResponse {
+                        status: 503,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }
+                } else {
+                    FosResponse {
+                        status: 200,
+                        body: b"ok".to_vec(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }
+                })
+            }
+        }
+
+        let service = service();
+        let make = |remaining: u32| ReserveRt {
+            remaining: Cell::new(remaining),
+            calls: Cell::new(0),
+        };
+        let store_for = |rt: &ReserveRt| Store {
+            runtime: rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // 12 calls with reserve=11 cannot afford a retry (needs reserve + 2 = 13).
+        let rt_low = make(12);
+        assert_eq!(
+            store_for(&rt_low).get_direct_with_reserve("k", 16, 11),
+            Err("get_http_503".to_owned())
+        );
+        assert_eq!(rt_low.calls.get(), 1);
+        assert_eq!(rt_low.remaining.get(), 11);
+
+        // 13 calls with reserve=11 retries once and preserves the 11 reserved calls.
+        let rt_ok = make(13);
+        assert_eq!(
+            store_for(&rt_ok).get_direct_with_reserve("k", 16, 11),
+            Ok(Some(b"ok".to_vec()))
+        );
+        assert_eq!(rt_ok.calls.get(), 2);
+        assert_eq!(rt_ok.remaining.get(), 11);
+
+        // Default get_direct uses reserve=0 and retries with 2 calls remaining.
+        let rt_default = make(2);
+        assert_eq!(
+            store_for(&rt_default).get_direct("k", 16),
+            Ok(Some(b"ok".to_vec()))
+        );
+        assert_eq!(rt_default.calls.get(), 2);
+        assert_eq!(rt_default.remaining.get(), 0);
     }
 }
