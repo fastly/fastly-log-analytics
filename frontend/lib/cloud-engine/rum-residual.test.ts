@@ -132,4 +132,122 @@ describe("RUM rows no summary covers", () => {
     expect(fetched.filter((key) => key.includes("/client_"))).toHaveLength(rawReads);
     expect(wire!.errors[0]).toMatchObject({ file: "app.js", count: rawReads ? 4 : 2 });
   });
+
+  function truncatedDaySummary(day: number): ArrayBuffer {
+    const metrics = Array.from({ length: 512 }, (_, i) => i);
+    return parquetWriteBuffer({
+      columnData: [
+        { name: "kind", type: "STRING", data: metrics.map(() => "metric") },
+        { name: "bucket", type: "INT64", data: metrics.map((i) => BigInt(day + Math.floor(i / 8) * 300_000)) },
+        { name: "key", type: "STRING", data: metrics.map((i) => `METRIC_${i % 8}`) },
+        { name: "count", type: "INT64", data: metrics.map(() => BigInt(1)) },
+        { name: "truncated", type: "BOOLEAN", data: metrics.map(() => null) },
+      ],
+      kvMetadata: [{ key: "flp_rum_summary", value: "1" }],
+    });
+  }
+
+  it("re-lists a truncated day bundle with allow_day=0 and uses its hour bundles across pages", async () => {
+    const day = Date.UTC(2027, 0, 15);
+    const nextDay = day + 24 * HOUR;
+    const bundles = "processed/summary_bundle/rum/year=2027/month=01";
+    const dayBundle = listed(`${bundles}/day=15/day_bundle=c24-n900-h0123456789abcdef.parquet`, day, nextDay);
+    const day15Hour08 = listed(`${bundles}/day=15/hour_bundle=08-c1-n1-h0123456789abcdef.parquet`, START, START + HOUR);
+    const day15Hour09 = listed(`${bundles}/day=15/hour_bundle=09-c1-n1-h0123456789abcdef.parquet`, START + HOUR, START + 2 * HOUR);
+    const day16Hour00 = listed(`${bundles}/day=16/hour_bundle=00-c1-n1-h0123456789abcdef.parquet`, nextDay, nextDay + HOUR);
+    const rawEntries = [
+      [windowFile("vitals", START, "a"), fixture("vitals")],
+      [windowFile("errors", START, "a"), fixture("errors")],
+      [windowFile("vitals", nextDay, "b"), new ArrayBuffer(0)],
+    ] as [ManifestFile, ArrayBuffer][];
+    const allFiles = new Map<string, ArrayBuffer>([
+      ...rawEntries.map(([f, b]) => [f.key, b] as const),
+      [dayBundle.key, truncatedDaySummary(day)],
+      [day15Hour08.key, fixture("summary")],
+      [day15Hour09.key, fixture("summary")],
+      [day16Hour00.key, fixture("summary")],
+    ]);
+    const allowDayUrls: string[] = [];
+    const fetched: string[] = [];
+    const source: RumRollupSource = {
+      async fetchJson(url) {
+        const parsed = new URL(url, "http://localhost");
+        const view = parsed.searchParams.get("view");
+        if (view !== "summary") {
+          return { files: rawEntries.map(([file]) => file), next_cursor: null, complete: true };
+        }
+        if (parsed.searchParams.get("allow_day") === "0") {
+          allowDayUrls.push(url);
+          return parsed.searchParams.get("cursor") === "page-2"
+            ? { files: [day15Hour09], next_cursor: null, complete: true }
+            : { files: [day15Hour08], next_cursor: "page-2", complete: false };
+        }
+        return { files: [dayBundle, day16Hour00], next_cursor: null, complete: true };
+      },
+      async fetchFile(key) {
+        fetched.push(key);
+        return { bytes: allFiles.get(key)!, cached: false };
+      },
+    };
+
+    const wire = await queryRumWireFromRollup(source, { start_time: day, end_time: nextDay + HOUR });
+    expect(allowDayUrls).toHaveLength(2);
+    for (const url of allowDayUrls) {
+      const params = new URL(url, "http://localhost").searchParams;
+      expect(params.get("dataset")).toBe("rum");
+      expect(params.get("view")).toBe("summary");
+      expect(params.get("allow_day")).toBe("0");
+      expect(params.get("from")).toBe(new Date(day).toISOString());
+      expect(params.get("to")).toBe(new Date(nextDay).toISOString());
+    }
+    expect(fetched.filter((key) => key.includes("/client_"))).toHaveLength(0);
+    expect(fetched).toContain(day15Hour08.key);
+    expect(fetched).toContain(day15Hour09.key);
+    expect(fetched.filter((key) => key === day16Hour00.key)).toHaveLength(1);
+    expect(wire!.errors[0]).toMatchObject({ file: "app.js", count: 6 });
+  });
+
+  it("falls back to raw rows when allow_day=0 returns no hour bundles or an incomplete listing", async () => {
+    const day = Date.UTC(2027, 0, 15);
+    const nextDay = day + 24 * HOUR;
+    const bundles = "processed/summary_bundle/rum/year=2027/month=01";
+    const dayBundle = listed(`${bundles}/day=15/day_bundle=c24-n900-h0123456789abcdef.parquet`, day, nextDay);
+    const day15Window = windowFile("summary", START, "a");
+    const day16Hour00 = listed(`${bundles}/day=16/hour_bundle=00-c1-n1-h0123456789abcdef.parquet`, nextDay, nextDay + HOUR);
+    const rawEntries = [
+      [windowFile("vitals", START, "a"), fixture("vitals")],
+      [windowFile("errors", START, "a"), fixture("errors")],
+      [windowFile("vitals", nextDay, "b"), new ArrayBuffer(0)],
+    ] as [ManifestFile, ArrayBuffer][];
+    const allFiles = new Map<string, ArrayBuffer>([
+      ...rawEntries.map(([f, b]) => [f.key, b] as const),
+      [dayBundle.key, truncatedDaySummary(day)],
+      [day15Window.key, fixture("summary")],
+      [day16Hour00.key, fixture("summary")],
+    ]);
+
+    for (const fallbackResponse of [
+      { files: [day15Window], next_cursor: null, complete: true },
+      { files: [listed(`${bundles}/day=15/hour_bundle=08-c1-n1-h0123456789abcdef.parquet`, START, START + HOUR)], next_cursor: null, complete: false },
+    ]) {
+      const fetched: string[] = [];
+      const source: RumRollupSource = {
+        async fetchJson(url) {
+          const parsed = new URL(url, "http://localhost");
+          if (parsed.searchParams.get("view") !== "summary") {
+            return { files: rawEntries.map(([file]) => file), next_cursor: null, complete: true };
+          }
+          if (parsed.searchParams.get("allow_day") === "0") return fallbackResponse;
+          return { files: [dayBundle, day16Hour00], next_cursor: null, complete: true };
+        },
+        async fetchFile(key) {
+          fetched.push(key);
+          return { bytes: allFiles.get(key)!, cached: false };
+        },
+      };
+      const wire = await queryRumWireFromRollup(source, { start_time: day, end_time: nextDay + HOUR });
+      expect(fetched.filter((key) => key.includes("/client_"))).toHaveLength(2);
+      expect(wire!.errors[0]).toMatchObject({ file: "app.js", count: 4 });
+    }
+  });
 });

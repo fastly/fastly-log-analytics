@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from backend.core.clickhouse.constants import request_aggregates_read_table
 from backend.core.request_telemetry import HighScaleSections, clickhouse_source
 from backend.high_scale._common import (
     _VCL_ENUM_DECODE_MAP,
@@ -587,6 +588,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
         )
 
         hourly_bounds = can_use_hourly_rollup(service.client, "request", scope.start, scope.end)
+        agg_table = request_aggregates_read_table()
         if hourly_bounds is not None:
             h_start, h_end = hourly_bounds
             edge_clause = _hourly_edge_time_clause(scope.start, scope.end, h_start, h_end)
@@ -602,7 +604,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
                     "request_aggregate", client=service.client, service_id=service.service_id
                 )
                 ua_union += (
-                    " UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates "
+                    f" UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
                     f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} AND {agg_fence} "
                     "GROUP BY ua"
                 )
@@ -621,7 +623,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 service,
                 scope,
                 "wellknown_bots_uas",
-                "SELECT value AS ua FROM request_aggregates "
+                f"SELECT value AS ua FROM {agg_table} "
                 "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
                 "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) AND bucket_start < {end:DateTime64(3)} "
                 f"AND {agg_fence} GROUP BY ua ORDER BY sum(request_count) DESC, ua LIMIT 5000",
@@ -813,6 +815,7 @@ def _hs_window_exceeds_exact_budget(
 ) -> bool:
     if start is None or end is None:
         return False
+    agg_table = request_aggregates_read_table()
     memo_key = service_digest_key(
         service_id,
         {
@@ -821,6 +824,7 @@ def _hs_window_exceeds_exact_budget(
             "s": normalize_cache_bound(start),
             "e": normalize_cache_bound(end),
             "max_rows": int(max_rows),
+            "t": agg_table,
         },
     )
     if (cached := _security_memo.cache.get(memo_key)) is not None:
@@ -829,7 +833,7 @@ def _hs_window_exceeds_exact_budget(
         rows = client.execute(
             "/* hs_security:window_budget */ "
             "SELECT toUInt64(sum(request_count)) AS total_requests "
-            "FROM request_aggregates "
+            f"FROM {agg_table} "
             "WHERE service_id = {service_id:String} "
             "AND dimension = 'cache' "
             "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
@@ -1515,6 +1519,7 @@ def _top_bots(
         hourly_rollup_sql,
     )
 
+    agg_table = request_aggregates_read_table()
     hourly_bounds = (
         can_use_hourly_rollup(service.client, "request", scope.start, scope.end) if not scope.filtered else None
     )
@@ -1537,7 +1542,7 @@ def _top_bots(
         )
         if edge_clause is not None:
             union_sql += (
-                " UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates "
+                f" UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
                 f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} "
                 f"AND {visible_publication_fence_sql('request_aggregate')} "
                 "GROUP BY ua"
@@ -1546,7 +1551,7 @@ def _top_bots(
         ua_extra_params = hourly_rollup_params(h_start, h_end)
     else:
         ua_sql = (
-            f"SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates "
+            f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
             f"WHERE {_UA_PROJECTION_WHERE} AND value != '' GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"
         )
         ua_extra_params = {}

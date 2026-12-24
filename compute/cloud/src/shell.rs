@@ -609,6 +609,7 @@ pub struct Shell<'a, R: Runtime, S: StateStore> {
     assets: &'a [Asset],
     trace: std::cell::RefCell<Trace>,
     timings: std::cell::RefCell<Vec<(&'static str, std::time::Duration)>>,
+    active_service_cache: std::cell::RefCell<Option<Option<crate::admin::Service>>>,
 }
 
 pub fn unauthenticated_probe_status(
@@ -636,7 +637,17 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             assets,
             trace: Default::default(),
             timings: Default::default(),
+            active_service_cache: Default::default(),
         }
+    }
+
+    fn active_service(&self) -> Option<crate::admin::Service> {
+        if let Some(cached) = self.active_service_cache.borrow().clone() {
+            return cached;
+        }
+        let loaded = crate::admin::active_service(self.runtime).ok().flatten();
+        *self.active_service_cache.borrow_mut() = Some(loaded.clone());
+        loaded
     }
 
     fn timed<T>(&self, phase: &'static str, run: impl FnOnce() -> T) -> T {
@@ -728,6 +739,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
 
     pub fn handle(&self, request: &Request) -> Response {
         self.trace.take();
+        self.active_service_cache.take();
         if !self.front_authorized(request) {
             return error(403, "Front authentication required");
         }
@@ -810,9 +822,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             return response;
         }
         self.runtime.set_telemetry_budget(true);
-        let sid = crate::admin::active_service(self.runtime)
-            .ok()
-            .flatten()
+        let sid = self
+            .active_service()
             .map_or_else(|| "global".to_owned(), |service| service.service_id);
         let request_id = self
             .runtime
@@ -2202,7 +2213,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 "capabilities": capability_json(CLOUD_CAPABILITIES)
             }))
             .header("cache-control", "private, no-cache");
-            if let Ok(Some(service)) = crate::admin::active_service(self.runtime) {
+            if let Some(service) = self.active_service() {
                 let auth_epoch = auth.auth_epoch().unwrap_or(0);
                 for cookie in self.cdn_cookies_for(request, &service, user.role, auth_epoch, now) {
                     response = response.cookie(cookie);
@@ -2210,7 +2221,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             }
             crate::http::with_etag(request, response)
         };
-        let installed_sid = crate::admin::installed_service_id(self.runtime);
+        let installed_sid = self.active_service().map(|service| service.service_id);
         let cache_target = installed_sid
             .as_deref()
             .filter(|sid| requested.is_none() || requested.as_deref() == Some(*sid))
@@ -4424,6 +4435,14 @@ mod tests {
                 .borrow()
                 .iter()
                 .filter(|k| *k == "svc:fixtureService")
+                .count()
+                <= 1
+        );
+        assert!(
+            rt.get_keys
+                .borrow()
+                .iter()
+                .filter(|k| *k == "admin:install")
                 .count()
                 <= 1
         );

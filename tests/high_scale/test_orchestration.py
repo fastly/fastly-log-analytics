@@ -4802,6 +4802,171 @@ def test_clickhouse_adapter_splits_native_chunk_on_code_241_and_adapts_chunk_siz
 
 
 @pytest.mark.no_postgres
+def test_clickhouse_adapter_ema_presizes_request_facts_chunks_without_discarded_reencodes(monkeypatch) -> None:
+    import zstandard as zstd
+
+    max_chunk_bytes = 6 * 1024 * 1024
+    row_bytes = 1500
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "50000")
+    monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(max_chunk_bytes))
+    base_row = _request_batch().rows[0]
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    encoded_sizes: list[int] = []
+
+    def _fake_encoder(chunk):
+        encoded_sizes.append(len(chunk))
+        return compressor.compress(b"x" * (len(chunk) * row_bytes)), ts, ts
+
+    client = _RowBinaryFakeClickHouse()
+    adapter = ClickHouseBatchAdapter(client)
+    cols = ["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"]
+
+    batch1_rows = tuple({**base_row, "event_id": f"evt-1-{i}", "line_ordinal": i} for i in range(7000))
+    batch1 = HighScaleBatch("svc:request:ema-warmup", "svc", "request", "4", batch1_rows)
+    receipt1 = adapter._publish_table_rows(
+        table="request_facts",
+        columns=cols,
+        mapped_rows=None,
+        batch=batch1,
+        batch_uuid=clickhouse_batch_module._batch_uuid(batch1),
+        native_rb_encoder=_fake_encoder,
+    )
+    assert receipt1.rows_inserted == 7000
+    assert len(encoded_sizes) > len(client.rb_calls)
+
+    encoded_sizes.clear()
+    client.rb_calls.clear()
+    batch2_rows = tuple({**base_row, "event_id": f"evt-2-{i}", "line_ordinal": i} for i in range(10000))
+    batch2 = HighScaleBatch("svc:request:ema-warm", "svc", "request", "4", batch2_rows)
+    receipt2 = adapter._publish_table_rows(
+        table="request_facts",
+        columns=cols,
+        mapped_rows=None,
+        batch=batch2,
+        batch_uuid=clickhouse_batch_module._batch_uuid(batch2),
+        native_rb_encoder=_fake_encoder,
+    )
+    assert receipt2.rows_inserted == 10000
+    assert encoded_sizes == client.rb_calls
+    assert max(client.rb_calls) <= max_chunk_bytes // row_bytes
+    assert client.rb_calls[0] >= int(max_chunk_bytes * 0.85 / row_bytes)
+    assert sum(client.rb_calls) == 10000
+    assert client.deleted_batches == []
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_ema_clamps_and_smooths_tiny_and_huge_chunks(monkeypatch) -> None:
+    import zstandard as zstd
+
+    max_chunk_bytes = 6 * 1024 * 1024
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "50000")
+    monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(max_chunk_bytes))
+    base_row = _request_batch().rows[0]
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    cols = ["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"]
+
+    def _run_batch(adapter, client, batch_id: str, row_count: int, row_bytes: int) -> tuple[list[int], list[int]]:
+        encoded: list[int] = []
+        start_calls = len(client.rb_calls)
+        rows = tuple({**base_row, "event_id": f"{batch_id}-{i}", "line_ordinal": i} for i in range(row_count))
+        batch = HighScaleBatch(f"svc:request:{batch_id}", "svc", "request", "4", rows)
+
+        def _enc(chunk):
+            encoded.append(len(chunk))
+            return compressor.compress(b"x" * (len(chunk) * row_bytes)), ts, ts
+
+        receipt = adapter._publish_table_rows(
+            table="request_facts",
+            columns=cols,
+            mapped_rows=None,
+            batch=batch,
+            batch_uuid=clickhouse_batch_module._batch_uuid(batch),
+            native_rb_encoder=_enc,
+        )
+        assert receipt.rows_inserted == row_count
+        return encoded, client.rb_calls[start_calls:]
+
+    # A single tiny 200 B/row chunk must not blow the next 1024 B/row batch past max_chunk_bytes.
+    tiny_client = _RowBinaryFakeClickHouse()
+    tiny_adapter = ClickHouseBatchAdapter(tiny_client)
+    _run_batch(tiny_adapter, tiny_client, "tiny-one", 1000, 200)
+    encoded_after_tiny, calls_after_tiny = _run_batch(tiny_adapter, tiny_client, "normal-after-tiny", 10000, 1024)
+    assert encoded_after_tiny == calls_after_tiny
+    assert encoded_after_tiny[0] * 1024 <= max_chunk_bytes
+
+    # Sustained tiny 200 B/row chunks clamp at the 256 B/row floor.
+    floor_client = _RowBinaryFakeClickHouse()
+    floor_adapter = ClickHouseBatchAdapter(floor_client)
+    for i in range(80):
+        _run_batch(floor_adapter, floor_client, f"tiny-sustained-{i}", 10, 200)
+    encoded_floor, calls_floor = _run_batch(floor_adapter, floor_client, "tiny-floor-check", 25000, 200)
+    assert encoded_floor == calls_floor
+    assert 22000 <= encoded_floor[0] <= int(max_chunk_bytes * 0.90 / 256)
+
+    # A single huge 200,000 B/row chunk is smoothed rather than snapping to the outlier or ceiling.
+    huge_client = _RowBinaryFakeClickHouse()
+    huge_adapter = ClickHouseBatchAdapter(huge_client)
+    _run_batch(huge_adapter, huge_client, "huge-one", 10, 200_000)
+    encoded_after_huge, calls_after_huge = _run_batch(huge_adapter, huge_client, "normal-after-huge", 1000, 1024)
+    assert encoded_after_huge == calls_after_huge
+    assert int(max_chunk_bytes * 0.90 / 33280) <= encoded_after_huge[0] < 1000
+
+    # Sustained huge 200,000 B/row chunks clamp at the 65,536 B/row ceiling.
+    ceil_client = _RowBinaryFakeClickHouse()
+    ceil_adapter = ClickHouseBatchAdapter(ceil_client)
+    for i in range(30):
+        _run_batch(ceil_adapter, ceil_client, f"huge-sustained-{i}", 1, 200_000)
+    encoded_ceil, _ = _run_batch(ceil_adapter, ceil_client, "huge-ceil-check", 100, 200_000)
+    assert encoded_ceil[0] == int(max_chunk_bytes * 0.90 / 65536)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_code_241_splits_after_ema_warmup(monkeypatch) -> None:
+    import zstandard as zstd
+
+    max_chunk_bytes = 6 * 1024 * 1024
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "50000")
+    monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(max_chunk_bytes))
+    base_row = _request_batch().rows[0]
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    cols = ["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"]
+
+    client = _RowBinaryFakeClickHouse()
+    adapter = ClickHouseBatchAdapter(client)
+    warm_rows = tuple({**base_row, "event_id": f"evt-w-{i}", "line_ordinal": i} for i in range(7000))
+    warm_batch = HighScaleBatch("svc:request:oom-after-ema-warm", "svc", "request", "4", warm_rows)
+    adapter._publish_table_rows(
+        table="request_facts",
+        columns=cols,
+        mapped_rows=None,
+        batch=warm_batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(warm_batch),
+        native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 1500)), ts, ts),
+    )
+
+    oom_client = _RowBinaryFakeClickHouse(fail_code_above_rows=(1000, 241))
+    adapter._client = oom_client
+    oom_rows = tuple({**base_row, "event_id": f"evt-o-{i}", "line_ordinal": i} for i in range(6000))
+    oom_batch = HighScaleBatch("svc:request:oom-after-ema", "svc", "request", "4", oom_rows)
+    receipt = adapter._publish_table_rows(
+        table="request_facts",
+        columns=cols,
+        mapped_rows=None,
+        batch=oom_batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(oom_batch),
+        native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 1500)), ts, ts),
+    )
+    assert receipt.rows_inserted == 6000
+    assert int(max_chunk_bytes * 0.85 / 1500) <= oom_client.rb_calls[0] <= max_chunk_bytes // 1500
+    assert max(c for c in oom_client.rb_calls if c <= 1000) <= 1000
+    assert sum(c for c in oom_client.rb_calls if c <= 1000) == 6000
+    assert oom_client.deleted_batches == []
+
+
+@pytest.mark.no_postgres
 def test_clickhouse_adapter_code_241_fails_fast_at_single_row_and_non_241_never_splits(monkeypatch) -> None:
     import zstandard as zstd
 

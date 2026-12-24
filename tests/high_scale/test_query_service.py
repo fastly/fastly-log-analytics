@@ -4483,6 +4483,8 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
             "image_optimization_opportunities",
             "origin_ip_failure",
             "origin_retries",
+            "vary_fragmentation",
+            "ddos_detection_events",
         }:
             assert card["severity"] == "clean"
         else:
@@ -4498,6 +4500,8 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "batch_window_url",
         "origin_ip_failure",
         "impossible_distance",
+        "vary_fragmentation",
+        "ddos_detection_events",
     }  # type: ignore[union-attr]
 
     from backend.core.catalog import LOG_FIELD_CATALOG

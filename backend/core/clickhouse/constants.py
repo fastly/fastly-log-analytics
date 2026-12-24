@@ -64,12 +64,23 @@ CLICKHOUSE_FACT_COLUMNS = (
 # logged and every request has a cache state, so an hour with any row of a batch has one of these: written first,
 # deleted last.
 ROLLUP_HOUR_DIMENSIONS = ("cache", "status")
+REQUEST_AGGREGATES_TABLE = "request_aggregates"
 REQUEST_AGGREGATES_V2_TABLE = "request_aggregates_v2"
 
 
 def agg_v2_dual_write_enabled() -> bool:
     """True when ``request_aggregate`` writes, deletes, and reap checks also cover ``request_aggregates_v2``."""
     return _env_flag_enabled("HIGH_SCALE_AGG_V2_DUAL_WRITE")
+
+
+def agg_v2_read_enabled() -> bool:
+    """True when ``request_aggregate`` SQL reads target ``request_aggregates_v2``."""
+    return _env_flag_enabled("HIGH_SCALE_AGG_V2_READ")
+
+
+def request_aggregates_read_table() -> str:
+    """Return the active source table for ``request_aggregate`` reads."""
+    return REQUEST_AGGREGATES_V2_TABLE if agg_v2_read_enabled() else REQUEST_AGGREGATES_TABLE
 
 
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(

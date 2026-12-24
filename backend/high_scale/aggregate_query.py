@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse import ClickHouseError
+from backend.core.clickhouse.constants import request_aggregates_read_table
 from backend.high_scale._common import (
     is_real_clickhouse_client,
     visible_publication_fence_sql,
@@ -107,6 +108,15 @@ _DOMAIN_TABLES = {
     "rum_errors": ("rum_error_aggregates", "error_count"),
     "cmcd": ("cmcd_aggregates", "event_count"),
 }
+
+
+def _domain_table(domain: str) -> tuple[str, str]:
+    table, metric = _DOMAIN_TABLES[domain]
+    if domain == "request":
+        return request_aggregates_read_table(), metric
+    return table, metric
+
+
 _INTERNAL_IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
 DEFAULT_AGGREGATE_DIMENSIONS = {
     "request": "url",
@@ -219,7 +229,7 @@ def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:
     live = (
         f"SELECT {select} FROM ("
         "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count "
-        "FROM request_aggregates "
+        f"FROM {request_aggregates_read_table()} "
         f"WHERE service_id={{service_id:String}} AND {where} AND {hours} "
         f"AND toStartOfHour(bucket_start) NOT IN ({clean_hours}) AND {fence}){grouping}"
     )
@@ -323,7 +333,7 @@ def query_clickhouse_aggregate(
     watermark.validate()
     if watermark.service_id != request.service_id or watermark.domain != request.domain:
         raise ValueError("watermark does not belong to this service and domain")
-    table, metric = _DOMAIN_TABLES[request.domain]
+    table, metric = _domain_table(request.domain)
     dimension = request.dimension or DEFAULT_AGGREGATE_DIMENSIONS[request.domain]
     if not dimension or _INTERNAL_IDENTIFIER.fullmatch(dimension) is None:
         raise ValueError("aggregate dimension must be an internal identifier")
@@ -383,11 +393,11 @@ def query_clickhouse_aggregate(
                 )
                 if edge_clause is not None:
                     tot_union += (
-                        " UNION ALL SELECT sum(request_count) AS request_count FROM request_aggregates "
+                        f" UNION ALL SELECT sum(request_count) AS request_count FROM {table} "
                         f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {edge_clause} AND {fence}"
                     )
                     top_union += (
-                        f" UNION ALL SELECT {single_val_sql} AS value, sum(request_count) AS request_count FROM request_aggregates "
+                        f" UNION ALL SELECT {single_val_sql} AS value, sum(request_count) AS request_count FROM {table} "
                         f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {edge_clause} AND {fence} "
                         "GROUP BY value"
                     )
@@ -463,7 +473,7 @@ def query_clickhouse_aggregates_batch(
         raise ValueError("watermark does not belong to this service and domain")
     if domain not in _DOMAIN_TABLES:
         raise ValueError(f"unsupported aggregate domain: {domain}")
-    table, metric = _DOMAIN_TABLES[domain]
+    table, metric = _domain_table(domain)
     partial_minute_window = _is_partial_minute_window(start, end)
     dim_placeholders: list[str] = []
     params: dict[str, Any] = {"service_id": service_id}
@@ -628,7 +638,7 @@ def query_clickhouse_aggregates_batch(
                     )
                     if edge_clause is not None:
                         union_sql += (
-                            f" UNION ALL SELECT dimension, {batch_val_sql} AS value, request_count FROM request_aggregates "
+                            f" UNION ALL SELECT dimension, {batch_val_sql} AS value, request_count FROM {table} "
                             f"WHERE service_id={{service_id:String}} AND {dim_in} AND {edge_clause} AND {fence}"
                         )
                     uniform_limit, multi_limit_expr = _per_dim_limit_expr(dims_subset, sub_params)
@@ -669,7 +679,7 @@ def query_clickhouse_aggregates_batch(
                         )
                         if edge_clause is not None:
                             u_sql += (
-                                " UNION ALL SELECT value, request_count FROM request_aggregates "
+                                f" UNION ALL SELECT value, request_count FROM {table} "
                                 f"WHERE service_id={{service_id:String}} AND dimension={{{k}:String}} AND {edge_clause} AND {fence}"
                             )
                         branches.append(

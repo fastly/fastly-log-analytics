@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
+from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS, request_aggregates_read_table
 from backend.high_scale._common import (
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
@@ -239,7 +239,7 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
             "uniqExact(batch_id) AS batch_count, "
             "groupBitXor(sipHash64(toString(batch_id), dimension, value, request_count, "
             "toUnixTimestamp(bucket_start))) AS batch_xor "
-            "FROM request_aggregates "
+            f"FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} "
             f"AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
             "AND bucket_start >= {h_start:DateTime64(3)} "
@@ -273,7 +273,7 @@ def has_unpublished_batch_in_hour(client: _RollupClient, service_id: str, hour_s
     )
     rows = (
         client.execute(
-            "SELECT 1 AS found FROM request_aggregates "
+            f"SELECT 1 AS found FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} "
             f"AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
             "AND bucket_start >= {h_start:DateTime64(3)} "
@@ -347,7 +347,7 @@ def build_hour(
             "(service_id, bucket_start, dimension, value, request_count, generation) "
             "SELECT service_id, toStartOfHour(bucket_start) AS hour_start, dimension, value, "
             "sum(request_count) AS request_count, {generation:UInt64} AS generation "
-            "FROM request_aggregates "
+            f"FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} "
             "AND bucket_start >= {h_start:DateTime64(3)} "
             "AND bucket_start < {h_end:DateTime64(3)} "
@@ -415,7 +415,7 @@ def list_candidate_hours(
     end = _hour_utc(current) + timedelta(hours=1)
     rows = (
         client.execute(
-            "SELECT DISTINCT toStartOfHour(bucket_start) AS hour FROM request_aggregates "
+            f"SELECT DISTINCT toStartOfHour(bucket_start) AS hour FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} AND dimension='status' "
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
             "ORDER BY hour ASC",

@@ -461,6 +461,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                     ))
                 }
             };
+            let allow_day = param("allow_day") != Some("0");
             return summary_files(
                 runtime,
                 service,
@@ -468,7 +469,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                 &secret,
                 param("cursor"),
                 started,
-                kind,
+                (kind, allow_day),
             );
         }
         Some(_) => return Err((400, "view must be raw or summary")),
@@ -1335,7 +1336,7 @@ fn summary_files<R: Runtime>(
     secret: &str,
     cursor: Option<&str>,
     started: Instant,
-    kind: SummaryKind,
+    (kind, allow_day): (SummaryKind, bool),
 ) -> Api {
     use super::bundle;
     let marker = kind.marker;
@@ -1510,7 +1511,7 @@ fn summary_files<R: Runtime>(
             &mut files,
             at,
             (from, to),
-            whole_day && windows_done,
+            whole_day && windows_done && allow_day,
             &hours,
             &bundles,
             marker,
@@ -3237,5 +3238,64 @@ mod tests {
         );
         assert!(extents(&err_rt, &svc, Instant::now()).is_err());
         assert_eq!(err_rt.cache_puts.get(), 0);
+    }
+
+    #[test]
+    fn summary_files_allow_day_zero_returns_hour_bundles_instead_of_day_bundle() {
+        let now = 1_800_000_000u64;
+        let day = day_start(now as i64 - 3 * 86_400);
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let windows_root = super::super::cmcd_summary::cmcd_summary_prefix(&prefix, "request");
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "cmcd_summary");
+        let h0 = day;
+        let h1 = day + 3600;
+        let w0 = format!(
+            "{windows_root}{}window={h0}-{}-r1-n5.parquet",
+            hour_dir(h0),
+            h0 + 60
+        );
+        let w1 = format!(
+            "{windows_root}{}window={h1}-{}-r1-n3.parquet",
+            hour_dir(h1),
+            h1 + 60
+        );
+        let hb0 =
+            super::super::bundle::hour_bundle_key(&bundles_root, h0, std::slice::from_ref(&w0));
+        let hb1 =
+            super::super::bundle::hour_bundle_key(&bundles_root, h1, std::slice::from_ref(&w1));
+        let db =
+            super::super::bundle::day_bundle_key(&bundles_root, day, &[hb0.clone(), hb1.clone()]);
+
+        let rt = MockRt::new(now);
+        for key in [w0, w1, hb0.clone(), hb1.clone(), db.clone()] {
+            rt.keys.borrow_mut().insert(key);
+        }
+
+        let default_query = encode_query(day, day + 86_400, "cmcd_summary");
+        let default_res = files(&rt, &svc, &default_query, Instant::now()).expect("default");
+        let default_files = default_res["files"].as_array().unwrap();
+        assert_eq!(default_files.len(), 1);
+        assert_eq!(default_files[0]["kind"], "day");
+        assert_eq!(default_files[0]["key"], db);
+
+        let no_day_query = format!("{default_query}&allow_day=0");
+        let no_day_res = files(&rt, &svc, &no_day_query, Instant::now()).expect("allow_day=0");
+        let no_day_keys: Vec<&str> = no_day_res["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(no_day_keys, vec![hb0.as_str(), hb1.as_str()]);
+        assert!(no_day_keys.iter().all(|k| k.contains("hour_bundle=")));
+        assert!(no_day_keys.iter().all(|k| !k.contains("day_bundle=")));
+
+        let explicit_day_query = format!("{default_query}&allow_day=1");
+        let explicit_day_res =
+            files(&rt, &svc, &explicit_day_query, Instant::now()).expect("allow_day=1");
+        let explicit_day_files = explicit_day_res["files"].as_array().unwrap();
+        assert_eq!(explicit_day_files.len(), 1);
+        assert_eq!(explicit_day_files[0]["key"], db);
     }
 }
