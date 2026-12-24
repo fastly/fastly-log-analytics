@@ -315,20 +315,22 @@ describe("RUM rows no summary covers", () => {
 
         const wire = await queryRumWireFromRollup(source, { start_time: from, end_time: START + WINDOW });
         expect(wire).not.toBeNull();
-        for (const file of [vitals, errors]) {
+        for (const file of [vitals, errors, summary]) {
           const expectedIdentity = wholeFileIdentity("fixture-session", file, "rum");
           expect(expectedIdentity).toBe(wholeFileIdentity("fixture-session:", file, "rum"));
           expect(fetchFile).toHaveBeenCalledWith(file.key, undefined, {
             identity: expectedIdentity,
             expectedEtag: file.etag,
           });
-          if (mode === "hasFile-hit") {
-            expect(hasFile).toHaveBeenCalledWith(file.key, {
-              identity: expectedIdentity,
-              expectedEtag: file.etag,
-            });
-          } else {
-            expect(hasFile).not.toHaveBeenCalled();
+          if (file !== summary) {
+            if (mode === "hasFile-hit") {
+              expect(hasFile).toHaveBeenCalledWith(file.key, {
+                identity: expectedIdentity,
+                expectedEtag: file.etag,
+              });
+            } else {
+              expect(hasFile).not.toHaveBeenCalled();
+            }
           }
         }
       }

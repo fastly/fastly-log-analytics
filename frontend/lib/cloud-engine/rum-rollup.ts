@@ -1082,7 +1082,10 @@ async function loadMergedRumSummary(
     if (!summary) {
       summary = fetchLanes.run("summary", () => {
         params.signal?.throwIfAborted();
-        return source.fetchFile(file.key, params.signal);
+        return source.fetchFile(file.key, params.signal, {
+          identity: wholeFileIdentity(source.cacheScope, file, "rum"),
+          expectedEtag: file.etag,
+        });
       }).then(({ bytes }) => decodeRumSummary(bytes));
       decoded.set(file.key, summary);
     }

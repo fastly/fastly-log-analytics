@@ -15,6 +15,7 @@ import {
   currentStoreMetaEpoch,
   describeError,
   getStoreStats,
+  isQuotaExceededError,
   recordStoreError,
   resetAndDrainStoreMeta,
   storageEstimate,
@@ -617,12 +618,31 @@ export type BrowserFileSource = FileSource & {
    */
   readDerivedFile(key: string, identity: string): Promise<DerivedFile | null>;
   writeDerivedFile(key: string, identity: string, bytes: ArrayBuffer, meta: string): Promise<void>;
+  /** Waits for queued CacheStorage, OPFS, and filtered-cache writes to settle. */
+  drainPendingStores(): Promise<void>;
 };
 
 export type DerivedFile = { byteLength: number; meta: string; bytes(): Promise<ArrayBuffer> };
 
 const DERIVED_BYTES_HEADER = "x-fla-derived-bytes";
 const DERIVED_META_HEADER = "x-fla-derived-meta";
+const STORED_HEADERS = [
+  "content-type",
+  "etag",
+  "content-length",
+  DERIVED_BYTES_HEADER,
+  DERIVED_META_HEADER,
+] as const;
+
+const sanitizeStoredHeaders = (headers: HeadersInit): Record<string, string> => {
+  const src = new Headers(headers);
+  const out: Record<string, string> = {};
+  for (const name of STORED_HEADERS) {
+    const value = src.get(name);
+    if (value) out[name] = value;
+  }
+  return out;
+};
 
 const DIRECT_CDN_PARQUET_KEY =
   /^(?:[A-Za-z0-9._=-]+\/)*processed\/(?:(?:request|rum|ops|summary|summary_bundle)\/[A-Za-z0-9._=/-]*year=\d{4}\/[A-Za-z0-9._=/-]+\.parquet|bloom\/[A-Za-z0-9._=/-]*year=\d{4}\/[A-Za-z0-9._=/-]+\.bf)$/;
@@ -1088,6 +1108,7 @@ export function browserSource(
           return;
         }
         size = bytes;
+        const safeHeaders = sanitizeStoredHeaders(headers);
         const made = await storeIndex.makeRoom(
           () => (callEpoch === cacheEpoch ? getFileCache() : Promise.resolve(null)),
           bytes,
@@ -1097,7 +1118,7 @@ export function browserSource(
           return;
         }
         room = made;
-        if (!made.ok) {
+        if (!made.ok && made.evicted === 0) {
           await recordStoreError(
             {
               at: Date.now(),
@@ -1116,7 +1137,51 @@ export function browserSource(
         if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
           return;
         }
-        await cache.put(url, new Response(data, { headers }));
+        try {
+          await cache.put(url, new Response(data, { headers: safeHeaders }));
+        } catch (error) {
+          if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
+            return;
+          }
+          if (!isQuotaExceededError(error)) {
+            throw error;
+          }
+          let forced: {
+            ok: boolean;
+            evicted: number;
+            usage: number | null;
+            quota: number | null;
+          };
+          try {
+            forced = await storeIndex.makeRoom(
+              () => (callEpoch === cacheEpoch ? getFileCache() : Promise.resolve(null)),
+              bytes,
+              forgetFile,
+              { force: true },
+            );
+          } catch (evictError) {
+            throw new Error(
+              `${describeError(error)} (eviction failed: ${describeError(evictError)})`,
+            );
+          }
+          if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
+            return;
+          }
+          room = forced;
+          if (forced.evicted === 0) {
+            throw error;
+          }
+          const retry = await body();
+          if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
+            return;
+          }
+          await cache.put(
+            url,
+            new Response(retry.data, {
+              headers: sanitizeStoredHeaders(retry.headers),
+            }),
+          );
+        }
         if (tracked && callEpoch === cacheEpoch) touchStoreIndex(key, bytes);
       } catch (error) {
         if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
@@ -1904,7 +1969,7 @@ export function browserSource(
             if (entryEpoch !== cacheEpoch) {
               throw controller.signal.reason ?? abortError();
             }
-            let hit = await cache?.match(cacheUrl);
+            let hit = await cache?.match(cacheUrl, { ignoreVary: true });
             if (hit && expectedEtag && hit.headers.get("etag") !== expectedEtag) {
               await hit.body?.cancel();
               await cache?.delete(cacheUrl);
@@ -2117,7 +2182,10 @@ export function browserSource(
         const cache = await getFileCache();
         if (!cache || callEpoch !== cacheEpoch) return false;
         const url = `${baseUrl}${fileRequestPath(key)}`;
-        const hit = await cache.match(scopedCacheUrl(url, fileOwnerScope(options), identity));
+        const hit = await cache.match(
+          scopedCacheUrl(url, fileOwnerScope(options), identity),
+          { ignoreVary: true },
+        );
         if (callEpoch !== cacheEpoch || (expectedEtag && hit?.headers.get("etag") !== expectedEtag)) {
           await hit?.body?.cancel();
           return false;
@@ -2301,6 +2369,9 @@ export function browserSource(
     },
     clearMemoryCache() {
       clearClosureMemory();
+    },
+    drainPendingStores() {
+      return closureHandle.drainStoreQueue();
     },
     };
     sourceKeepAlive.set(instance, closureHandle);

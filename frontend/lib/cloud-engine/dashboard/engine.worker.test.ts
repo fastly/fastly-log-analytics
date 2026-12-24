@@ -243,4 +243,51 @@ describe("engine.worker cache scope", () => {
       result: { ok: true },
     });
   });
+
+  it("awaits drainPendingStores before posting rollup, run, and search results", async () => {
+    let releaseDrain!: () => void;
+    let drainGate = new Promise<void>((resolve) => {
+      releaseDrain = resolve;
+    });
+    const drainPendingStores = vi.fn(() => drainGate);
+    browserSource.mockImplementation((_base: string, _opts: unknown, limits: { cacheScope?: string }) => {
+      const source = {
+        cacheScope: limits?.cacheScope,
+        fetchJson: vi.fn(),
+        withOptions: () => source,
+        clearMemoryCache,
+        drainPendingStores,
+      };
+      return source;
+    });
+    const { searchFieldValues } = await import("./engine");
+    vi.mocked(searchFieldValues).mockResolvedValue([{ value: "ok", count: 1 }]);
+    await import("./engine.worker");
+
+    for (const [msg, expected] of [
+      [
+        { id: 21, type: "rollup", path: "/api/origin/aggregates", params: {}, serviceId: "svc-1", cacheScope: "s" },
+        { id: 21, type: "rollupResult", result: { ok: true } },
+      ],
+      [
+        { id: 22, type: "run", options: { serviceId: "svc-1" }, cacheScope: "s" },
+        { id: 22, type: "result", result: { ok: true } },
+      ],
+      [
+        { id: 23, type: "search", options: { serviceId: "svc-1" }, cacheScope: "s" },
+        { id: 23, type: "searchResult", result: [{ value: "ok", count: 1 }] },
+      ],
+    ] as const) {
+      host.postMessage.mockClear();
+      drainPendingStores.mockClear();
+      drainGate = new Promise<void>((resolve) => {
+        releaseDrain = resolve;
+      });
+      host.onmessage!({ data: msg });
+      await vi.waitFor(() => expect(drainPendingStores).toHaveBeenCalledTimes(1));
+      expect(host.postMessage).not.toHaveBeenCalled();
+      releaseDrain();
+      await vi.waitFor(() => expect(host.postMessage).toHaveBeenCalledWith(expected));
+    }
+  });
 });

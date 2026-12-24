@@ -277,6 +277,9 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
         }
       }
     }
+    if (!ctx.signal.aborted) {
+      await baseSource.drainPendingStores?.();
+    }
     ctx.post({ id: msg.id, type: "rollupResult", result });
     return;
   }
@@ -308,12 +311,18 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
       onProgress: (progress: RunProgress) =>
         ctx.post({ id: msg.id, type: "progress", progress }),
     });
+    if (!ctx.signal.aborted) {
+      await source.drainPendingStores?.();
+    }
     ctx.post({ id: msg.id, type: "result", result });
   } else if (msg.type === "search") {
     const result = await searchFieldValues(source, {
       ...msg.options,
       signal: ctx.signal,
     });
+    if (!ctx.signal.aborted) {
+      await source.drainPendingStores?.();
+    }
     ctx.post({ id: msg.id, type: "searchResult", result });
   }
 });
