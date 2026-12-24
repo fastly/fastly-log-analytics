@@ -4,6 +4,7 @@ import { noteDirectRead } from "../direct-reads";
 import { fetchHttpRetrying, HTTP_RETRY_DELAYS_MS } from "../fetch-retry";
 
 const TRANSIENT_OPS_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
+import { parseServerTiming } from "../../call-timeline";
 import {
   dashboardCacheIdentity,
   emitDebugSubCalls,
@@ -12,6 +13,7 @@ import {
   keyFromFileUrl,
   makeRoomForExternalStore,
   openCache,
+  routeVia,
   type BrowserSourceOptions,
 } from "../dashboard/sources";
 import {
@@ -604,12 +606,14 @@ export function browserOpsSource(
           vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
         resolvedOptions?.onApiCall?.({
           source: "Compute API",
+          via: "compute",
           method: "GET",
           path: url,
           status: response?.status ?? null,
           duration_ms: Math.max(0, Math.round(end - start)),
           vcpu_ms: Number.isFinite(vcpuMs) ? vcpuMs : null,
           endpoint,
+          server_timing: parseServerTiming(response?.headers?.get?.("server-timing")),
           page_load_id: pageLoadId,
         });
         emitDebugSubCalls(
@@ -755,23 +759,27 @@ export function browserOpsSource(
             const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const vcpuHeader = response?.headers?.get?.("x-fla-vcpu-ms");
-            const vcpuMs =
+            const rawVcpuMs =
               vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
-            const directCdnMiss = cdn !== null && vcpuMs === null;
+            const vcpuMs = Number.isFinite(rawVcpuMs) ? rawVcpuMs : null;
+            const via = routeVia(cdn, vcpuMs);
+            const directCdnMiss = via === "cdn";
             resolvedOptions?.onApiCall?.({
               source: cdnHit
                 ? "CDN Cache"
                 : directCdnMiss
                   ? "FOS S3"
                   : "Compute API",
+              via,
               method: "GET",
               path,
               status: response.status,
               duration_ms: Math.max(0, Math.round(end - start)),
-              vcpu_ms: Number.isFinite(vcpuMs) ? vcpuMs : null,
+              vcpu_ms: vcpuMs,
               bytes: bytes.byteLength,
               cache: cdnHit ? "cdn" : "miss",
               endpoint: "GET /api/file",
+              server_timing: parseServerTiming(response?.headers?.get?.("server-timing")),
               page_load_id: pageLoadId,
             });
             emitDebugSubCalls(
@@ -1011,23 +1019,27 @@ export function browserOpsSource(
             const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const vcpuHeader = response?.headers?.get?.("x-fla-vcpu-ms");
-            const vcpuMs =
+            const rawVcpuMs =
               vcpuHeader != null && vcpuHeader !== "" ? Number(vcpuHeader) : null;
-            const directCdnMiss = cdn !== null && vcpuMs === null;
+            const vcpuMs = Number.isFinite(rawVcpuMs) ? rawVcpuMs : null;
+            const via = routeVia(cdn, vcpuMs);
+            const directCdnMiss = via === "cdn";
             resolvedOptions?.onApiCall?.({
               source: cdnHit
                 ? "CDN Cache"
                 : directCdnMiss
                   ? "FOS S3"
                   : "Compute API",
+              via,
               method: "GET",
               path,
               status: response.status,
               duration_ms: Math.max(0, Math.round(reqEnd - reqStart)),
-              vcpu_ms: Number.isFinite(vcpuMs) ? vcpuMs : null,
+              vcpu_ms: vcpuMs,
               bytes: bytes.byteLength,
               cache: cdnHit ? "cdn" : "miss",
               endpoint: "GET /api/file",
+              server_timing: parseServerTiming(response?.headers?.get?.("server-timing")),
               page_load_id: pageLoadId,
             });
             emitDebugSubCalls(

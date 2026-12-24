@@ -260,6 +260,11 @@ export function parseVcpuMsHeader(
   return Number.isFinite(n) ? n : null;
 }
 
+export const routeVia = (
+  cdn: string | null,
+  vcpuMs: number | null,
+): "cdn" | "compute" => (cdn !== null && vcpuMs === null ? "cdn" : "compute");
+
 export async function mapLimit<T, R>(
   items: readonly T[],
   limit: number,
@@ -486,6 +491,7 @@ export type BrowserSourceCallEvent = {
   /** Epoch milliseconds, so page and worker calls share one timeline. */
   start_ms?: number;
   server_timing?: ServerTimingEntry[];
+  via?: "cdn" | "compute";
 };
 
 export type BrowserSourceOptions = {
@@ -1471,12 +1477,14 @@ export function browserSource(
           const cdn = response.headers.get("x-fla-cdn-cache");
           const cdnHit = isCdnHit(cdn);
           const vcpuMs = parseVcpuMsHeader(response.headers);
+          const via = routeVia(cdn, vcpuMs);
           options?.onApiCall?.({
             source: cdnHit
               ? "CDN Cache"
-              : cdn !== null && vcpuMs === null
+              : via === "cdn"
                 ? "FOS S3"
                 : "Compute API",
+            via,
             method: "GET",
             path,
             status: 206,
@@ -1614,7 +1622,8 @@ export function browserSource(
             const vcpuMs = parseVcpuMsHeader(response.headers);
             const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
-            const directCdn = cdn !== null && vcpuMs === null;
+            const via = routeVia(cdn, vcpuMs);
+            const directCdn = via === "cdn";
             if (limits.foldFileTelemetry && !directCdn) {
               folded.requests++;
               if (vcpuMs !== null) folded.vcpuMs += vcpuMs;
@@ -1626,6 +1635,7 @@ export function browserSource(
                 : directCdn
                   ? "FOS S3"
                   : "Compute API",
+              via,
               method: "GET",
               path,
               status: response.status,
@@ -1702,6 +1712,7 @@ export function browserSource(
               const vcpuMs = parseVcpuMsHeader(response?.headers);
               options?.onApiCall?.({
                 source: "Compute API",
+                via: "compute",
                 method: "GET",
                 path: url,
                 status: response?.status ?? null,
@@ -1863,13 +1874,15 @@ export function browserSource(
             const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const vcpuMs = parseVcpuMsHeader(response.headers);
-            const directCdn = cdn !== null && vcpuMs === null;
+            const via = routeVia(cdn, vcpuMs);
+            const directCdn = via === "cdn";
             if (limits.foldFileTelemetry && !directCdn) {
               folded.requests += 1;
               if (vcpuMs !== null) folded.vcpuMs += vcpuMs;
             }
             options?.onApiCall?.({
               source: cdnHit ? "CDN Cache" : directCdn ? "FOS S3" : "Compute API",
+              via,
               method: "GET",
               path,
               status: 206,
@@ -2052,7 +2065,8 @@ export function browserSource(
             const cdn = response.headers.get("x-fla-cdn-cache");
             const cdnHit = isCdnHit(cdn);
             const vcpuMs = parseVcpuMsHeader(response.headers);
-            const directCdn = cdn !== null && vcpuMs === null;
+            const via = routeVia(cdn, vcpuMs);
+            const directCdn = via === "cdn";
             if (limits.foldFileTelemetry && !directCdn) {
               folded.requests += 1;
               if (vcpuMs !== null) folded.vcpuMs += vcpuMs;
@@ -2063,6 +2077,7 @@ export function browserSource(
                 : directCdn
                   ? "FOS S3"
                   : "Compute API",
+              via,
               method: "GET",
               path,
               status: response.status,

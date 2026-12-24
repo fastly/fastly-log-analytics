@@ -426,6 +426,7 @@ client.use({
         const endMs = performance.timeOrigin + performance.now();
         debugState.addApiCall({
           source: "Compute",
+          ...(IS_CLOUD_MODE || isCloudMode() ? { via: "compute" as const } : {}),
           method: request.method || "GET",
           path,
           endpoint: `${request.method || "GET"} ${parsedUrl.pathname}`,

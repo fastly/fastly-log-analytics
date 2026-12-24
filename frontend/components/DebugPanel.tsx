@@ -32,6 +32,7 @@ type DebugCall = Omit<ApiDebugCall, 'status' | 'caller' | 'details'> & {
   vcpu_ms?: number | null
   start_ms?: number
   server_timing?: ServerTimingEntry[]
+  via?: 'cdn' | 'compute'
 }
 
 const formatServerTiming = (entries: ServerTimingEntry[]) =>
@@ -316,6 +317,7 @@ export function DebugPanel() {
           vcpu_ms: call.vcpu_ms,
           start_ms: call.start_ms,
           server_timing: call.server_timing,
+          via: call.via,
         }))
       : []),
   ]
@@ -353,7 +355,7 @@ ${q.sql}`).join('\n\n')}`
 
   const callsCopyText = `Fastly API & FOS Calls (${callSummaryText})
 By source: ${callSourceText}
-${calls.map((c) => `[${c.service}] ${c.method} ${c.path} (${c.status}, ${c.time_ms.toFixed(1)}ms)${c.server_timing?.length ? `\nServer-Timing: ${formatServerTiming(c.server_timing)}` : ''}${c.details ? `\nDetails: ${c.details}` : ''}`).join('\n\n')}`
+${calls.map((c) => `[${c.service}${c.via ? ` · ${c.via === 'cdn' ? 'CDN direct' : 'Compute'}` : ''}] ${c.method} ${c.path} (${c.status}, ${c.time_ms.toFixed(1)}ms)${c.server_timing?.length ? `\nServer-Timing: ${formatServerTiming(c.server_timing)}` : ''}${c.details ? `\nDetails: ${c.details}` : ''}`).join('\n\n')}`
 
   return (
     <div className="mt-12 border-t pt-8 space-y-8 pb-12">
@@ -594,6 +596,24 @@ ${calls.map((c) => `[${c.service}] ${c.method} ${c.path} (${c.status}, ${c.time_
                         <Badge variant="outline" className={`text-[10px] ${c.service === 'FOS' ? 'bg-blue-500/10 text-blue-500 border-blue-500/20' : 'bg-orange-500/10 text-orange-500 border-orange-500/20'}`}>
                           {c.service}
                         </Badge>
+                        {c.via === 'cdn' && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30"
+                            title="Bypassed Compute via front VCL"
+                          >
+                            CDN direct
+                          </Badge>
+                        )}
+                        {c.via === 'compute' && (
+                          <Badge
+                            variant="outline"
+                            className="text-[10px] bg-amber-500/10 text-amber-700 dark:text-amber-400 border-amber-500/30"
+                            title="Executed on Fastly Compute"
+                          >
+                            Compute
+                          </Badge>
+                        )}
                         {c.caller && (
                           <Badge variant="secondary" className="text-[10px] font-mono opacity-80">
                             {c.caller}()

@@ -308,6 +308,7 @@ export interface ApiCallEntry {
   /** Epoch milliseconds, comparable across the page and its workers. */
   start_ms?: number
   server_timing?: ServerTimingEntry[]
+  via?: 'cdn' | 'compute'
 }
 
 interface QueryTelemetryEntry {
