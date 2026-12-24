@@ -392,7 +392,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   wholeBelowBytes: 512 * 1024,
 });
 
-/** Narrower summary projection for /insights baseline (omits window-only oip and ip_win counters). */
+/** Narrower summary projection for /insights baseline (omits window-only oip, dims bytes/ost, and ip_win counters). */
 export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   groups: [
     "dims", "series5", "all_fields", "all_fields_ip", "field_totals", "field_ip_totals",
@@ -401,7 +401,6 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
   columns: [
     "count", "requests", "errors", "resp_bytes_sum",
     "status_5xx", "hit_requests", "miss_requests", "pass_requests", CACHE_V2_COLUMN,
-    "ost_5xx_count", "ost_total_count",
     "ploss_sum", "ploss_count", "rttvar_sum", "rttvar_count", "retrans_sum", "retrans_count",
     "elapsed_sum", "elapsed_count", "elapsed_hist", "overhead_hist",
     "ip_sketch", "auth_path_sketch", "not_found_path_sketch",
@@ -410,14 +409,12 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     count: ["all_fields", "field_totals", "ins_url", "ins_ip", "ins_asn"],
     requests: ["dims", "series5", "ins_url", "ins_ip", "ins_asn", "shield_routes", "crawler_ua"],
     errors: ["dims", "ins_ip"],
-    resp_bytes_sum: ["dims", "crawler_ua"],
+    resp_bytes_sum: ["crawler_ua"],
     status_5xx: ["ins_url"],
     hit_requests: ["ins_url"],
     miss_requests: ["ins_url"],
     pass_requests: ["ins_url"],
     [CACHE_V2_COLUMN]: ["ins_url"],
-    ost_5xx_count: ["dims"],
-    ost_total_count: ["dims"],
     ploss_sum: ["ins_asn"],
     ploss_count: ["ins_asn"],
     rttvar_sum: ["ins_asn"],
@@ -1804,45 +1801,100 @@ export async function insightsFromRollup(
     }
     return clipped;
   };
-  const fetchPair = async (fromStart: number, fromWindow: number, toEnd: number) => {
+  const fetchPair = async (
+    fromStart: number,
+    fromWindow: number,
+    toEnd: number,
+    priorSummaries?: { endMs: number; files: ManifestFile[] },
+  ): Promise<{
+    wRes: RollupResult | null;
+    bRes: RollupResult | null;
+    summaries: ManifestFile[] | null;
+  }> => {
+    const effectiveFromStart = Number.isFinite(earliestHourMs)
+      ? Math.max(fromStart, earliestHourMs)
+      : fromStart;
     const splitDay = Math.floor(fromWindow / DAY_MS) * DAY_MS;
     const splitsCoveredDay =
-      fromWindow % DAY_MS !== 0 && fromStart <= splitDay && toEnd >= splitDay + DAY_MS;
+      fromWindow % DAY_MS !== 0 && effectiveFromStart <= splitDay && toEnd >= splitDay + DAY_MS;
+    const isDayBundleFile = (file: ManifestFile) =>
+      file.kind === "day" || file.key.includes("/day_bundle=");
+    const canReusePrior = Boolean(
+      priorSummaries
+      && priorSummaries.endMs < toEnd
+      && !priorSummaries.files.some((file) => {
+        if (!isDayBundleFile(file)) return false;
+        const s = Date.parse(file.start);
+        const e = Date.parse(file.end);
+        return (s < effectiveFromStart && e > effectiveFromStart) || (s < fromWindow && e > fromWindow);
+      }),
+    );
 
     // Fetch view=summary first so multi-day (8d) ranges do not paginate or truncate
     // raw file listings for days already covered by day_bundle/hour_bundle summaries.
+    let allSummaries: ManifestFile[];
     let windowSummaries: ManifestFile[];
     let baselineSummaries: ManifestFile[];
     try {
-      if (splitsCoveredDay) {
-        const [wSum, bSum] = await Promise.all([
-          fetchManifest(source.fetchJson, isoFloor(fromWindow), isoCeil(toEnd), signal, undefined, "summary"),
-          fetchManifest(source.fetchJson, isoFloor(fromStart), isoCeil(fromWindow), signal, undefined, "summary"),
+      if (priorSummaries && canReusePrior) {
+        const [tailSum] = await Promise.all([
+          fetchManifest(source.fetchJson, isoFloor(priorSummaries.endMs), isoCeil(toEnd), signal, undefined, "summary"),
           loadAsnNames(),
         ]);
-        if (!wSum.complete || !bSum.complete) return [null, null] as const;
+        if (!tailSum.complete) return { wRes: null, bRes: null, summaries: null };
+        const merged = new Map<string, ManifestFile>();
+        for (const f of priorSummaries.files) merged.set(f.key, f);
+        for (const f of tailSum.files) merged.set(f.key, f);
+        allSummaries = [...merged.values()];
+        windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);
+        baselineSummaries = effectiveFromStart >= fromWindow
+          ? []
+          : filesOverlapping(allSummaries, effectiveFromStart, fromWindow);
+      } else if (effectiveFromStart >= fromWindow) {
+        const [wSum] = await Promise.all([
+          fetchManifest(source.fetchJson, isoFloor(fromWindow), isoCeil(toEnd), signal, undefined, "summary"),
+          loadAsnNames(),
+        ]);
+        if (!wSum.complete) return { wRes: null, bRes: null, summaries: null };
+        allSummaries = wSum.files;
+        windowSummaries = wSum.files;
+        baselineSummaries = [];
+      } else if (splitsCoveredDay) {
+        const [wSum, bSum] = await Promise.all([
+          fetchManifest(source.fetchJson, isoFloor(fromWindow), isoCeil(toEnd), signal, undefined, "summary"),
+          fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), isoCeil(fromWindow), signal, undefined, "summary"),
+          loadAsnNames(),
+        ]);
+        if (!wSum.complete || !bSum.complete) return { wRes: null, bRes: null, summaries: null };
+        const merged = new Map<string, ManifestFile>();
+        for (const f of bSum.files) merged.set(f.key, f);
+        for (const f of wSum.files) merged.set(f.key, f);
+        allSummaries = [...merged.values()];
         windowSummaries = wSum.files;
         baselineSummaries = bSum.files;
       } else {
         const [supersetSummaries] = await Promise.all([
-          fetchManifest(source.fetchJson, isoFloor(fromStart), isoCeil(toEnd), signal, undefined, "summary"),
+          fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), isoCeil(toEnd), signal, undefined, "summary"),
           loadAsnNames(),
         ]);
-        if (!supersetSummaries.complete) return [null, null] as const;
+        if (!supersetSummaries.complete) return { wRes: null, bRes: null, summaries: null };
+        allSummaries = supersetSummaries.files;
         windowSummaries = filesOverlapping(supersetSummaries.files, fromWindow, toEnd);
-        baselineSummaries = filesOverlapping(supersetSummaries.files, fromStart, fromWindow);
+        baselineSummaries = filesOverlapping(supersetSummaries.files, effectiveFromStart, fromWindow);
       }
     } catch (error) {
-      if (error instanceof IncompleteManifestError) return [null, null] as const;
+      if (error instanceof IncompleteManifestError) return { wRes: null, bRes: null, summaries: null };
       throw error;
     }
 
     const baselineSpec = spec === INSIGHTS_SUMMARY_SPEC ? INSIGHTS_BASELINE_SUMMARY_SPEC : spec;
     const wCoverage = planBundleCoverage(windowSummaries, fromWindow, toEnd);
     const bCoverage = planBundleCoverage(baselineSummaries, fromStart, fromWindow);
+    const wUncovered = clipPreHistory(wCoverage.uncovered);
+    const bUncovered = clipPreHistory(bCoverage.uncovered);
     const bInMemKey = baselineCacheKey(source.cacheScope, fromStart, fromWindow, baselineSpec);
     const coveredBaselineManifest: PrefetchedRollupManifest | null =
-      bCoverage.uncovered.length === 0
+      effectiveFromStart < fromWindow && bUncovered.length === 0
         ? {
             raw: { files: [], complete: true },
             summaries: { files: baselineSummaries, complete: true },
@@ -1858,7 +1910,7 @@ export async function insightsFromRollup(
     if (!cachedBaseline && coveredBaselineManifest) {
       cachedBaseline = await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, coveredBaselineManifest);
     }
-    const uncovered = clipPreHistory([...bCoverage.uncovered, ...wCoverage.uncovered]);
+    const uncovered = [...bUncovered, ...wUncovered];
     if (uncovered.length) {
       if (wCoverage.bundles.length) {
         prefetchSummaryRollups(source, wCoverage.bundles, spec ?? undefined, signal);
@@ -1868,7 +1920,7 @@ export async function insightsFromRollup(
       }
     }
     const allRaw = await fetchUncoveredRawFiles(source, uncovered, signal);
-    if (!allRaw) return [null, null] as const;
+    if (!allRaw) return { wRes: null, bRes: null, summaries: allSummaries };
 
     const windowManifest: PrefetchedRollupManifest = {
       raw: { files: filesOverlapping(allRaw, fromWindow, toEnd), complete: true },
@@ -1885,8 +1937,10 @@ export async function insightsFromRollup(
       cachedBaseline = getCachedBaselineRollup(bInMemKey, baselineRevision);
     }
 
-    const persistedBaseline = cachedBaseline
-      ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest);
+    const persistedBaseline = effectiveFromStart >= fromWindow
+      ? null
+      : (cachedBaseline
+        ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest));
     const emptyBaseline =
       !persistedBaseline &&
       baselineManifest.raw.complete &&
@@ -1917,7 +1971,7 @@ export async function insightsFromRollup(
       return certified.result ? certified : initial;
     };
     const [wOutcome, bOutcome] = await Promise.all([
-      queryWithCertification(fromWindow, toEnd, spec, windowManifest, clipPreHistory(wCoverage.uncovered)),
+      queryWithCertification(fromWindow, toEnd, spec, windowManifest, wUncovered),
       persistedBaseline
         ? Promise.resolve({ result: persistedBaseline, manifest: baselineManifest })
         : emptyBaseline
@@ -1936,7 +1990,7 @@ export async function insightsFromRollup(
               } as RollupResult,
               manifest: baselineManifest,
             })
-          : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest, clipPreHistory(bCoverage.uncovered)),
+          : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest, bUncovered),
     ]);
     const wRes = wOutcome.result;
     const computedBaseline = bOutcome.result;
@@ -1951,7 +2005,7 @@ export async function insightsFromRollup(
     if (!emptyBaseline) {
       setCachedBaselineRollup(bInMemKey, computedBaseline, usedBaselineRevision);
     }
-    return [wRes, computedBaseline] as const;
+    return { wRes, bRes: computedBaseline, summaries: allSummaries };
   };
 
   const alignedEnd = Math.floor(end / HOUR_MS) * HOUR_MS;
@@ -1964,20 +2018,23 @@ export async function insightsFromRollup(
   let effectiveEnd = end;
   let windowResult: RollupResult | null = null;
   let baselineResult: RollupResult | null = null;
+  let alignedSummaries: { endMs: number; files: ManifestFile[] } | undefined;
   if (canAlignToCompletedHour) {
     const alignedWindowStart = alignedEnd - windowHours * HOUR_MS;
     const alignedStart = alignedWindowStart - baselineHours * HOUR_MS;
-    const [wRes, bRes] = await fetchPair(alignedStart, alignedWindowStart, alignedEnd);
-    if (wRes && bRes && sumTotalRequests(wRes.rollup) > 0) {
-      windowResult = wRes;
-      baselineResult = bRes;
+    const aligned = await fetchPair(alignedStart, alignedWindowStart, alignedEnd);
+    if (aligned.wRes && aligned.bRes && sumTotalRequests(aligned.wRes.rollup) > 0) {
+      windowResult = aligned.wRes;
+      baselineResult = aligned.bRes;
       effectiveEnd = alignedEnd;
+    } else if (aligned.summaries) {
+      alignedSummaries = { endMs: alignedEnd, files: aligned.summaries };
     }
   }
   if (!windowResult || !baselineResult) {
-    const [wRes, bRes] = await fetchPair(start, windowStart, end);
-    windowResult = wRes;
-    baselineResult = bRes;
+    const fallback = await fetchPair(start, windowStart, end, alignedSummaries);
+    windowResult = fallback.wRes;
+    baselineResult = fallback.bRes;
     effectiveEnd = end;
   }
   if (!windowResult || !baselineResult) return null;

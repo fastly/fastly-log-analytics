@@ -2575,6 +2575,177 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(p.get("to")).toBe(new Date(gapHour + HOUR).toISOString());
   });
 
+  it("avoids splitting a mid-day boundary when earliest_log_at starts after splitDay", async () => {
+    const END = Date.UTC(2025, 0, 9, 3, 0, 0);
+    const earliestHourMs = Date.UTC(2025, 0, 8, 1, 0, 0);
+    const preHistoryHours: number[] = [];
+    for (let h = Date.UTC(2025, 0, 1, 0, 0, 0); h < earliestHourMs; h += HOUR) {
+      preHistoryHours.push(h);
+    }
+    const { src, rawCalls, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      missingHourStartsMs: preHistoryHours,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(earliestHourMs + 15 * 60_000).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.window_total_requests).toBeGreaterThan(0);
+    expect(result!.rollup.data_from).toBe(new Date(earliestHourMs).toISOString());
+    expect(summaryCalls).toHaveLength(1);
+    expect(rawCalls).toHaveLength(0);
+    const params = new URL(summaryCalls[0], "http://x").searchParams;
+    expect(params.get("from")).toBe(new Date(earliestHourMs).toISOString());
+    expect(params.get("to")).toBe(new Date(END).toISOString());
+  });
+
+  it("skips baseline view=summary listing when earliest_log_at is at or after windowStart", async () => {
+    const END = Date.UTC(2025, 0, 9, 3, 0, 0);
+    const windowStartMs = END - 24 * HOUR;
+    const preHistoryHours: number[] = [];
+    for (let h = Date.UTC(2025, 0, 1, 0, 0, 0); h < windowStartMs; h += HOUR) {
+      preHistoryHours.push(h);
+    }
+    const { src, rawCalls, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      missingHourStartsMs: preHistoryHours,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(windowStartMs).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    expect(result!.window_total_requests).toBeGreaterThan(0);
+    expect(result!.rollup.data_from).toBe(new Date(windowStartMs).toISOString());
+    expect(summaryCalls).toHaveLength(1);
+    expect(rawCalls).toHaveLength(0);
+    const params = new URL(summaryCalls[0], "http://x").searchParams;
+    expect(params.get("from")).toBe(new Date(windowStartMs).toISOString());
+    expect(params.get("to")).toBe(new Date(END).toISOString());
+  });
+
+  it("reuses aligned view=summary listing when completed-hour window is empty and falls back to open hour", async () => {
+    const ALIGNED_END = Date.UTC(2025, 0, 9, 7, 0, 0);
+    const MID_HOUR_END = ALIGNED_END + 30 * 60_000;
+    const baseStart = ALIGNED_END - 48 * HOUR;
+    const baseEnd = ALIGNED_END - 24 * HOUR;
+    const bufs: Record<string, ArrayBuffer> = {};
+    const hourBundles: { key: string; start: string; end: string; size: number; rows: number; kind: "hour"; sources: number }[] = [];
+    for (let h = baseStart; h < baseEnd; h += HOUR) {
+      const dt = new Date(h);
+      const y = dt.getUTCFullYear();
+      const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+      const day = String(dt.getUTCDate()).padStart(2, "0");
+      const hh = String(dt.getUTCHours()).padStart(2, "0");
+      const key = `processed/summary_bundle/request/year=${y}/month=${m}/day=${day}/hour_bundle=${hh}-c4-n800-h0000000000000003.parquet`;
+      bufs[key] = sampleHourBuf;
+      hourBundles.push({
+        key,
+        start: new Date(h).toISOString(),
+        end: new Date(h + HOUR).toISOString(),
+        size: sampleHourBuf.byteLength,
+        rows: 800,
+        kind: "hour",
+        sources: 4,
+      });
+    }
+    const openKey = `processed/request/raw-${ALIGNED_END}.parquet`;
+    const openBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(ALIGNED_END + 60_000), new Date(ALIGNED_END + 120_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(200)] },
+        { name: "url", type: "STRING", data: ["/ok", "/ok"] },
+        { name: "ip", type: "STRING", data: ["1.1.1.1", "1.1.1.1"] },
+        { name: "req_header_bytes", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "ttl", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "hits", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "age", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "oretries", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "oconnect_ms", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "ottfb", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "ploss", type: "DOUBLE", data: [0.0, 0.0] },
+        { name: "rtt_var", type: "INT64", data: [BigInt(0), BigInt(0)] },
+        { name: "retrans", type: "DOUBLE", data: [0.0, 0.0] },
+        { name: "transport", type: "STRING", data: ["tcp", "tcp"] },
+        { name: "cache", type: "STRING", data: ["MISS", "MISS"] },
+        { name: "p_type", type: "STRING", data: ["", ""] },
+        { name: "resp_header_content_encoding", type: "STRING", data: ["", ""] },
+      ],
+    });
+    bufs[openKey] = openBuf;
+    const rawFiles = [{
+      key: openKey,
+      start: new Date(ALIGNED_END).toISOString(),
+      end: new Date(MID_HOUR_END).toISOString(),
+      size: openBuf.byteLength,
+      rows: 2,
+    }];
+    const summaryCalls: string[] = [];
+    const src = {
+      cacheScope: `align-reuse-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        const fromMs = Date.parse(params.get("from")!);
+        const toMs = Date.parse(params.get("to")!);
+        const isSummary = params.get("view") === "summary";
+        if (isSummary) summaryCalls.push(url);
+        const pool = isSummary ? hourBundles : rawFiles;
+        return {
+          files: pool.filter((f) => Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs),
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_END });
+    try {
+      const result = await insightsFromRollup(
+        withSettings({
+          ...body,
+          clamp_end: new Date(MID_HOUR_END).toISOString(),
+          window_size_hrs: 24,
+          baseline_hours: 24,
+          earliest_log_at: new Date(Date.UTC(2025, 0, 7, 0, 0, 0)).toISOString(),
+        }),
+        [],
+        src,
+        signal,
+      );
+      expect(result).not.toBeNull();
+      expect(result!.window_end).toBe(new Date(MID_HOUR_END).toISOString());
+      expect(result!.window_total_requests).toBe(2);
+      // 2 aligned split calls + 1 tail call for [07:00Z, 07:30Z), never re-listing [Jan 7 07:30Z, Jan 9 07:00Z).
+      expect(summaryCalls).toHaveLength(3);
+      const tailParams = new URL(summaryCalls[2], "http://x").searchParams;
+      expect(tailParams.get("from")).toBe(new Date(ALIGNED_END).toISOString());
+      expect(tailParams.get("to")).toBe(new Date(MID_HOUR_END).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("decodeRollup with INSIGHTS_SUMMARY_SPEC skips non-insights dims and all_fields", async () => {
     const full = await decodeRollup(sampleHourBuf, 300_000);
     const filtered = await decodeRollup(sampleHourBuf, 300_000, INSIGHTS_SUMMARY_SPEC);
@@ -3437,6 +3608,9 @@ const defaultCtx = {
     expect([...(INSIGHTS_BASELINE_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(["city", "proto"]);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_attempts")).toBe(false);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("ip_total_reqs")).toBe(false);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("ost_5xx_count")).toBe(false);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("ost_total_count")).toBe(false);
+    expect([...(INSIGHTS_BASELINE_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["crawler_ua"]);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("auth_path_sketch")).toBe(true);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.columns.has("not_found_path_sketch")).toBe(true);
 
