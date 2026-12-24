@@ -208,7 +208,7 @@ export function runDeploy({ token, selectedService, config, setIsDeploying, star
     cdn_domain_generated: Boolean(config.cdn_domain_generated),
     terraform_managed: Boolean(config.terraform_managed),
   }
-  if (config.cdn_prefix) body.cdn_url = `https://${config.cdn_prefix}.global.ssl.fastly.net`
+  if (config.cdn_prefix) body.cdn_url = `https://${config.cdn_prefix}.freetls.fastly.net`
   if (config.capture === "attached") body.capture = "attached"
   else if (config.terraform_managed || config.capture === "terraform") body.capture = "terraform"
   start("/api/provision/execute", body)

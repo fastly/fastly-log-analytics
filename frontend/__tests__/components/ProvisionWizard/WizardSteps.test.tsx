@@ -1147,7 +1147,7 @@ describe('runDeploy', () => {
       token: 'TOK', service_id: 'svc-1', service_name: 'svc', endpoint_name: 'My EP',
       fos_bucket_name: 'fla-000000000000000000000001', sample_rate: '1', log_period: '60',
       snapshot_interval_minutes: 5,
-      cdn_url: 'https://mycdn.global.ssl.fastly.net',
+      cdn_url: 'https://mycdn.freetls.fastly.net',
     })
 
     const noCdn = makeArgs({ config: { ...FULL_CONFIG, cdn_prefix: '', snapshot_interval_minutes: 60, faro_version: '1.9.0', log_fields: { groups: ['core', 'http'] } } })

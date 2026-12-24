@@ -335,9 +335,10 @@ def provision_check_domain(prefix: str = Query(...), is_custom: bool = Query(Fal
             }
         domain = f"{prefix}.global.ssl.fastly.net"
 
+    from backend.provision.opaque_names import fastly_service_domain_for_host
     from backend.utils.telemetry import debug_envelope
 
-    available, reason = _check_domain_available(domain)
+    available, reason = _check_domain_available(fastly_service_domain_for_host(domain))
     result: dict[str, Any] = {"available": available}
     if reason:
         result["reason" if not available else "note"] = reason
@@ -956,7 +957,13 @@ def provision_execute(req: ProvisionExecuteRequest):
         raise HTTPException(status_code=400, detail=make_error("invalid_log_period", str(e)))
 
     _validate_provision_vcl_inputs(cfg, strict_rum_path=True)
-    from backend.provision.opaque_names import generate_opaque_bucket_name, generate_opaque_cdn_prefix
+    from backend.provision.opaque_names import (
+        GLOBAL_SSL_SUFFIX,
+        fastly_service_domain_for_host,
+        generate_opaque_bucket_name,
+        generate_opaque_cdn_prefix,
+        public_host_for_domain,
+    )
 
     existing_cfg = svcconfig.load_config(req.service_id) or {}
     existing_bucket = (existing_cfg.get("fos_bucket") or "").strip()
@@ -979,19 +986,23 @@ def provision_execute(req: ProvisionExecuteRequest):
 
     if cfg.get("cdn_url"):
         cfg["cdn_url"], domain = _validate_and_normalize_cdn_url(cfg["cdn_url"])
+        service_domain = fastly_service_domain_for_host(domain)
+        cfg["cdn_url"] = f"https://{public_host_for_domain(service_domain)}"
         if req.cdn_domain_generated:
             cfg["_system_generated_cdn_domain"] = True
-        available, reason = _check_domain_available(domain, timeout=5)
+        available, reason = _check_domain_available(service_domain, timeout=5)
         if not available and reason and "DNS" not in reason:
             if req.cdn_domain_generated:
-                cfg["cdn_url"] = f"https://{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
+                cfg["cdn_url"] = (
+                    f"https://{public_host_for_domain(f'{generate_opaque_cdn_prefix()}{GLOBAL_SSL_SUFFIX}')}"
+                )
             else:
                 raise HTTPException(
                     status_code=400,
-                    detail=make_error("domain_unavailable", reason, domain=domain),
+                    detail=make_error("domain_unavailable", reason, domain=service_domain),
                 )
     else:
-        cfg["cdn_url"] = f"https://{generate_opaque_cdn_prefix()}.global.ssl.fastly.net"
+        cfg["cdn_url"] = f"https://{public_host_for_domain(f'{generate_opaque_cdn_prefix()}{GLOBAL_SSL_SUFFIX}')}"
         cfg["_system_generated_cdn_domain"] = True
 
     cfg["cdn_secret"] = secrets.token_urlsafe(24)

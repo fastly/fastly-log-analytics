@@ -2025,7 +2025,7 @@ def test_wizard_yes_mode_builds_complete_config_with_defaults():
     assert cfg["sample_rate"] == 100
     assert cfg["edge_only"] is True
     assert cfg["cdn_url"].startswith("https://fla-")
-    assert cfg["cdn_url"].endswith(".global.ssl.fastly.net")
+    assert cfg["cdn_url"].endswith(".freetls.fastly.net")
     assert "svc-1" not in cfg["cdn_url"]
     assert cfg["fos_bucket_name"] not in cfg["cdn_url"]
     assert cfg["delete_after"] is True

@@ -86,6 +86,16 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
     return isCustom ? prefix : `${prefix}.global.ssl.fastly.net`
   }, [prefix, isCustom])
 
+  const publicDomain = React.useMemo(() => {
+    if (!prefix) return ''
+    if (!isCustom) return `${prefix}.freetls.fastly.net`
+    const trimmed = prefix.replace(/\.+$/, '')
+    if (trimmed.length > '.global.ssl.fastly.net'.length && trimmed.toLowerCase().endsWith('.global.ssl.fastly.net')) {
+      return `${trimmed.slice(0, -'.global.ssl.fastly.net'.length)}.freetls.fastly.net`
+    }
+    return prefix
+  }, [prefix, isCustom])
+
   const serviceName = isServiceNameEdited
     ? serviceNameDraft
     : computedDomain
@@ -258,9 +268,15 @@ function DeployRemoteFrontendDialogBody({ onClose }: { onClose: () => void }) {
                 <div className="grid grid-cols-2 gap-y-2 gap-x-4 pt-1 border-t border-border/50">
                   <div>
                     <p className="text-[10px] text-muted-foreground uppercase">Target Domain</p>
-                    <p className="font-mono text-[11px] truncate mt-0.5" title={computedDomain}>
-                      {computedDomain}
+                    <p className="font-mono text-[11px] truncate mt-0.5" title={publicDomain}>
+                      {publicDomain}
                     </p>
+                    {!isCustom && publicDomain && (
+                      <p className="text-[10px] text-muted-foreground mt-0.5">
+                        Registers <span className="font-mono">{computedDomain}</span> on Fastly; serves HTTP/2 at{' '}
+                        <span className="font-mono">https://{publicDomain}</span>.
+                      </p>
+                    )}
                   </div>
                   <div>
                     <p className="text-[10px] text-muted-foreground uppercase">Origin Backend</p>

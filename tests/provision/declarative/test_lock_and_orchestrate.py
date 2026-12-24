@@ -398,7 +398,7 @@ def test_reconcile_cdn_service_state_missing_and_dry_run_create(
         orchestrate.reconcile_cdn_service_state(SID, "tok", status_cb=msgs.append, on_created=created.append)
     assert created == ["cdn_new"]
     assert any("CDN domain collision" in m for m in msgs)
-    assert svcconfig.load_config(SID)["cdn_url"] == "https://cdn-retry-ok.global.ssl.fastly.net"
+    assert svcconfig.load_config(SID)["cdn_url"] == "https://cdn-retry-ok.freetls.fastly.net"
 
 
 def test_verify_readiness_probe_guards_and_exhaustion(monkeypatch: pytest.MonkeyPatch) -> None:

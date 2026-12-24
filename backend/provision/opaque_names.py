@@ -14,8 +14,26 @@ import secrets
 OPAQUE_PREFIX = "fla"
 OPAQUE_ENTROPY_BYTES = 12
 MAX_COLLISION_ATTEMPTS = 5
+GLOBAL_SSL_SUFFIX = ".global.ssl.fastly.net"
+FREETLS_SUFFIX = ".freetls.fastly.net"
 _MAX_DNS_LABEL_LEN = 63
 _HEX_LEN = OPAQUE_ENTROPY_BYTES * 2
+
+
+def public_host_for_domain(domain: str) -> str:
+    """Map ``*.global.ssl.fastly.net`` to its HTTP/2 ``*.freetls.fastly.net`` host."""
+    trimmed = domain.rstrip(".")
+    if len(trimmed) > len(GLOBAL_SSL_SUFFIX) and trimmed.lower().endswith(GLOBAL_SSL_SUFFIX):
+        return f"{trimmed[: -len(GLOBAL_SSL_SUFFIX)]}{FREETLS_SUFFIX}"
+    return domain
+
+
+def fastly_service_domain_for_host(host: str) -> str:
+    """Map ``*.freetls.fastly.net`` back to the ``*.global.ssl.fastly.net`` domain Fastly registers."""
+    trimmed = host.rstrip(".")
+    if len(trimmed) > len(FREETLS_SUFFIX) and trimmed.lower().endswith(FREETLS_SUFFIX):
+        return f"{trimmed[: -len(FREETLS_SUFFIX)]}{GLOBAL_SSL_SUFFIX}"
+    return host
 
 
 def generate_opaque_label(prefix: str = OPAQUE_PREFIX) -> str:
@@ -35,7 +53,7 @@ def generate_opaque_bucket_name() -> str:
 
 
 def generate_opaque_cdn_prefix() -> str:
-    """Return an independent opaque ``.global.ssl.fastly.net`` subdomain prefix."""
+    """Return an independent opaque Fastly subdomain prefix (registered at ``.global.ssl.fastly.net``, served over HTTP/2 at ``.freetls.fastly.net``)."""
     return generate_opaque_label(OPAQUE_PREFIX)
 
 

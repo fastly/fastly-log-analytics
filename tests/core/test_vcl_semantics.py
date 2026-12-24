@@ -900,9 +900,15 @@ def test_deploy_and_delete_remote_frontend_variants():
     assert res == {
         "service_id": "service123",
         "version": 1,
-        "domain_name": "test-domain.global.ssl.fastly.net",
+        "domain_name": "test-domain.freetls.fastly.net",
         "origin_host": "1.2.3.4",
     }
+    assert any(
+        m == "POST"
+        and p == "/service/service123/version/1/domain"
+        and b == {"name": "test-domain.global.ssl.fastly.net"}
+        for m, p, b in calls
+    )
     assert len(calls) == 7
 
     responses_ssl = [{"id": "service123"}, {"number": 1}, {}, {}, {}, {}, {"active": True}]

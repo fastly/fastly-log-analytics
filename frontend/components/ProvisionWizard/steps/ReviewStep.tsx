@@ -196,10 +196,16 @@ export function ExecuteStep({ s }: { s: WizardState }) {
                       label="Domain"
                       value={
                         config.cdn_prefix
-                          ? `${config.cdn_prefix}.global.ssl.fastly.net`
-                          : "Auto-generated opaque name"
+                          ? `${config.cdn_prefix}.freetls.fastly.net`
+                          : "Auto-generated opaque name (HTTP/2)"
                       }
                     />
+                    {config.cdn_prefix && (
+                      <ReviewItem
+                        label="Fastly Service Domain"
+                        value={`${config.cdn_prefix}.global.ssl.fastly.net`}
+                      />
+                    )}
                     <ReviewItem label="Shield POP" value={SHIELD_LABELS[config.cdn_shield] || "None"} />
                   </ReviewContent>
                 </ReviewCard>
