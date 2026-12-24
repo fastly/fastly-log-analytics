@@ -3233,7 +3233,7 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
         if iid == "network_asn_health":
             assert "quantileTDigest(0.95)(" in rendered
 
-    # low_and_slow checks scope, time bounds, and client_ip sample before probe substring matching.
+    # low_and_slow keeps time-free probe PREWHERE while enforcing scope and client_ip sample in WHERE.
     ls_sql = sql_queries._base_sql(
         sql_queries.DETECTIONS["low_and_slow"],
         "low_and_slow",
@@ -3244,9 +3244,11 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
         window_end=now,
         row_sample_stride=4,
     )
-    ls_pre = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE (", 1)[0]
-    assert ls_pre.index("service_id=") < ls_pre.index("multiSearchAnyCaseInsensitive(url,")
-    assert ls_pre.index("cityHash64(client_ip) % 4 = 0") < ls_pre.index("multiSearchAnyCaseInsensitive(url,")
+    ls_pre, ls_where = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert ls_pre.startswith("multiSearchAnyCaseInsensitive(url,")
+    assert "service_id=" not in ls_pre
+    assert "service_id=" in ls_where
+    assert "client_ip != '' AND cityHash64(client_ip) % 4 = 0" in ls_where
 
     # Sampled batch_beaconing pushes hash predicate into PREWHERE and scans base once.
     bcn_sql, _ = _build_beaconing(
