@@ -96,6 +96,26 @@ describe("Cloud administrative wire parity", () => {
     });
     const res = await cloudAdminWire(request("/api/admin/ingested-files"));
     expect(adminRequest).not.toHaveBeenCalled();
+    expect(queryOpsLogs).toHaveBeenCalledWith(
+      "ingest_files",
+      { from: expect.any(String), to: expect.any(String) },
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        columns: [
+          "timestamp",
+          "event_id",
+          "service_id",
+          "raw_key",
+          "raw_size",
+          "rows",
+          "status",
+          "raw_deleted",
+          "raw_deleted_at",
+          "dataset",
+          "state_version",
+        ],
+      }),
+    );
     expect(await res!.json()).toMatchObject({
       complete: true,
       files: [

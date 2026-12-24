@@ -1,4 +1,5 @@
 import { createSharedRequests } from "../shared-request";
+import type { Manifest, ManifestFile } from "../dashboard/manifest";
 import type { FosDeletionsFold, IngestLifecycleFold } from "./ingest-lifecycle";
 
 export class OpsRangeUnsupportedError extends Error {
@@ -9,19 +10,240 @@ export class OpsRangeUnsupportedError extends Error {
 }
 
 const MAX_DECODED_PARQUET_ENTRIES = 512;
+const OPS_MANIFEST_TTL_MS = 15_000;
+const MAX_OPS_MANIFEST_ENTRIES = 64;
 const decodedParquetCache = new Map<string, Record<string, unknown>[]>();
 const sharedDecodedParquet = createSharedRequests<Record<string, unknown>[]>();
 const ingestFoldCache = new Map<string, IngestLifecycleFold>();
 const sharedIngestFolds = createSharedRequests<IngestLifecycleFold>();
 const fosDeletionsFoldCache = new Map<string, FosDeletionsFold>();
 const sharedFosDeletionsFolds = createSharedRequests<FosDeletionsFold>();
+
+interface SettledOpsManifest {
+  scopeKey: string;
+  fromMs: number;
+  toMs: number;
+  at: number;
+  manifest: Manifest;
+}
+
+interface InFlightOpsManifest {
+  scopeKey: string;
+  fromMs: number;
+  toMs: number;
+  gen: number;
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<Manifest>;
+}
+
+const settledOpsManifests = new Map<string, SettledOpsManifest>();
+const inFlightOpsManifests = new Set<InFlightOpsManifest>();
 let decodedCacheGeneration = 0;
+
+export function clearOpsManifestCache(): void {
+  settledOpsManifests.clear();
+  for (const entry of inFlightOpsManifests) {
+    entry.controller.abort();
+  }
+  inFlightOpsManifests.clear();
+}
 
 export function clearOpsDecodedCache(): void {
   decodedCacheGeneration += 1;
   decodedParquetCache.clear();
   ingestFoldCache.clear();
   fosDeletionsFoldCache.clear();
+  clearOpsManifestCache();
+}
+
+function sliceManifestFiles(
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+): ManifestFile[] {
+  return files.filter((file) => {
+    const start = Date.parse(file.start);
+    const end = Date.parse(file.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return true;
+    return end > fromMs && start < toMs;
+  });
+}
+
+function pruneSettledOpsManifests(now: number): void {
+  for (const [key, entry] of settledOpsManifests) {
+    if (now - entry.at >= OPS_MANIFEST_TTL_MS) settledOpsManifests.delete(key);
+  }
+}
+
+function joinInFlightOpsManifest(
+  entry: InFlightOpsManifest,
+  signal: AbortSignal | undefined,
+): Promise<Manifest> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  entry.waiters += 1;
+  let left = false;
+  const leave = () => {
+    if (left) return;
+    left = true;
+    entry.waiters -= 1;
+    if (entry.waiters === 0 && !entry.settled) {
+      inFlightOpsManifests.delete(entry);
+      entry.controller.abort(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+  };
+  return new Promise<Manifest>((resolve, reject) => {
+    const onAbort = () => {
+      leave();
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (err) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        reject(err);
+      },
+    );
+  });
+}
+
+export async function loadOpsManifestCached(
+  scope: string,
+  dataset: string,
+  fromMs: number,
+  toMs: number,
+  loader: (signal: AbortSignal | undefined) => Promise<Manifest>,
+  signal?: AbortSignal,
+): Promise<Manifest> {
+  signal?.throwIfAborted();
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
+    return loader(signal);
+  }
+  const scopeKey = `${scope}\0${dataset}`;
+  const now = Date.now();
+  pruneSettledOpsManifests(now);
+
+  let bestSettled: SettledOpsManifest | null = null;
+  let bestSettledSpan = Number.POSITIVE_INFINITY;
+  const overlapping: SettledOpsManifest[] = [];
+  for (const entry of settledOpsManifests.values()) {
+    if (entry.scopeKey !== scopeKey) continue;
+    if (entry.fromMs <= fromMs && entry.toMs >= toMs) {
+      const span = entry.toMs - entry.fromMs;
+      if (span < bestSettledSpan) {
+        bestSettled = entry;
+        bestSettledSpan = span;
+      }
+    } else if (fromMs < toMs && entry.toMs > fromMs && entry.fromMs < toMs) {
+      overlapping.push(entry);
+    }
+  }
+  if (bestSettled) {
+    const exact = bestSettled.fromMs === fromMs && bestSettled.toMs === toMs;
+    return {
+      files: exact
+        ? [...bestSettled.manifest.files]
+        : sliceManifestFiles(bestSettled.manifest.files, fromMs, toMs),
+      complete: true,
+    };
+  }
+  if (fromMs < toMs && overlapping.length > 1) {
+    overlapping.sort((a, b) => a.fromMs - b.fromMs || b.toMs - a.toMs);
+    let coveredTo = fromMs;
+    const picked: SettledOpsManifest[] = [];
+    for (const entry of overlapping) {
+      if (entry.fromMs > coveredTo) break;
+      if (entry.toMs > coveredTo) {
+        picked.push(entry);
+        coveredTo = entry.toMs;
+        if (coveredTo >= toMs) break;
+      }
+    }
+    if (coveredTo >= toMs) {
+      const byKey = new Map<string, ManifestFile>();
+      for (const entry of picked) {
+        for (const file of entry.manifest.files) byKey.set(file.key, file);
+      }
+      return {
+        files: sliceManifestFiles([...byKey.values()], fromMs, toMs),
+        complete: true,
+      };
+    }
+  }
+
+  let bestInFlight: InFlightOpsManifest | null = null;
+  let bestInFlightSpan = Number.POSITIVE_INFINITY;
+  const gen = decodedCacheGeneration;
+  for (const entry of inFlightOpsManifests) {
+    if (entry.settled || entry.gen !== gen || entry.scopeKey !== scopeKey) continue;
+    if (entry.fromMs <= fromMs && entry.toMs >= toMs) {
+      const span = entry.toMs - entry.fromMs;
+      if (span < bestInFlightSpan) {
+        bestInFlight = entry;
+        bestInFlightSpan = span;
+      }
+    }
+  }
+  if (bestInFlight) {
+    const result = await joinInFlightOpsManifest(bestInFlight, signal);
+    const exact = bestInFlight.fromMs === fromMs && bestInFlight.toMs === toMs;
+    if (!exact && !result.complete) {
+      return loader(signal);
+    }
+    return {
+      files: exact
+        ? [...result.files]
+        : sliceManifestFiles(result.files, fromMs, toMs),
+      complete: result.complete,
+    };
+  }
+
+  const controller = new AbortController();
+  const own: InFlightOpsManifest = {
+    scopeKey,
+    fromMs,
+    toMs,
+    gen,
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: undefined as unknown as Promise<Manifest>,
+  };
+  own.promise = loader(controller.signal)
+    .then((manifest) => {
+      if (manifest.complete && decodedCacheGeneration === gen) {
+        const cacheKey = `${scopeKey}\0${fromMs}\0${toMs}`;
+        settledOpsManifests.delete(cacheKey);
+        if (settledOpsManifests.size >= MAX_OPS_MANIFEST_ENTRIES) {
+          const oldest = settledOpsManifests.keys().next().value;
+          if (oldest !== undefined) settledOpsManifests.delete(oldest);
+        }
+        settledOpsManifests.set(cacheKey, {
+          scopeKey,
+          fromMs,
+          toMs,
+          at: Date.now(),
+          manifest: { files: [...manifest.files], complete: true },
+        });
+      }
+      return manifest;
+    })
+    .finally(() => {
+      own.settled = true;
+      inFlightOpsManifests.delete(own);
+    });
+  inFlightOpsManifests.add(own);
+  const result = await joinInFlightOpsManifest(own, signal);
+  return { ...result, files: [...result.files] };
 }
 
 function decodedCacheKey(scope: string, key: string, columnsKey: string): string {
