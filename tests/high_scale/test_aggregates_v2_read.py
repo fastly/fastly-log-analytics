@@ -332,8 +332,8 @@ def test_agg_v2_memo_keys_separate_v1_and_v2(monkeypatch: pytest.MonkeyPatch) ->
     _clear_caches()
 
     def _dash_bot_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "AS field_name" in sql and "('ua'," in sql:
-            return [{"field_name": "ua", "v": "Googlebot/2.1", "c": 42}]
+        if "AS field_name" in sql:
+            return [{"field_name": "ua", "v": "Googlebot/2.1", "c": 42}] if "('ua'," in sql else []
         if "AS c FROM request_facts" in sql:
             return [{"c": 42}]
         if "request_aggregates_v2" in sql:

@@ -148,6 +148,8 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
             "client_ip": "198.51.100.1",
             "status": "00200",
             "ttfb": "12",
+            "is_ipv6": "true",
+            "edge": "0",
             "is_ssl": "true",
             "is_shield": "0",
             "p_type": "A",
@@ -159,7 +161,6 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
             "waf_req_id": "req-bot-1",
             "retrans": "001.00",
             "top_null_extra": None,
-            "top_non_scalar": {"nested": [1, 2]},
             "cmcd_br": "1200",
             "waf_logged_rules": None,
             "custom_fields": {
@@ -175,6 +176,8 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
             "client_ip": "198.51.100.2",
             "status": "00404",
             "ttfb": "0",
+            "is_ipv6": "false",
+            "edge": "yes",
             "is_ssl": "false",
             "is_shield": "yes",
             "p_type": None,
@@ -232,9 +235,11 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
     assert rows[0]["cc_flags"] == "public,no-cache,swr"
     assert rows[0]["status"] == 200
     assert rows[0]["ttfb"] == 12.0
-    assert rows[0]["is_ssl"] is True
+    assert rows[0]["is_ipv6"] is True
+    assert rows[0]["edge"] is False
+    assert rows[1]["is_ipv6"] is False
+    assert rows[1]["edge"] is True
     assert rows[0]["custom_fields"]["top_null_extra"] == ""
-    assert rows[0]["custom_fields"]["top_non_scalar"] == "{'nested': [1, 2]}"
     assert "waf_logged_rules" not in rows[0]["custom_fields"]
 
     _assert_parity(rows)
@@ -280,6 +285,25 @@ def test_native_encoder_returns_none_for_fallback_cases() -> None:
                     "raw_json": "{}",
                     "timestamp": "2026-12-22T00:00:00Z",
                     "custom_fields": {"bad": {"nested": 1}},
+                }
+            ],
+        )
+        is None
+    )
+    assert (
+        encode_request_facts_rb_zstd(
+            "svc",
+            batch_uuid,
+            [
+                {
+                    "event_id": "e1",
+                    "source_object_key": "raw/k.gz",
+                    "source_object_version": "v1",
+                    "line_ordinal": 0,
+                    "transform_version": "t1",
+                    "raw_json": "{}",
+                    "timestamp": "2026-12-22T00:00:00Z",
+                    "top_non_scalar": {"nested": [1, 2]},
                 }
             ],
         )
