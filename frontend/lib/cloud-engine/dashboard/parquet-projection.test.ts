@@ -740,7 +740,7 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
   });
 
-  it("falls back to shared whole-file fetch in projectedReader on high-fan-out multi-row-group compacts", async () => {
+  it("falls back to shared tail-stitched derived whole in projectedReader on high-fan-out multi-row-group compacts", async () => {
     const rgRows = 500;
     const rowGroups = 20;
     const totalRows = rgRows * rowGroups;
@@ -764,15 +764,17 @@ describe("query schemas from footers", () => {
       etag: "\"etag-sec\"",
     };
     expect(readsWholeFirst(entry)).toBe(false);
+    const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
 
     const wholeCache = new Map<string, ArrayBuffer>();
+    const derivedCache = new Map<string, { bytes: ArrayBuffer; meta: string }>();
     let networkWholeFetches = 0;
-    let dataRangeCalls = 0;
+    const dataRangeCalls: { start: number; end: number }[] = [];
     const source = {
       cacheScope: "fixture-session:svc-sec",
       hasFile: async (_key: string, mode?: { identity?: string }) => wholeCache.has(mode?.identity ?? ""),
       fetchRange: async (_file: unknown, start: number, end: number) => {
-        if (end < bytes.byteLength) dataRangeCalls++;
+        if (end < bytes.byteLength) dataRangeCalls.push({ start, end });
         return bytes.slice(start, end);
       },
       fetchFile: async (_key: string, _sig?: AbortSignal, mode?: { identity?: string }) => {
@@ -783,6 +785,14 @@ describe("query schemas from footers", () => {
         wholeCache.set(id, bytes.slice(0));
         return { bytes: bytes.slice(0), cached: false };
       },
+      readDerivedFile: async (key: string, identity: string) => {
+        const hit = derivedCache.get(JSON.stringify([key, identity]));
+        if (!hit) return null;
+        return { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) };
+      },
+      writeDerivedFile: async (key: string, identity: string, data: ArrayBuffer, meta: string) => {
+        derivedCache.set(JSON.stringify([key, identity]), { bytes: data.slice(0), meta });
+      },
     };
 
     const bundleRead = projectedReader(source, ["timestamp", "ua", "status"]);
@@ -791,9 +801,10 @@ describe("query schemas from footers", () => {
     const bundleProj = await (await bundleRead(entry)).read();
     const threatProj = await (await threatRead(entry)).read();
 
-    expect(networkWholeFetches).toBe(1);
-    expect(dataRangeCalls).toBe(0);
+    expect(networkWholeFetches).toBe(0);
+    expect(dataRangeCalls).toEqual([{ start: 0, end: footer.tail!.start }]);
     expect(threatProj.cached).toBe(true);
+    expect(threatProj.downloaded).toBe(0);
     expect(await query({ "b.parquet": bundleProj.bytes }, "SELECT count(*)::INT AS n FROM 'b.parquet'"))
       .toEqual([{ n: totalRows }]);
     expect(await query({ "t.parquet": threatProj.bytes }, "SELECT count(*)::INT AS n FROM 't.parquet'"))

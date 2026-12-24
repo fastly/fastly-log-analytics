@@ -431,7 +431,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(screen.getByText('KV Store')).toBeInTheDocument()
     expect(screen.getByText('Secret Store')).toBeInTheDocument()
     const secretsRow = screen.getByText('Secret Store').closest('[data-estimate-line]') as HTMLElement
-    expect(within(secretsRow).getByText('1 secrets')).toBeInTheDocument()
+    expect(within(secretsRow).getByText('3 secrets')).toBeInTheDocument()
     expect(within(secretsRow).getByText('$0.0000')).toBeInTheDocument()
     expect(screen.getByText(/front reqs/)).toBeInTheDocument()
     expect(screen.getByRole('spinbutton', { name: 'Total requests per day' })).toHaveValue(12345)

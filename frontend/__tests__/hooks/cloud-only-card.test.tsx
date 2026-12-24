@@ -87,8 +87,8 @@ describe('edition-specific dashboard cards', () => {
       />,
     )
     const section = screen.getByText('Request').closest('section')
-    expect(section?.querySelectorAll('[data-empty-placeholder]')).toHaveLength(11)
-    expect(section?.textContent).toContain('11')
+    expect(section?.querySelectorAll('[data-empty-placeholder]')).toHaveLength(12)
+    expect(section?.textContent).toContain('12')
   })
 
   it('renders a Cloud-only card on the server when bootstrap declares Cloud', () => {

@@ -622,7 +622,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
             "svc-1",
           ),
         rollupMock: vi.mocked(valueFromRollup),
-        expectedRollupCalled: false,
+        expectedRollupCalled: true,
         expectedDatasets: ["request"],
         expectedProjection: {
           columns: valueScanColumns({ sections: ["caching"], filters: { cache: { mode: "include", values: ["HIT"] } } }),
