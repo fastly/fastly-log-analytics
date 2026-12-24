@@ -771,6 +771,13 @@ impl Acc {
                     scratch: Vec::new(),
                 }
             }
+            fn read_error(err: &std::io::Error) -> String {
+                if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                    "partial_unreadable:eof".to_string()
+                } else {
+                    "partial_unreadable:zstd_read".to_string()
+                }
+            }
             fn refill(&mut self) -> Result<usize, String> {
                 self.pos = 0;
                 self.filled = 0;
@@ -781,7 +788,7 @@ impl Acc {
                             return Ok(n);
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return Err("partial_unreadable:eof".to_string()),
+                        Err(e) => return Err(Self::read_error(&e)),
                     }
                 }
             }
@@ -802,7 +809,7 @@ impl Acc {
                             Ok(0) => return Err("partial_unreadable:eof".to_string()),
                             Ok(n) => dst = &mut dst[n..],
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => return Err("partial_unreadable:eof".to_string()),
+                            Err(e) => return Err(Self::read_error(&e)),
                         }
                     } else if self.refill()? == 0 {
                         return Err("partial_unreadable:eof".to_string());
@@ -946,7 +953,7 @@ impl Acc {
                         Ok(0) => return Ok(()),
                         Ok(_) => return Err("partial_unreadable:trailing".to_string()),
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return Err("partial_unreadable:trailing".to_string()),
+                        Err(e) => return Err(Self::read_error(&e)),
                     }
                 }
             }
@@ -1753,6 +1760,136 @@ mod tests {
                 .absorb_reader(io::Cursor::new(&raw_bad), raw_bad.len())
                 .unwrap_err();
             assert_eq!(err, "partial_unreadable:hist");
+        }
+    }
+
+    struct ErrorAfterPrefixReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        limit: usize,
+        kind: io::ErrorKind,
+    }
+
+    impl Read for ErrorAfterPrefixReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.limit {
+                return Err(io::Error::new(self.kind, "synthetic read failure"));
+            }
+            let n = (self.limit - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn fill_pseudo_random_urls(acc: &mut Acc, start: usize, count: usize) {
+        let urls_idx = group_index("urls").expect("urls group");
+        let url_acc = acc.group_acc(urls_idx, "url");
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for i in start..start + count {
+            let mut key = String::with_capacity(140);
+            for _ in 0..140 {
+                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                key.push((b'!' + (z % 94) as u8) as char);
+            }
+            url_acc
+                .values
+                .untimed_mut()
+                .insert(key, vec![Cell::I(i as i64)]);
+        }
+    }
+
+    fn make_hour_with_edges(dense: bool) -> Acc {
+        let mut acc = Acc::new(Unit::Hour);
+        acc.sources = 1;
+        let mut join = ShieldJoin {
+            settled_before: 60_000,
+            head: Some(JoinHead {
+                first: 60_000,
+                legs: BTreeMap::from([(60_000, vec![1u8; summary::SHIELD_LEG_BYTES])]),
+            }),
+            ..Default::default()
+        };
+        if dense {
+            let mut segments = vec![Vec::new(); EDGE_SEGMENTS];
+            for seg in 0..EDGE_DENSE_THRESHOLD {
+                segments[seg].push([seg as u8, (seg >> 8) as u8, 1, 2, 0]);
+            }
+            join.edges.count = EDGE_DENSE_THRESHOLD;
+            join.edges.segments = EdgeSegments::Dense(segments);
+        } else {
+            let mut map = FastMap::default();
+            map.insert(7u16, vec![[7, 0, 1, 2, 0], [7, 0, 3, 4, 0]]);
+            join.edges.count = 2;
+            join.edges.segments = EdgeSegments::Sparse(map);
+        }
+        acc.shield_join = Some(join);
+        acc
+    }
+
+    #[test]
+    fn stream_cur_distinguishes_unexpected_eof_from_other_read_errors() {
+        let small = encode_raw_with_session_str(16);
+        let large = encode_raw_with_session_str(40 * 1024);
+        let header_to_session_str = PARTIAL_MAGIC.len() + 8 + 8 + 4 + 4 + 4 + 4 + 4;
+        for (raw, limit) in [
+            (&small, 10),
+            (&large, header_to_session_str),
+            (&small, small.len()),
+        ] {
+            for (kind, expected) in [
+                (io::ErrorKind::UnexpectedEof, "partial_unreadable:eof"),
+                (io::ErrorKind::Other, "partial_unreadable:zstd_read"),
+            ] {
+                let mut acc = Acc::new(Unit::Day);
+                let reader = ErrorAfterPrefixReader {
+                    data: raw,
+                    pos: 0,
+                    limit,
+                    kind,
+                };
+                assert_eq!(acc.absorb_reader(reader, raw.len()).unwrap_err(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn multipart_v12_roundtrips_and_torn_part_reports_zstd_read() {
+        for dense in [false, true] {
+            let mut acc = make_hour_with_edges(dense);
+            fill_pseudo_random_urls(&mut acc, 0, 40_000);
+            let packed = acc.encode_packed_ref(PARTIAL_PART_LIMIT).expect("pack");
+            assert_eq!(packed.len(), 2);
+            let expected_edges = acc.shield_join.as_ref().expect("join").edges.count;
+            let decoded =
+                Acc::decode_packed_partial(packed.clone(), Unit::Hour).expect("decode multipart");
+            assert_eq!(
+                decoded.shield_join.as_ref().expect("join").edges.count,
+                expected_edges
+            );
+            assert!(decoded.shield_join.as_ref().expect("join").head.is_some());
+            assert_eq!(
+                decoded.groups[group_index("urls").expect("urls")]["url"]
+                    .values
+                    .len(),
+                40_000
+            );
+
+            if !dense {
+                fill_pseudo_random_urls(&mut acc, 40_000, 200);
+                let rebuilt = acc
+                    .encode_packed_owned(PARTIAL_PART_LIMIT)
+                    .expect("repack rebuilt");
+                assert_eq!(rebuilt.len(), 2);
+                assert!(rebuilt[1].len() > packed[1].len());
+                let torn = vec![packed[0].clone(), rebuilt[1].clone()];
+                let err = Acc::decode_packed_partial(torn, Unit::Hour).unwrap_err();
+                assert_eq!(err, "partial_unreadable:zstd_read");
+            }
         }
     }
 }
