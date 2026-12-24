@@ -569,7 +569,7 @@ pub extern "C" fn hs_fast_version() -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn hs_fast_free(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
-        let _ = Box::from_raw(slice::from_raw_parts_mut(ptr, len));
+        let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
     }
 }
 
