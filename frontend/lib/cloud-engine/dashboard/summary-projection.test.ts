@@ -7,8 +7,9 @@ import { loadSummaryFixtures } from "./summary-fixtures";
 import { LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
 import {
   defineSummarySpec, hasSummaryProjection, readSummaryColumns, readSummaryProjection, summaryLayout,
-  summaryProjectionLimits, type SummarySpec,
+  summaryProjectionLimits, type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
+import { FOOTER_PROBE_BYTES, SMALL_FOOTER_PROBE_BYTES } from "./parquet-projection";
 import { projectedReader } from "./projected-read";
 
 const DASH = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
@@ -482,5 +483,39 @@ describe("shared Parquet footer cache", () => {
     await project(file);
     const after = source.net.ranges.filter(([, end]) => end === layoutBytes.byteLength && end > footerStart).length;
     expect(after).toBe(1);
+  });
+});
+
+describe("summary footer probe sizing", () => {
+  it("uses SMALL_FOOTER_PROBE_BYTES for loose summary= files between 300 KiB and 1 MiB while keeping FOOTER_PROBE_BYTES for summary_bundle/", async () => {
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 128, wholeAboveShare: 0.6 });
+    const fakeSized = (key: string, targetSize: number) => {
+      const probeSizes: number[] = [];
+      const pad = new ArrayBuffer(targetSize);
+      const src: SummaryProjectionSource = {
+        cacheScope: `probe:${key}`,
+        fetchFile: async () => ({ bytes: layoutBytes, cached: false }),
+        fetchRange: async (_file, start, end) => {
+          probeSizes.push(end - start);
+          if (end === targetSize && start >= targetSize - layoutBytes.byteLength) {
+            return layoutBytes.slice(layoutBytes.byteLength - (end - start));
+          }
+          return pad.slice(start, end);
+        },
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      return { src, probeSizes };
+    };
+    const size = 400 * 1024;
+    const looseKey = "processed/summary/request/year=2027/month=01/day=15/hour=08/summary=1800000000-1800000060-p1-n1.parquet";
+    const loose = fakeSized(looseKey, size);
+    await readSummaryProjection(loose.src, { ...manifestFile(layoutBytes), key: looseKey, size }, HEAD).catch(() => {});
+    expect(loose.probeSizes[0]).toBe(SMALL_FOOTER_PROBE_BYTES);
+
+    const bundleKey = "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h0000000000000001.parquet";
+    const bundled = fakeSized(bundleKey, size);
+    await readSummaryProjection(bundled.src, { ...manifestFile(layoutBytes), key: bundleKey, size }, HEAD).catch(() => {});
+    expect(bundled.probeSizes[0]).toBe(FOOTER_PROBE_BYTES);
   });
 });

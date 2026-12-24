@@ -7,9 +7,9 @@ import { currentStoreMetaEpoch } from "./file-store";
 import type { ManifestFile } from "./manifest";
 import { readColumns, type DecodedColumns } from "./parquet";
 import {
-  assembleProjectedParquet, fetchCoalescedProjectedRanges, parquetFooterIdentity, planCoalescedProjectedRanges,
-  planParquetProjection, readParquetFooter, SOFT_MERGE_MAX_FILE_RATIO,
-  type CoalesceOptions, type ParquetFooter,
+  assembleProjectedParquet, defaultFooterProbeBytes, fetchCoalescedProjectedRanges, parquetFooterIdentity,
+  planCoalescedProjectedRanges, planParquetProjection, readParquetFooter, SMALL_FOOTER_PROBE_BYTES,
+  SOFT_MERGE_MAX_FILE_RATIO, type CoalesceOptions, type ParquetFooter,
 } from "./parquet-projection";
 import type { DerivedFile } from "./sources";
 import { wholeFileIdentity } from "./projected-read";
@@ -283,9 +283,15 @@ export async function readSummaryProjection(
   const tail = cachedFooter && Number.isSafeInteger(tailStart) && tailStart >= 0
     ? { start: tailStart, bytes: await cachedFooter.bytes() } : null;
   assertProjectionActive();
+  const isLooseSummary = file.key.includes("/summary=") || file.key.startsWith("summary=");
+  const footerProbeBytes =
+    isLooseSummary && file.size < 1024 * 1024
+      ? SMALL_FOOTER_PROBE_BYTES
+      : defaultFooterProbeBytes(file.size);
   const footer = await readParquetFooter(file.size, (start, end) =>
     tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
-      ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start)) : read(start, end));
+      ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start)) : read(start, end),
+    footerProbeBytes);
   assertProjectionActive();
   const footerWrite = !tail && footer.tail
     ? writeDerivedFile(file.key, footerId, footer.tail.bytes, String(footer.tail.start)).catch(() => {})

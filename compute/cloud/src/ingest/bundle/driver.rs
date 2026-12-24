@@ -48,6 +48,8 @@ pub struct BundleReport {
     pub more_pending: bool,
     /// `wall_time` or `vcpu` when a time limit ended the run early.
     pub stopped: Option<&'static str>,
+    /// Compact diagnostic context recorded when `stopped` is set inside `build` or `day`.
+    pub stop_detail: Option<String>,
     pub backend_calls: u32,
     pub errors: Vec<String>,
 }
@@ -226,6 +228,10 @@ pub(super) struct State {
     /// delete/rebuild loops instead of rewriting the same node forever.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) failed_partials: BTreeMap<String, u8>,
+    /// Open-hour linear partial key that exhausted a fresh pass's vCPU on decode alone, so it is
+    /// skipped until the hour closes (when tree-fold runs) or a different partial replaces it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) open_capped: BTreeMap<i64, String>,
 }
 
 /// Summary of the bundler's cursor lag and loop-breaker state derived from one KV GET.
@@ -1042,14 +1048,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         // Stop growing a linear open-hour partial once it splits across multiple objects
-        // (>= PARTIAL_PART_LIMIT); readers fall back to window summaries after the last
-        // open_bundle snapshot, and closing the hour switches directly to tree-fold.
+        // (>= PARTIAL_PART_LIMIT) or already exhausted vCPU on decode; readers fall back to window
+        // summaries after the last open_bundle snapshot, and closing the hour switches to tree-fold.
         if A::supports_tree_fold()
             && job.final_key.is_none()
             && open.is_some()
             && best_partial_key.is_some_and(|key| {
                 has_multipart_partial(key, &job.partials)
                     || linear_partial_bytes(key, partial_sizes) >= PARTIAL_PART_LIMIT as u64
+                    || open
+                        .as_ref()
+                        .and_then(|o| o.state.open_capped.get(&job.start))
+                        .is_some_and(|capped| capped == key)
             })
         {
             return Ok(Step::Done);
@@ -1088,15 +1098,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let prior_work = self.has_prior_work();
         let pre_fold_defer_on_memory = prior_work || self.memory_stop();
         if job.unit == Unit::Day && self.vcpu() >= DAY_VCPU_STOP_MS {
+            let vcpu = self.vcpu();
             if self.report.stopped.is_none() {
                 self.report.stopped = Some("vcpu");
             }
+            self.report.stop_detail.get_or_insert_with(|| {
+                format!("day:pre_decode:vcpu={vcpu}:sources={}", sources.len())
+            });
             self.report.more_pending = true;
             return Ok(Step::Pending);
         }
         let mut acc = A::fresh(job.unit);
         let mut done = 0;
         let mut extra = 0;
+        let mut resumed_key: Option<String> = None;
+        let mut decode_ms = 0u64;
         let mut partials = job.partials;
         let cache_open_partials =
             open_from.is_some() && self.catalog.version == crate::ingest::catalog::VERSION;
@@ -1106,11 +1122,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if !self.room(3) {
                 return Ok(Step::Pending);
             }
+            let decode_started = self.vcpu();
             match self.read_partial::<A>(key, job.unit, prior_work)? {
                 Some(Ok((state, parts))) => {
                     acc = state;
                     done = count;
                     extra = parts - 1;
+                    resumed_key = Some(key.to_owned());
+                    decode_ms = self.vcpu().saturating_sub(decode_started);
                     self.report.sources += 1;
                     break;
                 }
@@ -1252,6 +1271,16 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let open_due = snapshot_due(done);
         let open_defer = (done > resumed || prior_work) && self.final_memory_stop();
+        let stop_label = if job.unit == Unit::Day {
+            "day"
+        } else if job.final_key.is_none() {
+            "open_hour"
+        } else {
+            "hour"
+        };
+        let resumed_bytes = resumed_key
+            .as_deref()
+            .map_or(0, |k| linear_partial_bytes(k, partial_sizes));
         let mut acc = Some(acc);
         let mut wrote_partial = false;
         let (key, mut objects, is_final) = match job
@@ -1299,7 +1328,45 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 (Some(key), objects, false)
             }
             None if job.final_key.is_none() => (None, Vec::new(), false),
-            None => return Ok(Step::Pending),
+            None => {
+                if self.report.stopped.is_some() {
+                    self.report.stop_detail.get_or_insert_with(|| {
+                        format!(
+                            "{stop_label}:resumed={resumed}/{}:done={done}:decode_ms={decode_ms}:bytes={resumed_bytes}",
+                            sources.len()
+                        )
+                    });
+                }
+                // Drop an unresumable closed-hour linear partial once the hour qualifies for
+                // tree-fold so the next fresh pass starts build_tree instead of livelocking.
+                if A::supports_tree_fold()
+                    && matches!(job.unit, Unit::Hour)
+                    && !prior_work
+                    && resumed > 0
+                    && done == resumed
+                    && self.report.stopped == Some("vcpu")
+                    && sources.len() >= SUB_BUNDLE_MIN
+                {
+                    if let Some(bad_key) = resumed_key.as_deref() {
+                        let parts = format!("{}-p", bad_key.trim_end_matches(".parquet"));
+                        let gone: Vec<String> = partials
+                            .into_iter()
+                            .filter(|p| p == bad_key || p.starts_with(&parts))
+                            .collect();
+                        if !gone.is_empty() && self.room(1) {
+                            let deleted = self.delete_stale(&gone);
+                            if !deleted.is_empty() {
+                                self.report.discarded += 1;
+                                self.report.stop_detail = Some(format!(
+                                    "{stop_label}:resumed={resumed}/{}:done={done}:decode_ms={decode_ms}:bytes={resumed_bytes}:dropped=1",
+                                    sources.len()
+                                ));
+                            }
+                        }
+                    }
+                }
+                return Ok(Step::Pending);
+            }
         };
         if let Some(key) = key {
             self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
@@ -1373,6 +1440,30 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 } else {
                     "call_budget"
                 });
+            }
+            if self.report.stopped.is_some() {
+                self.report.stop_detail.get_or_insert_with(|| {
+                    format!(
+                        "{stop_label}:resumed={resumed}/{}:done={done}:decode_ms={decode_ms}:bytes={resumed_bytes}",
+                        sources.len()
+                    )
+                });
+            }
+            if A::supports_tree_fold()
+                && !prior_work
+                && !wrote_partial
+                && resumed > 0
+                && done == resumed
+                && self.report.stopped == Some("vcpu")
+            {
+                if let Some(bad_key) = resumed_key {
+                    state.open_capped.insert(job.start, bad_key);
+                    self.report.stop_detail = Some(format!(
+                        "{stop_label}:resumed={resumed}/{}:done={done}:decode_ms={decode_ms}:bytes={resumed_bytes}:capped=1",
+                        sources.len()
+                    ));
+                    return Ok(Step::Done);
+                }
             }
             if write {
                 let end_ms = sources[..done]
@@ -1685,12 +1776,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     }
                     state.inventory = None;
                     state.open_inventories.remove(&hour);
+                    state.open_capped.remove(&hour);
                     return Ok(Step::Done);
                 }
                 let key = hour_bundle_key(&self.bundles, hour, &committed);
                 if had.as_deref() == Some(key.as_str()) {
                     state.inventory = None;
                     state.open_inventories.remove(&hour);
+                    state.open_capped.remove(&hour);
                     return Ok(Step::Done);
                 }
                 // LIST (1) plus at least 3 calls for build_tree/build_with_sizes.
@@ -1735,12 +1828,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             state.inventory = None;
             state.open_inventories.remove(&hour);
+            state.open_capped.remove(&hour);
             return Ok(Step::Done);
         }
         let key = hour_bundle_key(&self.bundles, hour, &windows);
         if had.as_deref() == Some(key.as_str()) {
             state.inventory = None;
             state.open_inventories.remove(&hour);
+            state.open_capped.remove(&hour);
             return Ok(Step::Done);
         }
         let coverage = (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
@@ -1780,6 +1875,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             state.inventory = None;
             state.open_inventories.remove(&hour);
+            state.open_capped.remove(&hour);
         }
         Ok(step)
     }
@@ -1801,13 +1897,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
-        let (windows, partials, cached_partials) = if self.catalog.version
+        let (windows, partials, partial_sizes, cached_partials) = if self.catalog.version
             == crate::ingest::catalog::VERSION
         {
             let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
                 inventory.reset_generation != self.catalog.reset_generation
             });
             if needs_init {
+                state.open_capped.remove(&hour);
                 if let Some(map) = open_partials.as_deref_mut() {
                     map.remove(&hour);
                 }
@@ -1827,9 +1924,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if foldable.saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
                 return Ok(Step::Done);
             }
-            let (partials, cached_partials) =
+            let (partials, partial_sizes, cached_partials) =
                 if let Some(cached) = open_partials.as_deref().and_then(|map| map.get(&hour)) {
-                    (cached.clone(), true)
+                    (cached.clone(), BTreeMap::new(), true)
                 } else {
                     // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
                     if !self.room(5) {
@@ -1840,17 +1937,20 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
                         return Ok(Step::Pending);
                     };
-                    let keys: Vec<String> = listed
-                        .into_iter()
-                        .map(|o| o.key)
-                        .filter(|k| file_name(k).starts_with("partial="))
-                        .collect();
+                    let mut keys = Vec::new();
+                    let mut sizes = BTreeMap::new();
+                    for o in listed {
+                        if file_name(&o.key).starts_with("partial=") {
+                            sizes.insert(o.key.clone(), o.size);
+                            keys.push(o.key);
+                        }
+                    }
                     if let Some(map) = open_partials.as_deref_mut() {
                         map.insert(hour, keys.clone());
                     }
-                    (keys, false)
+                    (keys, sizes, false)
                 };
-            (committed, partials, cached_partials)
+            (committed, partials, partial_sizes, cached_partials)
         } else {
             if let Some(check) = check.as_deref_mut() {
                 if !check.rum_watermark_loaded && check.dataset == RUM_TABLE {
@@ -1892,16 +1992,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let Some(listed) = self.list_all(&folder, None)? else {
                 return Ok(Step::Pending);
             };
-            let (mut windows, mut partials) = (Vec::new(), Vec::new());
+            let (mut windows, mut partials, mut partial_sizes) =
+                (Vec::new(), Vec::new(), BTreeMap::new());
             for o in listed {
                 let name = file_name(&o.key);
                 if name.starts_with(self.marker) {
                     windows.push(o.key);
                 } else if name.starts_with("partial=") {
+                    partial_sizes.insert(o.key.clone(), o.size);
                     partials.push(o.key);
                 }
             }
-            (windows, partials, false)
+            (windows, partials, partial_sizes, false)
         };
         let window_keys = check
             .as_ref()
@@ -1926,7 +2028,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 settled,
                 cached_partials,
             }),
-            &BTreeMap::new(),
+            &partial_sizes,
             open_partials,
             None,
         )?;
@@ -1988,7 +2090,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let folder = format!("{}{}", self.bundles, day_dir(day));
         if self.vcpu() >= DAY_VCPU_STOP_MS {
+            let vcpu = self.vcpu();
             self.report.stopped.get_or_insert("vcpu");
+            self.report.stop_detail.get_or_insert_with(|| {
+                format!("day:pre_list:vcpu={vcpu}:sources={}", sources.len())
+            });
             self.report.more_pending = true;
             return Ok(Step::Pending);
         }
@@ -2279,6 +2385,8 @@ pub struct WorkerBundleReport {
     pub more_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_detail: Option<String>,
     pub backend_calls: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
@@ -2298,6 +2406,7 @@ impl From<BundleReport> for WorkerBundleReport {
             inventory_blocks: r.inventory_blocks,
             more_pending: r.more_pending,
             stopped: r.stopped.map(str::to_owned),
+            stop_detail: r.stop_detail,
             backend_calls: r.backend_calls,
             errors: r.errors,
         }
@@ -3010,6 +3119,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     state.inventory = None;
                     if publication.end - publication.start == HOUR_S {
                         state.open_inventories.remove(&publication.start);
+                        state.open_capped.remove(&publication.start);
                         if let Some(map) = open_partials {
                             map.remove(&publication.start);
                         }
@@ -3511,6 +3621,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     state.inventory = None;
                     if publication.end - publication.start == HOUR_S {
                         state.open_inventories.remove(&publication.start);
+                        state.open_capped.remove(&publication.start);
                         if let Some(map) = open_partials {
                             map.remove(&publication.start);
                         }
@@ -3686,6 +3797,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
     state
         .open_inventories
+        .retain(|h, _| *h >= next && *h <= now + HOUR_S);
+    state
+        .open_capped
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
     if let Some(map) = open_partials {
         map.retain(|h, _| *h >= next && *h <= now + HOUR_S);

@@ -2545,6 +2545,7 @@ fn bundle_stage<R: Runtime>(
                 dst.inventory_blocks += src.inventory_blocks;
                 dst.more_pending = src.more_pending;
                 dst.stopped = src.stopped.clone().or(dst.stopped.take());
+                dst.stop_detail = src.stop_detail.clone().or(dst.stop_detail.take());
                 dst.backend_calls += src.backend_calls;
                 dst.errors.extend(src.errors.iter().cloned());
             };
@@ -2688,6 +2689,7 @@ fn bundle_stage<R: Runtime>(
                 combined.inventory_blocks += extra.inventory_blocks;
                 combined.more_pending |= extra.more_pending;
                 combined.stopped = combined.stopped.or_else(|| extra.stopped.clone());
+                combined.stop_detail = combined.stop_detail.or_else(|| extra.stop_detail.clone());
                 combined.backend_calls += extra.backend_calls;
                 combined.errors.extend(extra.errors.iter().cloned());
             }
@@ -2709,6 +2711,7 @@ fn bundle_stage<R: Runtime>(
                 "discarded": combined.discarded,
                 "inventory_blocks": combined.inventory_blocks,
                 "stopped": req_report.stopped,
+                "stop_detail": req_report.stop_detail,
                 "cmcd_first": cmcd_first,
                 "cmcd": cmcd_report.as_ref().map(|c| json!({
                     "hours": c.hours,

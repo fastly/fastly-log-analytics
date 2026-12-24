@@ -5901,3 +5901,213 @@ fn bundle_datasets_skips_bump_led_when_active_finishes_but_rotates_on_unvisited(
     assert_eq!(*rt.cas_keys.borrow(), vec![STATE_KEY.to_owned()]);
     assert!(!rt.objects.borrow().contains_key(&retired_key));
 }
+
+#[test]
+fn open_hour_caps_linear_partial_that_exhausts_vcpu_on_decode() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 24));
+    let linear = hour.linear_partial(12);
+    let mut acc = Acc::fresh(Unit::Hour);
+    for _ in 0..12 {
+        acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    let body = objects.pop().unwrap();
+    hour.rt.objects.borrow_mut().insert(linear.clone(), body);
+    let service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let mut state = State::default();
+    let run_open = |state: &mut State, read_ms: u64| {
+        hour.rt.remaining.set(32);
+        hour.rt.vcpu.set(0);
+        hour.rt.read_ms.set(read_ms);
+        hour.rt.fetched.borrow_mut().clear();
+        let store = Store {
+            runtime: &hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: hour.rt.reserve.get(),
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let step = ctx
+            .build_with_sizes::<Acc>(
+                Job {
+                    sources: hour.sources.clone(),
+                    partials: vec![linear.clone()],
+                    final_key: None,
+                    folder: TREE_FOLDER.into(),
+                    start: TreeHour::START,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                Some(Open {
+                    state,
+                    covered: 0,
+                    settled: TreeHour::START + 24 * 60,
+                    cached_partials: true,
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        (step, ctx.report)
+    };
+    let (step1, rep1) = run_open(&mut state, VCPU_STOP_MS);
+    assert!(matches!(step1, Step::Done));
+    assert_eq!(rep1.stopped, Some("vcpu"));
+    assert_eq!(state.open_capped.get(&TreeHour::START), Some(&linear));
+    assert!(
+        rep1.stop_detail.as_deref().is_some_and(|d| d
+            .starts_with("open_hour:resumed=12/24:done=12:")
+            && d.ends_with(":capped=1")),
+        "unexpected stop_detail: {:?}",
+        rep1.stop_detail
+    );
+
+    let (step2, rep2) = run_open(&mut state, VCPU_STOP_MS);
+    assert!(matches!(step2, Step::Done));
+    assert_eq!(rep2.stopped, None);
+    assert!(!hour.rt.fetched.borrow().contains(&linear));
+}
+
+#[test]
+fn closed_hour_drops_linear_partial_that_exhausts_vcpu_on_decode_and_enters_tree_fold() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    let linear = hour.linear_partial(20);
+    let mut acc = Acc::fresh(Unit::Hour);
+    for _ in 0..20 {
+        acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    let body = objects.pop().unwrap();
+    hour.rt.objects.borrow_mut().insert(linear.clone(), body);
+    hour.rt.read_ms.set(VCPU_STOP_MS);
+    let (step1, rep1) = hour.pass(32, &BTreeMap::new());
+    assert!(matches!(step1, Step::Pending));
+    assert_eq!(rep1.stopped, Some("vcpu"));
+    assert_eq!(rep1.discarded, 1);
+    assert_eq!(rep1.deleted, 1);
+    assert!(!hour.rt.objects.borrow().contains_key(&linear));
+    assert!(
+        rep1.stop_detail.as_deref().is_some_and(
+            |d| d.starts_with("hour:resumed=20/32:done=20:") && d.ends_with(":dropped=1")
+        ),
+        "unexpected stop_detail: {:?}",
+        rep1.stop_detail
+    );
+
+    hour.rt.read_ms.set(0);
+    let (step2, _) = hour.pass(32, &BTreeMap::new());
+    assert!(matches!(step2, Step::Pending));
+    assert!(hour
+        .rt
+        .partials()
+        .iter()
+        .any(|k| k.contains("partial=sub-L0-")));
+}
+
+#[test]
+fn day_stop_vcpu_after_partial_decode_records_stop_detail() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 4));
+    let day_start = TreeHour::START - TreeHour::START.rem_euclid(DAY_S);
+    let day_folder = "processed/summary_bundles/day=1800000000/";
+    let names = names(&hour.sources[..2]);
+    let fp = partial_fp(&Acc::layout(), names);
+    let linear = format!("{day_folder}partial=c2-n2-h{fp:016x}.parquet");
+    let mut acc = Acc::fresh(Unit::Day);
+    for _ in 0..2 {
+        acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    let body = objects.pop().unwrap();
+    hour.rt.objects.borrow_mut().insert(linear.clone(), body);
+    hour.rt.read_ms.set(VCPU_STOP_MS);
+    hour.rt.remaining.set(32);
+    hour.rt.vcpu.set(0);
+    let service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let store = Store {
+        runtime: &hour.rt,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: std::time::Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx = Ctx {
+        store: &store,
+        cdn_key: "cdn",
+        reserve: hour.rt.reserve.get(),
+        windows: "processed/summary/request/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_004_000,
+        present: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: crate::ingest::catalog::Head::default(),
+        catalog_day_cache: HashMap::new(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let final_key = day_bundle_key("processed/summary_bundles/", day_start, &hour.sources);
+    let step = ctx
+        .build::<Acc>(
+            Job {
+                sources: hour.sources.clone(),
+                partials: vec![linear],
+                final_key: Some(&final_key),
+                folder: day_folder.into(),
+                start: day_start,
+                unit: Unit::Day,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(ctx.report.stopped, Some("vcpu"));
+    assert!(
+        ctx.report
+            .stop_detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("day:resumed=2/4:done=2:decode_ms=")),
+        "unexpected stop_detail: {:?}",
+        ctx.report.stop_detail
+    );
+}
