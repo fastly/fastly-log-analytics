@@ -151,9 +151,12 @@ def test_storage_billing_summary_uses_bounded_union_all_branches():
     src_sql = [s for s in executed_sql if "FROM high_scale_source_objects" in s][0]
     arc_sql = [s for s in executed_sql if "FROM high_scale_archive_manifests" in s][0]
 
-    assert src_sql.count("UNION ALL") == 3
+    assert src_sql.count("UNION ALL") == 5
     assert "discovered_at > %s AND discovered_at < %s" in src_sql
     assert "updated_at > %s" in src_sql
+    assert src_sql.count("FROM high_scale_source_deleted_rollups") == 2
+    assert "AND discovered_minute > %s AND discovered_minute < %s" in src_sql
+    assert "AND deleted_minute > %s AND discovered_minute <= %s" in src_sql
 
     assert arc_sql.count("UNION ALL") == 3
     assert "created_at > %s AND created_at < %s" in arc_sql

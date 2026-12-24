@@ -328,7 +328,7 @@ def test_typed_custom_fields_emit_whole_json_scalars() -> None:
     }
     checks = []
     for name, samples in cases.items():
-        expr = fmt.split(f'"{name}":%{{', 1)[1].split("}V", 1)[0]
+        expr = fmt.split(f'"{name}":%{{', 1)[1].split("}V", 1)[0].replace("\\{", "{").replace("\\}", "}")
         header = "req.http.x-fos-edge-data:" + name
         if name == "exact":
             header = "req.http.x-fos-origin-data:exact"
@@ -1344,7 +1344,7 @@ def test_x_fos_request_scrubbed_and_sigv4_scoped_to_fos_rum_assets() -> None:
     )
 
     assert "X-FOS-Request" in fa._SCRUB_HEADERS
-    assert fa._SCRUB_HEADERS[-1] == "X-FOS-Request"
+    assert "x-fla-log" in fa._SCRUB_HEADERS
 
     # Both logging+RUM and RUM-only declarative vcl_recv scrub X-FOS-Request at the edge first hop
     for logging_on in (True, False):

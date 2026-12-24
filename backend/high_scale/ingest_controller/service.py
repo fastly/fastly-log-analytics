@@ -461,7 +461,8 @@ def _accumulate_request_dimension_row(state: _RequestDimensionState, row: Mappin
             bkt_rows.append(row)
         return
     counts = state.counts
-    assert counts is not None
+    if counts is None:
+        raise RuntimeError("request dimension state missing counts counter")
     sent = _SENTINEL_EMPTY_VALUES
     for dimension, src_key, is_plain in _REQUEST_DIMENSION_SPECS:
         val = row.get(src_key)
@@ -511,10 +512,12 @@ def _finalize_request_dimension_counts(state: _RequestDimensionState) -> tuple[d
                             for val, cnt in col_counts.items()
                         )
         return tuple(out)
-    assert state.counts is not None
+    counts = state.counts
+    if counts is None:
+        raise RuntimeError("request dimension state missing counts counter")
     return tuple(
         {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
-        for (dimension, value, bkt), count in state.counts.items()
+        for (dimension, value, bkt), count in counts.items()
     )
 
 

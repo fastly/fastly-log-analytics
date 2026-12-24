@@ -903,6 +903,7 @@ def test_update_pre_warms_cache_on_changed_with_format():
     assert cached == {
         "period": 120,
         "sample_rate": 25,
+        "ipw_sampling": False,
         "prefix": "",
         "edge_only": True,
         "custom_condition": 'req.http.x == "1"',

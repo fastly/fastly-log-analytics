@@ -1416,7 +1416,21 @@ def test_generate_log_format_and_field_overrides_and_default_off():
     fmt_ovr = generate_log_format({"groups": [], "field_overrides": {"url": True, "country": True}})
     assert '"url":' in fmt_ovr and '"country":' in fmt_ovr and '"pop":' not in fmt_ovr
 
-    assert DEFAULT_OFF_FIELD_IDS == frozenset({"trace_id", "span_id", "sample_prob", "tls_cipher"})
+    assert DEFAULT_OFF_FIELD_IDS == frozenset(
+        {
+            "trace_id",
+            "span_id",
+            "sample_prob",
+            "tls_cipher",
+            "content_type",
+            "fastly_error",
+            "resp_vary",
+            "cc_flags",
+            "ddos_detected",
+            "req_is_range",
+            "vcl_generation",
+        }
+    )
     enabled = resolve_enabled_fields({"groups": ["H"], "field_overrides": {}})
     assert (
         "cookie_session" not in enabled
@@ -1522,7 +1536,7 @@ def test_custom_origin_and_edge_fields_and_budget_clamps():
         }
     )
     assert int(re.search(r"x-edge-score:sid, 0, (\d+)\)", fmt_cmcd).group(1)) > 0
-    assert dict(numeric_guard.findall(fmt_cmcd))["rtt"] == "20"
+    assert r'x-edge-score:rtt, 0) ~ "^(-?(0|[1-9][0-9]\{0,18\}))([.]0+)?$", re.group.1, "null")' in fmt_cmcd
     assert int(re.search(r"x-fos-edge-data:cmcd_sid, 0, (\d+)\)", fmt_cmcd).group(1)) < 2000
 
     fmt_ip = generate_log_format({"schema_version": 2, "groups": []})

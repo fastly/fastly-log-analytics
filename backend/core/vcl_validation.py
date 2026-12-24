@@ -24,7 +24,7 @@ _FORBIDDEN_VCL_IDENTIFIERS_RE = re.compile(
     r"|fla_fos_credentials|fla_fos_buckets|fla_front_auth|fastly-key|authorization)\b"
     r"|x-edge-scorer-auth"
     r"|x-fastly-key"
-    r"|x-fla-(?!sample-prob(?![\w-]))"
+    r"|x-fla-(?!sample-prob(?![\w-])|log:(?:wr|wm|rt)(?![\w-]))"
     r"|(?:req|bereq|resp|beresp|obj)\.http\.(?:cookie|set-cookie)(?=\b|:)"
     r")",
     re.IGNORECASE,

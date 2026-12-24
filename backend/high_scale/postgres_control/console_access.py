@@ -262,7 +262,8 @@ def _view_select(
     for name, type_ in columns:
         if name == "custom_fields" and promoted:
             raw_redacted = _redaction(name, type_, keys)
-            assert raw_redacted is not None
+            if raw_redacted is None:
+                raise RuntimeError(f"missing redaction expression for column {name}")
             raw_cf_expr = raw_redacted.removesuffix(f" AS `{name}`")
             parts.append(f"{_merged_custom_fields_expr(promoted, masked=True, raw_cf_expr=raw_cf_expr)} AS `{name}`")
         else:

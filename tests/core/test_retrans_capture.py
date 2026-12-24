@@ -51,9 +51,14 @@ def test_retrans_logs_the_current_tcp_counter_including_zero(
         "groups": ["G"],
         "field_overrides": {field["id"]: field["id"] == "retrans" for field in LOG_FIELD_CATALOG},
     }
-    recv = generate_capture_vcl(config)["recv"]
+    capture = generate_capture_vcl(config)
+    recv = capture["recv"]
+    log_vcl = capture["log"]
+    if visits:
+        # Older Falco hardcodes visits_this_service in log scope despite injected overrides.
+        log_vcl = log_vcl.replace("fastly.ff.visits_this_service", "std.atoi(req.http.Test-Visits)")
     main = tmp_path / "main.vcl"
-    main.write_text(f"sub vcl_recv {{\n{recv}\n}}\nsub vcl_log {{}}\n")
+    main.write_text(f"sub vcl_recv {{\n{recv}\n}}\nsub vcl_log {{\n{log_vcl}\n}}\n")
     (tmp_path / "retrans.test.vcl").write_text(
         f"""// @scope: log
 sub test_retrans {{
@@ -65,6 +70,7 @@ sub test_retrans {{
     testing.inject_variable("client.socket.tcpi_delta_retrans", {counter});
     set req.http.x-fos-edge-data:retrans = "{header}";
     set req.http.Test-Visits = "{visits}";
+    testing.call_subroutine("vcl_log");
     assert.equal({rendered}, "{expected}");
 }}
 """

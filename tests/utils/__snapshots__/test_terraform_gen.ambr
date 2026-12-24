@@ -4,12 +4,14 @@
     'capture_snippets/miss.vcl': '''
       if (req.backend.is_origin) {
         unset bereq.http.x-fos-edge-data;
+        unset bereq.http.x-fla-log;
       }
   
     ''',
     'capture_snippets/pass.vcl': '''
       if (req.backend.is_origin) {
         unset bereq.http.x-fos-edge-data;
+        unset bereq.http.x-fla-log;
       }
   
     ''',
@@ -44,6 +46,7 @@
         unset req.http.x-req-id;
         unset req.http.x-skip-rum-logging;
         unset req.http.X-FOS-Request;
+        unset req.http.x-fla-log;
         if (req.http.Fastly-Client-IP) {
           set req.http.x-fos-edge-data:ip = req.http.Fastly-Client-IP;
         } else {
