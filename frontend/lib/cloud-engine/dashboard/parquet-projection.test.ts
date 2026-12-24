@@ -8,9 +8,9 @@ import { createNodeBackend } from "./duckdb";
 import {
   assembleProjectedParquet, defaultFooterProbeBytes, fetchProjectedRanges, filterRowGroupFilter, FOOTER_PROBE_BYTES,
   LARGE_FOOTER_PROBE_BYTES, MAX_PASS1_FALLBACK_RANGES, MAX_RANGES_PER_FILE, parquetFooterIdentity, parquetQuerySchema,
-  planParquetProjection, readParquetFooter, readsWholeFirst, RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES,
-  requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES, TARGET_RANGES_PER_FILE,
-  WHOLE_FALLBACK_FANOUT_MIN_RATIO, wholeReadLimits,
+  planCoalescedProjectedRanges, planParquetProjection, readParquetFooter, readsWholeFirst, RANGE_MERGE_GAP,
+  RANGE_REQUEST_COST_BYTES, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES,
+  TARGET_RANGES_PER_FILE, WHOLE_FALLBACK_FANOUT_MIN_RATIO, wholeReadLimits, type ParquetProjection,
 } from "./parquet-projection";
 import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader } from "./projected-read";
 import { ASSETS_SCAN_COLUMNS, assetsScanColumns } from "../assets";
@@ -1542,5 +1542,37 @@ describe("query schemas from footers", () => {
     expect(parquetFooterIdentity('["s","id"]:svcA', file)).not.toBe(
       parquetFooterIdentity('["s","id"]:svcA', { ...file, schema_version: "2" }),
     );
+  });
+
+  it("respects smallFootprintMaxFileRatio and targetRanges in planCoalescedProjectedRanges", () => {
+    const fileSize = 1_000_000;
+    const plan = {
+      footer: { size: fileSize },
+      ranges: [
+        { start: 0, end: 30_000 },
+        { start: 100_000, end: 130_000 },
+        { start: 200_000, end: 230_000 },
+      ],
+    } as ParquetProjection;
+    expect(planCoalescedProjectedRanges([plan])).toHaveLength(3);
+    expect(
+      planCoalescedProjectedRanges([plan], {
+        targetRanges: 1,
+        softMergeMaxGap: 128 * 1024,
+        softMergeMaxFileRatio: 0.6,
+        smallFootprintMaxFileRatio: 0.6,
+      }),
+    ).toEqual([{ start: 0, end: 230_000 }]);
+    expect(
+      planCoalescedProjectedRanges([plan], {
+        targetRanges: 4,
+        softMergeMaxGap: 128 * 1024,
+        softMergeMaxFileRatio: 0.6,
+        smallFootprintMaxFileRatio: 0.18,
+      }),
+    ).toEqual([
+      { start: 0, end: 130_000 },
+      { start: 200_000, end: 230_000 },
+    ]);
   });
 });

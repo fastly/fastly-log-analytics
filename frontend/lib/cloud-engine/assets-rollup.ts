@@ -183,7 +183,6 @@ export const ASSETS_SUMMARY_SPEC = defineSummarySpec({
     all_fields: ["cache", "cache_status"],
     ins_source: [...ASSET_SOURCES, COMPLETE_SOURCE_PROOF, BOUNDED_CAPTURE_PROOF],
   },
-  wholeBelowBytes: 512 * 1024,
 });
 
 /**

@@ -7,10 +7,12 @@ import { readColumns } from "./parquet";
 import { loadSummaryFixtures } from "./summary-fixtures";
 import { LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
 import {
-  defineSummarySpec, hasSummaryProjection, readSummaryColumns, readSummaryProjection, summaryLayout,
-  summaryProjectionLimits, type SummaryProjectionSource, type SummarySpec,
+  defineSummarySpec, hasSummaryProjection, readSummaryColumns, readSummaryProjection,
+  resetSummaryProjectionRangeCache, summaryLayout, summaryProjectionLimits,
+  type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
-import { FOOTER_PROBE_BYTES, SMALL_FOOTER_PROBE_BYTES } from "./parquet-projection";
+import { bumpStoreMetaEpoch } from "./file-store";
+import { FOOTER_PROBE_BYTES, LARGE_FOOTER_PROBE_BYTES, SMALL_FOOTER_PROBE_BYTES } from "./parquet-projection";
 import { projectedReader } from "./projected-read";
 
 const DASH = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
@@ -24,7 +26,10 @@ beforeAll(async () => {
   layoutBytes = await withSummaryLayout(SOURCES);
   legacyBytes = await withSummaryLayout(SOURCES, null);
 }, 60_000);
-afterEach(() => Object.assign(summaryProjectionLimits, DEFAULT_LIMITS));
+afterEach(() => {
+  Object.assign(summaryProjectionLimits, DEFAULT_LIMITS);
+  resetSummaryProjectionRangeCache();
+});
 
 const anySize = () => Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 1 });
 
@@ -584,5 +589,169 @@ describe("readSummaryColumns binaryColumns", () => {
     } finally {
       wholeSpy.mockRestore();
     }
+  });
+});
+
+describe("summary byte-range LRU cache", () => {
+  const HEAD_PLUS = defineSummarySpec({
+    groups: ["overview", "time_series", "dims", "dim_totals"],
+    columns: ["requests", "count"],
+  });
+  const totalBytes = (ranges: [number, number][]) => ranges.reduce((sum, [s, e]) => sum + (e - s), 0);
+  const uncachedSource = (bytes: ArrayBuffer, cacheScope: string) => {
+    const net = { ranges: [] as [number, number][] };
+    const src: SummaryProjectionSource = {
+      cacheScope,
+      fetchFile: async () => ({ bytes: bytes.slice(0), cached: false }),
+      fetchRange: async (_file, start, end) => {
+        net.ranges.push([start, end]);
+        return bytes.slice(start, end);
+      },
+      readDerivedFile: async () => null,
+      writeDerivedFile: async () => {},
+    };
+    return { net, src };
+  };
+
+  it("reuses overlapping byte ranges across specs for strong-ETag files (full hit and partial stitch)", async () => {
+    anySize();
+    const file = { ...manifestFile(layoutBytes), etag: '"v1"' };
+    const cols = ["bundle", "bucket", "field", "value", "truncated", "requests"];
+
+    const full = uncachedSource(layoutBytes, "range-lru-full");
+    await readSummaryProjection(full.src, file, HEAD_PLUS);
+    full.net.ranges.length = 0;
+    const hit = await readSummaryProjection(full.src, file, HEAD);
+    expect(hit).toMatchObject({ whole: false, cached: true, downloadedBytes: 0 });
+    expect(dataRanges(full.net, layoutBytes)).toEqual([]);
+    expect(await groupRows(hit.parts, HEAD, cols)).toEqual(await groupRows([layoutBytes], HEAD, cols));
+
+    resetSummaryProjectionRangeCache();
+    const baseline = uncachedSource(layoutBytes, "range-lru-baseline");
+    await readSummaryProjection(baseline.src, file, HEAD_PLUS);
+    const baselineDataBytes = totalBytes(dataRanges(baseline.net, layoutBytes));
+
+    resetSummaryProjectionRangeCache();
+    const partial = uncachedSource(layoutBytes, "range-lru-partial");
+    await readSummaryProjection(partial.src, file, HEAD);
+    partial.net.ranges.length = 0;
+    const stitched = await readSummaryProjection(partial.src, file, HEAD_PLUS);
+    const stitchedDataBytes = totalBytes(dataRanges(partial.net, layoutBytes));
+    expect(stitched.whole).toBe(false);
+    expect(stitchedDataBytes).toBeLessThan(baselineDataBytes);
+    expect(await groupRows(stitched.parts, HEAD_PLUS, [...cols, "count"]))
+      .toEqual(await groupRows([layoutBytes], HEAD_PLUS, [...cols, "count"]));
+  });
+
+  it("isolates entries by ETag and cacheScope and bypasses the cache without a strong ETag", async () => {
+    anySize();
+    const base = manifestFile(layoutBytes);
+    const v1 = uncachedSource(layoutBytes, "range-lru-iso");
+    await readSummaryProjection(v1.src, { ...base, etag: '"v1"' }, HEAD);
+    v1.net.ranges.length = 0;
+    const v2Read = await readSummaryProjection(v1.src, { ...base, etag: '"v2"' }, HEAD);
+    expect(v2Read.downloadedBytes).toBeGreaterThan(0);
+    expect(dataRanges(v1.net, layoutBytes).length).toBeGreaterThan(0);
+
+    const otherScope = uncachedSource(layoutBytes, "range-lru-other");
+    const scopedRead = await readSummaryProjection(otherScope.src, { ...base, etag: '"v1"' }, HEAD);
+    expect(scopedRead.downloadedBytes).toBeGreaterThan(0);
+    expect(dataRanges(otherScope.net, layoutBytes).length).toBeGreaterThan(0);
+
+    const untagged = uncachedSource(layoutBytes, "range-lru-untagged");
+    await readSummaryProjection(untagged.src, base, HEAD_PLUS);
+    untagged.net.ranges.length = 0;
+    const untaggedRead = await readSummaryProjection(untagged.src, base, HEAD);
+    expect(untaggedRead.downloadedBytes).toBeGreaterThan(0);
+    expect(dataRanges(untagged.net, layoutBytes).length).toBeGreaterThan(0);
+  });
+
+  it("enforces the 16 MiB LRU cap and clears on store meta epoch bump", async () => {
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0 });
+    const size = 4 * 1024 * 1024;
+    const tailLen = LARGE_FOOTER_PROBE_BYTES;
+    const tailStart = size - tailLen;
+    const footerSliceLen = metaOf(layoutBytes).metadata_length + 8;
+    const tailBuf = new Uint8Array(tailLen);
+    tailBuf.set(new Uint8Array(layoutBytes, layoutBytes.byteLength - footerSliceLen, footerSliceLen), tailLen - footerSliceLen);
+    const ranges: [number, number][] = [];
+    const src: SummaryProjectionSource = {
+      cacheScope: "range-lru-cap",
+      fetchFile: async () => ({ bytes: new ArrayBuffer(size), cached: false }),
+      fetchRange: async (_file, start, end) => {
+        ranges.push([start, end]);
+        return start >= tailStart
+          ? tailBuf.slice(start - tailStart, end - tailStart).buffer
+          : new ArrayBuffer(end - start);
+      },
+      readDerivedFile: async () => null,
+      writeDerivedFile: async () => {},
+    };
+    const fileFor = (rev: string): ManifestFile => ({ ...manifestFile(layoutBytes), size, etag: `"${rev}"` });
+    for (const rev of ["r1", "r2", "r3", "r4"]) {
+      await readSummaryProjection(src, fileFor(rev), HEAD);
+    }
+    ranges.length = 0;
+    const r1Touch = await readSummaryProjection(src, fileFor("r1"), HEAD);
+    expect(r1Touch.downloadedBytes).toBe(0);
+    expect(ranges).toEqual([]);
+
+    await readSummaryProjection(src, fileFor("r5"), HEAD);
+    ranges.length = 0;
+    const r1Kept = await readSummaryProjection(src, fileFor("r1"), HEAD);
+    expect(r1Kept.downloadedBytes).toBe(0);
+    expect(ranges).toEqual([]);
+
+    const r2Evicted = await readSummaryProjection(src, fileFor("r2"), HEAD);
+    expect(r2Evicted.downloadedBytes).toBe(size);
+    expect(ranges.length).toBeGreaterThan(0);
+
+    bumpStoreMetaEpoch();
+    ranges.length = 0;
+    const r1AfterEpoch = await readSummaryProjection(src, fileFor("r1"), HEAD);
+    expect(r1AfterEpoch.downloadedBytes).toBe(size);
+    expect(ranges.length).toBeGreaterThan(0);
+  });
+
+  it("keeps cached ranges on abort and evicts them on non-abort range errors", async () => {
+    anySize();
+    const file = { ...manifestFile(layoutBytes), etag: '"v1"' };
+    let mode: "ok" | "abort" | "fail" = "ok";
+    const controller = new AbortController();
+    const ranges: [number, number][] = [];
+    const src: SummaryProjectionSource = {
+      cacheScope: "range-lru-errors",
+      fetchFile: async () => ({ bytes: layoutBytes.slice(0), cached: false }),
+      fetchRange: async (_file, start, end) => {
+        if (mode === "abort") {
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        }
+        if (mode === "fail") {
+          throw new Error("Precondition Failed");
+        }
+        ranges.push([start, end]);
+        return layoutBytes.slice(start, end);
+      },
+      readDerivedFile: async () => null,
+      writeDerivedFile: async () => {},
+    };
+    await readSummaryProjection(src, file, HEAD);
+
+    mode = "abort";
+    await expect(readSummaryProjection(src, file, HEAD_PLUS, controller.signal)).rejects.toThrow();
+    mode = "ok";
+    ranges.length = 0;
+    const afterAbort = await readSummaryProjection(src, file, HEAD);
+    expect(afterAbort.downloadedBytes).toBe(0);
+    expect(ranges).toEqual([]);
+
+    mode = "fail";
+    await expect(readSummaryProjection(src, file, HEAD_PLUS)).rejects.toThrow("Precondition Failed");
+    mode = "ok";
+    ranges.length = 0;
+    const afterFail = await readSummaryProjection(src, file, HEAD);
+    expect(afterFail.downloadedBytes).toBeGreaterThan(0);
+    expect(ranges.length).toBeGreaterThan(0);
   });
 });
