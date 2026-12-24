@@ -497,7 +497,7 @@ export function emptyNetworkBundle(missingTcpFields: string[] = []) {
   };
 }
 
-// DuckDB rounds fractional values when casting to integers. They aren't DMA codes.
+// DuckDB rounds fractional values when casting to integers. They aren't CBSA codes.
 const METRO_CODE_SQL = `CASE WHEN TRY_CAST(metro AS BIGINT) > 0
   AND TRY_CAST(metro AS DOUBLE) = TRY_CAST(metro AS BIGINT) THEN TRY_CAST(metro AS BIGINT) END`;
 

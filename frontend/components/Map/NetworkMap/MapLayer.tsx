@@ -57,20 +57,20 @@ export interface UseMapInitArgs {
   mapContainer: MutableRefObject<HTMLDivElement | null>
   isDark: boolean
   isDarkRef: MutableRefObject<boolean>
-  dmaDataRef: MutableRefObject<Record<number, CityTooltipData>>
+  cbsaDataRef: MutableRefObject<Record<number, CityTooltipData>>
   setTooltip: (t: TooltipInfo | null) => void
   onMapError?: () => void
 }
 
 /**
  * Initializes the MapLibre instance, adds sources/layers, and wires hover
- * handlers for the city-scatter and dma-fill layers.
+ * handlers for the city-scatter and cbsa-fill layers.
  */
 export function useMapInit({
   mapContainer,
   isDark,
   isDarkRef,
-  dmaDataRef,
+  cbsaDataRef,
   setTooltip,
   onMapError,
 }: UseMapInitArgs): MutableRefObject<maplibregl.Map | null> {
@@ -99,16 +99,16 @@ export function useMapInit({
         map.current.on('load', () => {
           if (!map.current) return
           const noTransition = { duration: 0, delay: 0 }
-          map.current.addSource('dma', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
+          map.current.addSource('cbsa', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
           map.current.addSource('heatmap', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
           addCountryBaseLayer(map.current, {
             isDark: isDarkRef.current,
             extraPaint: { 'fill-opacity': 0.8, 'fill-color-transition': noTransition },
           })
           map.current.addLayer({
-            id: 'dma-fill',
+            id: 'cbsa-fill',
             type: 'fill',
-            source: 'dma',
+            source: 'cbsa',
             paint: { 'fill-opacity': 0.7, 'fill-color': 'transparent' },
           })
           map.current.addLayer({
@@ -128,7 +128,7 @@ export function useMapInit({
           if (map.current.getLayer('countries')) {
             map.current.setPaintProperty('countries', 'fill-color-transition', noTransition)
           }
-          map.current.setPaintProperty('dma-fill', 'fill-color-transition', noTransition)
+          map.current.setPaintProperty('cbsa-fill', 'fill-color-transition', noTransition)
 
           const pushTooltip = (e: maplibregl.MapLayerMouseEvent, cityData: CityTooltipData) => {
             setTooltip({
@@ -168,7 +168,7 @@ export function useMapInit({
           }
 
           bindHover('city-scatter', (f) => f.properties ?? {})
-          bindHover('dma-fill', (f) => dmaDataRef.current[Number(f.properties?.dma_code)])
+          bindHover('cbsa-fill', (f) => cbsaDataRef.current[Number(f.properties?.cbsa_code)])
         })
       } catch {
         map.current = null
@@ -181,7 +181,7 @@ export function useMapInit({
       map.current?.remove()
       map.current = null
     }
-  }, [dmaDataRef, isDarkRef, mapContainer, setTooltip])
+  }, [cbsaDataRef, isDarkRef, mapContainer, setTooltip])
 
   useEffect(() => {
     if (!map.current) return
@@ -195,7 +195,7 @@ export function useMapInit({
 
 export interface UseMapDataArgs {
   map: MutableRefObject<maplibregl.Map | null>
-  dmaDataRef: MutableRefObject<Record<number, CityTooltipData>>
+  cbsaDataRef: MutableRefObject<Record<number, CityTooltipData>>
   data: NetworkMapData | null | undefined
   bucketIdx: number
   metric: string
@@ -218,12 +218,12 @@ export function findMapBucket(
 
 /**
  * Pushes the current bucket's city data into the map's heatmap source and
- * recomputes per-country and per-DMA fill colors.
+ * recomputes per-country and per-CBSA fill colors.
  */
-export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, setTooltip }: UseMapDataArgs) {
-  const dmaLoadedRef = useRef(false)
+export function useMapData({ map, cbsaDataRef, data, bucketIdx, metric, isDark, setTooltip }: UseMapDataArgs) {
+  const cbsaLoadedRef = useRef(false)
   useEffect(() => {
-    if (!map.current) dmaLoadedRef.current = false
+    if (!map.current) cbsaLoadedRef.current = false
   }, [map, data])
   useEffect(() => {
     if (!map.current || !data?.map_buckets) return
@@ -252,7 +252,7 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
       if (!bucketData?.cities) {
         const src = map.current.getSource('heatmap') as maplibregl.GeoJSONSource | undefined
         src?.setData({ type: 'FeatureCollection', features: [] })
-        dmaDataRef.current = {}
+        cbsaDataRef.current = {}
         return
       }
 
@@ -262,9 +262,9 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
       }
 
       const features: GeoJSON.Feature[] = []
-      const dmaColors: Record<number, string> = {}
+      const cbsaColors: Record<number, string> = {}
       const countryScores: Record<string, { sum: number; count: number }> = {}
-      const nextDmaData: Record<number, CityTooltipData> = {}
+      const nextCbsaData: Record<number, CityTooltipData> = {}
 
       bucketData.cities.forEach((c) => {
         const val = cityMetric(c, metric)
@@ -281,11 +281,11 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
           }
         }
 
-        const dmaId = Number(c.metro_code)
-        const isUsDma = Number.isFinite(dmaId) && dmaId >= 500 && dmaId <= 900 && (!c.country || c.country === 'US')
-        if (c.metro_code && isUsDma) {
-          dmaColors[dmaId] = color
-          nextDmaData[dmaId] = { ...c, city: city.name }
+        const cbsaId = Number(c.metro_code)
+        const isUsCbsa = Number.isFinite(cbsaId) && cbsaId >= 10000 && cbsaId <= 99999 && (!c.country || c.country === 'US')
+        if (c.metro_code && isUsCbsa) {
+          cbsaColors[cbsaId] = color
+          nextCbsaData[cbsaId] = { ...c, city: city.name }
         } else if (city.lat != null && city.lon != null) {
           features.push({
             type: 'Feature',
@@ -306,7 +306,7 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
         }
       })
 
-      dmaDataRef.current = nextDmaData
+      cbsaDataRef.current = nextCbsaData
 
       const matchCountry: unknown[] = ['match', ['to-string', ['id']]]
       Object.entries(countryScores).forEach(([a3, stats]) => {
@@ -323,22 +323,22 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
       const source = map.current.getSource('heatmap') as maplibregl.GeoJSONSource
       source?.setData({ type: 'FeatureCollection', features })
 
-      if (map.current.getLayer('dma-fill')) {
-        const dmaEntries = Object.entries(dmaColors)
-        if (dmaEntries.length > 0) {
-          if (!dmaLoadedRef.current) {
-            const dmaSource = map.current.getSource('dma') as maplibregl.GeoJSONSource | undefined
-            dmaSource?.setData('/geo/dma.geojson')
-            dmaLoadedRef.current = true
+      if (map.current.getLayer('cbsa-fill')) {
+        const cbsaEntries = Object.entries(cbsaColors)
+        if (cbsaEntries.length > 0) {
+          if (!cbsaLoadedRef.current) {
+            const cbsaSource = map.current.getSource('cbsa') as maplibregl.GeoJSONSource | undefined
+            cbsaSource?.setData('/geo/cbsa.geojson')
+            cbsaLoadedRef.current = true
           }
-          const matchDma: unknown[] = ['match', ['get', 'dma_code']]
-          dmaEntries.forEach(([code, color]) => {
-            matchDma.push(Number(code), color)
+          const matchCbsa: unknown[] = ['match', ['get', 'cbsa_code']]
+          cbsaEntries.forEach(([code, color]) => {
+            matchCbsa.push(Number(code), color)
           })
-          matchDma.push('transparent')
-          map.current.setPaintProperty('dma-fill', 'fill-color', matchDma as MapFillColor)
+          matchCbsa.push('transparent')
+          map.current.setPaintProperty('cbsa-fill', 'fill-color', matchCbsa as MapFillColor)
         } else {
-          map.current.setPaintProperty('dma-fill', 'fill-color', 'transparent')
+          map.current.setPaintProperty('cbsa-fill', 'fill-color', 'transparent')
         }
       }
     }
@@ -351,7 +351,7 @@ export function useMapData({ map, dmaDataRef, data, bucketIdx, metric, isDark, s
         pendingStyleDataHandler = null
       }
     }
-  }, [bucketIdx, data, metric, isDark, dmaDataRef, map, setTooltip])
+  }, [bucketIdx, data, metric, isDark, cbsaDataRef, map, setTooltip])
 }
 
 export const MapLayer = { getScoreColor, findMapBucket, useMapInit, useMapData }

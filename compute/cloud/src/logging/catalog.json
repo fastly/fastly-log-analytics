@@ -574,8 +574,8 @@
       "id": "metro",
       "name": "metro",
       "group": "E",
-      "label": "Metro Code",
-      "description": "US DMA metro area code (e.g. 501 = New York City). Empty for non-US.",
+      "label": "CBSA Code",
+      "description": "Census Core Based Statistical Area (CBSA) code from Fastly geo-IP (e.g. 35620 = New York-Newark-Jersey City). Empty when unavailable.",
       "wire_slot": 33,
       "edge_capture_key": "metro",
       "vcl": "\"metro\":%{if(req.http.x-fos-edge-data:metro ~ \"^[0-9]+$\", req.http.x-fos-edge-data:metro, if(client.geo.metro_code > 0, \"\" + client.geo.metro_code, \"null\"))}V",
@@ -2092,8 +2092,8 @@
     {
       "id": "metro",
       "group": "E",
-      "label": "Metro Code",
-      "description": "US DMA metro area code (e.g. 501 = New York City). Empty for non-US.",
+      "label": "CBSA Code",
+      "description": "Census Core Based Statistical Area (CBSA) code from Fastly geo-IP (e.g. 35620 = New York-Newark-Jersey City). Empty when unavailable.",
       "duckdb_type": "USMALLINT",
       "typical_bytes": 14,
       "required_by": [
@@ -3086,7 +3086,7 @@
     {
       "id": "E",
       "label": "Geolocation — Precision",
-      "description": "Latitude, longitude, and US metro code. Requires Basic Geolocation.",
+      "description": "Latitude, longitude, and US CBSA code. Requires Basic Geolocation.",
       "locked": false,
       "requires": "D",
       "note": null,
@@ -3953,8 +3953,8 @@
     {
       "id": "asn_metro_performance",
       "category": "network",
-      "title": "ASN/Metro Performance Regressions",
-      "description": "Specific ISP/Metro combinations showing significantly higher network latency than baseline",
+      "title": "ASN/CBSA Performance Regressions",
+      "description": "Specific ISP/CBSA combinations showing significantly higher network latency than baseline",
       "required_fields": [
         "asn",
         "metro",
@@ -4038,8 +4038,8 @@
     {
       "id": "metro_delivery_degradation",
       "category": "network",
-      "title": "Metro Delivery-Rate Degradation",
-      "description": "US metro areas whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
+      "title": "CBSA Delivery-Rate Degradation",
+      "description": "US CBSAs whose median TCP delivery rate (throughput) collapsed vs. baseline — regional last-mile or peering degradation",
       "required_fields": [
         "metro",
         "delivery_rate"

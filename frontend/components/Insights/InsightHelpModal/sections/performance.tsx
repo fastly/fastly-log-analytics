@@ -32,15 +32,15 @@ export function getPerformanceContent(id: string): InsightContent | null {
 
     case 'asn_metro_performance':
       return {
-        title: 'ASN/Metro Performance Regressions',
+        title: 'ASN/CBSA Performance Regressions',
         icon: <Network className="h-5 w-5 text-primary" />,
         fields: ['asn', 'metro', 'tcp_rtt'],
         description: (
           <div className="space-y-4">
-            <p>Monitors network-level degradation by tracking TCP Round Trip Time (RTT) across specific Internet Service Providers (ASNs) in specific geographic metros.</p>
+            <p>Monitors network-level degradation by tracking TCP Round Trip Time (RTT) across specific Internet Service Providers (ASNs) in specific Census Core Based Statistical Areas (CBSAs).</p>
             <HelpBullets
               items={[
-                { icon: Zap, color: 'text-blue-500', content: <><strong>Granular Tracking:</strong> Network performance varies wildly by region. We establish baselines for each ISP in each specific city/metro area.</> },
+                { icon: Zap, color: 'text-blue-500', content: <><strong>Granular Tracking:</strong> Network performance varies wildly by region. We establish baselines for each ISP in each specific CBSA.</> },
                 { icon: TrendingUp, color: 'text-red-500', content: <><strong>ISP Outages:</strong> A sudden spike in TCP RTT for Comcast users in Chicago indicates a localized ISP peering issue or fiber cut.</> },
               ]}
             />
@@ -104,16 +104,16 @@ export function getPerformanceContent(id: string): InsightContent | null {
 
     case 'metro_delivery_degradation':
       return {
-        title: 'Metro Delivery-Rate Degradation',
+        title: 'CBSA Delivery-Rate Degradation',
         icon: <Network className="h-5 w-5 text-primary" />,
         fields: ['metro', 'delivery_rate'],
         description: (
           <div className="space-y-4">
-            <p>Flags US metro areas whose median kernel-measured TCP delivery rate (throughput) collapsed vs baseline — a regional last-mile or peering problem.</p>
+            <p>Flags US CBSAs whose median kernel-measured TCP delivery rate (throughput) collapsed vs baseline — a regional last-mile or peering problem.</p>
             <HelpBullets
               items={[
-                { icon: TrendingUp, color: 'text-blue-500', content: <><strong>Median throughput:</strong> We compare each metro&apos;s median <code>delivery_rate</code> (bytes/sec, shown as Mbps) in the window vs baseline, flagging a halving or worse.</> },
-                { icon: Info, color: 'text-yellow-500', content: <><strong>Why it matters:</strong> throughput collapse in one metro points at an ISP peering dispute or last-mile congestion — invisible in latency-only views but painful for large-object delivery.</> },
+                { icon: TrendingUp, color: 'text-blue-500', content: <><strong>Median throughput:</strong> We compare each CBSA&apos;s median <code>delivery_rate</code> (bytes/sec, shown as Mbps) in the window vs baseline, flagging a halving or worse.</> },
+                { icon: Info, color: 'text-yellow-500', content: <><strong>Why it matters:</strong> throughput collapse in one CBSA points at an ISP peering dispute or last-mile congestion — invisible in latency-only views but painful for large-object delivery.</> },
               ]}
             />
           </div>

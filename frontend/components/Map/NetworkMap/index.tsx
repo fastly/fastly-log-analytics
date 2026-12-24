@@ -63,7 +63,7 @@ export function NetworkMap({
   const mapContainer = useRef<HTMLDivElement>(null)
   const metricRef = useRef(metric)
   const isDarkRef = useRef(false)
-  const dmaDataRef = useRef<Record<number, CityTooltipData>>({})
+  const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
 
   const { theme } = useTheme()
   const { timezone } = useTimezoneStore()
@@ -134,11 +134,11 @@ export function NetworkMap({
     mapContainer,
     isDark,
     isDarkRef,
-    dmaDataRef,
+    cbsaDataRef,
     setTooltip,
     onMapError: () => setMapError(true),
   })
-  MapLayer.useMapData({ map, dmaDataRef, data, bucketIdx: safeBucketIdx, metric, isDark, setTooltip })
+  MapLayer.useMapData({ map, cbsaDataRef, data, bucketIdx: safeBucketIdx, metric, isDark, setTooltip })
 
   const currentBucketLabel = formatBucket(data?.buckets?.[safeBucketIdx] || '', timezone)
   const firstBucketLabel = formatBucket(data?.buckets?.[0] || '', timezone)
@@ -173,8 +173,8 @@ export function NetworkMap({
 
   const a11yLabel =
     currentBucketRows.length > 0
-      ? `Network map showing ${metric} per metro for bucket ${currentBucketLabel}. ${currentBucketRows.length} metros active.`
-      : `Network map. No metros active for the selected bucket / ASN filter.`
+      ? `Network map showing ${metric} per CBSA or city for bucket ${currentBucketLabel}. ${currentBucketRows.length} locations active.`
+      : `Network map. No CBSA or city locations active for the selected bucket / ASN filter.`
 
   return (
     <>
@@ -197,7 +197,7 @@ export function NetworkMap({
             className="w-full h-[400px] flex items-center justify-center px-4 text-center text-xs text-muted-foreground"
             aria-hidden="true"
           >
-            Interactive map unavailable in this browser. See the metro table below.
+            Interactive map unavailable in this browser. See the CBSA table below.
           </div>
         ) : (
           <div ref={mapContainer} className="w-full h-[400px]" aria-hidden="true" />
@@ -205,13 +205,13 @@ export function NetworkMap({
         <table className="sr-only">
           <caption>
             {currentBucketLabel
-              ? `Network map — top ${currentBucketRows.length} metros by ${metric} for bucket ${currentBucketLabel}.`
-              : `Network map — top ${currentBucketRows.length} metros by ${metric}.`}
+              ? `Network map — top ${currentBucketRows.length} CBSA or city locations by ${metric} for bucket ${currentBucketLabel}.`
+              : `Network map — top ${currentBucketRows.length} CBSA or city locations by ${metric}.`}
           </caption>
           <thead>
             <tr>
               <th scope="col">Rank</th>
-              <th scope="col">Metro code</th>
+              <th scope="col">CBSA code or city</th>
               <th scope="col">{metric}</th>
             </tr>
           </thead>

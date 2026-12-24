@@ -649,11 +649,11 @@ describe("cloud-engine insights module", () => {
         ],
         asnAggregateRows: [],
         geoLatencyRows: [
-          { pop: null, server_region: null, metro: 501, w_dr_total: 30, b_dr_total: 80, w_med_dr: 500_000, b_med_dr: 2_500_000 },
+          { pop: null, server_region: null, metro: 35620, w_dr_total: 30, b_dr_total: 80, w_med_dr: 500_000, b_med_dr: 2_500_000 },
         ],
         scalarAggregateRows: [],
         asnMetroRows: [
-          { asn: 7922, metro: 501, w_med: 180, b_med: 40, w_total: 30, b_total: 80 },
+          { asn: 7922, metro: 35620, w_med: 180, b_med: 40, w_total: 30, b_total: 80 },
         ],
         staleBrowserRows: [
           { label: "Chrome 114", w_reqs: 800, w_ips: 40, b_reqs: 50 },
@@ -735,8 +735,8 @@ describe("cloud-engine insights module", () => {
     expect(env.insights.find((c) => c.id === "connection_abuse")?.items[0]).toMatchObject({ label: "198.51.100.xxx", severity: "critical", meta: { max_conn_reqs: 600 } });
     expect(env.insights.find((c) => c.id === "residential_fingerprint_dispersion")?.items[0]).toMatchObject({ label: "t13d_res_proxy", severity: "critical", meta: { ja4: "t13d_res_proxy", asns: 12, ips: 45, asn_expansion_ratio: 6 } });
     expect(env.insights.find((c) => c.id === "connection_type_mix")?.items[0]).toMatchObject({ label: "cellular / 4g", meta: { c_type: "cellular", c_speed: "4g", requests: 200 } });
-    expect(env.insights.find((c) => c.id === "metro_delivery_degradation")?.items[0]).toMatchObject({ label: "DMA 501", severity: "critical", meta: { window_mbps: 4, baseline_mbps: 20 } });
-    expect(env.insights.find((c) => c.id === "asn_metro_performance")?.items[0]).toMatchObject({ label: "AS7922 in DMA 501", severity: "critical", meta: { regression_ratio: 4.5, filters: { asn: 7922, country: "US" } } });
+    expect(env.insights.find((c) => c.id === "metro_delivery_degradation")?.items[0]).toMatchObject({ label: "CBSA 35620", severity: "critical", meta: { window_mbps: 4, baseline_mbps: 20 } });
+    expect(env.insights.find((c) => c.id === "asn_metro_performance")?.items[0]).toMatchObject({ label: "AS7922 in CBSA 35620", severity: "critical", meta: { regression_ratio: 4.5, filters: { asn: 7922, country: "US" } } });
     expect(env.insights.find((c) => c.id === "stale_browser_version")?.items[0]).toMatchObject({ label: "Chrome 114", severity: "critical", baseline_label: "distinct IPs", meta: { requests: 800, ips: 40, surge_ratio: expect.any(Number) } });
     expect(env.insights.find((c) => c.id === "crawler_disparity")?.items[0]).toMatchObject({ label: "Openai Crawler", meta: { crawls: 400, referrals: 2, w_bytes: 20_000_000, crawls_per_referral: 200, bandwidth_share_pct: 12.5 } });
     expect(env.insights.find((c) => c.id === "impossible_distance")?.items[0]).toMatchObject({ label: "t13d_spoof", baseline_label: "max allowed", unit: "km", severity: "critical", meta: { hits: 5, excess_km: 6200, pop: "IAD", sample_ip: "203.0.113.xxx", client_lat: 48.85, pop_lat: 39.04, tcp_rtt: 4000, country: "FR", city: "Paris" } });

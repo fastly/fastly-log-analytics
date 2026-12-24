@@ -202,7 +202,7 @@ export type RollupAgg = {
   /** `ins_ip/ip_win` rows: requests on auth paths and total requests from this IP. */
   authAttempts: number;
   ipTotalReqs: number;
-  /** AS name for `asn` values (the smallest seen), or DMA metro code string for `series5/city`. */
+  /** AS name for `asn` values (the smallest seen), or CBSA metro code string for `series5/city`. */
   label: string | null;
   hists: RollupHists;
   sketches: RollupSketches;

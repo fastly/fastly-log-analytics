@@ -1,4 +1,4 @@
-"""Fastly Object Storage (FOS) S3 client, Geo/DMA & ASN lookup, service source config, and metadata helpers."""
+"""Fastly Object Storage (FOS) S3 client, Geo/CBSA & ASN lookup, service source config, and metadata helpers."""
 
 from __future__ import annotations
 
@@ -76,15 +76,15 @@ def _source_service_id(source: dict | None) -> str:
     return str(source.get("name") or source.get("service_id") or "") if source else ""
 
 
-_dma_map_cache: dict[str, str] | None = None
+_cbsa_map_cache: dict[str, str] | None = None
 
 
-def _get_dma_map() -> dict[str, str]:
-    global _dma_map_cache
-    if _dma_map_cache is not None:
-        return _dma_map_cache
-    _dma_map_cache = {}
-    for fname in ("data/system/dma_geojson.json", "data/system/dma.json"):
+def _get_cbsa_map() -> dict[str, str]:
+    global _cbsa_map_cache
+    if _cbsa_map_cache is not None:
+        return _cbsa_map_cache
+    _cbsa_map_cache = {}
+    for fname in ("data/system/cbsa_geojson.json", "data/system/cbsa.json"):
         if not os.path.exists(fname):
             continue
         try:
@@ -92,13 +92,13 @@ def _get_dma_map() -> dict[str, str]:
                 data = json.load(f)
             for feature in data.get("features", []):
                 props = feature.get("properties", {})
-                code, name = props.get("dma_code"), props.get("name") or props.get("dma_name") or props.get("dma1")
+                code, name = props.get("cbsa_code"), props.get("name") or props.get("cbsa_name")
                 if code is not None and name:
-                    _dma_map_cache[str(int(code))] = name
+                    _cbsa_map_cache[str(int(code))] = name
             break
         except Exception:
             logger.warning("Could not load %s", fname, exc_info=True)
-    return _dma_map_cache
+    return _cbsa_map_cache
 
 
 def _source_from_config(cfg: dict) -> dict:
@@ -1025,7 +1025,7 @@ __all__ = [
     "_cache_dir",
     "_delete_objects_robust",
     "_delete_objects_robust_with_failures",
-    "_get_dma_map",
+    "_get_cbsa_map",
     "_get_fos_client",
     "_is_permission_error",
     "_safe_table_name",

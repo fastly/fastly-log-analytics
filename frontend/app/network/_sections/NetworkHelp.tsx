@@ -66,7 +66,7 @@ export const WorstRegionHelp = () => (
     intro={<>The <strong>country experiencing the lowest composite network health score</strong>, based on TCP metrics from users in that geography.</>}
     items={[
       { icon: Globe, color: 'text-blue-500', label: 'ISP vs. regional', body: "If the same country appears in both this card and the Worst ASN, the issue is likely a single dominant ISP. If the ASN is healthy but the country isn't, a regional routing or infrastructure problem is more likely." },
-      { icon: Activity, color: 'text-yellow-500', label: 'Follow-up', body: 'Use the Metro Leaderboard to narrow down to a specific city. A single underperforming city within an otherwise healthy country usually points to a specific datacenter or peering point.' },
+      { icon: Activity, color: 'text-yellow-500', label: 'Follow-up', body: 'Use the CBSA Leaderboard to narrow down to a specific city. A single underperforming city within an otherwise healthy country usually points to a specific datacenter or peering point.' },
     ]}
   />
 )
@@ -94,10 +94,10 @@ export const AsnLeaderboardHelp = () => (
 
 export const MetroLeaderboardHelp = () => (
   <HelpSection
-    intro={<>Health rankings segmented by <strong>city or metro area</strong> rather than ISP — useful when a carrier performs well nationally but has localized issues.</>}
+    intro={<>Health rankings segmented by <strong>city or CBSA</strong> rather than ISP — useful when a carrier performs well nationally but has localized issues.</>}
     items={[
-      { icon: Globe, color: 'text-blue-500', label: 'ISP vs. city', body: 'A low-scoring city with an otherwise-healthy ASN usually points to a specific datacenter, peering point, or submarine cable serving that metro. Large ISPs like Comcast or AT&T can have poor performance in one city while fine everywhere else.' },
-      { icon: Activity, color: 'text-yellow-500', label: 'Requires metro logging', body: <>This panel only appears when <code>req.http.Fastly-Metro</code> or equivalent metro-level fields are present in your logs. If you don&apos;t see it, check your log field configuration.</> },
+      { icon: Globe, color: 'text-blue-500', label: 'ISP vs. city', body: 'A low-scoring city with an otherwise-healthy ASN usually points to a specific datacenter, peering point, or submarine cable serving that CBSA. Large ISPs like Comcast or AT&T can have poor performance in one city while fine everywhere else.' },
+      { icon: Activity, color: 'text-yellow-500', label: 'Requires CBSA logging', body: <>This panel only appears when <code>req.http.Fastly-Metro</code> or equivalent CBSA-level fields are present in your logs. If you don&apos;t see it, check your log field configuration.</> },
     ]}
   />
 )
@@ -158,7 +158,7 @@ export function HealthBadge({ score }: { score: number | null }) {
 
 export const NetworkMapHelp = () => (
   <HelpSection
-    intro={<>Interactive topology map plotting <strong>Fastly Edge PoPs</strong>, <strong>Shield PoPs</strong>, and traffic routes between client metros and edge nodes over time buckets.</>}
+    intro={<>Interactive topology map plotting <strong>Fastly Edge PoPs</strong>, <strong>Shield PoPs</strong>, and traffic routes between client CBSAs and edge nodes over time buckets.</>}
     items={[
       { icon: Globe, color: 'text-blue-500', label: 'How to Read Routes & Colors', body: 'Arc width scales with request volume. Dashed red arcs flag routes whose latency exceeds 3x the speed-of-light floor plus 20ms with at least 30 requests.' },
       { icon: Activity, color: 'text-emerald-500', label: 'Playback & Filtering', body: 'Use the bottom controls to switch metrics (requests, error rate, RTT), scrub time buckets, or isolate an individual ASN to trace peering shifts.' },
@@ -171,7 +171,7 @@ export const PopHealthHeatmapHelp = () => (
     intro={<>Live health grid across every active <strong>Fastly Edge PoP</strong> serving your domain, color-coded by error rate and time-to-first-byte thresholds.</>}
     items={[
       { icon: Zap, color: 'text-emerald-500', label: 'Status Thresholds', body: 'Green = healthy (<2% errors and <400ms TTFB), Amber = degraded (2–5% errors or 400–800ms TTFB), Red = critical (>=5% errors or >=800ms TTFB).' },
-      { icon: AlertCircle, color: 'text-yellow-500', label: 'How to Act', body: 'Click any PoP tile to inspect detailed cache hit rate, bandwidth, RTT, and error breakdown, or cross-reference degraded PoPs against the Metro Leaderboard.' },
+      { icon: AlertCircle, color: 'text-yellow-500', label: 'How to Act', body: 'Click any PoP tile to inspect detailed cache hit rate, bandwidth, RTT, and error breakdown, or cross-reference degraded PoPs against the CBSA Leaderboard.' },
     ]}
   />
 )

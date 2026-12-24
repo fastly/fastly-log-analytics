@@ -189,7 +189,7 @@ describe('NetworkMap empty-state & data rendering', () => {
     expect(screen.queryByText('No map data available')).not.toBeInTheDocument()
   })
 
-  it('populates metro rows and selects last non-empty bucket_idx for Cloud sparse map_buckets without metro_code', () => {
+  it('populates CBSA or city rows and selects last non-empty bucket_idx for Cloud sparse map_buckets without metro_code', () => {
     const data: NetworkMapData = {
       buckets: ['2026-01-01T00:00:00Z', '2026-01-01T00:05:00Z', '2026-01-01T00:10:00Z'],
       cities: [
@@ -209,7 +209,7 @@ describe('NetworkMap empty-state & data rendering', () => {
     }
     const { container } = render(<NetworkMap {...baseProps({ data })} />)
     expect(screen.getByTestId('playback-controls').getAttribute('data-bucket-idx')).toBe('2')
-    expect(container.querySelector('table caption')?.textContent).toContain('top 2 metros by health_score')
+    expect(container.querySelector('table caption')?.textContent).toContain('top 2 CBSA or city locations by health_score')
     expect(container.querySelectorAll('table tbody tr')).toHaveLength(2)
     expect(container.querySelector('table tbody')?.textContent).toContain('Ashburn')
     expect(container.querySelector('table tbody')?.textContent).toContain('Frankfurt')
@@ -310,10 +310,10 @@ function useMapInitHarness(opts: { isDark: boolean; setTooltip?: (t: TooltipInfo
   const containerEl = document.createElement('div')
   const mapContainer = useRef<HTMLDivElement | null>(containerEl)
   const isDarkRef = useRef(opts.isDark)
-  const dmaDataRef = useRef<Record<number, CityTooltipData>>({})
+  const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
   const setTooltip = opts.setTooltip ?? (() => {})
-  const map = useMapInit({ mapContainer, isDark: opts.isDark, isDarkRef, dmaDataRef, setTooltip })
-  return { mapContainer, map, dmaDataRef }
+  const map = useMapInit({ mapContainer, isDark: opts.isDark, isDarkRef, cbsaDataRef, setTooltip })
+  return { mapContainer, map, cbsaDataRef }
 }
 
 describe('useMapInit', () => {
@@ -324,8 +324,8 @@ describe('useMapInit', () => {
     const { rerender } = renderHook(() => {
       const mapContainer = useRef<HTMLDivElement | null>(document.createElement('div'))
       const isDarkRef = useRef(false)
-      const dmaDataRef = useRef<Record<number, CityTooltipData>>({})
-      return useMapInit({ mapContainer, isDark: false, isDarkRef, dmaDataRef, setTooltip, onMapError: () => {} })
+      const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
+      return useMapInit({ mapContainer, isDark: false, isDarkRef, cbsaDataRef, setTooltip, onMapError: () => {} })
     })
     rerender()
     rerender()
@@ -341,13 +341,13 @@ describe('useMapInit', () => {
     expect(inst.options).toMatchObject({ renderWorldCopies: false, zoom: 1, cooperativeGestures: true })
   })
 
-  it('registers dma / heatmap sources and the three core layers on load', async () => {
+  it('registers cbsa / heatmap sources and the three core layers on load', async () => {
     renderHook(() => useMapInitHarness({ isDark: false }))
     await act(async () => { await Promise.resolve() })
     const inst = mapInstances[0]
-    expect(Object.keys(inst.sources).sort()).toEqual(['dma', 'heatmap'])
+    expect(Object.keys(inst.sources).sort()).toEqual(['cbsa', 'heatmap'])
     const layerIds = inst.layers.map((l: { id?: string }) => l.id)
-    expect(layerIds).toEqual(expect.arrayContaining(['countries', 'dma-fill', 'city-scatter']))
+    expect(layerIds).toEqual(expect.arrayContaining(['countries', 'cbsa-fill', 'city-scatter']))
   })
 
   it('calls remove() on the map when the hook unmounts', () => {
@@ -391,19 +391,19 @@ function useMapDataHarness(opts: {
     return asMaplibreMap(mock)
   })
   const map = useRef<maplibregl.Map | null>(loadedMap)
-  const dmaDataRef = useRef<Record<number, CityTooltipData>>({})
+  const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
   const setTooltip = vi.fn<(t: TooltipInfo | null) => void>()
 
   useMapData({
     map,
-    dmaDataRef,
+    cbsaDataRef,
     data: opts.data,
     bucketIdx: opts.bucketIdx ?? 0,
     metric: opts.metric ?? 'health_score',
     isDark: opts.isDark ?? false,
     setTooltip,
   })
-  return { map, dmaDataRef, setTooltip }
+  return { map, cbsaDataRef, setTooltip }
 }
 
 describe('useMapData', () => {
@@ -414,7 +414,7 @@ describe('useMapData', () => {
     expect(setTooltip).not.toHaveBeenCalled()
   })
 
-  it('populates dmaDataRef for DMA cities, leaves scatter-only empty, and clears tooltip', () => {
+  it('populates cbsaDataRef for CBSA cities, leaves scatter-only empty, and clears tooltip', () => {
     const data = {
       cities: [
         { name: 'Boston', lat: 42.36, lon: -71.06 },
@@ -426,7 +426,7 @@ describe('useMapData', () => {
           bucket: '2026-06-15T12:00:00Z',
           cities: [
             {
-              city_idx: 0, country: 'US', metro_code: 506, health_score: 95,
+              city_idx: 0, country: 'US', metro_code: 14460, health_score: 95,
               rtt_med_us: 40_000, avg_ploss: 0.001, error_pct: 0.5, throughput_bps: 200_000_000, reqs: 100,
             },
             {
@@ -438,8 +438,8 @@ describe('useMapData', () => {
       ],
     }
     const { result } = renderHook(() => useMapDataHarness({ data, metric: 'health_score' }))
-    expect(result.current.dmaDataRef.current[506]).toMatchObject({ city: 'Boston', country: 'US', health_score: 95 })
-    expect(Object.keys(result.current.dmaDataRef.current)).toEqual(['506'])
+    expect(result.current.cbsaDataRef.current[14460]).toMatchObject({ city: 'Boston', country: 'US', health_score: 95 })
+    expect(Object.keys(result.current.cbsaDataRef.current)).toEqual(['14460'])
     expect(result.current.setTooltip).toHaveBeenCalledWith(null)
   })
 
@@ -456,7 +456,7 @@ describe('useMapData', () => {
           bucket: '2026-06-15T12:00:00Z',
           cities: [
             {
-              city_idx: 0, country: 'US', metro_code: 506, health_score: 95,
+              city_idx: 0, country: 'US', metro_code: 14460, health_score: 95,
               rtt_med_us: 40_000, avg_ploss: 0.001, error_pct: 0.5, reqs: 10000,
             },
             {
@@ -474,8 +474,8 @@ describe('useMapData', () => {
     const mockMap = result.current.map.current!
     const paintSpy = vi.spyOn(mockMap, 'setPaintProperty')
     rerender({ m: 'throughput_bps' })
-    expect(result.current.dmaDataRef.current[506]).toMatchObject({ city: 'Boston', country: 'US', reqs: 10000 })
-    expect(result.current.dmaDataRef.current[506].throughput_bps).toBeUndefined()
+    expect(result.current.cbsaDataRef.current[14460]).toMatchObject({ city: 'Boston', country: 'US', reqs: 10000 })
+    expect(result.current.cbsaDataRef.current[14460].throughput_bps).toBeUndefined()
     expect(paintSpy).toHaveBeenCalledWith('countries', 'fill-color', '#e4e4e7')
     const heatmapSource = mockMap.getSource('heatmap') as unknown as { data: { features: Array<{ properties: Record<string, unknown> }> } }
     expect(heatmapSource.data.features).toHaveLength(1)

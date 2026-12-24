@@ -501,7 +501,7 @@ _CONTEXT: dict[str, Any] = {
     "actual_cols": {"ja4", "ip"},
     "mask_ips": False,
     "asn_names": {64500: "Example ISP"},
-    "dma_map": {"501": "New York"},
+    "cbsa_map": {"35620": "New York"},
 }
 _GEO = ("Berlin, DE", "Berlin", "BE", "DE")
 _ROWS: dict[str, list[tuple]] = {

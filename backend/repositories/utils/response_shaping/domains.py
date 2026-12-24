@@ -707,7 +707,7 @@ def shape_protocol_distribution(
 
 
 def parse_metro_code(metro_raw: Any) -> int | None:
-    """Parse a Fastly geo metro/DMA code into an integer, returning ``None`` on invalid input."""
+    """Parse a Fastly geo metro/CBSA code into an integer, returning ``None`` on invalid input."""
     if metro_raw is None:
         return None
     try:
