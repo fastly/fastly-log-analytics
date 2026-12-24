@@ -907,7 +907,7 @@ def test_beacon_identity_prefers_req_id_before_request_event_id_and_client_secon
     monkeypatch.setattr(hs_rum, "_is_live_clickhouse_client", lambda _c: True)
     rum_analytics(service_for(live_client), START, END)
     live_sql, _ = live_client.sql("rum_analytics_counts_trends_pages")
-    assert "nullIf(req_id, '')" in live_sql
+    assert "multiIf(req_id != '', cityHash64(toUInt8(1), req_id)," in live_sql
 
 
 @pytest.mark.no_postgres

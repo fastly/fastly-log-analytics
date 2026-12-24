@@ -1402,3 +1402,83 @@ def test_rum_analytics_scrubs_ips_and_isolates_subminute_analyst_cache(monkeypat
         assert r_admin_again.status_code == 200
         assert "198.51.100.9" in r_admin_again.text
         assert len(ch_calls) == 2
+
+
+def test_rum_analytics_cache_hit_reports_cached_and_ignores_watermark_changes(monkeypatch) -> None:
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import RequestContext, build_request_context
+    from backend.routers.rum import analytics as rum_analytics_mod
+    from backend.utils.remote_access import TimeBounds
+
+    monkeypatch.setenv("DEBUG_RESPONSES", "1")
+    rum_analytics_mod._analytics_cache.clear()
+    ch_calls: list[int] = []
+    shared_client = object()
+    state = {"svc": SimpleNamespace(client=shared_client, watermark="wm-1"), "memo_hit": False}
+
+    def _fake_hs_rum_analytics(_svc, _s_time, _e_time, _filters):
+        ch_calls.append(1)
+        memo_hit = state["memo_hit"]
+        return {
+            "no_data": False,
+            "beacon_count": 3,
+            "is_cached": memo_hit,
+            "_response_cache": {"state": "hit" if memo_hit else "miss", "ttl_seconds": 30.0, "prewarmer": False},
+        }
+
+    monkeypatch.setattr("backend.high_scale.rum.rum_analytics", _fake_hs_rum_analytics)
+    monkeypatch.setattr("backend.high_scale.rum.parse_rum_filters", lambda _f: {})
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: state["svc"]),
+    )
+
+    ctx = RequestContext(
+        service_id="svc-rum-cache",
+        source={"service_id": "svc-rum-cache", "name": "svc-rum-cache"},
+        telemetry=SimpleNamespace(),
+        analyst_session=None,
+        time_bounds=TimeBounds(
+            start=datetime(2026, 12, 8, 10, 0, 0, tzinfo=UTC),
+            end=datetime(2026, 12, 8, 10, 5, 0, tzinfo=UTC),
+        ),
+    )
+    app = FastAPI()
+    app.include_router(rum_analytics_mod.rum_analytics_router)
+    app.dependency_overrides[build_request_context] = lambda: ctx
+
+    params = {"start_time": "2026-12-08T10:00:00Z", "end_time": "2026-12-08T10:05:00Z"}
+    with TestClient(app) as client:
+        r_miss = client.get("/svc-rum-cache/rum/analytics", params=params)
+        assert r_miss.status_code == 200
+        body_miss = r_miss.json()
+        assert body_miss["_is_cached"] is False
+        assert body_miss["is_cached"] is False
+        assert body_miss["_response_cache"]["state"] == "miss"
+        assert len(ch_calls) == 1
+
+        # Fresh wrapper with updated watermark sharing the same client must still hit router cache.
+        state["svc"] = SimpleNamespace(client=shared_client, watermark="wm-2")
+        r_hit = client.get("/svc-rum-cache/rum/analytics", params=params)
+        assert r_hit.status_code == 200
+        body_hit = r_hit.json()
+        assert body_hit["_is_cached"] is True
+        assert body_hit["is_cached"] is True
+        assert body_hit["_response_cache"] == {"state": "hit", "ttl_seconds": 60.0, "prewarmer": False}
+        assert len(ch_calls) == 1
+
+        # Clearing router cache while underlying _rum_memo hits must still surface _is_cached=True.
+        rum_analytics_mod._analytics_cache.clear()
+        state["memo_hit"] = True
+        r_memo_hit = client.get("/svc-rum-cache/rum/analytics", params=params)
+        assert r_memo_hit.status_code == 200
+        body_memo_hit = r_memo_hit.json()
+        assert body_memo_hit["_is_cached"] is True
+        assert body_memo_hit["is_cached"] is True
+        assert body_memo_hit["_response_cache"]["state"] == "hit"
+        assert len(ch_calls) == 2
