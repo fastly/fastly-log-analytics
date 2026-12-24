@@ -109,7 +109,7 @@ def test_storage_backends_use_the_shared_front_peer_and_fixed_regional_hosts() -
         backends = {item["name"]: item for item in plan["backends"][role]}
         assert backends["api_fastly"]["address"] == "api.fastly.com"
         assert backends["rt_fastly"]["address"] == "rt.fastly.com"
-        assert backends["fla_front"]["address"] == plan["domains"]["front"]
+        assert backends["fla_front"]["address"] == provision.public_host_for_domain(plan["domains"]["front"])
         assert backends["fos_eu_central_1"]["address"] == ("eu-central-1.object.fastlystorage.app")
         assert all(
             item["address"] == item["override_host"] == item["ssl_cert_hostname"] == item["ssl_sni_hostname"]
@@ -1050,7 +1050,7 @@ def test_front_update_validates_new_draft_without_activation(inventory_path) -> 
         if method == "POST" and path.startswith("/service/front-id/version/3/")
     }
     assert posted["fla_flush"]["path"] == "/_flush"
-    assert posted["fla_flush"]["host"] == "team-a.global.ssl.fastly.net"
+    assert posted["fla_flush"]["host"] == "team-a.freetls.fastly.net"
     assert posted["fla_flush_clock"]["healthcheck"] == "fla_flush"
     tick = next(
         fields for method, path, fields, _ in api.calls if method == "PUT" and path.endswith("/condition/fla_tick")
@@ -2274,7 +2274,9 @@ def test_recover_relink_edits_clones_of_active_versions_and_never_activates_a_le
     assert {v["number"] for v in api.versions["compute-surviving"] if v["active"]} == {4}
     assert {v["number"] for v in api.versions["worker-surviving"] if v["active"]} == {7}
     for draft in (("compute-surviving", 4), ("worker-surviving", 7)):
-        assert {item["name"]: item["address"] for item in api.backends[draft]}["fla_front"] == new_front
+        assert {item["name"]: item["address"] for item in api.backends[draft]}["fla_front"] == (
+            provision.public_host_for_domain(new_front)
+        )
 
 
 def test_recover_relink_errors_when_store_missing_or_front_needs_erl_choice(
