@@ -635,17 +635,14 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
     bucket_epoch = int((end - timedelta(hours=1)).timestamp())
 
     def _sec_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:ipv6_adoption */" in sql:
+            return [{"dimension": "is_ipv6", "bucket_ts": bucket_epoch, "key": "", "cnt": 25, "cnt2": 50}]
         if "/* hs_security:overview_5in1 */" in sql:
             return [
                 {
                     "bucket_ts": bucket_epoch,
-                    "total_rows": 100,
-                    "tls_populated": 80,
-                    "ipv6_rows": 25,
                     "h_b_0": 100,
                     "c_b_0": 100,
-                    "p_map": {"hosting": 10},
-                    "vb_map": {},
                 }
             ]
         if "/* hs_security:tls_and_ips */" in sql:
@@ -700,6 +697,7 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
             "tls_fingerprints",
             "top_ips_header",
             "req_size_dist",
+            "conn_reuse_dist",
             "ipv6_adoption",
         },
     ).model_dump()
@@ -707,6 +705,8 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
     overview_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:overview_5in1 */" in q)
     assert "line_ordinal %" not in overview_sql
     assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
+    ipv6_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:ipv6_adoption */" in q)
+    assert "request_aggregates" in ipv6_sql and "request_facts" not in ipv6_sql
 
     bot_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:bot_efficiency */" in q)
     ua_part, ref_part = bot_sql.split("ref_extracted AS", 1)

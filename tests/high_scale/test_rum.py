@@ -1104,10 +1104,12 @@ def run_analytics() -> Iterator[Callable[..., dict[str, Any]]]:
     ) -> Any:
         raw_rum = Path("backend/high_scale/sql/rum_schema.sql").read_text()
         schema = re.sub(r"\nTTL [^;]*;", ";", re.sub(r"ReplicatedMergeTree\([^;]*?\)", "MergeTree()", raw_rum))
-        pub_schema = re.sub(
-            r"ReplicatedReplacingMergeTree\(([^)]+)\)\s*\('[^']+',\s*'[^']+'\)",
-            r"ReplacingMergeTree(\1)",
-            Path("backend/high_scale/sql/publication_schema.sql").read_text(),
+        pub_schema = strip_ttl(
+            re.sub(
+                r"ReplicatedReplacingMergeTree\(([^)]+)\)\s*\('[^']+',\s*'[^']+'\)",
+                r"ReplacingMergeTree(\1)",
+                Path("backend/high_scale/sql/publication_schema.sql").read_text(),
+            )
         )
         # RUM queries join request_facts for edge timing, so the request schema must exist too.
         req_schema = strip_ttl(

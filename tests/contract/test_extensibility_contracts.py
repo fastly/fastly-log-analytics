@@ -29,7 +29,7 @@ _EXPECTED_HASHES = {
     "streaming": "sha256:5e1ff620d507e68624c44a458188cc1e9c34c30969e4c23acacc1e7eef82476d",
     "full": "sha256:9c253aed4db795379ed223125e8b768beaca0c57dc02a5c5aff2c722f7233aad",
     "all_with_tls_cipher": "sha256:aa04264bb7aba77b6bb3a89f1f6e7961217e6ba99b13fd73094f3a506f94a7bb",
-    "all_with_new_7": "sha256:8acb4ef602156798375afe80a46498689724ef3bd04a74e491f6276e41ed40aa",
+    "all_with_new_7": "sha256:88a519a28aca57afede2189bbf1bae2eecbf65f6798c9509755cd08c372dfddd",
 }
 
 

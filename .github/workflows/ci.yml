@@ -295,6 +295,24 @@ jobs:
           docker pull -q "$(uv run python -c 'from tests.high_scale._clickhouse_image import CLICKHOUSE_TEST_IMAGE as i; print(i)')"
           docker pull -q postgres:16-alpine
 
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null && [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain 1.96.0 --profile minimal
+          fi
+          rustup toolchain install 1.96.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Cache cargo registry + build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: compute
+
+      - name: Build native hs_fast encoder
+        working-directory: compute
+        run: cargo build --release -p fastly-hs-fast --locked
+
       - name: Tests (pytest with coverage)
         env:
           FALCO_REQUIRED: "1"

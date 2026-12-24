@@ -967,7 +967,17 @@ def _build_latency_dim(
         proj.append(("pop", COLUMNS["pop"]))
         dims.append("pop")
     if "region_latency" in active:
-        proj.extend([("server_region", COLUMNS["server_region"]), ("ottfb", COLUMNS["ottfb"])])
+        proj.extend(
+            [
+                ("server_region", COLUMNS["server_region"]),
+                (
+                    "ottfb",
+                    "if(event_timestamp >= {window_start:DateTime64(3)} "
+                    f"AND {COLUMNS['server_region']} != '' AND custom_fields['ottfb'] != '', "
+                    f"{COLUMNS['ottfb']}, NULL)",
+                ),
+            ]
+        )
         dims.append("reg")
     if "city_latency_regressions" in active:
         city_col = COLUMNS["city"]
@@ -1012,7 +1022,7 @@ def _build_latency_dim(
     if "reg" in dims:
         ottfb_cond = "dim = 1 AND is_w AND ottfb IS NOT NULL" if use_array_join else "is_w AND ottfb IS NOT NULL"
         ottfb_expr = (
-            f"if(countIf(is_w AND ottfb IS NOT NULL){w_scale} >= 20, "
+            f"if(countIf({ottfb_cond}){w_scale} >= 20, "
             f"round(quantileTDigestIf(0.95)(ottfb, {ottfb_cond}) / 1000.0, 0), NULL)"
         )
         ottfb_sel = f"if(dim = 1, {ottfb_expr}, NULL) AS ottfb_p95" if use_array_join else f"{ottfb_expr} AS ottfb_p95"
@@ -1035,9 +1045,15 @@ def _build_latency_dim(
     if use_array_join:
         tuples: list[str] = []
         if "pop" in dims:
-            tuples.append("(toUInt8(0), pop, '', '')" if has_city else "(toUInt8(0), pop)")
+            tuples.append(
+                "(toUInt8(0), pop, toLowCardinality(''), toLowCardinality(''))" if has_city else "(toUInt8(0), pop)"
+            )
         if "reg" in dims:
-            tuples.append("(toUInt8(1), server_region, '', '')" if has_city else "(toUInt8(1), server_region)")
+            tuples.append(
+                "(toUInt8(1), server_region, toLowCardinality(''), toLowCardinality(''))"
+                if has_city
+                else "(toUInt8(1), server_region)"
+            )
         if has_city:
             tuples.append("(toUInt8(2), city, region_raw, country_raw)")
         exp_cols = ["k.1 AS dim", "k.2 AS key"]

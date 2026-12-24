@@ -95,8 +95,14 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
     assert "g_bot = 1 AND g_ref = 1" not in sql_sampled
     assert "countIf(is_b) * 8 AS b_cnt" in sql_sampled
     assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) * 8 AS b_b" in sql_sampled
-    assert "if(is_bot_ua, coalesce(resp_bytes, 0), toInt64(0)) AS bot_resp_bytes" in sql_sampled
-    assert "(NOT is_bot_ua AND ip != '' AND (positionCaseInsensitive(ua, '-user') > 0" in sql_sampled
+    assert (
+        "if(is_bot_ua AND custom_fields['resp_bytes'] != '', "
+        "coalesce(toInt64OrNull(custom_fields['resp_bytes']), toInt64(0)), toInt64(0)) AS bot_resp_bytes" in sql_sampled
+    )
+    assert (
+        "(NOT is_bot_ua AND ip != '' AND multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']))"
+        in sql_sampled
+    )
     assert "site_totals AS (" not in sql_sampled
     assert "0.0 AS bandwidth_share_pct" in sql_sampled
 

@@ -4508,6 +4508,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
     assert {re.search(r"insight:(\w+)", sql).group(1) for sql, _ in client_short.calls} == {
         "hour_requests",
         "history",
+        "history_prior",
         "batch_beaconing",
         "batch_window_url",
         "origin_ip_failure",

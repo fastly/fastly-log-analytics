@@ -657,7 +657,8 @@ def test_oauth_oidc_url_validation_and_exemptions(monkeypatch: pytest.MonkeyPatc
 def test_fastly_api_scrub_headers_include_req_id_and_skip_rum_logging() -> None:
     assert "x-req-id" in fastly_api._SCRUB_HEADERS
     assert "x-skip-rum-logging" in fastly_api._SCRUB_HEADERS
-    assert fastly_api._SCRUB_HEADERS[-1] == "X-FOS-Request"
+    assert "X-FOS-Request" in fastly_api._SCRUB_HEADERS
+    assert "x-fla-log" in fastly_api._SCRUB_HEADERS
     stmts = fastly_api.get_scrub_vcl_statements(None)
     assert "unset req.http.x-req-id;" in stmts
     assert "unset req.http.x-skip-rum-logging;" in stmts

@@ -49,9 +49,10 @@ def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() ->
     base_section = sql.split("pre AS (")[0]
     assert "event_timestamp >= {window_start:DateTime64(3)}" in base_section
     assert "(custom_fields['referer'] != '' AND custom_fields['referer'] != '-')" in base_section
-    assert "positionCaseInsensitive(custom_fields['ua'], '-user') > 0" in base_section
-    assert "positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0" in base_section
-    assert base_section.count("positionCaseInsensitive(custom_fields['ua'], '-user') > 0") == 1
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher'])" in base_section
+    assert base_section.count("multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher'])") == 1
+    assert "positionCaseInsensitive(custom_fields['ua'], '-user')" not in base_section
+    assert "positionCaseInsensitive(custom_fields['ua'], '-externalfetcher')" not in base_section
     assert "positionCaseInsensitive(ua, '-user') > 0" not in base_section
 
     cte_body = "pre AS (" + sql.split("pre AS (", 1)[1]
@@ -59,11 +60,12 @@ def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() ->
     tagged_part, classified_and_rest = after_pre.split("classified AS (", 1)
     classified_part = classified_and_rest.split("gs AS (", 1)[0]
 
+    assert "AS is_bot_ua" in base_section
     assert pre_part.count("multiSearchAnyCaseInsensitive(ua,") == 1
-    assert "AS is_bot_ua" in pre_part
     assert "AS is_ref_ua" in pre_part
     assert "multiSearchAnyCaseInsensitive" not in tagged_part
-    assert "if(is_bot_ua, extract(lower(ua)," in tagged_part
+    assert "if(is_bot_ua, lower(ua), '') AS ua_lower" in tagged_part
+    assert "if(is_bot_ua, extract(ua_lower," in tagged_part
     assert "if(NOT is_bot_ua AND ip != '' AND is_ref_ua," in tagged_part
     assert "if(is_bot_ua AND raw_tok != ''," in classified_part
     assert "if(ua_ref_tok != '', ua_ref_tok," in classified_part

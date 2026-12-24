@@ -619,7 +619,10 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
     assert!(expected["edge"].contains_key("true"));
     assert!(expected["pop"].contains_key(""));
     for excluded in ["age", "ttl", "hits", "conn_requests", "waf_ms"] {
-        assert!(!totals.iter().any(|r| r["field"] == excluded), "{excluded} must not be summarized");
+        assert!(
+            !totals.iter().any(|r| r["field"] == excluded),
+            "{excluded} must not be summarized"
+        );
     }
     assert!(expected["waf_sig_ind"].keys().eq(["a", "b", "c"]));
 

@@ -54,7 +54,7 @@ COLUMNS: dict[str, str] = {
     "region": "custom_fields['region']",
     "delivery_rate": "toFloat64OrNull(custom_fields['delivery_rate'])",
     "resp_bytes": "toInt64OrNull(custom_fields['resp_bytes'])",
-    "req_header_bytes": "toInt64OrNull(custom_fields['req_header_bytes'])",
+    "req_header_bytes": "toInt64OrZero(custom_fields['req_header_bytes'])",
     "conn_requests": "toInt64OrNull(custom_fields['conn_requests'])",
     "sec": "toInt64(toUnixTimestamp(event_timestamp))",
     "rid": "custom_fields['rid']",
@@ -859,9 +859,9 @@ DETECTIONS: dict[str, Detection] = {
     "low_and_slow": Detection(
         ("ip", "url", "sec"),
         _base_group_sql(
-            "ip, count() AS hits, uniqCombined(url) AS distinct_paths, (max(sec) - min(sec)) AS span_s, round(count() * 1.0 / nullIf(max(sec) - min(sec), 0), 5) AS rps",
+            "ip, count() AS hits, uniqCombined(url) AS distinct_paths, toInt64(max(sec) - min(sec)) AS span_s, round(count() * 1.0 / nullIf(toInt64(max(sec) - min(sec)), 0), 5) AS rps",
             "ip",
-            having="hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND count() * 1.0 / nullIf(max(sec) - min(sec), 0) < 0.2",
+            having="hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND count() * 1.0 / nullIf(span_s, 0) < 0.2",
             order_by="distinct_paths DESC, span_s DESC",
             limit=15,
         ),
@@ -1070,14 +1070,13 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
-        f""" , pre AS (SELECT ua, referer, ip, _sample_weight, is_w, is_b,
-            multiSearchAnyCaseInsensitive(ua, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua,
-            if(is_bot_ua, coalesce(resp_bytes, 0), toInt64(0)) AS bot_resp_bytes,
-            (NOT is_bot_ua AND ip != '' AND (positionCaseInsensitive(ua, '-user') > 0 OR positionCaseInsensitive(ua, '-externalfetcher') > 0)) AS is_ref_ua
+        f""" , pre AS (SELECT ua, referer, ip, _sample_weight, is_w, is_b, is_bot_ua, bot_resp_bytes,
+            (NOT is_bot_ua AND ip != '' AND multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])) AS is_ref_ua
         FROM base),
     tagged AS (SELECT ip, referer, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
-            toLowCardinality(if(is_bot_ua, extract(lower(ua), {_CRAWLER_TOKEN}), '')) AS raw_tok,
-            if(is_bot_ua AND positionCaseInsensitive(ua, 'http') > 0, extract(lower(ua), 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
+            if(is_bot_ua, lower(ua), '') AS ua_lower,
+            toLowCardinality(if(is_bot_ua, extract(ua_lower, {_CRAWLER_TOKEN}), '')) AS raw_tok,
+            if(is_bot_ua AND position(ua_lower, 'http') > 0, extract(ua_lower, 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
             if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
                 lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok
         FROM pre),
@@ -1120,7 +1119,7 @@ DETECTIONS: dict[str, Detection] = {
     WHERE c.w_crawls >= 50 AND (c.w_referrals = 0 OR c.w_crawls * 1.0 / greatest(c.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(c.w_referrals, 1) >= 1048576.0)
     ORDER BY crawls_per_referral DESC, c.w_bytes DESC LIMIT 10 """,
         row_filter="ua != ''",
-        prewhere=f"{COLUMNS['ua']} != '' AND (({COLUMNS['referer']} != '' AND {COLUMNS['referer']} != '-') OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, {_CRAWLER_UA_NEEDLES}) OR positionCaseInsensitive({COLUMNS['ua']}, '-user') > 0 OR positionCaseInsensitive({COLUMNS['ua']}, '-externalfetcher') > 0)",
+        prewhere=f"{COLUMNS['ua']} != '' AND (({COLUMNS['referer']} != '' AND {COLUMNS['referer']} != '-') OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, {_CRAWLER_UA_NEEDLES}) OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, ['-user', '-externalfetcher']))",
         baseline_sampled=True,
         window_sampled=True,
     ),
@@ -1205,6 +1204,16 @@ def _base_sql(
         cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 3)"
     elif insight_id == "connection_abuse":
         cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 5)"
+    elif insight_id == "crawler_disparity":
+        ua_col = COLUMNS["ua"]
+        rb_raw = "custom_fields['resp_bytes']"
+        projection = (
+            f"{ua_col} AS ua, {COLUMNS['referer']} AS referer, {COLUMNS['ip']} AS ip, "
+            f"multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua, "
+            f"if(is_bot_ua AND {rb_raw} != '', coalesce(toInt64OrNull({rb_raw}), toInt64(0)), toInt64(0)) AS bot_resp_bytes"
+        )
+    elif insight_id == "low_and_slow":
+        projection = f"{COLUMNS['ip']} AS ip, {COLUMNS['url']} AS url, toUnixTimestamp(event_timestamp) AS sec"
     elif insight_id == "network_asn_health":
         ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
         rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
@@ -1279,10 +1288,15 @@ def _base_sql(
             )
         ):
             where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
+            pre_order = (
+                f" AND ({detection.prewhere}){cand_prewhere}"
+                if insight_id == "request_size_anomaly"
+                else f"{cand_prewhere} AND ({detection.prewhere})"
+            )
             from_clause = (
                 f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
-                f"{cand_prewhere} AND ({detection.prewhere}){where_filter}"
+                f"{pre_order}{where_filter}"
             )
         else:
             entity_sample = (

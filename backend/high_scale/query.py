@@ -7641,13 +7641,14 @@ _ADMIN_FROM_RESET_KEYWORDS = frozenset(
         "SET",
     }
 )
+_IDENT = SAFE_IDENT_RE.pattern
 _PROMOTED_CF_VAL_RE = re.compile(
-    r"if\(notEquals\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+),\s*''\),\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_\1,\s*arrayElement\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\1'\)\)"
-    r"|if\(notEmpty\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+)\),\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_\2,\s*arrayElement\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\2'\)\)"
+    rf"if\(notEquals\((?:{_IDENT}\.)?_cf_([A-Za-z0-9_]+),\s*''\),\s*(?:{_IDENT}\.)?_cf_\1,\s*arrayElement\((?:{_IDENT}\.)?custom_fields,\s*'\1'\)\)"
+    rf"|if\(notEmpty\((?:{_IDENT}\.)?_cf_([A-Za-z0-9_]+)\),\s*(?:{_IDENT}\.)?_cf_\2,\s*arrayElement\((?:{_IDENT}\.)?custom_fields,\s*'\2'\)\)"
 )
 _PROMOTED_CF_HAS_RE = re.compile(
-    r"or\(notEquals\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+),\s*''\),\s*mapContains\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\1'\)\)"
-    r"|or\(notEmpty\((?:[A-Za-z_][A-Za-z0-9_]*\.)?_cf_([A-Za-z0-9_]+)\),\s*mapContains\((?:[A-Za-z_][A-Za-z0-9_]*\.)?custom_fields,\s*'\2'\)\)"
+    rf"or\(notEquals\((?:{_IDENT}\.)?_cf_([A-Za-z0-9_]+),\s*''\),\s*mapContains\((?:{_IDENT}\.)?custom_fields,\s*'\1'\)\)"
+    rf"|or\(notEmpty\((?:{_IDENT}\.)?_cf_([A-Za-z0-9_]+)\),\s*mapContains\((?:{_IDENT}\.)?custom_fields,\s*'\2'\)\)"
 )
 
 

@@ -649,6 +649,17 @@ class _Server:
         return response.text
 
     def insert(self, table: str, rows: list[dict[str, Any]]) -> None:
+        if table == "request_facts" and rows:
+            from backend.core.clickhouse.constants import PROMOTED_CF_KEYS
+
+            promoted = set(PROMOTED_CF_KEYS)
+            rows = [
+                {
+                    **r,
+                    **{f"_cf_{k}": str(v) for k, v in (r.get("custom_fields") or {}).items() if k in promoted},
+                }
+                for r in rows
+            ]
         self.sql(f"INSERT INTO {table} FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
 
     def publish(self, batch: str, state: str, version: int) -> None:
@@ -804,7 +815,7 @@ def test_real_clickhouse_receipt_predicates_fence_serving_and_hourly_rows(server
     assert json.loads(fact_count)["data"] == [{"row_count": 1}]
 
     server.insert(
-        "request_aggregates_1h",
+        "request_aggregates",
         [
             {
                 "service_id": service_id,
@@ -813,6 +824,7 @@ def test_real_clickhouse_receipt_predicates_fence_serving_and_hourly_rows(server
                 "value": marker,
                 "request_count": 1,
                 "batch_id": batch,
+                "publication_state": "visible",
             }
             for marker, batch in (
                 ("nil-batch", "00000000-0000-0000-0000-000000000000"),
@@ -841,7 +853,7 @@ def test_real_clickhouse_receipt_predicates_fence_serving_and_hourly_rows(server
     )
     rollup_fence = visible_rollup_publication_fence_sql("request_aggregate")
     rows = server.sql(
-        "SELECT value FROM request_aggregates_1h "
+        "SELECT value FROM request_aggregates "
         f"WHERE service_id='{service_id}' AND dimension='country' AND "
         f"{rollup_fence.replace('{service_id:String}', repr(service_id))} ORDER BY value FORMAT JSON"
     )
@@ -1040,6 +1052,7 @@ def test_real_clickhouse_retry_after_a_cut_off_cleanup_counts_each_request_once(
     from backend.high_scale.archive import HighScaleBatch
     from backend.high_scale.ingest_controller import AggregateBatchAdapter
 
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
     service_id, hour = f"retry-{uuid.uuid4()}", datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     rows = tuple(
         {"bucket_start": hour.isoformat(), "dimension": dimension, "value": "v", "count": 40}
@@ -1054,22 +1067,34 @@ def test_real_clickhouse_retry_after_a_cut_off_cleanup_counts_each_request_once(
             raise ClickHouseError("timed out", query_id="")
         real_delete(target, batch_id)
 
+    def _totals(table: str) -> dict[str, int]:
+        out = server.sql(
+            f"SELECT dimension, sum(request_count) AS n FROM {table} WHERE service_id = '{service_id}' "
+            "GROUP BY dimension FORMAT JSON"
+        )
+        return {row["dimension"]: int(row["n"]) for row in json.loads(out)["data"]}
+
+    def _interrupt(*_a: Any, **_k: Any) -> None:
+        raise ClickHouseError("interrupted", query_id="")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(adapter, "_run_before_visible", _interrupt)
+        with pytest.raises(ClickHouseError):
+            adapter.insert(batch)
+    assert _totals("request_aggregates") == {"url": 40, "cache": 40, "status": 40}
+    assert _totals("request_aggregates_v2") == {"url": 40, "cache": 40, "status": 40}
+
     with monkeypatch.context() as patched:
         patched.setattr(client, "_delete_batch_from", _cut_off)
         patched.setattr(adapter, "_count_rows", lambda *_a, **_k: 1)
         with pytest.raises(ClickHouseError):
             adapter.insert(batch)
 
-    def _hourly() -> dict[str, int]:
-        out = server.sql(
-            f"SELECT dimension, sum(request_count) AS n FROM request_aggregates_1h WHERE service_id = '{service_id}' "
-            "GROUP BY dimension FORMAT JSON"
-        )
-        return {row["dimension"]: int(row["n"]) for row in json.loads(out)["data"]}
-
-    assert _hourly() == {"url": 40, "cache": 40, "status": 40}
+    assert _totals("request_aggregates") == {}
+    assert _totals("request_aggregates_v2") == {"url": 40, "cache": 40, "status": 40}
     assert adapter.insert(batch).rows_inserted == 3
-    assert _hourly() == {"url": 40, "cache": 40, "status": 40}
+    assert _totals("request_aggregates") == {"url": 40, "cache": 40, "status": 40}
+    assert _totals("request_aggregates_v2") == {"url": 40, "cache": 40, "status": 40}
 
 
 @_CH_GATE

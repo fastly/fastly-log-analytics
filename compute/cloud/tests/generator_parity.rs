@@ -554,7 +554,10 @@ fn invalid_limits_periods_and_sample_rates_fail_instead_of_generating_resources(
         "log_fields": {"groups": ["A"], "custom_fields": [], "field_overrides": {}, "field_limits": {}}
     }))
     .unwrap();
-    assert!(!full_ep[0]["format"].as_str().unwrap().contains("\"sample_prob\":"));
+    assert!(!full_ep[0]["format"]
+        .as_str()
+        .unwrap()
+        .contains("\"sample_prob\":"));
     let array_ep = logging::desired_logging_endpoints(&json!({
         "logging_enabled": true,
         "logging_endpoint_name": "Fastly Object Storage Logs",

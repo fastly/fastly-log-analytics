@@ -1035,7 +1035,7 @@ describe("bounded complete Parquet bindings", () => {
     const fields = CARD_FIELDS.filter((field) => field in FIELD_DUCKDB_TYPES);
     const column = (name: string, type: string) => {
       const at = (i: number) =>
-        ["ttl", "age", "hits", "conn_requests"].includes(name) ? i
+        ["asn", "metro", "vcl_generation", "waf_resp"].includes(name) ? i
           : ["url", "digest"].includes(name) ? i % 1500
             : i % 7;
       if (type === "DOUBLE") return { name, type: "DOUBLE" as const, data: Array.from({ length: rows }, (_, i) => at(i) + 0.5) };
@@ -1063,7 +1063,7 @@ describe("bounded complete Parquet bindings", () => {
       );
       for (const result of [whole.result(), perFile.result()]) {
         expect(result.totalRequests).toBe(rows);
-        expect(result.cards.ttl).toMatchObject({ total: rows, approximate: true });
+        expect(result.cards.asn).toMatchObject({ total: rows, approximate: true });
         expect(result.cards.url).toMatchObject({ total: rows, distinct: 1500 });
         expect(result.cards.url.approximate).toBeFalsy();
         expect(result.cards.country.top[0]).toEqual({ value: "country-0", count: Math.ceil(rows / 7) });
@@ -1118,7 +1118,7 @@ describe("bounded complete Parquet bindings", () => {
       expect(targets.map((target) => target.result().totalRequests)).toEqual([8, ...Array(15).fill(15)]);
       expect(targets[3].result().cards.method).toMatchObject({ total: 15, distinct: 3 });
       expect(targets[3].result().cards.method.top).toHaveLength(3);
-      expect(targets[3].result().cards.ttl).toMatchObject({ total: 15, distinct: 15 });
+      expect(targets[3].result().cards.asn).toMatchObject({ total: 15, distinct: 15 });
     } finally {
       await engine.reset();
     }

@@ -2317,7 +2317,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         lat_exact = exact_q["batch_latency_dim"][0]
         assert "toDateTime(" not in lat_exact
         assert "countIf(is_w) AS w_total" in lat_exact
-        assert "if(countIf(is_w AND ottfb IS NOT NULL) >= 20," in lat_exact
+        assert "if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) >= 20," in lat_exact
 
         orig_exact = exact_q["batch_origin_perf"][0]
         assert "toDateTime(" not in orig_exact
@@ -2372,7 +2372,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert len(lat_wins) == 2 and lat_wins[0] == lat_wins[1]
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "countIf(is_w) * 20 AS w_total" in lat_sql
-        assert "if(countIf(is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_sql
+        assert "if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_sql
 
         orig_sql = dense_q["batch_origin_perf"][0]
         orig_wins = _RANGE_RE_INS.findall(orig_sql)
@@ -2391,7 +2391,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
             row_sample_stride=20,
         )
         assert "countIf(is_w) * 20 AS w_total" in lat_max_20
-        assert "if(countIf(is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_max_20
+        assert "if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_max_20
 
         lat_max_12, _ = batches._build_latency_dim(
             {"pop_latency_regression", "region_latency"},
@@ -3535,11 +3535,17 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     assert "GROUPING SETS" not in lat_all
     assert ", expanded AS (SELECT k.1 AS dim, k.2 AS key, k.3 AS r_raw, k.4 AS c_raw" in lat_all
     assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [" in lat_all
-    assert "(toUInt8(0), pop, '', '')" in lat_all
-    assert "(toUInt8(1), server_region, '', '')" in lat_all
+    gated_ottfb = (
+        "if(event_timestamp >= {window_start:DateTime64(3)} "
+        "AND custom_fields['server_region'] != '' AND custom_fields['ottfb'] != '', "
+        "toFloat64OrNull(custom_fields['ottfb']), NULL) AS ottfb"
+    )
+    assert gated_ottfb in lat_all
+    assert "(toUInt8(0), pop, toLowCardinality(''), toLowCardinality(''))" in lat_all
+    assert "(toUInt8(1), server_region, toLowCardinality(''), toLowCardinality(''))" in lat_all
     assert "(toUInt8(2), city, region_raw, country_raw)" in lat_all
     assert "FROM expanded GROUP BY dim, key, r_raw, c_raw" in lat_all
-    assert "if(dim = 1, if(countIf(is_w AND ottfb IS NOT NULL) * 4 >= 20," in lat_all
+    assert "if(dim = 1, if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 4 >= 20," in lat_all
     assert "quantileTDigestIf(0.95)(ottfb, dim = 1 AND is_w AND ottfb IS NOT NULL)" in lat_all
     assert ":Array(String)}" not in lat_all
 
@@ -3550,11 +3556,15 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         filter_clause="",
     )
     assert "GROUPING SETS" not in lat_two
+    assert gated_ottfb in lat_two
+    assert "if(dim = 1, if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) >= 20," in lat_two
     assert "(toUInt8(0), pop), (toUInt8(1), server_region)" in lat_two
     assert "FROM expanded GROUP BY dim, key" in lat_two
 
     lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
+    assert gated_ottfb in lat_reg
+    assert "if(countIf(is_w AND ottfb IS NOT NULL) >= 20," in lat_reg
     assert "quantileTDigestIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL)" in lat_reg
 
     lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")

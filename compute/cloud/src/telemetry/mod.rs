@@ -847,6 +847,20 @@ struct LiveCacheCursor {
     pending: Vec<(u64, u32)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     overflow: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cursor_unavailable: bool,
+}
+
+impl LiveCacheCursor {
+    fn truncation_reason(&self) -> Option<&'static str> {
+        if self.cursor_unavailable {
+            Some("cursor_unavailable")
+        } else if self.overflow {
+            Some("bucket_limit")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1236,10 +1250,12 @@ fn cache_buckets(
     runtime: &impl Runtime,
     sid: &str,
     kind: LogKind,
-) -> Result<BTreeSet<(u64, u32)>, String> {
-    let state = runtime
-        .admin_get(&format!("logs:cursor:{sid}"))?
-        .map_or(Value::Null, |record| record.value);
+) -> Result<(BTreeSet<(u64, u32)>, bool), String> {
+    let (state, cursor_unavailable) = match runtime.admin_get(&format!("logs:cursor:{sid}")) {
+        Ok(record) => (record.map_or(Value::Null, |record| record.value), false),
+        Err(err) if err == "admin_state_confirmation_stale" => (Value::Null, true),
+        Err(err) => return Err(err),
+    };
     let now_min = runtime.now() / 60;
     let closed_end = now_min.saturating_sub(2);
     // Without a cursor, show what the flush's fresh cursor will scan first.
@@ -1266,7 +1282,7 @@ fn cache_buckets(
             }
         }
     }
-    Ok(buckets)
+    Ok((buckets, cursor_unavailable))
 }
 
 fn read_live_cache(
@@ -1285,7 +1301,7 @@ fn read_live_cache(
         if crate::shell::kv_ops_remaining(runtime) <= LIVE_CALL_RESERVE {
             return Err("live_cache_budget_exhausted".into());
         }
-        let buckets = cache_buckets(runtime, sid, kind)?;
+        let (buckets, cursor_unavailable) = cache_buckets(runtime, sid, kind)?;
         let overflow = buckets.len() > MAX_LIVE_CACHE_BUCKETS;
         let skip = buckets.len().saturating_sub(MAX_LIVE_CACHE_BUCKETS);
         LiveCacheCursor {
@@ -1294,6 +1310,7 @@ fn read_live_cache(
             since,
             pending: buckets.into_iter().skip(skip).collect(),
             overflow,
+            cursor_unavailable,
         }
     } else {
         let payload = cursor.strip_prefix("cache-v1:").ok_or_else(invalid)?;
@@ -1330,11 +1347,12 @@ fn read_live_cache(
             });
             rows.sort_by_key(|row| std::cmp::Reverse(sort_key(row)));
             let payload = serde_json::to_vec(&state).map_err(|_| invalid())?;
+            let truncation_reason = state.truncation_reason();
             return Ok(LivePage {
                 rows,
                 next_cursor: Some(format!("{LIVE_CACHE_CURSOR}:{}", hex::encode(payload))),
-                truncated: state.overflow,
-                truncation_reason: state.overflow.then_some("bucket_limit"),
+                truncated: truncation_reason.is_some(),
+                truncation_reason,
             });
         }
         let (minute, shard) = state.pending.pop().ok_or_else(invalid)?;
@@ -1351,11 +1369,12 @@ fn read_live_cache(
             && seen.insert(sort_key(row).1)
     });
     rows.sort_by_key(|row| std::cmp::Reverse(sort_key(row)));
+    let truncation_reason = state.truncation_reason();
     Ok(LivePage {
         rows,
         next_cursor: None,
-        truncated: state.overflow,
-        truncation_reason: state.overflow.then_some("bucket_limit"),
+        truncated: truncation_reason.is_some(),
+        truncation_reason,
     })
 }
 
@@ -1405,11 +1424,15 @@ pub fn read_live(
     let mut bytes_read = 0usize;
     match kind.tier() {
         Tier::Cache => {
-            let buckets = cache_buckets(runtime, sid, kind)?;
+            let (buckets, cursor_unavailable) = cache_buckets(runtime, sid, kind)?;
+            if cursor_unavailable {
+                truncated = true;
+                truncation_reason = Some("cursor_unavailable");
+            }
             for (minute, shard) in buckets.into_iter().rev() {
                 if crate::shell::cache_ops_remaining(runtime) <= LIVE_CACHE_RESERVE {
                     truncated = true;
-                    truncation_reason = Some("cache_budget");
+                    truncation_reason.get_or_insert("cache_budget");
                     break;
                 }
                 let key = bucket_key(kind, sid, minute, shard);
@@ -1420,7 +1443,7 @@ pub fn read_live(
                     push_lines(&mut rows, &String::from_utf8_lossy(&body), None);
                     if bytes_read > LIVE_MAX_BYTES {
                         truncated = true;
-                        truncation_reason = Some("bytes_limit");
+                        truncation_reason.get_or_insert("bytes_limit");
                         break;
                     }
                 }

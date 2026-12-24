@@ -254,7 +254,19 @@ def test_terraform_settings_preserves_latest_query_rules_at_mutation(monkeypatch
     monkeypatch.setattr(vcl_router, "sse_response", lambda stream: stream)
     body = LoggingSettingsUpdateBody.model_validate({"log_fields": {"groups": ["A"]}})
     response = vcl_router.api_service_update_logging_settings(
-        None, "srv_test", None, None, None, None, None, False, None, None, None, body
+        None,
+        "srv_test",
+        period=None,
+        sample_rate=None,
+        ipw_sampling=None,
+        prefix=None,
+        edge_only=None,
+        custom_condition=None,
+        update_format=False,
+        cmcd_enabled=None,
+        cmcd_mode=None,
+        cmcd_version=None,
+        body=body,
     )
     list(response)
     assert stored["log_fields"]["pii_query_params"] == new_rules
@@ -302,7 +314,19 @@ def test_logging_settings_reconcile_new_flags_before_hashing(monkeypatch, terraf
         body = LoggingSettingsUpdateBody.model_validate({"log_fields": update})
         list(
             vcl_router.api_service_update_logging_settings(
-                None, "srv_test", None, None, None, None, None, False, True, "headers", 2, body
+                None,
+                "srv_test",
+                period=None,
+                sample_rate=None,
+                ipw_sampling=None,
+                prefix=None,
+                edge_only=None,
+                custom_condition=None,
+                update_format=False,
+                cmcd_enabled=True,
+                cmcd_mode="headers",
+                cmcd_version=2,
+                body=body,
             )
         )
     else:

@@ -430,7 +430,8 @@ def _compare_bucket(src: BucketStats | None, dst: BucketStats | None) -> BucketM
             source=None,
             v2=dst,
         )
-    assert src is not None and dst is not None
+    if src is None or dst is None:
+        raise RuntimeError("_compare_bucket called with missing source and destination buckets")
     diffs: list[str] = []
     if src.row_count != dst.row_count:
         diffs.append("row_count")

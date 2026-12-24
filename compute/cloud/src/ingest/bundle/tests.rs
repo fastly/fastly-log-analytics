@@ -1095,7 +1095,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "be3a502947c0f08d424ff024b7a59e84c0f57060fa14d09d5b9bb0dfcee6b599"
+        "bc776a9af9234b3a2a4bbe089a64444e4ed3f47c7eb15b66b84ce53a611c987e"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));

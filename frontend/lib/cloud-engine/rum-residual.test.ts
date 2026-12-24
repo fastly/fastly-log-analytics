@@ -323,7 +323,7 @@ describe("RUM rows no summary covers", () => {
             expectedEtag: file.etag,
           });
           if (file !== summary) {
-            if (mode === "hasFile-hit") {
+            if (withRange) {
               expect(hasFile).toHaveBeenCalledWith(file.key, {
                 identity: expectedIdentity,
                 expectedEtag: file.etag,

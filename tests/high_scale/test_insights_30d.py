@@ -50,9 +50,10 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
         window_start=w_start_720,
         window_end=now,
     )
-    site_total_720 = sql_720.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+    site_total_720, site_from_720 = sql_720.split("AS site_resp_total", 1)
+    site_total_720 = site_total_720.rsplit("greatest(", 1)[1]
     assert ") * 40, 1" in f"{site_total_720}, 1"
-    assert "toDateTime(" in site_total_720
+    assert "toDateTime(" in site_from_720
     assert "__W_SAMPLE__" not in sql_720
     assert "__W_SCALE__" not in sql_720
 
@@ -62,8 +63,9 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
         window_start=w_start_12,
         window_end=now,
     )
-    site_total_12 = sql_12.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
-    assert "toDateTime(" not in site_total_12
+    site_total_12, site_from_12 = sql_12.split("AS site_resp_total", 1)
+    site_total_12 = site_total_12.rsplit("greatest(", 1)[1]
+    assert "toDateTime(" not in site_from_12
     assert "* " not in site_total_12
 
     calls: list[tuple[str, dict[str, Any]]] = []
@@ -122,9 +124,10 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
     return_bot["enabled"] = True
     resp = evaluator.insights_endpoint(_Svc(), req, None, None, force_refresh=True)  # type: ignore[arg-type]
     site_total_q = next(q for q, _ in calls if "/* insight:crawler_disparity_site_totals */" in q)
-    eval_site_total = site_total_q.split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
+    eval_site_total, eval_site_from = site_total_q.split("AS site_resp_total", 1)
+    eval_site_total = eval_site_total.rsplit("greatest(", 1)[1]
     assert "_cf_resp_bytes" in eval_site_total
-    assert "country IN (" in eval_site_total
+    assert "country IN (" in eval_site_from
     assert "* 12" in eval_site_total
     crawler_card = next(c for c in resp.insights if c.id == "crawler_disparity")
     assert crawler_card.items[0].meta["bandwidth_share_pct"] == 25.0

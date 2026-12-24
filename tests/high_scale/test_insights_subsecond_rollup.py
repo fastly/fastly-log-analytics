@@ -1390,6 +1390,12 @@ def test_history_sql_omits_exists_and_skips_lazy_has_prior_outside_baseline_gap(
     assert "has_prior" not in history_sql
     assert history_sql.count("toInt32OrNull(`_cf_status`)") == 1
     assert "isNull(toInt32OrNull(`_cf_status`) AS _st)" in history_sql and "_st <= 0" in history_sql
+    assert "toUInt32OrZero(`_cf__fla_insight_capture_v1`)" in history_sql
+    assert "CAST(" not in history_sql
+    assert history_sql.count("if(_sp = 1.0, 1.0, 1.0 / _sp)") == 1
+    assert "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w" in history_sql
+    assert "sum(_w) AS h_total" in history_sql
+    assert "sumIf(_w, _in_w) AS h_win_total" in history_sql
     assert not any("/* insight:history_prior */" in sql for sql, _, _ in client.calls)
     cards = {card["id"]: card for card in payload["insights"]}
     insufficient = "Requires 2h of historical data" in cards["new_country_traffic"]["summary"]
@@ -1591,6 +1597,12 @@ def test_lazy_has_prior_and_single_status_bind_chdb_parity(monkeypatch: pytest.M
     history_sql = next(sql for sql in calls_hit if "/* insight:history */" in sql)
     assert "EXISTS" not in history_sql
     assert history_sql.count("toInt32OrNull(`_cf_status`)") == 1
+    assert "toUInt32OrZero(`_cf__fla_insight_capture_v1`)" in history_sql
+    assert "CAST(" not in history_sql
+    assert history_sql.count("if(_sp = 1.0, 1.0, 1.0 / _sp)") == 1
+    assert "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w" in history_sql
+    assert "sum(_w) AS h_total" in history_sql
+    assert "sumIf(_w, _in_w) AS h_win_total" in history_sql
     prior_hit = [sql for sql in calls_hit if "/* insight:history_prior */" in sql]
     assert len(prior_hit) == 1 and "FROM request_facts" not in prior_hit[0]
 

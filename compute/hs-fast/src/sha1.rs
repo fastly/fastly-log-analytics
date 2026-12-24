@@ -143,8 +143,8 @@ pub fn uuid5_rowbinary(namespace: &[u8; 16], prefix: &[u8], value: &[u8]) -> [u8
 #[inline]
 pub fn uuid_bytes_to_rowbinary(b: &[u8; 16]) -> [u8; 16] {
     [
-        b[7], b[6], b[5], b[4], b[3], b[2], b[1], b[0],
-        b[15], b[14], b[13], b[12], b[11], b[10], b[9], b[8],
+        b[7], b[6], b[5], b[4], b[3], b[2], b[1], b[0], b[15], b[14], b[13], b[12], b[11], b[10],
+        b[9], b[8],
     ]
 }
 
