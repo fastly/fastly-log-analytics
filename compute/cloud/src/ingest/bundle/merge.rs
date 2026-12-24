@@ -1668,6 +1668,32 @@ fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> 
     Some(out)
 }
 
+const BIN_ASSET_GROUPS: &[&str] = &["bins", "assets"];
+const NETWORK_GROUPS: &[&str] = &["transport", "quality", "sample"];
+const SECURITY_GROUPS: &[&str] = &["header_ip", "bot_ua", "tls_fp", "proxy"];
+const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat", "ins_asn"];
+
+/// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
+/// groups read exclusively by one page share a row group to avoid extra 111-column footers,
+/// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
+/// `ins_source`, `asset_urls`) stay isolated.
+const GROUP_SECTIONS: &[&[&str]] = &[
+    &["dims"],
+    &["series5"],
+    &[MINUTE_GROUP],
+    BIN_ASSET_GROUPS,
+    &["origin"],
+    &["urls"],
+    NETWORK_GROUPS,
+    SECURITY_GROUPS,
+    &["value"],
+    INSIGHTS_GROUPS,
+    &["shield_routes"],
+    &["filtered_rollups"],
+    &["ins_source"],
+    &["asset_urls"],
+];
+
 impl Acc {
     pub(super) fn new(unit: Unit) -> Self {
         Self {
@@ -2233,26 +2259,6 @@ impl Acc {
             "all_fields",
             "all_fields_ip",
         ];
-        const PROXY_GROUPS: &[&str] = &[
-            "quality",
-            "header_ip",
-            "crawler_ua",
-            "bot_ua",
-            "tls_fp",
-            "value",
-            "proxy",
-        ];
-        const TAIL_GROUPS: &[&str] = &[
-            "ins_url",
-            "ins_ip",
-            "asset_urls",
-            "ins_lat",
-            "ins_asn",
-            "shield_routes",
-            "filtered_rollups",
-            "ins_source",
-            "sample",
-        ];
         let bucket = start * 1000;
         let fin = unit.is_some();
         let top_k = unit.map(Unit::top_k);
@@ -2639,122 +2645,103 @@ impl Acc {
         }
         flush_group(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
         let mut groups_arr = std::mem::take(&mut self.groups);
-        for (group, fields_slot) in GROUPS.iter().zip(groups_arr.iter_mut()) {
-            let section_groups: &'static [&'static str] = match group.name {
-                "dims" => &["dims"],
-                "series5" => &["series5"],
-                MINUTE_GROUP => &[MINUTE_GROUP],
-                "bins" | "assets" | "transport" | "origin" => {
-                    &["bins", "assets", "transport", "origin"]
-                }
-                "urls" => &["urls"],
-                "quality" | "header_ip" | "crawler_ua" | "bot_ua" | "tls_fp" | "value"
-                | "proxy" => PROXY_GROUPS,
-                _ => TAIL_GROUPS,
-            };
-            let mut fields = std::mem::take(fields_slot);
-            let required_sources = if group.name == "ins_source" {
-                sources.saturating_sub(self.empty_sources)
-            } else {
-                sources
-            };
-            // Old v3 summaries and partials lost the original bitmap length. Only
-            // field claims depend on that validation, not the independent `!` proofs.
-            // `!sampling:unsampled_v2` also verifies a 32-byte bounded bitmap on every source.
-            let has_bounded_capture = fields
-                .get(summary::SOURCE_CAPTURE_PROOF)
-                .is_some_and(|proof| proof.sources >= required_sources)
-                || fields
-                    .get("!sampling:unsampled_v2")
-                    .is_some_and(|proof| proof.sources >= sources);
-            if group.name == "ins_source" && !has_bounded_capture {
-                fields.retain(|field, _| field.starts_with('!'));
-            }
-            let field_keys: Vec<String> = fields.keys().cloned().collect();
-            for field in ordered(field_keys, group.fields) {
-                let Some(acc) = fields.remove(&field) else {
-                    continue;
-                };
-                if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
-                    && acc.sources < required_sources
-                {
-                    continue;
-                }
-                let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
-                let mut ranked = if group.name == "urls" && field == "url" {
-                    acc.ranked_urls(cut, 5)
-                } else if group.name == "urls" && field == "asn" {
-                    acc.ranked_urls(cut, 10)
-                } else if group.name == "ins_ip" && field == "ip_win" {
-                    acc.ranked_by(GroupAcc::ip_win_score)
-                } else if group.name == "ins_ip" && field == "ip_rsa" {
-                    acc.ranked_by(GroupAcc::ip_rsa_score)
-                } else {
-                    acc.ranked()
-                };
-                let truncated = acc.truncated || ranked.len() > cut;
-                ranked.truncate(cut);
-                out.push(&[
-                    (C::Bundle, V::S("dim_totals")),
-                    (C::Bucket, V::I(bucket)),
-                    (C::FieldName, V::S(&field)),
-                    (C::Value, V::S(group.name)),
-                    (C::Requests, V::I(acc.total)),
-                    (C::Truncated, V::B(truncated)),
-                ]);
-                flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
-                for (value, rows) in ranked {
-                    for (b, cells) in rows {
+        for &section_groups in GROUP_SECTIONS {
+            for &group_name in section_groups {
+                if group_name == "sample" {
+                    let mut sample = std::mem::take(&mut self.sample);
+                    sample.sort_by_key(|r| (r.0, r.1));
+                    for (key, ts, cells) in sample.into_iter().take(summary::SAMPLE_K) {
                         row(
                             &mut out,
                             &[
-                                (C::Bundle, V::S(group.name)),
-                                (C::Bucket, V::I(if group.timed { *b } else { bucket })),
-                                (C::FieldName, V::S(&field)),
-                                (C::Value, V::S(value)),
+                                (C::Bundle, V::S("sample")),
+                                (C::Bucket, V::I(ts)),
+                                (C::SampleKey, V::I(key)),
                             ],
-                            group.cols,
-                            cells,
+                            SAMPLE_COLS,
+                            &cells,
                         );
                         flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
                     }
+                    continue;
                 }
-            }
-            drop(fields);
-            match group.name {
-                "dims" => flush_group(&mut out, &["dims"], &mut writer, &mut layout_rg)?,
-                "series5" => flush_group(&mut out, &["series5"], &mut writer, &mut layout_rg)?,
-                MINUTE_GROUP => {
-                    flush_group(&mut out, &[MINUTE_GROUP], &mut writer, &mut layout_rg)?
+                let Some(idx) = group_index(group_name) else {
+                    return Err(format!("unknown summary group: {group_name}"));
+                };
+                let group = &GROUPS[idx];
+                let mut fields = std::mem::take(&mut groups_arr[idx]);
+                let required_sources = if group.name == "ins_source" {
+                    sources.saturating_sub(self.empty_sources)
+                } else {
+                    sources
+                };
+                // Old v3 summaries and partials lost the original bitmap length. Only
+                // field claims depend on that validation, not the independent `!` proofs.
+                // `!sampling:unsampled_v2` also verifies a 32-byte bounded bitmap on every source.
+                let has_bounded_capture = fields
+                    .get(summary::SOURCE_CAPTURE_PROOF)
+                    .is_some_and(|proof| proof.sources >= required_sources)
+                    || fields
+                        .get("!sampling:unsampled_v2")
+                        .is_some_and(|proof| proof.sources >= sources);
+                if group.name == "ins_source" && !has_bounded_capture {
+                    fields.retain(|field, _| field.starts_with('!'));
                 }
-                "origin" => flush_group(
-                    &mut out,
-                    &["bins", "assets", "transport", "origin"],
-                    &mut writer,
-                    &mut layout_rg,
-                )?,
-                "urls" => flush_group(&mut out, &["urls"], &mut writer, &mut layout_rg)?,
-                "proxy" => flush_group(&mut out, PROXY_GROUPS, &mut writer, &mut layout_rg)?,
-                _ => {}
+                let field_keys: Vec<String> = fields.keys().cloned().collect();
+                for field in ordered(field_keys, group.fields) {
+                    let Some(acc) = fields.remove(&field) else {
+                        continue;
+                    };
+                    if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
+                        && acc.sources < required_sources
+                    {
+                        continue;
+                    }
+                    let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
+                    let mut ranked = if group.name == "urls" && field == "url" {
+                        acc.ranked_urls(cut, 5)
+                    } else if group.name == "urls" && field == "asn" {
+                        acc.ranked_urls(cut, 10)
+                    } else if group.name == "ins_ip" && field == "ip_win" {
+                        acc.ranked_by(GroupAcc::ip_win_score)
+                    } else if group.name == "ins_ip" && field == "ip_rsa" {
+                        acc.ranked_by(GroupAcc::ip_rsa_score)
+                    } else {
+                        acc.ranked()
+                    };
+                    let truncated = acc.truncated || ranked.len() > cut;
+                    ranked.truncate(cut);
+                    out.push(&[
+                        (C::Bundle, V::S("dim_totals")),
+                        (C::Bucket, V::I(bucket)),
+                        (C::FieldName, V::S(&field)),
+                        (C::Value, V::S(group.name)),
+                        (C::Requests, V::I(acc.total)),
+                        (C::Truncated, V::B(truncated)),
+                    ]);
+                    flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
+                    for (value, rows) in ranked {
+                        for (b, cells) in rows {
+                            row(
+                                &mut out,
+                                &[
+                                    (C::Bundle, V::S(group.name)),
+                                    (C::Bucket, V::I(if group.timed { *b } else { bucket })),
+                                    (C::FieldName, V::S(&field)),
+                                    (C::Value, V::S(value)),
+                                ],
+                                group.cols,
+                                cells,
+                            );
+                            flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
+                        }
+                    }
+                }
+                drop(fields);
             }
+            flush_group(&mut out, section_groups, &mut writer, &mut layout_rg)?;
         }
         drop(groups_arr);
-        let mut sample = std::mem::take(&mut self.sample);
-        sample.sort_by_key(|r| (r.0, r.1));
-        for (key, ts, cells) in sample.into_iter().take(summary::SAMPLE_K) {
-            row(
-                &mut out,
-                &[
-                    (C::Bundle, V::S("sample")),
-                    (C::Bucket, V::I(ts)),
-                    (C::SampleKey, V::I(key)),
-                ],
-                SAMPLE_COLS,
-                &cells,
-            );
-            flush_if_full(&mut out, TAIL_GROUPS, &mut writer, &mut layout_rg)?;
-        }
-        flush_group(&mut out, TAIL_GROUPS, &mut writer, &mut layout_rg)?;
         let layout_json = serde_json::json!({ "v": 1, "rg": layout_rg }).to_string();
         writer.append_metadata(KeyValue::new("flp_summary_layout".into(), layout_json));
         writer.finish()
@@ -2929,5 +2916,863 @@ impl Fold for rum_summary::BundleAcc {
     /// The partial is bundle Parquet that folds by column name.
     fn layout() -> String {
         "rum:v2".into()
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    const BASE_COLUMNS: &[&str] = &["bundle", "bucket", "field", "value", "truncated"];
+
+    struct Spec<'a> {
+        name: &'a str,
+        groups: &'a [&'a str],
+        columns: &'a [&'a str],
+        only: &'a [(&'a str, &'a [&'a str])],
+    }
+
+    fn make_hist(seed: i64) -> Hist {
+        let mut h = Hist::default();
+        for k in 0..8 {
+            h.add(1_000 + seed * 17 + k * 250);
+        }
+        h
+    }
+
+    fn make_hll(seed: i64, n: usize) -> Hll {
+        let mut h = Hll::default();
+        for k in 0..n {
+            h.add_hash(summary::hll_hash(&format!("ip-{seed}-{k}")));
+        }
+        h
+    }
+
+    fn make_cells(cols: &[(C, Op)], seed: i64) -> Vec<Cell> {
+        cols.iter()
+            .enumerate()
+            .map(|(idx, (c, op))| match (summary::COLS[*c as usize].1, *op) {
+                (Ty::Bin, MergeHll) => Cell::Sketch(Box::new(make_hll(seed + idx as i64, 16))),
+                (Ty::Bin, Merge) => Cell::H(Box::new(make_hist(seed + idx as i64))),
+                (Ty::Bin, _) => Cell::Null,
+                (Ty::I64 | Ty::Ts, _) => Cell::I(100 + seed + idx as i64),
+                (Ty::F64, _) => Cell::F(1.5 + seed as f64 * 0.25),
+                (Ty::Utf8, _) => Cell::S(format!("v-{seed}-{idx}")),
+                (Ty::Bool, _) => Cell::Null,
+            })
+            .collect()
+    }
+
+    fn fill_group(
+        acc: &mut Acc,
+        group_name: &str,
+        field: &str,
+        count: usize,
+        buckets: usize,
+        base_bucket: i64,
+    ) {
+        let idx = group_index(group_name).expect("group exists");
+        let group = &GROUPS[idx];
+        let gacc = acc.group_acc(idx, field);
+        gacc.sources = 1;
+        gacc.total = count as i64;
+        for i in 0..count {
+            let mut rows = BTreeMap::new();
+            let nb = if group.timed { buckets } else { 1 };
+            for b in 0..nb {
+                let bucket = if group.timed {
+                    base_bucket + b as i64 * 300_000
+                } else {
+                    0
+                };
+                rows.insert(bucket, make_cells(group.cols, (idx * 1000 + i + b) as i64));
+            }
+            gacc.values.insert(format!("{field}-{i:04}"), rows);
+        }
+    }
+
+    fn synthetic_full_acc() -> Acc {
+        let start = 1_800_000_000_i64;
+        let base_ms = start * 1000;
+        let mut acc = Acc::new(Unit::Hour);
+        acc.sources = 1;
+        acc.overview.insert(
+            start / 3600 * 3_600_000,
+            (make_cells(OV_COLS, 1), make_hll(1, 32), false),
+        );
+        for m in 0..12_i64 {
+            acc.minutes
+                .insert(base_ms + m * 60_000, make_cells(TS_COLS, m));
+        }
+        let mut url_vals = FastMap::default();
+        for i in 0..200_i64 {
+            url_vals.insert(
+                format!("/path/{i:04}"),
+                FieldVal {
+                    count: 500 - i,
+                    ip_rows: 0,
+                    sketch: None,
+                    capped: false,
+                },
+            );
+        }
+        acc.fields.insert(
+            "url".into(),
+            FieldAcc {
+                total: 50_000,
+                truncated: false,
+                values: url_vals,
+                sources: 1,
+            },
+        );
+        let mut status_vals = FastMap::default();
+        for s in [200, 301, 404, 500, 503] {
+            status_vals.insert(
+                s.to_string(),
+                FieldVal {
+                    count: 100,
+                    ip_rows: 0,
+                    sketch: None,
+                    capped: false,
+                },
+            );
+        }
+        acc.fields.insert(
+            "status".into(),
+            FieldAcc {
+                total: 500,
+                truncated: false,
+                values: status_vals,
+                sources: 1,
+            },
+        );
+        let mut cipher_vals = FastMap::default();
+        for i in 0..50_i64 {
+            cipher_vals.insert(
+                format!("cipher-{i:02}"),
+                FieldVal {
+                    count: 200 - i,
+                    ip_rows: 200 - i,
+                    sketch: Some(Box::new(make_hll(500 + i, 12))),
+                    capped: false,
+                },
+            );
+        }
+        acc.fields.insert(
+            "tls_ciphers_sha".into(),
+            FieldAcc {
+                total: 5_000,
+                truncated: false,
+                values: cipher_vals,
+                sources: 1,
+            },
+        );
+        acc.field_ip_sources.insert("tls_ciphers_sha".into(), 1);
+        for i in 0..100_i64 {
+            acc.sessions.insert(
+                (format!("198.51.100.{}", i % 250), Some(format!("ja4-{i}"))),
+                make_cells(SESSION_COLS, i),
+            );
+        }
+
+        fill_group(&mut acc, "dims", "country", 20, 1, base_ms);
+        fill_group(&mut acc, "dims", "asn", 200, 1, base_ms);
+        fill_group(&mut acc, "dims", "city", 100, 1, base_ms);
+        fill_group(&mut acc, "dims", "pop", 30, 1, base_ms);
+        fill_group(&mut acc, "dims", "proto", 3, 1, base_ms);
+        fill_group(&mut acc, "series5", "overall", 1, 12, base_ms);
+        fill_group(&mut acc, "series5", "asn", 60, 2, base_ms);
+        fill_group(&mut acc, "series5", "origin", 1, 12, base_ms);
+        fill_group(&mut acc, "series1", "origin", 1, 60, base_ms);
+        fill_group(&mut acc, "bins", "req_header_size", 10, 12, base_ms);
+        fill_group(&mut acc, "bins", "verified_bot", 3, 12, base_ms);
+        fill_group(&mut acc, "bins", "conn_reuse", 5, 12, base_ms);
+        fill_group(&mut acc, "assets", "asset", 8, 1, base_ms);
+        fill_group(&mut acc, "assets", "asset_status", 100, 1, base_ms);
+        fill_group(&mut acc, "transport", "overall", 1, 1, base_ms);
+        fill_group(&mut acc, "transport", "proto", 3, 1, base_ms);
+        fill_group(&mut acc, "transport", "connection", 2, 1, base_ms);
+        fill_group(&mut acc, "origin", "overall", 1, 1, base_ms);
+        fill_group(&mut acc, "origin", "edge", 20, 1, base_ms);
+        fill_group(&mut acc, "origin", "pop", 20, 1, base_ms);
+        fill_group(&mut acc, "urls", "url", 500, 1, base_ms);
+        fill_group(&mut acc, "urls", "asn", 100, 1, base_ms);
+        fill_group(&mut acc, "urls", "ttl_bucket", 10, 1, base_ms);
+        fill_group(&mut acc, "quality", "overall", 1, 1, base_ms);
+        fill_group(&mut acc, "quality", "asn", 200, 1, base_ms);
+        fill_group(&mut acc, "quality", "region", 50, 1, base_ms);
+        fill_group(&mut acc, "header_ip", "ip", 100, 1, base_ms);
+        fill_group(&mut acc, "crawler_ua", "ua", 100, 1, base_ms);
+        fill_group(&mut acc, "bot_ua", "ua", 100, 1, base_ms);
+        fill_group(&mut acc, "tls_fp", "fp", 200, 1, base_ms);
+        fill_group(&mut acc, "tls_fp", "fp_country", 200, 1, base_ms);
+        fill_group(&mut acc, "value", "cache", 5, 12, base_ms);
+        fill_group(&mut acc, "value", "waf_sig", 20, 3, base_ms);
+        fill_group(&mut acc, "proxy", "sample", 200, 1, base_ms);
+        fill_group(&mut acc, "ins_url", "url", 300, 1, base_ms);
+        fill_group(&mut acc, "ins_url", "pcr", 100, 1, base_ms);
+        fill_group(&mut acc, "ins_ip", "ip", 300, 1, base_ms);
+        fill_group(&mut acc, "ins_ip", "ip_win", 200, 1, base_ms);
+        fill_group(&mut acc, "asset_urls", "large", 200, 1, base_ms);
+        fill_group(&mut acc, "asset_urls", "low_ttl", 100, 1, base_ms);
+        fill_group(&mut acc, "ins_lat", "city", 100, 1, base_ms);
+        fill_group(&mut acc, "ins_lat", "pop", 30, 1, base_ms);
+        fill_group(&mut acc, "ins_lat", "server_region", 10, 1, base_ms);
+        fill_group(&mut acc, "ins_lat", "metro_dr", 20, 1, base_ms);
+        fill_group(&mut acc, "ins_lat", "asn_metro", 50, 1, base_ms);
+        fill_group(&mut acc, "ins_asn", "asn", 200, 1, base_ms);
+        fill_group(&mut acc, "ins_asn", "health", 100, 1, base_ms);
+        fill_group(&mut acc, "ins_asn", "c_type_mix", 20, 1, base_ms);
+        fill_group(&mut acc, "shield_routes", "route", 100, 1, base_ms);
+        fill_group(&mut acc, "filtered_rollups", "status", 100, 1, base_ms);
+
+        let src_idx = group_index("ins_source").unwrap();
+        let src_fields = &mut acc.groups[src_idx];
+        src_fields.insert(
+            summary::SOURCE_CAPTURE_PROOF.into(),
+            GroupAcc {
+                sources: 1,
+                ..Default::default()
+            },
+        );
+        src_fields.insert(
+            "!sampling:unsampled_v2".into(),
+            GroupAcc {
+                sources: 1,
+                ..Default::default()
+            },
+        );
+        for f in [
+            "url",
+            "status",
+            "cache",
+            "proto",
+            "country",
+            "asn",
+            "city",
+            "pop",
+            "ottfb",
+            "elapsed",
+            "tcp_rtt",
+            "ploss",
+            "retrans",
+            "cwnd",
+            "rttvar",
+            "delivery_rate",
+            "transport",
+            "oip",
+            "ost",
+            "ua",
+        ] {
+            src_fields.insert(
+                f.into(),
+                GroupAcc {
+                    sources: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        for i in 0..300_i64 {
+            acc.sample
+                .push((i, base_ms + i * 1000, make_cells(SAMPLE_COLS, i)));
+        }
+        acc
+    }
+
+    fn footer_len(bytes: &[u8]) -> u32 {
+        let len = bytes.len();
+        u32::from_le_bytes(bytes[len - 8..len - 4].try_into().unwrap())
+    }
+
+    fn spec_stats(
+        meta: &parquet::file::metadata::ParquetMetaData,
+        rgs: &[Vec<String>],
+        spec: &Spec<'_>,
+    ) -> (Vec<usize>, i64, BTreeSet<String>) {
+        let wanted: BTreeSet<&str> = spec
+            .groups
+            .iter()
+            .copied()
+            .filter(|g| *g != "dim_totals")
+            .collect();
+        let mut keep: Vec<usize> = rgs
+            .iter()
+            .enumerate()
+            .filter(|(_, names)| names.iter().any(|n| wanted.contains(n.as_str())))
+            .map(|(idx, _)| idx)
+            .collect();
+        if keep.is_empty() && !rgs.is_empty() {
+            keep.push(0);
+        }
+        let mut kept_bytes = 0_i64;
+        let mut dragged = BTreeSet::new();
+        for &rg_idx in &keep {
+            let rg_names = &rgs[rg_idx];
+            for name in rg_names {
+                if !wanted.contains(name.as_str()) {
+                    dragged.insert(name.clone());
+                }
+            }
+            let rg_cols: BTreeSet<&str> = BASE_COLUMNS
+                .iter()
+                .chain(spec.columns.iter())
+                .copied()
+                .filter(|col| match spec.only.iter().find(|(k, _)| k == col) {
+                    Some((_, allowed)) => rg_names.iter().any(|n| allowed.contains(&n.as_str())),
+                    None => true,
+                })
+                .collect();
+            for col in meta.row_group(rg_idx).columns() {
+                if rg_cols.contains(col.column_descr().name()) {
+                    kept_bytes += col.compressed_size();
+                }
+            }
+        }
+        (keep, kept_bytes, dragged)
+    }
+
+    #[test]
+    fn consumer_grouped_layout_isolates_specs_and_bounds_footer() {
+        let acc = synthetic_full_acc();
+        let bytes = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
+        let footer = footer_len(&bytes);
+        let pq = bytes::Bytes::from(bytes.clone());
+        let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
+        let rgs = parse_layout_rgs(&meta).expect("flp_summary_layout");
+        assert_eq!(rgs.len(), meta.metadata().num_row_groups());
+        assert_eq!(rgs.len(), 17);
+        assert!(
+            footer < 256 * 1024,
+            "footer {footer} exceeds 256 KiB FOOTER_PROBE_BYTES"
+        );
+
+        let mut seen_groups = BTreeSet::new();
+        for names in &rgs {
+            assert!(!names.is_empty());
+            for name in names {
+                assert!(
+                    seen_groups.insert(name.as_str()),
+                    "group {name} appears in multiple row groups"
+                );
+            }
+        }
+        let urls_rg = rgs
+            .iter()
+            .find(|names| names.iter().any(|n| n == "urls"))
+            .expect("urls rg");
+        assert_eq!(urls_rg, &vec!["urls".to_owned()]);
+        let proxy_rg = rgs
+            .iter()
+            .find(|names| names.iter().any(|n| n == "proxy"))
+            .expect("proxy rg");
+        assert!(!proxy_rg.iter().any(|n| n == "sample"));
+
+        let specs = [
+            Spec {
+                name: "/network",
+                groups: &[
+                    "dims",
+                    "series5",
+                    "quality",
+                    "transport",
+                    "sample",
+                    "dim_totals",
+                    "ins_source",
+                ],
+                columns: &[
+                    "label",
+                    "requests",
+                    "count",
+                    "status_5xx",
+                    "cache_hits",
+                    "miss_requests",
+                    "cache_state_v2_requests",
+                    "resp_bytes_sum",
+                    "rtt_sum",
+                    "rtt_count",
+                    "ploss_sum",
+                    "ploss_count",
+                    "cwnd_sum",
+                    "cwnd_count",
+                    "rttvar_sum",
+                    "rttvar_count",
+                    "retrans_count",
+                    "lat_sum",
+                    "lon_sum",
+                    "geo_count",
+                    "delivery_rate_sum",
+                    "delivery_rate_count",
+                    "throughput_sum",
+                    "throughput_count",
+                    "ttfb_sum",
+                    "sample_key",
+                    "rtt_hist",
+                    "ttfb_hist",
+                ],
+                only: &[
+                    ("label", &["dims", "series5", "quality"]),
+                    ("count", &["transport"]),
+                    ("status_5xx", &["dims", "series5", "transport"]),
+                    ("cache_hits", &["dims"]),
+                    ("miss_requests", &["dims"]),
+                    ("cache_state_v2_requests", &["dims"]),
+                    ("resp_bytes_sum", &["dims", "transport"]),
+                    ("ploss_sum", &["dims", "series5", "quality", "transport"]),
+                    ("ploss_count", &["dims", "series5", "quality", "transport"]),
+                    ("cwnd_sum", &["dims", "transport"]),
+                    ("cwnd_count", &["dims", "transport"]),
+                    ("rttvar_sum", &["dims", "quality", "transport"]),
+                    ("rttvar_count", &["dims", "quality", "transport"]),
+                    ("retrans_count", &["dims", "transport"]),
+                    ("lat_sum", &["series5"]),
+                    ("lon_sum", &["series5"]),
+                    ("geo_count", &["series5"]),
+                    ("delivery_rate_sum", &["transport"]),
+                    ("delivery_rate_count", &["transport"]),
+                    ("throughput_sum", &["quality"]),
+                    ("throughput_count", &["quality"]),
+                    ("ttfb_sum", &["sample"]),
+                    ("sample_key", &["sample"]),
+                    ("rtt_hist", &["dims", "series5", "quality", "transport"]),
+                    ("ttfb_hist", &["dims"]),
+                ],
+            },
+            Spec {
+                name: "/dashboard",
+                groups: &[
+                    "overview",
+                    "time_series",
+                    "field_totals",
+                    "all_fields",
+                    "dim_totals",
+                    "ins_source",
+                ],
+                columns: &[
+                    "count",
+                    "requests",
+                    "cache_state_v2_requests",
+                    "status_4xx",
+                    "status_5xx",
+                    "hits",
+                    "miss_requests",
+                    "cache_total",
+                    "resp_bytes_sum",
+                    "ip_sketch",
+                ],
+                only: &[
+                    ("ip_sketch", &["overview"]),
+                    ("count", &["all_fields", "field_totals"]),
+                    ("requests", &["overview", "time_series"]),
+                    ("cache_state_v2_requests", &["overview", "time_series"]),
+                    ("status_4xx", &["time_series"]),
+                    ("status_5xx", &["time_series"]),
+                    ("hits", &["time_series"]),
+                    ("miss_requests", &["time_series"]),
+                    ("cache_total", &["time_series"]),
+                    ("resp_bytes_sum", &["time_series"]),
+                ],
+            },
+            Spec {
+                name: "/performance",
+                groups: &[
+                    "overview",
+                    "urls",
+                    "all_fields",
+                    "field_totals",
+                    "dim_totals",
+                ],
+                columns: &[
+                    "count",
+                    "requests",
+                    "elapsed_sum",
+                    "elapsed_count",
+                    "elapsed_hist",
+                    "waterfall_count",
+                    "edge_processing_sum",
+                    "origin_wait_sum",
+                    "origin_download_sum",
+                    "client_download_sum",
+                    "waterfall_first_byte_count",
+                    "waterfall_last_byte_count",
+                    "cache_state_v2_requests",
+                ],
+                only: &[
+                    ("count", &["all_fields"]),
+                    ("requests", &["overview", "urls"]),
+                    ("elapsed_sum", &["urls"]),
+                    ("elapsed_count", &["urls"]),
+                    ("elapsed_hist", &["urls"]),
+                    ("waterfall_count", &["overview"]),
+                    ("waterfall_first_byte_count", &["overview"]),
+                    ("waterfall_last_byte_count", &["overview"]),
+                    ("cache_state_v2_requests", &["overview", "urls"]),
+                    ("edge_processing_sum", &["overview"]),
+                    ("origin_wait_sum", &["overview"]),
+                    ("origin_download_sum", &["overview"]),
+                    ("client_download_sum", &["overview"]),
+                ],
+            },
+            Spec {
+                name: "/origin",
+                groups: &[
+                    "dims",
+                    "all_fields",
+                    "field_totals",
+                    "origin",
+                    "urls",
+                    "dim_totals",
+                    "ins_source",
+                    "series5",
+                ],
+                columns: &[
+                    "count",
+                    "requests",
+                    "ost_5xx_count",
+                    "ost_total_count",
+                    "lat_us_count",
+                    "miss_requests",
+                    "pass_requests",
+                    "cache_state_v2_requests",
+                    "ttfb_hist",
+                    "ottfb_hist",
+                    "ottlb_hist",
+                    "overhead_hist",
+                    "obytes_hist",
+                ],
+                only: &[
+                    ("count", &["all_fields"]),
+                    ("requests", &["dims", "origin", "urls", "series5"]),
+                    ("ost_5xx_count", &["dims", "origin"]),
+                    ("ost_total_count", &["dims", "origin"]),
+                    ("lat_us_count", &["dims"]),
+                    ("miss_requests", &["origin", "series5"]),
+                    ("pass_requests", &["origin"]),
+                    ("cache_state_v2_requests", &["origin", "urls", "series5"]),
+                    ("ttfb_hist", &["dims", "origin", "urls", "series5"]),
+                    ("ottfb_hist", &["dims"]),
+                    ("ottlb_hist", &["origin"]),
+                    ("overhead_hist", &["origin"]),
+                    ("obytes_hist", &["origin"]),
+                ],
+            },
+            Spec {
+                name: "/insights",
+                groups: &[
+                    "dims",
+                    "series5",
+                    "all_fields",
+                    "all_fields_ip",
+                    "field_totals",
+                    "field_ip_totals",
+                    "dim_totals",
+                    "ins_source",
+                    "urls",
+                    "ins_url",
+                    "ins_ip",
+                    "ins_lat",
+                    "ins_asn",
+                    "shield_routes",
+                    "crawler_ua",
+                ],
+                columns: &[
+                    "count",
+                    "requests",
+                    "errors",
+                    "resp_bytes_sum",
+                    "status_5xx",
+                    "hit_requests",
+                    "miss_requests",
+                    "pass_requests",
+                    "cache_state_v2_requests",
+                    "ost_5xx_count",
+                    "ost_total_count",
+                    "ploss_sum",
+                    "ploss_count",
+                    "rttvar_sum",
+                    "rttvar_count",
+                    "retrans_sum",
+                    "retrans_count",
+                    "elapsed_sum",
+                    "elapsed_count",
+                    "elapsed_hist",
+                    "overhead_hist",
+                    "ip_sketch",
+                    "auth_attempts",
+                    "ip_total_reqs",
+                    "auth_path_sketch",
+                    "not_found_path_sketch",
+                ],
+                only: &[
+                    (
+                        "count",
+                        &["all_fields", "field_totals", "ins_url", "ins_ip", "ins_asn"],
+                    ),
+                    (
+                        "requests",
+                        &[
+                            "dims",
+                            "series5",
+                            "ins_url",
+                            "ins_ip",
+                            "ins_asn",
+                            "shield_routes",
+                            "crawler_ua",
+                        ],
+                    ),
+                    ("errors", &["dims", "ins_ip", "ins_url"]),
+                    ("resp_bytes_sum", &["dims", "crawler_ua"]),
+                    ("status_5xx", &["ins_url"]),
+                    ("hit_requests", &["ins_url"]),
+                    ("miss_requests", &["ins_url"]),
+                    ("pass_requests", &["ins_url"]),
+                    ("cache_state_v2_requests", &["ins_url"]),
+                    ("ost_5xx_count", &["dims"]),
+                    ("ost_total_count", &["dims"]),
+                    ("ploss_sum", &["ins_asn"]),
+                    ("ploss_count", &["ins_asn"]),
+                    ("rttvar_sum", &["ins_asn"]),
+                    ("rttvar_count", &["ins_asn"]),
+                    ("retrans_sum", &["ins_asn"]),
+                    ("retrans_count", &["ins_asn"]),
+                    ("elapsed_sum", &["ins_ip"]),
+                    ("elapsed_count", &["urls", "ins_lat"]),
+                    ("elapsed_hist", &["urls", "ins_lat", "ins_ip"]),
+                    ("overhead_hist", &["shield_routes"]),
+                    ("ip_sketch", &["all_fields_ip"]),
+                    ("auth_attempts", &["ins_ip"]),
+                    ("ip_total_reqs", &["ins_ip"]),
+                    ("auth_path_sketch", &["ins_ip"]),
+                    ("not_found_path_sketch", &["ins_ip"]),
+                ],
+            },
+            Spec {
+                name: "/assets",
+                groups: &[
+                    "overview",
+                    "assets",
+                    "all_fields",
+                    "field_totals",
+                    "dim_totals",
+                    "ins_source",
+                ],
+                columns: &[
+                    "requests",
+                    "resp_bytes_sum",
+                    "ttfb_sum",
+                    "origin_wait_sum",
+                    "origin_requests",
+                ],
+                only: &[],
+            },
+            Spec {
+                name: "/fastly-value-tab",
+                groups: &[
+                    "overview",
+                    "series5",
+                    "all_fields",
+                    "field_totals",
+                    "dim_totals",
+                    "value",
+                    "ins_source",
+                ],
+                columns: &[
+                    "count",
+                    "requests",
+                    "resp_bytes_sum",
+                    "total_bandwidth_bytes",
+                    "threats_blocked",
+                    "cache_state_v2_requests",
+                    "hit_elapsed_sum",
+                    "hit_elapsed_count",
+                    "miss_elapsed_sum",
+                    "miss_elapsed_count",
+                    "elapsed_sum",
+                    "elapsed_count",
+                    "io_in_sum",
+                    "io_out_sum",
+                    "ratio_sum",
+                    "ratio_count",
+                ],
+                only: &[],
+            },
+            Spec {
+                name: "/security",
+                groups: &[
+                    "overview",
+                    "time_series",
+                    "bins",
+                    "dim_totals",
+                    "field_totals",
+                    "all_fields",
+                ],
+                columns: &["count", "requests"],
+                only: &[
+                    ("count", &["all_fields", "field_totals"]),
+                    ("requests", &["overview", "time_series", "bins"]),
+                ],
+            },
+            Spec {
+                name: "/security-proxies",
+                groups: &["proxy", "dim_totals", "field_totals"],
+                columns: &[
+                    "ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop", "requests",
+                ],
+                only: &[],
+            },
+            Spec {
+                name: "shielding-preflight",
+                groups: &["series5", "dims", "dim_totals", "shield_routes"],
+                columns: &[
+                    "requests",
+                    "rtt_count",
+                    "ploss_count",
+                    "cwnd_count",
+                    "rttvar_count",
+                    "retrans_count",
+                    "overhead_hist",
+                ],
+                only: &[
+                    ("overhead_hist", &["shield_routes"]),
+                    ("rtt_count", &["dims"]),
+                    ("ploss_count", &["dims"]),
+                    ("cwnd_count", &["dims"]),
+                    ("rttvar_count", &["dims"]),
+                    ("retrans_count", &["dims"]),
+                ],
+            },
+            Spec {
+                name: "filtered-rollups",
+                groups: &["filtered_rollups", "dim_totals"],
+                columns: &[
+                    "requests",
+                    "hit_requests",
+                    "miss_requests",
+                    "pass_requests",
+                    "error_requests",
+                    "cache_state_v2_requests",
+                    "resp_bytes_sum",
+                ],
+                only: &[],
+            },
+        ];
+
+        for spec in &specs {
+            let (_keep, _kept_bytes, dragged) = spec_stats(meta.metadata(), &rgs, spec);
+            match spec.name {
+                "/network"
+                | "/origin"
+                | "/insights"
+                | "shielding-preflight"
+                | "filtered-rollups" => {
+                    for forbidden in [
+                        "origin",
+                        "bins",
+                        "assets",
+                        "transport",
+                        "quality",
+                        "sample",
+                        "header_ip",
+                        "bot_ua",
+                        "tls_fp",
+                        "proxy",
+                        "value",
+                        "crawler_ua",
+                        "ins_url",
+                        "ins_ip",
+                        "ins_lat",
+                        "ins_asn",
+                        "shield_routes",
+                        "filtered_rollups",
+                        "asset_urls",
+                    ] {
+                        if !spec.groups.contains(&forbidden) {
+                            assert!(
+                                !dragged.contains(forbidden),
+                                "{} dragged unwanted group {forbidden}: {dragged:?}",
+                                spec.name
+                            );
+                        }
+                    }
+                }
+                "/dashboard" => {
+                    assert_eq!(
+                        dragged,
+                        BTreeSet::from(["all_fields_ip".to_owned(), "field_ip_totals".to_owned()])
+                    );
+                }
+                "/assets" => {
+                    assert_eq!(
+                        dragged,
+                        BTreeSet::from([
+                            "all_fields_ip".to_owned(),
+                            "bins".to_owned(),
+                            "field_ip_totals".to_owned(),
+                            "time_series".to_owned(),
+                        ])
+                    );
+                }
+                "/fastly-value-tab" => {
+                    assert_eq!(
+                        dragged,
+                        BTreeSet::from([
+                            "all_fields_ip".to_owned(),
+                            "field_ip_totals".to_owned(),
+                            "time_series".to_owned(),
+                        ])
+                    );
+                }
+                "/security" => {
+                    assert_eq!(
+                        dragged,
+                        BTreeSet::from([
+                            "all_fields_ip".to_owned(),
+                            "assets".to_owned(),
+                            "field_ip_totals".to_owned(),
+                        ])
+                    );
+                }
+                "/security-proxies" => {
+                    assert_eq!(
+                        dragged,
+                        BTreeSet::from([
+                            "all_fields".to_owned(),
+                            "all_fields_ip".to_owned(),
+                            "bot_ua".to_owned(),
+                            "field_ip_totals".to_owned(),
+                            "header_ip".to_owned(),
+                            "tls_fp".to_owned(),
+                        ])
+                    );
+                }
+                "/performance" => {
+                    assert_eq!(
+                        dragged,
+                        BTreeSet::from([
+                            "all_fields_ip".to_owned(),
+                            "field_ip_totals".to_owned(),
+                            "time_series".to_owned(),
+                        ])
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn group_sections_cover_all_groups_once() {
+        let mut seen = BTreeSet::new();
+        for section in GROUP_SECTIONS {
+            assert!(!section.is_empty(), "empty section in GROUP_SECTIONS");
+            for name in *section {
+                assert!(
+                    seen.insert(*name),
+                    "duplicate group {name} in GROUP_SECTIONS"
+                );
+            }
+        }
+        let mut expected: BTreeSet<&str> = GROUPS.iter().map(|g| g.name).collect();
+        expected.insert("sample");
+        assert_eq!(seen, expected);
     }
 }
