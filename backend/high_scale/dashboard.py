@@ -94,7 +94,7 @@ from backend.utils.date_utils import ensure_utc, parse_iso_utc, safe_iso
 logger = logging.getLogger(__name__)
 
 _HS_DASHBOARD_CACHE_TTL = float(os.getenv("HS_DASHBOARD_CACHE_TTL_SECONDS", "60"))
-_dashboard_memo = ResponseMemo(ttl=_HS_DASHBOARD_CACHE_TTL, maxsize=128, prewarmer=False)
+_dashboard_memo = ResponseMemo(ttl=_HS_DASHBOARD_CACHE_TTL, maxsize=128, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("hs_dashboard_aggregates_memo", _dashboard_memo.cache)
 
 _HS_HEADER_METRICS_CACHE_TTL = float(os.getenv("HS_HEADER_METRICS_CACHE_TTL_SECONDS", "15"))
@@ -1668,15 +1668,19 @@ def bundle(
     combined_timings = [
         t for r in (res_aggregates, res_top_bots) if r is not None for t in (getattr(r, "section_timings", None) or [])
     ]
+    sub_results = tuple(r for r in (res_aggregates, res_top_bots) if r is not None)
     all_cached = (
         (not want_aggregates or bool(getattr(res_aggregates, "is_cached", False)))
         and (not want_bots or bool(getattr(res_top_bots, "is_cached", False)))
         and (want_aggregates or want_bots)
     )
-    bundle_obs = (
-        cache_result({}, state="hit", prewarmer=False)
-        if all_cached
-        else cache_result({}, state="bypass", prewarmer=False)
+    any_bypass = not sub_results or any(
+        getattr(getattr(r, "response_cache", None), "state", None) == "bypass" for r in sub_results
+    )
+    bundle_obs = cache_result(
+        {},
+        state="hit" if all_cached else ("bypass" if any_bypass else "miss"),
+        prewarmer=False,
     )
     return {
         **bundle_obs,

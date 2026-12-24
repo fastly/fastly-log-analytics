@@ -1355,11 +1355,12 @@ def test_standard_owner_miss_and_router_peek_hit_survive_wire_serialization(
 
 def test_bundle_and_composite_response_cache_observations(client, observation_request: dict) -> None:
     first = client.post("/api/dashboard/bundle", json=observation_request, headers=_SVC_HEADERS).json()
-    assert first["_response_cache"]["state"] == "bypass"
+    assert first["_response_cache"]["state"] == "miss"
     assert first["aggregates"]["_response_cache"]["state"] == "miss"
     assert first["top_bots"]["_response_cache"]["state"] == "miss"
     assert (first["top_bots"]["bots"][0]["name"], first["top_bots"]["bots"][0]["request_count"]) == ("Googlebot", 40)
     second = client.post("/api/dashboard/bundle", json=observation_request, headers=_SVC_HEADERS).json()
+    assert second["_response_cache"]["state"] == "hit"
     assert (second["aggregates"]["_response_cache"]["state"], second["top_bots"]["_response_cache"]["state"]) == (
         "hit",
         "hit",

@@ -2875,6 +2875,54 @@ def test_bundle_top_bots_and_section_gating(monkeypatch):
     assert bots_only["aggregates"] is None and bots_only["top_bots"] is not None and client.calls == []
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("agg_state", "bot_state", "expected"),
+    [
+        ("hit", "hit", "hit"),
+        ("miss", "hit", "miss"),
+        ("hit", "miss", "miss"),
+        ("miss", "miss", "miss"),
+        ("bypass", "hit", "bypass"),
+        ("hit", "bypass", "bypass"),
+        ("bypass", "miss", "bypass"),
+    ],
+)
+def test_bundle_response_cache_state_distinguishes_hit_miss_and_bypass(monkeypatch, agg_state, bot_state, expected):
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.models.analytics import AggregatesResponse
+    from backend.models.common import ResponseCacheObservation
+
+    def fake_agg(*_a, **_k):
+        return AggregatesResponse.with_telemetry(
+            data={},
+            time_series=[],
+            map_data=[],
+            where_clause="test",
+            interval="1 hour",
+            metric="requests",
+            total_rows=0,
+            total_rows_total=0,
+            is_cached=agg_state == "hit",
+            response_cache=ResponseCacheObservation(state=agg_state, prewarmer=False),
+        )
+
+    def fake_bots(*_a, **_k):
+        return SecurityTopBotsResponse.with_telemetry(
+            bots=[],
+            ngwaf_bots=[],
+            is_cached=bot_state == "hit",
+            response_cache=ResponseCacheObservation(state=bot_state, prewarmer=False),
+        )
+
+    monkeypatch.setattr(hs_dashboard, "aggregates", fake_agg)
+    monkeypatch.setattr(hs_security, "top_bots", fake_bots)
+    service, _ = _recording_service()
+    result = bundle(service, AggregatesRequest(fields=["url"]), *_WINDOW)
+    assert result["_response_cache"]["state"] == expected
+    assert result["is_cached"] is (expected == "hit")
+
+
 class _OriginClient:
     def __init__(self, legacy_rows: int = 0) -> None:
         self.calls: list[tuple[str, dict]] = []

@@ -68,7 +68,7 @@ from backend.repositories.utils.response_shaping import (
 from backend.utils.bounded_cache import CacheRegistry
 from backend.utils.date_utils import safe_iso
 
-_origin_memo = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False)
+_origin_memo = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("high_scale.origin", _origin_memo.cache)
 
 

@@ -72,7 +72,7 @@ from backend.utils.date_utils import safe_iso
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
-_security_memo = ResponseMemo(ttl=60.0, maxsize=128, prewarmer=False)
+_security_memo = ResponseMemo(ttl=60.0, maxsize=128, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("hs_security_aggregates_memo", _security_memo.cache)
 
 _WHERE = "__WHERE__"

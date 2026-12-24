@@ -628,6 +628,9 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_exact_caches(
     assert all("origin:facts_summary" in sql for sql, _ in client.calls[calls_before:])
     invalidate_service_cache("svc-orig-ch", scope="ingest")
     origin_aggregates(svc, req, "2026-11-24T10:57:45.900Z", "2026-11-25T10:57:00Z", sections={"summary"})
+    assert len(client.calls) == calls_before + 2
+    invalidate_service_cache("svc-orig-ch", scope="all")
+    origin_aggregates(svc, req, "2026-11-24T10:57:45.900Z", "2026-11-25T10:57:00Z", sections={"summary"})
     assert len(client.calls) == calls_before + 3
 
 

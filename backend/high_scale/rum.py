@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 _HS_RUM_CACHE_TTL = float(os.getenv("HIGH_SCALE_RUM_CACHE_TTL_SECONDS", "30"))
-_rum_memo = ResponseMemo(ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer=False)
+_rum_memo = ResponseMemo(ttl=max(_HS_RUM_CACHE_TTL, 1.0), maxsize=128, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("high_scale.rum._rum_memo", _rum_memo.cache)
 
 _iso = format_iso_utc_or_empty

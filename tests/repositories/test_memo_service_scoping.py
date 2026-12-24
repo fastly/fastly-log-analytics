@@ -152,3 +152,31 @@ def test_invalidation_clears_only_the_named_service(name: str, scope: Literal["i
         assert len(memo.cache) > len(kept)
     else:
         assert dict(memo.cache.items()) == kept
+
+
+def test_high_scale_analytical_memos_survive_ingest_invalidation() -> None:
+    from backend.high_scale import cmcd as hs_cmcd
+    from backend.high_scale import rum as hs_rum
+
+    memos = (
+        hs_dashboard._dashboard_memo,
+        hs_security._security_memo,
+        hs_rum._rum_memo,
+        hs_cmcd._memo,
+        hs_origin._origin_memo,
+    )
+    key = "svc-ingest-keep:entry"
+    try:
+        for memo in memos:
+            assert memo.invalidate_on_ingest is False
+            memo.cache[key] = {"ok": True}
+        invalidate_service_cache("svc-ingest-keep", scope="ingest")
+        for memo in memos:
+            assert key in memo.cache
+        invalidate_service_cache("svc-ingest-keep", scope="all")
+        for memo in memos:
+            assert key not in memo.cache
+    finally:
+        for memo in memos:
+            memo.cache.pop(key, None)
+            memo._telemetry_cache.pop(key, None)
