@@ -2115,6 +2115,54 @@ def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings,
     assert seen == ["select_hours_v2", "mark_dirty", "delete:request_aggregates_v2"]
 
 
+@pytest.mark.no_postgres
+def test_request_aggregates_v2_dual_write_delete_and_derived_cleanup(settings, monkeypatch) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    recent_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    seen: list[str] = []
+    v2_present = False
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        sql = req.url.params.get("query") or query_form(req)["query"][0]
+        if "SELECT DISTINCT service_id" in sql:
+            seen.append("select_hours")
+            return httpx.Response(200, json={"data": [{"service_id": "svc-1", "hour": recent_hour}]})
+        if "SELECT 1 AS found FROM `request_aggregates_v2`" in sql:
+            seen.append("probe:request_aggregates_v2")
+            return httpx.Response(200, json={"data": [{"found": 1}] if v2_present else []})
+        if "INSERT INTO" in sql and "request_aggregates_1h_v2_dirty" in sql:
+            seen.append("mark_dirty")
+            return httpx.Response(200, content=b"")
+        if "DELETE WHERE" in sql:
+            seen.append(f"delete:{sql.split('`')[1]}")
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, content=b"")
+
+    client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
+    try:
+        monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
+        client.delete_derived_batch_rows("request_aggregates", bid, service_id="svc-1")
+        assert seen == []
+        client.delete_batch_rows("request_aggregates", bid)
+        assert seen == ["select_hours", "mark_dirty", "delete:request_aggregates"]
+
+        seen.clear()
+        monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
+        client.delete_derived_batch_rows("request_aggregates", bid, service_id="svc-1")
+        assert seen == ["probe:request_aggregates_v2"]
+
+        seen.clear()
+        v2_present = True
+        client.delete_derived_batch_rows("request_aggregates", bid, service_id="svc-1")
+        assert seen == ["probe:request_aggregates_v2", "delete:request_aggregates_v2"]
+
+        seen.clear()
+        client.delete_batch_rows("request_aggregates", bid)
+        assert seen == ["select_hours", "mark_dirty", "delete:request_aggregates", "delete:request_aggregates_v2"]
+    finally:
+        client.close()
+
+
 _FENCE_SNAPSHOT_AT = datetime(2026, 12, 14, 10, 0, 0, 250000, tzinfo=UTC)
 _BATCH_A = str(UUID(int=1))
 _BATCH_B = str(UUID(int=2))

@@ -17,7 +17,11 @@ if TYPE_CHECKING:
 
 from backend.core.cache_state import ch_outcome_in
 from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
-from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS
+from backend.core.clickhouse.constants import (
+    REQUEST_AGGREGATES_V2_TABLE,
+    ROLLUP_HOUR_DIMENSIONS,
+    agg_v2_dual_write_enabled,
+)
 from backend.high_scale._common import (  # noqa: F401
     _BOOLEAN,
     _COLUMNS,
@@ -705,6 +709,7 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
             return self._insert_locked(batch, batch_uuid)
 
     def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
+        secondary_tables: tuple[str, ...] = ()
         if batch.domain in _ORIGIN_COLUMNS:
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
@@ -758,6 +763,8 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
 
                 from backend.high_scale.hourly_rollup import mark_hours_dirty
 
+                if agg_v2_dual_write_enabled():
+                    secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
                 touched_hours = [_bucket_start(row["bucket_start"]) for row in ordered]
                 orig_before_visible = batch.before_visible
 
@@ -768,7 +775,12 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
 
                 batch = replace(batch, before_visible=_mark_dirty_then_fence)
         return self._publish_table_rows(
-            table=table, columns=columns, mapped_rows=mapped_rows, batch=batch, batch_uuid=batch_uuid
+            table=table,
+            columns=columns,
+            mapped_rows=mapped_rows,
+            batch=batch,
+            batch_uuid=batch_uuid,
+            secondary_tables=secondary_tables,
         )
 
 

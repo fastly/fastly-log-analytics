@@ -41,10 +41,12 @@ from backend.core.clickhouse.constants import (
     MAX_BATCH_ROWS,
     PAYLOAD_COLUMNS,
     PUBLICATION_HEARTBEAT_S,
+    REQUEST_AGGREGATES_V2_TABLE,
     Artifact,
     ClickHouseError,
     Dataset,
     DurableBatch,
+    agg_v2_dual_write_enabled,
 )
 from backend.core.clickhouse.constants import (
     _SYSTEM_MATERIALIZED_CF_SPECS as _SYSTEM_MATERIALIZED_CF_SPECS,
@@ -143,6 +145,7 @@ _REQUEST_FACTS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-
 _CF_PARAM_RE = re.compile(r"custom_fields\[\{([a-zA-Z0-9_]+):String\}\]")
 _SQL_STRING_LIT_RE = re.compile(r"'(?:\\.|''|[^'\\])*'")
 # Tables whose rows a batch's materialized views or repairs derive, so deleting the batch must clear them too.
+# request_aggregates_v2 is appended dynamically while HIGH_SCALE_AGG_V2_DUAL_WRITE is enabled so pre-dual-write installs skip it.
 _BATCH_DERIVED_TABLES: Mapping[str, tuple[str, ...]] = {
     "request_facts": (
         "request_insight_hourly_v2",
@@ -152,6 +155,15 @@ _BATCH_DERIVED_TABLES: Mapping[str, tuple[str, ...]] = {
         "slo_burn_hourly",
     ),
 }
+
+
+def _batch_derived_tables(table: str) -> tuple[str, ...]:
+    targets = _BATCH_DERIVED_TABLES.get(table, ())
+    if table == "request_aggregates" and agg_v2_dual_write_enabled():
+        return (*targets, REQUEST_AGGREGATES_V2_TABLE)
+    return targets
+
+
 _PUB_FENCE_RE = re.compile(
     r"batch_id\s+IN\s*\(\s*SELECT\s+batch_id\s+FROM\s+high_scale_batch_publications\s+"
     r"(?:FINAL\s+WHERE\s+([^()]+?)"
@@ -981,7 +993,7 @@ class ClickHouseClient:
 
             mark_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
-        for target in (table, *_BATCH_DERIVED_TABLES.get(table, ())):
+        for target in (table, *_batch_derived_tables(table)):
             try:
                 self._delete_batch_from(target, batch_id)
             except ClickHouseError as exc:
@@ -996,7 +1008,7 @@ class ClickHouseClient:
 
         A cleanup can be cut off between tables, and a second copy there would count twice.
         """
-        for target in _BATCH_DERIVED_TABLES.get(table, ()):
+        for target in _batch_derived_tables(table):
             where = "service_id={service_id:String} AND batch_id={batch_id:UUID}"
             if self.execute(
                 f"SELECT 1 AS found FROM `{target}` WHERE {where} LIMIT 1",

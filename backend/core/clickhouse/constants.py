@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from backend.core.catalog import get_materialized_catalog_cf_keys
 from backend.core.sql_validator import SAFE_IDENT_RE as _PARAM_NAME
+from backend.utils.runtime_modes import _env_flag_enabled
 
 _SYSTEM_MATERIALIZED_CF_SPECS: dict[str, str] = {
     "_fla_encoding_captured_v1": "LowCardinality(String)",
@@ -63,6 +64,14 @@ CLICKHOUSE_FACT_COLUMNS = (
 # logged and every request has a cache state, so an hour with any row of a batch has one of these: written first,
 # deleted last.
 ROLLUP_HOUR_DIMENSIONS = ("cache", "status")
+REQUEST_AGGREGATES_V2_TABLE = "request_aggregates_v2"
+
+
+def agg_v2_dual_write_enabled() -> bool:
+    """True when ``request_aggregate`` writes, deletes, and reap checks also cover ``request_aggregates_v2``."""
+    return _env_flag_enabled("HIGH_SCALE_AGG_V2_DUAL_WRITE")
+
+
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
     {
         "high_scale_batch_publications",

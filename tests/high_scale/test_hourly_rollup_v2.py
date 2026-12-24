@@ -369,3 +369,213 @@ def test_backfill_service_dry_run_performs_no_writes() -> None:
     assert report.stale == [stale_hour]
     assert report.open_or_unpublished == [open_hour]
     assert client.inserted == []
+
+
+def _make_dual_write_batch(*, rows: tuple[dict[str, Any], ...] | None = None, before_visible=None) -> HighScaleBatch:
+    bucket = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    return HighScaleBatch(
+        batch_id="b-dual-1",
+        service_id="svc-1",
+        domain="request_aggregate",
+        generation="1",
+        rows=rows
+        or (
+            {"bucket_start": bucket, "dimension": "country", "value": "US", "count": 2},
+            {"bucket_start": bucket, "dimension": "status", "value": "200", "count": 2},
+            {"bucket_start": bucket, "dimension": "cache", "value": "HIT", "count": 2},
+        ),
+        before_visible=before_visible,
+    )
+
+
+class _DualWriteAdapterClient(_FakeClient):
+    def __init__(
+        self,
+        *,
+        existing_pub: dict[str, Any] | None = None,
+        counts: dict[str, list[int]] | None = None,
+    ) -> None:
+        super().__init__()
+        self.events: list[str] = []
+        self.deleted: list[tuple[str, str]] = []
+        self.existing_pub = existing_pub
+        self.counts = {k: list(v) for k, v in (counts or {}).items()}
+        self.table_inserts: dict[str, tuple[list[str], list[tuple[Any, ...]]]] = {}
+        self.pub_versions: list[tuple[str, int]] = []
+
+    def insert_rows(self, table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> None:
+        if table == "high_scale_batch_publications":
+            state = str(rows[0][8])
+            version = int(rows[0][9])
+            self.events.append(f"pub:{state}:v{version}")
+            self.pub_versions.append((state, version))
+        else:
+            self.events.append(table)
+            if table in {"request_aggregates", "request_aggregates_v2"}:
+                cols, prev = self.table_inserts.get(table, (list(columns), []))
+                prev.extend(rows)
+                self.table_inserts[table] = (cols, prev)
+        super().insert_rows(table, columns, rows)
+
+    def delete_batch_rows(self, table: str, batch_id: str) -> None:
+        self.events.append(f"delete:{table}")
+        self.deleted.append((table, batch_id))
+
+    def delete_derived_batch_rows(self, table: str, batch_id: str, *, service_id: str) -> None:  # noqa: ARG002
+        self.events.append(f"delete_derived:{table}")
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.executed.append((sql, dict(params or {})))
+        if "FROM high_scale_batch_publications" in sql:
+            return [] if self.existing_pub is None else [self.existing_pub]
+        if "SELECT count() AS row_count" in sql:
+            target = sql.split("`")[1]
+            self.events.append(f"count:{target}")
+            return [{"row_count": self.counts[target].pop(0)}]
+        return []
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_dual_write_flag_off_has_zero_v2_queries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
+    client = _DualWriteAdapterClient(counts={"request_aggregates": [3]})
+    batch = _make_dual_write_batch(before_visible=lambda: client.events.append("orig_fence"))
+
+    receipt = AggregateBatchAdapter(client).insert(batch)
+
+    assert receipt.rows_inserted == 3
+    assert "request_aggregates_v2" not in client.table_inserts
+    assert all("request_aggregates_v2" not in sql for sql, _ in client.executed)
+    assert client.events == [
+        "pub:pending:v1",
+        "request_aggregates",
+        "count:request_aggregates",
+        hr.HOURLY_V2_DIRTY_TABLE,
+        "orig_fence",
+        "pub:visible:v2",
+    ]
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_dual_write_flag_on_publishes_and_verifies_both(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
+    client = _DualWriteAdapterClient(counts={"request_aggregates": [3], "request_aggregates_v2": [3]})
+    batch = _make_dual_write_batch(before_visible=lambda: client.events.append("orig_fence"))
+
+    receipt = AggregateBatchAdapter(client).insert(batch)
+
+    assert receipt.rows_inserted == 3
+    assert client.table_inserts["request_aggregates"] == client.table_inserts["request_aggregates_v2"]
+    written_dims = [row[2] for row in client.table_inserts["request_aggregates_v2"][1]]
+    assert written_dims[:2] == ["status", "cache"]
+    assert client.events == [
+        "pub:pending:v1",
+        "request_aggregates",
+        "count:request_aggregates",
+        "request_aggregates_v2",
+        "count:request_aggregates_v2",
+        hr.HOURLY_V2_DIRTY_TABLE,
+        "orig_fence",
+        "pub:visible:v2",
+    ]
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_dual_write_v2_partial_insert_cleans_up_and_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.archive import PartialInsert
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "true")
+    client = _DualWriteAdapterClient(counts={"request_aggregates": [3], "request_aggregates_v2": [2]})
+    batch = _make_dual_write_batch(before_visible=lambda: client.events.append("orig_fence"))
+
+    with pytest.raises(PartialInsert) as exc_info:
+        AggregateBatchAdapter(client).insert(batch)
+
+    assert exc_info.value.rows_inserted == 2
+    assert len(client.deleted) == 1
+    assert client.deleted[0][0] == "request_aggregates"
+    assert hr.HOURLY_V2_DIRTY_TABLE not in client.events
+    assert "orig_fence" not in client.events
+    assert all(state != "visible" for state, _ in client.pub_versions)
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_dual_write_retry_syncs_missing_v2_and_skips_complete_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "yes")
+    batch = _make_dual_write_batch()
+    existing_pub = {
+        "batch_id": "ignored",
+        "service_id": batch.service_id,
+        "domain": batch.domain,
+        "generation": batch.generation,
+        "batch_digest": batch.digest,
+        "expected_rows": len(batch.rows),
+        "visible_rows": 0,
+        "publication_state": "pending",
+        "manifest_version": 1,
+    }
+
+    missing_v2 = _DualWriteAdapterClient(
+        existing_pub=existing_pub,
+        counts={"request_aggregates": [3], "request_aggregates_v2": [0, 3]},
+    )
+    assert AggregateBatchAdapter(missing_v2).insert(batch).rows_inserted == 3
+    assert "request_aggregates" not in missing_v2.table_inserts
+    assert "request_aggregates_v2" in missing_v2.table_inserts
+    assert missing_v2.events == [
+        "count:request_aggregates",
+        "count:request_aggregates_v2",
+        "pub:pending:v2",
+        "request_aggregates_v2",
+        "count:request_aggregates_v2",
+        hr.HOURLY_V2_DIRTY_TABLE,
+        "pub:visible:v3",
+    ]
+
+    complete_v2 = _DualWriteAdapterClient(
+        existing_pub=existing_pub,
+        counts={"request_aggregates": [3], "request_aggregates_v2": [3]},
+    )
+    assert AggregateBatchAdapter(complete_v2).insert(batch).rows_inserted == 3
+    assert complete_v2.table_inserts == {}
+    assert complete_v2.events == [
+        "count:request_aggregates",
+        "count:request_aggregates_v2",
+        hr.HOURLY_V2_DIRTY_TABLE,
+        "pub:visible:v2",
+    ]
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_dual_write_accepts_ttl_evicted_v2_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "on")
+    fresh = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    expired = (datetime.now(UTC) - timedelta(days=31)).replace(minute=10, second=0, microsecond=0).isoformat()
+    batch = _make_dual_write_batch(
+        rows=(
+            {"bucket_start": fresh, "dimension": "cache", "value": "HIT", "count": 1},
+            {"bucket_start": expired, "dimension": "status", "value": "200", "count": 1},
+        )
+    )
+    client = _DualWriteAdapterClient(counts={"request_aggregates": [2], "request_aggregates_v2": [1]})
+
+    receipt = AggregateBatchAdapter(client).insert(batch)
+
+    assert receipt.rows_inserted == 2
+    assert receipt.ttl_expired_rows == 0
+    assert client.deleted == []
+    assert client.events == [
+        "pub:pending:v1",
+        "request_aggregates",
+        "count:request_aggregates",
+        "request_aggregates_v2",
+        "count:request_aggregates_v2",
+        hr.HOURLY_V2_DIRTY_TABLE,
+        "pub:visible:v2",
+    ]

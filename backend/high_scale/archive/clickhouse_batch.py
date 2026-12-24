@@ -367,8 +367,10 @@ class BaseClickHouseBatchAdapter:
         batch: HighScaleBatch,
         batch_uuid: str,
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
+        secondary_tables: Sequence[str] = (),
     ) -> InsertReceipt:
         existing = self._existing_publication(batch, batch_uuid)
+        last_publication_at: float | None = None
         if existing is not None:
             self._validate_publication(existing, batch)
             if existing["publication_state"] == "visible":
@@ -405,6 +407,18 @@ class BaseClickHouseBatchAdapter:
                         visible_rows=existing_rows,
                         ttl_expired_rows=ttl_expired,
                     )
+                    if secondary_tables:
+                        version, last_publication_at = self._sync_secondary_tables(
+                            table=table,
+                            secondary_tables=secondary_tables,
+                            columns=columns,
+                            mapped_rows=_ensure_mapped(),
+                            batch=batch,
+                            batch_uuid=batch_uuid,
+                            existing=existing,
+                            version=version,
+                            last_publication_at=last_publication_at,
+                        )
                     self._run_before_visible(batch, table, batch_uuid)
                     self._insert_publication(
                         batch, batch_uuid, version=version + 1, state="visible", visible_rows=existing_rows
@@ -427,7 +441,7 @@ class BaseClickHouseBatchAdapter:
                     insert_rb = getattr(self._client, "insert_rowbinary", None)
                     chunks_iter: Any = itertools.batched(batch.rows, chunk_size) if batch.rows else ((),)
                     for row_chunk in chunks_iter:
-                        if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                        if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
                             version += 1
                             last_publication_at = _monotonic()
                             self._insert_publication(
@@ -471,7 +485,7 @@ class BaseClickHouseBatchAdapter:
                     for chunk in itertools.batched(all_mapped, chunk_size) if all_mapped else ((),):
                         # Readers' fence relies on: while a batch's fact rows are inserted, its newest publication
                         # row is non-visible and at most PUBLICATION_HEARTBEAT_S old (plus one chunk insert).
-                        if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                        if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
                             version += 1
                             last_publication_at = _monotonic()
                             self._insert_publication(
@@ -507,6 +521,18 @@ class BaseClickHouseBatchAdapter:
                     visible_rows=existing_rows,
                     ttl_expired_rows=ttl_expired,
                 )
+                if secondary_tables:
+                    version, last_publication_at = self._sync_secondary_tables(
+                        table=table,
+                        secondary_tables=secondary_tables,
+                        columns=columns,
+                        mapped_rows=_ensure_mapped(),
+                        batch=batch,
+                        batch_uuid=batch_uuid,
+                        existing=existing,
+                        version=version,
+                        last_publication_at=last_publication_at,
+                    )
                 self._run_before_visible(batch, table, batch_uuid)
                 self._insert_publication(
                     batch, batch_uuid, version=version + 1, state="visible", visible_rows=existing_rows
@@ -515,9 +541,99 @@ class BaseClickHouseBatchAdapter:
             self._client.delete_batch_rows(table, batch_uuid)
             raise PartialInsert(existing_rows)
 
+        if secondary_tables:
+            version, last_publication_at = self._sync_secondary_tables(
+                table=table,
+                secondary_tables=secondary_tables,
+                columns=columns,
+                mapped_rows=_ensure_mapped(),
+                batch=batch,
+                batch_uuid=batch_uuid,
+                existing=existing,
+                version=version,
+                last_publication_at=last_publication_at,
+            )
         self._run_before_visible(batch, table, batch_uuid)
         self._insert_publication(batch, batch_uuid, version=version + 1, state="visible", visible_rows=expected)
         return InsertReceipt(batch.batch_id, expected, batch.digest)
+
+    def _accept_secondary_ttl_eviction(
+        self,
+        sec_table: str,
+        columns: Sequence[str],
+        mapped_rows: Sequence[tuple[Any, ...]],
+        batch: HighScaleBatch,
+        sec_existing: int,
+    ) -> bool:
+        expected = len(batch.rows)
+        expired_candidates = _count_ttl_expired_rows(sec_table, columns, mapped_rows)
+        if expired_candidates > 0 and (expected - expired_candidates) <= sec_existing < expected:
+            logger.warning(
+                "clickhouse.ttl_evicted_rows",
+                table=sec_table,
+                batch_id=batch.batch_id,
+                expected_rows=expected,
+                visible_rows=sec_existing,
+                ttl_expired_rows=expected - sec_existing,
+            )
+            return True
+        return False
+
+    def _sync_secondary_tables(
+        self,
+        *,
+        table: str,
+        secondary_tables: Sequence[str],
+        columns: list[str],
+        mapped_rows: Sequence[tuple[Any, ...]],
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        existing: dict[str, Any] | None,
+        version: int,
+        last_publication_at: float | None,
+    ) -> tuple[int, float | None]:
+        expected = len(batch.rows)
+        chunk_size = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
+        for sec_table in secondary_tables:
+            sec_existing = (
+                0
+                if existing is None
+                else self._count_rows(sec_table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+            )
+            if sec_existing == expected:
+                continue
+            if sec_existing != 0:
+                if self._accept_secondary_ttl_eviction(sec_table, columns, mapped_rows, batch, sec_existing):
+                    continue
+                self._client.delete_batch_rows(table, batch_uuid)
+                raise PartialInsert(sec_existing)
+            if last_publication_at is None:
+                version += 1
+                last_publication_at = _monotonic()
+                self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
+            inserted_any = False
+            try:
+                for chunk in itertools.batched(mapped_rows, chunk_size) if mapped_rows else ((),):
+                    if _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                        version += 1
+                        last_publication_at = _monotonic()
+                        self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
+                    self._client.insert_rows(sec_table, columns, list(chunk))
+                    inserted_any = True
+            except Exception:
+                if inserted_any:
+                    try:
+                        self._client.delete_batch_rows(table, batch_uuid)
+                    except Exception:
+                        logger.debug("cleanup after secondary chunked insert failure failed", exc_info=True)
+                raise
+            sec_existing = self._count_rows(sec_table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+            if sec_existing != expected and not self._accept_secondary_ttl_eviction(
+                sec_table, columns, mapped_rows, batch, sec_existing
+            ):
+                self._client.delete_batch_rows(table, batch_uuid)
+                raise PartialInsert(sec_existing)
+        return version, last_publication_at
 
     def _run_before_visible(self, batch: HighScaleBatch, table: str, batch_uuid: str) -> None:
         if batch.before_visible is None:

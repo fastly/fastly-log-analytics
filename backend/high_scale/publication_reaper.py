@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from backend.core.clickhouse.constants import REQUEST_AGGREGATES_V2_TABLE, agg_v2_dual_write_enabled
 from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
 
@@ -137,48 +138,66 @@ def clickhouse_visible_receipts(client: Any) -> VisibleReceipts:
     return visible
 
 
+def _publication_tables_for_domain(domain: str) -> tuple[str, ...]:
+    table = _PUBLICATION_CLICKHOUSE_TABLES.get(domain)
+    if table is None:
+        return ()
+    if domain == "request_aggregate" and agg_v2_dual_write_enabled():
+        return (table, REQUEST_AGGREGATES_V2_TABLE)
+    return (table,)
+
+
 def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
-    """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table; fail closed otherwise."""
+    """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
 
     def has_no_rows(service_id: str, domain: str, batch_uuid: str) -> bool:
-        table = _PUBLICATION_CLICKHOUSE_TABLES.get(domain)
-        if table is None:
+        tables = _publication_tables_for_domain(domain)
+        if not tables:
             return False
         uid = str(uuid.UUID(batch_uuid))
-        rows = client.execute(
-            f"SELECT count() AS row_count FROM `{table}` "
-            "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
-            {"service_id": service_id, "batch_id": uid},
-        )
-        if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
-            return False
-        return int(rows[0]["row_count"]) == 0
+        for table in tables:
+            rows = client.execute(
+                f"SELECT count() AS row_count FROM `{table}` "
+                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+                {"service_id": service_id, "batch_id": uid},
+            )
+            if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
+                return False
+            if int(rows[0]["row_count"]) != 0:
+                return False
+        return True
 
     def batches_with_no_rows(service_id: str, batches_by_domain: Mapping[str, AbstractSet[str]]) -> frozenset[str]:
         empty_uuids: set[str] = set()
         for domain, raw_uuids in batches_by_domain.items():
-            table = _PUBLICATION_CLICKHOUSE_TABLES.get(domain)
-            if table is None or not raw_uuids:
+            tables = _publication_tables_for_domain(domain)
+            if not tables or not raw_uuids:
                 continue
             ordered = [str(uuid.UUID(u)) for u in sorted(raw_uuids)]
             for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
-                chunk = ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
-                literals = ",".join(f"'{bid}'" for bid in chunk)
-                rows = client.execute(
-                    f"SELECT DISTINCT toString(batch_id) AS batch_id FROM `{table}` "
-                    f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
-                    {"service_id": service_id},
-                )
-                if not isinstance(rows, list) or not all(
-                    isinstance(r, dict) and isinstance(r.get("batch_id"), str) for r in rows
-                ):
-                    logger.warning(
-                        "high-scale publication reaper batch zero-row check returned invalid rows",
-                        extra={"service_id": service_id, "domain": domain, "table": table},
+                remaining = set(ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE])
+                chunk_ok = True
+                for table in tables:
+                    if not remaining:
+                        break
+                    literals = ",".join(f"'{bid}'" for bid in sorted(remaining))
+                    rows = client.execute(
+                        f"SELECT DISTINCT toString(batch_id) AS batch_id FROM `{table}` "
+                        f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
+                        {"service_id": service_id},
                     )
-                    continue
-                present = {str(r["batch_id"]) for r in rows}
-                empty_uuids.update(uid for uid in chunk if uid not in present)
+                    if not isinstance(rows, list) or not all(
+                        isinstance(r, dict) and isinstance(r.get("batch_id"), str) for r in rows
+                    ):
+                        logger.warning(
+                            "high-scale publication reaper batch zero-row check returned invalid rows",
+                            extra={"service_id": service_id, "domain": domain, "table": table},
+                        )
+                        chunk_ok = False
+                        break
+                    remaining.difference_update(str(r["batch_id"]) for r in rows)
+                if chunk_ok:
+                    empty_uuids.update(remaining)
         return frozenset(empty_uuids)
 
     has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
