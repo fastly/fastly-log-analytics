@@ -85,7 +85,7 @@ const STORAGE_INVENTORY_COLUMNS = [
   "expected_bytes",
 ] as const;
 
-const FOS_USAGE_COLUMNS = [
+export const FOS_USAGE_COLUMNS = [
   "timestamp",
   "event_id",
   "op",

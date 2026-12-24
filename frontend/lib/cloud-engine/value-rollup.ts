@@ -850,6 +850,7 @@ export async function valueFromRollup(
     const reqSections = (body.sections ?? []) as (keyof ValueSummary)[];
     const wantCache = reqSections.includes("overview") || reqSections.includes("caching");
     const wantShield = reqSections.includes("caching");
+    const wantNet = reqSections.includes("network");
     const result = await queryRollup(source, {
       fromMs,
       toMs,
@@ -860,8 +861,12 @@ export async function valueFromRollup(
           const found = rollupGroup(part, "filtered_rollups", filter.field)?.get(filter.value);
           if (found && !cacheOutcomesKnown(found)) return false;
         }
-        if ((!part.loaded || part.loaded.has("filtered_value")) && (wantCache || wantShield)) {
-          const metrics = [...(wantCache ? ["cache"] : []), ...(wantShield ? ["shield"] : [])];
+        if ((!part.loaded || part.loaded.has("filtered_value")) && (wantCache || wantShield || wantNet)) {
+          const metrics = [
+            ...(wantCache ? ["cache"] : []),
+            ...(wantShield ? ["shield"] : []),
+            ...(wantNet ? ["proto", "tls", "is_ipv6"] : []),
+          ];
           for (const metric of metrics) {
             const rows = filteredValueRows(part, filter, metric);
             if (part.present?.has(`filtered_value/${filter.field}:${metric}`) && !rows && !part.truncated.has(`filtered_value/${filter.field}:${metric}`)) {
@@ -871,7 +876,7 @@ export async function valueFromRollup(
         }
         return true;
       },
-      acceptPartId: `val-filt-v3:${filter.field}=${filter.value}:${wantCache ? "c" : ""}${wantShield ? "s" : ""}`,
+      acceptPartId: `val-filt-v3:${filter.field}=${filter.value}:${wantCache ? "c" : ""}${wantShield ? "s" : ""}${wantNet ? "n" : ""}`,
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     });
     return result ? filteredValueSummary(result, filter, body) : null;

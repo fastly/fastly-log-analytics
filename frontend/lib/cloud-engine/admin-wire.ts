@@ -7,7 +7,7 @@ import {
   assertOpsEpoch,
   currentOpsCacheEpoch,
 } from "./telemetry/sources";
-import { CRON_RUN_USAGE_COLUMNS, deriveFosUsageFromCronRuns, fetchUsageSettings, type CronRunRow, type FosUsageRow } from "./usage/summary";
+import { CRON_RUN_USAGE_COLUMNS, FOS_USAGE_COLUMNS, deriveFosUsageFromCronRuns, fetchUsageSettings, type CronRunRow, type FosUsageRow } from "./usage/summary";
 
 type Row = Record<string, unknown>;
 
@@ -473,7 +473,12 @@ async function usage(
     return Response.json({ detail: { error: "invalid_time_range" } }, { status: 422 });
   }
   const range = { from: start, to: end };
-  const fos = await queryOpsLogs("fos_usage", range, { signal: request.signal, rangeProject: false, sort: false });
+  const fos = await queryOpsLogs("fos_usage", range, {
+    signal: request.signal,
+    columns: FOS_USAGE_COLUMNS,
+    rangeProject: true,
+    sort: false,
+  });
   assertAdminWireEpoch(request, entryMetaEpoch, entryOpsEpoch);
   if (fos.liveTruncated) throw new Error("Cloud usage history is incomplete; choose a smaller range");
   let source = fos.rows as unknown as FosUsageRow[];

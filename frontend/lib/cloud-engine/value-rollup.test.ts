@@ -5,7 +5,7 @@ import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import {
   decodeRollup, deserializeDecodedRollup, markCacheClassified, mergeRollups, serializeDecodedRollup,
-  type RollupResult, type RollupValue,
+  type RollupResult, type RollupTelemetry, type RollupValue,
 } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { editSummaryRows } from "./dashboard/summary-layout-fixture";
@@ -844,6 +844,121 @@ describe("valueFromRollup", () => {
       await engine.reset();
     }
   });
+
+  it.each([
+    ["proto", "bad-json"],
+    ["tls", "bad-json"],
+    ["is_ipv6", "bad-json"],
+    ["proto", "bad-v2"],
+    ["tls", "bad-v2"],
+    ["is_ipv6", "bad-v2"],
+  ] as const)(
+    "rejects invalid filtered_value/%s (%s) via acceptPart when network is requested without colliding with overview-only cache",
+    async (badMetric, mode) => {
+      const startMs = Date.UTC(2027, 0, 16, 8, 0, 0);
+      const endMs = startMs + HOUR;
+      const dayMs = Date.UTC(2027, 0, 16, 0, 0, 0);
+      const rawSuffix = `${Math.floor(startMs / 1000)}-${Math.floor(endMs / 1000)}-fv-rej-${badMetric}-${mode}-n1`;
+      const rawKey = `processed/request/year=2027/month=01/day=16/hour=08/window=${rawSuffix}.parquet`;
+      const hourName = `hour_bundle=08-c1-n1-h${fnv1a64([`summary=${rawSuffix}.parquet`]).toString(16).padStart(16, "0")}.parquet`;
+      const sumKey = `processed/summary_bundle/request/year=2027/month=01/day=16/${hourName}`;
+      const start = new Date(startMs);
+      const day = new Date(dayMs);
+      const mkRow = (
+        bundle: string,
+        bucket: Date,
+        field: string,
+        value: string,
+        requests: number,
+        v2: number | null,
+        extra?: { bytes?: number; count?: number; esum?: number; ecnt?: number; truncated?: boolean },
+      ) => ({
+        bundle,
+        bucket,
+        field,
+        value,
+        requests: BigInt(requests),
+        v2: v2 === null ? null : BigInt(v2),
+        bytes: extra?.bytes === undefined ? null : BigInt(extra.bytes),
+        count: extra?.count === undefined ? null : BigInt(extra.count),
+        esum: extra?.esum ?? null,
+        ecnt: extra?.ecnt === undefined ? null : BigInt(extra.ecnt),
+        truncated: extra?.truncated ?? null,
+      });
+      const rows = [
+        mkRow("overview", start, "", "", 1, 1),
+        mkRow("dim_totals", start, "!sampling:unsampled_v2", "ins_source", 0, null, { truncated: false }),
+        mkRow("dim_totals", start, "status:cache", "filtered_value", 1, null, { truncated: false }),
+        mkRow("filtered_value", day, "status:cache", '["200","HIT"]', 1, 1, { bytes: 100, count: 1, esum: 1_000, ecnt: 1 }),
+        ...(["proto", "tls", "is_ipv6"] as const).flatMap((metric) => {
+          const dimVal = metric === "proto" ? "HTTP/2" : "true";
+          const field = `status:${metric}`;
+          const invalid = metric === badMetric;
+          return [
+            mkRow("dim_totals", start, field, "filtered_value", 1, null, { truncated: false }),
+            mkRow(
+              "filtered_value",
+              day,
+              field,
+              invalid && mode === "bad-json" ? "{bad-json" : `["200","${dimVal}"]`,
+              1,
+              invalid && mode === "bad-v2" ? 0 : 1,
+            ),
+          ];
+        }),
+      ];
+      const sumBytes = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+          { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+          { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+          { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+          { name: "requests", type: "INT64", data: rows.map((r) => r.requests) },
+          { name: "hit_requests", type: "INT64", data: rows.map(() => null) },
+          { name: "miss_requests", type: "INT64", data: rows.map(() => null) },
+          { name: "pass_requests", type: "INT64", data: rows.map(() => null) },
+          { name: "error_requests", type: "INT64", data: rows.map(() => null) },
+          { name: "cache_state_v2_requests", type: "INT64", data: rows.map((r) => r.v2) },
+          { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => r.bytes) },
+          { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+          { name: "elapsed_sum", type: "DOUBLE", data: rows.map((r) => r.esum) },
+          { name: "elapsed_count", type: "INT64", data: rows.map((r) => r.ecnt) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        ],
+      });
+      const rawFile = manifestEntry(rawKey, start.toISOString(), new Date(endMs).toISOString(), 1);
+      const sumFile = {
+        ...manifestEntry(sumKey, start.toISOString(), new Date(endMs).toISOString(), 1),
+        size: sumBytes.byteLength,
+        etag: `"fv-rej-${badMetric}-${mode}"`,
+        kind: "hour" as const,
+      };
+      const telemetry: RollupTelemetry[] = [];
+      const src = Object.assign(
+        fixtureSource([fixturePage([rawFile])], { [sumKey]: sumBytes }, { json: [], files: [] }, [fixturePage([sumFile])]),
+        { onRollupTelemetry: (t: RollupTelemetry) => telemetry.push(t) },
+      );
+      const base = {
+        start_time: start.toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        filters: { status: { mode: "include" as const, values: ["200"] } },
+        chart_interval: "1 day",
+      };
+
+      const ov = await valueFromRollup("/api/value/summary", { ...base, sections: ["overview"] }, src);
+      expect(ov?.overview?.total_requests).toBe(1);
+      expect(telemetry[0]).toMatchObject({ rejectedCount: 0, replanCount: 0 });
+
+      const ovNet = await valueFromRollup("/api/value/summary", { ...base, sections: ["overview", "network"] }, src);
+      expect(ovNet).toBeNull();
+      expect(telemetry[1]).toMatchObject({ rejectedCount: 1, replanCount: 1 });
+
+      const net = await valueFromRollup("/api/value/summary", { ...base, sections: ["network"] }, src);
+      expect(net).toBeNull();
+      expect(telemetry[2]).toMatchObject({ rejectedCount: 1, replanCount: 1 });
+    },
+  );
 
   it("reads overview.threats_blocked and UA bots from rollups when waf/ua are logged, leaving active waf security to raw scan", async () => {
     const net = FIXTURES.network;
