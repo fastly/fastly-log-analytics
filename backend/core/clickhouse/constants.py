@@ -102,6 +102,20 @@ def performance_dimensions_read_table() -> str:
     return PERFORMANCE_DIMENSIONS_V2_TABLE if perf_dims_v2_read_enabled() else PERFORMANCE_DIMENSIONS_TABLE
 
 
+ASSETS_DIMS_TABLE = "assets_minute_dims"
+ASSETS_HOTSPOTS_TABLE = "assets_minute_hotspots"
+
+
+def assets_rollup_write_enabled() -> bool:
+    """True when request projection writes publish ``assets_minute_dims`` and ``assets_minute_hotspots``."""
+    return _env_flag_enabled("HIGH_SCALE_ASSETS_ROLLUP_WRITE")
+
+
+def assets_rollup_read_enabled() -> bool:
+    """True when unfiltered ``assets_aggregates`` reads may serve from assets minute rollups."""
+    return _env_flag_enabled("HIGH_SCALE_ASSETS_ROLLUP_READ")
+
+
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
     {
         "high_scale_batch_publications",
@@ -126,6 +140,8 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "performance_minute_dimensions_v2",
         "performance_minute_summary",
         "performance_scatter_samples",
+        "assets_minute_dims",
+        "assets_minute_hotspots",
         "security_minute_dimensions",
         "network_minute_dimensions",
         "slo_burn_5m",
@@ -255,6 +271,18 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "origin_ms",
         "edge_ms",
         "cache",
+        "asset_type",
+        "cache_status",
+        "content_encoding_norm",
+        "is_compressed",
+        "is_compressible",
+        "bytes",
+        "missing_ttl",
+        "missing_encoding",
+        "kind",
+        "status",
+        "ttl_sum",
+        "ttl_count",
         "semantic_version",
         "source_digest",
         "source_rows",

@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -18,11 +18,15 @@ if TYPE_CHECKING:
 from backend.core.cache_state import _CH_WHITESPACE, _SUFFIX_RUN, _base_regex, ch_outcome_in
 from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse.constants import (
+    ASSETS_DIMS_TABLE,
+    ASSETS_HOTSPOTS_TABLE,
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     REQUEST_AGGREGATES_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
+    assets_rollup_read_enabled,
     perf_dims_v2_dual_write_enabled,
+    request_aggregates_read_table,
 )
 from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (  # noqa: F401
@@ -661,6 +665,36 @@ _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
         "performance_scatter_samples",
         ("sample_key", "origin_ms", "edge_ms", "cache", "semantic_version"),
     ),
+    "assets_dims": (
+        ASSETS_DIMS_TABLE,
+        (
+            "asset_type",
+            "cache_status",
+            "content_encoding_norm",
+            "is_compressed",
+            "is_compressible",
+            "requests",
+            "bytes",
+            "missing_ttl",
+            "missing_encoding",
+            "capture_v1",
+            "semantic_version",
+        ),
+    ),
+    "assets_hotspots": (
+        ASSETS_HOTSPOTS_TABLE,
+        (
+            "kind",
+            "url",
+            "status",
+            "asset_type",
+            "requests",
+            "bytes",
+            "ttl_sum",
+            "ttl_count",
+            "semantic_version",
+        ),
+    ),
     "security_dimensions": (
         "security_minute_dimensions",
         (
@@ -733,7 +767,9 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 else {"latency_min_us": None, "latency_max_us": None, "semantic_version": 1}
                 if batch.domain == "performance_dimensions"
                 else {"capture_v1": 0, "semantic_version": 1}
-                if batch.domain in ("origin_summary", "origin_dimensions")
+                if batch.domain in ("origin_summary", "origin_dimensions", "assets_dims")
+                else {"semantic_version": 1}
+                if batch.domain == "assets_hotspots"
                 else {}
             )
             mapped_rows = [
@@ -872,6 +908,257 @@ def _with_assets_settings(service_id: str, payload: Mapping[str, Any]) -> dict[s
     return out
 
 
+ASSETS_ROLLUP_SEMANTIC_VERSION = 1
+_ASSET_TYPE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Images", ("png", "jpg", "jpeg", "gif", "svg", "webp", "ico")),
+    (
+        "Documents",
+        ("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "zip", "tar", "gz", "tgz", "rar", "7z"),
+    ),
+    ("JavaScript/CSS", ("js", "mjs", "css")),
+    ("Fonts", ("woff", "woff2", "ttf", "otf", "eot")),
+    ("Video", ("m3u8", "ts", "mp4", "m4s", "webm")),
+)
+_ASSET_TYPE_BY_EXT: dict[str, str] = {ext: asset_type for asset_type, exts in _ASSET_TYPE_GROUPS for ext in exts}
+_COMPRESSED_ENCODINGS: frozenset[str] = frozenset({"gzip", "br", "deflate", "zstd"})
+_COMPRESSIBLE_EXT_SET: frozenset[str] = frozenset({"js", "mjs", "css", "svg", "html", "json"})
+
+
+def _assets_edge_split(start_dt: datetime, end_dt: datetime) -> tuple[datetime, datetime, dict[str, datetime]] | None:
+    edge_params: dict[str, datetime] = {}
+    if start_dt.second or start_dt.microsecond:
+        edge_params["edge_start"] = start_dt
+        full_start = start_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    else:
+        full_start = start_dt
+    if end_dt.second or end_dt.microsecond:
+        edge_params["edge_end"] = end_dt
+        full_end = end_dt.replace(second=0, microsecond=0)
+    else:
+        full_end = end_dt
+    if full_start >= full_end:
+        return None
+    return full_start, full_end, edge_params
+
+
+def _assets_rollup_rows(
+    service: HighScaleService, start_dt: datetime, end_dt: datetime
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    split = _assets_edge_split(start_dt, end_dt)
+    if split is None:
+        return None
+    full_start, full_end, edge_params = split
+    dims_where = (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('assets_dims')} "
+        "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
+    )
+    hs_where = (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('assets_hotspots')} "
+        "AND kind IN ('large', 'low_ttl') "
+        "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
+    )
+    agg_table = request_aggregates_read_table()
+    agg_where = (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
+        "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
+    )
+    params: dict[str, Any] = {
+        "service_id": service.service_id,
+        "full_start": full_start,
+        "full_end": full_end,
+        "sem_ver": ASSETS_ROLLUP_SEMANTIC_VERSION,
+        **edge_params,
+    }
+    cov_sql = f"""
+        /* assets:rollup_coverage */
+        SELECT
+            (SELECT count() FROM {ASSETS_DIMS_TABLE} WHERE {dims_where}) AS dim_rows,
+            (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_DIMS_TABLE} WHERE {dims_where}) AS dim_legacy,
+            (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}) AS hs_legacy,
+            (SELECT count() FROM (
+                SELECT batch_id FROM high_scale_batch_publications
+                WHERE service_id={{service_id:String}} AND domain='assets_hotspots'
+                  AND updated_at >= now() - INTERVAL 300 SECOND
+                GROUP BY generation, batch_id
+                HAVING argMax(publication_state, manifest_version) != 'visible'
+            )) AS pending_hotspots,
+            (SELECT count() FROM (
+                SELECT bucket_start FROM {agg_table}
+                WHERE {agg_where} AND dimension = 'status'
+                GROUP BY bucket_start
+                HAVING bucket_start NOT IN (
+                    SELECT bucket_start FROM {ASSETS_DIMS_TABLE}
+                    WHERE {dims_where}
+                    GROUP BY bucket_start
+                )
+            )) AS uncovered_minutes
+    """
+    cov_rows = service.client.execute(cov_sql, params)
+    if not cov_rows:
+        return None
+    cov = cov_rows[0]
+    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy", "pending_hotspots", "uncovered_minutes")):
+        return None
+    if int(cov.get("dim_rows") or 0) == 0:
+        return None if edge_params else ([], [])
+
+    union_legs = [
+        (
+            "SELECT 'dim' AS kind, toString(asset_type) AS out_asset_type, toString(cache_status) AS cache_status, "
+            "toString(content_encoding_norm) AS content_encoding_norm, is_compressed, is_compressible, "
+            "missing_ttl, missing_encoding, requests, bytes, '' AS url, toInt32(0) AS status, "
+            "toFloat64(0) AS ttl_sum, toUInt64(0) AS ttl_count "
+            f"FROM {ASSETS_DIMS_TABLE} WHERE {dims_where}"
+        ),
+        (
+            "SELECT toString(kind) AS kind, toString(asset_type) AS out_asset_type, '' AS cache_status, "
+            "'' AS content_encoding_norm, toUInt8(0) AS is_compressed, toUInt8(0) AS is_compressible, "
+            "toUInt64(0) AS missing_ttl, toUInt64(0) AS missing_encoding, requests, bytes, "
+            "url, status, ttl_sum, ttl_count "
+            f"FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}"
+        ),
+    ]
+    if edge_params:
+        edge_preds: list[str] = []
+        if "edge_start" in edge_params:
+            edge_preds.append(
+                "(event_timestamp >= {edge_start:DateTime64(3)} AND event_timestamp < {full_start:DateTime64(3)})"
+            )
+        if "edge_end" in edge_params:
+            edge_preds.append(
+                "(event_timestamp >= {full_end:DateTime64(3)} AND event_timestamp < {edge_end:DateTime64(3)})"
+            )
+        edge_time_sql = edge_preds[0] if len(edge_preds) == 1 else f"({' OR '.join(edge_preds)})"
+        edge_from = _assets_from_clause(
+            [*visible_fact_clauses("request"), edge_time_sql, "url != ''"],
+            [],
+            [],
+            is_real_ch=True,
+        )
+        union_legs.append(
+            f"""SELECT
+                multiIf(
+                    grouping(_large_url) = 0, 'large',
+                    grouping(_ttl_url) = 0, 'low_ttl',
+                    'dim'
+                ) AS kind,
+                multiIf(
+                    grouping(_large_url) = 0, any(asset_type),
+                    grouping(_ttl_url) = 0, _ttl_asset_type,
+                    asset_type
+                ) AS out_asset_type,
+                if(grouping(_large_url) = 0 OR grouping(_ttl_url) = 0, '', _raw_cache) AS cache_status,
+                if(grouping(_large_url) = 0 OR grouping(_ttl_url) = 0, '', _raw_enc_norm) AS content_encoding_norm,
+                toUInt8(if(grouping(_large_url) = 0 OR grouping(_ttl_url) = 0, 0, _raw_is_compressed)) AS is_compressed,
+                toUInt8(if(grouping(_large_url) = 0 OR grouping(_ttl_url) = 0, 0, _raw_is_compressible)) AS is_compressible,
+                toUInt64(if(grouping(_large_url) = 0 OR grouping(_ttl_url) = 0, 0, sum(_missing_ttl))) AS missing_ttl,
+                toUInt64(if(grouping(_large_url) = 0 OR grouping(_ttl_url) = 0, 0, sum(_missing_encoding))) AS missing_encoding,
+                toUInt64(count()) AS requests,
+                toUInt64(if(grouping(_ttl_url) = 0, 0, sum(_resp_bytes))) AS bytes,
+                multiIf(
+                    grouping(_large_url) = 0, _large_url,
+                    grouping(_ttl_url) = 0, _ttl_url,
+                    ''
+                ) AS url,
+                toInt32(if(grouping(_large_url) = 0, _large_status, toInt32(0))) AS status,
+                toFloat64(if(grouping(_ttl_url) = 0, sumIf(ifNull(_ttl_val, 0.0), isNotNull(_ttl_val)), 0.0)) AS ttl_sum,
+                toUInt64(if(grouping(_ttl_url) = 0, countIf(isNotNull(_ttl_val)), 0)) AS ttl_count
+            FROM (
+                {_EXT_WITH_CTE},
+                custom_fields['resp_header_content_encoding'] AS _enc_raw,
+                lower(_enc_raw) AS _enc_lower,
+                toUInt8(if(_enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0)) AS _is_compressed,
+                toUInt8(if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0)) AS _is_compressible,
+                toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS _status_code,
+                (_is_compressible = 1 AND _is_compressed = 0 AND _status_code NOT IN (304, 204)) AS _is_large,
+                ({_asset_miss_sql("_asset_cache")} AND asset_type != 'API/Dynamic') AS _is_low_ttl
+                SELECT
+                    url,
+                    asset_type,
+                    _asset_cache AS _raw_cache,
+                    multiIf(
+                        position(_enc_lower, 'br') > 0, 'br',
+                        position(_enc_lower, 'gzip') > 0, 'gzip',
+                        position(_enc_lower, 'zstd') > 0, 'zstd',
+                        _enc_raw != '', _enc_raw,
+                        'uncompressed'
+                    ) AS _raw_enc_norm,
+                    _is_compressed AS _raw_is_compressed,
+                    _is_compressible AS _raw_is_compressible,
+                    toUInt64(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
+                    toUInt64(custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
+                    toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), toInt64(0))) AS _resp_bytes,
+                    if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
+                    if(_is_large, url, '') AS _large_url,
+                    toInt32(if(_is_large, _status_code, 0)) AS _large_status,
+                    if(_is_low_ttl, url, '') AS _ttl_url,
+                    if(_is_low_ttl, asset_type, '') AS _ttl_asset_type
+                {edge_from}
+            )
+            GROUP BY GROUPING SETS (
+                (asset_type, _raw_cache, _raw_enc_norm, _raw_is_compressed, _raw_is_compressible),
+                (_large_url, _large_status),
+                (_ttl_url, _ttl_asset_type)
+            )
+            HAVING (grouping(_large_url) = 1 AND grouping(_ttl_url) = 1)
+                OR (grouping(_large_url) = 0 AND _large_url != '')
+                OR (grouping(_ttl_url) = 0 AND _ttl_url != '')"""
+        )
+
+    union_sql = " UNION ALL ".join(union_legs)
+    combined_sql = f"""
+        /* assets:rollup_combined */
+        SELECT kind, out_asset_type AS asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
+               toInt64(out_missing_ttl) AS missing_ttl, toInt64(out_missing_encoding) AS missing_encoding,
+               toInt64(out_requests) AS requests, toInt64(out_bytes) AS bytes, url, metric_float,
+               toInt64(out_bytes) AS total_bytes, status
+        FROM (
+            SELECT kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
+                   out_missing_ttl, out_missing_encoding, out_requests, out_bytes, url, metric_float, status,
+                   row_number() OVER (
+                       PARTITION BY kind
+                       ORDER BY multiIf(
+                           kind = 'large', out_bytes,
+                           kind = 'low_ttl', out_requests,
+                           toUInt64(0)
+                       ) DESC, url ASC
+                   ) AS rn
+            FROM (
+                SELECT
+                    kind,
+                    out_asset_type,
+                    cache_status,
+                    content_encoding_norm,
+                    is_compressed,
+                    is_compressible,
+                    sum(missing_ttl) AS out_missing_ttl,
+                    sum(missing_encoding) AS out_missing_encoding,
+                    sum(requests) AS out_requests,
+                    sum(bytes) AS out_bytes,
+                    url,
+                    multiIf(
+                        kind = 'large', toFloat64(sum(bytes)) / nullIf(toFloat64(sum(requests)), 0.0),
+                        kind = 'low_ttl', sum(ttl_sum) / nullIf(toFloat64(sum(ttl_count)), 0.0),
+                        toFloat64(0)
+                    ) AS metric_float,
+                    status
+                FROM ({union_sql})
+                GROUP BY kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible, url, status
+            )
+            WHERE (kind = 'dim')
+               OR (kind = 'large' AND url != '' AND metric_float >= 10240)
+               OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
+        )
+        WHERE kind = 'dim' OR rn <= 20
+        ORDER BY kind ASC, rn ASC
+    """
+    rows = service.client.execute(combined_sql, params)
+    return (
+        [d for d in rows if d.get("kind") == "dim"],
+        [d for d in rows if d.get("kind") in ("large", "low_ttl")],
+    )
+
+
 def assets_aggregates(
     service: HighScaleService, req: AssetsRequest, start_time: str | None, end_time: str | None
 ) -> AssetsAggregatesResponse:
@@ -879,6 +1166,7 @@ def assets_aggregates(
     from backend.high_scale._common import normalize_cache_bound
 
     is_real_ch = is_real_clickhouse_client(service.client)
+    use_rollup_flag = assets_rollup_read_enabled()
     cache_key = service_digest_key(
         service.service_id,
         {
@@ -886,6 +1174,7 @@ def assets_aggregates(
             "s": normalize_cache_bound(start_dt) if is_real_ch else start_dt.isoformat(),
             "e": normalize_cache_bound(end_dt) if is_real_ch else end_dt.isoformat(),
             "f": serialize_filters_for_key(req.filters),
+            "t": ASSETS_DIMS_TABLE if use_rollup_flag else "request_facts",
         },
     )
     cached = _memo.get_with_telemetry(cache_key)
@@ -896,181 +1185,191 @@ def assets_aggregates(
         if (cached_inner := _memo.get_with_telemetry(cache_key)) is not None:
             return cached_inner
         filter_clauses, filter_params = request_filter_clauses(req.filters, service_id=service.service_id)
-        base_clauses = [
-            *visible_fact_clauses("request"),
-            "event_timestamp >= {start_time:DateTime64(3)}",
-            "event_timestamp < {end_time:DateTime64(3)}",
-        ]
-        params: dict[str, Any] = {
-            "service_id": service.service_id,
-            "start_time": start_dt,
-            "end_time": end_dt,
-            **filter_params,
-        }
-        dims_from = _assets_from_clause([*base_clauses, "url != ''"], filter_clauses, [], is_real_ch=is_real_ch)
-        if is_real_ch:
-            # Single-pass GROUPING SETS keeps url and _cf_* columns on one scan across dims and both hotspots.
-            combined_sql = f"""
-                /* assets:combined */
-                SELECT kind, out_asset_type AS asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
-                       missing_ttl, missing_encoding, requests, bytes, url, metric_float, bytes AS total_bytes, status
-                FROM (
-                    SELECT kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
-                           missing_ttl, missing_encoding, requests, bytes, url, metric_float, status,
-                           row_number() OVER (
-                               PARTITION BY kind
-                               ORDER BY multiIf(
-                                   kind = 'large', bytes,
-                                   kind = 'low_ttl', requests,
-                                   toInt64(0)
-                               ) DESC, url ASC
-                           ) AS rn
-                    FROM (
-                        SELECT
-                            multiIf(
-                                grouping(_large_url) = 0, 'large',
-                                grouping(_ttl_url) = 0, 'low_ttl',
-                                'dim'
-                            ) AS kind,
-                            multiIf(
-                                grouping(_large_url) = 0, any(asset_type),
-                                grouping(_ttl_url) = 0, _ttl_asset_type,
-                                asset_type
-                            ) AS out_asset_type,
-                            _asset_cache AS cache_status,
-                            content_encoding_norm,
-                            is_compressed,
-                            is_compressible,
-                            sum(_missing_ttl) AS missing_ttl,
-                            sum(_missing_encoding) AS missing_encoding,
-                            toInt64(count()) AS requests,
-                            toInt64(sum(_resp_bytes)) AS bytes,
-                            multiIf(
-                                grouping(_large_url) = 0, _large_url,
-                                grouping(_ttl_url) = 0, _ttl_url,
-                                ''
-                            ) AS url,
-                            multiIf(
-                                grouping(_large_url) = 0, toFloat64(sum(_resp_bytes)) / nullIf(toFloat64(count()), 0.0),
-                                grouping(_ttl_url) = 0, avg(_ttl_val),
-                                toFloat64(0)
-                            ) AS metric_float,
-                            toInt32(if(grouping(_large_url) = 0, _large_status, toInt32(0))) AS status
-                        FROM (
-                            {_EXT_WITH_CTE},
-                            custom_fields['resp_header_content_encoding'] AS _enc_raw,
-                            lower(_enc_raw) AS _enc_lower,
-                            if(_enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS _is_compressed,
-                            if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS _is_compressible,
-                            toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS _status_code,
-                            (_is_compressible = 1 AND _is_compressed = 0 AND _status_code NOT IN (304, 204)) AS _is_large,
-                            ({_asset_miss_sql("_asset_cache")} AND asset_type != 'API/Dynamic') AS _is_low_ttl
-                            SELECT
-                                url,
-                                asset_type,
-                                _asset_cache,
-                                multiIf(
-                                    position(_enc_lower, 'br') > 0, 'br',
-                                    position(_enc_lower, 'gzip') > 0, 'gzip',
-                                    position(_enc_lower, 'zstd') > 0, 'zstd',
-                                    _enc_raw != '', _enc_raw,
-                                    'uncompressed'
-                                ) AS content_encoding_norm,
-                                _is_compressed AS is_compressed,
-                                _is_compressible AS is_compressible,
-                                (bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
-                                (custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
-                                toInt64OrZero(custom_fields['resp_bytes']) AS _resp_bytes,
-                                if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
-                                if(_is_large, url, '') AS _large_url,
-                                toInt32(if(_is_large, _status_code, 0)) AS _large_status,
-                                if(_is_low_ttl, url, '') AS _ttl_url,
-                                if(_is_low_ttl, asset_type, '') AS _ttl_asset_type
-                            {dims_from}
-                        )
-                        GROUP BY GROUPING SETS (
-                            (asset_type, _asset_cache, content_encoding_norm, is_compressed, is_compressible),
-                            (_large_url, _large_status),
-                            (_ttl_url, _ttl_asset_type)
-                        )
-                    )
-                    WHERE (kind = 'dim')
-                       OR (kind = 'large' AND url != '' AND metric_float >= 10240)
-                       OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
-                )
-                WHERE kind = 'dim' OR rn <= 20
-                ORDER BY kind ASC, rn ASC
-            """
-            combined_rows = service.client.execute(combined_sql, params)
-            dim_dicts = [d for d in combined_rows if d.get("kind") == "dim"]
-            hotspot_dicts = [d for d in combined_rows if d.get("kind") in ("large", "low_ttl")]
+        rollup_result = (
+            _assets_rollup_rows(service, start_dt, end_dt)
+            if use_rollup_flag and is_real_ch and not filter_clauses
+            else None
+        )
+        if rollup_result is not None:
+            dim_dicts, hotspot_dicts = rollup_result
         else:
-            # Both extension allowlists exclude empty URLs. Read URLs only after filtering candidate rows.
-            large_from = _assets_from_clause(
-                [
-                    *base_clauses,
-                    "lower(custom_fields['resp_header_content_encoding']) NOT IN ('gzip', 'br', 'deflate', 'zstd')",
-                    "if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) NOT IN (304, 204)",
-                ],
-                filter_clauses,
-                [f"_asset_ext IN {_COMPRESSIBLE_EXTS}"],
-                is_real_ch=is_real_ch,
-            )
-            low_ttl_from = _assets_from_clause(
-                [*base_clauses, ch_outcome_in("_asset_cache", "miss")],
-                filter_clauses,
-                [
-                    f"_asset_ext IN {_STATIC_ASSET_EXTS}",
-                    "asset_type != 'API/Dynamic'",
-                ],
-                is_real_ch=is_real_ch,
-            )
-            dims_sql = f"""
-                /* assets:summary_dims */
-                {_EXT_WITH_CTE}
-                SELECT asset_type,
-                       _asset_cache AS cache_status,
-                       CASE WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%br%' THEN 'br'
-                            WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%gzip%' THEN 'gzip'
-                            WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%zstd%' THEN 'zstd'
-                            WHEN custom_fields['resp_header_content_encoding'] != '' THEN custom_fields['resp_header_content_encoding']
-                            ELSE 'uncompressed' END AS content_encoding_norm,
-                       if(lower(custom_fields['resp_header_content_encoding']) IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS is_compressed,
-                       if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS is_compressible,
-                       countIf(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS missing_ttl,
-                       countIf(custom_fields['_fla_encoding_captured_v1'] != '1') AS missing_encoding,
-                       toInt64(count()) AS requests,
-                       toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS bytes
-                {dims_from}
-                GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible
-            """
-            hotspots_sql = f"""
-                /* assets:hotspots */
-                {_EXT_WITH_CTE}
-                SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
-                    SELECT 'large' AS kind, url, toInt64(count()) AS requests,
-                           toFloat64(sum(toInt64OrZero(custom_fields['resp_bytes']))) / nullIf(toFloat64(count()), 0.0) AS metric_float,
-                           toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS total_bytes,
-                           toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS status,
-                           any(asset_type) AS asset_type
-                    {large_from}
-                    GROUP BY url, status HAVING metric_float >= 10240 ORDER BY total_bytes DESC LIMIT 20
+            base_clauses = [
+                *visible_fact_clauses("request"),
+                "event_timestamp >= {start_time:DateTime64(3)}",
+                "event_timestamp < {end_time:DateTime64(3)}",
+            ]
+            params: dict[str, Any] = {
+                "service_id": service.service_id,
+                "start_time": start_dt,
+                "end_time": end_dt,
+                **filter_params,
+            }
+            dims_from = _assets_from_clause([*base_clauses, "url != ''"], filter_clauses, [], is_real_ch=is_real_ch)
+            if is_real_ch:
+                # Single-pass GROUPING SETS keeps url and _cf_* columns on one scan across dims and both hotspots.
+                combined_sql = f"""
+                    /* assets:combined */
+                    SELECT kind, out_asset_type AS asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
+                           missing_ttl, missing_encoding, requests, bytes, url, metric_float, bytes AS total_bytes, status
+                    FROM (
+                        SELECT kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
+                               missing_ttl, missing_encoding, requests, bytes, url, metric_float, status,
+                               row_number() OVER (
+                                   PARTITION BY kind
+                                   ORDER BY multiIf(
+                                       kind = 'large', bytes,
+                                       kind = 'low_ttl', requests,
+                                       toInt64(0)
+                                   ) DESC, url ASC
+                               ) AS rn
+                        FROM (
+                            SELECT
+                                multiIf(
+                                    grouping(_large_url) = 0, 'large',
+                                    grouping(_ttl_url) = 0, 'low_ttl',
+                                    'dim'
+                                ) AS kind,
+                                multiIf(
+                                    grouping(_large_url) = 0, any(asset_type),
+                                    grouping(_ttl_url) = 0, _ttl_asset_type,
+                                    asset_type
+                                ) AS out_asset_type,
+                                _asset_cache AS cache_status,
+                                content_encoding_norm,
+                                is_compressed,
+                                is_compressible,
+                                sum(_missing_ttl) AS missing_ttl,
+                                sum(_missing_encoding) AS missing_encoding,
+                                toInt64(count()) AS requests,
+                                toInt64(sum(_resp_bytes)) AS bytes,
+                                multiIf(
+                                    grouping(_large_url) = 0, _large_url,
+                                    grouping(_ttl_url) = 0, _ttl_url,
+                                    ''
+                                ) AS url,
+                                multiIf(
+                                    grouping(_large_url) = 0, toFloat64(sum(_resp_bytes)) / nullIf(toFloat64(count()), 0.0),
+                                    grouping(_ttl_url) = 0, avg(_ttl_val),
+                                    toFloat64(0)
+                                ) AS metric_float,
+                                toInt32(if(grouping(_large_url) = 0, _large_status, toInt32(0))) AS status
+                            FROM (
+                                {_EXT_WITH_CTE},
+                                custom_fields['resp_header_content_encoding'] AS _enc_raw,
+                                lower(_enc_raw) AS _enc_lower,
+                                if(_enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS _is_compressed,
+                                if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS _is_compressible,
+                                toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS _status_code,
+                                (_is_compressible = 1 AND _is_compressed = 0 AND _status_code NOT IN (304, 204)) AS _is_large,
+                                ({_asset_miss_sql("_asset_cache")} AND asset_type != 'API/Dynamic') AS _is_low_ttl
+                                SELECT
+                                    url,
+                                    asset_type,
+                                    _asset_cache,
+                                    multiIf(
+                                        position(_enc_lower, 'br') > 0, 'br',
+                                        position(_enc_lower, 'gzip') > 0, 'gzip',
+                                        position(_enc_lower, 'zstd') > 0, 'zstd',
+                                        _enc_raw != '', _enc_raw,
+                                        'uncompressed'
+                                    ) AS content_encoding_norm,
+                                    _is_compressed AS is_compressed,
+                                    _is_compressible AS is_compressible,
+                                    (bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
+                                    (custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
+                                    toInt64OrZero(custom_fields['resp_bytes']) AS _resp_bytes,
+                                    if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
+                                    if(_is_large, url, '') AS _large_url,
+                                    toInt32(if(_is_large, _status_code, 0)) AS _large_status,
+                                    if(_is_low_ttl, url, '') AS _ttl_url,
+                                    if(_is_low_ttl, asset_type, '') AS _ttl_asset_type
+                                {dims_from}
+                            )
+                            GROUP BY GROUPING SETS (
+                                (asset_type, _asset_cache, content_encoding_norm, is_compressed, is_compressible),
+                                (_large_url, _large_status),
+                                (_ttl_url, _ttl_asset_type)
+                            )
+                        )
+                        WHERE (kind = 'dim')
+                           OR (kind = 'large' AND url != '' AND metric_float >= 10240)
+                           OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
+                    )
+                    WHERE kind = 'dim' OR rn <= 20
+                    ORDER BY kind ASC, rn ASC
+                """
+                combined_rows = service.client.execute(combined_sql, params)
+                dim_dicts = [d for d in combined_rows if d.get("kind") == "dim"]
+                hotspot_dicts = [d for d in combined_rows if d.get("kind") in ("large", "low_ttl")]
+            else:
+                # Both extension allowlists exclude empty URLs. Read URLs only after filtering candidate rows.
+                large_from = _assets_from_clause(
+                    [
+                        *base_clauses,
+                        "lower(custom_fields['resp_header_content_encoding']) NOT IN ('gzip', 'br', 'deflate', 'zstd')",
+                        "if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) NOT IN (304, 204)",
+                    ],
+                    filter_clauses,
+                    [f"_asset_ext IN {_COMPRESSIBLE_EXTS}"],
+                    is_real_ch=is_real_ch,
                 )
-                UNION ALL
-                SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
-                    SELECT 'low_ttl' AS kind, url, toInt64(count()) AS requests,
-                           toFloat64(sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0))) / nullIf(toFloat64(countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL)), 0.0) AS metric_float,
-                           toInt64(0) AS total_bytes, toInt32(0) AS status, asset_type
-                    {low_ttl_from}
-                    GROUP BY url, asset_type HAVING countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
+                low_ttl_from = _assets_from_clause(
+                    [*base_clauses, ch_outcome_in("_asset_cache", "miss")],
+                    filter_clauses,
+                    [
+                        f"_asset_ext IN {_STATIC_ASSET_EXTS}",
+                        "asset_type != 'API/Dynamic'",
+                    ],
+                    is_real_ch=is_real_ch,
                 )
-            """
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets") as pool:
-                fut_dims = pool.submit(contextvars.copy_context().run, lambda: service.client.execute(dims_sql, params))
-                fut_hotspots = pool.submit(
-                    contextvars.copy_context().run, lambda: service.client.execute(hotspots_sql, params)
-                )
-                dim_dicts, hotspot_dicts = fut_dims.result(), fut_hotspots.result()
+                dims_sql = f"""
+                    /* assets:summary_dims */
+                    {_EXT_WITH_CTE}
+                    SELECT asset_type,
+                           _asset_cache AS cache_status,
+                           CASE WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%br%' THEN 'br'
+                                WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%gzip%' THEN 'gzip'
+                                WHEN lower(custom_fields['resp_header_content_encoding']) LIKE '%zstd%' THEN 'zstd'
+                                WHEN custom_fields['resp_header_content_encoding'] != '' THEN custom_fields['resp_header_content_encoding']
+                                ELSE 'uncompressed' END AS content_encoding_norm,
+                           if(lower(custom_fields['resp_header_content_encoding']) IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS is_compressed,
+                           if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS is_compressible,
+                           countIf(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS missing_ttl,
+                           countIf(custom_fields['_fla_encoding_captured_v1'] != '1') AS missing_encoding,
+                           toInt64(count()) AS requests,
+                           toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS bytes
+                    {dims_from}
+                    GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible
+                """
+                hotspots_sql = f"""
+                    /* assets:hotspots */
+                    {_EXT_WITH_CTE}
+                    SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
+                        SELECT 'large' AS kind, url, toInt64(count()) AS requests,
+                               toFloat64(sum(toInt64OrZero(custom_fields['resp_bytes']))) / nullIf(toFloat64(count()), 0.0) AS metric_float,
+                               toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS total_bytes,
+                               toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS status,
+                               any(asset_type) AS asset_type
+                        {large_from}
+                        GROUP BY url, status HAVING metric_float >= 10240 ORDER BY total_bytes DESC LIMIT 20
+                    )
+                    UNION ALL
+                    SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
+                        SELECT 'low_ttl' AS kind, url, toInt64(count()) AS requests,
+                               toFloat64(sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0))) / nullIf(toFloat64(countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL)), 0.0) AS metric_float,
+                               toInt64(0) AS total_bytes, toInt32(0) AS status, asset_type
+                        {low_ttl_from}
+                        GROUP BY url, asset_type HAVING countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
+                    )
+                """
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets") as pool:
+                    fut_dims = pool.submit(
+                        contextvars.copy_context().run, lambda: service.client.execute(dims_sql, params)
+                    )
+                    fut_hotspots = pool.submit(
+                        contextvars.copy_context().run, lambda: service.client.execute(hotspots_sql, params)
+                    )
+                    dim_dicts, hotspot_dicts = fut_dims.result(), fut_hotspots.result()
         dim_tuples = [
             (
                 str(d["asset_type"]),

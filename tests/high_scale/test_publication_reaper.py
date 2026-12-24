@@ -1444,6 +1444,27 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
     assert b2 in calls[1][1] and b3 in calls[1][1]
 
 
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_covers_assets_rollup_domains() -> None:
+    from uuid import UUID
+
+    b1 = str(UUID(int=10))
+    calls: list[tuple[str, str]] = []
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
+            table = sql.split("`")[1]
+            calls.append((table, sql))
+            return [{"row_count": 0}]
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
+    assert checker("svc-a", "assets_dims", b1) is True
+    assert checker("svc-a", "assets_hotspots", b1) is True
+    assert [t for t, _ in calls] == ["assets_minute_dims", "assets_minute_hotspots"]
+    assert publication_reaper._PUBLICATION_SOURCE_DOMAINS["assets_dims"] == ("request",)
+    assert publication_reaper._PUBLICATION_SOURCE_DOMAINS["assets_hotspots"] == ("request",)
+
+
 def test_reaper_batches_source_statuses_for_keys_per_source_domain_group(seed, monkeypatch: pytest.MonkeyPatch) -> None:
     batches: list[str] = []
     for i in range(5):

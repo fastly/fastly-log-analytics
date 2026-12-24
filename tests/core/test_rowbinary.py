@@ -220,3 +220,100 @@ def test_performance_minute_dimensions_v2_encodes_identically_to_v1() -> None:
     )
     with pytest.raises(ValueError):
         encode_rowbinary("performance_minute_dimensions_v2", ["latency_count"], [(-1,)])
+
+
+def test_assets_rollup_tables_encode_rowbinary_and_validate() -> None:
+    dims_cols = [
+        "service_id",
+        "bucket_start",
+        "asset_type",
+        "cache_status",
+        "content_encoding_norm",
+        "is_compressed",
+        "is_compressible",
+        "requests",
+        "bytes",
+        "missing_ttl",
+        "missing_encoding",
+        "capture_v1",
+        "semantic_version",
+        "batch_id",
+        "publication_state",
+    ]
+    dims_rows = [
+        (
+            "svc",
+            datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+            "JavaScript/CSS",
+            "MISS",
+            "uncompressed",
+            0,
+            1,
+            5,
+            100000,
+            0,
+            0,
+            42,
+            1,
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+            "visible",
+        )
+    ]
+    assert can_encode_rowbinary("assets_minute_dims", dims_cols)
+    assert len(encode_rowbinary("assets_minute_dims", dims_cols, dims_rows)) > 0
+    with pytest.raises(ValueError):
+        encode_rowbinary("assets_minute_dims", ["bytes"], [(-1,)])
+
+    hs_cols = [
+        "service_id",
+        "bucket_start",
+        "kind",
+        "url",
+        "status",
+        "asset_type",
+        "requests",
+        "bytes",
+        "ttl_sum",
+        "ttl_count",
+        "semantic_version",
+        "batch_id",
+        "publication_state",
+    ]
+    hs_rows = [
+        (
+            "svc",
+            datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+            "large",
+            "/app.js",
+            200,
+            "JavaScript/CSS",
+            3,
+            90000,
+            0.0,
+            0,
+            1,
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+            "visible",
+        ),
+        (
+            "svc",
+            datetime(2026, 12, 22, 12, 0, tzinfo=UTC),
+            "low_ttl",
+            "/app.js",
+            0,
+            "JavaScript/CSS",
+            2,
+            0,
+            120.5,
+            2,
+            1,
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+            "visible",
+        ),
+    ]
+    assert can_encode_rowbinary("assets_minute_hotspots", hs_cols)
+    assert len(encode_rowbinary("assets_minute_hotspots", hs_cols, hs_rows)) > 0
+    with pytest.raises(ValueError):
+        encode_rowbinary("assets_minute_hotspots", ["kind"], [("invalid",)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("assets_minute_hotspots", ["ttl_sum"], [(float("nan"),)])

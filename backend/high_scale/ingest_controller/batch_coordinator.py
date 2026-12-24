@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from backend.high_scale.query_service import DecodeResult
     from backend.high_scale.request_projections import build_request_projections
 
+from backend.core.clickhouse.constants import assets_rollup_write_enabled
 from backend.high_scale.archive import (
     ArchiveManifest,
     ArchivePublication,
@@ -1036,7 +1037,7 @@ class HighScaleIngestController:
                             source_keys=normalized_keys,
                         )
                     )
-                for sub_domain, rows in (
+                sub_domains: list[tuple[str, tuple[dict[str, Any], ...]]] = [
                     ("origin_summary", projections.origin.summary_rows),
                     ("origin_dimensions", projections.origin.dimension_rows),
                     ("performance_dimensions", projections.performance.dimension_rows),
@@ -1044,7 +1045,15 @@ class HighScaleIngestController:
                     ("performance_scatter", projections.performance.scatter_rows),
                     ("security_dimensions", projections.security.dimension_rows),
                     ("network_dimensions", projections.network.dimension_rows),
-                ):
+                ]
+                if assets_rollup_write_enabled():
+                    sub_domains.extend(
+                        [
+                            ("assets_dims", projections.assets.dimension_rows),
+                            ("assets_hotspots", projections.assets.hotspot_rows),
+                        ]
+                    )
+                for sub_domain, rows in sub_domains:
                     if rows:
                         sub_id = build_batch_id_from_manifest_id(f"{manifest_id}:{sub_domain}")
                         batches_to_publish.append(
