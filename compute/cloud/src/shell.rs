@@ -1498,24 +1498,29 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         let result = self.timed("list", || {
                             api::files(self.runtime, &service, query, started)
                         });
-                        let first_page_complete = result
-                            .as_ref()
-                            .is_ok_and(|value| value["complete"].as_bool() == Some(true))
+                        let unforked_complete = result.as_ref().is_ok_and(|value| {
+                            value["complete"].as_bool() == Some(true)
+                                && value.get("next_cursor").is_none_or(Value::is_null)
+                                && value.get("forks").is_none_or(Value::is_null)
+                        });
+                        let first_page_complete = unforked_complete
                             && wanted("cursor").is_none()
                             && wanted("since_generation").is_none()
-                            && wanted("fork").is_none()
                             && !is_fresh_query(request);
                         let dataset = wanted("dataset")
                             .filter(|v| !v.is_empty())
                             .unwrap_or_else(|| "request".into());
                         let view = wanted("view").filter(|v| !v.is_empty());
-                        let ops_cache_kind = first_page_complete
+                        let ops_cache_kind = (first_page_complete && wanted("fork").is_none())
                             .then(|| dataset.strip_prefix("ops:").map(str::to_owned))
                             .flatten();
                         // Browser-only: bundle/compaction commits only purge local Core Cache,
                         // not the front CDN edge, so never emit Surrogate-Control/Surrogate-Key.
+                        // `dataset=request` always sends `fork=1`, so allow it when the response
+                        // is a single complete un-forked page.
                         let private_browser_cache = first_page_complete
                             && ((dataset == "rum"
+                                && wanted("fork").is_none()
                                 && matches!(
                                     view.as_deref(),
                                     None | Some("raw") | Some("summary")
@@ -6709,6 +6714,8 @@ mod tests {
             "/api/files?dataset=rum&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
+            "/api/files?view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
         ] {
             let resp = fos_shell.handle(&bootstrap_request(private_files, Some(&cookie_hdr)));
             assert_eq!(resp.status, 200, "{private_files}");
@@ -6735,7 +6742,7 @@ mod tests {
         for uncached_files in [
             "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
-            "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
+            "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1&fresh=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
@@ -6755,6 +6762,196 @@ mod tests {
                 "{uncached_files}"
             );
         }
+
+        struct CatalogOverrideRt<'a> {
+            inner: &'a Platform,
+            watermark: Value,
+            remaining_calls: u32,
+            day_body: Option<Vec<u8>>,
+        }
+        impl SetupStores for CatalogOverrideRt<'_> {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CatalogOverrideRt<'_> {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(self.inner)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(self.inner)
+            }
+            fn checks(&self, deep: bool) -> Result<Value, String> {
+                self.inner.checks(deep)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                if key == crate::ingest::WATERMARK_KEY {
+                    return Ok(Some(crate::admin::Record {
+                        generation: "1".into(),
+                        value: self.watermark.clone(),
+                    }));
+                }
+                Runtime::admin_get(self.inner, key)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                if request.method == "GET" && request.key.contains("day-0.json") {
+                    if let Some(body) = &self.day_body {
+                        return Ok(crate::admin::FosResponse {
+                            status: 200,
+                            body: body.clone(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        });
+                    }
+                }
+                Ok(crate::admin::FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining_calls
+            }
+        }
+
+        // `Platform::now()` is 100s; `compute_common::runtime::rfc3339` clamps negatives to epoch.
+        let day0 = 20 * 86_400i64;
+        let recent = vec![crate::ingest::catalog::Event {
+            cursor: "1".into(),
+            generation: 1,
+            committed_at: None,
+            manifest: None,
+        }];
+        let forked_head = crate::ingest::catalog::Head {
+            version: crate::ingest::catalog::VERSION,
+            generation: 1,
+            days: (0..13i64)
+                .map(|i| {
+                    (
+                        day0 - (12 - i) * 86_400,
+                        format!("processed/_catalog/day-{i}.json"),
+                    )
+                })
+                .collect(),
+            recent: recent.clone(),
+            ..Default::default()
+        };
+        let forked_rt = CatalogOverrideRt {
+            inner: &fos_platform,
+            watermark: json!({ "catalog": forked_head }),
+            remaining_calls: 32,
+            day_body: None,
+        };
+        let forked_shell = Shell::new(&forked_rt, &admin_state, &[]);
+        let forked_url = format!(
+            "/api/files?dataset=request&view=summary&from={}&to={}&fork=1",
+            crate::ingest::rfc3339(day0 - 12 * 86_400),
+            crate::ingest::rfc3339(day0 + 86_400),
+        );
+        let forked_resp = forked_shell.handle(&bootstrap_request(&forked_url, Some(&cookie_hdr)));
+        assert_eq!(forked_resp.status, 200);
+        let forked_body: Value = serde_json::from_slice(&forked_resp.body).unwrap();
+        assert_eq!(forked_body["complete"], false);
+        assert!(forked_body["forks"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty()));
+        assert_eq!(
+            forked_resp.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!forked_resp.headers.contains_key("surrogate-control"));
+        assert!(!forked_resp.headers.contains_key("surrogate-key"));
+
+        let single_day_head = crate::ingest::catalog::Head {
+            version: crate::ingest::catalog::VERSION,
+            generation: 1,
+            days: std::collections::BTreeMap::from([(
+                day0,
+                "processed/_catalog/day-0.json".into(),
+            )]),
+            recent,
+            ..Default::default()
+        };
+        let incomplete_rt = CatalogOverrideRt {
+            inner: &fos_platform,
+            watermark: json!({ "catalog": single_day_head }),
+            remaining_calls: 3,
+            day_body: None,
+        };
+        let incomplete_shell = Shell::new(&incomplete_rt, &admin_state, &[]);
+        let single_url = format!(
+            "/api/files?dataset=request&view=summary&from={}&to={}&fork=1",
+            crate::ingest::rfc3339(day0),
+            crate::ingest::rfc3339(day0 + 3600),
+        );
+        let incomplete_resp =
+            incomplete_shell.handle(&bootstrap_request(&single_url, Some(&cookie_hdr)));
+        assert_eq!(incomplete_resp.status, 200);
+        let incomplete_body: Value = serde_json::from_slice(&incomplete_resp.body).unwrap();
+        assert_eq!(incomplete_body["complete"], false);
+        let cursor = incomplete_body["next_cursor"].as_str().unwrap();
+        assert_eq!(
+            incomplete_resp
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, no-store")
+        );
+        assert!(!incomplete_resp.headers.contains_key("surrogate-control"));
+        assert!(!incomplete_resp.headers.contains_key("surrogate-key"));
+
+        let empty_day = serde_json::to_vec(&crate::ingest::catalog::Day {
+            version: crate::ingest::catalog::VERSION,
+            service_id: Some("fixtureService12345678".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cursor_rt = CatalogOverrideRt {
+            inner: &fos_platform,
+            watermark: json!({ "catalog": single_day_head }),
+            remaining_calls: 32,
+            day_body: Some(empty_day),
+        };
+        let cursor_shell = Shell::new(&cursor_rt, &admin_state, &[]);
+        let cursor_q = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("cursor", cursor)
+            .finish();
+        let cursor_url = format!("{single_url}&{cursor_q}");
+        let cursor_resp = cursor_shell.handle(&bootstrap_request(&cursor_url, Some(&cookie_hdr)));
+        assert_eq!(cursor_resp.status, 200);
+        let cursor_body: Value = serde_json::from_slice(&cursor_resp.body).unwrap();
+        assert_eq!(cursor_body["complete"], true);
+        assert!(cursor_body["next_cursor"].is_null());
+        assert_eq!(
+            cursor_resp.headers.get("cache-control").map(String::as_str),
+            Some("private, no-store")
+        );
     }
 
     #[test]
