@@ -157,6 +157,7 @@ function buildUpstreamHeaders(
   } else if (!admin) {
     out["x-fla-frontend-proxy"] = "1";
     out["x-remote-analyst"] = "1";
+    if (!out["origin"]) out["origin"] = reqUrl.origin;
     out["host"] = effectiveHost || targetUrl.host;
   } else {
     const method = (request.method || "GET").toUpperCase();
