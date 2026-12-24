@@ -15,11 +15,16 @@ use crate::ingest::{
 use std::collections::{btree_map::Entry, BTreeMap};
 
 pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0b";
-/// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE) and the raw length (u64 LE),
-/// then the first slice of the zstd-compressed [`PARTIAL_MAGIC`] body; the rest follows in
-/// [`part_key`] objects, each at most the CDN read limit.
-pub(super) const PACKED_MAGIC: &[u8; 5] = b"FLPB\x04";
-pub(super) const PACKED_HEAD: usize = PACKED_MAGIC.len() + 4 + 8;
+/// Legacy packed partial head: [`PACKED_LEGACY_MAGIC`], object count (u32 LE), raw length (u64 LE).
+/// Still accepted on read with untagged [`part_key`] continuation objects.
+pub(super) const PACKED_LEGACY_MAGIC: &[u8; 5] = b"FLPB\x04";
+pub(super) const PACKED_LEGACY_HEAD: usize = PACKED_LEGACY_MAGIC.len() + 4 + 8;
+/// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE), the raw length (u64 LE), and a
+/// 64-bit tag (u64 LE) derived from continuation part bytes so each write uses immutable
+/// [`packed_part_key`] continuation objects, then the first slice of the zstd-compressed
+/// [`PARTIAL_MAGIC`] body.
+pub(super) const PACKED_MAGIC: &[u8; 5] = b"FLPB\x05";
+pub(super) const PACKED_HEAD: usize = PACKED_MAGIC.len() + 4 + 8 + 8;
 /// A raw partial is a few times its bundle; larger means a corrupt length.
 /// `absorb_reader` streams without allocating the raw body, so 256 MiB accommodates
 /// multi-level packed nodes while rejecting corrupt length headers on both write and read.
@@ -30,6 +35,32 @@ pub(super) const PARTIAL_PART_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(super) fn is_partial_unreadable(error: &str) -> bool {
     error == "partial_unreadable" || error.starts_with("partial_unreadable:")
+}
+
+fn compute_parts_tag(parts: &[Vec<u8>]) -> u64 {
+    use sha2::{Digest, Sha256};
+    if parts.is_empty() {
+        return 0;
+    }
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("8-byte digest prefix"))
+}
+
+fn write_packed_header(objects: &mut [Vec<u8>], raw_len: usize) -> Result<(), String> {
+    let count = u32::try_from(objects.len()).map_err(|_| "partial_encode_failed")?;
+    let tag = compute_parts_tag(&objects[1..]);
+    let head = &mut objects[0];
+    head[..PACKED_MAGIC.len()].copy_from_slice(PACKED_MAGIC);
+    head[PACKED_MAGIC.len()..PACKED_MAGIC.len() + 4].copy_from_slice(&count.to_le_bytes());
+    head[PACKED_MAGIC.len() + 4..PACKED_MAGIC.len() + 12]
+        .copy_from_slice(&(raw_len as u64).to_le_bytes());
+    head[PACKED_MAGIC.len() + 12..PACKED_HEAD].copy_from_slice(&tag.to_le_bytes());
+    Ok(())
 }
 
 pub(super) fn pack_partial_chunks(
@@ -44,11 +75,8 @@ pub(super) fn pack_partial_chunks(
         return Err("partial_encode_failed".into());
     }
     let mut objects = Vec::new();
-    let mut head = Vec::with_capacity(limit.min(PACKED_HEAD + rest.len()));
-    head.extend_from_slice(PACKED_MAGIC);
-    head.extend_from_slice(&[0; 4]);
-    head.extend_from_slice(&(raw_len as u64).to_le_bytes());
-    let mut object = head;
+    let mut object = vec![0u8; PACKED_HEAD];
+    object.reserve(limit.min(PACKED_HEAD + rest.len()) - PACKED_HEAD);
     loop {
         let take = rest.len().min(limit - object.len());
         object.extend_from_slice(&rest[..take]);
@@ -59,8 +87,7 @@ pub(super) fn pack_partial_chunks(
         }
         object = Vec::with_capacity(limit.min(rest.len()));
     }
-    let count = u32::try_from(objects.len()).map_err(|_| "partial_encode_failed")?;
-    objects[0][PACKED_MAGIC.len()..PACKED_MAGIC.len() + 4].copy_from_slice(&count.to_le_bytes());
+    write_packed_header(&mut objects, raw_len)?;
     Ok(objects)
 }
 
@@ -120,12 +147,7 @@ impl ChunkedSink {
         if self.objects.is_empty() || !self.current.is_empty() {
             self.objects.push(self.current);
         }
-        let count = u32::try_from(self.objects.len()).map_err(|_| "partial_encode_failed")?;
-        self.objects[0][..PACKED_MAGIC.len()].copy_from_slice(PACKED_MAGIC);
-        self.objects[0][PACKED_MAGIC.len()..PACKED_MAGIC.len() + 4]
-            .copy_from_slice(&count.to_le_bytes());
-        self.objects[0][PACKED_MAGIC.len() + 4..PACKED_HEAD]
-            .copy_from_slice(&(raw_len as u64).to_le_bytes());
+        write_packed_header(&mut self.objects, raw_len)?;
         Ok(self.objects)
     }
 }
@@ -207,10 +229,10 @@ struct ChunkedVecReader {
 }
 
 impl ChunkedVecReader {
-    fn new(objects: Vec<Vec<u8>>) -> Self {
+    fn new(objects: Vec<Vec<u8>>, head_len: usize) -> Self {
         Self {
             chunks: std::collections::VecDeque::from(objects),
-            pos: PACKED_HEAD,
+            pos: head_len,
         }
     }
 }
@@ -277,42 +299,70 @@ impl std::io::Read for SliceChainReader<'_> {
     }
 }
 
-/// The object count of a packed partial head.
-pub(super) fn packed_parts(head: &[u8]) -> Option<usize> {
-    if head.len() < PACKED_HEAD || !head.starts_with(PACKED_MAGIC) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PackedHeader {
+    pub(super) parts: usize,
+    pub(super) raw_len: u64,
+    pub(super) head_len: usize,
+    pub(super) parts_tag: Option<u64>,
+}
+
+/// Parses a tagged (`FLPB\x05`) or legacy (`FLPB\x04`) packed partial head.
+pub(super) fn parse_packed_header(head: &[u8]) -> Option<PackedHeader> {
+    let (head_len, has_tag) = if head.starts_with(PACKED_MAGIC) {
+        (PACKED_HEAD, true)
+    } else if head.starts_with(PACKED_LEGACY_MAGIC) {
+        (PACKED_LEGACY_HEAD, false)
+    } else {
+        return None;
+    };
+    if head.len() < head_len {
         return None;
     }
-    let count = u32::from_le_bytes(head[PACKED_MAGIC.len()..][..4].try_into().ok()?);
-    usize::try_from(count).ok().filter(|n| *n > 0)
+    let count = u32::from_le_bytes(head[5..9].try_into().ok()?);
+    let parts = usize::try_from(count).ok().filter(|n| *n > 0)?;
+    let raw_len = u64::from_le_bytes(head[9..17].try_into().ok()?);
+    let parts_tag = if has_tag && parts > 1 {
+        Some(u64::from_le_bytes(head[17..25].try_into().ok()?))
+    } else {
+        None
+    };
+    Some(PackedHeader {
+        parts,
+        raw_len,
+        head_len,
+        parts_tag,
+    })
+}
+
+/// The object count of a packed partial head.
+#[cfg(test)]
+pub(super) fn packed_parts(head: &[u8]) -> Option<usize> {
+    parse_packed_header(head).map(|h| h.parts)
 }
 
 /// The encoded partial from all of a packed partial's objects, head first.
 pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let head = objects.first().ok_or("partial_unreadable:missing_head")?;
-    if packed_parts(head) != Some(objects.len()) {
+    let Some(header) = parse_packed_header(head).filter(|h| h.parts == objects.len()) else {
         return Err("partial_unreadable:part_count".into());
-    }
-    let raw_len = u64::from_le_bytes(
-        head[PACKED_MAGIC.len() + 4..PACKED_HEAD]
-            .try_into()
-            .unwrap(),
-    );
-    if raw_len > PARTIAL_RAW_MAX {
+    };
+    if header.raw_len > PARTIAL_RAW_MAX {
         return Err("partial_unreadable:raw_len_max".into());
     }
     let mut decoder = zstd::stream::read::Decoder::new(SliceChainReader::new(
-        &head[PACKED_HEAD..],
+        &head[header.head_len..],
         &objects[1..],
     ))
     .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
-    let mut raw = Vec::with_capacity((raw_len as usize).min(16 << 20));
+    let mut raw = Vec::with_capacity((header.raw_len as usize).min(16 << 20));
     decoder
         .by_ref()
-        .take(raw_len + 1)
+        .take(header.raw_len + 1)
         .read_to_end(&mut raw)
         .map_err(|_| "partial_unreadable:zstd_read".to_string())?;
-    if raw.len() as u64 != raw_len {
+    if raw.len() as u64 != header.raw_len {
         return Err("partial_unreadable:raw_len_mismatch".into());
     }
     if !raw.starts_with(PARTIAL_MAGIC) {
@@ -321,9 +371,56 @@ pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// Object `i` (from 1) of the packed partial at `head`; [`parse_name`] rejects it.
+/// Object `i` (from 1) of the packed partial at `head`; tagged heads use `-t{tag:016x}-p{i}`
+/// so continuation objects are immutable across rebuilds. `parse_name` and `parse_sub_name`
+/// reject both forms.
+pub(super) fn packed_part_key(head: &str, parts_tag: Option<u64>, i: usize) -> String {
+    let stem = head.trim_end_matches(".parquet");
+    match parts_tag {
+        Some(tag) => format!("{stem}-t{tag:016x}-p{i}.parquet"),
+        None => format!("{stem}-p{i}.parquet"),
+    }
+}
+
+/// Legacy untagged object `i` (from 1) of the packed partial at `head`.
+#[cfg(test)]
 pub(super) fn part_key(head: &str, i: usize) -> String {
-    format!("{}-p{i}.parquet", head.trim_end_matches(".parquet"))
+    packed_part_key(head, None, i)
+}
+
+/// Returns true when `candidate` is either a legacy (`-p{i}`) or tagged (`-t{hex16}-p{i}`)
+/// continuation object belonging to `head`.
+pub(super) fn is_part_key(head: &str, candidate: &str) -> bool {
+    let Some(stem) = head.strip_suffix(".parquet") else {
+        return false;
+    };
+    let Some(rest) = candidate
+        .strip_prefix(stem)
+        .and_then(|s| s.strip_suffix(".parquet"))
+    else {
+        return false;
+    };
+    let rest = match rest.strip_prefix("-t") {
+        Some(after_t) => {
+            let Some((tag, after_dash)) = after_t.split_once('-') else {
+                return false;
+            };
+            if tag.len() != 16
+                || !tag
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return false;
+            }
+            after_dash
+        }
+        None => match rest.strip_prefix('-') {
+            Some(after_dash) => after_dash,
+            None => return false,
+        },
+    };
+    rest.strip_prefix('p')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A partial that can never be read as it is, so a build skips it rather than retrying it.
@@ -731,21 +828,17 @@ impl Acc {
     /// sources follow this state's. After an error the state is half merged and must be dropped.
     pub(super) fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
         let head = objects.first().ok_or("partial_unreadable:missing_head")?;
-        if packed_parts(head) != Some(objects.len()) {
+        let Some(header) = parse_packed_header(head).filter(|h| h.parts == objects.len()) else {
             return Err("partial_unreadable:part_count".into());
-        }
-        let raw_len = u64::from_le_bytes(
-            head[PACKED_MAGIC.len() + 4..PACKED_HEAD]
-                .try_into()
-                .unwrap(),
-        );
-        if raw_len > PARTIAL_RAW_MAX {
+        };
+        if header.raw_len > PARTIAL_RAW_MAX {
             return Err("partial_unreadable:raw_len_max".into());
         }
-        let raw_len = usize::try_from(raw_len)
+        let raw_len = usize::try_from(header.raw_len)
             .map_err(|_| "partial_unreadable:raw_len_overflow".to_string())?;
-        let decoder = zstd::stream::read::Decoder::new(ChunkedVecReader::new(objects))
-            .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
+        let decoder =
+            zstd::stream::read::Decoder::new(ChunkedVecReader::new(objects, header.head_len))
+                .map_err(|_| "partial_unreadable:zstd_init".to_string())?;
         self.absorb_reader(decoder, raw_len)
     }
 
@@ -1891,5 +1984,93 @@ mod tests {
                 assert_eq!(err, "partial_unreadable:zstd_read");
             }
         }
+    }
+
+    #[test]
+    fn tagged_multipart_header_and_legacy_v4_compat() {
+        let mut raw = PARTIAL_MAGIC.to_vec();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..512 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            raw.push((state >> 56) as u8);
+        }
+        let compressed = zstd::bulk::compress(&raw, 1).expect("compress");
+        let limit = PACKED_HEAD + 16;
+        let objects = pack_partial_chunks(raw.len(), &compressed, limit).expect("pack");
+        assert!(objects.len() >= 3);
+        let header = parse_packed_header(&objects[0]).expect("parse v5");
+        assert_eq!(header.parts, objects.len());
+        assert_eq!(header.raw_len, raw.len() as u64);
+        assert_eq!(header.head_len, PACKED_HEAD);
+        let tag1 = header.parts_tag.expect("multipart tag");
+        assert_eq!(unpack_partial(&objects).expect("unpack v5"), raw);
+
+        // Identical continuation bytes produce the same tag; changed bytes produce a new tag.
+        let same = pack_partial_chunks(raw.len(), &compressed, limit).expect("repack");
+        assert_eq!(
+            parse_packed_header(&same[0]).expect("parse").parts_tag,
+            Some(tag1)
+        );
+        let mut altered = compressed.clone();
+        let last = altered.len() - 1;
+        altered[last] ^= 0xff;
+        let diff = pack_partial_chunks(raw.len(), &altered, limit).expect("pack altered");
+        let tag2 = parse_packed_header(&diff[0])
+            .expect("parse altered")
+            .parts_tag
+            .expect("altered tag");
+        assert_ne!(tag2, tag1);
+
+        // Legacy FLPB\x04 single- and multi-part heads remain readable without tags.
+        let split_at = compressed.len() / 2;
+        let mut legacy_head = Vec::with_capacity(PACKED_LEGACY_HEAD + split_at);
+        legacy_head.extend_from_slice(PACKED_LEGACY_MAGIC);
+        legacy_head.extend_from_slice(&2u32.to_le_bytes());
+        legacy_head.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        legacy_head.extend_from_slice(&compressed[..split_at]);
+        let legacy_part = compressed[split_at..].to_vec();
+        let legacy_hdr = parse_packed_header(&legacy_head).expect("parse v4");
+        assert_eq!(legacy_hdr.parts, 2);
+        assert_eq!(legacy_hdr.raw_len, raw.len() as u64);
+        assert_eq!(legacy_hdr.head_len, PACKED_LEGACY_HEAD);
+        assert_eq!(legacy_hdr.parts_tag, None);
+        assert_eq!(unpack_partial(&[legacy_head, legacy_part]).unwrap(), raw);
+
+        // Single-object FLPB\x05 omits parts_tag because no continuation objects exist.
+        let single = pack_partial_chunks(raw.len(), &compressed, PACKED_HEAD + compressed.len())
+            .expect("pack single");
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            parse_packed_header(&single[0])
+                .expect("parse single")
+                .parts_tag,
+            None
+        );
+
+        let head = "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab.parquet";
+        let tagged = packed_part_key(head, Some(0x0123_4567_89ab_cdef), 2);
+        assert_eq!(
+            tagged,
+            "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-t0123456789abcdef-p2.parquet"
+        );
+        assert!(is_part_key(head, &tagged));
+        assert!(is_part_key(head, &part_key(head, 1)));
+        assert!(!is_part_key(head, head));
+        assert!(!is_part_key(
+            head,
+            "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-t0123456789ABCDEF-p2.parquet"
+        ));
+        assert!(!is_part_key(
+            head,
+            "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-tshort-p2.parquet"
+        ));
+        assert!(!is_part_key(
+            head,
+            "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-t0123456789abcdef-p.parquet"
+        ));
+        assert!(!is_part_key(
+            head,
+            "p/year=2027/month=01/day=15/partial=c3-n9-h00000000000000ab-t0123456789abcdef-p2.parquet"
+        ));
     }
 }

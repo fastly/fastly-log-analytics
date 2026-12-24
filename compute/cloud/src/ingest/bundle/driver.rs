@@ -14,8 +14,8 @@ use super::{
     },
     merge::{Acc, Fold},
     partial_io::{
-        is_partial_unreadable, packed_parts, part_key, unreadable, PARTIAL_MAGIC,
-        PARTIAL_PART_LIMIT,
+        is_part_key, is_partial_unreadable, packed_part_key, parse_packed_header, unreadable,
+        PARTIAL_MAGIC, PARTIAL_PART_LIMIT,
     },
 };
 use crate::ingest::{
@@ -343,23 +343,15 @@ pub(super) struct Job<'j> {
 }
 
 fn linear_partial_bytes(best_key: &str, partial_sizes: &BTreeMap<String, u64>) -> u64 {
-    let Some(stem) = best_key.strip_suffix(".parquet") else {
-        return partial_sizes.get(best_key).copied().unwrap_or(0);
-    };
-    let part_prefix = format!("{stem}-p");
     partial_sizes
         .iter()
-        .filter(|(k, _)| k.as_str() == best_key || k.starts_with(&part_prefix))
+        .filter(|(k, _)| k.as_str() == best_key || is_part_key(best_key, k))
         .map(|(_, size)| *size)
         .sum()
 }
 
 fn has_multipart_partial(best_key: &str, partials: &[String]) -> bool {
-    let Some(stem) = best_key.strip_suffix(".parquet") else {
-        return false;
-    };
-    let part_prefix = format!("{stem}-p");
-    partials.iter().any(|k| k.starts_with(&part_prefix))
+    partials.iter().any(|k| is_part_key(best_key, k))
 }
 
 fn should_switch_to_tree(
@@ -864,10 +856,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         self.report.errors.push(format!("{error}:{source}"));
                         self.report.discarded += 1;
                         self.report.more_pending = true;
-                        let parts = format!("{}-p", key.trim_end_matches(".parquet"));
                         let gone: Vec<String> = all_sub_keys
                             .into_iter()
-                            .filter(|k| k == key || k.starts_with(&parts))
+                            .filter(|k| k == key || is_part_key(key, k))
                             .collect();
                         if self.room(1) {
                             self.delete_stale(&gone);
@@ -943,7 +934,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
             all_sub_keys.extend(self.put_parts(&key, &mut objects)?);
             self.store
-                .put(&key, objects.pop().ok_or("bundle_body_missing")?)?;
+                .put_verified(&key, objects.pop().ok_or("bundle_body_missing")?)?;
             all_sub_keys.insert(key.clone());
             self.report.partials += 1;
             wrote_any = true;
@@ -1153,10 +1144,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 // Bytes that do not decode never will: delete them now, or every execution
                 // would reread them until this build writes, and fold on without them.
                 Some(Err(error)) if is_partial_unreadable(&error) => {
-                    let parts = format!("{}-p", key.trim_end_matches(".parquet"));
                     let (gone, kept): (Vec<String>, Vec<String>) = partials
                         .into_iter()
-                        .partition(|p| p == key || p.starts_with(&parts));
+                        .partition(|p| p == key || is_part_key(key, p));
                     partials = kept;
                     self.report.discarded += 1;
                     let deleted = if self.room(1) {
@@ -1364,10 +1354,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     && sources.len() >= job.unit.sub_bundle_min()
                 {
                     if let Some(bad_key) = resumed_key.as_deref() {
-                        let parts = format!("{}-p", bad_key.trim_end_matches(".parquet"));
                         let gone: Vec<String> = partials
                             .into_iter()
-                            .filter(|p| p == bad_key || p.starts_with(&parts))
+                            .filter(|p| p == bad_key || is_part_key(bad_key, p))
                             .collect();
                         if !gone.is_empty() && self.room(1) {
                             let deleted = self.delete_stale(&gone);
@@ -1409,12 +1398,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     self.store.put(&key, body)?;
                 }
             } else {
-                self.store.put(&key, body)?;
+                self.store.put_verified(&key, body)?;
             }
-            let parts = format!("{}-p", key.trim_end_matches(".parquet"));
             let stale: Vec<String> = partials
                 .into_iter()
-                .filter(|p| *p != key && !p.starts_with(&parts))
+                .filter(|p| *p != key && !part_keys.contains(p))
                 .collect();
             let deleted = if !stale.is_empty() && self.room(1) {
                 self.delete_stale(&stale)
@@ -1574,10 +1562,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             Ok(head) => head,
             Err(error) => return Ok(Some(Err(error))),
         };
-        let parts = if head.starts_with(PARTIAL_MAGIC) {
-            1
-        } else if let Some(parts) = packed_parts(&head) {
-            parts
+        let (parts, parts_tag) = if head.starts_with(PARTIAL_MAGIC) {
+            (1, None)
+        } else if let Some(header) = parse_packed_header(&head) {
+            (header.parts, header.parts_tag)
         } else {
             return Ok(Some(Err("partial_unreadable:head_magic".into())));
         };
@@ -1586,7 +1574,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if !self.room(3) {
                 return Ok(None);
             }
-            match get(&part_key(key, i))? {
+            match get(&packed_part_key(key, parts_tag, i))? {
                 Ok(part) => objects.push(part),
                 Err(error) => return Ok(Some(Err(error))),
             }
@@ -1614,14 +1602,22 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
     }
 
-    /// Writes a packed partial's continuation objects, before its head so that never names a part
-    /// that was not written, and returns their keys.
+    /// Writes a packed partial's continuation objects under their head's immutable tagged keys,
+    /// before the head so that never names a part that was not written, and returns their keys.
     fn put_parts(&mut self, key: &str, objects: &mut Vec<Vec<u8>>) -> Result<Vec<String>, String> {
-        let mut keys = Vec::new();
+        if objects.len() <= 1 {
+            return Ok(Vec::new());
+        }
+        let header = parse_packed_header(&objects[0]).ok_or("partial_encode_failed")?;
+        if header.parts != objects.len() {
+            return Err("partial_encode_failed".into());
+        }
+        let parts_tag = header.parts_tag.ok_or("partial_encode_failed")?;
+        let mut keys = Vec::with_capacity(objects.len() - 1);
         for (i, part) in objects.drain(1..).enumerate() {
-            let key = part_key(key, i + 1);
-            self.store.put(&key, part)?;
-            keys.push(key);
+            let part_key = packed_part_key(key, Some(parts_tag), i + 1);
+            self.store.put_verified(&part_key, part)?;
+            keys.push(part_key);
         }
         Ok(keys)
     }
@@ -6728,5 +6724,457 @@ mod tests {
             detail.ends_with(":dropped=1"),
             "unexpected stop_detail: {detail}"
         );
+    }
+
+    #[test]
+    fn failed_head_put_leaves_previous_multipart_partial_intact_and_cleans_orphans() {
+        use super::super::partial_io::{pack_partial_chunks, unpack_partial, PACKED_HEAD};
+
+        thread_local! {
+            static WRITE_GEN: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        struct MultiPartFold {
+            count: usize,
+            gen: u8,
+        }
+        impl Fold for MultiPartFold {
+            fn fresh(_: Unit) -> Self {
+                Self { count: 0, gen: 0 }
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.count += 1;
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                let mut raw = PARTIAL_MAGIC.to_vec();
+                raw.extend_from_slice(&(self.count as u64).to_le_bytes());
+                raw.push(self.gen);
+                let mut state = u64::from(self.gen).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                for _ in 0..512 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    raw.push((state >> 56) as u8);
+                }
+                Ok(raw)
+            }
+            fn encode_packed_owned(self, _: usize) -> Result<Vec<Vec<u8>>, String> {
+                let gen = WRITE_GEN.with(|g| {
+                    let next = g.get() + 1;
+                    g.set(next);
+                    next
+                });
+                let raw = MultiPartFold {
+                    count: self.count,
+                    gen,
+                }
+                .encode()?;
+                let compressed = zstd::bulk::compress(&raw, 1).map_err(|_| "encode")?;
+                pack_partial_chunks(raw.len(), &compressed, PACKED_HEAD + compressed.len() / 2)
+            }
+            fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+                let rest = raw
+                    .strip_prefix(PARTIAL_MAGIC)
+                    .ok_or("partial_unreadable:magic")?;
+                if rest.len() < 9 {
+                    return Err("partial_unreadable:eof".into());
+                }
+                let count = u64::from_le_bytes(rest[..8].try_into().unwrap()) as usize;
+                Ok(Self {
+                    count,
+                    gen: rest[8],
+                })
+            }
+            fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
+                let raw = unpack_partial(&objects)?;
+                Self::decode(&raw, unit)
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(format!("final:{}", self.count).into_bytes())
+            }
+            fn layout() -> String {
+                "multipart-torn-test".into()
+            }
+        }
+
+        struct FailHeadPutRt {
+            inner: RunRt,
+            fail_head_key: RefCell<Option<String>>,
+            bad_etag_part: std::cell::Cell<bool>,
+        }
+        impl SetupStores for FailHeadPutRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for FailHeadPutRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<serde_json::Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.heap_mib()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(req)
+            }
+            fn admin_fos_etag(
+                &self,
+                req: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let key = req.key.trim_start_matches('/').to_owned();
+                if self.fail_head_key.borrow().as_deref() == Some(key.as_str()) {
+                    return Ok((
+                        FosResponse {
+                            status: 500,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        None,
+                    ));
+                }
+                if self.bad_etag_part.get() && key.contains("-p") {
+                    let resp = self.inner.admin_fos(req)?;
+                    return Ok((resp, Some("\"00000000000000000000000000000000\"".into())));
+                }
+                self.inner.admin_fos_etag(req)
+            }
+            fn admin_cdn_get(
+                &self,
+                cdn: &str,
+                key: &str,
+                prefix: &str,
+                limit: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.inner.admin_cdn_get(cdn, key, prefix, limit, timeout)
+            }
+        }
+
+        WRITE_GEN.with(|g| g.set(0));
+        let rt = FailHeadPutRt {
+            inner: RunRt::new((HOUR + HOUR_S) as u64, 32),
+            fail_head_key: RefCell::new(None),
+            bad_etag_part: std::cell::Cell::new(false),
+        };
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let folder = format!("{WINDOWS}{}", hour_dir(HOUR));
+        let sources: Vec<String> = (0..4).map(win_key).collect();
+        for key in &sources {
+            rt.inner
+                .objects
+                .borrow_mut()
+                .insert(key.clone(), b"w".to_vec());
+        }
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let fp2 = partial_fp(&MultiPartFold::layout(), names[..2].iter().copied());
+        let head_key = format!("{folder}partial=c2-n2-h{fp2:016x}.parquet");
+        let legacy_orphan = packed_part_key(&head_key, None, 1);
+
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: WINDOWS.into(),
+            bundles: BUNDLES.into(),
+            marker: "summary=",
+            now: HOUR + HOUR_S,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+
+        // Write generation 1 multi-part partial (head + tagged continuation part).
+        let step1 = ctx
+            .build_with_sizes::<MultiPartFold>(
+                Job {
+                    sources: sources[..2].to_vec(),
+                    partials: Vec::new(),
+                    final_key: None,
+                    folder: folder.clone(),
+                    start: HOUR,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert!(matches!(step1, Step::Pending));
+        let head1 = rt.inner.objects.borrow()[&head_key].clone();
+        let tag1 = parse_packed_header(&head1)
+            .expect("v5 header")
+            .parts_tag
+            .expect("gen1 tag");
+        let part1 = packed_part_key(&head_key, Some(tag1), 1);
+        assert!(rt.inner.objects.borrow().contains_key(&part1));
+        assert!(parse_name(&part1).is_none());
+        assert!(parse_sub_name(&part1).is_none());
+
+        // Rebuild the exact same head_key with a new incompatible part stream, but fail put(head).
+        *rt.fail_head_key.borrow_mut() = Some(head_key.clone());
+        let err = ctx
+            .build_with_sizes::<MultiPartFold>(
+                Job {
+                    sources: sources[..2].to_vec(),
+                    partials: Vec::new(),
+                    final_key: None,
+                    folder: folder.clone(),
+                    start: HOUR,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err, "put_http_500");
+
+        let tag2_parts: Vec<String> = rt
+            .inner
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| {
+                k.starts_with(head_key.trim_end_matches(".parquet"))
+                    && *k != &head_key
+                    && *k != &part1
+            })
+            .cloned()
+            .collect();
+        assert_eq!(tag2_parts.len(), 1, "{tag2_parts:?}");
+        let part2 = tag2_parts[0].clone();
+        assert!(is_part_key(&head_key, &part2));
+        assert_ne!(part2, part1);
+
+        // Previous multi-part partial remains 100% readable (gen == 1, count == 2).
+        rt.inner.remaining.set(32);
+        let (decoded, parts_read) = ctx
+            .read_partial::<MultiPartFold>(&head_key, Unit::Hour, false)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(parts_read, 2);
+        assert_eq!(decoded.count, 2);
+        assert_eq!(decoded.gen, 1);
+
+        // ETag mismatch on continuation part aborts before touching head.
+        *rt.fail_head_key.borrow_mut() = None;
+        rt.bad_etag_part.set(true);
+        let etag_err = ctx
+            .build_with_sizes::<MultiPartFold>(
+                Job {
+                    sources: sources[..2].to_vec(),
+                    partials: Vec::new(),
+                    final_key: None,
+                    folder: folder.clone(),
+                    start: HOUR,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(etag_err, "etag_mismatch");
+        assert_eq!(rt.inner.objects.borrow()[&head_key], head1);
+
+        // A later successful write deletes gen1 part, orphaned gen2 part, and legacy -p1.
+        rt.bad_etag_part.set(false);
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(legacy_orphan.clone(), b"legacy".to_vec());
+        let all_partials: Vec<String> = rt
+            .inner
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.contains("partial="))
+            .cloned()
+            .collect();
+        let step3 = ctx
+            .build_with_sizes::<MultiPartFold>(
+                Job {
+                    sources: sources[..3].to_vec(),
+                    partials: all_partials,
+                    final_key: None,
+                    folder,
+                    start: HOUR,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert!(matches!(step3, Step::Pending));
+        let objs = rt.inner.objects.borrow();
+        assert!(!objs.contains_key(&head_key));
+        assert!(!objs.contains_key(&part1));
+        assert!(!objs.contains_key(&part2));
+        assert!(!objs.contains_key(&legacy_orphan));
+        assert!(objs.keys().any(|k| k.contains("partial=c3-")));
+    }
+
+    #[test]
+    fn multipart_helpers_and_unreadable_cleanup_match_tagged_parts() {
+        use super::super::keys::{SUB_BUNDLE_MIN, SUB_CHUNK};
+        let head = format!(
+            "{WINDOWS}{}partial=c20-n20-h0123456789abcdef.parquet",
+            hour_dir(HOUR)
+        );
+        let tagged = packed_part_key(&head, Some(0xdead_beef_cafe_babe), 1);
+        let sizes = BTreeMap::from([(head.clone(), 100), (tagged.clone(), 200)]);
+        assert_eq!(linear_partial_bytes(&head, &sizes), 300);
+        assert!(has_multipart_partial(&head, std::slice::from_ref(&tagged)));
+        assert!(!has_multipart_partial(&head, std::slice::from_ref(&head)));
+
+        // Unreadable tagged sub-node deletes head and its tagged continuation parts together.
+        struct RejectFold;
+        impl Fold for RejectFold {
+            fn supports_tree_fold() -> bool {
+                true
+            }
+            fn fresh(_: Unit) -> Self {
+                Self
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                Ok(PARTIAL_MAGIC.to_vec())
+            }
+            fn decode(_: &[u8], _: Unit) -> Result<Self, String> {
+                Err("partial_unreadable:magic".into())
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(b"ok".to_vec())
+            }
+            fn layout() -> String {
+                "reject-tagged".into()
+            }
+        }
+
+        let folder = format!("{WINDOWS}{}", hour_dir(HOUR));
+        let sources: Vec<String> = (0..SUB_BUNDLE_MIN as i64).map(win_key).collect();
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let fp0 = partial_fp(&RejectFold::layout(), names[..SUB_CHUNK].iter().copied());
+        let fp1 = partial_fp(
+            &RejectFold::layout(),
+            names[SUB_CHUNK..SUB_BUNDLE_MIN].iter().copied(),
+        );
+        let sub_head = sub_bundle_key(&folder, 0, 0, SUB_CHUNK, SUB_CHUNK as u64, fp0);
+        let sub_part = packed_part_key(&sub_head, Some(0x1122_3344_5566_7788), 1);
+        let sub_head_16 = sub_bundle_key(&folder, 0, SUB_CHUNK, SUB_CHUNK, SUB_CHUNK as u64, fp1);
+        let unrelated = format!("{folder}partial=c1-n1-h0000000000000001.parquet");
+
+        let rt = RunRt::new((HOUR + HOUR_S) as u64, 32);
+        {
+            let mut objs = rt.objects.borrow_mut();
+            objs.insert(sub_head.clone(), b"corrupt".to_vec());
+            objs.insert(sub_part.clone(), b"part".to_vec());
+            objs.insert(sub_head_16.clone(), PARTIAL_MAGIC.to_vec());
+            objs.insert(unrelated.clone(), b"keep".to_vec());
+        }
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: WINDOWS.into(),
+            bundles: BUNDLES.into(),
+            marker: "summary=",
+            now: HOUR + HOUR_S,
+            present: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let mut failed = BTreeMap::new();
+        let step = ctx
+            .build_with_sizes_and_failures::<RejectFold>(
+                Job {
+                    sources,
+                    partials: vec![
+                        sub_head.clone(),
+                        sub_part.clone(),
+                        sub_head_16.clone(),
+                        unrelated.clone(),
+                    ],
+                    final_key: Some("processed/summary_bundle/request/out.parquet"),
+                    folder,
+                    start: HOUR,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+                &mut failed,
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(ctx.report.discarded, 1);
+        let objs = rt.objects.borrow();
+        assert!(!objs.contains_key(&sub_head));
+        assert!(!objs.contains_key(&sub_part));
+        assert!(objs.contains_key(&sub_head_16));
+        assert!(objs.contains_key(&unrelated));
     }
 }
