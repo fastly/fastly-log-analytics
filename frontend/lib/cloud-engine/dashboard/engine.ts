@@ -31,7 +31,7 @@ import type { FilteredFileResult } from "./filtered-cache";
 import { Hll } from "./hll";
 import { readColumns } from "./parquet";
 import type { ParquetQuerySchema } from "./parquet-projection";
-import { dashboardScanColumns, projectedReader, type ProjectionSource } from "./projected-read";
+import { dashboardScanColumns, projectedReader, wholeFileIdentity, type ProjectionSource } from "./projected-read";
 import { canonicalSampleProb } from "./sampling";
 import {
   CARD_FIELDS,
@@ -2327,7 +2327,14 @@ async function collectAggregator(
     const inMemory = Boolean(
       entry.summary && hasCachedSummaryRollup(source, entry.file, DASHBOARD_SUMMARY_SPEC),
     );
-    const local = inMemory || Boolean(await source.hasFile?.(entry.file.key));
+    const local =
+      inMemory ||
+      Boolean(
+        await source.hasFile?.(entry.file.key, {
+          identity: wholeFileIdentity(source.cacheScope, entry.file),
+          expectedEtag: entry.file.etag,
+        }),
+      );
     assertActive();
     const opfs =
       !local &&
@@ -2818,6 +2825,8 @@ async function collectAggregator(
                   return source.fetchFile(file.key, signal, {
                     transfer: true,
                     priority: rawLaneForBytes(file.size) === "large" ? "low" : "high",
+                    identity: wholeFileIdentity(source.cacheScope, file),
+                    expectedEtag: file.etag,
                   });
                 },
                 signal,
@@ -2945,6 +2954,8 @@ async function collectAggregator(
           return source.fetchFile(file.key, signal, {
             transfer: true,
             priority: lane === "large" ? "low" : "high",
+            identity: wholeFileIdentity(source.cacheScope, file),
+            expectedEtag: file.etag,
           });
         },
         signal,
@@ -2982,6 +2993,8 @@ async function collectAggregator(
         assertActive();
         return source.fetchFile(file.key, signal, {
           priority: lane === "large" ? "low" : "high",
+          identity: wholeFileIdentity(source.cacheScope, file),
+          expectedEtag: file.etag,
         });
       },
       signal,

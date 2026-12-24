@@ -7,6 +7,7 @@ import { getDuckDBEngine } from "./duckdb";
 import { fetchManifest } from "./manifest";
 import { SNAPSHOT_REUSE_MS } from "./catalog-manifest";
 import { readColumns } from "./parquet";
+import { wholeFileIdentity } from "./projected-read";
 import { parseFilters, serializeFilter, type DashboardFilter } from "./filters";
 import {
   fixtureSource,
@@ -1277,6 +1278,128 @@ describe("runDashboard", () => {
     } finally {
       query.mockRestore();
     }
+  });
+
+  it("reuses cached micro compacts with canonical whole-file identity on filtered selective runs", async () => {
+    const key = "pq/micro-cached.parquet";
+    const bytes = await parquetFixture([row(10, { country: "US" }), row(20, { country: "DE" })]);
+    const file = {
+      ...manifestEntry(key, "2026-10-29T10:00:00Z", "2026-10-29T10:02:00Z", 2),
+      size: bytes.byteLength,
+      etag: '"micro-v1"',
+    };
+    const source = fixtureSource([{ files: [file], next_cursor: null, complete: true }], { [key]: bytes });
+    const expectedIdentity = wholeFileIdentity(source.cacheScope, file);
+    const hasFile = vi.fn(async (_key: string, mode?: { identity?: string; expectedEtag?: string }) =>
+      mode?.identity === expectedIdentity && mode?.expectedEtag === file.etag);
+    const fetchFile = vi.fn(async (_key: string, _signal?: AbortSignal, mode?: { identity?: string; expectedEtag?: string }) => ({
+      bytes: bytes.slice(0),
+      cached: mode?.identity === expectedIdentity && mode?.expectedEtag === file.etag,
+    }));
+    const persistFile = vi.fn(async () => ({ downloaded: true }));
+    const openParquet = vi.fn(async () => ({
+      kind: "http" as const,
+      url: `https://fla.example/api/file/${key}`,
+      cached: false,
+    }));
+    const fetchRange = vi.fn(async (_f: { key: string }, start: number, end: number) => bytes.slice(start, end));
+    const result = await runDashboard(
+      {
+        ...source,
+        readRollup: undefined,
+        writeRollup: undefined,
+        hasFile,
+        hasPersistentFile: async () => false,
+        persistFile,
+        openParquet,
+        fetchRange,
+        fetchFile,
+      },
+      {
+        from: "2026-10-29T10:00:00Z",
+        to: "2026-10-29T10:05:00Z",
+        filters: [{ mode: "include", field: "country", value: "US" }],
+        wallNow: () => Date.parse("2026-10-29T10:10:00Z"),
+      },
+    );
+    expect(result.totalRequests).toBe(1);
+    expect(result.stats).toMatchObject({ cached: 1, fetched: 0 });
+    expect(hasFile).toHaveBeenCalledWith(key, {
+      identity: expectedIdentity,
+      expectedEtag: file.etag,
+    });
+    expect(persistFile).not.toHaveBeenCalled();
+    expect(openParquet).not.toHaveBeenCalled();
+    expect(fetchRange).not.toHaveBeenCalled();
+    expect(fetchFile).toHaveBeenCalledWith(
+      key,
+      undefined,
+      expect.objectContaining({
+        transfer: true,
+        identity: expectedIdentity,
+        expectedEtag: file.etag,
+      }),
+    );
+  });
+
+  it.each([
+    { label: "filtered", filters: [{ mode: "include" as const, field: "country", value: "US" }], expectedRequests: 1, expectedTransfer: true },
+    { label: "unfiltered", filters: [], expectedRequests: 2, expectedTransfer: false },
+  ])("passes canonical whole-file identity to hasFile and fetchFile without openParquet ($label)", async ({
+    filters,
+    expectedRequests,
+    expectedTransfer,
+  }) => {
+    const key = `pq/raw-id-${expectedRequests}.parquet`;
+    const bytes = await parquetFixture([row(10, { country: "US" }), row(20, { country: "DE" })]);
+    const file = {
+      ...manifestEntry(key, "2026-10-29T10:00:00Z", "2026-10-29T10:02:00Z", 2),
+      size: bytes.byteLength,
+      etag: '"raw-v1"',
+    };
+    const source = fixtureSource([{ files: [file], next_cursor: null, complete: true }], { [key]: bytes });
+    const expectedIdentity = wholeFileIdentity(source.cacheScope, file);
+    const hasFile = vi.fn(async (_key: string, mode?: { identity?: string; expectedEtag?: string }) =>
+      mode?.identity === expectedIdentity && mode?.expectedEtag === file.etag);
+    const fetchFile = vi.fn(async (_key: string, _signal?: AbortSignal, mode?: { identity?: string; expectedEtag?: string }) => ({
+      bytes: bytes.slice(0),
+      cached: mode?.identity === expectedIdentity && mode?.expectedEtag === file.etag,
+    }));
+    const result = await runDashboard(
+      {
+        ...source,
+        readRollup: undefined,
+        writeRollup: undefined,
+        hasFile,
+        fetchFile,
+      },
+      {
+        from: "2026-10-29T10:00:00Z",
+        to: "2026-10-29T10:05:00Z",
+        filters,
+      },
+    );
+    expect(result.totalRequests).toBe(expectedRequests);
+    expect(result.stats).toMatchObject({ cached: 1, fetched: 0 });
+    expect(hasFile).toHaveBeenCalledWith(key, {
+      identity: expectedIdentity,
+      expectedEtag: file.etag,
+    });
+    expect(fetchFile).toHaveBeenCalledWith(
+      key,
+      undefined,
+      expectedTransfer
+        ? expect.objectContaining({
+            transfer: true,
+            identity: expectedIdentity,
+            expectedEtag: file.etag,
+          })
+        : {
+            priority: "high",
+            identity: expectedIdentity,
+            expectedEtag: file.etag,
+          },
+    );
   });
 
   it("coalesces filtered selective files that arrive while DuckDB is busy into one query", async () => {
