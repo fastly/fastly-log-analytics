@@ -162,90 +162,6 @@ fn value_to_field_val<'a>(v: &'a Value) -> Result<Option<FieldVal<'a>>, &'static
     }
 }
 
-fn parse_retrans_counter_str(s: &str) -> Option<i64> {
-    let trimmed = s.trim_matches(' ');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let digits = if let Some(int_part) = trimmed.strip_suffix('0') {
-        if let Some(dot_pos) = trimmed.find('.') {
-            let frac = &trimmed[dot_pos + 1..];
-            if frac.is_empty() || !frac.bytes().all(|b| b == b'0') {
-                return None;
-            }
-            &trimmed[..dot_pos]
-        } else {
-            let _ = int_part;
-            trimmed
-        }
-    } else if let Some(dot_pos) = trimmed.find('.') {
-        let frac = &trimmed[dot_pos + 1..];
-        if frac.is_empty() || !frac.bytes().all(|b| b == b'0') {
-            return None;
-        }
-        &trimmed[..dot_pos]
-    } else {
-        trimmed
-    };
-    let digits = digits.trim_start_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-    if digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let val: u64 = digits.parse().ok()?;
-    if val < (1u64 << 63) {
-        Some(val as i64)
-    } else {
-        None
-    }
-}
-
-fn retrans_counter_from_value(v: &Value) -> Option<i64> {
-    match v {
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                (i >= 0).then_some(i)
-            } else if let Some(u) = n.as_u64() {
-                (u < (1u64 << 63)).then_some(u as i64)
-            } else {
-                // Reject fractional numbers via exact text representation check.
-                parse_retrans_counter_str(&n.to_string())
-            }
-        }
-        Value::String(s) => parse_retrans_counter_str(s),
-        _ => None,
-    }
-}
-
-fn verify_retrans_raw(raw_line: &str, obj: &Map<String, Value>, expected: i64) -> bool {
-    let raw_val = obj.get("retrans").or_else(|| {
-        obj.get("custom_fields")
-            .and_then(|c| c.as_object())
-            .and_then(|m| m.get("retrans"))
-    });
-    match raw_val {
-        Some(v) => {
-            if matches!(v, Value::Bool(_)) {
-                return false;
-            }
-            // Match Python JSONDecoder(parse_float=str, parse_int=str): ensure no non-zero fractional digits
-            if raw_line.contains("\"retrans\"") {
-                if let Value::Number(n) = v {
-                    let s = n.to_string();
-                    if let Some(dot) = s.find('.') {
-                        let frac = &s[dot + 1..];
-                        if !frac.bytes().all(|b| b == b'0') {
-                            return false;
-                        }
-                    }
-                }
-            }
-            retrans_counter_from_value(v) == Some(expected)
-        }
-        None => false,
-    }
-}
-
 const NO_PROMOTED: u32 = u32::MAX;
 const FLAG_CORE: u8 = 1 << 0;
 const FLAG_WAF: u8 = 1 << 1;
@@ -715,13 +631,7 @@ fn encode_impl(
                 mask |= cfg.encoding_bit;
             }
             if meta.12 {
-                if let Some(ref rs) = meta.13 {
-                    if let Some(expected) = parse_retrans_counter_str(rs) {
-                        if verify_retrans_raw(raw_line, raw_obj, expected) {
-                            mask |= cfg.retrans_bit;
-                        }
-                    }
-                }
+                mask |= cfg.retrans_bit;
             }
 
             let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
@@ -887,15 +797,6 @@ mod tests {
             0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
         ];
         assert_eq!(d, expected);
-    }
-
-    #[test]
-    fn parse_retrans_matches_python_regex() {
-        assert_eq!(parse_retrans_counter_str("0"), Some(0));
-        assert_eq!(parse_retrans_counter_str("  0042.00 "), Some(42));
-        assert_eq!(parse_retrans_counter_str("1.5"), None);
-        assert_eq!(parse_retrans_counter_str("-1"), None);
-        assert_eq!(parse_retrans_counter_str(""), None);
     }
 
     #[test]
