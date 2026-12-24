@@ -830,6 +830,7 @@ def _hs_window_exceeds_exact_budget(
     if (cached := _security_memo.cache.get(memo_key)) is not None:
         return bool(cached)
     try:
+        agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
         rows = client.execute(
             "/* hs_security:window_budget */ "
             "SELECT toUInt64(sum(request_count)) AS total_requests "
@@ -837,7 +838,8 @@ def _hs_window_exceeds_exact_budget(
             "WHERE service_id = {service_id:String} "
             "AND dimension = 'cache' "
             "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
-            "AND bucket_start <= toStartOfMinute({end:DateTime64(3)})",
+            "AND bucket_start < {end:DateTime64(3)} "
+            f"AND {agg_fence}",
             {"service_id": service_id, "start": start, "end": end},
         )
         total = int((rows[0].get("total_requests") if rows else 0) or 0)

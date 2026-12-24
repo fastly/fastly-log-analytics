@@ -1117,6 +1117,80 @@ def test_request_facts_clickhouse_filters_and_telemetry(client, test_service_sou
     assert agg_client.last_params["filter_batch_id"] == "batch-42"
     assert isinstance(body.get("_debug_queries"), list)
     assert len(body["_debug_queries"]) >= 1
+    assert body["_response_cache"]["state"] == "bypass"
+    assert body["_is_cached"] is False
+
+
+def test_request_facts_memo_telemetry_exact_bounds_and_ingest_invalidation(client, test_service_source, monkeypatch):
+    from backend.high_scale.ingest_controller import get_high_scale_service_registry
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+    from backend.routers.admin import high_scale as admin_hs
+
+    class _CountingClient:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, sql, params=None):
+            self.calls += 1
+            return [
+                {
+                    "event_id": f"event-{self.calls}",
+                    "timestamp": datetime(2026, 9, 11, 20, 0, 0, 500000, tzinfo=UTC),
+                    "service_id": test_service_source["service_id"],
+                    "status": 200,
+                    "host": "api.example.com",
+                    "pop": "IAD",
+                    "country": "US",
+                    "client_ip": "203.0.113.42",
+                    "url": "/v1/items",
+                }
+            ]
+
+    assert admin_hs._request_facts_memo.cache.ttl == 60.0
+    assert admin_hs._request_facts_memo.invalidate_on_ingest is True
+    service = _service()
+    counting_client = _CountingClient()
+    object.__setattr__(service, "client", counting_client)
+    app.dependency_overrides[get_high_scale_service_registry] = lambda: _registry(service)
+    url = f"/api/high-scale/services/{test_service_source['service_id']}/request-facts"
+
+    admin_hs._REQUEST_FACTS_CACHE.clear()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    try:
+        r1 = client.post(url, json={"start_time": "2026-09-11T20:00:00Z", "end_time": "2026-09-11T21:00:00Z"})
+        assert r1.status_code == 200, r1.text
+        b1 = r1.json()
+        assert b1["_response_cache"]["state"] == "miss"
+        assert b1["_is_cached"] is False
+        assert counting_client.calls == 1
+
+        # Canonicalized equivalent bound hits cache.
+        r2 = client.post(url, json={"start_time": "2026-09-11T20:00:00+00:00", "end_time": "2026-09-11T21:00:00.000Z"})
+        assert r2.status_code == 200, r2.text
+        b2 = r2.json()
+        assert b2["_response_cache"]["state"] == "hit"
+        assert b2["_is_cached"] is True
+        assert counting_client.calls == 1
+
+        # Different exact bound must not return cached rows from the first window.
+        r3 = client.post(url, json={"start_time": "2026-09-11T20:00:01Z", "end_time": "2026-09-11T21:00:00Z"})
+        assert r3.status_code == 200, r3.text
+        b3 = r3.json()
+        assert b3["_response_cache"]["state"] == "miss"
+        assert b3["_is_cached"] is False
+        assert b3["rows"][0]["event_id"] == "event-2"
+        assert counting_client.calls == 2
+
+        # Ingest invalidation clears this service's cached entries.
+        invalidate_service_cache(test_service_source["service_id"], scope="ingest")
+        r4 = client.post(url, json={"start_time": "2026-09-11T20:00:00Z", "end_time": "2026-09-11T21:00:00Z"})
+        assert r4.status_code == 200, r4.text
+        b4 = r4.json()
+        assert b4["_response_cache"]["state"] == "miss"
+        assert b4["_is_cached"] is False
+        assert counting_client.calls == 3
+    finally:
+        admin_hs._REQUEST_FACTS_CACHE.clear()
 
 
 def test_logs_page_admin_and_service_view_caches_hit_when_pytest_env_unset(client, override_source, monkeypatch):
