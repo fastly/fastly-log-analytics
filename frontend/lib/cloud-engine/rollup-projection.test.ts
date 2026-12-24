@@ -172,11 +172,6 @@ const PAGES: Record<string, Page> = {
     fixtures: ["origin", "dashboard", "ttlBuckets", "preTtlBuckets"],
     answers: [performance({}), performance({ sort_by: "avg" } as Partial<PerformanceRollupBody>)],
     elsewhere: [
-      "group sample",
-      "column ttfb_sum",
-      "column sample_key",
-      "column elapsed_us",
-      "column ottfb_us",
       "column edge_processing_sum",
       "column origin_wait_sum",
       "column origin_download_sum",
@@ -359,25 +354,9 @@ it("projects corrected waterfall sums and their independent coverage counts", as
   }
 });
 
-it("projects the origin timing needed for performance scatter", async () => {
-  expect(PERFORMANCE_SUMMARY_SPEC.columns.has("ottfb_us")).toBe(true);
-  expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("ottfb_us") ?? [])]).toEqual(["sample"]);
-  const buf = parquetWriteBuffer({
-    kvMetadata: [{ key: "flp_summary", value: "3" }],
-    columnData: [
-      { name: "bundle", type: "STRING", data: ["sample"] },
-      { name: "bucket", type: "TIMESTAMP", data: [new Date(T0)] },
-      { name: "field", type: "STRING", data: ["HIT"] },
-      { name: "value", type: "STRING", data: [""] },
-      { name: "truncated", type: "BOOLEAN", data: [false] },
-      { name: "sample_key", type: "INT64", data: [BigInt(1)] },
-      { name: "ttfb_sum", type: "INT64", data: [BigInt(10_000)] },
-      { name: "elapsed_us", type: "INT64", data: [BigInt(50_000)] },
-      { name: "ottfb_us", type: "INT64", data: [BigInt(5_000)] },
-    ],
-  });
-  const decoded = await decodeRollup(buf, 300_000, PERFORMANCE_SUMMARY_SPEC);
-  expect(decoded?.present?.has("sample/ottfb_us")).toBe(true);
+it("omits the sample group and ottfb_us column from performance summary projection", () => {
+  expect(PERFORMANCE_SUMMARY_SPEC.groups.has("sample")).toBe(false);
+  expect(PERFORMANCE_SUMMARY_SPEC.columns.has("ottfb_us")).toBe(false);
   expect(NETWORK_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
   expect([...(NETWORK_SUMMARY_SPEC.fields?.get("dims") ?? [])].sort()).toEqual(
     ["asn", "city", "country", "metro", "pop", "proto"],

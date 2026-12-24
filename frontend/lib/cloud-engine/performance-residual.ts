@@ -5,24 +5,20 @@ import {
   type Rollup,
   type RollupAgg,
   type RollupResidual,
-  type RollupSample,
   type RollupWaterfall,
 } from "./dashboard/rollup-query";
-import { SCATTER_SAMPLE_SIZE } from "./performance";
 import {
   addElapsed,
   getOrCreateAgg,
   parquetKind,
-  sampleKey,
   toFiniteNumber,
-  trimSamples,
   type ParquetKind,
 } from "./residual-primitives";
 
 const SERIES_STEP_MS = 300_000;
 
-const PRESENT = ["urls/url", "urls/asn", "urls/ttl_bucket", "sample/ottfb_us"] as const;
-const KEYS = new Set<string>([...PRESENT, "overview/waterfall", "sample", "all_fields/ttl"]);
+const PRESENT = ["urls/url", "urls/asn", "urls/ttl_bucket"] as const;
+const KEYS = new Set<string>([...PRESENT, "overview/waterfall", "all_fields/ttl"]);
 
 const COLUMNS = [
   "timestamp",
@@ -81,7 +77,7 @@ export const PERFORMANCE_RESIDUAL: RollupResidual = {
       originDownload: 0,
       clientDownload: 0,
     };
-    let samples: RollupSample[] = [];
+    const waterfallSeries = new Map<number, RollupWaterfall>();
     return {
       async add(file) {
         const kinds = new Map<string, ParquetKind>(
@@ -142,31 +138,41 @@ export const PERFORMANCE_RESIDUAL: RollupResidual = {
               ? 0
               : ottfbMs !== null && ottlbRaw !== null && ottlbRaw >= 0 ? ottlbRaw / 1000 : null;
             waterfall.count += 1;
-            if (ottfbMs !== null) {
-              waterfall.firstByteCount += 1;
-              waterfall.edgeProcessing += Math.max(0, ttfbMs - ottfbMs);
-              waterfall.originWait += ottfbMs;
-              if (ottlbMs !== null) {
-                waterfall.lastByteCount += 1;
-                waterfall.originDownload += Math.max(0, ottlbMs - ottfbMs);
-                waterfall.clientDownload += Math.max(0, elapsedMs - Math.max(ottlbMs, ttfbMs));
-              }
+            const bucket = Math.floor(t / SERIES_STEP_MS) * SERIES_STEP_MS;
+            let bw = waterfallSeries.get(bucket);
+            if (!bw) {
+              bw = {
+                requests: 0,
+                cacheV2Requests: 0,
+                count: 0,
+                firstByteCount: 0,
+                lastByteCount: 0,
+                edgeProcessing: 0,
+                originWait: 0,
+                originDownload: 0,
+                clientDownload: 0,
+              };
+              waterfallSeries.set(bucket, bw);
             }
-          }
-
-          if (ttfb !== null) {
-            const cacheVal = typeof cacheCol[i] === "string" ? (cacheCol[i] as string) : null;
-            samples.push({
-              key: sampleKey(t, urlKey, i),
-              tsMs: t,
-              cache: cacheVal,
-              ttfbS: ttfb,
-              ottfbUs: ottfbRaw,
-              elapsedUs: elapsed,
-              rttUs: null,
-            });
-            if (samples.length > SCATTER_SAMPLE_SIZE * 2) {
-              samples = trimSamples(samples, SCATTER_SAMPLE_SIZE);
+            bw.count += 1;
+            if (ottfbMs !== null) {
+              const edgeProc = Math.max(0, ttfbMs - ottfbMs);
+              waterfall.firstByteCount += 1;
+              waterfall.edgeProcessing += edgeProc;
+              waterfall.originWait += ottfbMs;
+              bw.firstByteCount += 1;
+              bw.edgeProcessing += edgeProc;
+              bw.originWait += ottfbMs;
+              if (ottlbMs !== null) {
+                const originDl = Math.max(0, ottlbMs - ottfbMs);
+                const clientDl = Math.max(0, elapsedMs - Math.max(ottlbMs, ttfbMs));
+                waterfall.lastByteCount += 1;
+                waterfall.originDownload += originDl;
+                waterfall.clientDownload += clientDl;
+                bw.lastByteCount += 1;
+                bw.originDownload += originDl;
+                bw.clientDownload += clientDl;
+              }
             }
           }
         }
@@ -179,6 +185,7 @@ export const PERFORMANCE_RESIDUAL: RollupResidual = {
           fields: ttlCounts.size > 0 ? new Map([["ttl", ttlCounts]]) : new Map(),
           truncated: new Set(),
           waterfall: waterfall.count > 0 ? waterfall : undefined,
+          waterfallSeries: waterfallSeries.size > 0 ? waterfallSeries : undefined,
           groups: new Map([
             [
               "urls",
@@ -189,7 +196,6 @@ export const PERFORMANCE_RESIDUAL: RollupResidual = {
               ]),
             ],
           ]),
-          samples: trimSamples(samples, SCATTER_SAMPLE_SIZE),
           present: new Set(PRESENT),
         };
       },

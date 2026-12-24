@@ -12576,6 +12576,11 @@ export interface components {
             first_byte_requests?: number | null;
             /** Last Byte Requests */
             last_byte_requests?: number | null;
+            /**
+             * Timeseries
+             * @default []
+             */
+            timeseries: components["schemas"]["PerformanceWaterfallTimePoint"][];
         } & {
             [key: string]: unknown;
         };
@@ -12589,6 +12594,27 @@ export interface components {
             origin_download: number | null;
             /** Client Download */
             client_download: number | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** PerformanceWaterfallTimePoint */
+        PerformanceWaterfallTimePoint: {
+            /** Bucket */
+            bucket: string;
+            /** Edge Processing */
+            edge_processing?: number | null;
+            /** Origin Wait */
+            origin_wait?: number | null;
+            /** Origin Download */
+            origin_download?: number | null;
+            /** Client Download */
+            client_download?: number | null;
+            /** Total Requests */
+            total_requests?: number | null;
+            /** First Byte Requests */
+            first_byte_requests?: number | null;
+            /** Last Byte Requests */
+            last_byte_requests?: number | null;
         } & {
             [key: string]: unknown;
         };

@@ -262,6 +262,8 @@ export type Rollup = {
    * the rows with known origin first-/last-byte timing (absent before any overview row).
    */
   waterfall?: RollupWaterfall;
+  /** Per-bucket `overview` waterfall sums keyed by bucket start ms (absent before any overview row). */
+  waterfallSeries?: Map<number, RollupWaterfall>;
   /** `overview` request, byte and exact HIT/MISS elapsed sums (absent before any overview row). */
   overview?: RollupOverview;
   /** `overview` distinct client IP HLL++ sketch for Dashboard unique visitors. */
@@ -730,6 +732,7 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
     });
   };
   unloaded("waterfall", "overview");
+  unloaded("waterfallSeries", "overview");
   unloaded("overview", "overview");
   unloaded("ipSketch", "overview");
   unloaded("timeSeries", "time_series");
@@ -1025,6 +1028,11 @@ export async function decodeRollup(
         const sums = {} as RollupWaterfall;
         for (const key of WATERFALL_KEYS) sums[key] = colNum(WATERFALL_COLUMNS[key], i);
         rollup.waterfall = addWaterfall(rollup.waterfall, sums);
+        const t = bucketMs(bucket[i]);
+        if (t !== null) {
+          const series = (rollup.waterfallSeries ??= new Map<number, RollupWaterfall>());
+          series.set(t, addWaterfall(series.get(t), sums));
+        }
         const overview = {} as RollupOverview;
         for (const key of OVERVIEW_KEYS) overview[key] = colNum(OVERVIEW_COLUMNS[key], i);
         rollup.overview = addSums(rollup.overview, overview, OVERVIEW_KEYS);
@@ -1320,6 +1328,11 @@ function mergeKept(
   if (keep("overview/waterfall")) {
     const waterfall = own(rollup, "waterfall");
     if (waterfall) out.waterfall = addWaterfall(out.waterfall, waterfall);
+    const waterfallSeries = own(rollup, "waterfallSeries");
+    if (waterfallSeries && waterfallSeries.size > 0) {
+      const target = (out.waterfallSeries ??= new Map<number, RollupWaterfall>());
+      for (const [t, sums] of waterfallSeries) target.set(t, addWaterfall(target.get(t), sums));
+    }
   }
   if (keep("sample")) {
     const samples = own(rollup, "samples");
@@ -1733,7 +1746,7 @@ export function clearRollupQueryCache(): void {
   mergedResults.clear();
 }
 
-const DECODED_ROLLUP_CACHE_VERSION = "decoded-rollup-v3";
+const DECODED_ROLLUP_CACHE_VERSION = "decoded-rollup-v4";
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -1778,6 +1791,7 @@ type EncodedRollup = {
   present?: string[];
   groups?: [string, [string, [string, EncodedAgg][]][]][];
   waterfall?: Record<string, number | null>;
+  waterfallSeries?: [number, Record<string, number | null>][];
   overview?: Record<string, number | null>;
   ipSketch?: string | null;
   timeSeries?: MinuteBucket[];
@@ -1960,6 +1974,10 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
   }
   const waterfall = own(rollup, "waterfall");
   if (waterfall) payload.waterfall = encodeNumsRecord(waterfall, WATERFALL_KEYS);
+  const waterfallSeries = own(rollup, "waterfallSeries");
+  if (waterfallSeries && waterfallSeries.size > 0) {
+    payload.waterfallSeries = [...waterfallSeries].map(([t, sums]) => [t, encodeNumsRecord(sums, WATERFALL_KEYS)]);
+  }
   const overview = own(rollup, "overview");
   if (overview) payload.overview = encodeNumsRecord(overview, OVERVIEW_KEYS);
   const ipSketch = own(rollup, "ipSketch");
@@ -2109,6 +2127,13 @@ export function deserializeDecodedRollup(
     }
   }
   if (raw.waterfall) rollup.waterfall = decodeNumsRecord<RollupWaterfall>(raw.waterfall, WATERFALL_KEYS);
+  if (raw.waterfallSeries) {
+    const series = new Map<number, RollupWaterfall>();
+    for (const [t, sums] of raw.waterfallSeries) {
+      series.set(t, decodeNumsRecord<RollupWaterfall>(sums, WATERFALL_KEYS));
+    }
+    rollup.waterfallSeries = series;
+  }
   if (raw.overview) rollup.overview = decodeNumsRecord<RollupOverview>(raw.overview, OVERVIEW_KEYS);
   if (typeof raw.ipSketch === "string") {
     rollup.ipSketch = Hll.fromBytes(base64ToBytes(raw.ipSketch));

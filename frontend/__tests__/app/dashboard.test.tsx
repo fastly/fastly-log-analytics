@@ -1464,7 +1464,7 @@ describe('Performance, Fastly-Value & Origin smoke tests', () => {
     renderWithQuery(<PerformanceClient />, { queryClient })
     expect(screen.getByText('Performance')).toBeInTheDocument()
     expect(await screen.findByText('End-to-End Latency Waterfall (Average)')).toBeInTheDocument()
-    for (const title of ['Slowest URLs', 'Slowest Networks', 'Cache TTL Distribution', 'Origin vs Edge Processing (ms)']) {
+    for (const title of ['Slowest URLs', 'Slowest Networks', 'Cache TTL Distribution', 'Origin vs Edge Latency (ms)']) {
       expect(screen.getByText(title)).toBeInTheDocument()
     }
     expect(screen.queryByText('Approximate')).not.toBeInTheDocument()

@@ -362,8 +362,10 @@ def test_performance_facts_grouping_sets_parity_and_query_reduction(
             "2026-12-01T00:10:00Z",
         )
         perf_real_calls = list(real_client.calls)
-        assert len(base_client.calls) == 5
-        assert len(perf_real_calls) == 3
+        assert len(base_client.calls) == 4
+        assert len(perf_real_calls) == 2
+        assert not any("performance_scatter" in s or "perf:scatter" in s for s in base_client.calls)
+        assert not any("performance_scatter" in s or "perf:scatter" in s for s in perf_real_calls)
         gs_calls = [s for s in perf_real_calls if "GROUP BY GROUPING SETS" in s]
         assert len(gs_calls) == 2
         for sql in gs_calls:
@@ -410,6 +412,8 @@ def test_performance_facts_grouping_sets_parity_and_query_reduction(
     assert [r.url for r in actual.top_urls] == ["/b", "/a", "/d", "/c"]
     assert [r.asn for r in actual.top_asns] == [200, 100, 300]
     assert {b.bucket for b in actual.ttl_dist} == {"< 60s", "1m - 1h", "1h - 1d", "> 1d"}
+    assert actual.scatter == []
+    assert len(actual.waterfall.timeseries) >= 1
 
 
 def test_performance_projection_legacy_fallback_batches_urls_and_asns() -> None:

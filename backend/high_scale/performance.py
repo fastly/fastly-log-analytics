@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -48,14 +48,13 @@ from backend.repositories.utils.response_cache import (
 from backend.repositories.utils.response_shaping import (
     PERF_TTL_BUCKETS,
     chart_interval_seconds,
-    shape_perf_scatter_row,
     shape_perf_top_url_row,
     shape_perf_ttl_dist_rows,
     shape_performance_asn_rows,
     shape_waterfall_avg,
 )
 from backend.utils.bounded_cache import CacheRegistry
-from backend.utils.date_utils import ensure_utc
+from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -730,28 +729,14 @@ def _ttl_dist(
     start_time: str | None,
     end_time: str | None,
     facts_filters: Mapping[str, Any] | None,
-    edges: _MinuteEdges | None,
+    _edges: _MinuteEdges | None,
 ) -> list[dict[str, Any]]:
-    def facts(where: str) -> str:
-        return (
-            "SELECT toFloat64OrNull(raw_ttl) AS ttl, weight FROM ("
-            f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM request_facts WHERE {where} GROUP BY raw_ttl"
-            ")"
-        )
-
-    if facts_filters is not None:
-        where, params = _facts_where(service.service_id, start_time, end_time, facts_filters, end_inclusive=False)
-        source = facts(where)
-    else:
-        where, params = _where(service.service_id, "request_aggregate", start_time, end_time, dimension="ttl")
-        source = (
-            "SELECT toFloat64OrNull(value) AS ttl, weight FROM ("
-            f"SELECT value, sum(request_count) AS weight FROM request_aggregates WHERE {where} GROUP BY value"
-            ")"
-        )
-        if edges:
-            params.update(edges.params)
-            source += f" UNION ALL {facts(edges.where)}"
+    where, params = _facts_where(service.service_id, start_time, end_time, facts_filters or {}, end_inclusive=False)
+    source = (
+        "SELECT toFloat64OrNull(raw_ttl) AS ttl, weight FROM ("
+        f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM request_facts WHERE {where} GROUP BY raw_ttl"
+        ")"
+    )
     rows = service.client.execute(
         f"/* perf:ttl_dist */ SELECT {_ttl_bucket_expr('ttl')} AS bucket, sum(weight) AS count, min(ttl) AS min_ttl "
         f"FROM ({source}) WHERE ttl IS NOT NULL GROUP BY bucket ORDER BY min_ttl",
@@ -760,7 +745,117 @@ def _ttl_dist(
     return shape_perf_ttl_dist_rows(rows)
 
 
-def _waterfall_facts_totals(where: str) -> str:
+def _waterfall_bucket_seconds(start_time: str | None, end_time: str | None) -> int:
+    start_dt = parse_iso_utc(start_time) if start_time else None
+    end_dt = parse_iso_utc(end_time) if end_time else None
+    if start_dt is None or end_dt is None or end_dt <= start_dt:
+        return 3600
+    span_s = (end_dt - start_dt).total_seconds()
+    if span_s <= 7200:
+        return 60
+    if span_s <= 21600:
+        return 300
+    if span_s <= 172800:
+        return 3600
+    if span_s <= 1209600:
+        return 14400
+    return 86400
+
+
+def _waterfall_bucket_expr(col: str, bucket_sec: int) -> str:
+    return f"toDateTime(intDiv(toUInt32({col}), {bucket_sec}) * {bucket_sec}, 'UTC')"
+
+
+def _format_bucket_iso(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return ensure_utc(value).isoformat().replace("+00:00", "Z")
+    text = str(value).strip()
+    if not text:
+        return None
+    parsed = parse_iso_utc(text)
+    if parsed is not None:
+        return parsed.isoformat().replace("+00:00", "Z")
+    return text
+
+
+def _aggregate_waterfall_buckets(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    if not rows:
+        return {"avg": None, "total_requests": 0, "first_byte_requests": 0, "last_byte_requests": 0, "timeseries": []}
+    if not any("edge_processing_sum_ms" in r or "origin_wait_sum_ms" in r for r in rows):
+        row = rows[0]
+        counts = {
+            key: int(row.get(key) or 0) for key in ("total_requests", "first_byte_requests", "last_byte_requests")
+        }
+        if counts["total_requests"] == 0:
+            return {"avg": None, **counts, "timeseries": []}
+        return {**shape_waterfall_avg(row), **counts, "timeseries": []}
+    total_reqs = 0
+    first_reqs = 0
+    last_reqs = 0
+    edge_sum = 0.0
+    wait_sum = 0.0
+    odl_sum = 0.0
+    cdl_sum = 0.0
+    timeseries: list[dict[str, Any]] = []
+    for row in rows:
+        t = int(row.get("total_requests") or 0)
+        f = int(row.get("first_byte_requests") or 0)
+        lb = int(row.get("last_byte_requests") or 0)
+        e_s = float(row.get("edge_processing_sum_ms") or 0.0)
+        w_s = float(row.get("origin_wait_sum_ms") or 0.0)
+        o_s = float(row.get("origin_download_sum_ms") or 0.0)
+        c_s = float(row.get("client_download_sum_ms") or 0.0)
+        total_reqs += t
+        first_reqs += f
+        last_reqs += lb
+        edge_sum += e_s
+        wait_sum += w_s
+        odl_sum += o_s
+        cdl_sum += c_s
+        bucket_iso = _format_bucket_iso(row.get("bucket"))
+        if bucket_iso is not None and t > 0:
+            avg_pt = shape_waterfall_avg(
+                {
+                    "edge_processing": (e_s / f) if f else None,
+                    "origin_wait": (w_s / f) if f else None,
+                    "origin_download": (o_s / lb) if lb else None,
+                    "client_download": (c_s / lb) if lb else None,
+                }
+            )["avg"]
+            timeseries.append(
+                {
+                    "bucket": bucket_iso,
+                    "edge_processing": None if avg_pt is None else avg_pt["edge_processing"],
+                    "origin_wait": None if avg_pt is None else avg_pt["origin_wait"],
+                    "origin_download": None if avg_pt is None else avg_pt["origin_download"],
+                    "client_download": None if avg_pt is None else avg_pt["client_download"],
+                    "total_requests": t,
+                    "first_byte_requests": f,
+                    "last_byte_requests": lb,
+                }
+            )
+    timeseries.sort(key=lambda pt: pt["bucket"])
+    counts = {
+        "total_requests": total_reqs,
+        "first_byte_requests": first_reqs,
+        "last_byte_requests": last_reqs,
+    }
+    if total_reqs == 0:
+        return {"avg": None, **counts, "timeseries": []}
+    overall_avg = shape_waterfall_avg(
+        {
+            "edge_processing": (edge_sum / first_reqs) if first_reqs else None,
+            "origin_wait": (wait_sum / first_reqs) if first_reqs else None,
+            "origin_download": (odl_sum / last_reqs) if last_reqs else None,
+            "client_download": (cdl_sum / last_reqs) if last_reqs else None,
+        }
+    )
+    return {**overall_avg, **counts, "timeseries": timeseries}
+
+
+def _waterfall_facts_totals(where: str, *, bucket_sec: int | None = None) -> str:
     first = "toFloat64OrNull(custom_fields['ottfb'])"
     last = "toFloat64OrNull(custom_fields['ottlb'])"
     no_origin = ch_origin_is(_CACHE, "none")
@@ -768,25 +863,21 @@ def _waterfall_facts_totals(where: str) -> str:
     last_ms = (
         f"multiIf(isNull({first}) AND {no_origin}, 0.0, isNotNull(ottfb_ms) AND {last} >= 0, {last} / 1000.0, NULL)"
     )
+    bucket_col = f"{_waterfall_bucket_expr('event_timestamp', bucket_sec)} AS bucket_start, " if bucket_sec else ""
+    bucket_sel = "event_timestamp, " if bucket_sec else ""
+    group_by = " GROUP BY bucket_start ORDER BY bucket_start ASC" if bucket_sec else ""
     return (
-        "SELECT count() AS total_requests, "
+        f"SELECT {bucket_col}count() AS total_requests, "
         "count(ottfb_ms) AS first_byte_requests, count(ottlb_ms) AS last_byte_requests, "
         "sumIf(greatest(0, ttfb_ms - ottfb_ms), isNotNull(ottfb_ms)) AS edge_processing_sum_ms, "
         "sumIf(ottfb_ms, isNotNull(ottfb_ms)) AS origin_wait_sum_ms, "
         "sumIf(greatest(0, ottlb_ms - ottfb_ms), isNotNull(ottlb_ms)) AS origin_download_sum_ms, "
         "sumIf(greatest(0, elapsed_ms - greatest(ottlb_ms, ttfb_ms)), isNotNull(ottlb_ms)) AS client_download_sum_ms, "
         f"{WATERFALL_SEMANTIC_VERSION} AS semantic_version "
-        f"FROM (SELECT {_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
+        f"FROM (SELECT {bucket_sel}{_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
         f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms FROM request_facts WHERE {where}) "
-        "WHERE elapsed_ms IS NOT NULL AND ttfb_ms IS NOT NULL"
+        f"WHERE elapsed_ms IS NOT NULL AND ttfb_ms IS NOT NULL{group_by}"
     )
-
-
-def _shape_waterfall_totals_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    counts = {key: int(row.get(key) or 0) for key in ("total_requests", "first_byte_requests", "last_byte_requests")}
-    if counts["total_requests"] == 0:
-        return {"avg": None, **counts}
-    return {**shape_waterfall_avg(row), **counts}
 
 
 def _ttl_dist_and_waterfall_facts(
@@ -795,8 +886,10 @@ def _ttl_dist_and_waterfall_facts(
     end_time: str | None,
     facts_filters: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Compute both ``ttl_dist`` and ``waterfall`` in one ``request_facts`` ``GROUPING SETS`` scan."""
+    """Compute both ``ttl_dist`` and time-bucketed ``waterfall`` in one ``request_facts`` ``GROUPING SETS`` scan."""
     where, params = _facts_where(service.service_id, start_time, end_time, facts_filters, end_inclusive=False)
+    bucket_sec = _waterfall_bucket_seconds(start_time, end_time)
+    wf_bucket_expr = _waterfall_bucket_expr("event_timestamp", bucket_sec)
     first = "toFloat64OrNull(custom_fields['ottfb'])"
     last = "toFloat64OrNull(custom_fields['ottlb'])"
     no_origin = ch_origin_is(_CACHE, "none")
@@ -808,7 +901,7 @@ def _ttl_dist_and_waterfall_facts(
     ttl_bucket_arms = ", ".join(f"ttl_val < {limit}, '{label}'" for limit, label in _TTL_BUCKET_CASES)
     rows = service.client.execute(
         "/* perf:ttl_waterfall */ "
-        "SELECT grouping(ttl_grp) AS out_is_wf, ttl_grp AS out_ttl_bucket, "
+        "SELECT grouping(ttl_grp) AS out_is_wf, ttl_grp AS out_ttl_bucket, wf_bucket AS out_wf_bucket, "
         "countIf(ttl_val IS NOT NULL) AS count, min(ttl_val) AS min_ttl, "
         f"countIf({wf_ok}) AS total_requests, "
         f"countIf({wf_ok} AND isNotNull(ottfb_ms)) AS first_byte_requests, "
@@ -818,17 +911,18 @@ def _ttl_dist_and_waterfall_facts(
         f"sumIf(greatest(0, ottlb_ms - ottfb_ms), {wf_ok} AND isNotNull(ottlb_ms)) AS origin_download_sum_ms, "
         f"sumIf(greatest(0, elapsed_ms - greatest(ottlb_ms, ttfb_ms)), {wf_ok} AND isNotNull(ottlb_ms)) AS client_download_sum_ms "
         "FROM ("
-        f"SELECT ttl_val, if(ttl_val IS NULL, '', multiIf({ttl_bucket_arms}, '> 1d')) AS ttl_grp, "
+        f"SELECT {wf_bucket_expr} AS wf_bucket, ttl_val, "
+        f"if(ttl_val IS NULL, '', multiIf({ttl_bucket_arms}, '> 1d')) AS ttl_grp, "
         "elapsed_ms, ttfb_ms, ottfb_ms, ottlb_ms "
         "FROM ("
-        f"SELECT toFloat64OrNull(custom_fields['ttl']) AS ttl_val, "
+        f"SELECT event_timestamp, toFloat64OrNull(custom_fields['ttl']) AS ttl_val, "
         f"{_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
         f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms "
         f"FROM request_facts WHERE {where}"
         ")"
         ") "
-        "GROUP BY GROUPING SETS ((ttl_grp), ()) "
-        "ORDER BY out_is_wf ASC, min_ttl ASC",
+        "GROUP BY GROUPING SETS ((ttl_grp), (wf_bucket)) "
+        "ORDER BY out_is_wf ASC, min_ttl ASC, out_wf_bucket ASC",
         params,
     )
     ttl_rows = [
@@ -836,24 +930,8 @@ def _ttl_dist_and_waterfall_facts(
         for r in rows
         if int(r.get("out_is_wf") or 0) == 0 and r.get("out_ttl_bucket")
     ]
-    wf_row = next((r for r in rows if int(r.get("out_is_wf") or 0) == 1), None)
-    if wf_row is not None:
-        first_n = int(wf_row.get("first_byte_requests") or 0)
-        last_n = int(wf_row.get("last_byte_requests") or 0)
-        wf_shaped = _shape_waterfall_totals_row(
-            {
-                "total_requests": wf_row.get("total_requests"),
-                "first_byte_requests": first_n,
-                "last_byte_requests": last_n,
-                "edge_processing": (float(wf_row.get("edge_processing_sum_ms") or 0) / first_n) if first_n else None,
-                "origin_wait": (float(wf_row.get("origin_wait_sum_ms") or 0) / first_n) if first_n else None,
-                "origin_download": (float(wf_row.get("origin_download_sum_ms") or 0) / last_n) if last_n else None,
-                "client_download": (float(wf_row.get("client_download_sum_ms") or 0) / last_n) if last_n else None,
-            }
-        )
-    else:
-        wf_shaped = {"avg": None, "total_requests": 0, "first_byte_requests": 0, "last_byte_requests": 0}
-    return shape_perf_ttl_dist_rows(ttl_rows), wf_shaped
+    wf_rows = [{**r, "bucket": r.get("out_wf_bucket")} for r in rows if int(r.get("out_is_wf") or 0) == 1]
+    return shape_perf_ttl_dist_rows(ttl_rows), _aggregate_waterfall_buckets(wf_rows)
 
 
 def _waterfall(
@@ -863,15 +941,14 @@ def _waterfall(
     facts_filters: Mapping[str, Any] | None,
     edges: _MinuteEdges | None,
 ) -> dict[str, Any]:
+    bucket_sec = _waterfall_bucket_seconds(start_time, end_time)
+
     def fact_rows(marker: str) -> list[dict[str, Any]]:
         where, params = _facts_where(service.service_id, start_time, end_time, facts_filters or {}, end_inclusive=False)
         return service.client.execute(
-            f"/* perf:{marker} */ SELECT total_requests, first_byte_requests, last_byte_requests, "
-            "edge_processing_sum_ms / nullIf(first_byte_requests, 0) AS edge_processing, "
-            "origin_wait_sum_ms / nullIf(first_byte_requests, 0) AS origin_wait, "
-            "origin_download_sum_ms / nullIf(last_byte_requests, 0) AS origin_download, "
-            "client_download_sum_ms / nullIf(last_byte_requests, 0) AS client_download "
-            f"FROM ({_waterfall_facts_totals(where)})",
+            f"/* perf:{marker} */ SELECT bucket_start AS bucket, total_requests, first_byte_requests, last_byte_requests, "
+            "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms "
+            f"FROM ({_waterfall_facts_totals(where, bucket_sec=bucket_sec)})",
             params,
         )
 
@@ -884,112 +961,27 @@ def _waterfall(
         if edges:
             params.update(edges.params)
             source = (
-                "(SELECT component_count, first_byte_count, last_byte_count, edge_processing_sum_ms, origin_wait_sum_ms, "
-                f"origin_download_sum_ms, client_download_sum_ms, semantic_version FROM {source} "
-                f"UNION ALL {_waterfall_facts_totals(edges.where)})"
+                "(SELECT bucket_start, component_count, first_byte_count, last_byte_count, "
+                "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, "
+                f"client_download_sum_ms, semantic_version FROM {source} "
+                f"UNION ALL {_waterfall_facts_totals(edges.where, bucket_sec=bucket_sec)})"
             )
         sql = (
-            "/* perf:waterfall */ SELECT "
+            f"/* perf:waterfall */ SELECT {_waterfall_bucket_expr('bucket_start', bucket_sec)} AS bucket, "
             "countIf(semantic_version < {waterfall_semantic_version:UInt8}) AS legacy_rows, "
             "sum(component_count) AS total_requests, "
             "sum(first_byte_count) AS first_byte_requests, "
             "sum(last_byte_count) AS last_byte_requests, "
-            "sum(edge_processing_sum_ms) / nullIf(first_byte_requests, 0) AS edge_processing, "
-            "sum(origin_wait_sum_ms) / nullIf(first_byte_requests, 0) AS origin_wait, "
-            "sum(origin_download_sum_ms) / nullIf(last_byte_requests, 0) AS origin_download, "
-            "sum(client_download_sum_ms) / nullIf(last_byte_requests, 0) AS client_download "
-            f"FROM {source}"
+            "sum(edge_processing_sum_ms) AS edge_processing_sum_ms, "
+            "sum(origin_wait_sum_ms) AS origin_wait_sum_ms, "
+            "sum(origin_download_sum_ms) AS origin_download_sum_ms, "
+            "sum(client_download_sum_ms) AS client_download_sum_ms "
+            f"FROM {source} GROUP BY bucket ORDER BY bucket ASC"
         )
         rows = service.client.execute(sql, params)
-        if rows and int(rows[0].get("legacy_rows") or 0) > 0:
+        if any(int(r.get("legacy_rows") or 0) > 0 for r in rows):
             rows = fact_rows("waterfall_fallback")
-    row = rows[0] if rows else {}
-    counts = {key: int(row.get(key) or 0) for key in ("total_requests", "first_byte_requests", "last_byte_requests")}
-    if counts["total_requests"] == 0:
-        return {"avg": None, **counts}
-    return {**shape_waterfall_avg(row), **counts}
-
-
-def _scatter(
-    service: HighScaleService,
-    start_time: str | None,
-    end_time: str | None,
-    facts_filters: Mapping[str, Any] | None,
-    edges: _MinuteEdges | None,
-) -> list[dict[str, Any]]:
-    if facts_filters is not None:
-        sql, params = _scatter_facts_query(service, start_time, end_time, facts_filters, marker="scatter")
-    else:
-        where, params = _where(service.service_id, "performance_scatter", start_time, end_time)
-        if edges:
-            params.update(edges.params)
-        version_rows = service.client.execute(
-            "/* perf:scatter_versions */ "
-            "SELECT countIf(semantic_version != {scatter_semantic_version:UInt8}) AS legacy_rows "
-            f"FROM performance_scatter_samples WHERE {where}",
-            {**params, "scatter_semantic_version": SCATTER_SEMANTIC_VERSION},
-        )
-        if version_rows and int(version_rows[0].get("legacy_rows") or 0) > 0:
-            fallback_sql, fallback_params = _scatter_facts_query(
-                service, start_time, end_time, {}, marker="scatter_fallback"
-            )
-            rows = service.client.execute(
-                fallback_sql,
-                {**fallback_params, "scatter_limit": SCATTER_SAMPLE_SIZE},
-            )
-            return [
-                shape_perf_scatter_row(row["origin_ms"], row["edge_ms"], row["cache"], coerce_float=True)
-                for row in rows
-            ]
-        source = f"performance_scatter_samples WHERE {where} AND semantic_version = {{scatter_semantic_version:UInt8}}"
-        if edges:
-            source = (
-                f"(SELECT origin_ms, edge_ms, cache, sample_key FROM {source} UNION ALL "
-                "SELECT ottfb_ms, ttfb_ms - ottfb_ms, cache, "
-                "reinterpretAsUInt64(reverse(substring(SHA256(toString(event_id)), 1, 8))) "
-                f"FROM {_scatter_facts_source(edges.where)})"
-            )
-        sql = (
-            f"/* perf:scatter */ SELECT origin_ms, edge_ms, cache FROM {source} "
-            "ORDER BY sample_key LIMIT {scatter_limit:UInt32}"
-        )
-        params = {**params, "scatter_semantic_version": SCATTER_SEMANTIC_VERSION}
-    query_params = {**params, "scatter_limit": SCATTER_SAMPLE_SIZE}
-    rows = service.client.execute(sql, query_params)
-    if facts_filters is None and not rows:
-        fallback_sql, fallback_params = _scatter_facts_query(
-            service, start_time, end_time, {}, marker="scatter_fallback"
-        )
-        rows = service.client.execute(
-            fallback_sql,
-            {**fallback_params, "scatter_limit": SCATTER_SAMPLE_SIZE},
-        )
-    return [shape_perf_scatter_row(row["origin_ms"], row["edge_ms"], row["cache"], coerce_float=True) for row in rows]
-
-
-def _scatter_facts_source(where: str) -> str:
-    return (
-        f"(SELECT event_id, {_TTFB_MS} AS ttfb_ms, {_OTTFB_MS} AS ottfb_ms, "
-        f"custom_fields['cache'] AS cache FROM request_facts WHERE {where}) "
-        "WHERE ottfb_ms > 0 AND ttfb_ms > 0 AND ttfb_ms - ottfb_ms >= 0"
-    )
-
-
-def _scatter_facts_query(
-    service: HighScaleService,
-    start_time: str | None,
-    end_time: str | None,
-    filters: Mapping[str, Any],
-    *,
-    marker: str,
-) -> tuple[str, dict[str, Any]]:
-    where, params = _facts_where(service.service_id, start_time, end_time, filters, end_inclusive=False)
-    sql = (
-        f"/* perf:{marker} */ SELECT ottfb_ms AS origin_ms, ttfb_ms - ottfb_ms AS edge_ms, cache "
-        f"FROM {_scatter_facts_source(where)} "
-        "ORDER BY cityHash64(event_id) LIMIT {scatter_limit:UInt32}"
-    )
-    return sql, params
+    return _aggregate_waterfall_buckets(rows)
 
 
 def performance_aggregates(
@@ -1124,10 +1116,14 @@ def performance_aggregates(
             if "waterfall" in wanted:
                 tasks.append(("waterfall", lambda: _waterfall(service, start_time, end_time, facts_filters, edges)))
         if "scatter" in wanted:
-            tasks.append(("scatter", lambda: _scatter(service, start_time, end_time, facts_filters, edges)))
+            result_has_scatter = True
+        else:
+            result_has_scatter = False
         result = trace.run_parallel(
             tasks, source="fact" if facts_filters is not None else "mixed" if edges else "projection"
         )
+        if result_has_scatter:
+            result["scatter"] = []
         if batch_top_facts and "top_dims" in result:
             grouped = result.pop("top_dims")
             result["top_urls"] = [

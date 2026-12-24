@@ -265,14 +265,21 @@ describe('PerformanceClient on Cloud', () => {
     expect(screen.queryByText(/Origin timing known for/)).not.toBeInTheDocument()
   })
 
-  it('paints the waterfall, TTL buckets, rankings and scatter sample from one summary read', async () => {
+  it('paints the waterfall, TTL buckets, rankings and origin-vs-edge time-series from one summary read', async () => {
     setCloudModeRuntime(true)
     const sections = recordPosts('/api/performance/aggregates', () => ({
-      ttl_dist: ttlDist, waterfall, _approx: true,
+      ttl_dist: ttlDist,
+      waterfall: {
+        ...waterfall,
+        timeseries: [
+          { bucket: '2026-01-01T00:00:00Z', edge_processing: 10, origin_wait: 40, origin_download: 15, client_download: 5, total_requests: 10, first_byte_requests: 10, last_byte_requests: 10 },
+        ],
+      },
+      _approx: true,
       top_urls: [{ url: '/slow/report', requests: 42, avg: 310, p50: 250, p95: 900, p99: 1200 }],
       top_asns: [{ asn: '64512', label: 'AS64512', requests: 77, avg: 120, p50: 100, p95: 300, p99: 450 }],
-      scatter: [{ origin: 12.5, edge: 3.25, cache: 'MISS' }, { origin: 0.5, edge: 1, cache: 'HIT' }],
-      rollup: meta(['top_urls.p99', 'top_asns.p99', 'scatter'], ['ttl_dist', 'top_urls.requests']),
+      scatter: [],
+      rollup: meta(['top_urls.p99', 'top_asns.p99'], ['ttl_dist', 'top_urls.requests']),
     }))
     renderWithQuery(<PerformanceClient />, { withNuqs: true, queryClient: seededCloudQueryClient() })
 
@@ -283,7 +290,7 @@ describe('PerformanceClient on Cloud', () => {
     const plots = screen.getAllByTestId('plot').map((plot) => plot.textContent)
     expect(plots).toContain(JSON.stringify([['< 60s', '> 1d'], [9, 4]]))
     expect(plots.some((plot) => plot?.includes(JSON.stringify([[40], ['Origin TTFB Wait']])))).toBe(true)
-    expect(plots).toContain(`${JSON.stringify([[0.5], [1]])}|${JSON.stringify([[12.5], [3.25]])}`)
+    expect(plots.some((plot) => plot?.includes(JSON.stringify([10])) && plot?.includes(JSON.stringify([40])) && plot?.includes(JSON.stringify([15])))).toBe(true)
     expect(sections).toEqual([undefined])
     expect(await screen.findByText('/slow/report')).toBeInTheDocument()
     expect(screen.getByText('Slowest URLs (≥ counts)')).toBeInTheDocument()
@@ -294,7 +301,7 @@ describe('PerformanceClient on Cloud', () => {
     }
     expect(screen.getByText('Approximate')).toHaveAttribute('title', expect.stringMatching(/summary histograms/))
     expect(screen.queryByText('Profiling origin vs edge latency...')).not.toBeInTheDocument()
-    expect(screen.getByText('Origin vs Edge Processing (ms, ≈ sample)')).toBeInTheDocument()
+    expect(screen.getByText('Origin vs Edge Latency (ms)')).toBeInTheDocument()
   })
 
   it('keeps one raw read, with no summary labels, when a filter is applied', async () => {
@@ -308,7 +315,7 @@ describe('PerformanceClient on Cloud', () => {
     expect(await screen.findByText(JSON.stringify([['< 60s', '> 1d'], [9, 4]]))).toBeInTheDocument()
     expect(screen.getByText('Cache TTL Distribution')).toBeInTheDocument()
     expect(sections).toEqual([undefined])
-    expect(screen.getByText('Origin vs Edge Processing (ms)')).toBeInTheDocument()
+    expect(screen.getByText('Origin vs Edge Latency (ms)')).toBeInTheDocument()
     expect(screen.queryByText(/Data through/)).not.toBeInTheDocument()
     expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
   })

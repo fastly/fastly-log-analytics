@@ -641,7 +641,7 @@ def test_performance_aggregates_section_pruning_and_auto_expand(client, monkeypa
     assert resp_wf.status_code == 200
     data_wf = resp_wf.json()
     assert (data_wf["top_urls"], data_wf["top_asns"], data_wf["ttl_dist"]) == ([], [], [])
-    assert "avg" in data_wf["waterfall"] and len(data_wf["scatter"]) > 0
+    assert "avg" in data_wf["waterfall"] and data_wf["scatter"] == []
 
     resp_ttl = client.post(
         "/api/performance/aggregates", headers=_SVC_HEADERS, json={"filters": {}, "sections": ["ttl_dist"]}

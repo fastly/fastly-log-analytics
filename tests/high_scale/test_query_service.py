@@ -1457,32 +1457,33 @@ def test_perf_latencies_thresholds_sections_ttl_and_unfiltered_projections() -> 
     assert c_ttl.markers == {"ttl_dist"} and res_ttl.top_urls == [] and res_ttl.top_asns == [] and res_ttl.scatter == [] and res_ttl.waterfall.avg is None  # fmt: skip
     assert [(b.bucket, b.count) for b in res_ttl.ttl_dist] == [("< 60s", 3), ("1m - 1h", 7)]
     ttl_sql, _ = c_ttl.sql_for("ttl_dist")
-    assert "FROM request_aggregates" in ttl_sql and "LIMIT" not in ttl_sql and all(edge in ttl_sql for edge in ("'< 60s'", "'1m - 1h'", "'1h - 1d'", "'> 1d'"))  # fmt: skip
+    assert "FROM request_facts" in ttl_sql and "LIMIT" not in ttl_sql and all(edge in ttl_sql for edge in ("'< 60s'", "'1m - 1h'", "'1h - 1d'", "'> 1d'"))  # fmt: skip
 
     c_all = _PerfClient(
         {
             "top_urls": [_PERCENTILE_ROW],
-            "scatter": [{"origin_ms": 1.0, "edge_ms": 2.0, "cache": "HIT"}],
         }
     )
     res_all = _run_perf(c_all, sections=None)
     assert isinstance(res_all, PerformanceAggregatesResponse) and res_all.approx is True
-    assert c_all.markers == {"top_urls", "top_asns", "ttl_dist", "waterfall", "scatter_versions", "scatter"} and not any("request_facts" in sql for sql, _ in c_all.calls)  # fmt: skip
+    assert res_all.scatter == []
+    assert c_all.markers == {"top_urls", "top_asns", "ttl_dist", "waterfall"}
+    assert not any("performance_scatter" in sql for sql, _ in c_all.calls)
+    assert not any("request_aggregates" in sql for sql, _ in c_all.calls)
     for sql, params in c_all.calls:
         assert "high_scale_batch_publications" in sql and params["start"].isoformat().startswith("2026-09-16T14:00:00")
 
 
 def test_perf_filters_against_request_facts_and_validation() -> None:
     wf = {"total_requests": 1, "first_byte_requests": 1, "last_byte_requests": 1, "edge_processing": 1.0, "origin_wait": 2.0, "origin_download": 3.0, "client_download": 4.0}  # fmt: skip
-    client = _PerfClient({"top_urls": [_PERCENTILE_ROW], "waterfall": [wf], "scatter": [{"origin_ms": 1.0, "edge_ms": 2.0, "cache": "HIT"}]})  # fmt: skip
+    client = _PerfClient({"top_urls": [_PERCENTILE_ROW], "waterfall": [wf]})
     res = _run_perf(client, _perf_req(filters={"country": FilterSpec(mode="include", values=["US"])}))
     assert res.top_urls[0].p99 == 30.0 and res.waterfall.avg is not None and res.waterfall.avg.client_download == 4.0
-    assert res.scatter[0].cache == "HIT" and res.approx is False and client.markers == {"top_urls", "top_asns", "ttl_dist", "waterfall", "scatter"}  # fmt: skip
+    assert res.scatter == [] and res.approx is False and client.markers == {"top_urls", "top_asns", "ttl_dist", "waterfall"}  # fmt: skip
     for sql, params in client.calls:
         assert "FROM request_facts" in sql and "performance_minute" not in sql and "performance_scatter" not in sql
         assert "country IN ({filter_0_0:String})" in sql and params["filter_0_0"] == "US"
         assert "publication_state='visible'" in sql and "event_timestamp >=" in sql
-    assert "ORDER BY cityHash64(event_id)" in client.sql_for("scatter")[0]
 
     c_sort = _PerfClient()
     _run_perf(c_sort, _perf_req(filters={"asn": FilterSpec(mode="exclude", values=["64512"])}, sort_by="avg"), sections={"top_urls", "top_asns"})  # fmt: skip

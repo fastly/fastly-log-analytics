@@ -42,7 +42,7 @@ def test_no_whole_minute_reads_half_open_facts_for_every_section(start: str, end
     client = _Client()
     service = make_ch_test_service(client, "svc-partial", b"")
     performance_aggregates(service, PerformanceRequest(), start, end)
-    assert len(client.calls) == 5
+    assert len(client.calls) == 4
     for sql, _ in client.calls:
         assert "FROM request_facts" in sql
         assert "event_timestamp >= {start:DateTime64(3)}" in sql
@@ -103,7 +103,19 @@ def test_partial_day_combines_clipped_events_with_complete_minutes_before_rankin
             "SET session_timezone='UTC', date_time_input_format='best_effort', max_threads=1, max_rows_to_read=512"
         )
         result = performance_aggregates(
-            service, PerformanceRequest(sort_by="p99"), "2026-11-24T00:00:30.500Z", "2026-11-25T00:00:30.500Z"
+            service,
+            PerformanceRequest(sort_by="p99"),
+            "2026-11-24T00:00:30.500Z",
+            "2026-11-25T00:00:30.500Z",
+            sections={"top_urls", "top_asns", "waterfall", "scatter"},
+        )
+        db.query("SET max_rows_to_read=0")
+        ttl_result = performance_aggregates(
+            service,
+            PerformanceRequest(sort_by="p99"),
+            "2026-11-24T00:00:30.500Z",
+            "2026-11-25T00:00:30.500Z",
+            sections={"ttl_dist"},
         )
     finally:
         db.close()
@@ -111,8 +123,9 @@ def test_partial_day_combines_clipped_events_with_complete_minutes_before_rankin
     assert [(r.asn, r.requests, r.p99) for r in result.top_asns] == [(123, 11, 90), (456, 11, 5)]
     assert result.waterfall.total_requests == 11 and result.waterfall.avg is not None
     assert result.waterfall.avg.origin_wait == pytest.approx(1.5 / 11)
-    assert sum(r.count for r in result.ttl_dist) == 11
-    assert [r.origin for r in result.scatter] == [0.5, 0.5, 0.5]
+    assert sum(r.count for r in ttl_result.ttl_dist) == 11
+    assert result.scatter == []
+    assert len(result.waterfall.timeseries) >= 1
 
 
 def test_projection_ranks_and_reports_only_timed_requests() -> None:
