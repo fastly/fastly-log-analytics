@@ -89,6 +89,8 @@ _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
     "performance_summary": "request",
     "performance_dimensions": "request",
     "performance_scatter": "request",
+    "assets_dims": "request",
+    "assets_hotspots": "request",
     "security_dimensions": "request",
     "network_dimensions": "request",
     "rum_vitals": "rum_vitals",

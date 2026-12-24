@@ -58,6 +58,7 @@ _SCHEMA_FILES = [
     "network_schema.sql",
     "security_schema.sql",
     "performance_schema.sql",
+    "assets_schema.sql",
     "slo_burn_mv.sql",
 ]
 

@@ -2945,6 +2945,75 @@ def test_performance_schema_defines_performance_minute_dimensions_v2() -> None:
 
 
 @pytest.mark.no_postgres
+def test_assets_schema_defines_dims_and_hotspots_and_is_loaded() -> None:
+    from backend.high_scale.archive.clickhouse_batch import _SCHEMA_FILES
+
+    assert "assets_schema.sql" in _SCHEMA_FILES
+    sql = (SQL_ROOT / "assets_schema.sql").read_text()
+    assert sql.count("CREATE TABLE IF NOT EXISTS") == 2
+    assert "ALTER TABLE" not in sql
+
+    dims_body = _create_body(sql, "assets_minute_dims")
+    for column in (
+        "service_id LowCardinality(String)",
+        "bucket_start DateTime('UTC')",
+        "asset_type LowCardinality(String)",
+        "cache_status LowCardinality(String)",
+        "content_encoding_norm LowCardinality(String)",
+        "is_compressed UInt8",
+        "is_compressible UInt8",
+        "requests UInt64",
+        "bytes UInt64",
+        "missing_ttl UInt64",
+        "missing_encoding UInt64",
+        "capture_v1 UInt32 DEFAULT 0",
+        "semantic_version UInt8 DEFAULT 1",
+        "batch_id UUID",
+        "publication_state Enum8('pending' = 1, 'visible' = 2)",
+    ):
+        assert column in dims_body
+
+    hotspots_body = _create_body(sql, "assets_minute_hotspots")
+    for column in (
+        "service_id LowCardinality(String)",
+        "bucket_start DateTime('UTC')",
+        "kind Enum8('large' = 1, 'low_ttl' = 2)",
+        "url String CODEC(ZSTD(1))",
+        "status Int32",
+        "asset_type LowCardinality(String)",
+        "requests UInt64",
+        "bytes UInt64",
+        "ttl_sum Float64",
+        "ttl_count UInt64",
+        "semantic_version UInt8 DEFAULT 1",
+        "batch_id UUID",
+        "publication_state Enum8('pending' = 1, 'visible' = 2)",
+    ):
+        assert column in hotspots_body
+
+    for table, order_by in (
+        (
+            "assets_minute_dims",
+            "ORDER BY (service_id, bucket_start, asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible, batch_id)",
+        ),
+        (
+            "assets_minute_hotspots",
+            "ORDER BY (service_id, kind, bucket_start, url, status, asset_type, batch_id)",
+        ),
+    ):
+        start = sql.index(f"CREATE TABLE IF NOT EXISTS {table}\n")
+        stmt = " ".join(sql[start : sql.index(";", start)].split())
+        assert f"ReplicatedMergeTree('/clickhouse/tables/{{shard}}/{table}', '{{replica}}')" in stmt
+        assert "PARTITION BY toYYYYMMDD(bucket_start)" in stmt
+        assert order_by in stmt
+        assert "TTL bucket_start + INTERVAL 30 DAY" in stmt
+
+    rewritten = _schema()
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_dims'" not in rewritten
+    assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_hotspots'" not in rewritten
+
+
+@pytest.mark.no_postgres
 def test_high_scale_control_schema_has_no_trailing_comma_before_closing_parenthesis() -> None:
     from backend.high_scale.postgres_control import SCHEMA_DDL
 

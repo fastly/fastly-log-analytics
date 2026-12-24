@@ -34,6 +34,8 @@ from backend.core.clickhouse.constants import (
     _PARAM_NAME,
     _QUERY_SETTINGS,
     ARTIFACT_SCHEMA,
+    ASSETS_DIMS_TABLE,
+    ASSETS_HOTSPOTS_TABLE,
     CLICKHOUSE_ALLOWED_TABLES,
     CLICKHOUSE_HIGH_SCALE_TABLES,
     CLICKHOUSE_TABLE_COLUMNS,
@@ -124,6 +126,8 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "cmcd": ("cmcd_projection_facts",),
     "network_dimensions": ("network_minute_dimensions",),
     "performance_dimensions": ("performance_minute_dimensions",),
+    "assets_dims": (ASSETS_DIMS_TABLE,),
+    "assets_hotspots": (ASSETS_HOTSPOTS_TABLE,),
     "rum": ("rum_vitals_facts",),
 }
 

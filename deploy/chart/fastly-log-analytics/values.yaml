@@ -189,6 +189,11 @@ config:
   # performance dimension queries to performance_minute_dimensions_v2.
   highScalePerfDimsV2DualWrite: false
   highScalePerfDimsV2Read: false
+  # Opt-in cutover flags for assets_minute_dims and assets_minute_hotspots.
+  # Write publishes both rollups from request batches; read switches
+  # unfiltered covered assets queries to them with minute-edge fact fallback.
+  highScaleAssetsRollupWrite: false
+  highScaleAssetsRollupRead: false
   corsOrigins: ""
   hotS3Endpoint: ""
   # Durable request_insight_hourly_v2 migration runs after readiness in bounded,

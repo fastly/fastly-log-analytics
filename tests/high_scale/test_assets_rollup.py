@@ -1,0 +1,621 @@
+"""Unit and chDB parity tests for ``assets_minute_dims`` and ``assets_minute_hotspots`` rollups."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from backend.core.clickhouse.client import _domain_tables
+from backend.core.clickhouse.constants import (
+    ASSETS_DIMS_TABLE,
+    ASSETS_HOTSPOTS_TABLE,
+    assets_rollup_read_enabled,
+    assets_rollup_write_enabled,
+)
+from backend.core.clickhouse.params import _date_value
+from backend.high_scale.archive import HighScaleBatch, InMemoryBatchManifestStore, build_batch_id_from_manifest_id
+from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields, prepare_schema_sql
+from backend.high_scale.capture import capture_masks
+from backend.high_scale.ingest_controller import service as hs_service
+from backend.high_scale.ingest_controller.batch_coordinator import HighScaleIngestController
+from backend.high_scale.postgres_control.control_plane import _PUBLICATION_PARENT_DOMAINS
+from backend.high_scale.request_projections import build_request_projections
+from backend.models.analytics import AssetsRequest
+from tests.high_scale._ch_test_helpers import make_ch_test_service
+
+pytestmark = pytest.mark.no_postgres
+
+SQL_ROOT = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+_PARAM_RE = re.compile(r"\{([a-zA-Z0-9_]+):[^}]+\}")
+_SVC = "svc-assets-rollup"
+
+
+def _clear_assets_memo() -> None:
+    hs_service._memo.cache.clear()
+    hs_service._memo._telemetry_cache.clear()
+
+
+def _sql_lit(val: Any) -> str:
+    if isinstance(val, datetime):
+        return f"toDateTime64('{_date_value(val)}', 3, 'UTC')"
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, int):
+        return str(val)
+    escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _bind_sql(sql: str, params: dict[str, Any]) -> str:
+    return _PARAM_RE.sub(lambda m: _sql_lit(params[m.group(1)]), sql)
+
+
+class _ChdbRealClient:
+    def __init__(self, sess: Any) -> None:
+        self.sess = sess
+        self.calls: list[str] = []
+        self._http = SimpleNamespace(_transport=object())
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.calls.append(sql)
+        bound = _bind_sql(sql, dict(params or {}))
+        raw = str(self.sess.query(bound, "JSONEachRow")).splitlines()
+        return [json.loads(line) for line in raw if line.strip()]
+
+
+def _init_chdb_schema(sess: Any) -> None:
+    for fname in ("publication_schema.sql", "request_schema.sql", "assets_schema.sql"):
+        ddl = prepare_schema_sql((SQL_ROOT / fname).read_text("utf-8"), replicated=False)
+        for raw_stmt in ddl.split(";"):
+            lines = [line for line in raw_stmt.splitlines() if not line.lstrip().startswith("--")]
+            stmt = "\n".join(lines).strip()
+            if stmt:
+                sess.query(stmt)
+
+
+def _insert_publication(
+    sess: Any,
+    batch_id: str,
+    domain: str,
+    *,
+    state: str = "visible",
+    version: int = 1,
+    updated_at: str = "2026-12-20 10:05:00.000",
+) -> None:
+    sess.query(
+        "INSERT INTO high_scale_batch_publications VALUES "
+        f"('{batch_id}', '{_SVC}', '{domain}', '1', 'dg', 1, 1, 1, '{state}', {version}, "
+        f"toDateTime64('{updated_at}', 3, 'UTC'))"
+    )
+
+
+def _sample_events() -> tuple[dict[str, Any], ...]:
+    base = [
+        {
+            "timestamp": "2026-12-20T10:00:15Z",
+            "url": "/assets/edge-start.js?v=1",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "15000",
+            "resp_header_content_encoding": "",
+            "ttl": "120",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:00:45Z",
+            "url": "/assets/edge-start.js?v=1",
+            "cache": "MISS-CLUSTER",
+            "status": "200",
+            "resp_bytes": "16000",
+            "resp_header_content_encoding": "",
+            "ttl": "60",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:05Z",
+            "url": "/assets/edge-start.js?v=1",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "20000",
+            "resp_header_content_encoding": "",
+            "ttl": "300",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:10Z",
+            "url": "/assets/cross.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "5000",
+            "resp_header_content_encoding": "",
+            "ttl": "5000",
+            "pop": "LAX",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:02:10Z",
+            "url": "/assets/cross.js",
+            "cache": "MISS-REFRESH",
+            "status": "200",
+            "resp_bytes": "25000",
+            "resp_header_content_encoding": "",
+            "ttl": "100",
+            "pop": "LAX",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:15Z",
+            "url": "/assets/bad-ttl.css",
+            "cache": " miss ",
+            "status": "",
+            "resp_bytes": "12000",
+            "resp_header_content_encoding": "deflate",
+            "ttl": "bad",
+            "pop": "JFK",
+            "country": "GB",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:20Z",
+            "url": "/assets/bad-ttl.css",
+            "cache": "HIT",
+            "status": "304",
+            "resp_bytes": "0",
+            "content_encoding": "BR",
+            "ttl": "60",
+            "pop": "JFK",
+            "country": "GB",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:25Z",
+            "url": "/dir.js/app.MJS#?v=photo.png",
+            "cache": "HIT-CLUSTER",
+            "status": "200",
+            "resp_bytes": "14000",
+            "resp_header_content_encoding": "zstd",
+            "ttl": "86400",
+            "pop": "CDG",
+            "country": "FR",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:30Z",
+            "url": "/file.TAR.GZ?a=/style.css#x",
+            "cache": "",
+            "status": "200",
+            "resp_bytes": "50000",
+            "resp_header_content_encoding": "gzip",
+            "ttl": "30",
+            "pop": "CDG",
+            "country": "FR",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:35Z",
+            "url": "/hero.JPG",
+            "cache": "MISS",
+            "status": "204",
+            "resp_bytes": "40000",
+            "resp_header_content_encoding": "",
+            "ttl": "500",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:40Z",
+            "url": "/api/items",
+            "cache": "PASS",
+            "status": "200",
+            "resp_bytes": "30000",
+            "resp_header_content_encoding": "custom-enc",
+            "ttl": "10",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:45Z",
+            "url": "/assets/invalid-bytes.json",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "invalid",
+            "ttl": "90",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:50Z",
+            "url": "/assets/float.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "123.5",
+            "resp_header_content_encoding": "",
+            "ttl": "45",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:02:20Z",
+            "url": "/assets/invalid-bytes.json",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "30000",
+            "resp_header_content_encoding": "",
+            "ttl": "10",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:02:25Z",
+            "url": "/video/seg.mp4",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "250000",
+            "resp_header_content_encoding": "",
+            "ttl": "40",
+            "pop": "ORD",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:02:30Z",
+            "url": "/fonts/inter.woff2",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "90000",
+            "resp_header_content_encoding": "",
+            "ttl": "120",
+            "pop": "ORD",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:02:35Z",
+            "url": "",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "99999",
+            "resp_header_content_encoding": "",
+            "ttl": "5",
+            "pop": "ORD",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:03:20Z",
+            "url": "/assets/edge-end.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "18000",
+            "resp_header_content_encoding": "",
+            "ttl": "200",
+            "pop": "SFO",
+            "country": "US",
+        },
+        {
+            "timestamp": "2026-12-20T10:03:45Z",
+            "url": "/assets/outside.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "99000",
+            "resp_header_content_encoding": "",
+            "ttl": "1",
+            "pop": "SFO",
+            "country": "US",
+        },
+    ]
+    return tuple(base)
+
+
+def _seed_chdb(sess: Any, events: tuple[dict[str, Any], ...], *, include_rollups: bool = True) -> dict[str, str]:
+    bids = {
+        "request": str(uuid4()),
+        "request_aggregate": str(uuid4()),
+        "assets_dims": str(uuid4()),
+        "assets_hotspots": str(uuid4()),
+    }
+    _insert_publication(sess, bids["request"], "request")
+    _insert_publication(sess, bids["request_aggregate"], "request_aggregate")
+    fact_values: list[str] = []
+    for idx, ev in enumerate(events):
+        cap_v1, insight_mask = capture_masks(ev)
+        cf = _extract_custom_fields(ev, masks=(cap_v1, insight_mask))
+        cf_items = ", ".join(f"{_sql_lit(k)}, {_sql_lit(v)}" for k, v in sorted(cf.items()))
+        ts = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00"))
+        fact_values.append(
+            f"({_sql_lit(_SVC)}, '{uuid4()}', {_sql_lit(ts)}, {_sql_lit(ts)}, "
+            f"'raw/a.gz', 'v1', {idx}, 'request.v1', '{bids['request']}', 'visible', {cap_v1}, "
+            f"{_sql_lit(ev.get('country', ''))}, '192.0.2.1', {_sql_lit(ev.get('url', ''))}, "
+            f"map({cf_items}), map(), "
+            f"{_sql_lit(cf.get('_fla_encoding_captured_v1', ''))}, "
+            f"{_sql_lit(cf.get('_fla_insight_capture_v1', ''))}, "
+            f"{_sql_lit(cf.get('bytes', ''))}, {_sql_lit(cf.get('cache', ''))}, "
+            f"{_sql_lit(cf.get('cid', ''))}, {_sql_lit(cf.get('data_segs_out', ''))}, "
+            f"{_sql_lit(cf.get('edge_cookie_compliance', ''))}, {_sql_lit(cf.get('edge_score', ''))}, "
+            f"{_sql_lit(cf.get('edge_score_exec_us', ''))}, {_sql_lit(cf.get('edge_score_l1', ''))}, "
+            f"{_sql_lit(cf.get('edge_score_l2', ''))}, {_sql_lit(cf.get('edge_score_reason', ''))}, "
+            f"{_sql_lit(cf.get('edge_score_rtt_us', ''))}, {_sql_lit(cf.get('edge_sid', ''))}, "
+            f"{_sql_lit(cf.get('ipv6', ''))}, {_sql_lit(cf.get('is_bot', ''))}, "
+            f"{_sql_lit(cf.get('is_shield', ''))}, {_sql_lit(cf.get('is_ssl', ''))}, "
+            f"{_sql_lit(cf.get('ngwaf_bot', ''))}, {_sql_lit(cf.get('ngwaf_bot_category', ''))}, "
+            f"{_sql_lit(cf.get('ngwaf_wellknown_bot', ''))}, {_sql_lit(cf.get('protocol', ''))}, "
+            f"{_sql_lit(cf.get('req_bytes', ''))}, {_sql_lit(cf.get('resp_bytes', ''))}, "
+            f"{_sql_lit(cf.get('resp_header_content_encoding', ''))}, {_sql_lit(cf.get('status', ''))}, "
+            f"{_sql_lit(cf.get('tls_version', ''))}, {_sql_lit(cf.get('ts_ms', ''))}, "
+            f"{_sql_lit(cf.get('ttl', ''))}, {_sql_lit(cf.get('waf_blocked_rules', ''))}, "
+            f"{_sql_lit(cf.get('waf_logged_rules', ''))}, {_sql_lit(cf.get('waf_req_id', ''))})"
+        )
+    sess.query(
+        "INSERT INTO request_facts ("
+        "service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+        "line_ordinal, transform_version, batch_id, publication_state, capture_v1, country, client_ip, url, "
+        "custom_fields, cmcd, _cf__fla_encoding_captured_v1, _cf__fla_insight_capture_v1, _cf_bytes, _cf_cache, "
+        "_cf_cid, _cf_data_segs_out, _cf_edge_cookie_compliance, _cf_edge_score, _cf_edge_score_exec_us, "
+        "_cf_edge_score_l1, _cf_edge_score_l2, _cf_edge_score_reason, _cf_edge_score_rtt_us, _cf_edge_sid, "
+        "_cf_ipv6, _cf_is_bot, _cf_is_shield, _cf_is_ssl, _cf_ngwaf_bot, _cf_ngwaf_bot_category, "
+        "_cf_ngwaf_wellknown_bot, _cf_protocol, _cf_req_bytes, _cf_resp_bytes, _cf_resp_header_content_encoding, "
+        "_cf_status, _cf_tls_version, _cf_ts_ms, _cf_ttl, _cf_waf_blocked_rules, _cf_waf_logged_rules, _cf_waf_req_id"
+        ") VALUES " + ", ".join(fact_values)
+    )
+    if include_rollups:
+        proj = build_request_projections(events)
+        agg_values = [
+            f"({_sql_lit(_SVC)}, {_sql_lit(datetime.fromisoformat(r['bucket_start']))}, "
+            f"{_sql_lit(r['dimension'])}, {_sql_lit(r['value'])}, {int(r['count'])}, "
+            f"'{bids['request_aggregate']}', 'visible')"
+            for r in proj.dimension_counts
+            if r["dimension"] == "status"
+        ]
+        if agg_values:
+            sess.query("INSERT INTO request_aggregates VALUES " + ", ".join(agg_values))
+        if proj.assets.dimension_rows:
+            _insert_publication(sess, bids["assets_dims"], "assets_dims")
+            dim_vals = [
+                f"({_sql_lit(_SVC)}, {_sql_lit(datetime.fromisoformat(r['bucket_start']))}, "
+                f"{_sql_lit(r['asset_type'])}, {_sql_lit(r['cache_status'])}, {_sql_lit(r['content_encoding_norm'])}, "
+                f"{r['is_compressed']}, {r['is_compressible']}, {r['requests']}, {r['bytes']}, "
+                f"{r['missing_ttl']}, {r['missing_encoding']}, {r['capture_v1']}, {r['semantic_version']}, "
+                f"'{bids['assets_dims']}', 'visible')"
+                for r in proj.assets.dimension_rows
+            ]
+            sess.query("INSERT INTO assets_minute_dims VALUES " + ", ".join(dim_vals))
+        if proj.assets.hotspot_rows:
+            _insert_publication(sess, bids["assets_hotspots"], "assets_hotspots")
+            hs_vals = [
+                f"({_sql_lit(_SVC)}, {_sql_lit(datetime.fromisoformat(r['bucket_start']))}, "
+                f"{_sql_lit(r['kind'])}, {_sql_lit(r['url'])}, {r['status']}, {_sql_lit(r['asset_type'])}, "
+                f"{r['requests']}, {r['bytes']}, {float(r['ttl_sum'])}, {r['ttl_count']}, {r['semantic_version']}, "
+                f"'{bids['assets_hotspots']}', 'visible')"
+                for r in proj.assets.hotspot_rows
+            ]
+            sess.query("INSERT INTO assets_minute_hotspots VALUES " + ", ".join(hs_vals))
+    return bids
+
+
+def _normalized_payload(resp: Any) -> dict[str, Any]:
+    data = resp.model_dump()
+    data.pop("telemetry", None)
+    return data
+
+
+def test_assets_rollup_flags_default_off_and_domain_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    assert assets_rollup_write_enabled() is False
+    assert assets_rollup_read_enabled() is False
+    assert _domain_tables("assets_dims") == (ASSETS_DIMS_TABLE,)
+    assert _domain_tables("assets_hotspots") == (ASSETS_HOTSPOTS_TABLE,)
+    assert _PUBLICATION_PARENT_DOMAINS["assets_dims"] == "request"
+    assert _PUBLICATION_PARENT_DOMAINS["assets_hotspots"] == "request"
+
+    proj_off = build_request_projections(_sample_events())
+    assert proj_off.assets.dimension_rows == ()
+    assert proj_off.assets.hotspot_rows == ()
+
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    assert assets_rollup_write_enabled() is True
+    assert assets_rollup_read_enabled() is True
+    proj_on = build_request_projections(_sample_events())
+    assert len(proj_on.assets.dimension_rows) > 0
+    assert len(proj_on.assets.hotspot_rows) > 0
+
+    neg_proj = build_request_projections(
+        (
+            {
+                "timestamp": "2026-12-20T10:01:00Z",
+                "url": "/assets/neg.json",
+                "cache": "MISS",
+                "status": "200",
+                "resp_bytes": "-50",
+            },
+        )
+    )
+    assert neg_proj.assets.dimension_rows[0]["bytes"] == 0
+    assert neg_proj.assets.hotspot_rows[0]["bytes"] == 0
+
+
+def test_batch_coordinator_publishes_assets_only_when_write_flag_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    published: list[HighScaleBatch] = []
+
+    class _FakePublisher:
+        _manifests = InMemoryBatchManifestStore()
+
+        def publish(self, batch: HighScaleBatch) -> None:
+            published.append(batch)
+
+    coordinator = HighScaleIngestController(
+        control_plane=SimpleNamespace(),  # type: ignore[arg-type]
+        archive=SimpleNamespace(),  # type: ignore[arg-type]
+        serving=SimpleNamespace(),  # type: ignore[arg-type]
+        worker_id="worker-1",
+        aggregates=_FakePublisher(),
+    )
+    events = list(_sample_events())
+
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", raising=False)
+    ok, err = coordinator._publish_aggregates_batch(_SVC, "request", "manifest-1", 1, events)
+    assert ok and err is None
+    assert "assets_dims" not in {b.domain for b in published}
+    assert "assets_hotspots" not in {b.domain for b in published}
+
+    published.clear()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "true")
+    ok, err = coordinator._publish_aggregates_batch(_SVC, "request", "manifest-2", 1, events)
+    assert ok and err is None
+    domains = {b.domain for b in published}
+    assert {"assets_dims", "assets_hotspots"} <= domains
+    assert build_batch_id_from_manifest_id("manifest-2:assets_dims") in {b.batch_id for b in published}
+    assert build_batch_id_from_manifest_id("manifest-2:assets_hotspots") in {b.batch_id for b in published}
+
+
+def test_assets_memo_key_separates_flag_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_assets_memo()
+    calls: list[str] = []
+
+    def _handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        calls.append(sql)
+        if "assets:rollup_coverage" in sql:
+            return [
+                {
+                    "dim_rows": 1,
+                    "dim_legacy": 0,
+                    "hs_legacy": 0,
+                    "pending_hotspots": 0,
+                    "uncovered_minutes": 0,
+                }
+            ]
+        return []
+
+    client = SimpleNamespace(execute=_handler, _http=SimpleNamespace(_transport=object()))
+    svc = make_ch_test_service(client, _SVC, b"")
+    req = AssetsRequest(filters={})
+
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    hs_service.assets_aggregates(svc, req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z")
+    assert any("assets:combined" in s for s in calls)
+    calls.clear()
+
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "true")
+    hs_service.assets_aggregates(svc, req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z")
+    assert any("assets:rollup_coverage" in s for s in calls)
+    assert any("assets:rollup_combined" in s for s in calls)
+
+
+def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import config as svcconfig
+
+    chdb = pytest.importorskip("chdb")
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {"service_id": _SVC})
+    monkeypatch.setattr(
+        svcconfig,
+        "active_log_field_ids",
+        lambda _cfg: ["url", "cache", "ttl", "resp_header_content_encoding", "resp_bytes", "status"],
+    )
+    sess = chdb.session.Session()
+    _init_chdb_schema(sess)
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "1")
+    bids = _seed_chdb(sess, _sample_events())
+    client = _ChdbRealClient(sess)
+    svc = make_ch_test_service(client, _SVC, b"")
+
+    for start, end, expect_rollup in (
+        ("2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z", True),
+        ("2026-12-20T10:00:30Z", "2026-12-20T10:03:40Z", True),
+        ("2026-12-20T10:00:10Z", "2026-12-20T10:00:50Z", False),
+    ):
+        _clear_assets_memo()
+        monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+        client.calls.clear()
+        raw_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start, end)
+        assert any("assets:combined" in s for s in client.calls)
+
+        _clear_assets_memo()
+        monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+        client.calls.clear()
+        rollup_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start, end)
+        assert any("assets:rollup_combined" in s for s in client.calls) is expect_rollup
+        assert any("assets:combined" in s for s in client.calls) is (not expect_rollup)
+        assert _normalized_payload(rollup_res) == _normalized_payload(raw_res)
+
+    _clear_assets_memo()
+    client.calls.clear()
+    hs_service.assets_aggregates(
+        svc,
+        AssetsRequest(filters={"country": {"mode": "include", "values": ["US"]}}),
+        "2026-12-20T10:01:00Z",
+        "2026-12-20T10:03:00Z",
+    )
+    assert any("assets:combined" in s for s in client.calls)
+    assert not any("assets:rollup_combined" in s for s in client.calls)
+
+    _clear_assets_memo()
+    client.calls.clear()
+    empty_res = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T12:00:00Z", "2026-12-20T12:05:00Z"
+    )
+    assert empty_res.asset_type_breakdown == []
+    assert empty_res.large_uncompressed_assets == []
+    assert empty_res.low_ttl_assets == []
+    assert not any("assets:combined" in s for s in client.calls)
+    assert not any("assets:rollup_combined" in s for s in client.calls)
+
+    # Uncovered minute in request_aggregates forces fallback.
+    sess.query(
+        f"INSERT INTO request_aggregates VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
+        f"'status', '200', 1, '{bids['request_aggregate']}', 'visible')"
+    )
+    _clear_assets_memo()
+    client.calls.clear()
+    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:10:00Z")
+    assert any("assets:combined" in s for s in client.calls)
+
+    # Legacy semantic_version row in assets_minute_dims forces fallback.
+    legacy_bid = str(uuid4())
+    _insert_publication(sess, legacy_bid, "assets_dims")
+    sess.query(
+        f"INSERT INTO assets_minute_dims VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        f"'API/Dynamic', 'MISS', 'uncompressed', 0, 0, 1, 100, 0, 0, 0, 0, '{legacy_bid}', 'visible')"
+    )
+    _clear_assets_memo()
+    client.calls.clear()
+    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
+    assert any("assets:combined" in s for s in client.calls)
+
+    # Recent pending assets_hotspots batch forces fallback even when dims are clean.
+    for tbl in (
+        "high_scale_batch_publications",
+        "request_facts",
+        "request_aggregates",
+        "assets_minute_dims",
+        "assets_minute_hotspots",
+    ):
+        sess.query(f"TRUNCATE TABLE {tbl}")
+    _seed_chdb(sess, _sample_events())
+    sess.query(
+        f"INSERT INTO high_scale_batch_publications VALUES ('{uuid4()}', '{_SVC}', 'assets_hotspots', "
+        "'1', 'dg', 1, 0, 0, 'pending', 1, now())"
+    )
+    _clear_assets_memo()
+    client.calls.clear()
+    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
+    assert any("assets:combined" in s for s in client.calls)
+
+    # Legacy semantic_version row in assets_minute_hotspots forces fallback.
+    sess.query("TRUNCATE TABLE high_scale_batch_publications")
+    for tbl in ("request_facts", "request_aggregates", "assets_minute_dims", "assets_minute_hotspots"):
+        sess.query(f"TRUNCATE TABLE {tbl}")
+    _seed_chdb(sess, _sample_events())
+    legacy_hs_bid = str(uuid4())
+    _insert_publication(sess, legacy_hs_bid, "assets_hotspots")
+    sess.query(
+        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        f"'large', '/old.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 0, '{legacy_hs_bid}', 'visible')"
+    )
+    _clear_assets_memo()
+    client.calls.clear()
+    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
+    assert any("assets:combined" in s for s in client.calls)

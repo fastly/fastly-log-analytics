@@ -14,8 +14,10 @@ from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PUB_STATE = {"pending": 1, "visible": 2}
+_ASSET_KIND = {"large": 1, "low_ttl": 2}
 _PACK_B = struct.Struct("<B").pack
 _PACK_b = struct.Struct("<b").pack
+_PACK_i = struct.Struct("<i").pack
 _PACK_I = struct.Struct("<I").pack
 _PACK_Q = struct.Struct("<Q").pack
 _PACK_q = struct.Struct("<q").pack
@@ -98,6 +100,19 @@ def _enc_u32(out: bytearray, value: Any) -> None:
     if isinstance(value, bool) or not isinstance(value, _INT_TYPE) or value < 0 or value > 0xFFFFFFFF:
         raise ValueError("expected UInt32")
     out.extend(_PACK_I(value))
+
+
+def _enc_i32(out: bytearray, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, _INT_TYPE) or value < -0x80000000 or value > 0x7FFFFFFF:
+        raise ValueError("expected Int32")
+    out.extend(_PACK_i(value))
+
+
+def _enc_asset_kind(out: bytearray, value: Any) -> None:
+    code = _ASSET_KIND.get(value)
+    if code is None:
+        raise ValueError("invalid assets hotspot kind")
+    out.extend(_PACK_b(code))
 
 
 def _enc_u64(out: bytearray, value: Any) -> None:
@@ -326,6 +341,38 @@ _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
         "origin_ms": _enc_f64,
         "edge_ms": _enc_f64,
         "cache": _enc_str,
+        "semantic_version": _enc_u8,
+        "batch_id": _enc_uuid,
+        "publication_state": _enc_pub_state,
+    },
+    "assets_minute_dims": {
+        "service_id": _enc_str,
+        "bucket_start": _enc_dt_s,
+        "asset_type": _enc_str,
+        "cache_status": _enc_str,
+        "content_encoding_norm": _enc_str,
+        "is_compressed": _enc_u8,
+        "is_compressible": _enc_u8,
+        "requests": _enc_u64,
+        "bytes": _enc_u64,
+        "missing_ttl": _enc_u64,
+        "missing_encoding": _enc_u64,
+        "capture_v1": _enc_u32,
+        "semantic_version": _enc_u8,
+        "batch_id": _enc_uuid,
+        "publication_state": _enc_pub_state,
+    },
+    "assets_minute_hotspots": {
+        "service_id": _enc_str,
+        "bucket_start": _enc_dt_s,
+        "kind": _enc_asset_kind,
+        "url": _enc_str,
+        "status": _enc_i32,
+        "asset_type": _enc_str,
+        "requests": _enc_u64,
+        "bytes": _enc_u64,
+        "ttl_sum": _enc_f64,
+        "ttl_count": _enc_u64,
         "semantic_version": _enc_u8,
         "batch_id": _enc_uuid,
         "publication_state": _enc_pub_state,
