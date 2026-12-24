@@ -472,7 +472,9 @@ def _rum_analytics_compute(
         )
         probe_params = {"service_id": service.service_id, "start": start, "end": end}
         if _HS_RUM_CACHE_TTL > 0:
-            wm = getattr(service, "request_watermark", None)
+            wm_raw = getattr(service, "request_watermark", None)
+            # Real ClickHouse supplies a lazy callable; skip resolving it here to avoid an extra query.
+            wm = None if callable(wm_raw) else wm_raw
             wm_key = (
                 (
                     wm.owner_epoch,

@@ -400,3 +400,23 @@ def test_rum_analytics_beacon_hash_lazy_multi_if_preserves_rounding() -> None:
     assert "toInt64(round(toUnixTimestamp64Milli(event_timestamp) / 1000.0))" in expr
     assert "concat(" not in expr
     assert "toString(" not in expr
+
+
+def test_rum_analytics_handles_callable_request_watermark_without_invoking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    def _fail_if_called() -> ServingWatermark:
+        raise AssertionError("request_watermark callable must not be resolved in _rum_probe_memo key")
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_sample_probe */" in sql:
+            return _probe(vitals=(100, 100), errors=(10, 10))
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [{"kind": "count", "beacons": 100, "pageviews": 80, "interactions": 10, "errors": 10, "sampled": 1}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    service = HighScaleService("svc-callable-wm", client, b"test-secret", _fail_if_called)
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        hs_rum.rum_analytics(service, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
+    assert any("/* rum_analytics_sample_probe */" in sql for sql, _ in client.calls)
