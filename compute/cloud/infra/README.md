@@ -38,7 +38,7 @@ create tokens. Bootstrap stores an expired placeholder and prints no setup code.
 package-only deploy (via `make cloud-deploy NAME=<install>`, or crate-local `make deploy` inside `compute/cloud/`) issues the one-time admin setup code, prints it once at the end
 of activation and records `admin_code_issued` in the inventory; later deploys
 never issue another. `admin-reset` is the only way to replace it. The admin
-enters this code on `/setup` to prove ownership and enter admin mode. New
+enters this code on `/share-login` (under **First-time setup or admin reset**; `/setup` redirects there) to prove ownership and enter admin mode. New
 admin-reset codes can take a minute or longer to reach the
 app; wait rather than resubmitting or regenerating.
 
@@ -84,7 +84,7 @@ before making any changes.
 See [`docs/disaster-recovery.md`](../../../docs/disaster-recovery.md) for the full runbook covering both recovery modes:
 
 - **Mode A (services deleted, stores survive)**: `uv run compute/cloud/infra/provision.py recover --mode relink --name <install> --inventory <path> --apply`, followed by `make cloud-deploy NAME=<install>`. Relink writes new standalone `front_key` and `cdn_key` secrets; the app reads them ahead of its secret bundle, folds them in on its next admin pass and then removes the standalone entries.
-- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete `/setup`, then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://fla-<24hex>.freetls.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
+- **Mode B (Compute services and KV Store lost, FOS bucket survives)**: bootstrap and deploy a fresh install, complete first-time setup on `/share-login` (`/setup` redirects there), then run `uv run compute/cloud/infra/provision.py recover --mode fos --base-url https://fla-<24hex>.freetls.fastly.net --service-id <sid> --bucket <bucket> --region <region> --apply` (or use **Recover from FOS** in `/admin`).
 
 Both commands default to dry-run (`"writes": false`) and read credentials only from environment variables or `getpass` prompts.
 

@@ -39,7 +39,8 @@ describe('ShareLoginForm Cloud Passkey Setup', () => {
 
     renderWithQuery(<ShareLoginForm />)
 
-    expect(await screen.findByPlaceholderText('Initial setup code (first-time admin)')).toBeInTheDocument()
+    expect(await screen.findByLabelText('First-time setup or admin reset')).toBeInTheDocument()
+    expect(screen.getByPlaceholderText('Initial setup code (first-time admin)')).toBeInTheDocument()
     expect(screen.getByTestId('cloud-passkey-signin-button')).toBeInTheDocument()
 
     await user.type(screen.getByPlaceholderText('Initial setup code (first-time admin)'), 'setup-secret-123')
@@ -74,6 +75,7 @@ describe('ShareLoginForm Cloud Passkey Setup', () => {
     await waitFor(() => {
       expect(screen.queryByRole('button', { name: 'Verify Setup Code' })).not.toBeInTheDocument()
     })
+    expect(screen.queryByLabelText('First-time setup or admin reset')).not.toBeInTheDocument()
     expect(screen.getByTestId('cloud-passkey-signin-button')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Register Admin Passkey' })).not.toBeInTheDocument()
   })

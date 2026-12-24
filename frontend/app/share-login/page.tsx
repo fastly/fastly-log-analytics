@@ -369,11 +369,21 @@ export function ShareLoginForm() {
               )}
               {!cloudSetupComplete && (
                 !isCloudSetupStep2 ? (
-                  <form onSubmit={handleCloudSetupAccept} className="space-y-2 pt-2 border-t border-border/60">
+                  <form onSubmit={handleCloudSetupAccept} className="space-y-2 pt-3 border-t border-border/60">
+                    <div className="space-y-1">
+                      <Label htmlFor="cloud-setup-code" className="text-xs font-medium">
+                        First-time setup or admin reset
+                      </Label>
+                      <p className="text-xs text-muted-foreground">
+                        Enter the one-time setup code from deploy or <code>admin-reset</code> to register an admin passkey.
+                      </p>
+                    </div>
                     <Input
+                      id="cloud-setup-code"
                       value={cloudSetupCode}
                       onChange={(e) => setCloudSetupCode(e.target.value)}
                       placeholder="Initial setup code (first-time admin)"
+                      autoComplete="off"
                       disabled={busy}
                     />
                     <Button type="submit" variant="outline" size="sm" className="w-full" disabled={busy || !cloudSetupCode.trim()}>

@@ -1369,11 +1369,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             {
                 if admin_page && matches!(request.method.as_str(), "GET" | "HEAD") && user.is_none()
                 {
-                    let redirect = Response::redirect(if auth.setup_complete()? {
-                        "/sign-in"
-                    } else {
-                        "/setup"
-                    });
+                    let redirect = Response::redirect("/share-login");
                     return Ok(if had_session_cookie {
                         clear_session_and_cdn_cookies(redirect)
                     } else {
@@ -5217,7 +5213,7 @@ mod tests {
                         assert_eq!(response.status, 303, "{method} {path}, complete={complete}");
                         assert_eq!(
                             response.headers.get("location").map(String::as_str),
-                            Some(if complete { "/sign-in" } else { "/setup" })
+                            Some("/share-login")
                         );
                     }
                     assert_eq!(

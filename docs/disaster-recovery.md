@@ -138,7 +138,7 @@ Use Mode B when both the Compute services **and** the `fla_state` KV Store are g
    make cloud-build
    make cloud-deploy NAME=fla
    ```
-3. Open `https://<install>.freetls.fastly.net/setup` (Fastly registers `<install>.global.ssl.fastly.net` and serves its paired HTTP/2 `freetls.fastly.net` origin), enter the one-time setup code printed by `make cloud-deploy`, and register your admin passkey.
+3. Open `https://<install>.freetls.fastly.net/share-login` (`/setup` redirects there; Fastly registers `<install>.global.ssl.fastly.net` and serves its paired HTTP/2 `freetls.fastly.net` origin), enter the one-time setup code printed by `make cloud-deploy` under **First-time setup or admin reset**, and register your admin passkey.
 
 ### 2. Trigger Cold-Start Recovery
 
