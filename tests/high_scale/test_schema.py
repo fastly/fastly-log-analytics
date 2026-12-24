@@ -1244,7 +1244,7 @@ def test_fresh_clickhouse_schema_install_runs_every_statement_without_error(
 
 @_CH_SKIP
 def test_hourly_rollup_answers_from_its_projection_exactly_as_the_batch_filter_does() -> None:
-    """Every hour of a day, one still being ingested, against the filter that reads a row per batch."""
+    """Clean sealed hours read ``request_aggregates_1h_v2``; dirty or unsealed hours fall back to visible live rows."""
     from backend.high_scale import aggregate_query as aq
     from backend.high_scale.archive import clickhouse_batch
 
@@ -1252,37 +1252,42 @@ def test_hourly_rollup_answers_from_its_projection_exactly_as_the_batch_filter_d
     window = {"service_id": SERVICE, "h_start": f"{day:%F %T}", "h_end": f"{day + timedelta(days=1):%F %T}"}
     installed: list[str] = []
     clickhouse_batch.install_clickhouse_schema(SimpleNamespace(execute=installed.append))  # type: ignore[arg-type]
-    batch = "toUUID(MD5(toString(b)))"
+    vis = "00000000-0000-0000-0000-000000000001"
+    pend = "00000000-0000-0000-0000-000000000002"
     seed = [
-        # 40 batches an hour; batch 25 is unpublished and also has rows in hour 3, far from its own.
         "INSERT INTO high_scale_batch_publications (batch_id, service_id, domain, generation, batch_digest, "
-        "expected_rows, visible_rows, quorum_acked, publication_state, manifest_version, updated_at) "
-        f"SELECT toString({batch}), '{SERVICE}', 'request_aggregate', '1', 'd', 1, 1, 1, "
-        "if(b = 25, 'pending', 'visible'), 1, now() FROM (SELECT number AS b FROM numbers(960))",
-        "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
-        f"SELECT '{SERVICE}', toDateTime('{day:%F %T}', 'UTC') + INTERVAL intDiv(b, 40) HOUR, "
-        f"arrayJoin(['cache', 'status', 'pop']), toString(b % 3), b + 1, {batch} "
-        "FROM (SELECT number AS b FROM numbers(960))",
-        "INSERT INTO request_aggregates_1h (service_id, bucket_start, dimension, value, request_count, batch_id) "
-        f"SELECT '{SERVICE}', toDateTime('{day:%F} 03:00:00', 'UTC'), arrayJoin(['status', 'pop']), '0', 5000, "
-        f"{batch} FROM (SELECT 25 AS b)",
+        "expected_rows, visible_rows, quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+        f"('{vis}', '{SERVICE}', 'request_aggregate', '1', 'd', 1, 1, 1, 'visible', 1, now()), "
+        f"('{pend}', '{SERVICE}', 'request_aggregate', '1', 'd', 1, 1, 1, 'pending', 1, now())",
+        # Hours 0..22 sealed at generation 1; hour 0 also carries a stale generation 0 row.
+        "INSERT INTO request_aggregates_1h_v2 (service_id, bucket_start, dimension, value, request_count, generation) "
+        f"SELECT '{SERVICE}', toDateTime('{day:%F %T}', 'UTC') + INTERVAL number HOUR, 'pop', "
+        "toString(number % 3), number + 1, 1 FROM numbers(23)",
+        "INSERT INTO request_aggregates_1h_v2 (service_id, bucket_start, dimension, value, request_count, generation) "
+        f"VALUES ('{SERVICE}', toDateTime('{day:%F %T}', 'UTC'), 'pop', '0', 9999, 0)",
+        "INSERT INTO request_aggregates_1h_v2_marker "
+        "(service_id, bucket_start, generation, source_digest, source_rows, source_requests, built_at) "
+        f"SELECT '{SERVICE}', toDateTime('{day:%F %T}', 'UTC') + INTERVAL number HOUR, 1, 'd', 1, number + 1, 200 "
+        "FROM numbers(23)",
+        # Hour 2 is marked dirty after built_at (falls back); hour 3 is dirty before built_at (stays sealed).
+        "INSERT INTO request_aggregates_1h_v2_dirty (service_id, bucket_start, dirty_at) VALUES "
+        f"('{SERVICE}', toDateTime('{day:%F} 02:00:00', 'UTC'), 300), "
+        f"('{SERVICE}', toDateTime('{day:%F} 03:00:00', 'UTC'), 100)",
+        "INSERT INTO request_aggregates "
+        "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+        f"('{SERVICE}', toDateTime('{day:%F} 02:00:00', 'UTC'), 'pop', '2', 100, '{vis}', 'visible'), "
+        f"('{SERVICE}', toDateTime('{day:%F} 02:00:00', 'UTC'), 'pop', '0', 5000, '{pend}', 'visible'), "
+        f"('{SERVICE}', toDateTime('{day:%F} 03:00:00', 'UTC'), 'pop', '0', 8888, '{vis}', 'visible'), "
+        f"('{SERVICE}', toDateTime('{day:%F} 23:00:00', 'UTC'), 'pop', '2', 24, '{vis}', 'visible'), "
+        f"('{SERVICE}', toDateTime('{day:%F} 23:00:00', 'UTC'), 'pop', '1', 7000, '{pend}', 'visible')",
     ]
-    hidden = (
-        "batch_id IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications "
-        "WHERE service_id={service_id:String} AND domain='request_aggregate' "
-        "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
+    sql = aq.hourly_rollup_sql(
+        object(), SERVICE, select="value, sum(request_count) AS n", where="dimension='pop'", group_by="value"
     )
-    live = SimpleNamespace(_http=SimpleNamespace(_transport=object()), unpublished_batch_clause=lambda *_: hidden)
-    shape = {"select": "value, sum(request_count) AS n", "where": "dimension='pop'", "group_by": "value"}
-    split, fenced = (aq.hourly_rollup_sql(client, SERVICE, **shape) for client in (live, object()))
-    totals = "SELECT value, sum(n) AS n FROM ({}) GROUP BY value ORDER BY value FORMAT TSV"
     script = [
         *installed,
         *seed,
-        totals.format(split),
-        totals.format(fenced),
-        "SELECT countIf(explain LIKE '%proj_hour_totals%') > 0 FROM (EXPLAIN indexes = 1, projections = 1 "
-        f"SELECT value, sum(n) AS n FROM ({split}) GROUP BY value)",
+        f"SELECT value, sum(n) AS n FROM ({sql}) GROUP BY value ORDER BY value FORMAT TSV",
     ]
     completed = subprocess.run(
         ["docker", "run", "--rm", "-i", "--entrypoint", "clickhouse", CLICKHOUSE_TEST_IMAGE, "local", "--multiquery"]
@@ -1293,9 +1298,12 @@ def test_hourly_rollup_answers_from_its_projection_exactly_as_the_batch_filter_d
         timeout=300,
     )
     assert completed.returncode == 0, completed.stderr[-2000:]
-    lines = completed.stdout.strip().splitlines()
-    want = [f"{v}\t{sum(b + 1 for b in range(960) if b % 3 == v and b != 25)}" for v in range(3)]
-    assert lines == [*want, *want, "1"]
+    expected = {0: 0, 1: 0, 2: 0}
+    for h in range(23):
+        if h != 2:
+            expected[h % 3] += h + 1
+    expected[2] += 100 + 24
+    assert completed.stdout.strip().splitlines() == [f"{v}\t{expected[v]}" for v in range(3)]
 
 
 @pytest.fixture

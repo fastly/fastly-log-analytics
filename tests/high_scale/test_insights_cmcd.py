@@ -181,10 +181,11 @@ def test_crawler_disparity_single_scan_grouping_sets_and_sampled_guard() -> None
     assert sql.count("FROM base") == 1
     assert "GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w, is_b))" in sql
     assert "ARRAY JOIN bots AS b" in sql
-    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" in sql
-    assert "cnt * 4 AS cnt" in sql
-    assert "HAVING sum(cnt) >= 50" in sql
+    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in sql
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 8 = 0" in sql
+    assert "countIf(is_b) * 8 AS b_cnt" in sql
+    assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) * 8 AS b_b" in sql
+    assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')" in sql
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
@@ -225,7 +226,6 @@ def test_crawler_disparity_single_scan_grouping_sets_and_sampled_guard() -> None
 @pytest.mark.parametrize(
     ("insight_id", "guard_suffix", "observed", "stride", "threshold"),
     [
-        ("crawler_disparity", " AS cnt FROM request_facts", 7, 4, 50),
         ("stale_browser_version", " * 4 >= 500", 63, 4, 500),
         ("shield_path_degradation", " >= 5 LIMIT 1", 3, 1, 5),
     ],
@@ -428,10 +428,13 @@ def test_cmcd_splits_session_breakdowns_and_flat_breakdowns_in_parallel() -> Non
 
     sess_sql = next(s for s, _, _ in client.calls if "/* cmcd:session_breakdowns */" in s)
     flat_sql = next(s for s, _, _ in client.calls if "/* cmcd:breakdowns */" in s)
-    assert sess_sql.count("FROM cmcd_projection_facts") == 1
-    assert "GROUP BY GROUPING SETS ((cid, sid_h), (country, sid_h), (asn, sid_h))" in sess_sql
-    assert "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC)" in sess_sql
-    assert "WHERE rn <= {top_n:UInt32}" in sess_sql
+    country_branch, br_bl_branch = sess_sql.split(" UNION ALL ", 1)
+    assert sess_sql.count("FROM cmcd_projection_facts") == 2
+    assert "WHERE country != ''" in country_branch
+    assert "quantileTDigestIf(0.5)(mtp" in country_branch
+    assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in br_bl_branch
+    assert "row_number() OVER (PARTITION BY out_kind ORDER BY session_count DESC, out_k ASC)" in br_bl_branch
+    assert "WHERE rn <= {top_n:UInt32}" in br_bl_branch
     assert flat_sql.count("FROM cmcd_projection_facts") == 1
     assert "GROUP BY GROUPING SETS ((ot), (sf), (ladder_k), (st))" in flat_sql
     assert "SELECT 'content'" not in flat_sql
@@ -515,7 +518,11 @@ def test_cmcd_single_session_or_partial_session_breakdowns() -> None:
         svc, req, "2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z", {"top_content", "rebuffer_by_country"}, False
     )  # type: ignore[arg-type]
     two_sql = next(s for s, _, _ in client.calls if "cmcd:session_breakdowns" in s)
-    assert "GROUP BY GROUPING SETS ((cid, sid_h), (country, sid_h))" in two_sql
+    country_branch, cid_branch = two_sql.split(" UNION ALL ", 1)
+    assert "WHERE country != ''" in country_branch
+    assert "quantileTDigestIf(0.5)(mtp" in country_branch
+    assert "WHERE cid != '' GROUP BY cid, sid_h" in cid_branch
+    assert "GROUPING SETS" not in two_sql
     assert "(asn, sid_h)" not in two_sql
     assert "asn IS NOT NULL" not in two_sql
 

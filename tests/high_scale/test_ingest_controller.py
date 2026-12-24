@@ -4790,16 +4790,16 @@ def test_security_real_ch_avoids_periodic_minute_aliasing_and_normalizes_buckets
             "overview_5in1": [
                 {
                     "bucket_ts": _EPOCH,
-                    "total_rows": 20,
-                    "tls_populated": 20,
-                    "ipv6_rows": 2,
                     "h_b_0": 12,
                     "h_b_1": 8,
                     "c_b_0": 15,
                     "c_b_1": 5,
-                    "p_map": {"H": 7, "hosting": 3, "E": 2},
-                    "top_hdr_ips": [],
                 }
+            ],
+            "proxy_dist": [
+                {"dimension": "p_type", "bucket_ts": 0, "key": "H", "cnt": 7, "cnt2": 0},
+                {"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 3, "cnt2": 0},
+                {"dimension": "p_type", "bucket_ts": 0, "key": "E", "cnt": 2, "cnt2": 0},
             ],
             "proxies_combined": [
                 {
