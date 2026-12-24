@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from collections import defaultdict
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.high_scale._common import (
@@ -344,6 +344,240 @@ def _shape_origin_summary_row(row: Mapping[str, Any]) -> dict[str, Any]:
         **_APPROX,
     )
     return _covered_summary(summary, int(row["captured"]))
+
+
+def _append_map_spans(
+    spans: list[tuple[datetime, datetime]],
+    lo_map: object,
+    hi_map: object,
+    range_start: datetime | None,
+    range_end: datetime | None,
+) -> None:
+    if (
+        not isinstance(lo_map, list | tuple)
+        or not isinstance(hi_map, list | tuple)
+        or len(lo_map) < 2
+        or len(hi_map) < 2
+    ):
+        return
+    lo_by_hr = dict(zip(lo_map[0], lo_map[1], strict=False))
+    for hr_key, hi_ts in zip(hi_map[0], hi_map[1], strict=False):
+        lo_ts = lo_by_hr.get(hr_key)
+        if lo_ts is None:
+            continue
+        lo = ensure_utc(datetime.fromtimestamp(int(lo_ts), tz=UTC)).replace(second=0, microsecond=0)
+        hi = ensure_utc(datetime.fromtimestamp(int(hi_ts), tz=UTC)).replace(second=0, microsecond=0) + timedelta(
+            minutes=1
+        )
+        if range_start is not None:
+            lo = max(lo, range_start)
+        if range_end is not None:
+            hi = min(hi, range_end)
+        if lo < hi:
+            spans.append((lo, hi))
+
+
+def _inline_legacy_spans_from_rows(
+    rows: list[dict[str, Any]],
+    start_time: str | None,
+    end_time: str | None,
+) -> list[tuple[datetime, datetime]] | None:
+    if not rows:
+        return []
+    range_start = ensure_utc(range_value(start_time)) if start_time is not None else None
+    range_end = ensure_utc(range_value(end_time)) if end_time is not None else None
+    spans: list[tuple[datetime, datetime]] = []
+    saw_key = False
+    for row in rows:
+        if "legacy_lo_map" in row and "legacy_hi_map" in row:
+            saw_key = True
+            if int(row.get("legacy_rows") or 0) > 0:
+                _append_map_spans(spans, row.get("legacy_lo_map"), row.get("legacy_hi_map"), range_start, range_end)
+        elif "legacy_lo" in row and "legacy_hi" in row:
+            saw_key = True
+            if int(row.get("legacy_rows") or 0) > 0:
+                lo = _utc_minute_bound(row.get("legacy_lo"))
+                hi_bucket = _utc_minute_bound(row.get("legacy_hi"))
+                if lo is not None and hi_bucket is not None:
+                    hi = hi_bucket + timedelta(minutes=1)
+                    if range_start is not None:
+                        lo = max(lo, range_start)
+                    if range_end is not None:
+                        hi = min(hi, range_end)
+                    if lo < hi:
+                        spans.append((lo, hi))
+    if not saw_key:
+        return None
+    return _collapse_legacy_windows(spans)
+
+
+def _summary_and_timeseries(
+    service: HighScaleService,
+    req: Any,
+    start_time: str | None,
+    end_time: str | None,
+    *,
+    legacy_event: threading.Event | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[tuple[datetime, datetime]] | None]:
+    _, metric_column, level = _resolve_timeseries_metric(req)
+    where, params = _where(service.service_id, "origin_summary", start_time, end_time)
+    bucket_minutes = int(req.bucket_minutes)
+    params["bucket_minutes"] = bucket_minutes
+    params["origin_semantic_version"] = ORIGIN_SEMANTIC_VERSION
+    use_hours = bucket_minutes > 60
+    leg_cond = "semantic_version < {origin_semantic_version:UInt8}"
+    leg_span_select = (
+        f"minMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
+        "AS legacy_lo_map, "
+        f"maxMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {leg_cond}) "
+        "AS legacy_hi_map"
+        if use_hours
+        else f"minIf(bucket_start, {leg_cond}) AS legacy_lo, maxIf(bucket_start, {leg_cond}) AS legacy_hi"
+    )
+    rows = service.client.execute(
+        "/* origin:summary_ts */ SELECT "
+        "grouping(time) AS out_is_summary, "
+        "time, "
+        "groupBitAnd(capture_v1) AS captured, "
+        f"countIf({leg_cond}) AS legacy_rows, "
+        f"{leg_span_select}, "
+        "sum(requests) AS requests, sum(misses) AS misses, sum(passes) AS passes, "
+        "sum(origin_5xx) AS origin_5xx, sum(status_count) AS status_count, "
+        f"{_sketch_select('latency', 'latency', (0.5, 0.75, 0.95, 0.99))}, "
+        f"{_sketch_select('ttlb', 'ttlb', (0.5, 0.95))}, "
+        f"{_sketch_select('overhead', 'overhead', (0.5,))}, "
+        f"{_sketch_select('bytes', 'origin_bytes', (0.5,))}, "
+        f"{_sketch_select('value', metric_column, (level,))} "
+        "FROM ("
+        "SELECT bucket_start, capture_v1, semantic_version, requests, misses, passes, origin_5xx, status_count, "
+        "latency_sk_v, latency_sk_w, ttlb_sk_v, ttlb_sk_w, overhead_sk_v, overhead_sk_w, "
+        "origin_bytes_sk_v, origin_bytes_sk_w, "
+        "toStartOfInterval(bucket_start, toIntervalMinute({bucket_minutes:UInt32})) AS time "
+        f"FROM origin_minute_summary WHERE {where}"
+        ") "
+        "GROUP BY GROUPING SETS ((time), ()) "
+        "ORDER BY out_is_summary ASC, time ASC",
+        params,
+    )
+    summary_row = next((r for r in rows if int(r.get("out_is_summary") or 0) == 1), None)
+    global_captured = int(summary_row.get("captured") or 0) if summary_row is not None else 0
+    ts_rows = [
+        {**r, "captured": global_captured, "miss_count": int(r.get("misses") or 0)}
+        for r in rows
+        if int(r.get("out_is_summary") or 0) == 0 and int(r.get("value_n") or 0) > 0
+    ]
+    legacy_spans: list[tuple[datetime, datetime]] | None = None
+    if summary_row is not None and int(summary_row.get("legacy_rows") or 0) > 0:
+        if legacy_event is not None:
+            legacy_event.set()
+        span_source = [summary_row] if use_hours else [r for r in rows if int(r.get("out_is_summary") or 0) == 0]
+        legacy_spans = _inline_legacy_spans_from_rows(span_source, start_time, end_time)
+    return (
+        _shape_origin_summary_row(summary_row or {}),
+        _shape_origin_timeseries_rows(ts_rows, metric_column=metric_column),
+        legacy_spans,
+    )
+
+
+def _hybrid_summary_and_timeseries(
+    service: HighScaleService,
+    req: Any,
+    start_time: str | None,
+    end_time: str | None,
+    facts: FactsScope,
+    epoch_pairs: list[tuple[int, int]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    fact_col, metric_column, level = _resolve_timeseries_metric(req)
+    proj_where, proj_params = _where(service.service_id, "origin_summary", start_time, end_time)
+    proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
+    params = {**proj_params, **facts.params, "bucket_minutes": int(req.bucket_minutes)}
+    proj_leg = (
+        "SELECT capture_v1 AS captured, "
+        "toStartOfInterval(bucket_start, toIntervalMinute({bucket_minutes:UInt32})) AS time, "
+        "requests, misses, passes, origin_5xx, status_count, "
+        "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w, "
+        "ttlb_sk_v, CAST(ttlb_sk_w, 'Array(UInt64)') AS ttlb_sk_w, "
+        "overhead_sk_v, CAST(overhead_sk_w, 'Array(UInt64)') AS overhead_sk_w, "
+        "origin_bytes_sk_v, CAST(origin_bytes_sk_w, 'Array(UInt64)') AS origin_bytes_sk_w, "
+        f"{metric_column}_sk_v AS value_sk_v, "
+        f"CAST({metric_column}_sk_w, 'Array(UInt64)') AS value_sk_w "
+        f"FROM origin_minute_summary WHERE {proj_where} AND NOT ({proj_excl})"
+    )
+    facts_leg = (
+        "SELECT capture_v1 AS captured, time, requests, misses, passes, origin_5xx, status_count, "
+        "lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w, "
+        "ttlb_m.1 AS ttlb_sk_v, ttlb_m.2 AS ttlb_sk_w, "
+        "ovh_m.1 AS overhead_sk_v, ovh_m.2 AS overhead_sk_w, "
+        "byt_m.1 AS origin_bytes_sk_v, byt_m.2 AS origin_bytes_sk_w, "
+        "val_m.1 AS value_sk_v, val_m.2 AS value_sk_w "
+        "FROM ("
+        "SELECT "
+        "groupBitAnd(capture_v1) AS capture_v1, "
+        "toDateTime(toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})), 'UTC') AS time, "
+        "countIf(latency_us IS NOT NULL) AS requests, "
+        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
+        "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
+        "sumMapIf([lat_c], [toUInt64(1)], lat_ok) AS lat_m, "
+        "sumMapIf([ttlb_c], [toUInt64(1)], ttlb_ok) AS ttlb_m, "
+        "sumMapIf([ovh_c], [toUInt64(1)], ovh_ok) AS ovh_m, "
+        "sumMapIf([byt_c], [toUInt64(1)], byt_ok) AS byt_m, "
+        "sumMapIf([val_c], [toUInt64(1)], val_ok) AS val_m "
+        "FROM ("
+        f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, lat_ok, ttlb_ok, ovh_ok, byt_ok, val_ok, "
+        f"{_centroid_expr('lat_v')} AS lat_c, "
+        f"{_centroid_expr('ttlb_v')} AS ttlb_c, "
+        f"{_centroid_expr('ovh_v')} AS ovh_c, "
+        f"{_centroid_expr('byt_v')} AS byt_c, "
+        f"{_centroid_expr('val_v')} AS val_c "
+        "FROM ("
+        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, "
+        "latency_us IS NOT NULL AND isFinite(ifNull(latency_us, 0.0)) AS lat_ok, "
+        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND isFinite(ifNull(ottlb_us, 0.0)) AS ttlb_ok, "
+        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL "
+        "AND isFinite(ifNull(elapsed_us - ottlb_us, 0.0)) AS ovh_ok, "
+        "latency_us IS NOT NULL AND obytes >= 0 AS byt_ok, "
+        f"latency_us IS NOT NULL AND {fact_col} IS NOT NULL AND isFinite(ifNull({fact_col}, 0.0)) AS val_ok, "
+        f"{_safe_float_expr('latency_us')} AS lat_v, "
+        f"{_safe_float_expr('ottlb_us')} AS ttlb_v, "
+        f"{_safe_float_expr('elapsed_us - ottlb_us')} AS ovh_v, "
+        "toFloat64(if(obytes >= 0, ifNull(obytes, 0), 0)) AS byt_v, "
+        f"{_safe_float_expr(fact_col)} AS val_v "
+        f"FROM {facts.base}"
+        ")"
+        ") GROUP BY time"
+        ")"
+    )
+    rows = service.client.execute(
+        "/* origin:summary_ts */ SELECT "
+        "grouping(time) AS out_is_summary, "
+        "time, "
+        "groupBitAnd(captured) AS captured, "
+        "sum(requests) AS requests, sum(misses) AS misses, sum(passes) AS passes, "
+        "sum(origin_5xx) AS origin_5xx, sum(status_count) AS status_count, "
+        f"{_sketch_select('latency', 'latency', (0.5, 0.75, 0.95, 0.99))}, "
+        f"{_sketch_select('ttlb', 'ttlb', (0.5, 0.95))}, "
+        f"{_sketch_select('overhead', 'overhead', (0.5,))}, "
+        f"{_sketch_select('bytes', 'origin_bytes', (0.5,))}, "
+        f"{_sketch_select('value', 'value', (level,))} "
+        f"FROM ({proj_leg} UNION ALL {facts_leg}) "
+        "GROUP BY GROUPING SETS ((time), ()) "
+        "ORDER BY out_is_summary ASC, time ASC",
+        params,
+    )
+    summary_row = next((r for r in rows if int(r.get("out_is_summary") or 0) == 1), None)
+    global_captured = int(summary_row.get("captured") or 0) if summary_row is not None else 0
+    ts_rows = [
+        {**r, "captured": global_captured, "miss_count": int(r.get("misses") or 0)}
+        for r in rows
+        if int(r.get("out_is_summary") or 0) == 0 and int(r.get("value_n") or 0) > 0
+    ]
+    return (
+        _shape_origin_summary_row(summary_row or {}),
+        _shape_origin_timeseries_rows(ts_rows, metric_column=metric_column),
+    )
 
 
 def _origin_summary(
@@ -1205,9 +1439,14 @@ def origin_aggregates(
         def _build_tasks(
             facts_scope: FactsScope | None,
             approx_flags: dict[str, Any],
-            legacy_ev: threading.Event | None,
+            summary_legacy_ev: threading.Event | None,
+            dims_legacy_ev: threading.Event | None,
             hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
-        ) -> tuple[list[tuple[str, Any]], bool, bool]:
+            *,
+            include_sections: set[str] | None = None,
+        ) -> tuple[list[tuple[str, Any]], bool, bool, bool]:
+            target_sections = sections if include_sections is None else include_sections
+
             def latency_rows(marker: str, dimension: str, limit: int | None = None, having: str | None = None):
                 if facts_scope is not None:
                     return _facts_latency_dimension(
@@ -1221,7 +1460,7 @@ def origin_aggregates(
                     end_time=end_time,
                     limit=limit,
                     having=having,
-                    legacy_event=legacy_ev,
+                    legacy_event=dims_legacy_ev,
                     hybrid=hybrid,
                 )
 
@@ -1275,11 +1514,34 @@ def origin_aggregates(
                 )
 
             tasks: list[tuple[str, Any]] = []
-            use_fact_summary_ts = is_real_ch and facts_scope is not None and {"summary", "timeseries"} <= sections
+            use_fact_summary_ts = (
+                is_real_ch and facts_scope is not None and {"summary", "timeseries"} <= target_sections
+            )
+            use_proj_summary_ts = is_real_ch and facts_scope is None and {"summary", "timeseries"} <= target_sections
             if use_fact_summary_ts and facts_scope is not None:
                 tasks.append(("facts_summary_ts", lambda: _facts_summary_and_timeseries(service, facts_scope, req)))
+            elif use_proj_summary_ts:
+                if hybrid is not None:
+                    h_scope, h_pairs = hybrid
+                    tasks.append(
+                        (
+                            "summary_ts",
+                            lambda: _hybrid_summary_and_timeseries(
+                                service, req, start_time, end_time, h_scope, h_pairs
+                            ),
+                        )
+                    )
+                else:
+                    tasks.append(
+                        (
+                            "summary_ts",
+                            lambda: _summary_and_timeseries(
+                                service, req, start_time, end_time, legacy_event=summary_legacy_ev
+                            ),
+                        )
+                    )
             else:
-                if "summary" in sections:
+                if "summary" in target_sections:
                     tasks.append(
                         (
                             "summary",
@@ -1287,14 +1549,14 @@ def origin_aggregates(
                                 _hybrid_summary(service, start_time, end_time, hybrid[0], hybrid[1])
                                 if hybrid is not None
                                 else (
-                                    _origin_summary(service, start_time, end_time, legacy_event=legacy_ev)
+                                    _origin_summary(service, start_time, end_time, legacy_event=summary_legacy_ev)
                                     if facts_scope is None
                                     else _facts_summary(service, facts_scope)
                                 )
                             ),
                         )
                     )
-                if "timeseries" in sections:
+                if "timeseries" in target_sections:
                     tasks.append(
                         (
                             "timeseries",
@@ -1302,14 +1564,14 @@ def origin_aggregates(
                                 _hybrid_timeseries(service, req, start_time, end_time, hybrid[0], hybrid[1])
                                 if hybrid is not None
                                 else (
-                                    _timeseries(service, req, start_time, end_time, legacy_event=legacy_ev)
+                                    _timeseries(service, req, start_time, end_time, legacy_event=summary_legacy_ev)
                                     if facts_scope is None
                                     else _facts_timeseries(service, facts_scope, req)
                                 )
                             ),
                         )
                     )
-            batched_dims = [dim for sec, dim in _DIM_SECTION_MAP if sec in sections] if is_real_ch else []
+            batched_dims = [dim for sec, dim in _DIM_SECTION_MAP if sec in target_sections] if is_real_ch else []
             use_dim_batch = len(batched_dims) >= 2
             if use_dim_batch and facts_scope is not None:
                 tasks.append(
@@ -1337,41 +1599,43 @@ def origin_aggregates(
                             end_time=end_time,
                             min_requests=min_requests,
                             per_dim_limit=per_dim_limit,
-                            legacy_event=legacy_ev,
+                            legacy_event=dims_legacy_ev,
                             hybrid=hybrid,
                         ),
                     )
                 )
             else:
-                if "slow_urls" in sections:
+                if "slow_urls" in target_sections:
                     tasks.append(
                         (
                             "slow_urls",
                             lambda: (
-                                _slow_urls(service, req, start_time, end_time, legacy_event=legacy_ev, hybrid=hybrid)
+                                _slow_urls(
+                                    service, req, start_time, end_time, legacy_event=dims_legacy_ev, hybrid=hybrid
+                                )
                                 if facts_scope is None
                                 else _facts_slow_urls(service, facts_scope, req)
                             ),
                         )
                     )
-                if "status_codes" in sections:
+                if "status_codes" in target_sections:
                     tasks.append(
                         (
                             "status_codes",
                             lambda: (
-                                _status_codes(service, start_time, end_time, legacy_event=legacy_ev, hybrid=hybrid)
+                                _status_codes(service, start_time, end_time, legacy_event=dims_legacy_ev, hybrid=hybrid)
                                 if facts_scope is None
                                 else _facts_status_codes(service, facts_scope)
                             ),
                         )
                     )
-                if "path_breakdown" in sections:
+                if "path_breakdown" in target_sections:
                     tasks.append(("path_breakdown", _build_path_breakdown))
-                if "pop_latency" in sections:
+                if "pop_latency" in target_sections:
                     tasks.append(("pop_latency", _build_pop_latency))
-                if "ip_health" in sections:
+                if "ip_health" in target_sections:
                     tasks.append(("ip_health", _build_ip_health))
-            return tasks, use_dim_batch, use_fact_summary_ts
+            return tasks, use_dim_batch, use_fact_summary_ts, use_proj_summary_ts
 
         def _shape_dim_batch(res: dict[str, Any], approx_flags: dict[str, Any], *, facts_mode: bool) -> None:
             grouped = res.pop("dimensions_batch", {})
@@ -1450,16 +1714,33 @@ def origin_aggregates(
                 )
 
         def _unpack_batched(
-            res: dict[str, Any], approx_flags: dict[str, Any], *, dim_batch: bool, summary_ts: bool, facts_mode: bool
-        ) -> None:
+            res: dict[str, Any],
+            approx_flags: dict[str, Any],
+            *,
+            dim_batch: bool,
+            summary_ts: bool,
+            proj_summary_ts: bool,
+            facts_mode: bool,
+        ) -> list[tuple[datetime, datetime]] | None:
+            inline_sum_spans: list[tuple[datetime, datetime]] | None = None
             if summary_ts and "facts_summary_ts" in res:
                 res["summary"], res["timeseries"] = res.pop("facts_summary_ts")
+            if proj_summary_ts and "summary_ts" in res:
+                unpacked = res.pop("summary_ts")
+                if len(unpacked) == 3:
+                    res["summary"], res["timeseries"], inline_sum_spans = unpacked
+                else:
+                    res["summary"], res["timeseries"] = unpacked
             if dim_batch:
                 _shape_dim_batch(res, approx_flags, facts_mode=facts_mode)
+            return inline_sum_spans
 
         approx = _APPROX if facts is None else _NOT_APPROX
-        legacy_event = threading.Event() if facts is None else None
-        tasks, use_dim_batch, use_fact_summary_ts = _build_tasks(facts, approx, legacy_event)
+        summary_legacy_event = threading.Event() if facts is None else None
+        dims_legacy_event = threading.Event() if facts is None else None
+        tasks, use_dim_batch, use_fact_summary_ts, use_proj_summary_ts = _build_tasks(
+            facts, approx, summary_legacy_event, dims_legacy_event
+        )
         if facts is None:
             leg_where, leg_params = build_published_facts_where(
                 service.service_id, start_time, end_time, end_inclusive=False
@@ -1483,41 +1764,153 @@ def origin_aggregates(
             result = trace.run_parallel(tasks, source="fact")
 
         legacy_requests = result.pop("legacy_requests", None)
-        _unpack_batched(
-            result, approx, dim_batch=use_dim_batch, summary_ts=use_fact_summary_ts, facts_mode=facts is not None
+        inline_sum_spans = _unpack_batched(
+            result,
+            approx,
+            dim_batch=use_dim_batch,
+            summary_ts=use_fact_summary_ts,
+            proj_summary_ts=use_proj_summary_ts,
+            facts_mode=facts is not None,
         )
 
-        if facts is None and legacy_event is not None and legacy_event.is_set():
-            windows = trace.run(
-                "legacy_windows",
-                lambda: _legacy_windows(
-                    service,
-                    start_time,
-                    end_time,
-                    include_summary=bool(sections & _SUMMARY_SECTIONS),
-                    include_dimensions=bool(sections & _DIM_SECTIONS),
-                ),
-                source="projection",
-                activity="overhead",
-            )
-            if not windows or _covers_full_window(windows, start_time, end_time):
-                facts = _facts_scope(service, start_time, end_time, req.filters)
-                approx = _NOT_APPROX
-                fact_tasks, fact_dim_batch, fact_summary_ts = _build_tasks(facts, approx, None)
-                result = trace.run_parallel(fact_tasks, source="fact")
-                _unpack_batched(result, approx, dim_batch=fact_dim_batch, summary_ts=fact_summary_ts, facts_mode=True)
+        sum_is_legacy = facts is None and summary_legacy_event is not None and summary_legacy_event.is_set()
+        dims_is_legacy = facts is None and dims_legacy_event is not None and dims_legacy_event.is_set()
+        if sum_is_legacy or dims_is_legacy:
+            sum_windows: list[tuple[datetime, datetime]] = []
+            dims_windows: list[tuple[datetime, datetime]] = []
+            if sum_is_legacy and dims_is_legacy:
+                if inline_sum_spans is not None:
+                    sum_windows = inline_sum_spans
+                    dims_windows = trace.run(
+                        "legacy_windows",
+                        lambda: _legacy_windows(
+                            service, start_time, end_time, include_summary=False, include_dimensions=True
+                        ),
+                        source="projection",
+                        activity="overhead",
+                    )
+                else:
+                    shared_windows = trace.run(
+                        "legacy_windows",
+                        lambda: _legacy_windows(
+                            service,
+                            start_time,
+                            end_time,
+                            include_summary=bool(sections & _SUMMARY_SECTIONS),
+                            include_dimensions=bool(sections & _DIM_SECTIONS),
+                        ),
+                        source="projection",
+                        activity="overhead",
+                    )
+                    sum_windows = shared_windows
+                    dims_windows = shared_windows
+            elif sum_is_legacy:
+                if inline_sum_spans is not None:
+                    sum_windows = inline_sum_spans
+                else:
+                    sum_windows = trace.run(
+                        "legacy_windows",
+                        lambda: _legacy_windows(
+                            service, start_time, end_time, include_summary=True, include_dimensions=False
+                        ),
+                        source="projection",
+                        activity="overhead",
+                    )
             else:
-                epoch_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in windows]
-                hybrid_facts = _legacy_facts_scope(service, start_time, end_time, req.filters, epoch_pairs)
-                hybrid_tasks, hybrid_dim_batch, _ = _build_tasks(
-                    None, _APPROX, None, hybrid=(hybrid_facts, epoch_pairs)
+                dims_windows = trace.run(
+                    "legacy_windows",
+                    lambda: _legacy_windows(
+                        service, start_time, end_time, include_summary=False, include_dimensions=True
+                    ),
+                    source="projection",
+                    activity="overhead",
                 )
-                result = trace.run_parallel(hybrid_tasks, source="fact")
-                _unpack_batched(result, _APPROX, dim_batch=hybrid_dim_batch, summary_ts=False, facts_mode=False)
-                if legacy_requests and any(section.get("has_data") for section in result.values()):
-                    empty = empty_origin_aggregates(include_has_data=False)
-                    empty["summary"] = empty_origin_summary()
-                    result = {section: empty[section] for section in result}
+
+            def _run_group(group_sections: set[str], group_windows: list[tuple[datetime, datetime]]) -> bool:
+                if not group_sections:
+                    return False
+                if not group_windows or _covers_full_window(group_windows, start_time, end_time):
+                    group_facts = _facts_scope(service, start_time, end_time, req.filters)
+                    g_tasks, g_dim_batch, g_fact_sum_ts, g_proj_sum_ts = _build_tasks(
+                        group_facts, _NOT_APPROX, None, None, include_sections=group_sections
+                    )
+                    g_res = trace.run_parallel(g_tasks, source="fact")
+                    _unpack_batched(
+                        g_res,
+                        _NOT_APPROX,
+                        dim_batch=g_dim_batch,
+                        summary_ts=g_fact_sum_ts,
+                        proj_summary_ts=g_proj_sum_ts,
+                        facts_mode=True,
+                    )
+                    result.update(g_res)
+                    return False
+                epoch_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in group_windows]
+                hybrid_facts = _legacy_facts_scope(service, start_time, end_time, req.filters, epoch_pairs)
+                g_tasks, g_dim_batch, g_fact_sum_ts, g_proj_sum_ts = _build_tasks(
+                    None,
+                    _APPROX,
+                    None,
+                    None,
+                    hybrid=(hybrid_facts, epoch_pairs),
+                    include_sections=group_sections,
+                )
+                g_res = trace.run_parallel(g_tasks, source="fact")
+                _unpack_batched(
+                    g_res,
+                    _APPROX,
+                    dim_batch=g_dim_batch,
+                    summary_ts=g_fact_sum_ts,
+                    proj_summary_ts=g_proj_sum_ts,
+                    facts_mode=False,
+                )
+                result.update(g_res)
+                return True
+
+            sum_secs = sections & _SUMMARY_SECTIONS if sum_is_legacy else set()
+            dim_secs = sections & _DIM_SECTIONS if dims_is_legacy else set()
+            used_hybrid = False
+            if sum_secs and dim_secs and sum_windows == dims_windows:
+                used_hybrid = _run_group(sum_secs | dim_secs, sum_windows)
+            elif sum_secs and dim_secs:
+                combined_tasks: list[tuple[str, Any]] = []
+                group_meta: list[tuple[bool, bool, bool, bool, bool]] = []
+                for g_secs, g_wins in ((sum_secs, sum_windows), (dim_secs, dims_windows)):
+                    if not g_wins or _covers_full_window(g_wins, start_time, end_time):
+                        g_facts = _facts_scope(service, start_time, end_time, req.filters)
+                        g_tasks, g_db, g_fst, g_pst = _build_tasks(
+                            g_facts, _NOT_APPROX, None, None, include_sections=g_secs
+                        )
+                        group_meta.append((g_db, g_fst, g_pst, True, False))
+                    else:
+                        g_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in g_wins]
+                        g_hf = _legacy_facts_scope(service, start_time, end_time, req.filters, g_pairs)
+                        g_tasks, g_db, g_fst, g_pst = _build_tasks(
+                            None, _APPROX, None, None, hybrid=(g_hf, g_pairs), include_sections=g_secs
+                        )
+                        group_meta.append((g_db, g_fst, g_pst, False, True))
+                    combined_tasks.extend(g_tasks)
+                g_res = trace.run_parallel(combined_tasks, source="fact")
+                for g_db, g_fst, g_pst, g_fm, g_hyb in group_meta:
+                    _unpack_batched(
+                        g_res,
+                        _NOT_APPROX if g_fm else _APPROX,
+                        dim_batch=g_db,
+                        summary_ts=g_fst,
+                        proj_summary_ts=g_pst,
+                        facts_mode=g_fm,
+                    )
+                    used_hybrid = used_hybrid or g_hyb
+                result.update(g_res)
+            else:
+                if sum_secs:
+                    used_hybrid = _run_group(sum_secs, sum_windows) or used_hybrid
+                if dim_secs:
+                    used_hybrid = _run_group(dim_secs, dims_windows) or used_hybrid
+            if used_hybrid and legacy_requests and any(section.get("has_data") for section in result.values()):
+                empty = empty_origin_aggregates(include_has_data=False)
+                empty["summary"] = empty_origin_summary()
+                result = {section: empty[section] for section in result}
         elif facts is None and legacy_requests and any(section.get("has_data") for section in result.values()):
             empty = empty_origin_aggregates(include_has_data=False)
             empty["summary"] = empty_origin_summary()

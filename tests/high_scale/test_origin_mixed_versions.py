@@ -420,19 +420,31 @@ def test_origin_mixed_legacy_and_v2_30d_scopes_facts_scan_and_matches_full_v2(tm
     }
     assert "/poison-must-not-be-scanned" not in {r["url"] for r in mixed["slow_urls"]["rows"]}
 
-    expected_windows = [
+    sum_expected = [(int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in sorted(leg_sum)]
+    dim_expected = [(int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in sorted(leg_dim)]
+    union_expected = [
         (int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in sorted(leg_sum | leg_dim)
     ]
-    expected_range_sql = pk_range_or_expr(expected_windows, column="event_timestamp")
-    expected_proj_excl_sql = f"NOT ({pk_range_or_expr(expected_windows, column='bucket_start')})"
     fact_section_sqls = [
         sql for sql in mixed_client.calls if "request_facts" in sql and "origin:legacy_requests" not in sql
     ]
     assert fact_section_sqls
     for sql in fact_section_sqls:
-        assert expected_range_sql in sql
-        assert expected_proj_excl_sql in sql
+        if real_ch:
+            wins = sum_expected if "origin_minute_summary" in sql else dim_expected
+        else:
+            wins = union_expected
+        assert pk_range_or_expr(wins, column="event_timestamp") in sql
+        assert f"NOT ({pk_range_or_expr(wins, column='bucket_start')})" in sql
     assert any("origin:legacy_windows" in sql for sql in mixed_client.calls)
+    if real_ch:
+        assert len(pure_client.calls) == 3
+        assert any("origin:summary_ts" in sql for sql in pure_client.calls)
+        assert len(mixed_client.calls) == 6
+        assert sum("origin:summary_ts" in sql for sql in fact_section_sqls) == 1
+        assert sum("origin:dimensions_batch" in sql for sql in fact_section_sqls) == 1
+        leg_win_sqls = [sql for sql in mixed_client.calls if "origin:legacy_windows" in sql]
+        assert len(leg_win_sqls) == 1 and "origin_minute_summary" not in leg_win_sqls[0]
 
 
 def test_origin_mixed_capture_zero_in_legacy_or_v2_suppresses_window(tmp_path: Path) -> None:
@@ -541,3 +553,58 @@ def test_origin_mixed_unbounded_and_gap_window_collapsing(tmp_path: Path) -> Non
     # Every original span must be covered by some collapsed span.
     for lo, hi in spans:
         assert any(c_lo <= lo and hi <= c_hi for c_lo, c_hi in collapsed)
+
+
+def test_origin_single_table_legacy_leaves_clean_table_on_wave1(tmp_path: Path) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=30)
+    rows, leg_sum, leg_dim = _build_30d_rows(base)
+    db = _init_db(tmp_path / "single-tbl", "svc-sum-only")
+    try:
+        _seed_dataset(db, "svc-sum-only", rows, legacy_summary_minutes=leg_sum, legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-dim-only", rows, legacy_summary_minutes=set(), legacy_dim_minutes=leg_dim)
+        _seed_dataset(db, "svc-pure", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        req = OriginAggregatesRequest(
+            bucket_minutes=1440,
+            slow_urls_min_requests=10,
+            slow_urls_limit=20,
+            pop_latency_limit=20,
+            ip_health_limit=20,
+            timeseries_metric="ttfb",
+            timeseries_percentile="p95",
+        )
+        c_sum = _RecordingClient(db, real_ch=True)
+        c_dim = _RecordingClient(db, real_ch=True)
+        c_pure = _RecordingClient(db, real_ch=True)
+        r_sum = origin_aggregates(
+            make_ch_test_service(c_sum, "svc-sum-only", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        r_dim = origin_aggregates(
+            make_ch_test_service(c_dim, "svc-dim-only", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        r_pure = origin_aggregates(
+            make_ch_test_service(c_pure, "svc-pure", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+    finally:
+        db.close()
+
+    assert _strip_timing(r_sum) == _strip_timing(r_pure)
+    assert _strip_timing(r_dim) == _strip_timing(r_pure)
+    assert not any("origin:legacy_windows" in sql for sql in c_sum.calls)
+    sum_facts = [sql for sql in c_sum.calls if "request_facts" in sql and "origin:legacy_requests" not in sql]
+    assert len(sum_facts) == 1 and "origin:summary_ts" in sum_facts[0]
+    dim_facts = [sql for sql in c_dim.calls if "request_facts" in sql and "origin:legacy_requests" not in sql]
+    assert len(dim_facts) == 1 and "origin:dimensions_batch" in dim_facts[0]

@@ -727,3 +727,40 @@ def test_performance_mixed_full_window_and_empty_windows_use_raw_fallback(tmp_pa
         assert len(fallback_sqls) == 2
         assert all("performance_minute_" not in s for s in fallback_sqls)
     assert _strip_meta(res_race.model_dump()) == _strip_meta(res_full.model_dump())
+
+
+def test_performance_summary_only_legacy_30d_skips_legacy_windows(tmp_path: Path) -> None:
+    _perf_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=30)
+    rows, _, leg_wf, leg_ttl = _build_30d_rows(base)
+    db = _init_db(tmp_path / "sum-only-30d")
+    try:
+        _seed_dataset(db, "svc-sum", rows, legacy_wf_minutes=leg_wf, legacy_ttl_minutes=leg_ttl)
+        _seed_dataset(db, "svc-pure", rows)
+        c_sum = _RecordingClient(db, real_ch=True)
+        c_pure = _RecordingClient(db, real_ch=True)
+        r_sum = performance_aggregates(
+            make_ch_test_service(c_sum, "svc-sum", b""),
+            PerformanceRequest(sort_by="p95"),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"ttl_dist", "waterfall"},
+        )
+        r_pure = performance_aggregates(
+            make_ch_test_service(c_pure, "svc-pure", b""),
+            PerformanceRequest(sort_by="p95"),
+            base.isoformat(),
+            end.isoformat(),
+            sections={"ttl_dist", "waterfall"},
+        )
+    finally:
+        db.close()
+
+    assert _strip_meta(r_sum.model_dump()) == _strip_meta(r_pure.model_dump())
+    assert len(c_sum.calls) == 2
+    assert not any("perf:legacy_windows" in sql for sql in c_sum.calls)
+    wf_wins = sorted((int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in leg_wf)
+    ttl_wins = sorted((int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m in leg_ttl)
+    assert pk_range_or_expr(wf_wins, column="event_timestamp") in c_sum.calls[1]
+    assert pk_range_or_expr(ttl_wins, column="event_timestamp") in c_sum.calls[1]

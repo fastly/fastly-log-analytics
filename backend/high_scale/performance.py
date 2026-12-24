@@ -39,6 +39,7 @@ from backend.high_scale._common import percentiles as _percentiles
 from backend.high_scale._common import sketch as _sketch
 from backend.high_scale._common import text as _text
 from backend.high_scale.origin import (
+    _append_map_spans,
     _centroid_expr,
     _collapse_legacy_windows,
     _covers_full_window,
@@ -511,6 +512,88 @@ def _legacy_dim_windows(
     return _collapse_legacy_windows(spans)
 
 
+def _legacy_summary_spans_from_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    include_waterfall: bool,
+    include_ttl: bool,
+    range_start: datetime | None,
+    range_end: datetime | None,
+) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]]] | None:
+    """Extract collapsed legacy spans from inline ``perf:ttl_waterfall`` / ``ttl_dist`` / ``waterfall`` rows."""
+    if not rows:
+        return [], []
+    sample = rows[0]
+    wf_has_bounds = "wf_legacy_lo" in sample and "wf_legacy_hi" in sample
+    wf_has_map = "wf_legacy_lo_map" in sample and "wf_legacy_hi_map" in sample
+    ttl_has_bounds = "ttl_legacy_lo" in sample and "ttl_legacy_hi" in sample
+    ttl_has_map = "ttl_legacy_lo_map" in sample and "ttl_legacy_hi_map" in sample
+    if (include_waterfall and not (wf_has_bounds or wf_has_map)) or (
+        include_ttl and not (ttl_has_bounds or ttl_has_map)
+    ):
+        return None
+    wf_spans: list[tuple[datetime, datetime]] = []
+    ttl_spans: list[tuple[datetime, datetime]] = []
+    for row in rows:
+        if include_waterfall and int(row.get("legacy_rows") or 0) > 0:
+            if wf_has_map:
+                _append_map_spans(
+                    wf_spans, row.get("wf_legacy_lo_map"), row.get("wf_legacy_hi_map"), range_start, range_end
+                )
+            else:
+                _append_clipped_span(wf_spans, row.get("wf_legacy_lo"), row.get("wf_legacy_hi"), range_start, range_end)
+        if include_ttl and int(row.get("ttl_legacy_rows") or 0) > 0:
+            if ttl_has_map:
+                _append_map_spans(
+                    ttl_spans, row.get("ttl_legacy_lo_map"), row.get("ttl_legacy_hi_map"), range_start, range_end
+                )
+            else:
+                _append_clipped_span(
+                    ttl_spans, row.get("ttl_legacy_lo"), row.get("ttl_legacy_hi"), range_start, range_end
+                )
+    return _collapse_legacy_windows(wf_spans), _collapse_legacy_windows(ttl_spans)
+
+
+def _inline_legacy_summary_selects(
+    *,
+    include_waterfall: bool,
+    include_ttl: bool,
+    use_hours: bool,
+) -> list[str]:
+    selects: list[str] = []
+    if include_waterfall:
+        wf_cond = "semantic_version < {waterfall_semantic_version:UInt8}"
+        selects.append(f"countIf({wf_cond}) AS legacy_rows")
+        if use_hours:
+            selects.append(
+                f"minMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {wf_cond}) "
+                "AS wf_legacy_lo_map"
+            )
+            selects.append(
+                f"maxMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {wf_cond}) "
+                "AS wf_legacy_hi_map"
+            )
+        else:
+            selects.append(f"minIf(bucket_start, {wf_cond}) AS wf_legacy_lo")
+            selects.append(f"maxIf(bucket_start, {wf_cond}) AS wf_legacy_hi")
+    if include_ttl:
+        ttl_cond = "ttl_semantic_version < {ttl_semantic_version:UInt8}"
+        selects.append(f"countIf({ttl_cond}) AS ttl_legacy_rows")
+        if use_hours:
+            selects.append(
+                f"minMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {ttl_cond}) "
+                "AS ttl_legacy_lo_map"
+            )
+            selects.append(
+                f"maxMapIf([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)], {ttl_cond}) "
+                "AS ttl_legacy_hi_map"
+            )
+        else:
+            selects.append(f"minIf(bucket_start, {ttl_cond}) AS ttl_legacy_lo")
+            selects.append(f"maxIf(bucket_start, {ttl_cond}) AS ttl_legacy_hi")
+    return selects
+
+
 def _legacy_summary_windows(
     service: HighScaleService,
     start_time: str | None,
@@ -589,9 +672,9 @@ def _hybrid_dim_percentile_rows(
     params = {**proj_params, **facts_params, "limit": _TOP_N}
     key = "custom_fields['asn']" if dimension == "asn" else "url"
     key_order = _key_tie_order_sql(dimension == "asn")
-    p50_expr = _hist_nearest_rank_us_sql("0.5")
-    p95_expr = _hist_nearest_rank_us_sql("0.95")
-    p99_expr = _hist_nearest_rank_us_sql("0.99")
+    p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
+    p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
+    p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
     proj_leg = (
         "SELECT value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w "
@@ -626,15 +709,12 @@ def _hybrid_dim_percentile_rows(
         f"round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
         f"round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
         "FROM ("
-        "  SELECT *, arrayCumSum(x -> toUInt64(x.2), sk_pairs) AS cum_w, "
-        "  arraySum(x -> toUInt64(x.2), sk_pairs) AS total_w "
-        "  FROM ("
-        "    SELECT value, sum(latency_count) AS req_count, sum(latency_sum_ms) AS sum_us, "
-        "    min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
-        "    arraySort(x -> x.1, arrayZip(groupArrayArray(latency_sk_v), groupArrayArray(latency_sk_w))) AS sk_pairs "
-        f"    FROM ({proj_leg} UNION ALL {facts_leg}) GROUP BY value "
-        f"    HAVING req_count > {min_requests}"
-        "  )"
+        "  SELECT value, sum(latency_count) AS req_count, sum(latency_sum_ms) AS sum_us, "
+        "  min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
+        "  sumArray(latency_sk_w) AS total_w, "
+        "  quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
+        f"  FROM ({proj_leg} UNION ALL {facts_leg}) GROUP BY value "
+        f"  HAVING req_count > {min_requests}"
         ") "
         f"ORDER BY {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {key_order} "
         "LIMIT {limit:UInt32}",
@@ -668,9 +748,9 @@ def _hybrid_dim_percentile_batch(
     val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
     min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
     tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
-    p50_expr = _hist_nearest_rank_us_sql("0.5")
-    p95_expr = _hist_nearest_rank_us_sql("0.95")
-    p99_expr = _hist_nearest_rank_us_sql("0.99")
+    p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
+    p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
+    p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
     proj_leg = (
         "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w "
@@ -704,32 +784,21 @@ def _hybrid_dim_percentile_batch(
     )
     rows = service.client.execute(
         "/* perf:top_dims_fallback */ "
-        "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms "
+        "SELECT dimension, value, req_count, "
+        "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+        f"round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
+        f"round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
+        f"round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
         "FROM ("
-        "  SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms, "
-        f"  row_number() OVER (PARTITION BY dimension ORDER BY {sort_column} DESC NULLS LAST, "
-        f"  avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}) AS rn "
-        "  FROM ("
-        "    SELECT dimension, value, req_count, "
-        "    round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
-        f"    round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
-        f"    round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
-        f"    round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
-        "    FROM ("
-        "      SELECT *, arrayCumSum(x -> toUInt64(x.2), sk_pairs) AS cum_w, "
-        "      arraySum(x -> toUInt64(x.2), sk_pairs) AS total_w "
-        "      FROM ("
-        "        SELECT dimension, value, sum(latency_count) AS req_count, sum(latency_sum_ms) AS sum_us, "
-        "        min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
-        "        arraySort(x -> x.1, arrayZip(groupArrayArray(latency_sk_v), groupArrayArray(latency_sk_w))) AS sk_pairs "
-        f"        FROM ({proj_leg} UNION ALL {facts_leg}) "
-        f"        GROUP BY dimension, value HAVING req_count > {min_reqs_expr}"
-        "      )"
-        "    )"
-        "  )"
+        "  SELECT dimension, value, sum(latency_count) AS req_count, sum(latency_sum_ms) AS sum_us, "
+        "  min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
+        "  sumArray(latency_sk_w) AS total_w, "
+        "  quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
+        f"  FROM ({proj_leg} UNION ALL {facts_leg}) "
+        f"  GROUP BY dimension, value HAVING req_count > {min_reqs_expr}"
         ") "
-        "WHERE rn <= {limit:UInt32} "
-        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}",
+        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+        "LIMIT {limit:UInt32} BY dimension",
         params,
     )
     grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
@@ -748,18 +817,23 @@ def _key_tie_order_sql(is_asn: bool) -> str:
     return "toInt64OrNull(value) ASC NULLS LAST, value ASC" if is_asn else "value ASC"
 
 
-def _hist_nearest_rank_us_sql(q: str) -> str:
+def _hist_nearest_rank_q_us_sql(q: str, mid_expr: str) -> str:
     """Nearest-rank quantile matching Cloud ``Histogram.quantile(q)`` with min/max clamping."""
     rank = f"greatest(toUInt64(1), least(total_w, toUInt64(ceil({q} * toFloat64(total_w)))))"
-    mid = f"arrayFirst((p, c) -> c >= {rank}, sk_pairs, cum_w).1"
     return (
         f"multiIf("
         f"{rank} = 1 AND min_us IS NOT NULL, min_us, "
         f"{rank} = total_w AND max_us IS NOT NULL, max_us, "
-        f"{mid} <= 0 AND min_us IS NOT NULL, min_us, "
-        f"min_us IS NOT NULL AND max_us IS NOT NULL, greatest(min_us, least(max_us, {mid})), "
-        f"{mid})"
+        f"{mid_expr} <= 0 AND min_us IS NOT NULL, min_us, "
+        f"min_us IS NOT NULL AND max_us IS NOT NULL, greatest(min_us, least(max_us, {mid_expr})), "
+        f"{mid_expr})"
     )
+
+
+def _hist_nearest_rank_us_sql(q: str) -> str:
+    """Nearest-rank quantile matching Cloud ``Histogram.quantile(q)`` with min/max clamping."""
+    rank = f"greatest(toUInt64(1), least(total_w, toUInt64(ceil({q} * toFloat64(total_w)))))"
+    return _hist_nearest_rank_q_us_sql(q, f"arrayFirst((p, c) -> c >= {rank}, sk_pairs, cum_w).1")
 
 
 def _facts_histogram_percentile_rows(
@@ -912,6 +986,92 @@ def _facts_histogram_percentile_batch(
         "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
     )
     rows = service.client.execute(sql, params)
+    grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
+    for row in rows:
+        dim = str(row.get("dimension") or "")
+        if dim in grouped:
+            grouped[dim].append(row)
+    return grouped
+
+
+def _projection_percentile_batch(
+    service: HighScaleService,
+    *,
+    dimensions: list[str],
+    start_time: str | None,
+    end_time: str | None,
+    sort_column: str,
+    edges: _MinuteEdges | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Compute top-N URL and ASN latency percentiles in one ``performance_minute_dimensions`` scan."""
+    where, params = _where(service.service_id, "performance_dimensions", start_time, end_time)
+    placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(dimensions)))
+    params.update({f"dim_{i}": d for i, d in enumerate(dimensions)})
+    params["limit"] = _TOP_N
+    params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
+    source = f"performance_minute_dimensions WHERE {where} AND dimension IN ({placeholders})"
+    if edges:
+        params.update(edges.params)
+        key_projections = [
+            ("asn_key", "custom_fields['asn']") if d == "asn" else ("url_key", "url") for d in dimensions
+        ]
+        gsets = [f"({key_alias})" for key_alias, _ in key_projections]
+        dim_arms = ", ".join(
+            f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
+        )
+        val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
+        edge_leg = (
+            "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count, "
+            "toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
+            "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w, "
+            "{dimensions_semantic_version:UInt8} AS semantic_version "
+            "FROM ("
+            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
+            "  count() AS cnt, sum(us) AS sum_us, min(us) AS min_us, max(us) AS max_us, "
+            "  sumMap([assumeNotNull(us)], [toUInt32(1)]) AS lat_m "
+            "  FROM ("
+            f"    SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
+            f"    toFloat64OrNull(custom_fields['elapsed']) AS us FROM request_facts WHERE {edges.where}"
+            "  ) "
+            "  WHERE us IS NOT NULL AND isFinite(us) "
+            f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+            "  HAVING out_dim != '' AND out_val != ''"
+            ")"
+        )
+        source = (
+            "(SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
+            "latency_sk_v, latency_sk_w, semantic_version "
+            f"FROM {source} UNION ALL {edge_leg})"
+        )
+    min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
+    tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
+    p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
+    p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
+    p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+    rows = service.client.execute(
+        "/* perf:top_dims */ "
+        "SELECT dimension, value, req_count, "
+        "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+        f"round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
+        f"round(if(total_w > 0 AND total_w >= req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
+        f"round(if(total_w > 0 AND total_w >= req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms, "
+        "sum(grp_legacy_rows) OVER (PARTITION BY dimension) AS legacy_rows "
+        "FROM ("
+        "  SELECT dimension, value, "
+        "  sum(latency_count) AS req_count, "
+        "  sum(latency_sum_ms) AS sum_us, "
+        "  min(latency_min_us) AS min_us, "
+        "  max(latency_max_us) AS max_us, "
+        "  countIf(semantic_version < {dimensions_semantic_version:UInt8}) AS grp_legacy_rows, "
+        "  sumArray(latency_sk_w) AS total_w, "
+        "  quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
+        f"  FROM {source} GROUP BY dimension, value "
+        f"  HAVING req_count > {min_reqs_expr}"
+        ") "
+        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+        "LIMIT {limit:UInt32} BY dimension",
+        params,
+    )
     grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
     for row in rows:
         dim = str(row.get("dimension") or "")
@@ -1113,12 +1273,14 @@ def _shape_ttl_summary_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str,
 def _ttl_facts_totals(where: str) -> str:
     ttl_ok = "ttl_val IS NOT NULL AND isFinite(ttl_val)"
     return (
-        f"SELECT countIf({ttl_ok} AND ttl_val < 60) AS ttl_lt_60s, "
-        f"countIf({ttl_ok} AND ttl_val >= 60 AND ttl_val < 3600) AS ttl_1m_1h, "
-        f"countIf({ttl_ok} AND ttl_val >= 3600 AND ttl_val < 86400) AS ttl_1h_1d, "
-        f"countIf({ttl_ok} AND ttl_val >= 86400) AS ttl_gt_1d, "
+        f"SELECT sumIf(weight, {ttl_ok} AND ttl_val < 60) AS ttl_lt_60s, "
+        f"sumIf(weight, {ttl_ok} AND ttl_val >= 60 AND ttl_val < 3600) AS ttl_1m_1h, "
+        f"sumIf(weight, {ttl_ok} AND ttl_val >= 3600 AND ttl_val < 86400) AS ttl_1h_1d, "
+        f"sumIf(weight, {ttl_ok} AND ttl_val >= 86400) AS ttl_gt_1d, "
         f"{TTL_SEMANTIC_VERSION} AS ttl_semantic_version "
-        f"FROM (SELECT toFloat64OrNull(custom_fields['ttl']) AS ttl_val FROM request_facts WHERE {where})"
+        "FROM (SELECT toFloat64OrNull(raw_ttl) AS ttl_val, weight FROM ("
+        f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM request_facts WHERE {where} GROUP BY raw_ttl"
+        "))"
     )
 
 
@@ -1189,12 +1351,17 @@ def _ttl_dist(
     if edges:
         params.update(edges.params)
         source = (
-            "(SELECT ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
-            f"FROM {source} UNION ALL {_ttl_facts_totals(edges.where)})"
+            "(SELECT bucket_start, ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
+            f"FROM {source} UNION ALL SELECT toDateTime(0, 'UTC') AS bucket_start, "
+            "ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
+            f"FROM ({_ttl_facts_totals(edges.where)}))"
         )
+    use_hours = _waterfall_bucket_seconds(start_time, end_time) > 3600
+    ttl_legacy_selects = ", ".join(
+        _inline_legacy_summary_selects(include_waterfall=False, include_ttl=True, use_hours=use_hours)
+    )
     sql = (
-        "/* perf:ttl_dist */ SELECT "
-        "countIf(ttl_semantic_version < {ttl_semantic_version:UInt8}) AS ttl_legacy_rows, "
+        f"/* perf:ttl_dist */ SELECT {ttl_legacy_selects}, "
         "sum(ttl_lt_60s) AS ttl_lt_60s, "
         "sum(ttl_1m_1h) AS ttl_1m_1h, "
         "sum(ttl_1h_1d) AS ttl_1h_1d, "
@@ -1204,9 +1371,17 @@ def _ttl_dist(
     rows = service.client.execute(sql, params)
     if any(int(r.get("ttl_legacy_rows") or 0) > 0 for r in rows):
         eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
-        _, ttl_windows = _legacy_summary_windows(
-            service, start_time, end_time, include_waterfall=False, include_ttl=True, edges=edges
+        range_start = ensure_utc(params["start"]) if "start" in params else None
+        range_end = ensure_utc(params["end"]) if "end" in params else None
+        inline_spans = _legacy_summary_spans_from_rows(
+            rows, include_waterfall=False, include_ttl=True, range_start=range_start, range_end=range_end
         )
+        if inline_spans is not None:
+            _, ttl_windows = inline_spans
+        else:
+            _, ttl_windows = _legacy_summary_windows(
+                service, start_time, end_time, include_waterfall=False, include_ttl=True, edges=edges
+            )
         if ttl_windows and not _covers_full_window(ttl_windows, eff_start, eff_end):
             return _hybrid_ttl_dist(
                 service,
@@ -1602,10 +1777,12 @@ def _waterfall_and_ttl_dist_summary(
             "ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
             f"FROM {source} UNION ALL {_waterfall_and_ttl_facts_totals(edges.where, bucket_sec=bucket_sec)})"
         )
+    inline_legacy_selects = ", ".join(
+        _inline_legacy_summary_selects(include_waterfall=True, include_ttl=True, use_hours=bucket_sec > 3600)
+    )
     sql = (
         f"/* perf:ttl_waterfall */ SELECT {_waterfall_bucket_expr('bucket_start', bucket_sec)} AS bucket, "
-        "countIf(semantic_version < {waterfall_semantic_version:UInt8}) AS legacy_rows, "
-        "countIf(ttl_semantic_version < {ttl_semantic_version:UInt8}) AS ttl_legacy_rows, "
+        f"{inline_legacy_selects}, "
         "sum(component_count) AS total_requests, "
         "sum(first_byte_count) AS first_byte_requests, "
         "sum(last_byte_count) AS last_byte_requests, "
@@ -1625,9 +1802,21 @@ def _waterfall_and_ttl_dist_summary(
     if not wf_legacy and not ttl_legacy:
         return _shape_ttl_summary_rows(rows), _aggregate_waterfall_buckets(rows)
     eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
-    wf_windows, ttl_windows = _legacy_summary_windows(
-        service, start_time, end_time, include_waterfall=wf_legacy, include_ttl=ttl_legacy, edges=edges
+    range_start = ensure_utc(params["start"]) if "start" in params else None
+    range_end = ensure_utc(params["end"]) if "end" in params else None
+    inline_spans = _legacy_summary_spans_from_rows(
+        rows,
+        include_waterfall=wf_legacy,
+        include_ttl=ttl_legacy,
+        range_start=range_start,
+        range_end=range_end,
     )
+    if inline_spans is not None:
+        wf_windows, ttl_windows = inline_spans
+    else:
+        wf_windows, ttl_windows = _legacy_summary_windows(
+            service, start_time, end_time, include_waterfall=wf_legacy, include_ttl=ttl_legacy, edges=edges
+        )
     wf_hybrid = wf_legacy and bool(wf_windows) and not _covers_full_window(wf_windows, eff_start, eff_end)
     ttl_hybrid = ttl_legacy and bool(ttl_windows) and not _covers_full_window(ttl_windows, eff_start, eff_end)
     wf_full = wf_legacy and not wf_hybrid
@@ -1679,9 +1868,12 @@ def _waterfall(
                 f"client_download_sum_ms, semantic_version FROM {source} "
                 f"UNION ALL {_waterfall_facts_totals(edges.where, bucket_sec=bucket_sec)})"
             )
+        wf_legacy_selects = ", ".join(
+            _inline_legacy_summary_selects(include_waterfall=True, include_ttl=False, use_hours=bucket_sec > 3600)
+        )
         sql = (
             f"/* perf:waterfall */ SELECT {_waterfall_bucket_expr('bucket_start', bucket_sec)} AS bucket, "
-            "countIf(semantic_version < {waterfall_semantic_version:UInt8}) AS legacy_rows, "
+            f"{wf_legacy_selects}, "
             "sum(component_count) AS total_requests, "
             "sum(first_byte_count) AS first_byte_requests, "
             "sum(last_byte_count) AS last_byte_requests, "
@@ -1694,9 +1886,17 @@ def _waterfall(
         rows = service.client.execute(sql, params)
         if any(int(r.get("legacy_rows") or 0) > 0 for r in rows):
             eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
-            wf_windows, _ = _legacy_summary_windows(
-                service, start_time, end_time, include_waterfall=True, include_ttl=False, edges=edges
+            range_start = ensure_utc(params["start"]) if "start" in params else None
+            range_end = ensure_utc(params["end"]) if "end" in params else None
+            inline_spans = _legacy_summary_spans_from_rows(
+                rows, include_waterfall=True, include_ttl=False, range_start=range_start, range_end=range_end
             )
+            if inline_spans is not None:
+                wf_windows, _ = inline_spans
+            else:
+                wf_windows, _ = _legacy_summary_windows(
+                    service, start_time, end_time, include_waterfall=True, include_ttl=False, edges=edges
+                )
             if wf_windows and not _covers_full_window(wf_windows, eff_start, eff_end):
                 rows = _hybrid_waterfall(
                     service,
@@ -1770,6 +1970,20 @@ def performance_aggregates(
                         where=where,
                         params=params,
                         sort_column=sort_column,
+                    ),
+                )
+            )
+        elif batch_top_proj:
+            tasks.append(
+                (
+                    "top_dims",
+                    lambda: _projection_percentile_batch(
+                        service,
+                        dimensions=["url", "asn"],
+                        start_time=start_time,
+                        end_time=end_time,
+                        sort_column=sort_column,
+                        edges=edges,
                     ),
                 )
             )
@@ -1862,8 +2076,9 @@ def performance_aggregates(
             ]
             result["top_asns"] = grouped.get("asn", [])
         elif batch_top_proj:
-            url_rows = result.get("top_urls", [])
-            asn_rows = result.get("top_asns", [])
+            grouped_proj = result.pop("top_dims", {})
+            url_rows = grouped_proj.get("url", [])
+            asn_rows = grouped_proj.get("asn", [])
             legacy_dims = [
                 dim
                 for dim, dim_rows in (("url", url_rows), ("asn", asn_rows))

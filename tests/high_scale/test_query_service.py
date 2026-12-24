@@ -1938,12 +1938,11 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
             start="2026-09-16T14:00:00Z",
             end="2026-09-16T14:02:00Z",
         )
-        assert len(fused_ttl_leg.calls) == 3
+        assert len(fused_ttl_leg.calls) == 2
         assert "/* perf:ttl_waterfall */" in fused_ttl_leg.calls[0]
-        assert "/* perf:legacy_windows */" in fused_ttl_leg.calls[1]
-        assert "/* perf:ttl_dist_fallback */" in fused_ttl_leg.calls[2]
-        assert "performance_minute_summary" in fused_ttl_leg.calls[2]
-        assert "NOT (" in fused_ttl_leg.calls[2]
+        assert "/* perf:ttl_dist_fallback */" in fused_ttl_leg.calls[1]
+        assert "performance_minute_summary" in fused_ttl_leg.calls[1]
+        assert "NOT (" in fused_ttl_leg.calls[1]
         assert r_fused_ttl_leg.ttl_dist == r_raw.ttl_dist
         assert r_fused_ttl_leg.waterfall.total_requests == 2
 
@@ -1961,12 +1960,11 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
             start="2026-09-16T14:00:00Z",
             end="2026-09-16T14:02:00Z",
         )
-        assert len(fused_wf_leg.calls) == 3
+        assert len(fused_wf_leg.calls) == 2
         assert "/* perf:ttl_waterfall */" in fused_wf_leg.calls[0]
-        assert "/* perf:legacy_windows */" in fused_wf_leg.calls[1]
-        assert "/* perf:waterfall_fallback */" in fused_wf_leg.calls[2]
-        assert "performance_minute_summary" in fused_wf_leg.calls[2]
-        assert "NOT (" in fused_wf_leg.calls[2]
+        assert "/* perf:waterfall_fallback */" in fused_wf_leg.calls[1]
+        assert "performance_minute_summary" in fused_wf_leg.calls[1]
+        assert "NOT (" in fused_wf_leg.calls[1]
         assert r_fused_wf_leg.ttl_dist == r_raw.ttl_dist
         assert r_fused_wf_leg.waterfall.total_requests == 2
     finally:
