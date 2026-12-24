@@ -171,7 +171,11 @@ fn collect_source_keys(value: &Value, source_prefix: &str, out: &mut Vec<String>
     }
 }
 
-fn queue_source_keys(state: &mut GcState, value: &Value, source_prefix: &str) -> Result<(), String> {
+fn queue_source_keys(
+    state: &mut GcState,
+    value: &Value,
+    source_prefix: &str,
+) -> Result<(), String> {
     let mut found = Vec::new();
     collect_source_keys(value, source_prefix, &mut found);
     for key in found {
@@ -344,14 +348,15 @@ pub fn step<R: Runtime>(
                         if state.visited.contains(&key) {
                             continue;
                         }
-                        let val = match read_json_required(store, &key, catalog::INGEST_MANIFEST_LIMIT) {
-                            Ok(val) => val,
-                            Err(err) if is_transient_fos_error(&err) => {
-                                state.manifest_queue.push(key);
-                                return Ok(false);
-                            }
-                            Err(err) => return Err(err),
-                        };
+                        let val =
+                            match read_json_required(store, &key, catalog::INGEST_MANIFEST_LIMIT) {
+                                Ok(val) => val,
+                                Err(err) if is_transient_fos_error(&err) => {
+                                    state.manifest_queue.push(key);
+                                    return Ok(false);
+                                }
+                                Err(err) => return Err(err),
+                            };
                         state.visited.insert(key);
                         fetched = true;
                         let rs = &val["request_watermark"]["raw_sources"];
@@ -386,14 +391,16 @@ pub fn step<R: Runtime>(
                         if state.visited.contains(&key) {
                             continue;
                         }
-                        let val = match read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT) {
-                            Ok(val) => val,
-                            Err(err) if is_transient_fos_error(&err) => {
-                                state.bundle_queue.push(key);
-                                return Ok(false);
-                            }
-                            Err(err) => return Err(err),
-                        };
+                        let val =
+                            match read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT)
+                            {
+                                Ok(val) => val,
+                                Err(err) if is_transient_fos_error(&err) => {
+                                    state.bundle_queue.push(key);
+                                    return Ok(false);
+                                }
+                                Err(err) => return Err(err),
+                            };
                         state.visited.insert(key.clone());
                         fetched = true;
                         let coverage: catalog::bundles::Coverage = serde_json::from_value(val)
@@ -411,14 +418,16 @@ pub fn step<R: Runtime>(
                             continue;
                         }
                         // Pre-fix in-flight KV state queued bundle Coverage keys in block_queue.
-                        let val = match read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT) {
-                            Ok(val) => val,
-                            Err(err) if is_transient_fos_error(&err) => {
-                                state.block_queue.push(key);
-                                return Ok(false);
-                            }
-                            Err(err) => return Err(err),
-                        };
+                        let val =
+                            match read_json_required(store, &key, catalog::bundles::COVERAGE_LIMIT)
+                            {
+                                Ok(val) => val,
+                                Err(err) if is_transient_fos_error(&err) => {
+                                    state.block_queue.push(key);
+                                    return Ok(false);
+                                }
+                                Err(err) => return Err(err),
+                            };
                         state.visited.insert(key.clone());
                         fetched = true;
                         if let Ok(block) = serde_json::from_value::<Block>(val.clone()) {
@@ -448,7 +457,8 @@ pub fn step<R: Runtime>(
                         if state.visited.contains(&key) {
                             continue;
                         }
-                        let val = match read_json_required(store, &key, super::source_index::LIMIT) {
+                        let val = match read_json_required(store, &key, super::source_index::LIMIT)
+                        {
                             Ok(val) => val,
                             Err(err) if is_transient_fos_error(&err) => {
                                 state.source_queue.push(key);
@@ -582,7 +592,11 @@ pub fn step<R: Runtime>(
                         outcome.deleted.iter().map(String::as_str).collect();
                     let mut kept_pending = Vec::new();
                     let mut kept_sizes = Vec::new();
-                    for (k, sz) in state.pending.iter().zip(state.pending_sizes.iter().copied()) {
+                    for (k, sz) in state
+                        .pending
+                        .iter()
+                        .zip(state.pending_sizes.iter().copied())
+                    {
                         if deleted_set.contains(k.as_str()) {
                             report.bytes += sz;
                             state.bytes += sz;
@@ -684,9 +698,10 @@ mod tests {
 
     impl GcRt {
         fn put_json(&self, key: &str, value: Value, lm: &str) {
-            self.objects
-                .borrow_mut()
-                .insert(key.to_owned(), (value.to_string().into_bytes(), Some(lm.to_owned())));
+            self.objects.borrow_mut().insert(
+                key.to_owned(),
+                (value.to_string().into_bytes(), Some(lm.to_owned())),
+            );
         }
         fn run_until_done(&self, store: &Store<'_, Self>) -> (u64, u64, Option<String>) {
             let settings = OperationalLogSettings::default();
@@ -779,7 +794,10 @@ mod tests {
             );
             Ok(true)
         }
-        fn admin_fos_etag(&self, req: FosRequest<'_>) -> Result<(FosResponse, Option<String>), String> {
+        fn admin_fos_etag(
+            &self,
+            req: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
             use md5::{Digest, Md5};
             let etag = format!("\"{}\"", hex::encode(Md5::digest(&req.body)));
             let resp = self.admin_fos(req)?;
@@ -805,7 +823,8 @@ mod tests {
                             start_after = v.into_owned();
                         }
                     }
-                    let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                    let mut xml =
+                        String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
                     for (key, (body, lm)) in self.objects.borrow().iter() {
                         if !key.starts_with(&prefix)
                             || (!start_after.is_empty() && key.as_str() <= start_after.as_str())
@@ -951,9 +970,21 @@ mod tests {
         rt.put_json(young_keep, json!({"k": 1}), &old);
         rt.put_json(old_keep, json!({"k": 2}), &stale_keep);
         rt.put_json(src_day, json!({"0": src_leaf}), &old);
-        rt.put_json(src_leaf, json!({"through": "raw/request/a", "keys": []}), &old);
-        rt.put_json(src_manifest, json!({"through": "raw/request/b", "keys": []}), &old);
-        rt.put_json(src_dead, json!({"through": "raw/request/c", "keys": []}), &old);
+        rt.put_json(
+            src_leaf,
+            json!({"through": "raw/request/a", "keys": []}),
+            &old,
+        );
+        rt.put_json(
+            src_manifest,
+            json!({"through": "raw/request/b", "keys": []}),
+            &old,
+        );
+        rt.put_json(
+            src_dead,
+            json!({"through": "raw/request/c", "keys": []}),
+            &old,
+        );
 
         rt.kv.borrow_mut().insert(
             WATERMARK_KEY.into(),
@@ -1034,7 +1065,10 @@ mod tests {
             src_leaf,
             src_manifest,
         ] {
-            assert!(rt.objects.borrow().contains_key(kept), "expected {kept} kept");
+            assert!(
+                rt.objects.borrow().contains_key(kept),
+                "expected {kept} kept"
+            );
         }
         assert!(
             !rt.objects.borrow().contains_key(&active_keep),
@@ -1092,7 +1126,9 @@ mod tests {
         };
         let (deleted, _, err) = rt.run_until_done(&store);
         assert_eq!(deleted, 0);
-        assert!(err.as_deref().is_some_and(|e| e.contains("catalog_gc_missing")));
+        assert!(err
+            .as_deref()
+            .is_some_and(|e| e.contains("catalog_gc_missing")));
         assert!(rt.objects.borrow().contains_key(dead));
     }
 }

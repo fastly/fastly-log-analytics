@@ -1649,8 +1649,8 @@ pub fn desired_logging_endpoints(state: &Value) -> Result<Value, String> {
                 obj.insert("sample_rate".into(), json!(sample_rate));
             }
         }
-        let known_unsampled_condition = sample_rate == 100
-            && text(state, "custom_condition", "").trim().is_empty();
+        let known_unsampled_condition =
+            sample_rate == 100 && text(state, "custom_condition", "").trim().is_empty();
         let request_format = if array_wire && known_unsampled_condition {
             generate_compact_log_format_with_capture(&request_log_fields, true)?
         } else {
