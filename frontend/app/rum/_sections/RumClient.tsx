@@ -265,7 +265,7 @@ export function RumClient({
       />
 
       <div
-        data-lazy-panel={!cloudMode || analyticsHasResources || resourcesExpanded ? 'ready' : 'pending'}
+        data-lazy-panel="ready"
         className="min-h-[393px]"
       >
         {!cloudMode || analyticsHasResources || resourcesExpanded ? (

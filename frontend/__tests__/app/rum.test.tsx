@@ -943,9 +943,8 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
         expect(screen.queryByText(/Waiting for real-time RUM user events/i)).toBeNull()
         expect(screen.queryByText(/No data in this time range yet/i)).toBeNull()
         const pendingPanels = container.querySelectorAll('[data-lazy-panel="pending"]')
-        expect(pendingPanels.length).toBe(2)
-        expect(pendingPanels[0]?.className).toContain('min-h-[393px]')
-        expect(pendingPanels[1]?.className).toContain('min-h-[460px]')
+        expect(pendingPanels.length).toBe(1)
+        expect(pendingPanels[0]?.className).toContain('min-h-[460px]')
 
         act(() => {
           for (const obs of observers) {
@@ -957,7 +956,7 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
         await waitFor(() => expect(liveCalls).toBe(1))
         expect(analyticsUrls.some((u) => new URL(u).searchParams.get('resources_only') === '1')).toBe(false)
         const pendingAfterScroll = container.querySelectorAll('[data-lazy-panel="pending"]')
-        expect(pendingAfterScroll.length).toBe(1)
+        expect(pendingAfterScroll.length).toBe(0)
 
         const loadResourcesButton = screen.getByRole('button', { name: 'Load resource timings' })
         act(() => { loadResourcesButton.click() })
