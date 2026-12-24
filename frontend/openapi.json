@@ -48058,6 +48058,147 @@
         ],
         "title": "CustomFieldsListResponse"
       },
+      "DdosDetectionEventsInsightCard": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "const": "ddos_detection_events",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InsightItem_DdosDetectionEventsMeta_"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "placeholder": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Not Evaluated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "severity",
+          "summary",
+          "items"
+        ],
+        "title": "DdosDetectionEventsInsightCard"
+      },
+      "DdosDetectionEventsMeta": {
+        "properties": {
+          "requests": {
+            "type": "integer",
+            "title": "Requests"
+          },
+          "ddos_pct": {
+            "type": "number",
+            "title": "Ddos Pct"
+          },
+          "filters": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Filters"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "requests",
+          "ddos_pct",
+          "filters"
+        ],
+        "title": "DdosDetectionEventsMeta"
+      },
       "DebugCall": {
         "properties": {
           "service": {
@@ -48432,6 +48573,142 @@
           "filters"
         ],
         "title": "ErrorSpikesMeta"
+      },
+      "FastlyErrorSpikeInsightCard": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "const": "fastly_error_spike",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InsightItem_FastlyErrorSpikeMeta_"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "placeholder": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Not Evaluated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "severity",
+          "summary",
+          "items"
+        ],
+        "title": "FastlyErrorSpikeInsightCard"
+      },
+      "FastlyErrorSpikeMeta": {
+        "properties": {
+          "baseline_errors": {
+            "type": "integer",
+            "title": "Baseline Errors"
+          },
+          "filters": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Filters"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "baseline_errors",
+          "filters"
+        ],
+        "title": "FastlyErrorSpikeMeta"
       },
       "FastlyReportedMetrics": {
         "properties": {
@@ -52955,6 +53232,88 @@
         ],
         "title": "InsightItem[CredentialEnumerationMeta]"
       },
+      "InsightItem_DdosDetectionEventsMeta_": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "current_val": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Val"
+          },
+          "baseline_val": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Val"
+          },
+          "baseline_label": {
+            "type": "string",
+            "title": "Baseline Label",
+            "default": "baseline"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "default": "clean"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/DdosDetectionEventsMeta"
+          },
+          "investigate_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Investigate Url"
+          },
+          "tooltip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tooltip"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "meta"
+        ],
+        "title": "InsightItem[DdosDetectionEventsMeta]"
+      },
       "InsightItem_ErrorSpikesMeta_": {
         "properties": {
           "label": {
@@ -53036,6 +53395,88 @@
           "meta"
         ],
         "title": "InsightItem[ErrorSpikesMeta]"
+      },
+      "InsightItem_FastlyErrorSpikeMeta_": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "current_val": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Val"
+          },
+          "baseline_val": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Val"
+          },
+          "baseline_label": {
+            "type": "string",
+            "title": "Baseline Label",
+            "default": "baseline"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "default": "clean"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/FastlyErrorSpikeMeta"
+          },
+          "investigate_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Investigate Url"
+          },
+          "tooltip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tooltip"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "meta"
+        ],
+        "title": "InsightItem[FastlyErrorSpikeMeta]"
       },
       "InsightItem_HighScale5xxMeta_": {
         "properties": {
@@ -55743,6 +56184,88 @@
         ],
         "title": "InsightItem[UaMonocultureMeta]"
       },
+      "InsightItem_VaryFragmentationMeta_": {
+        "properties": {
+          "label": {
+            "type": "string",
+            "title": "Label"
+          },
+          "current_val": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Val"
+          },
+          "baseline_val": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baseline Val"
+          },
+          "baseline_label": {
+            "type": "string",
+            "title": "Baseline Label",
+            "default": "baseline"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity",
+            "default": "clean"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/VaryFragmentationMeta"
+          },
+          "investigate_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Investigate Url"
+          },
+          "tooltip": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tooltip"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "meta"
+        ],
+        "title": "InsightItem[VaryFragmentationMeta]"
+      },
       "InsightItem_WafSignalSpikesMeta_": {
         "properties": {
           "label": {
@@ -56267,6 +56790,15 @@
                 },
                 {
                   "$ref": "#/components/schemas/HighScale5xxInsightCard"
+                },
+                {
+                  "$ref": "#/components/schemas/VaryFragmentationInsightCard"
+                },
+                {
+                  "$ref": "#/components/schemas/DdosDetectionEventsInsightCard"
+                },
+                {
+                  "$ref": "#/components/schemas/FastlyErrorSpikeInsightCard"
                 }
               ],
               "discriminator": {
@@ -56289,7 +56821,9 @@
                   "content_discovery": "#/components/schemas/ContentDiscoveryInsightCard",
                   "crawler_disparity": "#/components/schemas/CrawlerDisparityInsightCard",
                   "credential_enumeration": "#/components/schemas/CredentialEnumerationInsightCard",
+                  "ddos_detection_events": "#/components/schemas/DdosDetectionEventsInsightCard",
                   "error_spikes": "#/components/schemas/ErrorSpikesInsightCard",
+                  "fastly_error_spike": "#/components/schemas/FastlyErrorSpikeInsightCard",
                   "high_scale_5xx": "#/components/schemas/HighScale5xxInsightCard",
                   "http3_fallback": "#/components/schemas/Http3FallbackInsightCard",
                   "image_optimization_opportunities": "#/components/schemas/ImageOptimizationOpportunitiesInsightCard",
@@ -56323,6 +56857,7 @@
                   "tail_latency": "#/components/schemas/TailLatencyInsightCard",
                   "timeout_split": "#/components/schemas/TimeoutSplitInsightCard",
                   "ua_monoculture": "#/components/schemas/UaMonocultureInsightCard",
+                  "vary_fragmentation": "#/components/schemas/VaryFragmentationInsightCard",
                   "waf_signal_spikes": "#/components/schemas/WafSignalSpikesInsightCard"
                 }
               }
@@ -82499,6 +83034,157 @@
           "value"
         ],
         "title": "ValueTimeSeriesPoint"
+      },
+      "VaryFragmentationInsightCard": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "const": "vary_fragmentation",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "description": {
+            "type": "string",
+            "title": "Description"
+          },
+          "severity": {
+            "type": "string",
+            "title": "Severity"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InsightItem_VaryFragmentationMeta_"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Category"
+          },
+          "placeholder": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Placeholder"
+          },
+          "not_evaluated": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/InsightValueCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSourceCoverage"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSummarySchema"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightSampling"
+                  },
+                  {
+                    "$ref": "#/components/schemas/InsightScanBudget"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "reason",
+                  "mapping": {
+                    "sampling": "#/components/schemas/InsightSampling",
+                    "scan_budget": "#/components/schemas/InsightScanBudget",
+                    "source_coverage": "#/components/schemas/InsightSourceCoverage",
+                    "summary_schema": "#/components/schemas/InsightSummarySchema",
+                    "value_coverage": "#/components/schemas/InsightValueCoverage"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Not Evaluated"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "description",
+          "severity",
+          "summary",
+          "items"
+        ],
+        "title": "VaryFragmentationInsightCard"
+      },
+      "VaryFragmentationMeta": {
+        "properties": {
+          "vary": {
+            "type": "string",
+            "title": "Vary"
+          },
+          "requests": {
+            "type": "integer",
+            "title": "Requests"
+          },
+          "hits": {
+            "type": "integer",
+            "title": "Hits"
+          },
+          "cacheable": {
+            "type": "integer",
+            "title": "Cacheable"
+          },
+          "filters": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "object",
+            "title": "Filters"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "vary",
+          "requests",
+          "hits",
+          "cacheable",
+          "filters"
+        ],
+        "title": "VaryFragmentationMeta"
       },
       "VclLintRequest": {
         "properties": {

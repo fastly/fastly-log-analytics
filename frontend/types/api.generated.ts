@@ -7418,6 +7418,43 @@ export interface components {
             /** Fields */
             fields: components["schemas"]["CustomField"][];
         };
+        /** DdosDetectionEventsInsightCard */
+        DdosDetectionEventsInsightCard: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            id: "ddos_detection_events";
+            /** Title */
+            title: string;
+            /** Description */
+            description: string;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /** Items */
+            items: components["schemas"]["InsightItem_DdosDetectionEventsMeta_"][];
+            /** Category */
+            category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
+        };
+        /** DdosDetectionEventsMeta */
+        DdosDetectionEventsMeta: {
+            /** Requests */
+            requests: number;
+            /** Ddos Pct */
+            ddos_pct: number;
+            /** Filters */
+            filters: {
+                [key: string]: string | number | null;
+            };
+        } & {
+            [key: string]: unknown;
+        };
         /** DebugCall */
         DebugCall: {
             /** Service */
@@ -7526,6 +7563,41 @@ export interface components {
             requests: number;
             /** Errors */
             errors: number;
+            /** Filters */
+            filters: {
+                [key: string]: string | number | null;
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /** FastlyErrorSpikeInsightCard */
+        FastlyErrorSpikeInsightCard: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            id: "fastly_error_spike";
+            /** Title */
+            title: string;
+            /** Description */
+            description: string;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /** Items */
+            items: components["schemas"]["InsightItem_FastlyErrorSpikeMeta_"][];
+            /** Category */
+            category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
+        };
+        /** FastlyErrorSpikeMeta */
+        FastlyErrorSpikeMeta: {
+            /** Baseline Errors */
+            baseline_errors: number;
             /** Filters */
             filters: {
                 [key: string]: string | number | null;
@@ -8973,6 +9045,32 @@ export interface components {
             /** Tooltip */
             tooltip?: string | null;
         };
+        /** InsightItem[DdosDetectionEventsMeta] */
+        InsightItem_DdosDetectionEventsMeta_: {
+            /** Label */
+            label: string;
+            /** Current Val */
+            current_val?: number | null;
+            /** Baseline Val */
+            baseline_val?: number | null;
+            /**
+             * Baseline Label
+             * @default baseline
+             */
+            baseline_label: string;
+            /** Unit */
+            unit?: string | null;
+            /**
+             * Severity
+             * @default clean
+             */
+            severity: string;
+            meta: components["schemas"]["DdosDetectionEventsMeta"];
+            /** Investigate Url */
+            investigate_url?: string | null;
+            /** Tooltip */
+            tooltip?: string | null;
+        };
         /** InsightItem[ErrorSpikesMeta] */
         InsightItem_ErrorSpikesMeta_: {
             /** Label */
@@ -8994,6 +9092,32 @@ export interface components {
              */
             severity: string;
             meta: components["schemas"]["ErrorSpikesMeta"];
+            /** Investigate Url */
+            investigate_url?: string | null;
+            /** Tooltip */
+            tooltip?: string | null;
+        };
+        /** InsightItem[FastlyErrorSpikeMeta] */
+        InsightItem_FastlyErrorSpikeMeta_: {
+            /** Label */
+            label: string;
+            /** Current Val */
+            current_val?: number | null;
+            /** Baseline Val */
+            baseline_val?: number | null;
+            /**
+             * Baseline Label
+             * @default baseline
+             */
+            baseline_label: string;
+            /** Unit */
+            unit?: string | null;
+            /**
+             * Severity
+             * @default clean
+             */
+            severity: string;
+            meta: components["schemas"]["FastlyErrorSpikeMeta"];
             /** Investigate Url */
             investigate_url?: string | null;
             /** Tooltip */
@@ -9857,6 +9981,32 @@ export interface components {
             /** Tooltip */
             tooltip?: string | null;
         };
+        /** InsightItem[VaryFragmentationMeta] */
+        InsightItem_VaryFragmentationMeta_: {
+            /** Label */
+            label: string;
+            /** Current Val */
+            current_val?: number | null;
+            /** Baseline Val */
+            baseline_val?: number | null;
+            /**
+             * Baseline Label
+             * @default baseline
+             */
+            baseline_label: string;
+            /** Unit */
+            unit?: string | null;
+            /**
+             * Severity
+             * @default clean
+             */
+            severity: string;
+            meta: components["schemas"]["VaryFragmentationMeta"];
+            /** Investigate Url */
+            investigate_url?: string | null;
+            /** Tooltip */
+            tooltip?: string | null;
+        };
         /** InsightItem[WafSignalSpikesMeta] */
         InsightItem_WafSignalSpikesMeta_: {
             /** Label */
@@ -9995,7 +10145,7 @@ export interface components {
             /** Section Timings */
             _section_timings?: components["schemas"]["SectionTimingEntry"][];
             /** Insights */
-            insights: (components["schemas"]["ErrorSpikesInsightCard"] | components["schemas"]["BotnetGroupingInsightCard"] | components["schemas"]["NewCountryTrafficInsightCard"] | components["schemas"]["CitySurgesInsightCard"] | components["schemas"]["CityErrorSpikesInsightCard"] | components["schemas"]["CityLatencyRegressionsInsightCard"] | components["schemas"]["NewCityTrafficInsightCard"] | components["schemas"]["UaMonocultureInsightCard"] | components["schemas"]["NewProbeUrlsInsightCard"] | components["schemas"]["WafSignalSpikesInsightCard"] | components["schemas"]["ProxySurgeInsightCard"] | components["schemas"]["AsnConcentrationInsightCard"] | components["schemas"]["AsnMetroPerformanceInsightCard"] | components["schemas"]["CacheCollapseInsightCard"] | components["schemas"]["CacheabilityRegressionInsightCard"] | components["schemas"]["LatencyRegressionInsightCard"] | components["schemas"]["ImpossibleDistanceInsightCard"] | components["schemas"]["TailLatencyInsightCard"] | components["schemas"]["CipherSpreadInsightCard"] | components["schemas"]["RequestSizeAnomalyInsightCard"] | components["schemas"]["ConnectionAbuseInsightCard"] | components["schemas"]["RegionLatencyInsightCard"] | components["schemas"]["CacheTtlMismatchInsightCard"] | components["schemas"]["ImageOptimizationOpportunitiesInsightCard"] | components["schemas"]["OriginLatencySpikeInsightCard"] | components["schemas"]["OriginErrorRateInsightCard"] | components["schemas"]["OriginRetriesInsightCard"] | components["schemas"]["OriginIpFailureInsightCard"] | components["schemas"]["ShieldPathDegradationInsightCard"] | components["schemas"]["RepeatedPatternsInsightCard"] | components["schemas"]["RepeatedPatternsFpInsightCard"] | components["schemas"]["LowAndSlowInsightCard"] | components["schemas"]["CredentialEnumerationInsightCard"] | components["schemas"]["NetworkAsnHealthInsightCard"] | components["schemas"]["ContentDiscoveryInsightCard"] | components["schemas"]["RefererMonocultureInsightCard"] | components["schemas"]["MethodDriftInsightCard"] | components["schemas"]["NewAsnTrafficInsightCard"] | components["schemas"]["AsnHostingShiftInsightCard"] | components["schemas"]["MetroDeliveryDegradationInsightCard"] | components["schemas"]["ConnectionTypeMixInsightCard"] | components["schemas"]["PopLatencyRegressionInsightCard"] | components["schemas"]["Http3FallbackInsightCard"] | components["schemas"]["CacheHitCliffInsightCard"] | components["schemas"]["PayloadCompressionRegressionInsightCard"] | components["schemas"]["SessionHarvestingInsightCard"] | components["schemas"]["TimeoutSplitInsightCard"] | components["schemas"]["CrawlerDisparityInsightCard"] | components["schemas"]["StaleBrowserVersionInsightCard"] | components["schemas"]["OrphanedDeepCrawlInsightCard"] | components["schemas"]["ResidentialFingerprintDispersionInsightCard"] | components["schemas"]["HighScale5xxInsightCard"])[];
+            insights: (components["schemas"]["ErrorSpikesInsightCard"] | components["schemas"]["BotnetGroupingInsightCard"] | components["schemas"]["NewCountryTrafficInsightCard"] | components["schemas"]["CitySurgesInsightCard"] | components["schemas"]["CityErrorSpikesInsightCard"] | components["schemas"]["CityLatencyRegressionsInsightCard"] | components["schemas"]["NewCityTrafficInsightCard"] | components["schemas"]["UaMonocultureInsightCard"] | components["schemas"]["NewProbeUrlsInsightCard"] | components["schemas"]["WafSignalSpikesInsightCard"] | components["schemas"]["ProxySurgeInsightCard"] | components["schemas"]["AsnConcentrationInsightCard"] | components["schemas"]["AsnMetroPerformanceInsightCard"] | components["schemas"]["CacheCollapseInsightCard"] | components["schemas"]["CacheabilityRegressionInsightCard"] | components["schemas"]["LatencyRegressionInsightCard"] | components["schemas"]["ImpossibleDistanceInsightCard"] | components["schemas"]["TailLatencyInsightCard"] | components["schemas"]["CipherSpreadInsightCard"] | components["schemas"]["RequestSizeAnomalyInsightCard"] | components["schemas"]["ConnectionAbuseInsightCard"] | components["schemas"]["RegionLatencyInsightCard"] | components["schemas"]["CacheTtlMismatchInsightCard"] | components["schemas"]["ImageOptimizationOpportunitiesInsightCard"] | components["schemas"]["OriginLatencySpikeInsightCard"] | components["schemas"]["OriginErrorRateInsightCard"] | components["schemas"]["OriginRetriesInsightCard"] | components["schemas"]["OriginIpFailureInsightCard"] | components["schemas"]["ShieldPathDegradationInsightCard"] | components["schemas"]["RepeatedPatternsInsightCard"] | components["schemas"]["RepeatedPatternsFpInsightCard"] | components["schemas"]["LowAndSlowInsightCard"] | components["schemas"]["CredentialEnumerationInsightCard"] | components["schemas"]["NetworkAsnHealthInsightCard"] | components["schemas"]["ContentDiscoveryInsightCard"] | components["schemas"]["RefererMonocultureInsightCard"] | components["schemas"]["MethodDriftInsightCard"] | components["schemas"]["NewAsnTrafficInsightCard"] | components["schemas"]["AsnHostingShiftInsightCard"] | components["schemas"]["MetroDeliveryDegradationInsightCard"] | components["schemas"]["ConnectionTypeMixInsightCard"] | components["schemas"]["PopLatencyRegressionInsightCard"] | components["schemas"]["Http3FallbackInsightCard"] | components["schemas"]["CacheHitCliffInsightCard"] | components["schemas"]["PayloadCompressionRegressionInsightCard"] | components["schemas"]["SessionHarvestingInsightCard"] | components["schemas"]["TimeoutSplitInsightCard"] | components["schemas"]["CrawlerDisparityInsightCard"] | components["schemas"]["StaleBrowserVersionInsightCard"] | components["schemas"]["OrphanedDeepCrawlInsightCard"] | components["schemas"]["ResidentialFingerprintDispersionInsightCard"] | components["schemas"]["HighScale5xxInsightCard"] | components["schemas"]["VaryFragmentationInsightCard"] | components["schemas"]["DdosDetectionEventsInsightCard"] | components["schemas"]["FastlyErrorSpikeInsightCard"])[];
             /** Window Start */
             window_start: string;
             /** Window End */
@@ -18171,6 +18321,47 @@ export interface components {
             value: number;
             /** Category */
             category?: string | null;
+        };
+        /** VaryFragmentationInsightCard */
+        VaryFragmentationInsightCard: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            id: "vary_fragmentation";
+            /** Title */
+            title: string;
+            /** Description */
+            description: string;
+            /** Severity */
+            severity: string;
+            /** Summary */
+            summary: string;
+            /** Items */
+            items: components["schemas"]["InsightItem_VaryFragmentationMeta_"][];
+            /** Category */
+            category?: string | null;
+            /** Placeholder */
+            placeholder?: boolean | null;
+            /** Not Evaluated */
+            not_evaluated?: (components["schemas"]["InsightValueCoverage"] | components["schemas"]["InsightSourceCoverage"] | components["schemas"]["InsightSummarySchema"] | components["schemas"]["InsightSampling"] | components["schemas"]["InsightScanBudget"]) | null;
+        };
+        /** VaryFragmentationMeta */
+        VaryFragmentationMeta: {
+            /** Vary */
+            vary: string;
+            /** Requests */
+            requests: number;
+            /** Hits */
+            hits: number;
+            /** Cacheable */
+            cacheable: number;
+            /** Filters */
+            filters: {
+                [key: string]: string | number | null;
+            };
+        } & {
+            [key: string]: unknown;
         };
         /** VclLintRequest */
         VclLintRequest: {
