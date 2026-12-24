@@ -32,6 +32,7 @@ from backend.models.admin import (
 )
 from backend.models.common import DEFAULT_ERROR_RESPONSES, OkMessageResponse, OkResponse
 from backend.provision.fastly_api import delete_remote_frontend, deploy_remote_frontend, probe_origin_tls
+from backend.provision.opaque_names import public_host_for_domain
 from backend.utils.remote_access import client_ip
 from backend.utils.runtime_modes import mock_mode_enabled
 from backend.utils.tunnel import build_share_live_payload, get_tunnel_manager
@@ -79,12 +80,13 @@ def build_share_status() -> dict:
     try:
         for cfg in svcconfig.list_configs():
             rf = cfg.get("remote_frontend") or {}
+            raw_domain = rf.get("domain_name") if rf else None
             services.append(
                 {
                     "service_id": cfg.get("service_id"),
                     "name": cfg.get("name") or cfg.get("service_id"),
                     "remote_frontend_deployed": bool(rf),
-                    "sharing_domain": rf.get("domain_name") if rf else None,
+                    "sharing_domain": public_host_for_domain(raw_domain) if isinstance(raw_domain, str) else raw_domain,
                     "remote_service_id": rf.get("service_id") if rf else None,
                 }
             )

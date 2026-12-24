@@ -5326,7 +5326,7 @@ def test_t5_hs08_hs09_terraform_untrimmed_controls_exclusion_regex_and_null_desc
         "fos_region": "us-east-1",
         "fos_access_key_id": "ak-test",
         "fos_secret_access_key": "sk-test",
-        "cdn_url": "https://cdn-svc-a.global.ssl.fastly.net",
+        "cdn_url": "https://cdn-svc-a.freetls.fastly.net",
         "cdn_secret": "replace-with-secure-secret",
     }
 

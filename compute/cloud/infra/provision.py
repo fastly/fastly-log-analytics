@@ -553,31 +553,19 @@ def resource_plan(
     }
     hosts: dict[str, str] = {}
     generated_domains: dict[str, bool] = {}
-    public_host_override: str | None = None
     for role in ("front", "compute", "worker"):
         if explicit[role]:
             raw_host = domain(explicit[role])  # type: ignore[arg-type]
-            if role == "front":
-                public_host_override = raw_host
-                hosts[role] = _service_domain_for_front(raw_host)
-            else:
-                hosts[role] = raw_host
+            hosts[role] = _service_domain_for_front(raw_host) if role == "front" else raw_host
             generated_domains[role] = False
         elif persisted.get(role):
             raw_host = domain(persisted[role])
-            if role == "front":
-                # Preserve existing public_base_url (rp_id) for persisted installs.
-                public_host_override = raw_host
-                hosts[role] = _service_domain_for_front(raw_host)
-            else:
-                hosts[role] = raw_host
+            hosts[role] = _service_domain_for_front(raw_host) if role == "front" else raw_host
             generated_domains[role] = False
         else:
             hosts[role] = opaque_subdomain(_domain_suffix_for_role(role))
             generated_domains[role] = True
-    public_host_final = (
-        public_host_override if public_host_override is not None else public_host_for_domain(hosts["front"])
-    )
+    public_host_final = public_host_for_domain(hosts["front"])
     raw_prefix = _cli.ANALYTICS_LOG_LAYOUT.split("year=")[0]
     return {
         "install_name": name,
@@ -1766,15 +1754,9 @@ def recover_relink(
 
     config_store_endpoint = f"{_stores.STORE_ENDPOINTS['config']}/{stores['config']['id']}"
     existing_config = _config_items_map(api.request("GET", config_store_endpoint + "/items"))
-    public_base_url = plan["public_base_url"]
-    existing_public_base_url = existing_config.get("public_base_url", "")
-    if existing_public_base_url:
-        existing_host = urllib.parse.urlsplit(existing_public_base_url).hostname or ""
-        if _service_domain_for_front(existing_host) == plan["domains"]["front"]:
-            public_base_url = existing_public_base_url
     config_updates: dict[str, str] = {
         "install_name": plan["install_name"],
-        "public_base_url": public_base_url,
+        "public_base_url": plan["public_base_url"],
         "fla_service_id": inventory["services"]["compute"]["id"],
         "worker_service_id": inventory["services"]["worker"]["id"],
         "front_service_id": front_id,
@@ -2292,7 +2274,7 @@ def main(argv: list[str] | None = None) -> int:
                 inv = json.loads(args.inventory.read_text())
                 front_domain = inv.get("services", {}).get("front", {}).get("domain")
                 if front_domain:
-                    base_url = f"https://{front_domain}"
+                    base_url = f"https://{public_host_for_domain(front_domain)}"
             if not base_url:
                 raise ValueError("--mode fos requires --base-url or --inventory")
             origin = _normalize_origin(base_url)

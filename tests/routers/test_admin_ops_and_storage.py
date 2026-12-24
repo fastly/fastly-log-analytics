@@ -594,7 +594,7 @@ def test_download_file_from_local_cache_fos_and_cdn(client, override_source, tmp
             assert resp_fos.status_code == 200 and b"".join(resp_fos.iter_bytes()) == b"fos-data"
             fake_body.close.assert_called_once()
 
-        override_source["cdn_url"], override_source["cdn_secret"] = "https://mycdn.global.ssl.fastly.net", "secret123"
+        override_source["cdn_url"], override_source["cdn_secret"] = "https://mycdn.freetls.fastly.net", "secret123"
         fake_resp = MagicMock(headers={"Content-Type": "text/plain", "Content-Length": "8"})
         fake_resp.read.side_effect = [b"cdn-data", b""]
         with (
@@ -2387,7 +2387,7 @@ def test_download_file_400s_without_key(client):
 def test_download_file_streams_through_backend_when_cdn_configured(client, test_service_source):
     app.dependency_overrides[get_source] = lambda: {
         **test_service_source,
-        "cdn_url": "https://cdn.global.ssl.fastly.net",
+        "cdn_url": "https://cdn.freetls.fastly.net",
         "cdn_secret": "secret123",
     }
 
@@ -2418,7 +2418,7 @@ def test_download_file_streams_through_backend_when_cdn_configured(client, test_
     headers_lc = {k.lower(): v for k, v in captured_request["headers"].items()}
     assert headers_lc.get("x-fastly-key") == "secret123"
     assert "?key=" not in captured_request["url"]
-    assert captured_request["url"].startswith("https://cdn.global.ssl.fastly.net/raw/")
+    assert captured_request["url"].startswith("https://cdn.freetls.fastly.net/raw/")
     assert resp.content == b"helloworld"
     assert "filename=" in resp.headers.get("content-disposition", "")
 
@@ -2465,7 +2465,7 @@ def test_download_file_is_metered_exactly_once(client, test_service_source, via_
     usage_log_db.clear_usage_log(service_id)
     source = {**test_service_source, "name": service_id, "bucket": "test-bucket"}
     if via_cdn:
-        source |= {"cdn_url": "https://cdn.global.ssl.fastly.net", "cdn_secret": "secret123"}
+        source |= {"cdn_url": "https://cdn.freetls.fastly.net", "cdn_secret": "secret123"}
     app.dependency_overrides[get_source] = lambda: source
 
     telemetry._reset_for_tests()
@@ -2771,20 +2771,20 @@ def _run_fetch_file_to_zip(*, src: dict, cdn_url: str, urlopen_side_effect=None,
 
 def test_fetch_file_to_zip_uses_cdn_first_and_adds_secret_header():
     ok, mock_open, fos_client = _run_fetch_file_to_zip(
-        src={"bucket": "b", "cdn_secret": "my-secret"}, cdn_url="https://cdn.global.ssl.fastly.net"
+        src={"bucket": "b", "cdn_secret": "my-secret"}, cdn_url="https://cdn.freetls.fastly.net"
     )
     assert ok is True
     req = mock_open.call_args[0][0]
-    assert "cdn.global.ssl.fastly.net" in req.full_url and req.get_header("X-fastly-key") == "my-secret"
+    assert "cdn.freetls.fastly.net" in req.full_url and req.get_header("X-fastly-key") == "my-secret"
     fos_client.get_object.assert_not_called()
 
 
 @pytest.mark.parametrize(
     ("cdn_url", "urlopen_err", "fos_err", "expected_ok", "expect_urlopen", "expect_fos"),
     [
-        ("https://cdn.global.ssl.fastly.net", RuntimeError("CDN timeout"), None, True, True, True),
+        ("https://cdn.freetls.fastly.net", RuntimeError("CDN timeout"), None, True, True, True),
         ("", None, None, True, False, True),
-        ("https://cdn.global.ssl.fastly.net", RuntimeError("CDN timeout"), RuntimeError("FOS down"), False, True, True),
+        ("https://cdn.freetls.fastly.net", RuntimeError("CDN timeout"), RuntimeError("FOS down"), False, True, True),
     ],
 )
 def test_fetch_file_to_zip_fallback_and_failure_matrix(

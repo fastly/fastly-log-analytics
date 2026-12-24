@@ -2617,7 +2617,7 @@ def test_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_
             "fos_region": "us-east-1",
             "fos_access_key_id": "AKIA_X",
             "fos_secret_access_key": "SEC_X",
-            "cdn_url": "https://cdn-test.global.ssl.fastly.net",
+            "cdn_url": "https://cdn-test.freetls.fastly.net",
             "cdn_secret": "cdn-secret-abc",
         },
     )
@@ -2679,9 +2679,7 @@ def test_reconcile_cdn_service_state_lifecycle_and_write_only_dictionaries(mock_
     assert installed_backends[0].ssl_cert_hostname == "us-east-1.object.fastlystorage.app"
     assert installed_backends[0].ssl_sni_hostname == "us-east-1.object.fastlystorage.app"
 
-    svcconfig.save_config(
-        "srv_reuse", {"service_id": "srv_reuse", "cdn_url": "https://reuse-cdn.global.ssl.fastly.net"}
-    )
+    svcconfig.save_config("srv_reuse", {"service_id": "srv_reuse", "cdn_url": "https://reuse-cdn.freetls.fastly.net"})
     domain_posts: list[dict[str, Any]] = []
     with (
         patch.object(orch_mod, "find_service_by_name", return_value={"id": "cdn_existing_9"}),
@@ -2952,7 +2950,7 @@ def test_declarative_error_and_normalization_edge_cases(mock_config_dir):
             "fos_access_key_id": "AKIA",
             "fos_secret_access_key": "SK",
             "cdn_service_id": "cdn_1",
-            "cdn_url": "https://cdn-edges.global.ssl.fastly.net",
+            "cdn_url": "https://cdn-edges.freetls.fastly.net",
             "cdn_secret": "sec",
         },
     )

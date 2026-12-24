@@ -15,7 +15,7 @@ const wizardBody = {
   enable_cron_sync: true, delete_after: true, snapshot_interval_minutes: 60, log_retention_days: 30, rum_retention_days: 30,
   log_fields: JSON.stringify({ groups: ["A"], field_overrides: {} }), cmcd_enabled: true, cmcd_mode: "headers",
   cmcd_version: 2, logging_enabled: true, rum_enabled: false, rum_custom_condition: "", faro_version: null,
-  cdn_url: "https://demo.global.ssl.fastly.net",
+  cdn_url: "https://demo.freetls.fastly.net",
 };
 
 afterEach(() => vi.unstubAllGlobals());

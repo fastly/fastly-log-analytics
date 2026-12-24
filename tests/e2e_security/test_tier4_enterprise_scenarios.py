@@ -713,8 +713,8 @@ def test_scenario_e5_malicious_tenant_provisioning_and_supply_chain_ssrf_contain
     assert dl_calls == []
 
     def _restore_fastly_cdn(c: dict[str, Any]) -> None:
-        c["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
-        c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
+        c["cdn_url"] = "https://cdn-svc-a.freetls.fastly.net"
+        c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.freetls.fastly.net"
 
     svcconfig.mutate_config("svc-a", _restore_fastly_cdn)
     fos_client.reload_default_source()
@@ -731,7 +731,7 @@ def test_scenario_e5_malicious_tenant_provisioning_and_supply_chain_ssrf_contain
     ):
         r_cdn_redir = admin.get("/api/download?key=raw/request/f.gz", headers={"X-Fastly-Service-Id": "svc-a"})
     assert r_cdn_redir.status_code == 502
-    assert redir_hosts == ["cdn-svc-a.global.ssl.fastly.net"]
+    assert redir_hosts == ["cdn-svc-a.freetls.fastly.net"]
 
     backends = {
         b.name: b

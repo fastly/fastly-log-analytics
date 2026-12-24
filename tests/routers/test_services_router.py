@@ -127,7 +127,7 @@ def test_credentials_terraform_mode_rotates_fos_and_cdn_without_vcl_reconcile():
     starting_cfg = _cfg(
         storage_mode="terraform",
         rum_enabled=True,
-        cdn_url="https://fla-0123456789abcdef01234567.global.ssl.fastly.net",
+        cdn_url="https://fla-0123456789abcdef01234567.freetls.fastly.net",
         cdn_service_id="cdn-svc-1",
     )
     starting_cfg["provisioning"]["fos_key_id"] = "OLD_KEY"

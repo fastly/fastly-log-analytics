@@ -1352,13 +1352,13 @@ def test_cdn_get_sends_x_fastly_key_header_without_query_secret():
         or isinstance(h, urllib.request.HTTPRedirectHandler)
     )
     orig_req = urllib.request.Request(
-        "https://cdn-a.global.ssl.fastly.net/meta/admin_state.json",
+        "https://cdn-a.freetls.fastly.net/meta/admin_state.json",
         headers={"x-fastly-key": "topsecret"},
     )
     for bad_redirect_target in (
-        "https://cdn-b.global.ssl.fastly.net/meta/admin_state.json",
-        "//cdn-b.global.ssl.fastly.net/meta/admin_state.json",
-        "http://cdn-a.global.ssl.fastly.net/meta/admin_state.json",
+        "https://cdn-b.freetls.fastly.net/meta/admin_state.json",
+        "//cdn-b.freetls.fastly.net/meta/admin_state.json",
+        "http://cdn-a.freetls.fastly.net/meta/admin_state.json",
     ):
         with pytest.raises(urllib.error.URLError):
             redirect_handler.redirect_request(
@@ -1371,7 +1371,7 @@ def test_cdn_get_sends_x_fastly_key_header_without_query_secret():
             )
 
     for ok_redirect_target in (
-        "https://cdn-a.global.ssl.fastly.net/v2/meta/admin_state.json",
+        "https://cdn-a.freetls.fastly.net/v2/meta/admin_state.json",
         "/v2/meta/admin_state.json",
     ):
         redirected_same = redirect_handler.redirect_request(

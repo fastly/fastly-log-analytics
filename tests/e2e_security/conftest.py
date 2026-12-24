@@ -248,7 +248,7 @@ def isolated_e2e_security_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             "access_key_id": "test-sentinel-access-a-0001",
             "fos_secret_access_key": "test-sentinel-secret-a-0001",
             "secret_access_key": "test-sentinel-secret-a-0001",
-            "cdn_url": "https://cdn-svc-a.global.ssl.fastly.net",
+            "cdn_url": "https://cdn-svc-a.freetls.fastly.net",
             "cdn_secret": "test-sentinel-cdn-key-a-0001",  # gitleaks:allow
             "cdn_service_id": "cdn-svc-a",
             "ngwaf_workspace_id": "ws-sentinel-a-0001",
@@ -262,7 +262,7 @@ def isolated_e2e_security_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             "provisioning": {
                 "endpoint_name": "Fastly Object Storage Logs",
                 "cdn_service_id": "cdn-svc-a",
-                "cdn_url": "https://cdn-svc-a.global.ssl.fastly.net",
+                "cdn_url": "https://cdn-svc-a.freetls.fastly.net",
             },
             "_cache_dir_override": str(cache_a),
         },
@@ -279,7 +279,7 @@ def isolated_e2e_security_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             "access_key_id": "test-sentinel-access-b-0002",
             "fos_secret_access_key": "test-sentinel-secret-b-0002",
             "secret_access_key": "test-sentinel-secret-b-0002",
-            "cdn_url": "https://cdn-svc-b.global.ssl.fastly.net",
+            "cdn_url": "https://cdn-svc-b.freetls.fastly.net",
             "cdn_secret": "test-sentinel-cdn-key-b-0002",  # gitleaks:allow
             "cdn_service_id": "cdn-svc-b",
             "ngwaf_workspace_id": "ws-sentinel-b-0002",
@@ -293,7 +293,7 @@ def isolated_e2e_security_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
             "provisioning": {
                 "endpoint_name": "Fastly Object Storage Logs",
                 "cdn_service_id": "cdn-svc-b",
-                "cdn_url": "https://cdn-svc-b.global.ssl.fastly.net",
+                "cdn_url": "https://cdn-svc-b.freetls.fastly.net",
             },
             "_cache_dir_override": str(cache_b),
         },

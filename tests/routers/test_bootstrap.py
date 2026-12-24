@@ -2000,7 +2000,7 @@ def test_deploy_frontend_token_resolution_and_options(
     expected_token: str,
     expected_override_host: str | None,
 ):
-    dom = "test-domain.global.ssl.fastly.net"
+    dom = "test-domain.freetls.fastly.net"
     payload = {"service_name": "test-svc", "domain_name": dom, "origin_host": "203.0.113.10", **extra_payload}
     mock_res = {"service_id": "svc_1", "version": 1, "domain_name": dom, "origin_host": "203.0.113.10"}
     with (
@@ -2030,7 +2030,7 @@ _PROBE = "backend.routers.share_admin.tunnel_routes.probe_origin_tls"
 
 
 def test_deploy_frontend_uses_https_to_the_origin_when_its_certificate_verifies(client):
-    dom = "test-domain.global.ssl.fastly.net"
+    dom = "test-domain.freetls.fastly.net"
     payload = {
         "service_name": "s",
         "domain_name": dom,
@@ -2053,7 +2053,7 @@ def test_deploy_frontend_uses_https_to_the_origin_when_its_certificate_verifies(
 def test_deploy_frontend_refuses_a_requested_https_origin_that_fails_the_tls_check(client):
     payload = {
         "service_name": "s",
-        "domain_name": "d.global.ssl.fastly.net",
+        "domain_name": "d.freetls.fastly.net",
         "origin_host": "203.0.113.10",
         "use_ssl": True,
         "origin_port": 443,
@@ -2083,7 +2083,7 @@ def test_origin_tls_probe_reports_an_unreachable_origin():
 
 @patch(_PROBE, return_value=(False, "no TLS"))
 def test_deploy_and_teardown_frontend_persistence_and_errors(_probe, client):
-    dom = "test-domain.global.ssl.fastly.net"
+    dom = "test-domain.freetls.fastly.net"
     base_payload = {"service_name": "test-service", "domain_name": dom, "origin_host": "203.0.113.10"}
     mock_res = {"service_id": "service_remote_id", "version": 1, "domain_name": dom, "origin_host": "203.0.113.10"}
     plain_res = {**mock_res, "origin_tls": False, "origin_port": 80, "origin_tls_detail": "no TLS"}

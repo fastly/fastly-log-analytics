@@ -863,8 +863,8 @@ def test_f3_downloads_sanitize_crlf_and_quote_injection_in_content_disposition(
     )
 
     def _set_fastly_cdn_url(c: dict[str, Any]) -> None:
-        c["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
-        c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
+        c["cdn_url"] = "https://cdn-svc-a.freetls.fastly.net"
+        c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.freetls.fastly.net"
 
     svcconfig.mutate_config("svc-a", _set_fastly_cdn_url)
     fos_client.reload_default_source()
@@ -938,8 +938,8 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
     assert not called_urls, f"Metadata cdn_url reached urlopen: {called_urls}"
 
     def _set_valid_cdn_url(c: dict[str, Any]) -> None:
-        c["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
-        c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.global.ssl.fastly.net"
+        c["cdn_url"] = "https://cdn-svc-a.freetls.fastly.net"
+        c.setdefault("provisioning", {})["cdn_url"] = "https://cdn-svc-a.freetls.fastly.net"
 
     svcconfig.mutate_config("svc-a", _set_valid_cdn_url)
     fos_client.reload_default_source()
@@ -1013,7 +1013,7 @@ def test_f3_downloads_reject_unsafe_ssrf_and_redirecting_cdn_urls(
     assert resp_redir.status_code == 502, (
         f"Expected 502 when SafeRedirectHandler blocks 302 CDN redirect, got {resp_redir.status_code}: {resp_redir.text}"
     )
-    assert [h for h, _, _ in attempted_connections] == ["cdn-svc-a.global.ssl.fastly.net"], (
+    assert [h for h, _, _ in attempted_connections] == ["cdn-svc-a.freetls.fastly.net"], (
         f"Unexpected outbound connections during 302 redirect probe: {attempted_connections}"
     )
     assert not any("169.254.169.254" in h for h, _, _ in attempted_connections), (

@@ -345,7 +345,7 @@ def test_f4_state_sync_cdn_get_uses_header_only_and_terraform_cdn_auth_write_onl
         return _FakeResp()
 
     source = {
-        "cdn_url": "https://test-cdn.global.ssl.fastly.net",
+        "cdn_url": "https://test-cdn.freetls.fastly.net",
         "cdn_secret": "test-sentinel-header-only-secret",
         "prefix": "logs",
     }
