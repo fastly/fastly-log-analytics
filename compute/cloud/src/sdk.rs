@@ -400,7 +400,8 @@ impl FastlyRuntime {
             "coordination_key": match key {
                 crate::ingest::PLAN_KEY
                 | crate::ingest::WATERMARK_KEY
-                | crate::ingest::compaction::STATE_KEY => key,
+                | crate::ingest::compaction::STATE_KEY
+                | "cron:state" => key,
                 _ => "other",
             },
             "generation": response.get_header_str("generation"),
@@ -581,7 +582,8 @@ impl FastlyRuntime {
                 "coordination_key": match key {
                     crate::ingest::PLAN_KEY
                     | crate::ingest::WATERMARK_KEY
-                    | crate::ingest::compaction::STATE_KEY => key,
+                    | crate::ingest::compaction::STATE_KEY
+                    | "cron:state" => key,
                     k if k.ends_with(":watermark") || k.ends_with(":plan") => k,
                     _ => "other",
                 },

@@ -3004,7 +3004,16 @@ fn save_cron_state(
         &state_value,
     )?;
     if !saved {
-        if let Some(latest) = runtime.admin_get("cron:state")? {
+        let latest = match runtime
+            .secret("fastly_token")
+            .ok()
+            .flatten()
+            .filter(|t| !t.is_empty())
+        {
+            Some(token) => runtime.admin_get_fresh("cron:state", &token)?,
+            None => runtime.admin_get("cron:state")?,
+        };
+        if let Some(latest) = latest {
             let mut merged: CronState = serde_json::from_value(latest.value).unwrap_or_default();
             apply(&mut merged, true);
             let merged_val =
@@ -3894,11 +3903,27 @@ fn dispatch(
         })
     };
 
-    let cron_record = match runtime.admin_get("cron:state") {
+    let mut cron_record = match runtime.admin_get("cron:state") {
         Ok(record) => record,
         Err(err) if err == "control_plane_unavailable" => return unconfigured(None),
         Err(err) => return Err(TickError::Other(err)),
     };
+    let stale_local = cron_record
+        .as_ref()
+        .and_then(|r| Deserialize::deserialize(&r.value).ok())
+        .is_some_and(|s: CronState| now.saturating_sub(s.last_tick.unwrap_or(0)) > 600);
+    if stale_local {
+        if let Some(token) = runtime
+            .secret("fastly_token")
+            .ok()
+            .flatten()
+            .filter(|t| !t.is_empty())
+        {
+            if let Ok(Some(fresh)) = runtime.admin_get_fresh("cron:state", &token) {
+                cron_record = Some(fresh);
+            }
+        }
+    }
     let record_gen = cron_record.as_ref().map(|r| r.generation.clone());
     let mut cron_state: CronState = cron_record
         .as_ref()
@@ -4026,6 +4051,7 @@ fn dispatch(
     let mut delete_pending = false;
     let maint_start = cron_state.maint_next % logs::MAINT_STAGES.len();
     let mut stage_rows = Vec::new();
+    let mut maint_stage_health = Vec::new();
     let bundle_catchup = cron_state.jobs.maint.more_pending
         && cron_state.jobs.maint.retry_after > 0
         && cron_state
@@ -4089,6 +4115,7 @@ fn dispatch(
         Some((
             stage::reply_next(reply)?,
             stage::reply_rows(reply),
+            stage::reply_stage_rows(reply),
             stage::reply_delete_pending(reply),
             stage::reply_bundle_pending(reply),
             stage::reply_delete_history_active(reply),
@@ -4101,6 +4128,7 @@ fn dispatch(
     let mut compact_idle = None;
     let mut compact_next_check: Option<u64> = None;
     let mut compact_rows = Vec::new();
+    let mut compact_stage_health = Vec::new();
     let mut compact_answered = |replies: &[Result<Value, String>]| {
         if !compact_sent {
             return;
@@ -4112,6 +4140,7 @@ fn dispatch(
                 compact_idle = schedule::CompactIdle::deserialize(&reply["compact_idle"]).ok();
                 compact_next_check = stage::reply_compact_next_check(reply);
                 compact_rows = stage::reply_rows(reply);
+                compact_stage_health = stage::reply_stage_rows(reply);
             }
         }
     };
@@ -4314,6 +4343,7 @@ fn dispatch(
             if let Some((
                 next,
                 rows,
+                health_rows,
                 pending,
                 bundle_pending,
                 history_active,
@@ -4327,6 +4357,7 @@ fn dispatch(
                 observed_reconcile_next_at = reconcile_next_at;
                 maint_idle = idle_flag;
                 stage_rows = rows;
+                maint_stage_health = health_rows;
                 delete_pending = pending;
             }
             stage.kv_ops += report.kv_ops;
@@ -4415,6 +4446,7 @@ fn dispatch(
             if let Some((
                 next,
                 rows,
+                health_rows,
                 pending,
                 bundle_pending,
                 history_active,
@@ -4428,6 +4460,7 @@ fn dispatch(
                 observed_reconcile_next_at = reconcile_next_at;
                 maint_idle = idle_flag;
                 stage_rows = rows;
+                maint_stage_health = health_rows;
                 delete_pending = pending;
             }
         }
@@ -4461,6 +4494,7 @@ fn dispatch(
                 if let Some((
                     next,
                     rows,
+                    health_rows,
                     pending,
                     bundle_pending,
                     history_active,
@@ -4474,6 +4508,7 @@ fn dispatch(
                     observed_reconcile_next_at = reconcile_next_at;
                     maint_idle = idle_flag;
                     stage_rows = rows;
+                    maint_stage_health = health_rows;
                     delete_pending = pending;
                 }
             }
@@ -4910,6 +4945,8 @@ fn dispatch(
     }
 
     let flushed_idle = std::mem::take(&mut deferred_idle);
+    let mut stage_health_rows = maint_stage_health;
+    stage_health_rows.extend(compact_stage_health);
     let cron_state = save_cron_state(
         runtime,
         cron_record.as_ref(),
@@ -4936,7 +4973,7 @@ fn dispatch(
             state.runs.insert(0, run.clone());
             state.runs.truncate(MAX_HISTORY_ENTRIES);
             state.jobs.merge(&jobs);
-            record_stage_health(state, &rows, now);
+            record_stage_health(state, &stage_health_rows, now);
             if converted_raw_files > 0 || svc.data_reset.is_some() {
                 state.jobs.maint.next_check_at = None;
                 state.jobs.compact.next_check_at = None;
@@ -5882,6 +5919,132 @@ mod audit_outbox_tests {
         );
         assert_eq!(state.stage_health["summary_bundle"].last_error_code, None);
         assert_eq!(state.stage_health["summary_bundle"].outcome, "done");
+
+        let mut row = StageRow::new("summary_bundle", 1_766_533_320);
+        row.outcome = "partial";
+        row.error = Some(
+            "partial_unreadable_loop:shield_edges_max:partial=sub-L4-s0-c1-n1-h0000000000000000.parquet"
+                .into(),
+        );
+        let reply = json!({ "stage_rows": stage::stage_row_summaries(&[row]) });
+        let parsed = stage::reply_stage_rows(&reply);
+        assert_eq!(parsed.len(), 1);
+        record_stage_health(&mut state, &parsed, 1_766_533_320);
+        assert_eq!(
+            state.stage_health["summary_bundle"]
+                .last_error_code
+                .as_deref(),
+            Some("partial_unreadable_loop:shield_edges_max")
+        );
+    }
+
+    #[test]
+    fn save_cron_state_uses_admin_get_fresh_on_cas_conflict() {
+        struct StaleLocalRt {
+            fresh_calls: Cell<u32>,
+            committed_gen: RefCell<Option<String>>,
+        }
+        impl crate::setup::SetupStores for StaleLocalRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for StaleLocalRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, key: &str) -> Result<Option<String>, String> {
+                Ok((key == "fastly_token").then(|| "tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_766_533_320
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, _key: &str) -> Result<Option<Record>, String> {
+                Ok(Some(Record {
+                    generation: "1".into(),
+                    value: serde_json::to_value(CronState::default()).unwrap(),
+                }))
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                assert_eq!(key, "cron:state");
+                assert_eq!(token, "tok");
+                self.fresh_calls.set(self.fresh_calls.get() + 1);
+                Ok(Some(Record {
+                    generation: "2".into(),
+                    value: serde_json::to_value(CronState {
+                        maint_next: 5,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                _key: &str,
+                generation: Option<&str>,
+                _value: &Value,
+            ) -> Result<bool, String> {
+                if generation == Some("2") {
+                    *self.committed_gen.borrow_mut() = Some("2".into());
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_event(&self, _: Value) {}
+            fn admin_elapsed(&self, _: std::time::Instant) -> std::time::Duration {
+                std::time::Duration::ZERO
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                10
+            }
+        }
+        let rt = StaleLocalRt {
+            fresh_calls: Cell::new(0),
+            committed_gen: RefCell::new(None),
+        };
+        let stale = Record {
+            generation: "1".into(),
+            value: serde_json::to_value(CronState::default()).unwrap(),
+        };
+        let saved = save_cron_state(&rt, Some(&stale), CronState::default(), |s, _| {
+            s.last_tick = Some(1_766_533_320);
+        })
+        .unwrap();
+        assert_eq!(rt.fresh_calls.get(), 1);
+        assert_eq!(rt.committed_gen.borrow().as_deref(), Some("2"));
+        assert_eq!(saved.maint_next, 5);
+        assert_eq!(saved.last_tick, Some(1_766_533_320));
     }
 
     #[test]

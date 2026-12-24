@@ -261,6 +261,7 @@ pub fn is_compaction_state(key: &str) -> bool {
 
 pub fn is_direct_rest_cas_key(key: &str) -> bool {
     is_compaction_state(key)
+        || key == "cron:state"
         || key == crate::ingest::retention::RECONCILE_KEY
         || key == crate::ingest::retention::STATE_KEY
 }
@@ -2102,6 +2103,7 @@ mod tests {
     fn use_direct_rest_cas_requires_compaction_key_gen_budget_and_token() {
         for key in [
             crate::ingest::compaction::STATE_KEY,
+            "cron:state",
             crate::ingest::retention::RECONCILE_KEY,
             crate::ingest::retention::STATE_KEY,
         ]

@@ -123,6 +123,43 @@ pub fn reply_rows(reply: &Value) -> Vec<(telemetry::WritableLogKind, Value)> {
         .collect()
 }
 
+pub(super) fn stage_row_summaries(rows: &[super::StageRow]) -> Value {
+    rows.iter()
+        .filter(|row| row.outcome != "idle")
+        .map(|row| {
+            json!({
+                "kind": row.kind,
+                "outcome": row.outcome,
+                "started_at": row.started_at * 1000,
+                "error": row.error.as_deref().map(super::safe_stage_error_code),
+            })
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// Stage execution summaries carried on a worker reply so `cron:state` tracks stage health.
+pub fn reply_stage_rows(reply: &Value) -> Vec<(telemetry::WritableLogKind, Value)> {
+    reply["stage_rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let kind = item["kind"].as_str()?;
+            let outcome = item["outcome"].as_str()?;
+            Some((
+                telemetry::WritableLogKind::CronRuns,
+                json!({
+                    "cron_kind": kind,
+                    "outcome": outcome,
+                    "started_at": item["started_at"],
+                    "error": item["error"],
+                }),
+            ))
+        })
+        .collect()
+}
+
 pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> http::Response {
     let execution_started = Instant::now();
     let calls_at_start = runtime.admin_remaining_calls();
@@ -188,6 +225,7 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
             "compact_idle": outcome.idle,
             "next_check_at": outcome.next_check_at,
             "worker_executions_metrics": outcome.worker_executions_metrics,
+            "stage_rows": stage_row_summaries(&outcome.rows),
         }));
     }
     let settings = telemetry::api::operational_settings(runtime);
@@ -210,5 +248,6 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         "reconcile_next_at": outcome.reconcile_next_at,
         "idle": maint_idle,
         "worker_executions_metrics": outcome.worker_executions_metrics,
+        "stage_rows": stage_row_summaries(&outcome.rows),
     }))
 }
