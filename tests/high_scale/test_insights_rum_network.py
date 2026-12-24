@@ -100,7 +100,14 @@ def test_batch_network_asn_candidates_latency_dim_and_origin_perf_prewhere() -> 
     active_nasn = {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
     cand_sql = nasn_batch.build_candidates_sql(active_nasn, present=present, rollup_span=None, filter_clause="")
     assert "/* insight:batch_network_asn_candidates */" in cand_sql
-    assert "HAVING count() >= 20 LIMIT 501" in cand_sql
+    assert "GROUP BY GROUPING SETS ((asn), (asn, metro), (metro))" in cand_sql
+    assert "countIf(is_nah) AS nah_cnt" in cand_sql
+    assert "countIf(is_amp) AS amp_cnt" in cand_sql
+    assert "countIf(is_mdd) AS mdd_cnt" in cand_sql
+    assert "g_asn = 0 AND g_metro = 1 AND nah_cnt >= 50" in cand_sql
+    assert "g_asn = 0 AND g_metro = 0 AND amp_cnt >= 20" in cand_sql
+    assert "g_asn = 1 AND g_metro = 0 AND mdd_cnt >= 20" in cand_sql
+    assert "LIMIT 501 BY kind" in cand_sql
     assert nasn_batch.parse_candidates(active_nasn, []) is None
 
     parsed = nasn_batch.parse_candidates(active_nasn, [{"kind": "asn", "k": "7922"}, {"kind": "metro", "k": "501"}])
@@ -150,10 +157,12 @@ def test_standalone_crawler_stale_shield_use_baseline_sampling_and_window_guards
 
     crawler_sql = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=168.0)
     assert sample_clause in crawler_sql
-    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" in crawler_sql
+    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in crawler_sql
+    assert "countIf(is_b) * 8 AS b_cnt" in crawler_sql
+    assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) * 8 AS b_b" in crawler_sql
     assert crawler_sql.count("FROM base") == 1
     assert "GROUP BY GROUPING SETS" in crawler_sql
-    assert crawler_sql.index("HAVING sum(cnt) >= 50") < crawler_sql.index("GROUPING SETS")
+    assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')" in crawler_sql
 
     stale_sql = _base_sql(DETECTIONS["stale_browser_version"], "stale_browser_version", baseline_hours=168.0)
     assert sample_clause in stale_sql

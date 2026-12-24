@@ -886,12 +886,7 @@ def test_crawler_stale_and_shield_sql_optimizations() -> None:
     w_start = end - timedelta(hours=24)
     b_start = end - timedelta(hours=168)
 
-    crawler_in_win = sql_queries._CRAWLER_IN_WINDOW
-    assert "PREWHERE " in crawler_in_win
-    prewhere_segment = crawler_in_win.split("PREWHERE ", 1)[1].split("GROUP BY ua", 1)[0]
-    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in prewhere_segment
-    assert " WHERE custom_fields['ua']" not in prewhere_segment
-    assert "HAVING sum(cnt) >= 50 LIMIT 1" in crawler_in_win
+    assert not hasattr(sql_queries, "_CRAWLER_IN_WINDOW")
     assert "toLowCardinality(" in DETECTIONS["crawler_disparity"].sql
 
     crawler_sql = sql_queries._base_sql(
@@ -905,6 +900,7 @@ def test_crawler_stale_and_shield_sql_optimizations() -> None:
     )
     crawler_pre = crawler_sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (ua !=", 1)[0]
     assert "toDateTime(" in crawler_pre and "'UTC')" in crawler_pre
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in crawler_pre
 
     assert DETECTIONS["stale_browser_version"].prewhere == sql_queries._STALE_CHROME_WIN_FILTER
     stale_sql = sql_queries._base_sql(

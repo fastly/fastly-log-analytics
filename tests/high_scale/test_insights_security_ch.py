@@ -198,7 +198,7 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
 def test_insights_standalone_queries_use_prewhere_and_avoid_expensive_scans() -> None:
     crawler_sql = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity")
     assert "FROM request_facts PREWHERE " in crawler_sql
-    assert "GROUP BY ua)" in crawler_sql
+    assert "GROUP BY ua)" not in crawler_sql
     assert "IN (SELECT lower(ua) FROM base" not in crawler_sql
     assert crawler_sql.count("FROM base") == 1
     assert "GROUP BY GROUPING SETS" in crawler_sql
