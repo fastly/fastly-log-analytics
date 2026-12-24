@@ -1045,7 +1045,12 @@ def test_value_summary_fastly_reported_only_when_unfiltered(client, test_service
         "backend.repositories.value.fetch_fastly_reported",
         lambda *a, **kw: fetched.append(a) or dict(stats),
     )
-    base = {"start_time": "2026-07-23T09:30:00Z", "end_time": "2026-07-23T12:30:00Z", "sections": ["overview"]}
+    base = {
+        "start_time": "2026-07-23T09:30:00Z",
+        "end_time": "2026-07-23T12:30:00Z",
+        "sections": ["overview"],
+        "chart_interval": "1 hour",
+    }
 
     body = client.post("/api/value/summary", headers=_SVC_HEADERS, json={**base, "filters": {}}).json()
     assert body["fastly_reported"] == {**stats, "logged_requests": 480, "logged_bandwidth_bytes": 51_000}

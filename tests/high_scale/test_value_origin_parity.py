@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from backend.core.cache_state import ch_outcome_in
+from backend.core.cache_state import ch_base_state, ch_outcome_in
 from backend.high_scale._common import build_published_projection_where
 
 pytestmark = pytest.mark.no_postgres
@@ -232,8 +232,10 @@ def test_value_summary_performance_only_prefix_cache_waf_null_and_half_open() ->
     assert "event_timestamp < {end:DateTime64(3)}" in bucket_sql
     assert "1=1" not in bucket_sql
     assert "GROUP BY bucket, _cache_raw" in bucket_sql
-    assert f"{ch_outcome_in('_cache_raw', 'hit')} AS _is_hit" in bucket_sql
-    assert f"{ch_outcome_in('_cache_raw', 'miss')} AS _is_miss" in bucket_sql
+    cache_base = ch_base_state("_cache_raw")
+    assert f"{cache_base} AS _cache_base" in bucket_sql
+    assert f"{ch_outcome_in('_cache_raw', 'hit').replace(cache_base, '_cache_base')} AS _is_hit" in bucket_sql
+    assert f"{ch_outcome_in('_cache_raw', 'miss').replace(cache_base, '_cache_base')} AS _is_miss" in bucket_sql
     assert "sumIf(_rows, _is_hit) AS hit_cnt" in bucket_sql
     assert "sumIf(_rows, _is_miss) AS miss_cnt" in bucket_sql
 
@@ -1071,6 +1073,7 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
             ({"security", "network"}, {}),
         ):
             captured: list[tuple[str, dict[str, Any]]] = []
+            seen_tags: list[str] = []
 
             class _ChdbClient:
                 def __init__(self) -> None:
@@ -1080,6 +1083,7 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                     return frozenset()
 
                 def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+                    seen_tags.append(sql)
                     if "value:combined_buckets" in sql:
                         captured.append((sql, dict(params or {})))
                         out = str(db.query(_bind(sql, params or {}), "JSONEachRow"))
@@ -1101,6 +1105,7 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                 sections=wanted,
             )
             assert len(captured) == 1
+            assert not any("value:p99" in s for s in seen_tags)
             new_sql, new_params = captured[0]
             prewhere_part, where_part = new_sql.split(" WHERE ", 1)
             assert "PREWHERE service_id={service_id:String}" in prewhere_part
@@ -1112,6 +1117,18 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                 assert (
                     "if(_is_waf AND custom_fields['waf_resp'] != '406' AND custom_fields['waf_sig'] != ''," in new_sql
                 )
+                assert "splitByChar(',', custom_fields['waf_sig'])" in new_sql
+                assert "splitByRegexp" not in new_sql
+            if "bots" in wanted:
+                assert (
+                    "custom_fields['waf_sig'] != '' AND positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0"
+                    in new_sql
+                )
+            if "network" in wanted:
+                assert " AS _proto" in new_sql
+                assert " AS _tls" in new_sql
+                assert " AS _ssl" in new_sql
+                assert " AS _ipv6" in new_sql
             assert "1=1" not in new_sql
             if filters:
                 assert " WHERE (" in new_sql
@@ -1120,8 +1137,10 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                 assert " WHERE 1=1" not in new_sql
             if "overview" in wanted:
                 assert "GROUP BY bucket, _cache_raw" in new_sql
+                assert " AS _cache_base" in new_sql
             else:
                 assert "_cache_raw" not in new_sql
+                assert "_cache_base" not in new_sql
             new_out = [
                 json.loads(line)
                 for line in str(db.query(_bind(new_sql, new_params), "JSONEachRow")).splitlines()
@@ -1135,6 +1154,22 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                 for line in str(db.query(_bind(old_sql, old_params), "JSONEachRow")).splitlines()
                 if line.strip()
             ]
+            if "performance" in wanted:
+                old_where, p99_params = build_published_facts_where(
+                    "svc-val-par", "2026-11-24T16:00:00Z", "2026-11-24T16:05:00Z", filters, end_inclusive=False
+                )
+                p99_sql = (
+                    "SELECT quantileTDigest(0.99)(toFloat64OrNull(custom_fields['elapsed']) / 1000.0) AS p99_ms "
+                    f"FROM request_facts WHERE {old_where}"
+                )
+                expected_p99 = json.loads(str(db.query(_bind(p99_sql, p99_params), "JSONEachRow")))["p99_ms"]
+                for row in new_out:
+                    assert "p99_ms" in row
+                    if expected_p99 is None:
+                        assert row["p99_ms"] is None
+                    else:
+                        assert row["p99_ms"] == pytest.approx(expected_p99, rel=1e-6, abs=1e-6)
+                new_out = [{k: v for k, v in row.items() if k != "p99_ms"} for row in new_out]
             assert new_out == old_out
 
 
@@ -1233,3 +1268,386 @@ def test_value_summary_single_alias_ready_cf_keys_and_fallbacks(
             "countIf((lower(custom_fields['is_shield']) IN ('true', '1') "
             "OR lower(custom_fields['edge']) IN ('false', '0')))" in sql
         )
+
+
+@pytest.mark.parametrize(
+    ("by_domain", "expect_in_prewhere"),
+    [
+        ({}, True),
+        ({"request": ("00000000-0000-4000-8000-000000000001",)}, True),
+        (None, False),
+    ],
+)
+@pytest.mark.parametrize("with_filter", [False, True])
+def test_value_summary_rewritten_pub_fence_moves_to_prewhere(
+    by_domain: dict[str, tuple[str, ...]] | None,
+    expect_in_prewhere: bool,
+    with_filter: bool,
+) -> None:
+    from backend.core.clickhouse.client import PendingBatchSnapshot
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), by_domain) if by_domain is not None else None
+    client = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
+    filters = {"country": {"values": ["US"], "mode": "include"}} if with_filter else {}
+    req = ValueSummaryRequest(
+        filters=filters,
+        sections=["overview"],
+        chart_interval="1 hour",
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T18:00:00Z",
+    )
+    value_summary(
+        _empty_service(
+            client,
+            service_id=f"svc-prewhere-fence-{len(by_domain) if by_domain is not None else 'none'}-{int(with_filter)}",
+        ),
+        req,
+        "2026-11-24T16:00:00Z",
+        "2026-11-24T18:00:00Z",
+        sections={"overview"},
+    )
+    sql = next(s for s, _, _ in client.calls if "value:combined_buckets" in s)
+    after_prewhere = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" GROUP BY bucket, _cache_raw", 1)[0]
+    if expect_in_prewhere:
+        assert "publication_state='visible'" in after_prewhere
+        assert "batch_id NOT IN (" in after_prewhere
+        if with_filter:
+            assert ")) WHERE (" in after_prewhere
+        else:
+            assert ")) WHERE " not in after_prewhere
+    else:
+        prewhere_part, where_part = after_prewhere.split(" WHERE ", 1)
+        assert "publication_state='visible'" not in prewhere_part
+        assert "batch_id IN (" not in prewhere_part
+        assert "publication_state='visible'" in where_part
+        assert "batch_id IN (" in where_part
+
+
+def test_value_summary_fold_p99_edge_cases_and_hourly_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("chdb")
+    import re
+
+    from chdb.session import Session
+
+    from backend.repositories import value as value_repo
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-p99-edge', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, country String, url String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            """
+        )
+
+        def _run_case(label: str) -> Any:
+            seen: list[str] = []
+
+            class _ChdbClient:
+                def __init__(self) -> None:
+                    self._http = type("_H", (), {"_transport": object()})()
+
+                def _ready_materialized_cf_keys(self) -> frozenset[str]:
+                    return frozenset()
+
+                def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+                    seen.append(sql)
+                    if "value:combined_buckets" in sql:
+                        out = str(db.query(_bind(sql, params or {}), "JSONEachRow"))
+                        return [json.loads(line) for line in out.splitlines() if line.strip()]
+                    return []
+
+            req = ValueSummaryRequest(
+                filters={},
+                sections=["performance"],
+                chart_interval="1 minute",
+                start_time="2026-11-24T16:00:00Z",
+                end_time="2026-11-24T16:10:00Z",
+            )
+            res = value_summary(
+                _empty_service(_ChdbClient(), service_id=label),
+                req,
+                "2026-11-24T16:00:00Z",
+                "2026-11-24T16:10:00Z",
+                sections={"performance"},
+            )
+            assert not any("value:p99" in s for s in seen)
+            assert res.performance is not None
+            return res.performance.p99_latency_ms
+
+        assert _run_case("svc-p99-empty") is None
+
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            "('svc-p99-edge', '2026-11-24 16:00:10', 1, 'visible', 'US', '/a', CAST(map('cache', 'HIT', 'elapsed', ''), 'Map(String, String)')), "
+            "('svc-p99-edge', '2026-11-24 16:01:10', 1, 'visible', 'US', '/b', CAST(map('cache', 'MISS', 'elapsed', 'bad'), 'Map(String, String)'))"
+        )
+        assert _run_case("svc-p99-edge") is None
+
+    monkeypatch.setattr(value_repo, "fetch_fastly_reported", lambda *_a, **_kw: None)
+
+    class _HourlyRealClient:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return frozenset()
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            assert "value:p99" not in sql
+            if "value:combined_buckets" in sql:
+                return [
+                    {
+                        "bucket": f"2026-11-24T{h:02d}:00:00Z",
+                        "total": 10,
+                        "hit_cnt": 6,
+                        "miss_cnt": 4,
+                        "pass_cnt": 0,
+                        "synth_cnt": 0,
+                        "bandwidth_saved": 600,
+                        "total_bytes": 1000,
+                        "origin_cnt": 4,
+                        "sum_hit_elapsed": 6000.0,
+                        "cnt_hit_elapsed": 6,
+                        "sum_miss_elapsed": 20000.0,
+                        "cnt_miss_elapsed": 4,
+                        "p99_ms": 12.345,
+                    }
+                    for h in (0, 1, 2)
+                ]
+            return []
+
+    req_daily = ValueSummaryRequest(
+        filters={},
+        sections=["overview", "performance"],
+        chart_interval="1 day",
+        start_time="2026-11-24T00:00:00Z",
+        end_time="2026-11-25T00:00:00Z",
+    )
+    res_daily = value_summary(
+        _empty_service(_HourlyRealClient(), service_id="svc-p99-hourly-merge"),
+        req_daily,
+        "2026-11-24T00:00:00Z",
+        "2026-11-25T00:00:00Z",
+        sections={"overview", "performance"},
+    )
+    assert res_daily.performance is not None
+    assert res_daily.performance.p99_latency_ms == 12.35
+
+
+def test_value_summary_waf_sig_split_parity_chdb() -> None:
+    pytest.importorskip("chdb")
+    import re
+
+    from chdb.session import Session
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    cases = [
+        ("", False),
+        ("bot-analysis", False),
+        ("BOT-ANALYSIS, datacenter", False),
+        (" \tVPN\n, site-flagged-ip, tor-exit, corporate-proxy, residential-proxy, public-proxy ", False),
+        ("verified-bot, suspected-bot, suspected-bad-bot", False),
+        ("verified-bot.search, suspected-bot.foo_1, suspected-bad-bot.x-2, site.custom", False),
+        ("verified-bot.", True),
+        ("site.", True),
+        ("site", True),
+        ("bot-analysis, SQLI", True),
+        ("verified-bot.search, xss", True),
+        ("verified-bot.!", True),
+    ]
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-waf-split', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, country String, url String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            """
+        )
+        vals = []
+        for idx, (sig, _) in enumerate(cases):
+            escaped = sig.replace("\\", "\\\\").replace("'", "\\'").replace("\t", "\\t").replace("\n", "\\n")
+            vals.append(
+                f"('svc-waf-split', '2026-11-24 16:00:{idx:02d}', 1, 'visible', 'US', '/a', "
+                f"CAST(map('waf', '1', 'waf_resp', '200', 'waf_sig', '{escaped}'), 'Map(String, String)'))"
+            )
+        db.query(f"INSERT INTO request_facts VALUES {', '.join(vals)}")
+
+        class _ChdbClient:
+            def __init__(self) -> None:
+                self._http = type("_H", (), {"_transport": object()})()
+
+            def _ready_materialized_cf_keys(self) -> frozenset[str]:
+                return frozenset()
+
+            def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+                if "value:combined_buckets" in sql:
+                    assert "splitByChar(',', custom_fields['waf_sig'])" in sql
+                    assert "splitByRegexp" not in sql
+                    out = str(db.query(_bind(sql, params or {}), "JSONEachRow"))
+                    return [json.loads(line) for line in out.splitlines() if line.strip()]
+                return []
+
+        req = ValueSummaryRequest(
+            filters={},
+            sections=["security"],
+            chart_interval="1 minute",
+            start_time="2026-11-24T16:00:00Z",
+            end_time="2026-11-24T16:05:00Z",
+        )
+        res = value_summary(
+            _empty_service(_ChdbClient(), service_id="svc-waf-split"),
+            req,
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T16:05:00Z",
+            sections={"security"},
+        )
+        assert res.security is not None
+        expected_logged = sum(1 for _, is_attack in cases if is_attack)
+        expected_passed = len(cases) - expected_logged
+        assert res.security.waf_logged == expected_logged
+        assert res.security.waf_passed == expected_passed
+
+
+@pytest.mark.parametrize(("bot_requests", "ua_cnt", "bot_tag"), [(3, 0, "value:top_bots"), (0, 2, "value:bot_uas")])
+def test_value_summary_parallelizes_waf_signals_and_bots_followups(
+    bot_requests: int, ua_cnt: int, bot_tag: str
+) -> None:
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class _ConcurrentClient:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return frozenset()
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            if "value:combined_buckets" in sql:
+                return [
+                    {
+                        "bucket": "2026-11-24T16:00:00Z",
+                        "total": 10,
+                        "waf_sample_cnt": 10,
+                        "waf_inspected": 5,
+                        "waf_blocked": 1,
+                        "waf_logged": 1,
+                        "waf_passed": 3,
+                        "waf_sig_cnt": 2,
+                        "bot_requests": bot_requests,
+                        "verified_bots": 1,
+                        "ua_cnt": ua_cnt,
+                    }
+                ]
+            if "value:waf_signals" in sql:
+                barrier.wait()
+                return [{"signal": "SQLI", "cnt": 2}]
+            if bot_tag in sql:
+                barrier.wait()
+                if bot_tag == "value:top_bots":
+                    return [{"name": "Googlebot", "cnt": bot_requests}]
+                return [{"ua": "Googlebot/2.1", "cnt": ua_cnt}]
+            return []
+
+    req = ValueSummaryRequest(
+        filters={},
+        sections=["security", "bots"],
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T18:00:00Z",
+    )
+    res = value_summary(
+        _empty_service(_ConcurrentClient(), service_id=f"svc-par-fu-{bot_requests}"),
+        req,
+        "2026-11-24T16:00:00Z",
+        "2026-11-24T18:00:00Z",
+        sections={"security", "bots"},
+    )
+    assert res.security is not None and [s.signal for s in res.security.top_waf_signals] == ["SQLI"]
+    assert res.bots is not None and len(res.bots.top_bots) == 1
+
+    class _FailingFollowupClient(_ConcurrentClient):
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            if "value:combined_buckets" in sql:
+                return super().execute(sql, params)
+            if "value:waf_signals" in sql:
+                return [{"signal": "SQLI", "cnt": 2}]
+            if bot_tag in sql:
+                raise RuntimeError("bot followup boom")
+            return []
+
+    with pytest.raises(RuntimeError, match="bot followup boom"):
+        value_summary(
+            _empty_service(_FailingFollowupClient(), service_id=f"svc-par-err-{bot_requests}"),
+            req,
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T18:00:00Z",
+            sections={"security", "bots"},
+        )
+
+    class _ZeroFollowupClient:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+            self.calls: list[str] = []
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return frozenset()
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            if "value:combined_buckets" in sql:
+                return [
+                    {"bucket": "2026-11-24T16:00:00Z", "total": 10, "waf_sig_cnt": 0, "bot_requests": 0, "ua_cnt": 0}
+                ]
+            return []
+
+    zero_client = _ZeroFollowupClient()
+    value_summary(
+        _empty_service(zero_client, service_id=f"svc-par-zero-{bot_requests}"),
+        req,
+        "2026-11-24T16:00:00Z",
+        "2026-11-24T18:00:00Z",
+        sections={"security", "bots"},
+    )
+    assert len(zero_client.calls) == 1
+    assert "value:combined_buckets" in zero_client.calls[0]
