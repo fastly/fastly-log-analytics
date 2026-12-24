@@ -57,9 +57,10 @@ def _stub_config_and_clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -> None:
     def handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "assets:summary_dims" in sql:
+        if "assets:combined" in sql:
             return [
                 dict(
+                    kind="dim",
                     asset_type="JavaScript/CSS",
                     cache_status="MISS",
                     content_encoding_norm="uncompressed",
@@ -69,31 +70,23 @@ def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -
                     bytes=30000,
                     missing_ttl=1,
                     missing_encoding=1,
-                )
-            ]
-        if "assets:large_uncompressed" in sql:
-            return [
-                dict(
-                    kind="large",
-                    metric_float=20000,
-                    url="/app.js",
-                    out_asset_type="JavaScript/CSS",
-                    requests=2,
+                    url="",
+                    metric_float=0,
                     total_bytes=30000,
-                    status=200,
-                )
-            ]
-        if "assets:low_ttl" in sql:
-            return [
-                dict(
-                    kind="low_ttl",
-                    metric_float=60,
-                    url="/app.js",
-                    out_asset_type="JavaScript/CSS",
-                    requests=2,
-                    total_bytes=0,
                     status=0,
-                )
+                ),
+                *[
+                    dict(
+                        kind=kind,
+                        metric_float=0,
+                        url="/app.js",
+                        asset_type="JavaScript/CSS",
+                        requests=2,
+                        total_bytes=30000,
+                        status=200,
+                    )
+                    for kind in ("large", "low_ttl")
+                ],
             ]
         return []
 
@@ -106,7 +99,7 @@ def test_assets_historical_gaps_override_current_settings_even_on_cache_hits() -
         assert result.asset_type_breakdown[0].compression_rate is None
         assert result.asset_type_breakdown[0].cache_hit_ratio == 0.0
         assert not result.large_uncompressed_assets and not result.low_ttl_assets and not result.compression_performance
-    assert len(client.calls) == 3
+    assert len(client.calls) == 1
 
 
 def test_asset_extension_uses_only_the_final_path_component() -> None:
@@ -130,9 +123,10 @@ def test_asset_extension_uses_only_the_final_path_component() -> None:
 
 def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> None:
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "assets:summary_dims" in sql:
+        if "assets:combined" in sql:
             return [
                 {
+                    "kind": "dim",
                     "asset_type": "JavaScript/CSS",
                     "cache_status": "MISS",
                     "content_encoding_norm": "uncompressed",
@@ -149,26 +143,21 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
     req_unfiltered = AssetsRequest(filters={}, start_time="2026-11-25T10:00:00Z", end_time="2026-11-25T11:00:00Z")
     hs_service.assets_aggregates(svc_real, req_unfiltered, "2026-11-25T10:00:00Z", "2026-11-25T11:00:00Z")
 
-    assert len(real_client.calls) == 3
-    by_marker = {
-        marker: next(sql for sql, _, _ in real_client.calls if f"/* {marker} */" in sql)
-        for marker in ("assets:summary_dims", "assets:large_uncompressed", "assets:low_ttl")
-    }
-    for marker, sql in by_marker.items():
-        assert "SELECT *" not in sql, marker
-        assert sql.count("FROM request_facts PREWHERE ") == 1, marker
-        assert "custom_fields[" not in sql, marker
-        assert "splitByChar(" not in sql, marker
-        assert "GROUP BY GROUPING SETS" not in sql, marker
-    assert "_cf_cache" in by_marker["assets:summary_dims"]
-    assert "_cf_resp_bytes" in by_marker["assets:summary_dims"]
-    assert "_cf_resp_header_content_encoding" in by_marker["assets:summary_dims"]
-    assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in by_marker["assets:summary_dims"]
-    assert "url != ''" in by_marker["assets:summary_dims"]
-    assert "_cf_resp_header_content_encoding" in by_marker["assets:large_uncompressed"]
-    assert "ORDER BY total_bytes DESC, url ASC LIMIT 20" in by_marker["assets:large_uncompressed"]
-    assert "_cf_ttl" in by_marker["assets:low_ttl"]
-    assert "ORDER BY requests DESC, url ASC LIMIT 20" in by_marker["assets:low_ttl"]
+    assert len(real_client.calls) == 1
+    combined_sql = real_client.calls[0][0]
+    assert "/* assets:combined */" in combined_sql
+    assert "SELECT *" not in combined_sql
+    assert combined_sql.count("FROM request_facts PREWHERE ") == 1
+    assert "custom_fields[" not in combined_sql
+    assert "_cf_cache" in combined_sql
+    assert "_cf_resp_bytes" in combined_sql
+    assert "_cf_resp_header_content_encoding" in combined_sql
+    assert "_cf_ttl" in combined_sql
+    assert "splitByChar(" not in combined_sql
+    assert "_asset_ext IN ('js', 'mjs', 'css', 'svg', 'html', 'json')" in combined_sql
+    assert "GROUP BY GROUPING SETS (" in combined_sql
+    assert "ORDER BY kind ASC, rn ASC" in combined_sql
+    assert "url != ''" in combined_sql
 
     # With filters on real CH, base clauses stay in PREWHERE and filter clauses go into WHERE.
     real_client.calls.clear()
@@ -178,8 +167,8 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
         end_time="2026-11-25T11:05:00Z",
     )
     hs_service.assets_aggregates(svc_real, req_filtered, "2026-11-25T10:05:00Z", "2026-11-25T11:05:00Z")
-    filtered_dims_sql = next(sql for sql, _, _ in real_client.calls if "assets:summary_dims" in sql)
-    grouped_raw_sql = filtered_dims_sql.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" GROUP BY ", 1)[0]
+    filtered_sql = next(sql for sql, _, _ in real_client.calls if "assets:combined" in sql)
+    grouped_raw_sql = filtered_sql.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" GROUP BY GROUPING SETS", 1)[0]
     prewhere_part, where_part = grouped_raw_sql.rsplit(" WHERE ", 1)
     assert "url != ''" in prewhere_part
     assert "country" in where_part
@@ -195,6 +184,59 @@ def test_assets_aggregates_uses_prewhere_explicit_columns_and_rewrites_cf() -> N
     for sql in fake_calls:
         assert "FROM request_facts WHERE " in sql
         assert "PREWHERE" not in sql
+
+
+def test_assets_combined_sql_runs_single_scan_in_chdb() -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb")
+    captured: list[str] = []
+    client = _FakeRealClickHouseClient(lambda sql, _params: (captured.append(sql), [])[1], materialized_cf=True)
+    svc = _service(client, "svc1")
+    req = AssetsRequest(filters={}, start_time="2026-12-01T00:00:00Z", end_time="2026-12-01T06:00:00Z")
+    hs_service.assets_aggregates(svc, req, "2026-12-01T00:00:00Z", "2026-12-01T06:00:00Z")
+    assert len(captured) == 1
+    sql = (
+        captured[0]
+        .replace("{service_id:String}", "'svc1'")
+        .replace("{start_time:DateTime64(3)}", "toDateTime64('2026-12-01 00:00:00', 3, 'UTC')")
+        .replace("{end_time:DateTime64(3)}", "toDateTime64('2026-12-01 06:00:00', 3, 'UTC')")
+    )
+    sess = chdb.session.Session()
+    sess.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "service_id String, domain String, generation UInt64, batch_id UUID, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+    )
+    sess.query(
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), url String, custom_fields Map(String, String), "
+        "capture_v1 UInt32 DEFAULT 0, _cf_cache LowCardinality(String) DEFAULT '', _cf_resp_bytes String DEFAULT '', "
+        "_cf_resp_header_content_encoding LowCardinality(String) DEFAULT '', _cf_status LowCardinality(String) DEFAULT '', "
+        "_cf_ttl String DEFAULT '', _cf__fla_encoding_captured_v1 LowCardinality(String) DEFAULT ''"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    bid = "11111111-1111-1111-1111-111111111111"
+    sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+    sess.query(
+        "INSERT INTO request_facts VALUES "
+        f"('svc1', '2026-12-01 01:00:00', '{bid}', 'visible', '/a.js', map(), {ALL_CAPTURED}, 'MISS', '20000', '', '200', '100', '1'), "
+        f"('svc1', '2026-12-01 01:05:00', '{bid}', 'visible', '/a.js', map(), {ALL_CAPTURED}, 'MISS-CLUSTER', '20000', 'BR', '200', 'bad', '1'), "
+        f"('svc1', '2026-12-01 01:10:00', '{bid}', 'visible', '/b.js', map(), {ALL_CAPTURED}, 'MISS', '30000', '', '304', '60', '1'), "
+        f"('svc1', '2026-12-01 01:15:00', '{bid}', 'visible', '/b.js', map(), 0, 'MISS', '30000', '', '200', '60', '0'), "
+        f"('svc1', '2026-12-01 01:20:00', '{bid}', 'visible', '/api/x', map(), {ALL_CAPTURED}, 'MISS', '50000', '', '200', '10', '1'), "
+        f"('svc1', '2026-12-01 01:25:00', '{bid}', 'visible', '', map(), {ALL_CAPTURED}, 'MISS', '50000', '', '200', '10', '1')"
+    )
+    explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
+    assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
+    rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
+    large = [(r["url"], int(r["total_bytes"]), int(r["status"])) for r in rows if r["kind"] == "large"]
+    low_ttl = [(r["url"], int(r["requests"]), float(r["metric_float"])) for r in rows if r["kind"] == "low_ttl"]
+    assert large == [("/b.js", 30000, 200), ("/a.js", 20000, 200)]
+    assert low_ttl == [("/a.js", 2, 100.0), ("/b.js", 2, 60.0)]
+    assert any(int(r["missing_ttl"]) == 1 and int(r["missing_encoding"]) == 1 for r in rows if r["kind"] == "dim")
 
 
 def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -42,9 +42,10 @@ def test_high_scale_assets_url_tables_match_cloud_columns_and_low_ttl_rule(monke
     hs_service._memo._telemetry_cache.clear()
 
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "assets:summary_dims" in sql:
+        if "assets:combined" in sql:
             return [
                 {
+                    "kind": "dim",
                     "asset_type": "JavaScript/CSS",
                     "cache_status": "MISS",
                     "content_encoding_norm": "uncompressed",
@@ -54,10 +55,7 @@ def test_high_scale_assets_url_tables_match_cloud_columns_and_low_ttl_rule(monke
                     "bytes": 1_000_000,
                     "missing_ttl": 0,
                     "missing_encoding": 0,
-                }
-            ]
-        if "assets:hotspots" in sql:
-            return [
+                },
                 {
                     "kind": "large",
                     "url": "https://cdn.example.com/app.js",
@@ -88,10 +86,13 @@ def test_high_scale_assets_url_tables_match_cloud_columns_and_low_ttl_rule(monke
         "2026-11-25T11:00:00Z",
     )
 
-    hotspots_sql = next(sql for sql, _, _ in ch.calls if "assets:hotspots" in sql)
-    assert "upper(trimBoth(" in hotspots_sql
-    assert "asset_type != 'API/Dynamic'" in hotspots_sql
-    assert "metric_float < 3600" in hotspots_sql
+    assert len(ch.calls) == 1
+    combined_sql = ch.calls[0][0]
+    assert "/* assets:combined */" in combined_sql
+    assert "GROUP BY GROUPING SETS (" in combined_sql
+    assert "upper(trimBoth(" in combined_sql
+    assert "asset_type != 'API/Dynamic'" in combined_sql
+    assert "metric_float < 3600" in combined_sql
 
     dumped = res.model_dump()
     assert len(dumped["large_uncompressed_assets"]) == 1

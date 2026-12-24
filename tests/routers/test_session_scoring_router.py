@@ -2612,12 +2612,12 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     _ss._reconstruct_labeled_sessions_cache.clear()
     sql_calls: list[str] = []
     session_event_calls = 0
-    barrier = threading.Barrier(6, timeout=2.0)
+    barrier = threading.Barrier(4, timeout=2.0)
 
     def _fake_query_logs(_sid: str, sql: str, _params=()):
         nonlocal session_event_calls
         sql_calls.append(sql)
-        if "scoring:composite_dist" in sql:
+        if "scoring:composite" in sql:
             barrier.wait()
             return [
                 {
@@ -2628,11 +2628,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
                     "bucket": "75-100",
                     "compliance": None,
                     "dist_count": 12,
-                }
-            ]
-        if "scoring:composite_comp" in sql:
-            barrier.wait()
-            return [
+                },
                 {
                     "g_dist": 1,
                     "g_comp": 0,
@@ -2641,11 +2637,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
                     "bucket": None,
                     "compliance": "ok",
                     "comp_count": 15,
-                }
-            ]
-        if "scoring:composite_lat_health" in sql:
-            barrier.wait()
-            return [
+                },
                 {
                     "g_dist": 1,
                     "g_comp": 1,
@@ -2714,7 +2706,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         result = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
 
-    assert len(sql_calls) == 6
+    assert len(sql_calls) == 4
     assert session_event_calls == 1
     assert result["top_flagged"]["rows"][0]["edge_sid"] == "s1"
     assert result["score_distribution"]["rows"] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
@@ -2740,7 +2732,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     _ss._reconstruct_labeled_sessions_cache.clear()
 
     def _boom(_sid: str, sql: str, _params=()):
-        if "scoring:composite_lat_health" in sql:
+        if "scoring:composite" in sql:
             raise RuntimeError("composite ch failed")
         return []
 
@@ -2749,22 +2741,25 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
         with pytest.raises(RuntimeError, match="composite ch failed"):
             _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
 
-    # Guard fail_open_count with _is_edge and push sparse PREWHERE filters into composite/reasons/top_flagged SQL.
+    # Guard fail_open_count with _is_edge and keep composite in a single PREWHERE GROUPING SETS scan.
     _ss._analytics_cache.clear()
     _ss._reconstruct_labeled_sessions_cache.clear()
     sql_calls.clear()
     monkeypatch.setattr(_sa, "query_logs", _fake_query_logs)
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
-    lh_sqls = [s for s in sql_calls if "scoring:composite_lat_health" in s]
-    dist_sqls = [s for s in sql_calls if "scoring:composite_dist" in s]
-    comp_sqls = [s for s in sql_calls if "scoring:composite_comp" in s]
+    comp_sqls = [s for s in sql_calls if "/* scoring:composite */" in s]
     top_sqls = [s for s in sql_calls if "ORDER BY edge_score DESC" in s]
     reason_sqls = [s for s in sql_calls if "ARRAY JOIN" in s]
-    assert lh_sqls and "countIf(_is_edge AND _is_unavail) AS h_fail_open_count" in lh_sqls[0]
-    assert "PREWHERE " in lh_sqls[0]
-    assert dist_sqls and "PREWHERE " in dist_sqls[0] and "custom_fields['edge_score'] != ''" in dist_sqls[0]
-    assert comp_sqls and "PREWHERE " in comp_sqls[0] and "custom_fields['edge_cookie_compliance'] != ''" in comp_sqls[0]
+    assert len(comp_sqls) == 1
+    assert "GROUP BY GROUPING SETS (" in comp_sqls[0]
+    assert "UNION ALL" not in comp_sqls[0]
+    assert "countIf(_is_edge AND _is_unavail) AS fail_open_count" in comp_sqls[0]
+    assert "PREWHERE " in comp_sqls[0]
+    assert "custom_fields['edge_score'] != ''" in comp_sqls[0]
+    assert "custom_fields['edge_cookie_compliance'] != ''" in comp_sqls[0]
+    assert "lower(custom_fields['edge']) IN ('1', 'true')" in comp_sqls[0]
+    assert not any("scoring:composite_" in s for s in sql_calls)
     assert top_sqls and "PREWHERE " in top_sqls[0] and "custom_fields['edge_score'] != ''" in top_sqls[0]
     assert (
         reason_sqls and "PREWHERE " in reason_sqls[0] and "custom_fields['edge_score_reason'] != ''" in reason_sqls[0]
@@ -2778,14 +2773,14 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
 
     def _warm_health_query_logs(_sid: str, sql: str, _params=()):
         warm_sql_calls.append(sql)
-        if "scoring:composite_lat_health" in sql:
+        if "scoring:composite" in sql:
             return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 12, "scored_rows": 12}]
         return []
 
     monkeypatch.setattr(_sa, "query_logs", _warm_health_query_logs)
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
-    assert any("scoring:composite_lat_health" in s for s in warm_sql_calls)
+    assert any("scoring:composite" in s for s in warm_sql_calls)
     assert not any("ARRAY JOIN" in s for s in warm_sql_calls)
 
     # Even with scored_rows == 0, an error in reasons query must propagate.
@@ -2795,7 +2790,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     def _reasons_boom(_sid: str, sql: str, _params=()):
         if "ARRAY JOIN" in sql:
             raise RuntimeError("reasons ch failed")
-        if "scoring:composite_lat_health" in sql:
+        if "scoring:composite" in sql:
             return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 0, "scored_rows": 0}]
         return []
 
@@ -2852,10 +2847,8 @@ def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monke
         if "WHERE edge_sid IN" in sql:
             counts["ch_reconstruct"] += 1
             return list(reconstruct_rows)
-        if "scoring:composite_lat_health" in sql:
+        if "scoring:composite" in sql:
             return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 6, "scored_rows": 6}]
-        if "scoring:composite_" in sql:
-            return []
         if "ORDER BY edge_score DESC" in sql:
             return []
         if "ARRAY JOIN" in sql:
@@ -2963,3 +2956,107 @@ def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monke
         assert counts["ch_reconstruct"] == 0
         assert "matrix" in missing["evaluation"]["error"].lower()
         assert _strip_meta(missing["evaluation_per_reason"]) == _strip_meta(standalone_reason)
+
+
+@pytest.mark.no_postgres
+def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb")
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    src = _sa._scoring_source(
+        "t",
+        set(),
+        ts_predicate=(
+            "timestamp >= toDateTime64('2026-12-01 00:00:00', 3, 'UTC') "
+            "AND timestamp < toDateTime64('2026-12-01 06:00:00', 3, 'UTC')"
+        ),
+    )
+    captured: list[str] = []
+    monkeypatch.setattr(_sa, "query_logs", lambda _sid, sql, _params=(): (captured.append(sql), [])[1])
+
+    sess = chdb.session.Session()
+    sess.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "service_id String, domain String, generation UInt64, batch_id UUID, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+    )
+    sess.query(
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), url String, custom_fields Map(String, String), "
+        "capture_v1 UInt32 DEFAULT 0, _cf_edge LowCardinality(String) DEFAULT '', "
+        "_cf_edge_cookie_compliance LowCardinality(String) DEFAULT '', _cf_edge_score String DEFAULT '', "
+        "_cf_edge_score_exec_us String DEFAULT '', _cf_edge_score_l2 String DEFAULT '', "
+        "_cf_edge_score_reason LowCardinality(String) DEFAULT '', _cf_edge_score_rtt_us String DEFAULT '', "
+        "_cf_edge_sid LowCardinality(String) DEFAULT ''"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    bid = "11111111-1111-1111-1111-111111111111"
+    sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+    sess.query(
+        "INSERT INTO request_facts VALUES "
+        f"('svc1', '2026-12-01 01:00:00', '{bid}', 'visible', '/a', map(), 31, '1', 'missin', '80', '120', '60', 'compute-unavailable', '500', 's1'), "
+        f"('svc1', '2026-12-01 01:05:00', '{bid}', 'visible', '/b', map(), 31, '1', 'ok', '10', '80', '20', 'ok-reason', '300', 's2'), "
+        f"('svc1', '2026-12-01 01:10:00', '{bid}', 'visible', '/c', map(), 31, '1', '', '', '90', '', 'compute-unavailable', '700', 's3'), "
+        f"('svc1', '2026-12-01 01:15:00', '{bid}', 'visible', '/d', map(), 0, '', 'tamper', '', '', '', '', '', ''), "
+        f"('svc1', '2026-12-01 01:20:00', '{bid}', 'visible', '/e', map(), 31, '0', 'expire', 'bad', '', '', 'compute-unavailable', '999', '')"
+    )
+
+    assert (
+        _sa._composite_aggregates_rows(
+            "svc1", src, "ts", "hour", True, True, need_dist=False, need_comp=False, need_lat_health=False
+        )
+        == []
+    )
+    assert captured == []
+
+    for bucket in ("hour", "minute"):
+        for nd, nc, nlh in ((True, True, True), (True, True, False), (False, False, True)):
+            for hr, he in ((False, False), (True, True)):
+                captured.clear()
+                _sa._composite_aggregates_rows(
+                    "svc1", src, "ts", bucket, hr, he, need_dist=nd, need_comp=nc, need_lat_health=nlh
+                )
+                assert len(captured) == 1
+                sql = rewrite_materialized_cf_sql(captured[0]).replace("{service_id:String}", "'svc1'")
+                assert "custom_fields[" not in sql
+                assert "UNION ALL" not in sql
+                if not nlh:
+                    assert "`_cf_edge`" not in sql and "lat_bucket" not in sql
+                if not nc:
+                    assert "_cf_edge_cookie_compliance" not in sql
+                explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
+                assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
+                rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
+                if bucket == "hour" and nd and nc and nlh and hr and he:
+                    tot = next(
+                        r for r in rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1
+                    )
+                    assert int(tot["total_edge_rows"]) == 3 and int(tot["scored_rows"]) == 2
+                    assert int(tot["distinct_sids"]) == 2 and int(tot["scorer_errors"]) == 1
+                    assert int(tot["l2_evaluated"]) == 2 and int(tot["l2_high_count"]) == 1
+                    assert int(tot["rtt_max_us"]) == 700
+                    lat = next(
+                        r for r in rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 0
+                    )
+                    assert int(lat["fail_open_count"]) == 2 and int(lat["total_count"]) == 3
+                    assert int(lat["rtt_p50_us"]) == 500
+                    comp = {
+                        r["compliance"]: int(r["comp_count"])
+                        for r in rows
+                        if int(r["g_dist"]) == 1
+                        and int(r["g_comp"]) == 0
+                        and int(r["comp_count"]) > 0
+                        and r["compliance"]
+                    }
+                    assert comp == {"missing": 1, "ok": 1, "tampered": 1, "expired": 1}
+                    dist = {
+                        r["bucket"]: int(r["dist_count"])
+                        for r in rows
+                        if int(r["g_dist"]) == 0 and int(r["dist_count"]) > 0
+                    }
+                    assert dist == {"0-25": 1, "75-100": 1}
