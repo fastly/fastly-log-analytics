@@ -1803,24 +1803,24 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `filtered_value`, `ins_source`, `asset_urls`) stay isolated. Ordered so `ins_source` sits
-/// next to `overview`/`field_totals`/`dims`, `origin` sits next to `urls`, `INSIGHTS_GROUPS`
-/// bridges `urls` to `shield_routes`, and `NETWORK_GROUPS` sits next to `shield_routes`.
+/// `filtered_value`, `ins_source`, `asset_urls`) stay isolated. Ordered for `OPT3d`: `write()`
+/// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
+/// `len - 1` (`asset_urls`) after `SLICE_GROUPS`/`sessions`.
 const GROUP_SECTIONS: &[&[&str]] = &[
-    &["ins_source"],
-    &["dims"],
-    &["series5"],
-    &[MINUTE_GROUP],
-    &["origin"],
-    &["urls"],
-    INSIGHTS_GROUPS,
-    &["shield_routes"],
-    NETWORK_GROUPS,
     &["value"],
     BIN_ASSET_GROUPS,
-    SECURITY_GROUPS,
+    &["ins_source"],
+    &["series5"],
+    &["shield_routes"],
+    &["dims"],
+    &["urls"],
+    &["origin"],
+    &[MINUTE_GROUP],
+    NETWORK_GROUPS,
+    INSIGHTS_GROUPS,
     &["filtered_rollups"],
     &["filtered_value"],
+    SECURITY_GROUPS,
     &["asset_urls"],
 ];
 
@@ -2559,6 +2559,162 @@ impl Acc {
             );
             out.push(&values);
         };
+        fn ordered(names: Vec<String>, known: &[&str]) -> Vec<String> {
+            let mut out: Vec<String> = known
+                .iter()
+                .filter(|k| names.iter().any(|n| n == *k))
+                .map(|k| (*k).to_owned())
+                .collect();
+            let mut rest: Vec<String> = names
+                .into_iter()
+                .filter(|n| !known.contains(&n.as_str()))
+                .collect();
+            rest.sort_unstable();
+            out.extend(rest);
+            out
+        }
+        let mut groups_arr = std::mem::take(&mut self.groups);
+        let mut sample_rows = std::mem::take(&mut self.sample);
+        let empty_sources = self.empty_sources;
+        let mut flush_sections = |sections: &[&'static [&'static str]],
+                                  out: &mut Out,
+                                  writer: &mut crate::ingest::convert::SummaryBatchWriter,
+                                  layout_rg: &mut Vec<&'static [&'static str]>|
+         -> Result<(), String> {
+            for &section_groups in sections {
+                for &group_name in section_groups {
+                    if group_name == "sample" {
+                        let mut sample = std::mem::take(&mut sample_rows);
+                        sample.sort_by_key(|r| (r.0, r.1));
+                        for (key, ts, cells) in sample.into_iter().take(summary::SAMPLE_K) {
+                            row(
+                                out,
+                                &[
+                                    (C::Bundle, V::S("sample")),
+                                    (C::Bucket, V::I(ts)),
+                                    (C::SampleKey, V::I(key)),
+                                ],
+                                SAMPLE_COLS,
+                                &cells,
+                            );
+                            flush_if_full(out, section_groups, writer, layout_rg)?;
+                        }
+                        continue;
+                    }
+                    let Some(idx) = group_index(group_name) else {
+                        return Err(format!("unknown summary group: {group_name}"));
+                    };
+                    let group = &GROUPS[idx];
+                    let mut fields = std::mem::take(&mut groups_arr[idx]);
+                    let required_sources = if group.name == "ins_source" {
+                        sources.saturating_sub(empty_sources)
+                    } else {
+                        sources
+                    };
+                    // Old v3 summaries and partials lost the original bitmap length. Only
+                    // field claims depend on that validation, not the independent `!` proofs.
+                    // `!sampling:unsampled_v2` also verifies a 32-byte bounded bitmap on every source.
+                    let has_bounded_capture = fields
+                        .get(summary::SOURCE_CAPTURE_PROOF)
+                        .is_some_and(|proof| proof.sources >= required_sources)
+                        || fields
+                            .get("!sampling:unsampled_v2")
+                            .is_some_and(|proof| proof.sources >= sources);
+                    if group.name == "ins_source" && !has_bounded_capture {
+                        fields.retain(|field, _| field.starts_with('!'));
+                    }
+                    let field_keys: Vec<String> = fields.keys().cloned().collect();
+                    for field in ordered(field_keys, group.fields) {
+                        let Some(acc) = fields.remove(&field) else {
+                            continue;
+                        };
+                        if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
+                            && acc.sources < required_sources
+                        {
+                            continue;
+                        }
+                        debug_assert_eq!(matches!(acc.values, GroupRows::Timed(_)), group.timed);
+                        let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
+                        match &acc.values {
+                            GroupRows::Untimed(map) => {
+                                let mut ranked = if group.name == "urls" && field == "url" {
+                                    acc.ranked_urls(cut, 5)
+                                } else if group.name == "urls" && field == "asn" {
+                                    acc.ranked_urls(cut, 10)
+                                } else if group.name == "ins_ip" && field == "ip_win" {
+                                    GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score)
+                                } else if group.name == "ins_ip" && field == "ip_rsa" {
+                                    GroupAcc::ranked_untimed_by(map, GroupAcc::ip_rsa_score)
+                                } else {
+                                    GroupAcc::ranked_untimed_by(map, GroupAcc::requests_cells)
+                                };
+                                let truncated = acc.truncated || ranked.len() > cut;
+                                ranked.truncate(cut);
+                                out.push(&[
+                                    (C::Bundle, V::S("dim_totals")),
+                                    (C::Bucket, V::I(bucket)),
+                                    (C::FieldName, V::S(&field)),
+                                    (C::Value, V::S(group.name)),
+                                    (C::Requests, V::I(acc.total)),
+                                    (C::Truncated, V::B(truncated)),
+                                ]);
+                                flush_if_full(out, section_groups, writer, layout_rg)?;
+                                for (value, cells) in ranked {
+                                    row(
+                                        out,
+                                        &[
+                                            (C::Bundle, V::S(group.name)),
+                                            (C::Bucket, V::I(bucket)),
+                                            (C::FieldName, V::S(&field)),
+                                            (C::Value, V::S(value)),
+                                        ],
+                                        group.cols,
+                                        cells,
+                                    );
+                                    flush_if_full(out, section_groups, writer, layout_rg)?;
+                                }
+                            }
+                            GroupRows::Timed(map) => {
+                                let mut ranked = GroupAcc::ranked_timed(map);
+                                let truncated = acc.truncated || ranked.len() > cut;
+                                ranked.truncate(cut);
+                                out.push(&[
+                                    (C::Bundle, V::S("dim_totals")),
+                                    (C::Bucket, V::I(bucket)),
+                                    (C::FieldName, V::S(&field)),
+                                    (C::Value, V::S(group.name)),
+                                    (C::Requests, V::I(acc.total)),
+                                    (C::Truncated, V::B(truncated)),
+                                ]);
+                                flush_if_full(out, section_groups, writer, layout_rg)?;
+                                for (value, rows) in ranked {
+                                    for (b, cells) in rows {
+                                        row(
+                                            out,
+                                            &[
+                                                (C::Bundle, V::S(group.name)),
+                                                (C::Bucket, V::I(*b)),
+                                                (C::FieldName, V::S(&field)),
+                                                (C::Value, V::S(value)),
+                                            ],
+                                            group.cols,
+                                            cells,
+                                        );
+                                        flush_if_full(out, section_groups, writer, layout_rg)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    drop(fields);
+                }
+                flush_group(out, section_groups, writer, layout_rg)?;
+            }
+            Ok(())
+        };
+        let (pre_overview, rest_sections) = GROUP_SECTIONS.split_at(2);
+        let (mid_sections, post_session) = rest_sections.split_at(rest_sections.len() - 1);
+        flush_sections(pre_overview, &mut out, &mut writer, &mut layout_rg)?;
         for (hour, (cells, hll, capped)) in std::mem::take(&mut self.overview) {
             let observed = fin.then(|| hll.count());
             let blob = hll.to_bytes();
@@ -2607,20 +2763,6 @@ impl Acc {
             &mut writer,
             &mut layout_rg,
         )?;
-        let ordered = |names: Vec<String>, known: &[&str]| -> Vec<String> {
-            let mut out: Vec<String> = known
-                .iter()
-                .filter(|k| names.iter().any(|n| n == *k))
-                .map(|k| (*k).to_owned())
-                .collect();
-            let mut rest: Vec<String> = names
-                .into_iter()
-                .filter(|n| !known.contains(&n.as_str()))
-                .collect();
-            rest.sort_unstable();
-            out.extend(rest);
-            out
-        };
         let summary_fields = summary::fields();
         let ip_sketch_fields = summary::ip_sketch_fields();
         let mut fields_map = std::mem::take(&mut self.fields);
@@ -2706,6 +2848,7 @@ impl Acc {
         }
         drop(fields_map);
         flush_group(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
+        flush_sections(mid_sections, &mut out, &mut writer, &mut layout_rg)?;
         for (pivot, acc) in std::mem::take(&mut self.pivots) {
             if acc.sources < sources {
                 continue;
@@ -2805,147 +2948,9 @@ impl Acc {
             flush_if_full(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
         }
         flush_group(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
-        let mut groups_arr = std::mem::take(&mut self.groups);
-        for &section_groups in GROUP_SECTIONS {
-            for &group_name in section_groups {
-                if group_name == "sample" {
-                    let mut sample = std::mem::take(&mut self.sample);
-                    sample.sort_by_key(|r| (r.0, r.1));
-                    for (key, ts, cells) in sample.into_iter().take(summary::SAMPLE_K) {
-                        row(
-                            &mut out,
-                            &[
-                                (C::Bundle, V::S("sample")),
-                                (C::Bucket, V::I(ts)),
-                                (C::SampleKey, V::I(key)),
-                            ],
-                            SAMPLE_COLS,
-                            &cells,
-                        );
-                        flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
-                    }
-                    continue;
-                }
-                let Some(idx) = group_index(group_name) else {
-                    return Err(format!("unknown summary group: {group_name}"));
-                };
-                let group = &GROUPS[idx];
-                let mut fields = std::mem::take(&mut groups_arr[idx]);
-                let required_sources = if group.name == "ins_source" {
-                    sources.saturating_sub(self.empty_sources)
-                } else {
-                    sources
-                };
-                // Old v3 summaries and partials lost the original bitmap length. Only
-                // field claims depend on that validation, not the independent `!` proofs.
-                // `!sampling:unsampled_v2` also verifies a 32-byte bounded bitmap on every source.
-                let has_bounded_capture = fields
-                    .get(summary::SOURCE_CAPTURE_PROOF)
-                    .is_some_and(|proof| proof.sources >= required_sources)
-                    || fields
-                        .get("!sampling:unsampled_v2")
-                        .is_some_and(|proof| proof.sources >= sources);
-                if group.name == "ins_source" && !has_bounded_capture {
-                    fields.retain(|field, _| field.starts_with('!'));
-                }
-                let field_keys: Vec<String> = fields.keys().cloned().collect();
-                for field in ordered(field_keys, group.fields) {
-                    let Some(acc) = fields.remove(&field) else {
-                        continue;
-                    };
-                    if (group.name == "ins_source" || group.gated.contains(&field.as_str()))
-                        && acc.sources < required_sources
-                    {
-                        continue;
-                    }
-                    debug_assert_eq!(matches!(acc.values, GroupRows::Timed(_)), group.timed);
-                    let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
-                    match &acc.values {
-                        GroupRows::Untimed(map) => {
-                            let mut ranked = if group.name == "urls" && field == "url" {
-                                acc.ranked_urls(cut, 5)
-                            } else if group.name == "urls" && field == "asn" {
-                                acc.ranked_urls(cut, 10)
-                            } else if group.name == "ins_ip" && field == "ip_win" {
-                                GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score)
-                            } else if group.name == "ins_ip" && field == "ip_rsa" {
-                                GroupAcc::ranked_untimed_by(map, GroupAcc::ip_rsa_score)
-                            } else {
-                                GroupAcc::ranked_untimed_by(map, GroupAcc::requests_cells)
-                            };
-                            let truncated = acc.truncated || ranked.len() > cut;
-                            ranked.truncate(cut);
-                            out.push(&[
-                                (C::Bundle, V::S("dim_totals")),
-                                (C::Bucket, V::I(bucket)),
-                                (C::FieldName, V::S(&field)),
-                                (C::Value, V::S(group.name)),
-                                (C::Requests, V::I(acc.total)),
-                                (C::Truncated, V::B(truncated)),
-                            ]);
-                            flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
-                            for (value, cells) in ranked {
-                                row(
-                                    &mut out,
-                                    &[
-                                        (C::Bundle, V::S(group.name)),
-                                        (C::Bucket, V::I(bucket)),
-                                        (C::FieldName, V::S(&field)),
-                                        (C::Value, V::S(value)),
-                                    ],
-                                    group.cols,
-                                    cells,
-                                );
-                                flush_if_full(
-                                    &mut out,
-                                    section_groups,
-                                    &mut writer,
-                                    &mut layout_rg,
-                                )?;
-                            }
-                        }
-                        GroupRows::Timed(map) => {
-                            let mut ranked = GroupAcc::ranked_timed(map);
-                            let truncated = acc.truncated || ranked.len() > cut;
-                            ranked.truncate(cut);
-                            out.push(&[
-                                (C::Bundle, V::S("dim_totals")),
-                                (C::Bucket, V::I(bucket)),
-                                (C::FieldName, V::S(&field)),
-                                (C::Value, V::S(group.name)),
-                                (C::Requests, V::I(acc.total)),
-                                (C::Truncated, V::B(truncated)),
-                            ]);
-                            flush_if_full(&mut out, section_groups, &mut writer, &mut layout_rg)?;
-                            for (value, rows) in ranked {
-                                for (b, cells) in rows {
-                                    row(
-                                        &mut out,
-                                        &[
-                                            (C::Bundle, V::S(group.name)),
-                                            (C::Bucket, V::I(*b)),
-                                            (C::FieldName, V::S(&field)),
-                                            (C::Value, V::S(value)),
-                                        ],
-                                        group.cols,
-                                        cells,
-                                    );
-                                    flush_if_full(
-                                        &mut out,
-                                        section_groups,
-                                        &mut writer,
-                                        &mut layout_rg,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                }
-                drop(fields);
-            }
-            flush_group(&mut out, section_groups, &mut writer, &mut layout_rg)?;
-        }
+        flush_sections(post_session, &mut out, &mut writer, &mut layout_rg)?;
         drop(groups_arr);
+        drop(sample_rows);
         let layout_json = serde_json::json!({ "v": 1, "rg": layout_rg }).to_string();
         writer.append_metadata(KeyValue::new("flp_summary_layout".into(), layout_json));
         writer.finish()
@@ -4013,9 +4018,14 @@ mod layout_tests {
             idxs.dedup();
             idxs.windows(2).filter(|w| w[1] > w[0] + 1).count() + 1
         };
-        assert_eq!(contiguous_runs("/origin"), 3);
-        assert_eq!(contiguous_runs("/network"), 2);
-        assert_eq!(contiguous_runs("/insights"), 3);
+        assert_eq!(contiguous_runs("/origin"), 2);
+        assert_eq!(contiguous_runs("/network"), 3);
+        assert_eq!(contiguous_runs("/insights"), 2);
+        assert_eq!(contiguous_runs("/dashboard"), 1);
+        assert_eq!(contiguous_runs("/assets"), 1);
+        assert_eq!(contiguous_runs("/fastly-value-tab"), 2);
+        assert_eq!(contiguous_runs("/security"), 1);
+        assert_eq!(contiguous_runs("shielding-preflight"), 1);
     }
 
     #[test]
