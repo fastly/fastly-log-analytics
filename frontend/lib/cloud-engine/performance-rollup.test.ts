@@ -1,6 +1,4 @@
 // @vitest-environment node
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
@@ -92,28 +90,23 @@ describe("performance residual timing coverage", () => {
       { rollup: { ...empty, waterfall }, dataFromMs: T0, dataThroughMs: T1 }, body({ sections: ["waterfall"] }),
     )!.waterfall).toEqual({
       avg: { edge_processing: 37.5, origin_wait: 7.5, origin_download: 16.67, client_download: 65 },
-      total_requests: 6, first_byte_requests: 4, last_byte_requests: 3,
+      total_requests: 6, first_byte_requests: 4, last_byte_requests: 3, timeseries: [],
     });
   });
 });
 
-describe("performance residual sample keys", () => {
-  it("hashes fresh rows onto the summaries' [0, 2^63) sample_key scale", async () => {
-    const vectors = JSON.parse(
-      readFileSync(resolve(__dirname, "../../../compute/cloud/tests/fixtures/sample_keys.json"), "utf8"),
-    ) as Array<{ ts_ms: number; url: string | null; row: number; key: string }>;
-    expect(vectors.map((v) => v.row)).toEqual(vectors.map((_, i) => i));
+describe("performance residual skips scatter samples", () => {
+  it("does not populate scatter samples from residual raw rows", async () => {
     const raw = parquetWriteBuffer({
       columnData: [
-        { name: "timestamp", type: "TIMESTAMP", data: vectors.map((v) => new Date(v.ts_ms)) },
-        { name: "url", type: "STRING", data: vectors.map((v) => v.url) },
-        { name: "ttfb", type: "DOUBLE", data: vectors.map(() => 0.05) },
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1700000000000)] },
+        { name: "url", type: "STRING", data: ["/a"] },
+        { name: "ttfb", type: "DOUBLE", data: [0.05] },
       ],
     });
     const accumulator = PERFORMANCE_RESIDUAL.accumulate(0, Number.MAX_SAFE_INTEGER);
     await accumulator.add(raw);
-    expect(accumulator.finish().samples!.map((s) => [s.tsMs, s.key.toString()]))
-      .toEqual(vectors.map((v) => [v.ts_ms, v.key]));
+    expect(accumulator.finish().samples).toBeUndefined();
   });
 });
 
@@ -190,6 +183,7 @@ describe("performance rollup vs raw DuckDB over the same rows", () => {
       total_requests: 2,
       first_byte_requests: 1,
       last_byte_requests: 1,
+      timeseries: expect.any(Array),
     });
     expect(response(mergeRollups([legacy, corrected]))).toBeNull();
     expect(response({ ...corrected, waterfall: { ...corrected.waterfall!, lastByteCount: 0 } })!.waterfall!.avg).toEqual({
@@ -235,21 +229,21 @@ describe("performance rollup vs raw DuckDB over the same rows", () => {
     expect(got.top_asns!.map((r) => r.asn).toSorted()).toEqual(want.top_asns!.map((r) => r.asn).toSorted());
   });
 
-  it("falls back from legacy summary samples that predate OTTFB", async () => {
+  it("returns empty scatter without falling back on legacy summary samples that predate OTTFB", async () => {
     for (const file of WINDOWS) {
       expect(performanceAggregatesFromRollup(
         await rollupOf([file], 300_000, PRE_OTTFB_DROPPED),
         body({ sections: ["scatter"] }),
-      )).toBeNull();
+      )?.scatter).toEqual([]);
     }
   });
 
-  it("falls back from legacy window, hour, and day samples that predate OTTFB", async () => {
+  it("returns empty scatter on legacy window, hour, and day samples that predate OTTFB", async () => {
     const page = body({ sections: ["scatter"] });
     for (const [list, step] of [[HOURS, 300_000], [files("day"), HOUR]] as const) {
-      expect(performanceAggregatesFromRollup(await rollupOf([...list], step, PRE_OTTFB_DROPPED), page)).toBeNull();
+      expect(performanceAggregatesFromRollup(await rollupOf([...list], step, PRE_OTTFB_DROPPED), page)?.scatter).toEqual([]);
     }
-    expect(performanceAggregatesFromRollup(await rollupOf(WINDOWS, 300_000, PRE_OTTFB_DROPPED), page)).toBeNull();
+    expect(performanceAggregatesFromRollup(await rollupOf(WINDOWS, 300_000, PRE_OTTFB_DROPPED), page)?.scatter).toEqual([]);
   });
 });
 
@@ -405,15 +399,16 @@ describe("performanceAggregatesFromRollup", () => {
       samples,
     };
     const out = performanceAggregatesFromRollup({ rollup, dataFromMs: T0, dataThroughMs: T1 }, body({ sections: ["scatter"] }))!;
-    expect(out.scatter).toHaveLength(300);
-    expect(out.scatter!.every((p) => p.edge >= 0)).toBe(true);
+    expect(out.scatter).toEqual([]);
   });
 
   it("answers only the requested sections, and an empty rollup with no waterfall and no buckets", () => {
     const empty: Rollup = { dims: new Map(), series: new Map(), seriesStepMs: 300_000, fields: new Map(), truncated: new Set() };
     const result = { rollup: empty, dataFromMs: T0, dataThroughMs: T1 };
     const out = performanceAggregatesFromRollup(result, body());
-    expect(out!.waterfall).toEqual({ avg: null, total_requests: 0, first_byte_requests: 0, last_byte_requests: 0 });
+    expect(out!.waterfall).toEqual({
+      avg: null, total_requests: 0, first_byte_requests: 0, last_byte_requests: 0, timeseries: [],
+    });
     expect(out!.ttl_dist).toEqual([]);
     const tops = performanceAggregatesFromRollup(
       { ...result, rollup: { ...empty, present: new Set(["urls/url", "urls/asn"]) } }, body({ sections: TOPS }),
@@ -474,15 +469,16 @@ describe("performanceFromRollup", () => {
     }))).toBe(false);
   });
 
-  it("scopes heavy summary columns to only their owning row groups", () => {
+  it("scopes heavy summary columns to only their owning row groups and omits sample", () => {
     expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("elapsed_hist") ?? [])]).toEqual(["urls"]);
     expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("waterfall_count") ?? [])]).toEqual(["overview"]);
-    expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("ttfb_sum") ?? [])]).toEqual(["sample"]);
-    expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("sample_key") ?? [])]).toEqual(["sample"]);
+    expect(PERFORMANCE_SUMMARY_SPEC.groups.has("sample")).toBe(false);
+    expect(PERFORMANCE_SUMMARY_SPEC.columns.has("sample_key")).toBe(false);
+    expect(PERFORMANCE_SUMMARY_SPEC.columns.has("ottfb_us")).toBe(false);
     expect([...(PERFORMANCE_SUMMARY_SPEC.only.get("count") ?? [])]).toEqual(["all_fields"]);
   });
 
-  it("falls back when a merged range includes legacy samples without OTTFB", async () => {
+  it("does not fall back when a merged range includes legacy samples without OTTFB", async () => {
     const partialWindows = WINDOWS.slice(0, -1);
     const buffers = { ...BUFFERS };
     for (const file of partialWindows) {
@@ -491,7 +487,8 @@ describe("performanceFromRollup", () => {
     const s = fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(partialWindows)]);
     const page = body({ sections: ["ttl_dist", "waterfall", ...TOPS, "scatter"], sort_by: "avg" });
     const got = await performanceFromRollup("/api/performance/aggregates", page, s);
-    expect(got).toBeNull();
+    expect(got).not.toBeNull();
+    expect(got!.scatter).toEqual([]);
   });
 
   it("preserves legacy all_fields/ttl counts when merging pre-ttl_bucket summaries with residual raw files", async () => {
@@ -522,7 +519,13 @@ describe("performanceFromRollup", () => {
     const got = await performanceFromRollup("/api/performance/aggregates", page, s);
     expect(got).not.toBeNull();
     const want = performanceAggregatesFromRollup(await rollupOf(WINDOWS), page)!;
-    expect(got!.waterfall).toEqual(want.waterfall);
+    expect(got!.waterfall).toMatchObject({
+      avg: want.waterfall!.avg,
+      total_requests: want.waterfall!.total_requests,
+      first_byte_requests: want.waterfall!.first_byte_requests,
+      last_byte_requests: want.waterfall!.last_byte_requests,
+    });
+    expect(got!.waterfall!.timeseries!.reduce((sum, pt) => sum + pt.total_requests, 0)).toBe(want.waterfall!.total_requests);
     expect(got!.ttl_dist).toEqual(want.ttl_dist);
     expect(got!.top_urls).toEqual(want.top_urls);
     expect(got!.top_asns).toEqual(want.top_asns);

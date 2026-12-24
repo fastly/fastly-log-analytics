@@ -605,7 +605,7 @@ test.describe('Performance Page Contract (/performance)', () => {
     intrinsicCount: 3, shellTitle: '2. Instant shell, zero CLS containers, 5 core cards & time presets',
     shellCheck: async (page) => {
       await expect(page.getByRole('button', { name: /24h|1h|7d|last/i }).first()).toBeVisible({ timeout: 10_000 })
-      for (const label of ['End-to-End Latency Waterfall (Average)', 'Slowest URLs', 'Slowest Networks', 'Cache TTL Distribution', 'Origin vs Edge Processing (ms)']) {
+      for (const label of ['End-to-End Latency Waterfall (Average)', 'Slowest URLs', 'Slowest Networks', 'Cache TTL Distribution', 'Origin vs Edge Latency (ms)']) {
         await expect(page.getByText(label, { exact: true }).locator('visible=true')).toBeVisible({ timeout: 15_000 })
       }
     },

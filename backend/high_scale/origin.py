@@ -285,27 +285,20 @@ def _timeseries(
     }
 
 
-def _facts_summary(service: HighScaleService, facts: FactsScope) -> dict[str, Any]:
-    rows = service.client.execute(
-        "/* origin:facts_summary */ SELECT "
-        "groupBitAnd(capture_v1) AS captured, "
-        "countIf(latency_us IS NOT NULL) AS requests, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
-        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
-        "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
-        "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
-        "quantilesExact(0.5, 0.75, 0.95, 0.99)(latency_us) AS latency_q, "
-        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_n, "
-        "quantilesExactIf(0.5, 0.95)(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_q, "
-        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_n, "
-        "quantileExactIf(0.5)(elapsed_us - ottlb_us, "
-        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_q, "
-        "countIf(latency_us IS NOT NULL AND obytes >= 0) AS bytes_n, "
-        "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q "
-        f"FROM {facts.base}",
-        facts.params,
-    )
-    row = rows[0] if rows else {}
+_FACTS_DIM_SPECS: dict[str, tuple[str, str, str]] = {
+    "url": ("url_key", "if(latency_us IS NOT NULL, url, '')", "url_key != '' AND count() >= {min_requests:UInt64}"),
+    "status": (
+        "status_key",
+        "toInt32(multiIf(status IS NULL, -2, status BETWEEN 100 AND 599, status, -1))",
+        "status_key != -2",
+    ),
+    "edge": ("edge_key", "if(latency_us IS NOT NULL AND edge_s != '', edge_s, '')", "edge_key != ''"),
+    "pop": ("pop_key", "if(latency_us IS NOT NULL AND pop != '', pop, '')", "pop_key != ''"),
+    "oip": ("oip_key", "if(status IS NOT NULL AND oip != '', oip, '')", "oip_key != '' AND count() >= 10"),
+}
+
+
+def _shape_facts_summary_row(row: Mapping[str, Any]) -> dict[str, Any]:
     requests = int(row.get("requests") or 0)
     if requests == 0 or not covers(int(row.get("captured") or 0), "ottfb"):
         return empty_origin_summary(**_NOT_APPROX)
@@ -329,6 +322,56 @@ def _facts_summary(service: HighScaleService, facts: FactsScope) -> dict[str, An
     return _covered_summary(summary, int(row["captured"]))
 
 
+def _shape_facts_timeseries_rows(
+    rows: list[dict[str, Any]],
+    *,
+    column: str,
+    captured: int,
+    time_key: str = "time",
+    miss_key: str = "miss_count",
+    value_key: str = "value",
+    value_n_key: str = "value_n",
+) -> dict[str, Any]:
+    required = ("ottfb", "ottlb") if column == "ottlb_us" else ("ottfb",)
+    if rows and not covers(captured, *required):
+        rows = []
+    return {
+        "has_data": bool(rows),
+        "series": [
+            {
+                "time": safe_iso(row[time_key]),
+                "miss_count": int(row.get(miss_key) or 0),
+                "value": _milliseconds(row[value_key]) if int(row.get(value_n_key) or 0) else None,
+            }
+            for row in rows
+        ],
+        **_NOT_APPROX,
+    }
+
+
+def _facts_summary(service: HighScaleService, facts: FactsScope) -> dict[str, Any]:
+    rows = service.client.execute(
+        "/* origin:facts_summary */ SELECT "
+        "groupBitAnd(capture_v1) AS captured, "
+        "countIf(latency_us IS NOT NULL) AS requests, "
+        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
+        "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
+        "quantilesExact(0.5, 0.75, 0.95, 0.99)(latency_us) AS latency_q, "
+        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_n, "
+        "quantilesExactIf(0.5, 0.95)(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_q, "
+        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_n, "
+        "quantileExactIf(0.5)(elapsed_us - ottlb_us, "
+        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_q, "
+        "countIf(latency_us IS NOT NULL AND obytes >= 0) AS bytes_n, "
+        "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q "
+        f"FROM {facts.base}",
+        facts.params,
+    )
+    return _shape_facts_summary_row(rows[0] if rows else {})
+
+
 def _facts_timeseries(service: HighScaleService, facts: FactsScope, req: Any) -> dict[str, Any]:
     column, _, level = _resolve_timeseries_metric(req)
     rows = service.client.execute(
@@ -341,21 +384,141 @@ def _facts_timeseries(service: HighScaleService, facts: FactsScope, req: Any) ->
         f"FROM {facts.base} GROUP BY time QUALIFY value_n > 0 ORDER BY time",
         {**facts.params, "bucket_minutes": int(req.bucket_minutes)},
     )
-    required = ("ottfb", "ottlb") if column == "ottlb_us" else ("ottfb",)
-    if rows and not covers(int(rows[0].get("captured") or 0), *required):
-        rows = []
-    return {
-        "has_data": bool(rows),
-        "series": [
-            {
-                "time": safe_iso(row["time"]),
-                "miss_count": int(row.get("miss_count") or 0),
-                "value": _milliseconds(row["value"]) if int(row.get("value_n") or 0) else None,
-            }
-            for row in rows
-        ],
-        **_NOT_APPROX,
-    }
+    captured = int(rows[0].get("captured") or 0) if rows else 0
+    return _shape_facts_timeseries_rows(rows, column=column, captured=captured)
+
+
+def _facts_summary_and_timeseries(
+    service: HighScaleService, facts: FactsScope, req: Any
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    column, _, level = _resolve_timeseries_metric(req)
+    rows = service.client.execute(
+        "/* origin:facts_summary_ts */ SELECT "
+        "grouping(ts_bucket) AS out_is_summary, "
+        "ts_bucket AS out_time, "
+        "groupBitAnd(capture_v1) AS captured, "
+        "countIf(latency_us IS NOT NULL) AS requests, "
+        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'miss')}) AS misses, "
+        f"countIf(latency_us IS NOT NULL AND {ch_outcome_in('cache_state', 'pass')}) AS passes, "
+        "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
+        "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
+        "quantilesExact(0.5, 0.75, 0.95, 0.99)(latency_us) AS latency_q, "
+        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_n, "
+        "quantilesExactIf(0.5, 0.95)(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_q, "
+        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_n, "
+        "quantileExactIf(0.5)(elapsed_us - ottlb_us, "
+        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_q, "
+        "countIf(latency_us IS NOT NULL AND obytes >= 0) AS bytes_n, "
+        "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q, "
+        f"countIf(latency_us IS NOT NULL AND {column} IS NOT NULL) AS ts_value_n, "
+        f"quantileExactIf({level})({column}, latency_us IS NOT NULL) AS ts_value "
+        "FROM ("
+        "SELECT event_timestamp, capture_v1, latency_us, status, cache_state, ottlb_us, elapsed_us, obytes, "
+        "toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})) AS ts_bucket "
+        f"FROM {facts.base}"
+        ") GROUP BY GROUPING SETS ((ts_bucket), ()) "
+        "ORDER BY out_is_summary ASC, out_time ASC",
+        {**facts.params, "bucket_minutes": int(req.bucket_minutes)},
+    )
+    summary_row = next((r for r in rows if int(r.get("out_is_summary") or 0) == 1), None)
+    ts_rows = [r for r in rows if int(r.get("out_is_summary") or 0) == 0 and int(r.get("ts_value_n") or 0) > 0]
+    global_captured = int(summary_row.get("captured") or 0) if summary_row is not None else 0
+    summary = _shape_facts_summary_row(summary_row or {})
+    timeseries = _shape_facts_timeseries_rows(
+        ts_rows,
+        column=column,
+        captured=global_captured,
+        time_key="out_time",
+        miss_key="misses",
+        value_key="ts_value",
+        value_n_key="ts_value_n",
+    )
+    return summary, timeseries
+
+
+def _facts_dimensions_batch(
+    service: HighScaleService,
+    facts: FactsScope,
+    *,
+    dimensions: list[str],
+    min_requests: int,
+    slow_limit: int,
+    pop_limit: int,
+    ip_limit: int,
+) -> dict[str, list[dict[str, Any]]]:
+    if not dimensions:
+        return {}
+    key_projections = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in dimensions]
+    gsets = [f"({_FACTS_DIM_SPECS[dim][0]})" for dim in dimensions] + ["()"]
+    dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, '{dim}'" for dim in dimensions)
+    val_arms = ", ".join(
+        f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, "
+        + (f"toString({_FACTS_DIM_SPECS[dim][0]})" if dim == "status" else _FACTS_DIM_SPECS[dim][0])
+        for dim in dimensions
+    )
+    having_clauses = [
+        f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0 AND {_FACTS_DIM_SPECS[dim][2]})" for dim in dimensions
+    ]
+    having_clauses.append("(" + " AND ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 1" for dim in dimensions) + ")")
+    limit_clauses = ["out_dim = '_capture'"]
+    params: dict[str, Any] = {**facts.params, "min_requests": int(min_requests)}
+    for dim in dimensions:
+        if dim == "url":
+            params["slow_limit"] = int(slow_limit)
+            limit_clauses.append("(out_dim = 'url' AND rn <= {slow_limit:UInt32})")
+        elif dim == "pop":
+            params["pop_limit"] = int(pop_limit)
+            limit_clauses.append("(out_dim = 'pop' AND rn <= {pop_limit:UInt32})")
+        elif dim == "oip":
+            params["ip_limit"] = int(ip_limit)
+            limit_clauses.append("(out_dim = 'oip' AND rn <= {ip_limit:UInt32})")
+        else:
+            limit_clauses.append(f"out_dim = '{dim}'")
+    rank_expr = (
+        "multiIf("
+        "out_dim = 'status', toFloat64(requests), "
+        "out_dim = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
+        "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
+    )
+    outer_rank_expr = (
+        "multiIf("
+        "dimension = 'status', toFloat64(requests), "
+        "dimension = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
+        "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
+    )
+    rows = service.client.execute(
+        "/* origin:facts_dimensions_batch */ "
+        "SELECT out_dim AS dimension, out_val AS value, requests, origin_5xx, latency_n, latency_q, captured "
+        "FROM ("
+        "SELECT out_dim, out_val, requests, origin_5xx, latency_n, latency_q, captured, "
+        f"row_number() OVER (PARTITION BY out_dim ORDER BY {rank_expr} DESC, requests DESC, out_val ASC) AS rn "
+        "FROM ("
+        f"SELECT multiIf({dim_arms}, '_capture') AS out_dim, "
+        f"multiIf({val_arms}, '') AS out_val, "
+        "count() AS requests, "
+        "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
+        "countIf(latency_us IS NOT NULL) AS latency_n, "
+        "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+        "groupBitAnd(capture_v1) AS captured "
+        "FROM ("
+        f"SELECT capture_v1, latency_us, status, {', '.join(key_projections)} FROM {facts.base}"
+        ") "
+        f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+        f"HAVING {' OR '.join(having_clauses)}"
+        ")"
+        ") "
+        f"WHERE {' OR '.join(limit_clauses)} "
+        f"ORDER BY dimension ASC, {outer_rank_expr} DESC, requests DESC, value ASC",
+        params,
+    )
+    capture_row = next((r for r in rows if r.get("dimension") == "_capture"), None)
+    global_captured = int(capture_row.get("captured") or 0) if capture_row is not None else 0
+    grouped: dict[str, list[dict[str, Any]]] = {dim: [] for dim in dimensions}
+    for row in rows:
+        dim = str(row.get("dimension") or "")
+        if dim in grouped and covers(global_captured, *_DIM_FIELDS[dim]):
+            grouped[dim].append(row)
+    return grouped
 
 
 def _facts_slow_urls(service: HighScaleService, facts: FactsScope, req: Any) -> dict[str, Any]:
@@ -679,7 +842,7 @@ def origin_aggregates(
             facts_scope: FactsScope | None,
             approx_flags: dict[str, Any],
             legacy_ev: threading.Event | None,
-        ) -> tuple[list[tuple[str, Any]], bool]:
+        ) -> tuple[list[tuple[str, Any]], bool, bool]:
             def latency_rows(marker: str, dimension: str, limit: int | None = None, having: str | None = None):
                 if facts_scope is not None:
                     return _facts_latency_dimension(
@@ -746,35 +909,50 @@ def origin_aggregates(
                 )
 
             tasks: list[tuple[str, Any]] = []
-            if "summary" in sections:
-                tasks.append(
-                    (
-                        "summary",
-                        lambda: (
-                            _origin_summary(service, start_time, end_time, legacy_event=legacy_ev)
-                            if facts_scope is None
-                            else _facts_summary(service, facts_scope)
-                        ),
+            use_fact_summary_ts = is_real_ch and facts_scope is not None and {"summary", "timeseries"} <= sections
+            if use_fact_summary_ts and facts_scope is not None:
+                tasks.append(("facts_summary_ts", lambda: _facts_summary_and_timeseries(service, facts_scope, req)))
+            else:
+                if "summary" in sections:
+                    tasks.append(
+                        (
+                            "summary",
+                            lambda: (
+                                _origin_summary(service, start_time, end_time, legacy_event=legacy_ev)
+                                if facts_scope is None
+                                else _facts_summary(service, facts_scope)
+                            ),
+                        )
                     )
-                )
-            if "timeseries" in sections:
-                tasks.append(
-                    (
-                        "timeseries",
-                        lambda: (
-                            _timeseries(service, req, start_time, end_time, legacy_event=legacy_ev)
-                            if facts_scope is None
-                            else _facts_timeseries(service, facts_scope, req)
-                        ),
+                if "timeseries" in sections:
+                    tasks.append(
+                        (
+                            "timeseries",
+                            lambda: (
+                                _timeseries(service, req, start_time, end_time, legacy_event=legacy_ev)
+                                if facts_scope is None
+                                else _facts_timeseries(service, facts_scope, req)
+                            ),
+                        )
                     )
-                )
-            batched_dims = (
-                [dim for sec, dim in _DIM_SECTION_MAP if sec in sections]
-                if (is_real_ch and facts_scope is None)
-                else []
-            )
+            batched_dims = [dim for sec, dim in _DIM_SECTION_MAP if sec in sections] if is_real_ch else []
             use_dim_batch = len(batched_dims) >= 2
-            if use_dim_batch:
+            if use_dim_batch and facts_scope is not None:
+                tasks.append(
+                    (
+                        "dimensions_batch",
+                        lambda: _facts_dimensions_batch(
+                            service,
+                            facts_scope,
+                            dimensions=batched_dims,
+                            min_requests=min_requests,
+                            slow_limit=slow_limit,
+                            pop_limit=pop_limit,
+                            ip_limit=ip_limit,
+                        ),
+                    )
+                )
+            elif use_dim_batch:
                 tasks.append(
                     (
                         "dimensions_batch",
@@ -818,18 +996,36 @@ def origin_aggregates(
                     tasks.append(("pop_latency", _build_pop_latency))
                 if "ip_health" in sections:
                     tasks.append(("ip_health", _build_ip_health))
-            return tasks, use_dim_batch
+            return tasks, use_dim_batch, use_fact_summary_ts
 
-        def _shape_dim_batch(res: dict[str, Any], approx_flags: dict[str, Any]) -> None:
+        def _shape_dim_batch(res: dict[str, Any], approx_flags: dict[str, Any], *, facts_mode: bool) -> None:
             grouped = res.pop("dimensions_batch", {})
             if "slow_urls" in sections:
-                res["slow_urls"] = _shape_slow_urls(grouped.get("url", [])[:slow_limit], approx=approx_flags)
+                if facts_mode:
+                    res["slow_urls"] = shape_origin_slow_urls_response(
+                        [
+                            shape_origin_slow_url_row(
+                                row["value"],
+                                row["requests"],
+                                _milliseconds(_quantile(row, "latency_q", 0, "requests")),
+                                _milliseconds(_quantile(row, "latency_q", 1, "requests")),
+                                _milliseconds(_quantile(row, "latency_q", 2, "requests")),
+                            )
+                            for row in grouped.get("url", [])[:slow_limit]
+                        ],
+                        **approx_flags,
+                    )
+                else:
+                    res["slow_urls"] = _shape_slow_urls(grouped.get("url", [])[:slow_limit], approx=approx_flags)
             if "status_codes" in sections:
                 st_rows = grouped.get("status", [])
                 st_total = sum(int(r["requests"]) for r in st_rows)
+                extra_status = approx_flags if facts_mode else {}
                 res["status_codes"] = shape_status_code_rows(
-                    [{**r, "total_requests": st_total} for r in st_rows], round_pct=False
+                    [{**r, "total_requests": st_total} for r in st_rows], round_pct=False, **extra_status
                 )
+            lat_alias = "latency_q" if facts_mode else "latency"
+            lat_count_key = "latency_n" if facts_mode else None
             if "path_breakdown" in sections:
                 edge_rows = grouped.get("edge", [])
                 res["path_breakdown"] = shape_origin_path_breakdown(
@@ -837,8 +1033,8 @@ def origin_aggregates(
                         shape_origin_path_row(
                             row["value"] == "true",
                             row["requests"],
-                            _milliseconds(_quantile(row, "latency", 0)),
-                            _milliseconds(_quantile(row, "latency", 1)),
+                            _milliseconds(_quantile(row, lat_alias, 0, lat_count_key)),
+                            _milliseconds(_quantile(row, lat_alias, 1, lat_count_key)),
                         )
                         for row in edge_rows
                     ],
@@ -852,8 +1048,8 @@ def origin_aggregates(
                         {
                             "pop": row["value"],
                             "requests": int(row["requests"]),
-                            "p50_ms": _milliseconds(_quantile(row, "latency", 0)),
-                            "p95_ms": _milliseconds(_quantile(row, "latency", 1)),
+                            "p50_ms": _milliseconds(_quantile(row, lat_alias, 0, lat_count_key)),
+                            "p95_ms": _milliseconds(_quantile(row, lat_alias, 1, lat_count_key)),
                         }
                         for row in pop_rows
                     ],
@@ -867,8 +1063,8 @@ def origin_aggregates(
                         shape_origin_ip_health_row(
                             row["value"],
                             row["requests"],
-                            _milliseconds(_quantile(row, "latency", 0)),
-                            _milliseconds(_quantile(row, "latency", 1)),
+                            _milliseconds(_quantile(row, lat_alias, 0, lat_count_key)),
+                            _milliseconds(_quantile(row, lat_alias, 1, lat_count_key)),
                             round(int(row.get("origin_5xx") or 0) * 100.0 / int(row["requests"]), 1),
                         )
                         for row in ip_rows
@@ -878,9 +1074,17 @@ def origin_aggregates(
                     **approx_flags,
                 )
 
+        def _unpack_batched(
+            res: dict[str, Any], approx_flags: dict[str, Any], *, dim_batch: bool, summary_ts: bool, facts_mode: bool
+        ) -> None:
+            if summary_ts and "facts_summary_ts" in res:
+                res["summary"], res["timeseries"] = res.pop("facts_summary_ts")
+            if dim_batch:
+                _shape_dim_batch(res, approx_flags, facts_mode=facts_mode)
+
         approx = _APPROX if facts is None else _NOT_APPROX
         legacy_event = threading.Event() if facts is None else None
-        tasks, use_dim_batch = _build_tasks(facts, approx, legacy_event)
+        tasks, use_dim_batch, use_fact_summary_ts = _build_tasks(facts, approx, legacy_event)
         if facts is None:
             leg_where, leg_params = build_published_facts_where(
                 service.service_id, start_time, end_time, end_inclusive=False
@@ -904,14 +1108,16 @@ def origin_aggregates(
             result = trace.run_parallel(tasks, source="fact")
 
         legacy_requests = result.pop("legacy_requests", None)
-        if use_dim_batch:
-            _shape_dim_batch(result, approx)
+        _unpack_batched(
+            result, approx, dim_batch=use_dim_batch, summary_ts=use_fact_summary_ts, facts_mode=facts is not None
+        )
 
         if facts is None and legacy_event is not None and legacy_event.is_set():
             facts = _facts_scope(service, start_time, end_time, req.filters)
             approx = _NOT_APPROX
-            fact_tasks, _ = _build_tasks(facts, approx, None)
+            fact_tasks, fact_dim_batch, fact_summary_ts = _build_tasks(facts, approx, None)
             result = trace.run_parallel(fact_tasks, source="fact")
+            _unpack_batched(result, approx, dim_batch=fact_dim_batch, summary_ts=fact_summary_ts, facts_mode=True)
         elif facts is None and legacy_requests and any(section.get("has_data") for section in result.values()):
             empty = empty_origin_aggregates(include_has_data=False)
             empty["summary"] = empty_origin_summary()

@@ -63,11 +63,23 @@ class PerformanceWaterfallAvg(WireSafeModel):
     client_download: float | None
 
 
+class PerformanceWaterfallTimePoint(WireSafeModel):
+    bucket: str
+    edge_processing: float | None = None
+    origin_wait: float | None = None
+    origin_download: float | None = None
+    client_download: float | None = None
+    total_requests: int | None = None
+    first_byte_requests: int | None = None
+    last_byte_requests: int | None = None
+
+
 class PerformanceWaterfall(WireSafeModel):
     avg: PerformanceWaterfallAvg | None = None
     total_requests: int | None = None
     first_byte_requests: int | None = None
     last_byte_requests: int | None = None
+    timeseries: list[PerformanceWaterfallTimePoint] = []
 
 
 class PerformanceAggregatesResponse(AnalyticsCompletenessMixin, BaseResponse):

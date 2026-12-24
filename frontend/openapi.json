@@ -64735,6 +64735,14 @@
               }
             ],
             "title": "Last Byte Requests"
+          },
+          "timeseries": {
+            "items": {
+              "$ref": "#/components/schemas/PerformanceWaterfallTimePoint"
+            },
+            "type": "array",
+            "title": "Timeseries",
+            "default": []
           }
         },
         "additionalProperties": true,
@@ -64797,6 +64805,97 @@
           "client_download"
         ],
         "title": "PerformanceWaterfallAvg"
+      },
+      "PerformanceWaterfallTimePoint": {
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "title": "Bucket"
+          },
+          "edge_processing": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Edge Processing"
+          },
+          "origin_wait": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Wait"
+          },
+          "origin_download": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin Download"
+          },
+          "client_download": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Download"
+          },
+          "total_requests": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Requests"
+          },
+          "first_byte_requests": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Byte Requests"
+          },
+          "last_byte_requests": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Byte Requests"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "bucket"
+        ],
+        "title": "PerformanceWaterfallTimePoint"
       },
       "PiiPolicyPayload": {
         "properties": {

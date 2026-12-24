@@ -506,7 +506,6 @@ from backend.high_scale.performance import (  # noqa: E402, F401
     _perf_memo,
     _projection_percentile_rows,
     _sample_key,
-    _scatter,
     _summary_row,
     _ttl_bucket_expr,
     _ttl_dist,

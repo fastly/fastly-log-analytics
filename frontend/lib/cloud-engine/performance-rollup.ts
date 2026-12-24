@@ -1,20 +1,21 @@
-import type { PrefetchedRollupManifest, RollupAgg, RollupResult } from "./dashboard/rollup-query";
+import type { PrefetchedRollupManifest, RollupAgg, RollupResult, RollupWaterfall } from "./dashboard/rollup-query";
 import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rollupGroup } from "./dashboard/rollup-query";
 import { parseEpochMs } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import {
+  aggregateWaterfallBuckets,
   comparePerfRankingRows,
   MIN_ASN_REQUESTS,
   MIN_URL_REQUESTS,
   PERF_TOP_N,
   resolveSortColumn,
-  SCATTER_SAMPLE_SIZE,
   shapePerformanceAsnRows,
-  shapePerfScatterRows,
   shapePerfTopUrlRows,
   shapeWaterfall,
+  waterfallBucketSeconds,
   type PerformanceAggregatesResponse,
   type PerfTtlDistItem,
+  type PerfWaterfallTimePoint,
 } from "./performance";
 import { hasFilterValues, PERFORMANCE_ROLLUP_SECTIONS } from "./rollup-sections";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
@@ -82,23 +83,42 @@ function latencyRanking(result: RollupResult, key: "url" | "asn", minRequests: n
     .slice(0, PERF_TOP_N);
 }
 
-/**
- * `buildPerfScatterSql` from the `sample` rows: each summary keeps the rows
- * with a TTFB with the smallest sample keys, so the smallest of their union
- * are a uniform sample of the range. Raw orders by another hash, so the points
- * differ, and dropping rows without an elapsed or with a negative edge time
- * after sampling can leave fewer than raw's 300.
- */
-function scatter(result: RollupResult) {
-  return shapePerfScatterRows((result.rollup.samples ?? [])
-    .toSorted((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : a.tsMs - b.tsMs)
-    .flatMap((sample) => {
-      if (sample.ottfbUs == null || sample.ottfbUs <= 0) return [];
-      const origin = sample.ottfbUs / 1000;
-      const edge = sample.ttfbS * 1000 - origin;
-      return edge >= 0 ? [{ origin_ms: origin, edge_ms: edge, cache: sample.cache ?? "" }] : [];
-    })
-    .slice(0, SCATTER_SAMPLE_SIZE));
+function shapeWaterfallTimeseries(
+  series: ReadonlyMap<number, RollupWaterfall> | undefined,
+  startTime?: string | number | null,
+  endTime?: string | number | null,
+): PerfWaterfallTimePoint[] {
+  if (!series || series.size === 0) return [];
+  const stepMs = Math.max(60, waterfallBucketSeconds(startTime, endTime)) * 1000;
+  const rebucketed = new Map<number, Record<string, number>>();
+  for (const [t, sums] of series) {
+    if (!Number.isFinite(t) || sums.count <= 0) continue;
+    const at = Math.floor(t / stepMs) * stepMs;
+    let cur = rebucketed.get(at);
+    if (!cur) {
+      cur = {
+        total_requests: 0,
+        first_byte_requests: 0,
+        last_byte_requests: 0,
+        edge_processing_sum: 0,
+        origin_wait_sum: 0,
+        origin_download_sum: 0,
+        client_download_sum: 0,
+      };
+      rebucketed.set(at, cur);
+    }
+    cur.total_requests += sums.count;
+    cur.first_byte_requests += sums.firstByteCount;
+    cur.last_byte_requests += sums.lastByteCount;
+    cur.edge_processing_sum += sums.edgeProcessing;
+    cur.origin_wait_sum += sums.originWait;
+    cur.origin_download_sum += sums.originDownload;
+    cur.client_download_sum += sums.clientDownload;
+  }
+  const rows = [...rebucketed.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([bucket_ms, sums]) => ({ bucket_ms, ...sums }));
+  return aggregateWaterfallBuckets(rows).timeseries ?? [];
 }
 
 /** Whether summaries may answer this /performance read at all, before any range or listing is resolved. */
@@ -148,15 +168,19 @@ export function performanceAggregatesFromRollup(
   }
   if (sections.has("waterfall")) {
     if (waterfall && !cacheOutcomesKnown(waterfall)) return null;
-    out.waterfall = shapeWaterfall(waterfall && {
-      total_requests: waterfall.count,
-      first_byte_requests: waterfall.firstByteCount,
-      last_byte_requests: waterfall.lastByteCount,
-      edge_processing_sum: waterfall.edgeProcessing,
-      origin_wait_sum: waterfall.originWait,
-      origin_download_sum: waterfall.originDownload,
-      client_download_sum: waterfall.clientDownload,
-    });
+    const timeseries = shapeWaterfallTimeseries(result.rollup.waterfallSeries, body.start_time, body.end_time);
+    out.waterfall = shapeWaterfall(
+      waterfall && {
+        total_requests: waterfall.count,
+        first_byte_requests: waterfall.firstByteCount,
+        last_byte_requests: waterfall.lastByteCount,
+        edge_processing_sum: waterfall.edgeProcessing,
+        origin_wait_sum: waterfall.originWait,
+        origin_download_sum: waterfall.originDownload,
+        client_download_sum: waterfall.clientDownload,
+      },
+      timeseries,
+    );
   }
   let ttlFromBuckets = false;
   if (sections.has("ttl_dist")) {
@@ -170,9 +194,7 @@ export function performanceAggregatesFromRollup(
     }
   }
   if (sections.has("scatter")) {
-    if ((result.rollup.samples?.length ?? 0) > 0 && !result.rollup.present?.has("sample/ottfb_us")) return null;
-    out.scatter = scatter(result);
-    approximate.push("scatter");
+    out.scatter = [];
   }
   return {
     ...out,
@@ -189,11 +211,11 @@ export function performanceAggregatesFromRollup(
 
 /** The summary groups and columns /performance reads. */
 export const PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["overview", "urls", "all_fields", "field_totals", "sample", "dim_totals"],
+  groups: ["overview", "urls", "all_fields", "field_totals", "dim_totals"],
   columns: [
     "count", "requests", "elapsed_sum", "elapsed_count", "elapsed_hist", "waterfall_count", "edge_processing_sum",
     "origin_wait_sum", "origin_download_sum", "client_download_sum", "waterfall_first_byte_count",
-    "waterfall_last_byte_count", CACHE_V2_COLUMN, "ttfb_sum", "sample_key", "elapsed_us", "ottfb_us",
+    "waterfall_last_byte_count", CACHE_V2_COLUMN,
   ],
   only: {
     count: ["all_fields"],
@@ -209,10 +231,6 @@ export const PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
     origin_wait_sum: ["overview"],
     origin_download_sum: ["overview"],
     client_download_sum: ["overview"],
-    ttfb_sum: ["sample"],
-    sample_key: ["sample"],
-    elapsed_us: ["sample"],
-    ottfb_us: ["sample"],
   },
 });
 

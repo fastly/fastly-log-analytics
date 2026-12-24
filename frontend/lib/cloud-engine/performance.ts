@@ -132,11 +132,23 @@ export interface PerfWaterfallAvg {
   client_download: number | null;
 }
 
+export interface PerfWaterfallTimePoint {
+  bucket: string;
+  edge_processing: number | null;
+  origin_wait: number | null;
+  origin_download: number | null;
+  client_download: number | null;
+  total_requests: number;
+  first_byte_requests: number;
+  last_byte_requests: number;
+}
+
 export interface PerfWaterfall {
   avg: PerfWaterfallAvg | null;
   total_requests: number;
   first_byte_requests: number;
   last_byte_requests: number;
+  timeseries?: PerfWaterfallTimePoint[];
 }
 
 export interface PerfScatterItem {
@@ -459,17 +471,47 @@ function waterfallMetrics(rowFilter?: string): Record<string, string> {
 const waterfallSelect = (rowFilter?: string) =>
   Object.entries(waterfallMetrics(rowFilter)).map(([name, sql]) => `${sql} AS ${name}`).join(",\n      ");
 
+export function waterfallBucketSeconds(
+  startTime?: string | number | null,
+  endTime?: string | number | null,
+): number {
+  const toMs = (v: string | number | null | undefined): number | null => {
+    if (typeof v === "number") return Number.isFinite(v) ? (v < 1e12 ? v * 1000 : v) : null;
+    if (typeof v !== "string" || !v.trim()) return null;
+    const n = Date.parse(v);
+    return Number.isFinite(n) ? n : null;
+  };
+  const s = toMs(startTime);
+  const e = toMs(endTime);
+  if (s === null || e === null || e <= s) return 3600;
+  const spanS = (e - s) / 1000;
+  if (spanS <= 7200) return 60;
+  if (spanS <= 21600) return 300;
+  if (spanS <= 172800) return 3600;
+  if (spanS <= 1209600) return 14400;
+  return 86400;
+}
+
+function waterfallTsExpr(availableColumns?: ReadonlySet<string>): string {
+  if (availableColumns?.has("ts_ms")) return 'CAST("ts_ms" AS DOUBLE)';
+  if (!availableColumns || availableColumns.has("timestamp")) return 'epoch_ms("timestamp")::DOUBLE';
+  return "NULL::DOUBLE";
+}
+
 export function buildPerfWaterfallSql(
   req: PerformanceRequest,
   availableColumns?: ReadonlySet<string>,
 ): { sql: string; params: unknown[] } {
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
+  const bucketSec = waterfallBucketSeconds(req.start_time, req.end_time);
 
   const sql = `
     SELECT
+      CAST(FLOOR(wf_ts_ms / ${Math.max(60, bucketSec) * 1000}) * ${Math.max(60, bucketSec) * 1000} AS BIGINT) AS bucket_ms,
       ${waterfallSelect()}
     FROM (
       SELECT
+        ${waterfallTsExpr(availableColumns)} AS wf_ts_ms,
         TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
         TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms,
         ${waterfallOriginColumns(availableColumns).join(",\n        ")}
@@ -477,6 +519,8 @@ export function buildPerfWaterfallSql(
       WHERE (${whereSql})
     )
     WHERE elapsed_ms IS NOT NULL AND ttfb_ms IS NOT NULL
+    GROUP BY bucket_ms
+    ORDER BY bucket_ms ASC
   `.trim();
   return { sql, params };
 }
@@ -574,7 +618,10 @@ export function shapeWaterfallAvg(row: Record<string, unknown> | null | undefine
 }
 
 /** The waterfall averages and their coverage from `waterfallMetrics` sums and counts; `avg` is null with no rows. */
-export function shapeWaterfall(row: Record<string, unknown> | null | undefined): PerfWaterfall {
+export function shapeWaterfall(
+  row: Record<string, unknown> | null | undefined,
+  timeseries?: PerfWaterfallTimePoint[],
+): PerfWaterfall {
   const count = (v: unknown) => Math.trunc(toNum(v));
   const total = count(row?.total_requests);
   const firstByte = count(row?.first_byte_requests);
@@ -592,7 +639,56 @@ export function shapeWaterfall(row: Record<string, unknown> | null | undefined):
     total_requests: total,
     first_byte_requests: firstByte,
     last_byte_requests: lastByte,
+    ...(timeseries ? { timeseries } : {}),
   };
+}
+
+export function aggregateWaterfallBuckets(rows: Record<string, unknown>[]): PerfWaterfall {
+  const totals: Record<string, number> = {
+    total_requests: 0,
+    first_byte_requests: 0,
+    last_byte_requests: 0,
+    edge_processing_sum: 0,
+    origin_wait_sum: 0,
+    origin_download_sum: 0,
+    client_download_sum: 0,
+  };
+  const timeseries: PerfWaterfallTimePoint[] = [];
+  for (const row of rows) {
+    const t = Math.trunc(toNum(row.total_requests));
+    const f = Math.trunc(toNum(row.first_byte_requests));
+    const lb = Math.trunc(toNum(row.last_byte_requests));
+    const eS = sumValue(row.edge_processing_sum);
+    const wS = sumValue(row.origin_wait_sum);
+    const oS = sumValue(row.origin_download_sum);
+    const cS = sumValue(row.client_download_sum);
+    totals.total_requests += t;
+    totals.first_byte_requests += f;
+    totals.last_byte_requests += lb;
+    totals.edge_processing_sum += eS;
+    totals.origin_wait_sum += wS;
+    totals.origin_download_sum += oS;
+    totals.client_download_sum += cS;
+    const rawBucket = row.bucket_ms ?? row.wf_bucket_ms;
+    const bucketNum = rawBucket == null ? NaN : Number(rawBucket);
+    if (Number.isFinite(bucketNum) && t > 0) {
+      const avg = shapeWaterfallAvg({
+        edge_processing: f > 0 ? eS / f : null,
+        origin_wait: f > 0 ? wS / f : null,
+        origin_download: lb > 0 ? oS / lb : null,
+        client_download: lb > 0 ? cS / lb : null,
+      });
+      timeseries.push({
+        bucket: new Date(bucketNum).toISOString().replace(".000Z", "Z"),
+        ...avg,
+        total_requests: t,
+        first_byte_requests: f,
+        last_byte_requests: lb,
+      });
+    }
+  }
+  timeseries.sort((a, b) => a.bucket.localeCompare(b.bucket));
+  return shapeWaterfall(totals, timeseries);
 }
 
 export function shapePerfScatterRows(rows: Record<string, unknown>[]): PerfScatterItem[] {
@@ -700,7 +796,7 @@ export async function executePerformanceAggregates(
         } else {
           const { sql, params } = buildPerfWaterfallSql(req, availableColumns);
           const rows = await client.query(sql, params, req.signal);
-          response.waterfall = shapeWaterfall(rows[0]);
+          response.waterfall = aggregateWaterfallBuckets(rows);
         }
       })(),
     );
@@ -774,15 +870,19 @@ export async function executePerformanceAggregates(
         }
 
         if (needSql.includes("waterfall")) {
+          const wfBucketMs = Math.max(60, waterfallBucketSeconds(req.start_time, req.end_time)) * 1000;
           selectCols.push(
             "TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms",
             ...waterfallOriginColumns(availableColumns),
             "(TRY_CAST(elapsed AS DOUBLE) IS NOT NULL AND TRY_CAST(ttfb AS DOUBLE) IS NOT NULL) AS wf_ok",
+            `CASE WHEN TRY_CAST(elapsed AS DOUBLE) IS NOT NULL AND TRY_CAST(ttfb AS DOUBLE) IS NOT NULL THEN CAST(FLOOR(${waterfallTsExpr(availableColumns)} / ${wfBucketMs}) * ${wfBucketMs} AS BIGINT) END AS wf_bucket_ms`,
           );
           consolidator.add({
             key: "waterfall",
-            dimensions: [],
-            metrics: waterfallMetrics("wf_ok"),
+            dimensions: ["wf_bucket_ms"],
+            metrics: { wf_bucket_ms: "ANY_VALUE(wf_bucket_ms)", ...waterfallMetrics("wf_ok") },
+            having: "wf_bucket_ms IS NOT NULL",
+            orderBy: "wf_bucket_ms ASC",
           });
         }
 
@@ -802,20 +902,14 @@ export async function executePerformanceAggregates(
           response.ttl_dist = shapePerfTtlDistRows(grouped.ttl_dist ?? []);
         }
         if (needSql.includes("waterfall")) {
-          response.waterfall = shapeWaterfall(grouped.waterfall?.[0]);
+          response.waterfall = aggregateWaterfallBuckets(grouped.waterfall ?? []);
         }
       })(),
     );
   }
 
   if (sections.has("scatter")) {
-    tasks.push(
-      (async () => {
-        const { sql, params } = buildPerfScatterSql(req, availableColumns);
-        const rows = await client.query(sql, params, req.signal);
-        response.scatter = shapePerfScatterRows(rows);
-      })(),
-    );
+    response.scatter = [];
   }
 
   await Promise.all(tasks);
@@ -840,7 +934,8 @@ export async function executePerformanceAggregatesChunked(
   const ttlMap = new Map<string, { count: number; minTtl: number }>();
   const wfKeys = Object.keys(waterfallMetrics());
   const wfTotals: Record<string, number> = Object.fromEntries(wfKeys.map((key) => [key, 0]));
-  const scatterRows: Record<string, unknown>[] = [];
+  const wfByBucket = new Map<number, Record<string, number>>();
+  const wfBucketMs = Math.max(60, waterfallBucketSeconds(req.start_time, req.end_time)) * 1000;
 
   const mergeHistRow = (target: Map<string, number | RankingEntry>) =>
     (r: Record<string, unknown>) => {
@@ -921,26 +1016,32 @@ export async function executePerformanceAggregatesChunked(
     if (sections.has("waterfall")) {
       const rows = await client.query(
         `WITH base AS (
-          SELECT TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
+          SELECT
+            CAST(FLOOR(${waterfallTsExpr(availableColumns)} / ${wfBucketMs}) * ${wfBucketMs} AS BIGINT) AS bucket_ms,
+            TRY_CAST(elapsed AS DOUBLE) / 1000.0 AS elapsed_ms,
             TRY_CAST(ttfb AS DOUBLE) * 1000.0 AS ttfb_ms,
             ${waterfallOriginColumns(availableColumns).join(",\n            ")}
           FROM logs WHERE (${whereSql}) AND TRY_CAST(elapsed AS DOUBLE) IS NOT NULL AND TRY_CAST(ttfb AS DOUBLE) IS NOT NULL
         )
-        SELECT ${waterfallSelect()}
-        FROM base`,
+        SELECT bucket_ms, ${waterfallSelect()}
+        FROM base
+        GROUP BY bucket_ms
+        ORDER BY bucket_ms ASC`,
         params,
         req.signal,
       );
-      const r = rows[0];
-      if (r) for (const key of wfKeys) wfTotals[key] += Number(r[key] ?? 0);
-    }
-
-    if (sections.has("scatter") && scatterRows.length < SCATTER_SAMPLE_SIZE) {
-      const { sql, params: sParams } = buildPerfScatterSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, sParams, req.signal);
       for (const r of rows) {
-        if (scatterRows.length >= SCATTER_SAMPLE_SIZE) break;
-        scatterRows.push(r);
+        for (const key of wfKeys) wfTotals[key] += Number(r[key] ?? 0);
+        const rawBucket = r.bucket_ms;
+        const bucketNum = rawBucket == null ? NaN : Number(rawBucket);
+        if (Number.isFinite(bucketNum)) {
+          let cur = wfByBucket.get(bucketNum);
+          if (!cur) {
+            cur = Object.fromEntries(wfKeys.map((key) => [key, 0]));
+            wfByBucket.set(bucketNum, cur);
+          }
+          for (const key of wfKeys) cur[key] += Number(r[key] ?? 0);
+        }
       }
     }
   });
@@ -984,10 +1085,16 @@ export async function executePerformanceAggregatesChunked(
     );
   }
   if (sections.has("waterfall")) {
-    response.waterfall = shapeWaterfall(wfTotals);
+    const bucketRows = [...wfByBucket.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([bucket_ms, sums]) => ({ bucket_ms, ...sums }));
+    response.waterfall = aggregateWaterfallBuckets(bucketRows);
+    if (bucketRows.length === 0 && wfTotals.total_requests > 0) {
+      response.waterfall = shapeWaterfall(wfTotals, []);
+    }
   }
   if (sections.has("scatter")) {
-    response.scatter = shapePerfScatterRows(scatterRows);
+    response.scatter = [];
   }
   return response;
 }

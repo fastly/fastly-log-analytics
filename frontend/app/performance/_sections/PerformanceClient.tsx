@@ -14,20 +14,19 @@ import { PlotlyChart } from '@/components/PlotlyChart'
 import { ColumnVisibilityDropdown, DataTable, type DataTableProps } from '@/components/DataTable'
 import { ReportLayout } from '@/components/ReportLayout'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
-import { approxMark, boundMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
-import { cacheOutcome } from '@/lib/cloud-engine/cache-state'
+import { boundMark, readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { comparePerfRankingRows } from '@/lib/cloud-engine/performance'
 import { useCapabilities } from '@/hooks/useBootstrap'
 import { hasFilterValues } from '@/lib/cloud-engine/rollup-sections'
-import { CHART_COLORS, type RangeWire } from '@/lib/utils'
+import { CHART_COLORS, formatDate, makeTimeXAxis, type RangeWire } from '@/lib/utils'
 import type { components, FiltersPayload, PlotlyTrace } from '@/types/api'
 import {
   ASN_COLUMN_IDS,
   asnColumns,
   CacheTtlHelp,
+  ORIGIN_EDGE_TS_LAYOUT,
   OriginVsEdgeHelp,
   PERF_SORT_BY,
-  SCATTER_LAYOUT,
   SlowestNetworksHelp,
   SlowestUrlsHelp,
   TTL_DIST_LAYOUT,
@@ -78,6 +77,7 @@ interface PerformanceBodyProps {
   filterPayload: FiltersPayload
   startTime: string | null
   endTime: string | null
+  timezone: string
   relativeRange: string | null
   isAutoRange: boolean
   anchor: string
@@ -95,6 +95,7 @@ function PerformanceBody({
   filterPayload,
   startTime,
   endTime,
+  timezone,
   relativeRange,
   isAutoRange,
   anchor,
@@ -164,34 +165,45 @@ function PerformanceBody({
     ]
   }, [ttlDist])
 
-  const scatterRows = distData?.scatter
-  const scatterData = React.useMemo((): PlotlyTrace[] => {
-    if (!scatterRows?.length) return []
-    const isHit = (c: string | null | undefined) => cacheOutcome(c) === 'hit'
-    const hit = scatterRows.filter((d) => isHit(d.cache))
-    const miss = scatterRows.filter((d) => !isHit(d.cache))
-    return [
-      {
-        x: hit.map((d) => d.origin),
-        y: hit.map((d) => d.edge),
-        mode: 'markers',
-        type: 'scatter',
-        name: 'HIT',
-        marker: { color: CHART_COLORS.success, size: 4, opacity: 0.6 },
-      },
-      {
-        x: miss.map((d) => d.origin),
-        y: miss.map((d) => d.edge),
-        mode: 'markers',
-        type: 'scatter',
-        name: 'Not HIT',
-        marker: { color: CHART_COLORS.warning, size: 4, opacity: 0.6 },
-      },
-    ]
-  }, [scatterRows])
-
   const waterfall = distData?.waterfall
   const avg = waterfall?.avg
+  const waterfallTs = waterfall?.timeseries
+  const hasOriginEdgeTs = Boolean(
+    waterfallTs?.some((pt) => pt.edge_processing !== null || pt.origin_wait !== null || pt.origin_download !== null),
+  )
+  const originEdgeTsData = React.useMemo((): PlotlyTrace[] => {
+    if (!waterfallTs?.length || !hasOriginEdgeTs) return []
+    const x = waterfallTs.map((pt) => formatDate(pt.bucket, timezone, 'yyyy-MM-dd HH:mm:ss'))
+    return [
+      {
+        x,
+        y: waterfallTs.map((pt) => pt.edge_processing),
+        type: 'scatter',
+        mode: 'lines',
+        stackgroup: 'latency',
+        name: 'Edge Processing',
+        line: { color: '#8b5cf6', width: 1.5 },
+      },
+      {
+        x,
+        y: waterfallTs.map((pt) => pt.origin_wait),
+        type: 'scatter',
+        mode: 'lines',
+        stackgroup: 'latency',
+        name: 'Origin Wait (TTFB)',
+        line: { color: CHART_COLORS.warning, width: 1.5 },
+      },
+      {
+        x,
+        y: waterfallTs.map((pt) => pt.origin_download),
+        type: 'scatter',
+        mode: 'lines',
+        stackgroup: 'latency',
+        name: 'Origin Download',
+        line: { color: '#ec4899', width: 1.5 },
+      },
+    ]
+  }, [waterfallTs, hasOriginEdgeTs, timezone])
   const coverageNote = waterfallCoverageNote(waterfall)
   const hasAvailableWaterfall = Boolean(avg && Object.values(avg).some((value) => value !== null))
   const hasPartialWaterfallUnavailable = Boolean(
@@ -350,18 +362,23 @@ function PerformanceBody({
         </AnalyticsCard>
 
         <AnalyticsCard
-          title={approxMark(rollup, 'scatter') ? 'Origin vs Edge Processing (ms, ≈ sample)' : 'Origin vs Edge Processing (ms)'}
+          title="Origin vs Edge Latency (ms)"
+          description="Average latency breakdown over time"
           icon={<Zap className="h-4 w-4" />}
           isLoading={distQuery.isLoading}
           isFetching={distQuery.isFetching}
           loadingMessage="Profiling origin vs edge latency..."
           error={distQuery.error as AnalyticsCardError | null}
-          isEmpty={(scatterRows?.length ?? 0) === 0}
+          isEmpty={!hasOriginEdgeTs}
           className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
           contentClassName="p-2"
           helpContent={<OriginVsEdgeHelp />}
         >
-          <PlotlyChart data={scatterData} layout={SCATTER_LAYOUT} height="100%" />
+          <PlotlyChart
+            data={originEdgeTsData}
+            layout={{ ...ORIGIN_EDGE_TS_LAYOUT, xaxis: makeTimeXAxis(startTime, endTime, timezone) }}
+            height="100%"
+          />
         </AnalyticsCard>
       </div>
     </>
@@ -402,12 +419,13 @@ export default function PerformanceClient({
       description="Analyze latency, cache efficiency, and origin vs edge processing time."
       icon={Zap}
     >
-      {({ startTime, endTime, activeServiceId, filterPayload }) => (
+      {({ startTime, endTime, timezone, activeServiceId, filterPayload }) => (
         <PerformanceBody
           activeServiceId={activeServiceId}
           filterPayload={filterPayload}
           startTime={startTime}
           endTime={endTime}
+          timezone={timezone}
           relativeRange={relativeRange}
           isAutoRange={isAutoRange}
           anchor={anchor}

@@ -70,7 +70,8 @@ describe("performance cloud-engine module (F19)", () => {
       expect(data.top_asns[0]).toMatchObject({ asn: 15169, requests: 12, avg: 100 });
       expect(data._approx).toBe(false);
       expect(data.waterfall.avg).toMatchObject({ edge_processing: 15, client_download: null });
-      expect(data.scatter[0]).toEqual({ origin: 5, edge: 15, cache: "HIT" });
+      expect(data.scatter).toEqual([]);
+      expect(data.waterfall.timeseries?.length).toBeGreaterThan(0);
     } finally {
       await engine.reset();
     }
@@ -447,7 +448,8 @@ describe("performance cloud-engine module (F19)", () => {
       const data = await executePerformanceAggregates({
         start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z", sections: [...sections],
       }, engine.readContext());
-      expect(data.waterfall).toEqual(COVERAGE_WATERFALL);
+      expect(data.waterfall).toMatchObject(COVERAGE_WATERFALL);
+      expect(data.waterfall?.timeseries).toBeDefined();
     } finally {
       await engine.reset();
     }
@@ -465,7 +467,8 @@ describe("performance cloud-engine module (F19)", () => {
         await insertCoverageRows(engine, COVERAGE_ROWS.slice(3));
         await onChunk(engine.readContext());
       });
-      expect(data.waterfall).toEqual(COVERAGE_WATERFALL);
+      expect(data.waterfall).toMatchObject(COVERAGE_WATERFALL);
+      expect(data.waterfall?.timeseries).toBeDefined();
     } finally {
       await engine.reset();
     }
@@ -493,7 +496,8 @@ describe("performance cloud-engine module (F19)", () => {
       const fromLogsCalls = spy.mock.calls.filter(([sql]) => String(sql).includes("GROUPING SETS"));
       const aggCalls = spy.mock.calls.filter(([sql]) => !String(sql).startsWith("DESCRIBE"));
       expect(fromLogsCalls.length).toBe(1);
-      expect(aggCalls.length).toBe(2);
+      expect(aggCalls.length).toBe(1);
+      expect(data.scatter).toEqual([]);
       expect(data.top_urls?.[0]).toMatchObject({ url: "/consolidated", requests: 12, avg: 100 });
       expect(data.top_asns?.[0]).toMatchObject({ asn: 15169, requests: 12, avg: 100 });
       expect(data.ttl_dist?.[0]).toMatchObject({ bucket: "1m - 1h", count: 12 });
