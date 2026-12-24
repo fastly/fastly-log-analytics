@@ -13,6 +13,7 @@ from backend.core.cache_state import ch_outcome_in, ch_ratio
 from backend.core.catalog import VALID_NAME_RE, get_hs_dashboard_bucket_groups
 from backend.core.clickhouse import ClickHouseError
 from backend.core.clickhouse.client import has_non_publication_subquery
+from backend.core.clickhouse.constants import request_aggregates_read_table
 from backend.core.fos_client import search_matching_asn_ints
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
@@ -518,6 +519,7 @@ def _time_series(
         clauses.append("bucket_start < {end:DateTime64(3)}")
         params["end"] = end
     rows: list[dict[str, Any]] = []
+    agg_table = request_aggregates_read_table()
     hourly_bounds = (
         can_use_hourly_rollup(service.client, "request", start, end)
         if bucket_seconds >= 3600 and bucket_seconds % 3600 == 0
@@ -538,7 +540,7 @@ def _time_series(
         )
         if edge_clause is not None:
             union_sql += (
-                " UNION ALL SELECT bucket_start, sum(request_count) AS request_count FROM request_aggregates "
+                f" UNION ALL SELECT bucket_start, sum(request_count) AS request_count FROM {agg_table} "
                 "WHERE service_id={service_id:String} AND dimension={count_dimension:String} "
                 f"AND {edge_clause} AND {visible_publication_fence_sql('request_aggregate')} "
                 "GROUP BY bucket_start"
@@ -556,7 +558,7 @@ def _time_series(
         rows = service.client.execute(
             "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
             "sum(request_count) AS value "
-            "FROM request_aggregates "
+            f"FROM {agg_table} "
             f"WHERE {' AND '.join(clauses)} "
             "GROUP BY chart_bucket ORDER BY chart_bucket",
             params,

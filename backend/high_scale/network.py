@@ -16,6 +16,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates, ratio_value
+from backend.core.clickhouse.constants import request_aggregates_read_table
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     bucket as _bucket,
@@ -883,6 +884,7 @@ def network_health(
                         )
 
                         hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
+                        agg_table = request_aggregates_read_table()
                         agg_fence = visible_publication_fence_sql(
                             "request_aggregate", client=service.client, service_id=service.service_id
                         )
@@ -898,7 +900,7 @@ def network_health(
                             )
                             if edge_clause is not None:
                                 union_sql += (
-                                    f" UNION ALL SELECT value AS asn_s, sum(request_count) AS cnt FROM request_aggregates "
+                                    f" UNION ALL SELECT value AS asn_s, sum(request_count) AS cnt FROM {agg_table} "
                                     f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' AND {edge_clause} AND {agg_fence} GROUP BY asn_s"
                                 )
                             top_asn_sql = (
@@ -914,7 +916,7 @@ def network_health(
                             )
                         else:
                             top_asn_sql = (
-                                f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM request_aggregates "
+                                f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM {agg_table} "
                                 f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' "
                                 f"AND bucket_start >= toStartOfMinute({{start:DateTime64(3)}}) AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
                                 f"GROUP BY asn HAVING asn > 0 ORDER BY cnt DESC LIMIT {top_n}"
