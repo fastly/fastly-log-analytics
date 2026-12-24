@@ -1310,6 +1310,68 @@ def test_value_summary_single_alias_ready_cf_keys_and_fallbacks(
 
 
 @pytest.mark.parametrize(
+    ("sections", "expect_elapsed", "expect_p99"),
+    [
+        (["overview"], True, False),
+        (["overview", "performance"], True, True),
+        (["performance"], True, True),
+        (["network"], False, False),
+    ],
+)
+def test_value_summary_hoists_elapsed_us_without_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+    sections: list[str],
+    expect_elapsed: bool,
+    expect_p99: bool,
+) -> None:
+    from backend.repositories import value as value_repo
+
+    monkeypatch.setattr(value_repo, "fetch_fastly_reported", lambda *_a, **_kw: None)
+    calls: list[str] = []
+
+    class _RealClient:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return frozenset()
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            return []
+
+    req = ValueSummaryRequest(
+        filters={},
+        sections=sections,
+        chart_interval="1 hour",
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T18:00:00Z",
+    )
+    value_summary(
+        _empty_service(_RealClient(), service_id=f"svc-elapsed-hoist-{'-'.join(sections)}"),
+        req,
+        "2026-11-24T16:00:00Z",
+        "2026-11-24T18:00:00Z",
+        sections=set(sections),
+    )
+    sql = next(s for s in calls if "value:combined_buckets" in s)
+    assert "/ 1000.0 * 1000.0" not in sql
+    if expect_elapsed:
+        assert sql.count("toFloat64OrNull(custom_fields['elapsed'])") == 1
+        assert "toFloat64OrNull(custom_fields['elapsed']) AS _elapsed_us" in sql
+        assert "sum(_elapsed_us) AS _sum_elapsed" in sql
+        assert "count(_elapsed_us) AS _cnt_elapsed" in sql
+        assert "* 1000.0" not in sql
+    else:
+        assert "_elapsed_us" not in sql
+        assert "toFloat64OrNull(custom_fields['elapsed'])" not in sql
+    if expect_p99:
+        assert "quantileTDigestState(0.99)(_elapsed_us / 1000.0) AS _p99_state" in sql
+    else:
+        assert "_p99_state" not in sql
+
+
+@pytest.mark.parametrize(
     ("by_domain", "expect_in_prewhere"),
     [
         ({}, True),
