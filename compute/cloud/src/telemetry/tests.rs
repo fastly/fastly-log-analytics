@@ -1460,7 +1460,7 @@ fn read_live_cache_falls_back_on_stale_cursor_confirmation() {
     rt.cache_ops.set(0);
     let legacy = read_live(&rt, "global", LogKind::FosUsage, None, None, None).unwrap();
     assert!(legacy.truncated);
-    assert_eq!(legacy.truncation_reason, Some("cursor_unavailable"));
+    assert_eq!(legacy.truncation_reason, Some("cache_budget"));
     assert_eq!(legacy.rows[0]["event_id"], "recent-1");
 
     rt.cursor_error.set("admin_state_lookup_failed");
@@ -1480,6 +1480,94 @@ fn read_live_cache_falls_back_on_stale_cursor_confirmation() {
         read_live(&rt, "global", LogKind::FosUsage, None, None, None).unwrap_err(),
         "admin_state_lookup_failed".into()
     );
+}
+
+#[test]
+fn read_live_prefers_hard_limits_over_cursor_unavailable() {
+    let cursor = LiveCacheCursor {
+        sid: "svc1".into(),
+        kind: LogKind::FosUsage.as_str().into(),
+        since: None,
+        pending: Vec::new(),
+        overflow: true,
+        cursor_unavailable: true,
+    };
+    assert_eq!(cursor.truncation_reason(), Some("bucket_limit"));
+
+    struct StaleCursorLimitRt {
+        inner: Rt,
+        cache_ops: Cell<u32>,
+    }
+    impl SetupStores for StaleCursorLimitRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for StaleCursorLimitRt {
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.config(name)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.secret(name)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, live: bool) -> Result<Value, String> {
+            self.inner.checks(live)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn cache_ops(&self) -> u32 {
+            self.cache_ops.get()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key.starts_with("logs:cursor:") {
+                return Err("admin_state_confirmation_stale".into());
+            }
+            self.inner.admin_get(key)
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+    }
+
+    let budget_rt = StaleCursorLimitRt {
+        inner: Rt::on_shield(),
+        cache_ops: Cell::new(crate::shell::CACHE_OP_BUDGET),
+    };
+    let budget_page = read_live(&budget_rt, "svc1", LogKind::FosUsage, None, None, None).unwrap();
+    assert!(budget_page.truncated);
+    assert_eq!(budget_page.truncation_reason, Some("cache_budget"));
+
+    let bytes_rt = StaleCursorLimitRt {
+        inner: Rt::on_shield(),
+        cache_ops: Cell::new(0),
+    };
+    let pad = "x".repeat(LIVE_MAX_BYTES + 1);
+    let big_row = json!({"timestamp": NOW_S * 1000, "event_id": "big", "payload": pad});
+    bytes_rt
+        .inner
+        .put_bucket(LogKind::FosUsage, "svc1", NOW_MIN, 0, &[big_row]);
+    let bytes_page = read_live(&bytes_rt, "svc1", LogKind::FosUsage, None, None, None).unwrap();
+    assert!(bytes_page.truncated);
+    assert_eq!(bytes_page.truncation_reason, Some("bytes_limit"));
 }
 
 #[test]

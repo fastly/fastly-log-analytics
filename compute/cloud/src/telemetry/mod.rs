@@ -853,10 +853,10 @@ struct LiveCacheCursor {
 
 impl LiveCacheCursor {
     fn truncation_reason(&self) -> Option<&'static str> {
-        if self.cursor_unavailable {
-            Some("cursor_unavailable")
-        } else if self.overflow {
+        if self.overflow {
             Some("bucket_limit")
+        } else if self.cursor_unavailable {
+            Some("cursor_unavailable")
         } else {
             None
         }
@@ -1432,7 +1432,7 @@ pub fn read_live(
             for (minute, shard) in buckets.into_iter().rev() {
                 if crate::shell::cache_ops_remaining(runtime) <= LIVE_CACHE_RESERVE {
                     truncated = true;
-                    truncation_reason.get_or_insert("cache_budget");
+                    truncation_reason = Some("cache_budget");
                     break;
                 }
                 let key = bucket_key(kind, sid, minute, shard);
@@ -1443,7 +1443,7 @@ pub fn read_live(
                     push_lines(&mut rows, &String::from_utf8_lossy(&body), None);
                     if bytes_read > LIVE_MAX_BYTES {
                         truncated = true;
-                        truncation_reason.get_or_insert("bytes_limit");
+                        truncation_reason = Some("bytes_limit");
                         break;
                     }
                 }
