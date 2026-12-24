@@ -27,7 +27,7 @@ import {
   type WellKnownBot,
 } from "./bots/classify";
 import { summarizeBotEfficiencyRows, summarizeWellKnownBotRows } from "./bots/summarize";
-import { hasFilterValues, SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
+import { hasFilterValues, SECURITY_ROLLUP_SECTIONS, singleLowCardFilter } from "./rollup-sections";
 import { loadAsnNames } from "./asn-names";
 import {
   clearSecurityResidualCache,
@@ -82,6 +82,19 @@ const FIELDS = new Set([
   "ua",
   REF_STEM,
 ]);
+const STATUS_PIVOT_SECTIONS = new Set<SecuritySectionName>([
+  "fingerprint_coverage",
+  "proxy_dist",
+  "top_bots",
+  "ipv6_adoption",
+]);
+const SLICE_FIELDS = new Set([TLS, "p_type", "ua", "is_ipv6"]);
+const SLICE_FIELD_BY_SECTION: Partial<Record<SecuritySectionName, string>> = {
+  fingerprint_coverage: TLS,
+  proxy_dist: "p_type",
+  top_bots: "ua",
+  ipv6_adoption: "is_ipv6",
+};
 const SKETCH_FIELDS = new Set([
   ...GENERATED_CLOUD_IP_SKETCH_FIELDS,
   ...BREAKDOWN_SPECS.filter((spec) => spec.includeUniqIp).map((spec) => spec.field),
@@ -98,8 +111,10 @@ const IPV6_FALSE = new Set(["0", "false", "f", "no"]);
 const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals", "all_fields"];
 const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
 const ONLY: Record<string, readonly string[]> = {
-  count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua"],
-  requests: ["overview", "time_series", "bins", "bot_ua", "proxy"],
+  count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua", "pivot_totals", "slice_totals", "slice_fields"],
+  requests: ["overview", "time_series", "bins", "bot_ua", "proxy", "slice_overview", "slice_ts"],
+  pivot: ["pivot_totals", "slice_overview", "slice_ts", "slice_totals", "slice_fields"],
+  pivot_value: ["slice_overview", "slice_ts", "slice_totals", "slice_fields"],
   ip_sketch: ["all_fields_ip"],
   value_max: ["header_ip"],
   resp_bytes_sum: ["bot_ua"],
@@ -223,6 +238,34 @@ export function securitySummarySpec(sections: readonly string[] | null | undefin
   });
 }
 
+function statusPivotFilter(body: SecurityRollupBody): string | null {
+  const filter = singleLowCardFilter(body.filters, body.custom_filters);
+  if (filter?.field !== "status") return null;
+  return /^(?:0|[1-9]\d*)$/.test(filter.value) ? filter.value : null;
+}
+
+function statusSliceSummarySpec(sections: readonly string[] | null | undefined): SummarySpec {
+  const groups = new Set<string>(["pivot_totals", "slice_overview", "slice_totals", "slice_fields"]);
+  const columns = new Set<string>(["pivot", "pivot_value", "requests", "count"]);
+  const sliceFields = new Set<string>();
+  const expanded = expandSecuritySections(sections);
+  for (const section of expanded) {
+    const field = SLICE_FIELD_BY_SECTION[section];
+    if (field) sliceFields.add(field);
+  }
+  if (expanded.has("ipv6_adoption")) groups.add("slice_ts");
+  if (expanded.has("proxy_dist")) groups.add("field_totals");
+  return defineSummarySpec({
+    groups: [...groups],
+    columns: [...columns],
+    only: onlyFor(groups, columns),
+    ...(sliceFields.size > 0
+      ? { fields: { slice_totals: [...sliceFields], slice_fields: [...sliceFields] } }
+      : {}),
+    wholeBelowBytes: 512 * 1024,
+  });
+}
+
 /** The summary groups and columns a threat-intel read uses: `field_totals` names the WAF and bot columns it can't answer. */
 export const SECURITY_THREAT_INTEL_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "tls_fp", "dim_totals", "field_totals"],
@@ -233,6 +276,18 @@ export const SECURITY_THREAT_INTEL_SUMMARY_SPEC = defineSummarySpec({
   },
   wholeBelowBytes: 512 * 1024,
 });
+
+export type SecurityPivotSlice = {
+  requests: number;
+  minutes: number[];
+  fields: Map<string, Map<string, number>>;
+  totals: Map<string, { count: number; truncated: boolean }>;
+};
+
+export type SecurityPivotSlices = {
+  truncated: boolean;
+  values: Map<string, SecurityPivotSlice>;
+};
 
 /** The security rows of one v3 window summary or bundle. */
 export type SecuritySummary = {
@@ -245,6 +300,8 @@ export type SecuritySummary = {
   fields: Map<string, Map<string, number>>;
   /** `field_totals`: non-null rows per field (every field present, custom ones included). */
   totals: Map<string, { count: number; truncated: boolean }>;
+  /** `pivot_totals` / `slice_*`: per-pivot-value subsets for servable `PIVOT_FIELDS` sections. */
+  slices?: Map<string, SecurityPivotSlices>;
   /** Distinct-IP HLL sketches keyed by summary field name -> field value. */
   ipSketches: Map<string, Map<string, Hll>>;
   /** True when the summary carries `field_ip_totals` provenance rows. */
@@ -292,6 +349,7 @@ export async function decodeSecuritySummary(
     readSummaryColumns(parts, [
       "bundle", "bucket", "field", "value", "truncated", "count", "requests", "value_max", "resp_bytes_sum",
       "total_bandwidth_bytes", "ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop",
+      "pivot", "pivot_value",
     ].filter(reads)),
     reads("ip_sketch") ? readSummaryColumns(parts, ["ip_sketch"], false) : Promise.resolve(null),
   ]);
@@ -303,6 +361,26 @@ export async function decodeSecuritySummary(
     requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
     ipSketches: new Map(), hasFieldIpTotals: false, ipTotals: new Map(), ipCoverage: new Map(), groups: new Set(), groupsCut: new Set(),
     bandwidth: 0, headerIp: new Map(), botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
+  };
+  const ensurePivot = (pivotRaw: unknown): SecurityPivotSlices | null => {
+    if (typeof pivotRaw !== "string") return null;
+    const slices = (out.slices ??= new Map());
+    let entry = slices.get(pivotRaw);
+    if (!entry) {
+      entry = { truncated: false, values: new Map() };
+      slices.set(pivotRaw, entry);
+    }
+    return entry;
+  };
+  const ensureSlice = (pivotRaw: unknown, pivotValRaw: unknown): SecurityPivotSlice | null => {
+    const entry = ensurePivot(pivotRaw);
+    if (!entry || typeof pivotValRaw !== "string") return null;
+    let slice = entry.values.get(pivotValRaw);
+    if (!slice) {
+      slice = { requests: 0, minutes: [], fields: new Map(), totals: new Map() };
+      entry.values.set(pivotValRaw, slice);
+    }
+    return slice;
   };
   const opt = (column: ArrayLike<unknown>, i: number) => (column[i] == null ? null : column[i]);
   for (let i = 0; i < rows; i++) {
@@ -398,6 +476,46 @@ export async function decodeSecuritySummary(
         values.set(key, (values.get(key) ?? 0) + num(count[i]));
         break;
       }
+      case "pivot_totals": {
+        const entry = ensurePivot(col("pivot")[i]);
+        if (!entry) break;
+        if (truncated[i] === true) entry.truncated = true;
+        break;
+      }
+      case "slice_overview": {
+        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        if (!slice) break;
+        slice.requests += num(requests[i]);
+        break;
+      }
+      case "slice_ts": {
+        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        if (!slice) break;
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        if (num(requests[i]) > 0) slice.minutes.push(t);
+        break;
+      }
+      case "slice_totals": {
+        if (!SLICE_FIELDS.has(name)) break;
+        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        if (!slice) break;
+        const total = slice.totals.get(name) ?? { count: 0, truncated: false };
+        total.count += num(count[i]);
+        total.truncated ||= truncated[i] === true;
+        slice.totals.set(name, total);
+        break;
+      }
+      case "slice_fields": {
+        if (!SLICE_FIELDS.has(name)) break;
+        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        if (!slice) break;
+        const values = slice.fields.get(name) ?? new Map<string, number>();
+        slice.fields.set(name, values);
+        const key = String(value[i] ?? "");
+        values.set(key, (values.get(key) ?? 0) + num(count[i]));
+        break;
+      }
       case "all_fields_ip": {
         const blob = sketches[i];
         if (!SKETCH_FIELDS.has(name) || !(blob instanceof Uint8Array)) break;
@@ -473,7 +591,10 @@ function mergeSummarySpecs(specs: readonly (SummarySpec | null | undefined)[]): 
         names.forEach((name) => into.add(name));
         allFieldsMap.set(group, into);
       }
-    } else if (hasAllFields && (spec.groups.has("all_fields") || spec.groups.has("all_fields_ip"))) {
+    } else if (
+      hasAllFields &&
+      (spec.groups.has("all_fields") || spec.groups.has("all_fields_ip") || spec.groups.has("slice_fields") || spec.groups.has("slice_totals"))
+    ) {
       hasAllFields = false;
     }
   }
@@ -524,7 +645,7 @@ function specCovers(superset: SummarySpec | null, subset: SummarySpec | null): b
     }
   }
   if (superset.fields) {
-    for (const group of ["all_fields", "all_fields_ip"] as const) {
+    for (const group of ["all_fields", "all_fields_ip", "slice_fields", "slice_totals"] as const) {
       if (!subset.groups.has(group)) continue;
       const subFields = subset.fields?.get(group);
       if (!subFields) return false;
@@ -1130,6 +1251,28 @@ function proxySample(rollup: SecurityRollup) {
   return { rows: keys.slice(0, PROXY_ROW_LIMIT).map((key) => rows.get(key)!), exact };
 }
 
+function statusSliceRollup(rollup: SecurityRollup, statusValue: string): SecurityRollup | null {
+  const files: SecurityRollup["files"] = [];
+  for (const entry of rollup.files) {
+    const pivot = entry.summary.slices?.get("status");
+    // A truncated pivot cannot prove whether a slice value was dropped in any merged source.
+    if (!pivot || pivot.truncated) return null;
+    const slice = pivot.values.get(statusValue);
+    files.push({
+      key: entry.key,
+      covers: entry.covers,
+      summary: {
+        ...entry.summary,
+        requests: slice?.requests ?? 0,
+        minutes: slice?.minutes ?? [],
+        fields: slice?.fields ?? new Map(),
+        totals: slice?.totals ?? new Map(),
+      },
+    });
+  }
+  return { ...rollup, files };
+}
+
 /**
  * The requested /security sections from decoded summaries, shaped like
  * `executeSecurityAggregates`, or null when one can't be answered exactly
@@ -1143,22 +1286,30 @@ export async function securityAggregatesFromRollup(
   rawTlsFallback?: (truncated: SecurityRollup["files"]) => Promise<number | null>,
 ): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta }) | null> {
   const sections = expandSecuritySections(body.sections);
+  const statusFilter = statusPivotFilter(body);
+  if (hasFilterValues(body.filters, body.custom_filters)) {
+    if (statusFilter === null) return null;
+    if ([...sections].some((section) => !STATUS_PIVOT_SECTIONS.has(section))) return null;
+  }
+  // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
+  const hasCustomField = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
+  const dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter);
+  if (!dataRollup) return null;
+  const effectiveTlsFallback = statusFilter === null ? rawTlsFallback : undefined;
   const out: SecurityAggregatesResponse = {
     rdns_verification_available: false,
   };
   const approximate: string[] = [];
   const lowerBound: string[] = [];
-  // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
-  const present = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
-  const requests = rollup.files.reduce((n, { summary }) => n + summary.requests, 0);
+  const requests = dataRollup.files.reduce((n, { summary }) => n + summary.requests, 0);
   const maskIps = Boolean(body.mask_ips);
   const rowSections = ["top_ips_header", "wellknown_bots", "bot_efficiency", "proxies"] as const;
-  if (rowSections.some((section) => sections.has(section)) && present("client_ip")) return null;
+  if (rowSections.some((section) => sections.has(section)) && hasCustomField("client_ip")) return null;
 
   const breakdownHelpers = {
-    hasCustomField: present,
-    sumField: (field: string) => sumFields(rollup, field),
-    fieldCut: (field: string) => fieldCut(rollup, field),
+    hasCustomField,
+    sumField: (field: string) => sumFields(dataRollup, field),
+    fieldCut: (field: string) => fieldCut(dataRollup, field),
     approximate,
     lowerBound,
   };
@@ -1168,7 +1319,7 @@ export async function securityAggregatesFromRollup(
     if (!sections.has(spec.section)) continue;
     const rows = dimensionBreakdownFromRollup(
       spec as CloudDimensionBreakdownSpec<SecuritySectionName, unknown>,
-      rollup.files,
+      dataRollup.files,
       breakdownHelpers,
     );
     if (rows === null) return null;
@@ -1178,7 +1329,7 @@ export async function securityAggregatesFromRollup(
   if (sections.has("fingerprint_coverage")) {
     let populated = 0;
     const truncatedEntries: SecurityRollup["files"] = [];
-    for (const entry of rollup.files) {
+    for (const entry of dataRollup.files) {
       const total = entry.summary.totals.get(TLS);
       if (!total) continue;
       const empty = entry.summary.fields.get(TLS)?.get("");
@@ -1190,7 +1341,7 @@ export async function securityAggregatesFromRollup(
       populated += total.count - (empty ?? 0);
     }
     if (truncatedEntries.length > 0) {
-      const recovered = await rawTlsFallback?.(truncatedEntries);
+      const recovered = await effectiveTlsFallback?.(truncatedEntries);
       if (recovered === null || recovered === undefined) return null;
       populated += recovered;
     }
@@ -1198,27 +1349,27 @@ export async function securityAggregatesFromRollup(
   }
 
   if (sections.has("req_size_dist")) {
-    out.req_size_dist = orderedBuckets(binTotals(rollup, "req_header_size"), SECURITY_REQ_HEADER_BUCKETS, SECURITY_REQ_HEADER_LAST);
-    if (rollup.files.some(({ summary }) => summary.binsCut.has("req_header_size"))) lowerBound.push("req_size_dist");
+    out.req_size_dist = orderedBuckets(binTotals(dataRollup, "req_header_size"), SECURITY_REQ_HEADER_BUCKETS, SECURITY_REQ_HEADER_LAST);
+    if (dataRollup.files.some(({ summary }) => summary.binsCut.has("req_header_size"))) lowerBound.push("req_size_dist");
   }
 
   if (sections.has("conn_reuse_dist")) {
-    const dist = connReuseDist(rollup);
+    const dist = connReuseDist(dataRollup);
     if (!dist) return null;
     out.conn_reuse_dist = dist.items;
     if (dist.lowerBound) lowerBound.push("conn_reuse_dist");
   }
 
   if (sections.has("ipv6_adoption")) {
-    const points = ipv6Adoption(rollup);
+    const points = ipv6Adoption(dataRollup);
     if (!points) return null;
     out.ipv6_adoption = points;
   }
 
   if (sections.has("proxy_dist")) {
-    if (present("proxy_type")) return null;
+    if (hasCustomField("proxy_type")) return null;
     const merged = new Map<string, number>();
-    for (const [rawType, count] of sumFields(rollup, "p_type")) {
+    for (const [rawType, count] of sumFields(dataRollup, "p_type")) {
       if (rawType === "") continue;
       const decoded = decodeProxyType(rawType);
       merged.set(decoded, (merged.get(decoded) ?? 0) + count);
@@ -1226,27 +1377,27 @@ export async function securityAggregatesFromRollup(
     out.proxy_dist = [...merged.entries()]
       .sort(byCountThenValue)
       .map(([type, count]) => ({ type, count }));
-    if (fieldCut(rollup, "p_type")) lowerBound.push("proxy_dist");
+    if (fieldCut(dataRollup, "p_type")) lowerBound.push("proxy_dist");
   }
 
   if (sections.has("verified_bots_ts")) {
-    const points = verifiedBotsTs(rollup, body.bucket_seconds);
+    const points = verifiedBotsTs(dataRollup, body.bucket_seconds);
     if (!points) return null;
     out.verified_bots_ts = points;
-    if (rollup.files.some(({ summary }) => summary.binsCut.has("verified_bot"))) lowerBound.push("verified_bots_ts");
+    if (dataRollup.files.some(({ summary }) => summary.binsCut.has("verified_bot"))) lowerBound.push("verified_bots_ts");
   }
 
   // The top 10 are exact even when a file kept only its top IPs: an IP in the
   // overall top 10 is in the top of the file holding its largest header.
   if (sections.has("top_ips_header")) {
-    if (!everyGroup(rollup, "header_ip/ip")) return null;
-    out.top_ips_header = topIpsHeader(rollup, maskIps);
+    if (!everyGroup(dataRollup, "header_ip/ip")) return null;
+    out.top_ips_header = topIpsHeader(dataRollup, maskIps);
   }
 
   const needsUa = sections.has("wellknown_bots") || sections.has("bot_efficiency");
-  if (needsUa && !everyGroup(rollup, "bot_ua/ua")) return null;
-  const botUa = needsUa ? mergedBotUa(rollup) : new Map();
-  const uaCut = groupCut(rollup, "bot_ua/ua");
+  if (needsUa && !everyGroup(dataRollup, "bot_ua/ua")) return null;
+  const botUa = needsUa ? mergedBotUa(dataRollup) : new Map();
+  const uaCut = groupCut(dataRollup, "bot_ua/ua");
   let botsPromise: Promise<WellKnownBot[]> | undefined;
   const getBots = () => (botsPromise ??= loadWellKnownBots());
 
@@ -1256,23 +1407,23 @@ export async function securityAggregatesFromRollup(
   }
 
   if (sections.has("bot_efficiency")) {
-    if (!rollup.files.every(({ summary }) => summary.totals.has(REF_STEM))) return null;
-    out.bot_efficiency = await botEfficiency(rollup, botUa, await getBots());
+    if (!dataRollup.files.every(({ summary }) => summary.totals.has(REF_STEM))) return null;
+    out.bot_efficiency = await botEfficiency(dataRollup, botUa, await getBots());
     approximate.push("bot_efficiency.referrals");
     if (uaCut) lowerBound.push("bot_efficiency");
   }
 
   if (sections.has("top_bots")) {
-    const top = [...sumFields(rollup, "ua")].filter(([ua]) => ua !== "").sort(byCountThenValue)
+    const top = [...sumFields(dataRollup, "ua")].filter(([ua]) => ua !== "").sort(byCountThenValue)
       .slice(0, BOT_UA_CLASSIFY_LIMIT);
     out.bots = classifyUserAgentCountsSync(top, 10, await getBots()).top;
     out.ngwaf_bots = [];
-    if (fieldCut(rollup, "ua")) lowerBound.push("top_bots");
+    if (fieldCut(dataRollup, "ua")) lowerBound.push("top_bots");
   }
 
   if (sections.has("proxies")) {
-    if (!everyGroup(rollup, "proxy/sample")) return null;
-    const { rows, exact } = proxySample(rollup);
+    if (!everyGroup(dataRollup, "proxy/sample")) return null;
+    const { rows, exact } = proxySample(dataRollup);
     if (!exact) return null;
     Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
   }
@@ -1280,8 +1431,8 @@ export async function securityAggregatesFromRollup(
   return {
     ...out,
     rollup: {
-      data_from: new Date(parseEpochMs(body.start_time ?? undefined) ?? rollup.dataFromMs).toISOString(),
-      data_through: new Date(parseEpochMs(body.end_time ?? undefined) ?? rollup.dataThroughMs).toISOString(),
+      data_from: new Date(parseEpochMs(body.start_time ?? undefined) ?? dataRollup.dataFromMs).toISOString(),
+      data_through: new Date(parseEpochMs(body.end_time ?? undefined) ?? dataRollup.dataThroughMs).toISOString(),
       approximate,
       lower_bound: lowerBound,
     },
@@ -1349,7 +1500,15 @@ const THREAT_INTEL_PATH = /^\/api\/security\/threat-intel\/*$/;
 
 /** Whether summaries may answer this /security read at all, before any range or listing is resolved. */
 export function securityRollupEligible(path: string, body: SecurityRollupBody): boolean {
-  if (hasFilterValues(body.filters, body.custom_filters)) return false;
+  if (hasFilterValues(body.filters, body.custom_filters)) {
+    if (!/^\/api\/security\/(?:aggregates|bundle)\/*$/.test(path)) return false;
+    if (statusPivotFilter(body) === null) return false;
+    return (
+      Array.isArray(body.sections) &&
+      body.sections.length > 0 &&
+      body.sections.every((section) => STATUS_PIVOT_SECTIONS.has(section as SecuritySectionName))
+    );
+  }
   if (THREAT_INTEL_PATH.test(path)) return true;
   if (!/^\/api\/security\/(?:aggregates|bundle)\/*$/.test(path)) return false;
   const servable = new Set<string>(SECURITY_ROLLUP_SECTIONS);
@@ -1358,11 +1517,10 @@ export function securityRollupEligible(path: string, body: SecurityRollupBody): 
 }
 
 /**
- * Answers an unfiltered Cloud /security aggregates or threat-intel read from
- * summaries, or returns null when the raw scan must: a filter, an unknown
- * section, a range the summaries don't cover, summaries without a section's
- * rows, or a section they can't answer (see each section). Reads only the
- * summary columns and groups the read uses (`spec`; null reads whole files).
+ * Answers an unfiltered Cloud /security aggregates or threat-intel read (or a
+ * single exact `+status:<val>` read for the slice-servable sections) from
+ * summaries, or returns null when the raw scan must. Reads only the summary
+ * columns and groups the read uses (`spec`; null reads whole files).
  */
 export async function securityFromRollup(
   path: string,
@@ -1370,7 +1528,10 @@ export async function securityFromRollup(
   source: Source,
   signal?: AbortSignal,
   spec: SummarySpec | null = THREAT_INTEL_PATH.test(path)
-    ? SECURITY_THREAT_INTEL_SUMMARY_SPEC : securitySummarySpec(body.sections),
+    ? SECURITY_THREAT_INTEL_SUMMARY_SPEC
+    : statusPivotFilter(body) !== null
+      ? statusSliceSummarySpec(body.sections)
+      : securitySummarySpec(body.sections),
   options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!securityRollupEligible(path, body)) return null;

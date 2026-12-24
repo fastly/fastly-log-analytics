@@ -1588,3 +1588,313 @@ describe("security rollup 24h day_compact residual & manifest dedup", () => {
     expect(out?.rollup.lower_bound).toEqual([]);
   });
 });
+
+describe("security +status:<val> PIVOT_FIELDS slices", () => {
+  type PivotRow = {
+    ts: number;
+    status: number | null;
+    tls: string | null;
+    ptype: string | null;
+    ua: string | null;
+    v6: boolean | null;
+    ip: string;
+  };
+
+  const SLICE_SECTIONS: SecuritySectionName[] = [
+    "fingerprint_coverage",
+    "proxy_dist",
+    "top_bots",
+    "ipv6_adoption",
+  ];
+  const STATUS_200_FILTER = { status: { mode: "include" as const, values: ["200"] } };
+  const RAW_ONLY_SECTIONS: SecuritySectionName[] = [
+    "tls_fingerprints",
+    "tls_ciphers",
+    "req_size_dist",
+    "conn_reuse_dist",
+    "verified_bots_ts",
+    "top_ips_header",
+    "wellknown_bots",
+    "bot_efficiency",
+    "proxies",
+    "ngwaf_verified_bots",
+    "ngwaf_verified_bots_ts",
+  ];
+
+  const writePivotRaw = (rows: PivotRow[]): ArrayBuffer =>
+    parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ts_ms", type: "INT64", data: rows.map((r) => BigInt(r.ts)) },
+        { name: "status", type: "INT64", data: rows.map((r) => (r.status === null ? null : BigInt(r.status))) },
+        { name: "tls_ciphers_sha", type: "STRING", data: rows.map((r) => r.tls) },
+        { name: "p_type", type: "STRING", data: rows.map((r) => r.ptype) },
+        { name: "ua", type: "STRING", data: rows.map((r) => r.ua) },
+        { name: "is_ipv6", type: "BOOLEAN", data: rows.map((r) => r.v6) },
+        { name: "ip", type: "STRING", data: rows.map((r) => r.ip) },
+      ],
+    });
+
+  const writePivotSummary = (
+    rows: PivotRow[],
+    bucketMsVal: number,
+    opts: {
+      includeSlices?: boolean;
+      pivotTruncated?: boolean;
+      fieldTruncated?: Partial<Record<string, boolean>>;
+      dropEmptyTls?: boolean;
+      customProxyType?: boolean;
+      skipSliceTs?: boolean;
+      extraMinuteMs?: number;
+    } = {},
+  ): ArrayBuffer => {
+    const {
+      includeSlices = true,
+      pivotTruncated = false,
+      fieldTruncated = {},
+      dropEmptyTls = false,
+      customProxyType = false,
+      skipSliceTs = false,
+      extraMinuteMs,
+    } = opts;
+    type OutRow = {
+      bundle: string;
+      bucket: number;
+      pivot: string | null;
+      pivot_value: string | null;
+      field: string | null;
+      value: string | null;
+      truncated: boolean | null;
+      count: number | null;
+      requests: number | null;
+    };
+    const out: OutRow[] = [
+      { bundle: "overview", bucket: bucketMsVal, pivot: null, pivot_value: null, field: null, value: null, truncated: null, count: null, requests: rows.length },
+    ];
+    if (customProxyType) {
+      out.push({ bundle: "field_totals", bucket: bucketMsVal, pivot: null, pivot_value: null, field: "proxy_type", value: null, truncated: false, count: rows.length, requests: null });
+    }
+    if (includeSlices) {
+      const byStatus = new Map<string, PivotRow[]>();
+      for (const r of rows) {
+        if (r.status === null) continue;
+        const key = String(r.status);
+        const list = byStatus.get(key) ?? [];
+        list.push(r);
+        byStatus.set(key, list);
+      }
+      const totalNonNull = [...byStatus.values()].reduce((s, list) => s + list.length, 0);
+      out.push({ bundle: "pivot_totals", bucket: bucketMsVal, pivot: "status", pivot_value: null, field: null, value: null, truncated: pivotTruncated, count: totalNonNull, requests: null });
+      const extractors: [string, (r: PivotRow) => string | null][] = [
+        ["tls_ciphers_sha", (r) => r.tls],
+        ["p_type", (r) => r.ptype],
+        ["ua", (r) => r.ua],
+        ["is_ipv6", (r) => (r.v6 === null ? null : String(r.v6))],
+      ];
+      for (const [statusVal, list] of byStatus) {
+        out.push({ bundle: "slice_overview", bucket: bucketMsVal, pivot: "status", pivot_value: statusVal, field: null, value: null, truncated: null, count: null, requests: list.length });
+        if (!skipSliceTs) {
+          const mins = new Map<number, number>();
+          for (const r of list) {
+            const m = Math.floor(r.ts / 60_000) * 60_000;
+            mins.set(m, (mins.get(m) ?? 0) + 1);
+          }
+          if (extraMinuteMs !== undefined) mins.set(extraMinuteMs, 1);
+          for (const [m, reqs] of mins) {
+            out.push({ bundle: "slice_ts", bucket: m, pivot: "status", pivot_value: statusVal, field: null, value: null, truncated: null, count: null, requests: reqs });
+          }
+        }
+        for (const [field, get] of extractors) {
+          const counts = new Map<string, number>();
+          for (const r of list) {
+            const v = get(r);
+            if (v === null) continue;
+            counts.set(v, (counts.get(v) ?? 0) + 1);
+          }
+          const total = [...counts.values()].reduce((s, n) => s + n, 0);
+          if (total === 0) continue;
+          const trunc = fieldTruncated[field] === true;
+          out.push({ bundle: "slice_totals", bucket: bucketMsVal, pivot: "status", pivot_value: statusVal, field, value: null, truncated: trunc, count: total, requests: null });
+          for (const [val, cnt] of counts) {
+            if (dropEmptyTls && field === "tls_ciphers_sha" && val === "") continue;
+            out.push({ bundle: "slice_fields", bucket: bucketMsVal, pivot: "status", pivot_value: statusVal, field, value: val, truncated: null, count: cnt, requests: null });
+          }
+        }
+      }
+    }
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: out.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: out.map((r) => new Date(r.bucket)) },
+        { name: "pivot", type: "STRING", data: out.map((r) => r.pivot) },
+        { name: "pivot_value", type: "STRING", data: out.map((r) => r.pivot_value) },
+        { name: "field", type: "STRING", data: out.map((r) => r.field) },
+        { name: "value", type: "STRING", data: out.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: out.map((r) => r.truncated) },
+        { name: "count", type: "INT64", data: out.map((r) => (r.count === null ? null : BigInt(r.count))) },
+        { name: "requests", type: "INT64", data: out.map((r) => (r.requests === null ? null : BigInt(r.requests))) },
+      ],
+    });
+  };
+
+  it("checks securityRollupEligible strictly for +status:<val> slice sections", () => {
+    for (const path of ["/api/security/aggregates", "/api/security/bundle"]) {
+      expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: SLICE_SECTIONS }))).toBe(true);
+      expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: ["proxy_dist"] }))).toBe(true);
+      for (const rawSection of RAW_ONLY_SECTIONS) {
+        expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: [rawSection] })), rawSection).toBe(false);
+        expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: ["proxy_dist", rawSection] })), rawSection).toBe(false);
+      }
+      expect(securityRollupEligible(path, body({ filters: { status: { mode: "exclude", values: ["200"] } }, sections: SLICE_SECTIONS }))).toBe(false);
+      expect(securityRollupEligible(path, body({ filters: { status: { mode: "include", values: ["200", "201"] } }, sections: SLICE_SECTIONS }))).toBe(false);
+      expect(securityRollupEligible(path, body({ filters: { status: { mode: "include", values: ["2*"] } }, sections: SLICE_SECTIONS }))).toBe(false);
+      expect(securityRollupEligible(path, body({ filters: { status: { mode: "include", values: ["0200"] } }, sections: SLICE_SECTIONS }))).toBe(false);
+      expect(securityRollupEligible(path, body({ filters: { ...STATUS_200_FILTER, pop: { mode: "include", values: ["IAD"] } }, sections: SLICE_SECTIONS }))).toBe(false);
+      expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, custom_filters: { response_1: { mode: "include", values: ["vip"] } }, sections: SLICE_SECTIONS }))).toBe(false);
+    }
+    expect(securityRollupEligible("/api/security/threat-intel", { start_time: START, end_time: END, filters: STATUS_200_FILTER })).toBe(false);
+  });
+
+  it("matches raw DuckDB for +status:200 across all 4 slice sections including a window with zero 200 rows", async () => {
+    const h0 = Date.UTC(2027, 0, 17, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const h2 = h0 + 2 * HOUR;
+    const start = new Date(h0).toISOString();
+    const end = new Date(h2).toISOString();
+
+    const h0Rows: PivotRow[] = [
+      { ts: h0 + 60_000, status: 200, tls: "fp-1", ptype: "vpn", ua: "Googlebot/2.1", v6: true, ip: "10.0.0.1" },
+      { ts: h0 + 120_000, status: 200, tls: "", ptype: "tor", ua: "Googlebot/2.1", v6: false, ip: "10.0.0.2" },
+      { ts: h0 + 180_000, status: 200, tls: null, ptype: "", ua: "Mozilla/5.0", v6: null, ip: "10.0.0.3" },
+      { ts: h0 + 240_000, status: 200, tls: "fp-2", ptype: null, ua: "bingbot/2.0", v6: true, ip: "10.0.0.4" },
+      { ts: h0 + 300_000, status: 404, tls: "fp-404", ptype: "hosting", ua: "BadBot/1.0", v6: false, ip: "10.0.0.5" },
+      { ts: h0 + 360_000, status: null, tls: "fp-null", ptype: "public", ua: "NullBot/1.0", v6: false, ip: "10.0.0.6" },
+    ];
+    const h1Rows: PivotRow[] = [
+      { ts: h1 + 60_000, status: 200, tls: "fp-3", ptype: "vpn", ua: "bingbot/2.0", v6: false, ip: "10.0.0.7" },
+      { ts: h1 + 120_000, status: 200, tls: "fp-4", ptype: "hosting", ua: "", v6: false, ip: "10.0.0.8" },
+      { ts: h1 + 180_000, status: 500, tls: "fp-500", ptype: "tor", ua: "ErrBot/1.0", v6: true, ip: "10.0.0.9" },
+    ];
+    const h2OnlyOtherStatus: PivotRow[] = [
+      { ts: h1 + 600_000, status: 404, tls: "fp-other", ptype: "public", ua: "OtherBot/1.0", v6: true, ip: "10.0.0.10" },
+    ];
+
+    const raw0Key = "raw/year=2027/month=01/day=17/hour=00/r0.parquet";
+    const raw1Key = "raw/year=2027/month=01/day=17/hour=01/r1.parquet";
+    const raw2Key = "raw/year=2027/month=01/day=17/hour=01/r2.parquet";
+    const sum0Key = "processed/summary_bundle/request/year=2027/month=01/day=17/hour_bundle=00-c1-n6-h1.parquet";
+    const sum1Key = "processed/summary_bundle/request/year=2027/month=01/day=17/hour_bundle=01-c2-n4-h2.parquet";
+
+    const buffers: Record<string, ArrayBuffer> = {
+      [raw0Key]: writePivotRaw(h0Rows),
+      [raw1Key]: writePivotRaw(h1Rows),
+      [raw2Key]: writePivotRaw(h2OnlyOtherStatus),
+      [sum0Key]: writePivotSummary(h0Rows, h0),
+      [sum1Key]: writePivotSummary([...h1Rows, ...h2OnlyOtherStatus], h1),
+    };
+    const rawFiles: ManifestFile[] = [
+      { key: raw0Key, start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: buffers[raw0Key].byteLength, rows: h0Rows.length },
+      { key: raw1Key, start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: buffers[raw1Key].byteLength, rows: h1Rows.length },
+      { key: raw2Key, start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: buffers[raw2Key].byteLength, rows: h2OnlyOtherStatus.length },
+    ];
+    const sumFiles: ManifestFile[] = [
+      { key: sum0Key, start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: buffers[sum0Key].byteLength, rows: h0Rows.length, kind: "hour", sources: 1 },
+      { key: sum1Key, start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: buffers[sum1Key].byteLength, rows: h1Rows.length + h2OnlyOtherStatus.length, kind: "hour", sources: 2 },
+    ];
+
+    const want = await withRaw(buffers, rawFiles, (read) =>
+      executeSecurityAggregates({ start_time: start, end_time: end, filters: STATUS_200_FILTER, sections: SLICE_SECTIONS }, read),
+    );
+    const src = fixtureSource([fixturePage(rawFiles)], buffers, { json: [], files: [] }, [fixturePage(sumFiles)]);
+    const got = (await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: end, filters: STATUS_200_FILTER, sections: SLICE_SECTIONS },
+      src,
+    )) as (SecurityAggregatesResponse & { rollup: { lower_bound: string[] } }) | null;
+    expect(got).not.toBeNull();
+    expect(got!.fingerprint_coverage).toEqual(want.fingerprint_coverage);
+    expect(got!.proxy_dist).toEqual(want.proxy_dist);
+    expect(got!.bots).toEqual(want.bots);
+    expect(got!.ngwaf_bots).toEqual(want.ngwaf_bots);
+    expect(got!.ipv6_adoption).toEqual(want.ipv6_adoption);
+    expect(got!.rollup.lower_bound).toEqual([]);
+    expect(src.log.files).toEqual([sum0Key, sum1Key]);
+
+    const zero200Summary = await decodeSecuritySummary(writePivotSummary(h2OnlyOtherStatus, h1));
+    const zero200Out = await securityAggregatesFromRollup(
+      { files: [{ key: sum1Key, summary: zero200Summary! }], dataFromMs: h1, dataThroughMs: h2 },
+      { start_time: new Date(h1).toISOString(), end_time: end, filters: STATUS_200_FILTER, sections: SLICE_SECTIONS },
+    );
+    expect(zero200Out).not.toBeNull();
+    expect(zero200Out!.fingerprint_coverage).toEqual({ tls_ciphers_sha: 0 });
+    expect(zero200Out!.proxy_dist).toEqual([]);
+    expect(zero200Out!.bots).toEqual([]);
+    expect(zero200Out!.ngwaf_bots).toEqual([]);
+    expect(zero200Out!.ipv6_adoption).toEqual([]);
+  }, 60_000);
+
+  it("falls back to null for raw-only sections, missing/truncated slices, custom fields, and bad ipv6 steps", async () => {
+    const h0 = Date.UTC(2027, 0, 18, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const rows: PivotRow[] = [
+      { ts: h0 + 60_000, status: 200, tls: "fp-1", ptype: "vpn", ua: "Googlebot/2.1", v6: true, ip: "10.0.0.1" },
+      { ts: h0 + 120_000, status: 200, tls: "", ptype: "tor", ua: "Mozilla/5.0", v6: false, ip: "10.0.0.2" },
+    ];
+    const mk = async (opts: Parameters<typeof writePivotSummary>[2]): Promise<SecurityRollup> => ({
+      files: [{ key: "processed/summary_bundle/request/hour_bundle=00.parquet", summary: (await decodeSecuritySummary(writePivotSummary(rows, h0, opts)))! }],
+      dataFromMs: h0,
+      dataThroughMs: h1,
+    });
+    const baseReq = { start_time: new Date(h0).toISOString(), end_time: new Date(h1).toISOString(), filters: STATUS_200_FILTER };
+
+    const full = await mk({});
+    for (const rawSection of RAW_ONLY_SECTIONS) {
+      expect(await securityAggregatesFromRollup(full, { ...baseReq, sections: [rawSection] }), rawSection).toBeNull();
+    }
+    expect(await securityAggregatesFromRollup(await mk({ includeSlices: false }), { ...baseReq, sections: SLICE_SECTIONS })).toBeNull();
+    expect(await securityAggregatesFromRollup(await mk({ pivotTruncated: true }), { ...baseReq, sections: SLICE_SECTIONS })).toBeNull();
+    expect(await securityAggregatesFromRollup(await mk({ customProxyType: true }), { ...baseReq, sections: ["proxy_dist"] })).toBeNull();
+    expect(await securityAggregatesFromRollup(await mk({ fieldTruncated: { is_ipv6: true } }), { ...baseReq, sections: ["ipv6_adoption"] })).toBeNull();
+    expect(await securityAggregatesFromRollup(await mk({ skipSliceTs: true }), { ...baseReq, sections: ["ipv6_adoption"] })).toBeNull();
+    expect(await securityAggregatesFromRollup(await mk({ extraMinuteMs: h1 + 60_000 }), { ...baseReq, sections: ["ipv6_adoption"] })).toBeNull();
+
+    const rawTlsFallback = vi.fn(async () => 1);
+    expect(
+      await securityAggregatesFromRollup(
+        await mk({ fieldTruncated: { tls_ciphers_sha: true }, dropEmptyTls: true }),
+        { ...baseReq, sections: ["fingerprint_coverage"] },
+        rawTlsFallback,
+      ),
+    ).toBeNull();
+    expect(rawTlsFallback).not.toHaveBeenCalled();
+
+    const tlsWithEmpty = await securityAggregatesFromRollup(
+      await mk({ fieldTruncated: { tls_ciphers_sha: true }, dropEmptyTls: false }),
+      { ...baseReq, sections: ["fingerprint_coverage"] },
+    );
+    expect(tlsWithEmpty?.fingerprint_coverage).toEqual({ tls_ciphers_sha: 0.5 });
+
+    const cutDist = await securityAggregatesFromRollup(
+      await mk({ fieldTruncated: { p_type: true, ua: true } }),
+      { ...baseReq, sections: ["proxy_dist", "top_bots"] },
+    );
+    expect(cutDist?.rollup.lower_bound).toEqual(["proxy_dist", "top_bots"]);
+  });
+
+  it("uses daily steps for ipv6_adoption when a day bundle answers +status:200", async () => {
+    const d0 = Date.UTC(2027, 0, 19, 0, 0, 0);
+    const d1 = d0 + 24 * HOUR;
+    const rows: PivotRow[] = [
+      { ts: d0 + 60_000, status: 200, tls: "fp-1", ptype: "vpn", ua: "Googlebot/2.1", v6: true, ip: "10.0.0.1" },
+      { ts: d0 + 2 * HOUR + 60_000, status: 200, tls: "fp-2", ptype: "vpn", ua: "Googlebot/2.1", v6: false, ip: "10.0.0.2" },
+    ];
+    const dayKey = "processed/summary_bundle/request/year=2027/month=01/day=19/day_bundle=19-c24-n2-h1.parquet";
+    const summary = (await decodeSecuritySummary(writePivotSummary(rows, d0)))!;
+    const out = await securityAggregatesFromRollup(
+      { files: [{ key: dayKey, summary }], dataFromMs: d0, dataThroughMs: d1 },
+      { start_time: new Date(d0).toISOString(), end_time: new Date(d1).toISOString(), filters: STATUS_200_FILTER, sections: ["ipv6_adoption"] },
+    );
+    expect(out?.ipv6_adoption).toEqual([{ time: new Date(d0).toISOString(), pct: 50 }]);
+  });
+});

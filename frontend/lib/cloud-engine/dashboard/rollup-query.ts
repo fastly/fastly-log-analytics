@@ -1274,7 +1274,86 @@ export function mergeRollups(rollups: readonly Rollup[], keys?: ReadonlySet<stri
     }
     mergeKept(out, rollup, keep, has);
   }
+  if (keep("pivot_totals")) mergeSlicesInto(out, rollups);
   return guard(out, loaded);
+}
+
+function mergeMinuteBuckets(
+  existing: readonly MinuteBucket[] | undefined,
+  incoming: readonly MinuteBucket[],
+): MinuteBucket[] {
+  const byT = new Map<number, MinuteBucket>();
+  for (const b of existing ?? []) byT.set(b.t, { ...b });
+  for (const b of incoming) {
+    const cur = byT.get(b.t);
+    if (cur) {
+      cur.requests += b.requests;
+      cur.bytes += b.bytes;
+      cur.s4xx += b.s4xx;
+      cur.s5xx += b.s5xx;
+      cur.hits += b.hits;
+      cur.misses += b.misses;
+      cur.cacheRows += b.cacheRows;
+      if (b.cacheUnknown) cur.cacheUnknown = (cur.cacheUnknown ?? 0) + b.cacheUnknown;
+    } else {
+      byT.set(b.t, { ...b });
+    }
+  }
+  return [...byT.values()].sort((a, b) => a.t - b.t);
+}
+
+function mergeSlicesInto(
+  out: Rollup,
+  rollups: readonly Rollup[],
+): void {
+  if (rollups.length === 0) return;
+  const allSlices = rollups.map((rollup) => own(rollup, "slices"));
+  // A rollup missing pivot_totals leaves that slice unknown rather than zero.
+  if (!allSlices.every((slices): slices is Map<string, RollupPivotSlices> => slices !== undefined && slices.size > 0)) {
+    return;
+  }
+  const commonPivots = [...allSlices[0].keys()].filter((pName) =>
+    allSlices.every((slices) => slices.has(pName)),
+  );
+  if (commonPivots.length === 0) return;
+  const mergedSlices = new Map<string, RollupPivotSlices>();
+  for (const pName of commonPivots) {
+    const mergedValues = new Map<string, RollupPivotSlice>();
+    let total = 0;
+    let truncated = false;
+    for (const slices of allSlices) {
+      const entry = slices.get(pName)!;
+      total += entry.total;
+      truncated ||= entry.truncated;
+      for (const [pVal, slice] of entry.values) {
+        const cur = mergedValues.get(pVal);
+        if (!cur) {
+          mergedValues.set(pVal, {
+            buckets: slice.buckets.map((b) => ({ ...b })),
+            fields: new Map([...slice.fields].map(([f, m]) => [f, new Map(m)])),
+            fieldTotals: new Map(slice.fieldTotals),
+            truncated: new Set(slice.truncated),
+            ipSketch: slice.ipSketch ? slice.ipSketch.clone() : null,
+            total: slice.total,
+          });
+          continue;
+        }
+        cur.buckets = mergeMinuteBuckets(cur.buckets, slice.buckets);
+        addFieldCounts(cur.fields, slice.fields);
+        for (const [f, n] of slice.fieldTotals) {
+          cur.fieldTotals.set(f, (cur.fieldTotals.get(f) ?? 0) + n);
+        }
+        for (const f of slice.truncated) cur.truncated.add(f);
+        if (slice.ipSketch) {
+          if (cur.ipSketch) cur.ipSketch.merge(slice.ipSketch);
+          else cur.ipSketch = slice.ipSketch.clone();
+        }
+        cur.total += slice.total;
+      }
+    }
+    mergedSlices.set(pName, { total, truncated, values: mergedValues });
+  }
+  out.slices = mergedSlices;
 }
 
 function mergeKept(
@@ -1376,24 +1455,7 @@ function mergeKept(
   if (keep("time_series")) {
     const timeSeries = own(rollup, "timeSeries");
     if (timeSeries && timeSeries.length > 0) {
-      const byT = new Map<number, MinuteBucket>();
-      for (const b of out.timeSeries ?? []) byT.set(b.t, { ...b });
-      for (const b of timeSeries) {
-        const cur = byT.get(b.t);
-        if (cur) {
-          cur.requests += b.requests;
-          cur.bytes += b.bytes;
-          cur.s4xx += b.s4xx;
-          cur.s5xx += b.s5xx;
-          cur.hits += b.hits;
-          cur.misses += b.misses;
-          cur.cacheRows += b.cacheRows;
-          if (b.cacheUnknown) cur.cacheUnknown = (cur.cacheUnknown ?? 0) + b.cacheUnknown;
-        } else {
-          byT.set(b.t, { ...b });
-        }
-      }
-      out.timeSeries = [...byT.values()].sort((a, b) => a.t - b.t);
+      out.timeSeries = mergeMinuteBuckets(out.timeSeries, timeSeries);
     }
   }
   if (keep("field_totals")) {

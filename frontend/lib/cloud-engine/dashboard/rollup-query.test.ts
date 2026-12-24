@@ -2132,3 +2132,348 @@ describe("queryRollup", () => {
     expect(fetched).toEqual([]);
   });
 });
+
+describe("mergeRollups slices and serialize round-trip", () => {
+  const mkSliceSummary = (opts: {
+    t: number;
+    pivots?: Array<{
+      pivot: string;
+      total: number;
+      truncated: boolean;
+      values: Array<{
+        value: string;
+        requests: number;
+        ips: string[];
+        fields: Record<string, Record<string, number>>;
+        fieldTotals: Record<string, { count: number; truncated: boolean }>;
+      }>;
+    }>;
+  }): ArrayBuffer => {
+    type SliceRow = {
+      bundle: string;
+      bucket: Date;
+      pivot: string | null;
+      pivot_value: string | null;
+      field: string | null;
+      value: string | null;
+      truncated: boolean | null;
+      count: bigint | null;
+      requests: bigint | null;
+      resp_bytes_sum: bigint | null;
+      status_4xx: bigint | null;
+      status_5xx: bigint | null;
+      hits: bigint | null;
+      miss_requests: bigint | null;
+      cache_total: bigint | null;
+      cache_state_v2_requests: bigint | null;
+      ip_sketch: Uint8Array | null;
+    };
+    const rows: SliceRow[] = [];
+    if (!opts.pivots?.length) {
+      rows.push({
+        bundle: "overview",
+        bucket: new Date(opts.t),
+        pivot: null,
+        pivot_value: null,
+        field: null,
+        value: null,
+        truncated: null,
+        count: null,
+        requests: BigInt(1),
+        resp_bytes_sum: null,
+        status_4xx: null,
+        status_5xx: null,
+        hits: null,
+        miss_requests: null,
+        cache_total: null,
+        cache_state_v2_requests: null,
+        ip_sketch: null,
+      });
+    }
+    for (const p of opts.pivots ?? []) {
+      rows.push({
+        bundle: "pivot_totals",
+        bucket: new Date(opts.t),
+        pivot: p.pivot,
+        pivot_value: null,
+        field: null,
+        value: null,
+        truncated: p.truncated,
+        count: BigInt(p.total),
+        requests: null,
+        resp_bytes_sum: null,
+        status_4xx: null,
+        status_5xx: null,
+        hits: null,
+        miss_requests: null,
+        cache_total: null,
+        cache_state_v2_requests: null,
+        ip_sketch: null,
+      });
+      for (const s of p.values) {
+        const hll = new Hll();
+        for (const ip of s.ips) hll.add(ip);
+        rows.push({
+          bundle: "slice_overview",
+          bucket: new Date(opts.t),
+          pivot: p.pivot,
+          pivot_value: s.value,
+          field: null,
+          value: null,
+          truncated: null,
+          count: null,
+          requests: BigInt(s.requests),
+          resp_bytes_sum: null,
+          status_4xx: null,
+          status_5xx: null,
+          hits: null,
+          miss_requests: null,
+          cache_total: null,
+          cache_state_v2_requests: null,
+          ip_sketch: hll.toBytes(),
+        });
+        rows.push({
+          bundle: "slice_ts",
+          bucket: new Date(opts.t),
+          pivot: p.pivot,
+          pivot_value: s.value,
+          field: null,
+          value: null,
+          truncated: null,
+          count: null,
+          requests: BigInt(s.requests),
+          resp_bytes_sum: BigInt(s.requests * 100),
+          status_4xx: BigInt(0),
+          status_5xx: BigInt(0),
+          hits: BigInt(s.requests),
+          miss_requests: BigInt(0),
+          cache_total: BigInt(s.requests),
+          cache_state_v2_requests: BigInt(s.requests),
+          ip_sketch: null,
+        });
+        for (const [field, ft] of Object.entries(s.fieldTotals)) {
+          rows.push({
+            bundle: "slice_totals",
+            bucket: new Date(opts.t),
+            pivot: p.pivot,
+            pivot_value: s.value,
+            field,
+            value: null,
+            truncated: ft.truncated,
+            count: BigInt(ft.count),
+            requests: null,
+            resp_bytes_sum: null,
+            status_4xx: null,
+            status_5xx: null,
+            hits: null,
+            miss_requests: null,
+            cache_total: null,
+            cache_state_v2_requests: null,
+            ip_sketch: null,
+          });
+        }
+        for (const [field, vals] of Object.entries(s.fields)) {
+          for (const [val, cnt] of Object.entries(vals)) {
+            rows.push({
+              bundle: "slice_fields",
+              bucket: new Date(opts.t),
+              pivot: p.pivot,
+              pivot_value: s.value,
+              field,
+              value: val,
+              truncated: null,
+              count: BigInt(cnt),
+              requests: null,
+              resp_bytes_sum: null,
+              status_4xx: null,
+              status_5xx: null,
+              hits: null,
+              miss_requests: null,
+              cache_total: null,
+              cache_state_v2_requests: null,
+              ip_sketch: null,
+            });
+          }
+        }
+      }
+    }
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+        { name: "pivot", type: "STRING", data: rows.map((r) => r.pivot) },
+        { name: "pivot_value", type: "STRING", data: rows.map((r) => r.pivot_value) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+        { name: "requests", type: "INT64", data: rows.map((r) => r.requests) },
+        { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => r.resp_bytes_sum) },
+        { name: "status_4xx", type: "INT64", data: rows.map((r) => r.status_4xx) },
+        { name: "status_5xx", type: "INT64", data: rows.map((r) => r.status_5xx) },
+        { name: "hits", type: "INT64", data: rows.map((r) => r.hits) },
+        { name: "miss_requests", type: "INT64", data: rows.map((r) => r.miss_requests) },
+        { name: "cache_total", type: "INT64", data: rows.map((r) => r.cache_total) },
+        { name: "cache_state_v2_requests", type: "INT64", data: rows.map((r) => r.cache_state_v2_requests) },
+        { name: "ip_sketch", type: "BYTE_ARRAY", data: rows.map((r) => r.ip_sketch) },
+      ],
+    });
+  };
+
+  it("merges slices across multiple bundles without mutating inputs and round-trips through serializeDecodedRollup", async () => {
+    const t1 = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const t2 = t1 + 60_000;
+    const spec = defineSummarySpec({
+      groups: ["pivot_totals", "slice_overview", "slice_ts", "slice_totals", "slice_fields"],
+      columns: [
+        "pivot",
+        "pivot_value",
+        "count",
+        "requests",
+        "resp_bytes_sum",
+        "status_4xx",
+        "status_5xx",
+        "hits",
+        "miss_requests",
+        "cache_total",
+        "cache_state_v2_requests",
+        "ip_sketch",
+      ],
+    });
+    const r1 = (await decodeRollup(
+      mkSliceSummary({
+        t: t1,
+        pivots: [
+          {
+            pivot: "status",
+            total: 5,
+            truncated: false,
+            values: [
+              {
+                value: "200",
+                requests: 3,
+                ips: ["10.0.0.1", "10.0.0.2"],
+                fields: { p_type: { vpn: 2 }, ua: { botA: 1 } },
+                fieldTotals: {
+                  p_type: { count: 2, truncated: false },
+                  ua: { count: 1, truncated: false },
+                },
+              },
+              {
+                value: "404",
+                requests: 2,
+                ips: ["10.0.0.3"],
+                fields: { p_type: { tor: 1 } },
+                fieldTotals: { p_type: { count: 1, truncated: false } },
+              },
+            ],
+          },
+          { pivot: "extra", total: 1, truncated: false, values: [] },
+        ],
+      }),
+      300_000,
+      spec,
+    ))!;
+    const r2 = (await decodeRollup(
+      mkSliceSummary({
+        t: t1,
+        pivots: [
+          {
+            pivot: "status",
+            total: 6,
+            truncated: true,
+            values: [
+              {
+                value: "200",
+                requests: 4,
+                ips: ["10.0.0.2", "10.0.0.4"],
+                fields: { p_type: { vpn: 1, tor: 2 } },
+                fieldTotals: { p_type: { count: 3, truncated: true } },
+              },
+              {
+                value: "500",
+                requests: 2,
+                ips: ["10.0.0.5"],
+                fields: { p_type: { hosting: 2 } },
+                fieldTotals: { p_type: { count: 2, truncated: false } },
+              },
+            ],
+          },
+        ],
+      }),
+      300_000,
+      spec,
+    ))!;
+    const r3 = (await decodeRollup(
+      mkSliceSummary({
+        t: t2,
+        pivots: [
+          {
+            pivot: "status",
+            total: 1,
+            truncated: false,
+            values: [
+              {
+                value: "200",
+                requests: 1,
+                ips: ["10.0.0.6"],
+                fields: { p_type: { public: 1 } },
+                fieldTotals: { p_type: { count: 1, truncated: false } },
+              },
+            ],
+          },
+        ],
+      }),
+      300_000,
+      spec,
+    ))!;
+
+    const r1Status200 = r1.slices!.get("status")!.values.get("200")!;
+    const r1IpCountBefore = r1Status200.ipSketch!.count();
+    const r1VpnBefore = r1Status200.fields.get("p_type")!.get("vpn");
+    const r1BucketReqBefore = r1Status200.buckets[0].requests;
+
+    const merged = mergeRollups([r1, r2, r3]);
+    expect([...merged.slices!.keys()]).toEqual(["status"]);
+    const statusPivot = merged.slices!.get("status")!;
+    expect(statusPivot.total).toBe(12);
+    expect(statusPivot.truncated).toBe(true);
+    expect([...statusPivot.values.keys()].sort()).toEqual(["200", "404", "500"]);
+
+    const s200 = statusPivot.values.get("200")!;
+    expect(s200.total).toBe(8);
+    expect(s200.buckets).toHaveLength(2);
+    expect(s200.buckets[0].t).toBe(t1);
+    expect(s200.buckets[0].requests).toBe(7);
+    expect(s200.buckets[0].bytes).toBe(700);
+    expect(s200.buckets[1].t).toBe(t2);
+    expect(s200.buckets[1].requests).toBe(1);
+    expect(Object.fromEntries(s200.fields.get("p_type")!)).toEqual({ vpn: 3, tor: 2, public: 1 });
+    expect(Object.fromEntries(s200.fields.get("ua")!)).toEqual({ botA: 1 });
+    expect(s200.fieldTotals.get("p_type")).toBe(6);
+    expect(s200.fieldTotals.get("ua")).toBe(1);
+    expect([...s200.truncated]).toEqual(["p_type"]);
+    expect(s200.ipSketch!.count()).toBe(4);
+
+    expect(r1Status200.ipSketch!.count()).toBe(r1IpCountBefore);
+    expect(r1Status200.fields.get("p_type")!.get("vpn")).toBe(r1VpnBefore);
+    expect(r1Status200.buckets[0].requests).toBe(r1BucketReqBefore);
+
+    const roundTripped = deserializeDecodedRollup(serializeDecodedRollup(merged), spec)!;
+    const rtPivot = roundTripped.slices!.get("status")!;
+    expect(rtPivot.total).toBe(12);
+    expect(rtPivot.truncated).toBe(true);
+    const rt200 = rtPivot.values.get("200")!;
+    expect(rt200.total).toBe(8);
+    expect(rt200.buckets).toEqual(s200.buckets);
+    expect(Object.fromEntries(rt200.fields.get("p_type")!)).toEqual({ vpn: 3, tor: 2, public: 1 });
+    expect(Object.fromEntries(rt200.fieldTotals)).toEqual({ p_type: 6, ua: 1 });
+    expect([...rt200.truncated]).toEqual(["p_type"]);
+    expect(rt200.ipSketch!.count()).toBe(4);
+
+    const legacy = (await decodeRollup(mkSliceSummary({ t: t1 }), 300_000, spec))!;
+    expect(mergeRollups([r1, legacy]).slices).toBeUndefined();
+    expect(mergeRollups([r1, r2], new Set(["dims/pop"])).slices).toBeUndefined();
+  });
+});
