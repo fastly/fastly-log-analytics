@@ -2345,4 +2345,107 @@ describe("forked catalog listing", () => {
     expect(after.files[0].key).toBe("sum-v2");
     expect(fetchJson).toHaveBeenCalledTimes(2);
   });
+
+  it("reuses in-memory view=summary snapshots on exact and UTC day-aligned ranges without slicing mid-day boundaries", async () => {
+    const wideFrom = iso(T0);
+    const wideTo = iso(T0 + 48 * H);
+    const dayTo = iso(T0 + 24 * H);
+    const narrowFrom = iso(T0 + 12 * H);
+    const narrowTo = dayTo;
+    const day1Bundle: ManifestFile = {
+      key: "processed/summary_bundle/request/day_bundle=1.parquet",
+      start: wideFrom,
+      end: dayTo,
+      size: 20,
+      rows: 5,
+      kind: "day",
+      sources: 2,
+    };
+    const day2Bundle: ManifestFile = {
+      key: "processed/summary_bundle/request/day_bundle=2.parquet",
+      start: dayTo,
+      end: wideTo,
+      size: 20,
+      rows: 5,
+      kind: "day",
+      sources: 2,
+    };
+    const narrowHourBundle: ManifestFile = {
+      key: "processed/summary_bundle/request/hour_bundle=12.parquet",
+      start: narrowFrom,
+      end: iso(T0 + 13 * H),
+      size: 10,
+      rows: 2,
+      kind: "hour",
+      sources: 1,
+    };
+    const calls: URLSearchParams[] = [];
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        calls.push(params);
+        return {
+          files: params.get("from") === narrowFrom ? [narrowHourBundle] : [day1Bundle, day2Bundle],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: 30,
+        };
+      }),
+      { manifestCacheScope: () => '["summary-no-slice-recent","service"]' },
+    );
+
+    const wide = await fetchManifest(fetchJson, wideFrom, wideTo, undefined, "request", "summary");
+    expect(wide.files).toEqual([day1Bundle, day2Bundle]);
+    expect(calls).toHaveLength(1);
+
+    const exact = await fetchManifest(fetchJson, wideFrom, wideTo, undefined, "request", "summary");
+    expect(exact.files).toEqual([day1Bundle, day2Bundle]);
+    expect(calls).toHaveLength(1);
+
+    const dayAligned = await fetchManifest(fetchJson, wideFrom, dayTo, undefined, "request", "summary");
+    expect(dayAligned.files).toEqual([day1Bundle]);
+    expect(calls).toHaveLength(1);
+
+    const narrow = await fetchManifest(fetchJson, narrowFrom, narrowTo, undefined, "request", "summary");
+    expect(narrow.files).toEqual([narrowHourBundle]);
+    expect(calls).toHaveLength(2);
+
+    // Verify in-flight wider view=summary listings are also never sliced across mid-day boundaries.
+    let releaseWide!: () => void;
+    const wideStarted = new Promise<void>((resolve) => {
+      releaseWide = resolve;
+    });
+    const concurrentCalls: URLSearchParams[] = [];
+    const concurrentFetch = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        concurrentCalls.push(params);
+        if (params.get("from") === wideFrom) {
+          await wideStarted;
+          return {
+            files: [day1Bundle, day2Bundle],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 31,
+          };
+        }
+        return {
+          files: [narrowHourBundle],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: 31,
+        };
+      }),
+      { manifestCacheScope: () => '["summary-no-slice-inflight","service"]' },
+    );
+
+    const pWide1 = fetchManifest(concurrentFetch, wideFrom, wideTo, undefined, "request", "summary");
+    const pWide2 = fetchManifest(concurrentFetch, wideFrom, wideTo, undefined, "request", "summary");
+    const pNarrow = fetchManifest(concurrentFetch, narrowFrom, narrowTo, undefined, "request", "summary");
+    expect((await pNarrow).files).toEqual([narrowHourBundle]);
+    releaseWide();
+    expect((await pWide1).files).toEqual([day1Bundle, day2Bundle]);
+    expect((await pWide2).files).toEqual([day1Bundle, day2Bundle]);
+    expect(concurrentCalls).toHaveLength(2);
+  });
 });

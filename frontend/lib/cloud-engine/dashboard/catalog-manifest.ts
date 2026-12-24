@@ -39,8 +39,8 @@ const MAX_WINDOWS_PER_KEY = 24;
 const MAX_DELTA_PAGES = 64;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
-// Aligns with discovery::MIN_HOURS_PER_FORK: delta pagination is single-chain, so wide
-// uncovered strips walk faster via a forked snapshot listing than sequential delta cursors.
+// Delta pagination is single-chain, so uncovered strips wider than 6h fall back to a
+// snapshot listing (inline up to discovery::MIN_HOURS_PER_FORK = 26, forked beyond).
 const MAX_DELTA_STRIP_MS = 6 * HOUR_MS;
 
 function uncoveredStripMs(
@@ -699,7 +699,14 @@ export async function fetchCatalogManifest(
   }
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
-  if (Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs <= toMs) {
+  // Slicing view="summary" across mid-day boundaries drops day_bundle coverage because the
+  // wider listing omits per-hour bundles for bundled days; UTC day-aligned sub-ranges keep them.
+  const canSlice =
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    fromMs <= toMs &&
+    (view !== "summary" || (fromMs % DAY_MS === 0 && toMs % DAY_MS === 0));
+  if (canSlice) {
     const candidateKeys = withSummariesKey ? [key, withSummariesKey] : [key];
     for (const candidateKey of candidateKeys) {
       for (const young of recent.values()) {
@@ -752,7 +759,7 @@ export async function fetchCatalogManifest(
       return candidate === shareKey ? manifest : rawOnly(manifest);
     }
   }
-  if (Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs <= toMs) {
+  if (canSlice) {
     const candidateKeys = withSummariesKey ? [key, withSummariesKey] : [key];
     for (const candidateKey of candidateKeys) {
       for (const shared of inFlight.values()) {

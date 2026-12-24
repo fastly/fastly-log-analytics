@@ -6,7 +6,7 @@ import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 import { Hll } from "./dashboard/hll";
 import { filesOverlapping, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
-import { projectedReader } from "./dashboard/projected-read";
+import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
 import type { TimeInterval } from "./dashboard/rollup-query";
 import type { SummaryProjectionSource, SummarySpec } from "./dashboard/summary-projection";
 import type { CloudDimensionBreakdownSpec } from "./breakdowns";
@@ -25,6 +25,37 @@ const FIVE_MINUTES_MS = 300_000;
 const MINUTE_MS = 60_000;
 const PROXY_ROW_LIMIT = 5000;
 const RESIDUAL_READ_CONCURRENCY = 4;
+
+async function fetchResidualFile(
+  source: SummaryProjectionSource,
+  file: ManifestFile,
+  signal: AbortSignal,
+  assertActive: () => void,
+): Promise<ArrayBuffer> {
+  const identity = wholeFileIdentity(source.cacheScope, file);
+  const lane = rawLaneForBytes(file.size);
+  const fetchMode = {
+    identity,
+    expectedEtag: file.etag,
+    ...(lane === "large" ? { priority: "low" as const } : {}),
+  };
+  const hasWhole = source.hasFile
+    ? await source.hasFile(file.key, { identity, expectedEtag: file.etag })
+    : false;
+  assertActive();
+  return (
+    hasWhole
+      ? await source.fetchFile(file.key, signal, fetchMode)
+      : await fetchLanes.run(
+          lane,
+          () => {
+            assertActive();
+            return source.fetchFile(file.key, signal, fetchMode);
+          },
+          signal,
+        )
+  ).bytes;
+}
 
 let securityResidualEpoch = 0;
 type ResidualResult = { key: string; summary: SecuritySummary }[];
@@ -617,21 +648,7 @@ async function executeReadSecurityResidual(
         if (projected.empty) continue;
         bytes = (await projected.read()).bytes;
       } else {
-        bytes = (
-          await fetchLanes.run(
-            rawLaneForBytes(file.size),
-            () => {
-              assertActive();
-              const lane = rawLaneForBytes(file.size);
-              return source.fetchFile(
-                file.key,
-                signal,
-                lane === "large" ? { priority: "low" } : undefined,
-              );
-            },
-            signal,
-          )
-        ).bytes;
+        bytes = await fetchResidualFile(source, file, signal, assertActive);
       }
       assertActive();
       const add = added.then(() => {
@@ -729,21 +746,12 @@ export async function readTlsPopulatedForIntervals(
         if (projected.empty) continue;
         bytes = (await projected.read()).bytes;
       } else {
-        bytes = (
-          await fetchLanes.run(
-            rawLaneForBytes(file.size),
-            () => {
-              effectiveSignal.throwIfAborted();
-              const lane = rawLaneForBytes(file.size);
-              return source.fetchFile(
-                file.key,
-                effectiveSignal,
-                lane === "large" ? { priority: "low" } : undefined,
-              );
-            },
-            effectiveSignal,
-          )
-        ).bytes;
+        bytes = await fetchResidualFile(
+          source,
+          file,
+          effectiveSignal,
+          () => effectiveSignal.throwIfAborted(),
+        );
       }
       effectiveSignal.throwIfAborted();
       const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));

@@ -1,7 +1,12 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { parquetWriteBuffer } from "hyparquet-writer";
+import { describe, expect, it, vi } from "vitest";
+import type { ManifestFile } from "./dashboard/manifest";
+import { wholeFileIdentity } from "./dashboard/projected-read";
+import type { SummaryProjectionSource } from "./dashboard/summary-projection";
+import { LARGE_WHOLE_MIN_BYTES } from "./fetch-lanes";
 import { toFiniteNumber } from "./residual-primitives";
-import { toNum } from "./security-residual";
+import { readSecurityResidual, readTlsPopulatedForIntervals, toNum } from "./security-residual";
 
 const INVALID_DATE = new Date(Number.NaN);
 
@@ -26,5 +31,99 @@ describe("security-residual toNum", () => {
   ])("%s", (_label, value, own, shared) => {
     expect(toNum(value)).toBe(own);
     expect(toFiniteNumber(value)).toBe(shared);
+  });
+});
+
+describe("security-residual whole-file cache identity", () => {
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const t1 = t0 + 3_600_000;
+  const parquetBytes = parquetWriteBuffer({
+    columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1_000)] },
+      { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 1_000)] },
+      { name: "tls_ciphers_sha", type: "STRING", data: ["abc123"] },
+    ],
+  });
+
+  function makeSource(cacheScope: string, cached: boolean) {
+    const calls: string[] = [];
+    const hasFile = vi.fn<NonNullable<SummaryProjectionSource["hasFile"]>>(async (key) => {
+      calls.push(`hasFile:${key}`);
+      return cached;
+    });
+    const fetchFile = vi.fn<SummaryProjectionSource["fetchFile"]>(async (key) => {
+      calls.push(`fetchFile:${key}`);
+      return { bytes: parquetBytes.slice(0), cached };
+    });
+    const source: SummaryProjectionSource = { cacheScope, hasFile, fetchFile };
+    return { source, hasFile, fetchFile, calls };
+  }
+
+  it.each([
+    { label: "small uncached", size: parquetBytes.byteLength, cached: false, expectedPriority: undefined },
+    { label: "large cached", size: LARGE_WHOLE_MIN_BYTES + 1, cached: true, expectedPriority: "low" as const },
+  ])("passes identity, expectedEtag, and checks hasFile in readSecurityResidual ($label)", async ({ size, cached, expectedPriority }) => {
+    const file: ManifestFile = {
+      key: `raw/residual-${size}.parquet`,
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size,
+      rows: 1,
+      etag: '"etag-res-1"',
+    };
+    const cacheScope = "svc-residual-scope";
+    const expectedIdentity = wholeFileIdentity(cacheScope, file);
+    const expectedMode = {
+      identity: expectedIdentity,
+      expectedEtag: file.etag,
+      ...(expectedPriority ? { priority: expectedPriority } : {}),
+    };
+    const { source, hasFile, fetchFile, calls } = makeSource(cacheScope, cached);
+
+    const out = await readSecurityResidual(
+      source,
+      [file],
+      t0,
+      t1,
+      undefined,
+      new AbortController().signal,
+      () => {},
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0].summary.requests).toBe(1);
+    expect(hasFile).toHaveBeenCalledWith(file.key, { identity: expectedIdentity, expectedEtag: file.etag });
+    expect(fetchFile).toHaveBeenCalledWith(file.key, expect.any(AbortSignal), expectedMode);
+    expect(calls).toEqual([`hasFile:${file.key}`, `fetchFile:${file.key}`]);
+  });
+
+  it("passes identity, expectedEtag, and checks hasFile in readTlsPopulatedForIntervals", async () => {
+    const file: ManifestFile = {
+      key: "raw/tls-fallback.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: parquetBytes.byteLength,
+      rows: 1,
+      etag: '"etag-tls-1"',
+    };
+    const cacheScope = "svc-tls-scope";
+    const expectedIdentity = wholeFileIdentity(cacheScope, file);
+    const { source, hasFile, fetchFile, calls } = makeSource(cacheScope, false);
+
+    const count = await readTlsPopulatedForIntervals(
+      source,
+      [{ covers: [file] }],
+      [file],
+      t0,
+      t1,
+      "tls_ciphers_sha",
+      new AbortController().signal,
+    );
+    expect(count).toBe(1);
+    expect(hasFile).toHaveBeenCalledWith(file.key, { identity: expectedIdentity, expectedEtag: file.etag });
+    expect(fetchFile).toHaveBeenCalledWith(file.key, expect.any(AbortSignal), {
+      identity: expectedIdentity,
+      expectedEtag: file.etag,
+    });
+    expect(calls).toEqual([`hasFile:${file.key}`, `fetchFile:${file.key}`]);
   });
 });
