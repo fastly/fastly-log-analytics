@@ -256,23 +256,11 @@ def test_value_summary_performance_only_prefix_cache_waf_null_and_half_open() ->
 
 
 def test_value_summary_populates_io_section() -> None:
+    calls: list[str] = []
+
     class _Client:
         def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
-            if "value:combined_buckets" in sql:
-                return [{"bucket": "2026-11-24T16:00:00Z", "total": 50}]
-            if "value:io_summary" in sql:
-                return [
-                    {
-                        "image_requests": 20,
-                        "image_bytes": 400000,
-                        "io_count": 15,
-                        "io_bytes": 150000,
-                        "io_shield_bytes": 50000,
-                        "input_bytes": 300000,
-                        "output_bytes": 150000,
-                        "actual_saved": 150000,
-                    }
-                ]
+            calls.append(sql)
             if "value:io_formats" in sql:
                 return [{"format": "webp", "cnt": 15}, {"format": "png", "cnt": 5}]
             if "value:io_opportunities" in sql:
@@ -283,10 +271,30 @@ def test_value_summary_populates_io_section() -> None:
                 return [
                     {
                         "bucket": "2026-11-24T16:00:00Z",
-                        "io_count": 15,
-                        "io_bytes": 150000,
-                        "actual_saved": 150000,
-                    }
+                        "total": 20,
+                        "image_requests": 8,
+                        "image_bytes": 150000,
+                        "io_count": 6,
+                        "io_bytes": 60000,
+                        "io_shield_bytes": 20000,
+                        "input_bytes": 120000,
+                        "output_bytes": 60000,
+                        "actual_saved": 60000,
+                        "io_pair_count": 6,
+                    },
+                    {
+                        "bucket": "2026-11-24T17:00:00Z",
+                        "total": 30,
+                        "image_requests": 12,
+                        "image_bytes": 250000,
+                        "io_count": 9,
+                        "io_bytes": 90000,
+                        "io_shield_bytes": 30000,
+                        "input_bytes": 180000,
+                        "output_bytes": 90000,
+                        "actual_saved": 90000,
+                        "io_pair_count": 9,
+                    },
                 ]
             return []
 
@@ -298,11 +306,15 @@ def test_value_summary_populates_io_section() -> None:
         end_time="2026-11-24T18:00:00Z",
     )
     res = value_summary(svc, req, "2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", sections={"io"})
+    assert not any("value:combined_buckets" in sql for sql in calls)
+    assert not any("value:io_summary" in sql for sql in calls)
     assert res.io is not None
     assert res.io.total_requests == 50
     assert res.io.image_request_count == 20
     assert res.io.image_bandwidth_bytes == 400000
     assert res.io.io_transforms == 15
+    assert res.io.io_bandwidth_bytes == 150000
+    assert res.io.io_shield_bandwidth_bytes == 50000
     assert res.io.io_actual_bandwidth_saved_bytes == 150000
     assert res.io.io_actual_compression_ratio == 2.0
     assert res.io.modern_format_pct == 75.0
@@ -312,30 +324,25 @@ def test_value_summary_populates_io_section() -> None:
 
 
 def test_value_summary_preserves_observed_zero_io_and_bucket_values() -> None:
+    calls: list[str] = []
+
     class _Client:
         def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
-            if "value:combined_buckets" in sql:
-                return [{"bucket": "2026-11-24T16:00:00Z", "total": 50}]
-            if "value:io_summary" in sql:
-                return [
-                    {
-                        "image_requests": 0,
-                        "image_bytes": None,
-                        "io_count": 0,
-                        "io_bytes": None,
-                        "io_shield_bytes": None,
-                        "input_bytes": None,
-                        "output_bytes": None,
-                        "actual_saved": None,
-                    }
-                ]
+            calls.append(sql)
             if "value:io_series" in sql:
                 return [
                     {
                         "bucket": "2026-11-24T16:00:00Z",
+                        "total": 50,
+                        "image_requests": 0,
+                        "image_bytes": None,
                         "io_count": 0,
                         "io_bytes": 0,
+                        "io_shield_bytes": None,
+                        "input_bytes": None,
+                        "output_bytes": None,
                         "actual_saved": None,
+                        "io_pair_count": 0,
                     }
                 ]
             return []
@@ -348,7 +355,10 @@ def test_value_summary_preserves_observed_zero_io_and_bucket_values() -> None:
         end_time="2026-11-24T18:00:00Z",
     )
     res = value_summary(svc, req, "2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", sections={"io"})
+    assert not any("value:combined_buckets" in sql for sql in calls)
+    assert not any("value:io_summary" in sql for sql in calls)
     assert res.io is not None
+    assert res.io.total_requests == 50
     assert res.io.io_transforms == 0
     assert res.io.io_pct_of_traffic == 0
     assert [point.model_dump() for point in res.io.io_time_series] == [
@@ -699,10 +709,17 @@ def test_value_summary_io_url_extension_fallback_and_ctype_precedence() -> None:
     class _Client:
         def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
             calls.append(sql)
-            if "value:combined_buckets" in sql:
-                return [{"bucket": "2026-11-24T16:00:00Z", "total": 10}]
-            if "value:io_summary" in sql:
-                return [{"image_requests": 4, "image_bytes": 120000, "io_count": 0}]
+            if "value:io_series" in sql:
+                return [
+                    {
+                        "bucket": "2026-11-24T16:00:00Z",
+                        "total": 10,
+                        "image_requests": 4,
+                        "image_bytes": 120000,
+                        "io_count": 0,
+                        "io_pair_count": 0,
+                    }
+                ]
             return []
 
     svc = _empty_service(_Client(), service_id="svc-io-fallback")
@@ -714,14 +731,20 @@ def test_value_summary_io_url_extension_fallback_and_ctype_precedence() -> None:
     )
     value_summary(svc, req, "2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", sections={"io"})
 
-    io_summary_sql = next(sql for sql in calls if "value:io_summary" in sql)
+    assert not any("value:combined_buckets" in sql for sql in calls)
+    assert not any("value:io_summary" in sql for sql in calls)
+    io_series_sql = next(sql for sql in calls if "value:io_series" in sql)
     io_formats_sql = next(sql for sql in calls if "value:io_formats" in sql)
     io_opps_sql = next(sql for sql in calls if "value:io_opportunities" in sql)
+    io_conv_sql = next(sql for sql in calls if "value:io_conversions" in sql)
+
+    for sql in (io_series_sql, io_formats_sql, io_opps_sql, io_conv_sql):
+        assert "FROM request_facts PREWHERE service_id={service_id:String}" in sql
 
     for ext in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"):
-        assert f"endsWith(lower(url), '{ext}')" in io_summary_sql
+        assert f"endsWith(lower(url), '{ext}')" in io_series_sql
         assert f"endsWith(lower(url), '{ext}')" in io_formats_sql
-    assert "= '' AND" in io_summary_sql
+    assert "= '' AND" in io_series_sql
     assert "THEN 'jpeg'" in io_formats_sql
     for ext in (".jpg", ".jpeg", ".png", ".gif"):
         assert f"endsWith(lower(url), '{ext}')" in io_opps_sql
@@ -849,14 +872,10 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                     f"countIf({shield_cond} AND {hit_ratio_den}) AS shield_cacheable",
                 ]
             )
+        if "overview" in wanted:
+            cols.append(f"countIf({waf_block_cond}) AS threats_cnt")
         if {"overview", "security", "bots"} & wanted:
-            cols.extend(
-                [
-                    f"countIf({waf_block_cond}) AS threats_cnt",
-                    "countIf(custom_fields['waf'] != '' AND custom_fields['waf'] != '-') AS waf_sample_cnt",
-                    f"countIf({waf_cond}) AS waf_inspected",
-                ]
-            )
+            cols.append("countIf(custom_fields['waf'] != '' AND custom_fields['waf'] != '-') AS waf_sample_cnt")
         if {"overview", "performance"} & wanted:
             cols.extend(
                 [
@@ -866,15 +885,17 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                     f"countIf({elapsed_us_expr} IS NOT NULL AND {miss_cond}) AS cnt_miss_elapsed",
                 ]
             )
-        if {"security", "bots"} & wanted:
+        if "security" in wanted:
             cols.extend(
                 [
+                    f"countIf({waf_cond}) AS waf_inspected",
                     f"countIf({waf_block_cond}) AS waf_blocked",
                     f"countIf({waf_log_cond}) AS waf_logged",
                     f"countIf({waf_pass_cond}) AS waf_passed",
-                    "countIf(custom_fields['waf_sig'] != '') AS waf_sig_cnt",
                 ]
             )
+        if {"security", "bots"} & wanted:
+            cols.append("countIf(custom_fields['waf_sig'] != '') AS waf_sig_cnt")
         if "network" in wanted:
             cols.extend(
                 [
@@ -1071,6 +1092,8 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
                 {"country": {"values": ["US"], "mode": "include"}},
             ),
             ({"security", "network"}, {}),
+            ({"bots"}, {}),
+            ({"overview", "bots"}, {}),
         ):
             captured: list[tuple[str, dict[str, Any]]] = []
             seen_tags: list[str] = []
@@ -1113,12 +1136,28 @@ def test_value_summary_combined_buckets_chdb_parity_and_prewhere() -> None:
             assert "batch_id IN (" not in prewhere_part
             assert "publication_state='visible'" in where_part
             assert "batch_id IN (" in where_part
-            if "security" in wanted or "bots" in wanted:
+            if "security" in wanted:
                 assert (
                     "if(_is_waf AND custom_fields['waf_resp'] != '406' AND custom_fields['waf_sig'] != ''," in new_sql
                 )
                 assert "splitByChar(',', custom_fields['waf_sig'])" in new_sql
                 assert "splitByRegexp" not in new_sql
+                assert "waf_inspected" in new_sql
+                assert "waf_logged" in new_sql
+                assert "waf_passed" in new_sql
+            else:
+                assert "_has_atk_sig" not in new_sql
+                assert "splitByChar(',', custom_fields['waf_sig'])" not in new_sql
+                assert "waf_inspected" not in new_sql
+                assert "waf_logged" not in new_sql
+                assert "waf_passed" not in new_sql
+                if "overview" not in wanted:
+                    assert "_is_waf" not in new_sql
+                    assert "waf_blocked" not in new_sql
+                    assert "threats_cnt" not in new_sql
+                if "bots" in wanted:
+                    assert "waf_sample_cnt" in new_sql
+                    assert "waf_sig_cnt" in new_sql
             if "bots" in wanted:
                 assert (
                     "custom_fields['waf_sig'] != '' AND positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0"
@@ -1651,3 +1690,324 @@ def test_value_summary_parallelizes_waf_signals_and_bots_followups(
     )
     assert len(zero_client.calls) == 1
     assert "value:combined_buckets" in zero_client.calls[0]
+
+
+@pytest.mark.parametrize(
+    ("start_time", "end_time", "filters", "agg_v2", "mode"),
+    [
+        ("2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", {}, False, "hourly"),
+        ("2026-11-24T16:15:00Z", "2026-11-24T19:30:00Z", {}, True, "hourly_edge"),
+        ("2026-11-24T16:00:00Z", "2026-11-24T17:00:00Z", {}, True, "agg_direct"),
+        ("2026-11-24T16:00:15Z", "2026-11-24T18:00:00Z", {}, False, "facts"),
+        (
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T18:00:00Z",
+            {"country": {"values": ["US"], "mode": "include"}},
+            False,
+            "facts",
+        ),
+    ],
+)
+def test_value_summary_followup_rollup_routing_and_v2_read(
+    monkeypatch: pytest.MonkeyPatch,
+    start_time: str,
+    end_time: str,
+    filters: dict[str, Any],
+    agg_v2: bool,
+    mode: str,
+) -> None:
+    if agg_v2:
+        monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    else:
+        monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    expected_agg = "request_aggregates_v2" if agg_v2 else "request_aggregates"
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _Client:
+        def __init__(self) -> None:
+            self._http = type("_H", (), {"_transport": object()})()
+
+        def _ready_materialized_cf_keys(self) -> frozenset[str]:
+            return frozenset()
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+            calls.append((sql, dict(params or {})))
+            if "value:combined_buckets" in sql:
+                return [
+                    {
+                        "bucket": "2026-11-24T16:00:00Z",
+                        "total": 10,
+                        "waf_sample_cnt": 10,
+                        "waf_inspected": 5,
+                        "waf_blocked": 1,
+                        "waf_logged": 1,
+                        "waf_passed": 3,
+                        "waf_sig_cnt": 4,
+                        "bot_requests": 0,
+                        "verified_bots": 1,
+                        "ua_cnt": 5,
+                    }
+                ]
+            if "value:waf_signals" in sql:
+                return [{"signal": "SQLI", "cnt": 4}]
+            if "value:bot_uas" in sql:
+                return [{"ua": "Googlebot/2.1", "cnt": 5}]
+            return []
+
+    client = _Client()
+    req = ValueSummaryRequest(
+        filters=filters,
+        sections=["security", "bots"],
+        start_time=start_time,
+        end_time=end_time,
+    )
+    res = value_summary(
+        _empty_service(client, service_id=f"svc-fu-route-{mode}-{int(agg_v2)}"),
+        req,
+        start_time,
+        end_time,
+        sections={"security", "bots"},
+    )
+    assert res.security is not None and [s.signal for s in res.security.top_waf_signals] == ["SQLI"]
+    assert res.bots is not None and res.bots.top_bots[0].count == 5
+
+    timings = {t["section"]: t for t in res.section_timings}
+    expected_src = "fact" if mode == "facts" else "projection"
+    assert timings["value_summary.security_top_signals"]["source"] == expected_src
+    assert timings["value_summary.bot_uas"]["source"] == expected_src
+
+    sig_sql, sig_params = next((s, p) for s, p in calls if "value:waf_signals" in s)
+    ua_sql, ua_params = next((s, p) for s, p in calls if "value:bot_uas" in s)
+    for sql, q_params, dim in ((sig_sql, sig_params, "waf_sig_ind"), (ua_sql, ua_params, "ua")):
+        if mode == "hourly":
+            assert f"dimension='{dim}' AND value != ''" in sql
+            assert "FROM request_aggregates_1h_v2 " in sql
+            assert f"FROM {expected_agg} " in sql
+            assert "domain='request_aggregate'" in sql
+            assert "h_start" in q_params and "h_end" in q_params
+        elif mode == "hourly_edge":
+            assert f"dimension='{dim}' AND value != ''" in sql
+            assert "FROM request_aggregates_1h_v2 " in sql
+            assert sql.count(f"FROM {expected_agg} ") == 2
+            assert "publication_state='visible'" in sql
+            assert "domain='request_aggregate'" in sql
+        elif mode == "agg_direct":
+            assert "request_aggregates_1h_v2" not in sql
+            assert f"FROM {expected_agg} " in sql
+            assert f"dimension='{dim}'" in sql
+            assert "value != ''" in sql
+            assert "publication_state='visible'" in sql
+            assert "domain='request_aggregate'" in sql
+            assert "toStartOfMinute({start:DateTime64(3)})" in sql
+        else:
+            assert "FROM request_facts " in sql
+            assert "request_aggregates" not in sql
+
+    if mode == "hourly_edge":
+        monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+        calls.clear()
+        value_summary(
+            _empty_service(client, service_id=f"svc-fu-route-{mode}-{int(agg_v2)}"),
+            req,
+            start_time,
+            end_time,
+            sections={"security", "bots"},
+        )
+        assert any("FROM request_aggregates " in s for s, _ in calls)
+        assert not any("FROM request_aggregates_v2 " in s for s, _ in calls)
+
+
+@pytest.mark.parametrize("with_filter", [False, True])
+@pytest.mark.parametrize(
+    ("by_domain", "expect_in_prewhere"),
+    [
+        ({}, True),
+        ({"request": ("00000000-0000-4000-8000-000000000001",)}, True),
+        (None, False),
+    ],
+)
+def test_value_summary_io_only_skips_combined_and_uses_prewhere(
+    by_domain: dict[str, tuple[str, ...]] | None,
+    expect_in_prewhere: bool,
+    with_filter: bool,
+) -> None:
+    from backend.core.clickhouse.client import PendingBatchSnapshot
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), by_domain) if by_domain is not None else None
+    client = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
+    filters = {"country": {"values": ["US"], "mode": "include"}} if with_filter else {}
+    req = ValueSummaryRequest(
+        filters=filters,
+        sections=["io"],
+        chart_interval="1 hour",
+        start_time="2026-11-24T16:00:00Z",
+        end_time="2026-11-24T18:00:00Z",
+    )
+    value_summary(
+        _empty_service(
+            client,
+            service_id=f"svc-io-prewhere-{len(by_domain) if by_domain is not None else 'none'}-{int(with_filter)}",
+        ),
+        req,
+        "2026-11-24T16:00:00Z",
+        "2026-11-24T18:00:00Z",
+        sections={"io"},
+    )
+    tags = [s for s, _, _ in client.calls]
+    assert not any("value:combined_buckets" in s for s in tags)
+    assert not any("value:io_summary" in s for s in tags)
+    for tag in ("value:io_series", "value:io_formats", "value:io_opportunities", "value:io_conversions"):
+        sql = next(s for s in tags if tag in s)
+        after_prewhere = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" GROUP BY ", 1)[0]
+        if expect_in_prewhere:
+            if " WHERE " in after_prewhere:
+                pre_part, where_part = after_prewhere.split(" WHERE ", 1)
+                assert "publication_state='visible'" in pre_part
+                assert "publication_state='visible'" not in where_part
+            else:
+                assert "publication_state='visible'" in after_prewhere
+        else:
+            pre_part, where_part = after_prewhere.split(" WHERE ", 1)
+            assert "publication_state='visible'" not in pre_part
+            assert "batch_id IN (" not in pre_part
+            assert "publication_state='visible'" in where_part
+            assert "batch_id IN (" in where_part
+
+
+def test_value_summary_io_folded_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("chdb")
+    import re
+
+    from chdb.session import Session
+
+    from backend.repositories import value as value_repo
+
+    monkeypatch.setattr(value_repo, "fetch_fastly_reported", lambda *_a, **_kw: None)
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-io-par', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, country String, url String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            INSERT INTO request_facts VALUES
+                ('svc-io-par', '2026-11-24 16:00:10', 1, 'visible', 'US', '/img/a.png',
+                 CAST(map('resp_header_content_type', 'image/png', 'resp_bytes', '80000', 'is_shield', 'true',
+                          'io_input_format', 'png', 'io_output_format', 'webp', 'io_input_bytes', '120000', 'io_output_bytes', '80000'), 'Map(String, String)')),
+                ('svc-io-par', '2026-11-24 16:01:10', 1, 'visible', 'US', '/img/b.jpg',
+                 CAST(map('content_type', 'image/jpeg', 'bytes', '90000'), 'Map(String, String)')),
+                ('svc-io-par', '2026-11-24 16:02:10', 1, 'visible', 'US', '/img/c.gif',
+                 CAST(map('content_type', '', 'resp_bytes', '60000', 'ofmt', 'avif', 'io_input_bytes', '70000'), 'Map(String, String)')),
+                ('svc-io-par', '2026-11-24 16:02:20', 1, 'visible', 'US', '/page',
+                 CAST(map('content_type', 'text/html', 'resp_bytes', '1000'), 'Map(String, String)'));
+            """
+        )
+
+        def _exec_chdb(sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            out = str(db.query(_bind(sql, params or {}), "JSONEachRow"))
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+        def _make_client(tag_log: list[str]) -> Any:
+            class _ChdbClient:
+                def __init__(self) -> None:
+                    self._http = type("_H", (), {"_transport": object()})()
+
+                def _ready_materialized_cf_keys(self) -> frozenset[str]:
+                    return frozenset()
+
+                def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
+                    tag_log.append(sql)
+                    return _exec_chdb(sql, params)
+
+            return _ChdbClient()
+
+        io_only_calls: list[str] = []
+        io_only_res = value_summary(
+            _empty_service(_make_client(io_only_calls), service_id="svc-io-par"),
+            ValueSummaryRequest(
+                filters={},
+                sections=["io"],
+                chart_interval="1 minute",
+                start_time="2026-11-24T16:00:00Z",
+                end_time="2026-11-24T16:05:00Z",
+            ),
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T16:05:00Z",
+            sections={"io"},
+        )
+        assert not any("value:combined_buckets" in s for s in io_only_calls)
+        assert not any("value:io_summary" in s for s in io_only_calls)
+
+        full_calls: list[str] = []
+        full_res = value_summary(
+            _empty_service(_make_client(full_calls), service_id="svc-io-par"),
+            ValueSummaryRequest(
+                filters={},
+                sections=["overview", "io"],
+                chart_interval="1 minute",
+                start_time="2026-11-24T16:00:00Z",
+                end_time="2026-11-24T16:05:00Z",
+            ),
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T16:05:00Z",
+            sections={"overview", "io"},
+        )
+        assert any("value:combined_buckets" in s for s in full_calls)
+        assert any("value:io_summary" in s for s in full_calls)
+        assert io_only_res.io is not None and full_res.io is not None
+        assert io_only_res.io.model_dump() == full_res.io.model_dump()
+        assert io_only_res.io.total_requests == 4
+        assert io_only_res.io.image_request_count == 3
+        assert io_only_res.io.io_transforms == 2
+        assert io_only_res.io.io_shield_bandwidth_bytes == 80000
+        assert io_only_res.io.io_actual_bandwidth_saved_bytes == 40000
+        assert [o.url for o in io_only_res.io.optimization_opportunities] == ["/img/b.jpg"]
+
+        empty_res = value_summary(
+            _empty_service(_make_client([]), service_id="svc-io-empty"),
+            ValueSummaryRequest(
+                filters={},
+                sections=["io"],
+                chart_interval="1 minute",
+                start_time="2026-11-24T16:00:00Z",
+                end_time="2026-11-24T16:05:00Z",
+            ),
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T16:05:00Z",
+            sections={"io"},
+        )
+        empty_full_res = value_summary(
+            _empty_service(_make_client([]), service_id="svc-io-empty"),
+            ValueSummaryRequest(
+                filters={},
+                sections=["overview", "io"],
+                chart_interval="1 minute",
+                start_time="2026-11-24T16:00:00Z",
+                end_time="2026-11-24T16:05:00Z",
+            ),
+            "2026-11-24T16:00:00Z",
+            "2026-11-24T16:05:00Z",
+            sections={"overview", "io"},
+        )
+        assert empty_res.io is not None and empty_full_res.io is not None
+        assert empty_res.io.model_dump() == empty_full_res.io.model_dump()

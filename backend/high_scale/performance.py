@@ -23,7 +23,10 @@ from backend.core.cache_state import ch_base_state, ch_origin_is, ch_outcome_in,
 from backend.core.cache_state import classify as classify_cache_state
 from backend.core.catalog import VALID_NAME_RE
 from backend.core.clickhouse.client import has_non_publication_subquery
-from backend.core.clickhouse.constants import performance_dimensions_read_table
+from backend.core.clickhouse.constants import (
+    performance_dimensions_read_table,
+    request_aggregates_read_table,
+)
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     _FIELD_DIMENSIONS,
@@ -2526,6 +2529,71 @@ def performance_aggregates(
     )
 
 
+def _agg_dim_top_query(
+    client: Any,
+    service_id: str,
+    *,
+    tag: str,
+    dimension: str,
+    alias: str,
+    limit: int,
+    order_by: str,
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+) -> tuple[str, dict[str, Any]]:
+    from backend.high_scale.aggregate_query import (
+        _hourly_edge_time_clause,
+        can_use_hourly_rollup,
+        hourly_rollup_params,
+        hourly_rollup_sql,
+    )
+
+    agg_table = request_aggregates_read_table()
+    agg_params: dict[str, Any] = {"service_id": service_id}
+    if start_dt is not None:
+        agg_params["start"] = start_dt
+    if end_dt is not None:
+        agg_params["end"] = end_dt
+    hourly_bounds = can_use_hourly_rollup(client, "request", start_dt, end_dt)
+    if hourly_bounds is not None and start_dt is not None and end_dt is not None:
+        h_start, h_end = hourly_bounds
+        edge_clause = _hourly_edge_time_clause(start_dt, end_dt, h_start, h_end)
+        union_sql = hourly_rollup_sql(
+            client,
+            service_id,
+            select=f"value AS {alias}, sum(request_count) AS cnt",
+            where=f"dimension='{dimension}' AND value != ''",
+            group_by=alias,
+        )
+        if edge_clause is not None:
+            union_sql += (
+                f" UNION ALL SELECT value AS {alias}, sum(request_count) AS cnt FROM {agg_table} "
+                f"WHERE service_id={{service_id:String}} AND dimension='{dimension}' AND value != '' "
+                f"AND {edge_clause} AND {visible_publication_fence_sql('request_aggregate')} "
+                f"GROUP BY {alias}"
+            )
+        sql = (
+            f"/* {tag} */ SELECT {alias}, sum(cnt) AS cnt FROM ({union_sql}) "
+            f"GROUP BY {alias} ORDER BY {order_by} LIMIT {limit}"
+        )
+        return sql, {**agg_params, **hourly_rollup_params(h_start, h_end)}
+    agg_clauses = [
+        "service_id={service_id:String}",
+        visible_publication_fence_sql("request_aggregate"),
+        f"dimension='{dimension}'",
+        "value != ''",
+    ]
+    if start_dt is not None:
+        agg_clauses.append("bucket_start >= toStartOfMinute({start:DateTime64(3)})")
+    if end_dt is not None:
+        agg_clauses.append("bucket_start < {end:DateTime64(3)}")
+    sql = (
+        f"/* {tag} */ SELECT value AS {alias}, sum(request_count) AS cnt FROM {agg_table} "
+        f"WHERE {' AND '.join(agg_clauses)} GROUP BY {alias} ORDER BY {order_by} LIMIT {limit}"
+    )
+    return sql, agg_params
+
+
 def value_summary(
     service: HighScaleService,
     req: Any,
@@ -2549,19 +2617,19 @@ def value_summary(
     norm_end = normalize_cache_bound(end_time)
     cache_key: str | None = None
     if _HS_PERF_CACHE_TTL > 0 and norm_start is not None and norm_end is not None:
-        cache_key = service_digest_key(
-            service.service_id,
-            {
-                "ep": "hs_value_summary",
-                "svc": service.service_id,
-                "cid": client_cache_token(service.client),
-                "s": norm_start,
-                "e": norm_end,
-                "f": serialize_filters_for_key(filters),
-                "ci": chart_interval,
-                "sec": sorted(wanted),
-            },
-        )
+        key_payload: dict[str, Any] = {
+            "ep": "hs_value_summary",
+            "svc": service.service_id,
+            "cid": client_cache_token(service.client),
+            "s": norm_start,
+            "e": norm_end,
+            "f": serialize_filters_for_key(filters),
+            "ci": chart_interval,
+            "sec": sorted(wanted),
+        }
+        if not filters and ({"security", "bots"} & wanted):
+            key_payload["t"] = request_aggregates_read_table()
+        cache_key = service_digest_key(service.service_id, key_payload)
 
     is_real_ch = is_real_clickhouse_client(service.client)
 
@@ -2636,10 +2704,13 @@ def value_summary(
         need_shield = "caching" in wanted
         need_elapsed = bool({"overview", "performance"} & wanted)
         need_waf_basic = bool({"overview", "security", "bots"} & wanted)
-        need_waf_detail = bool({"security", "bots"} & wanted)
+        need_waf_threats = "overview" in wanted
+        need_waf_detail = "security" in wanted
+        need_waf_sig_cnt = bool({"security", "bots"} & wanted)
         need_network = "network" in wanted
         need_bots_inline = is_real_ch and "bots" in wanted
         fold_p99 = is_real_ch and "performance" in wanted
+        skip_combined_buckets = wanted == {"io"}
 
         req_start_dt = parse_iso_utc(start_time) if start_time else None
         req_end_dt = parse_iso_utc(end_time) if end_time else None
@@ -2772,31 +2843,24 @@ def value_summary(
                         f"sumIf(_shield_rows, {shield_den_expr}) AS shield_cacheable",
                     ]
                 )
-            if need_waf_basic or need_waf_detail:
+            if need_waf_threats or need_waf_detail:
                 inner_with.append(f"({waf_cond}) AS _is_waf")
                 if need_cache:
                     inner_cols.append(f"countIf(_is_waf AND custom_fields['waf_resp'] = '406') AS {p}waf_blocked")
+                    if need_waf_threats:
+                        outer_cols.append("sum(_waf_blocked) AS threats_cnt")
                 elif need_waf_detail:
                     inner_cols.append("countIf(_is_waf AND custom_fields['waf_resp'] = '406') AS waf_blocked")
-                    if need_waf_basic:
+                    if need_waf_threats:
                         inner_cols.append("waf_blocked AS threats_cnt")
                 else:
                     inner_cols.append("countIf(_is_waf AND custom_fields['waf_resp'] = '406') AS threats_cnt")
             if need_waf_basic:
-                inner_cols.extend(
-                    [
-                        f"countIf(custom_fields['waf'] != '' AND custom_fields['waf'] != '-') AS {p}waf_sample_cnt",
-                        f"countIf(_is_waf) AS {p}waf_inspected",
-                    ]
+                inner_cols.append(
+                    f"countIf(custom_fields['waf'] != '' AND custom_fields['waf'] != '-') AS {p}waf_sample_cnt"
                 )
                 if need_cache:
-                    outer_cols.extend(
-                        [
-                            "sum(_waf_blocked) AS threats_cnt",
-                            "sum(_waf_sample_cnt) AS waf_sample_cnt",
-                            "sum(_waf_inspected) AS waf_inspected",
-                        ]
-                    )
+                    outer_cols.append("sum(_waf_sample_cnt) AS waf_sample_cnt")
             if need_elapsed:
                 inner_cols.extend(
                     [
@@ -2819,20 +2883,24 @@ def value_summary(
                 )
                 inner_cols.extend(
                     [
+                        f"countIf(_is_waf) AS {p}waf_inspected",
                         f"countIf(_is_waf AND custom_fields['waf_resp'] != '406' AND _has_atk_sig) AS {p}waf_logged",
                         f"countIf(_is_waf AND custom_fields['waf_resp'] = '200' AND NOT _has_atk_sig) AS {p}waf_passed",
-                        f"countIf(custom_fields['waf_sig'] != '') AS {p}waf_sig_cnt",
                     ]
                 )
                 if need_cache:
                     outer_cols.extend(
                         [
+                            "sum(_waf_inspected) AS waf_inspected",
                             "sum(_waf_blocked) AS waf_blocked",
                             "sum(_waf_logged) AS waf_logged",
                             "sum(_waf_passed) AS waf_passed",
-                            "sum(_waf_sig_cnt) AS waf_sig_cnt",
                         ]
                     )
+            if need_waf_sig_cnt:
+                inner_cols.append(f"countIf(custom_fields['waf_sig'] != '') AS {p}waf_sig_cnt")
+                if need_cache:
+                    outer_cols.append("sum(_waf_sig_cnt) AS waf_sig_cnt")
             if need_network:
                 inner_with.extend(
                     [
@@ -2928,7 +2996,7 @@ def value_summary(
                 params,
             )
 
-        buckets = trace.run("combined_buckets", _run_bucket_scan, source="fact")
+        buckets = [] if skip_combined_buckets else trace.run("combined_buckets", _run_bucket_scan, source="fact")
 
         raw_buckets = buckets
         if use_hourly_for_reported and raw_buckets:
@@ -3063,20 +3131,39 @@ def value_summary(
                     else sum(int(b.get("waf_sig_cnt", 0) or 0) for b in buckets)
                 )
 
+        from backend.high_scale.aggregate_query import _is_partial_minute_window
+
+        can_use_agg_followups = not filters and not _is_partial_minute_window(req_start_dt, req_end_dt)
         followup_tasks: list[tuple[str, Any]] = []
+        followup_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
         if "security" in wanted and _sec_sum("waf_sig_cnt") > 0:
-            followup_tasks.append(
-                (
-                    "security_top_signals",
-                    lambda: service.client.execute(
-                        f"/* value:waf_signals */ SELECT trimBoth(sig) AS signal, count() AS cnt "
-                        f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
-                        f"WHERE {where} AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
-                        f"GROUP BY signal ORDER BY cnt DESC LIMIT 10",
-                        params,
-                    ),
+            if can_use_agg_followups:
+                sig_sql, sig_params = _agg_dim_top_query(
+                    service.client,
+                    service.service_id,
+                    tag="value:waf_signals",
+                    dimension="waf_sig_ind",
+                    alias="signal",
+                    limit=10,
+                    order_by="cnt DESC, signal ASC",
+                    start_dt=req_start_dt,
+                    end_dt=req_end_dt,
                 )
-            )
+                followup_tasks.append(("security_top_signals", lambda: service.client.execute(sig_sql, sig_params)))
+                followup_sources["security_top_signals"] = "projection"
+            else:
+                followup_tasks.append(
+                    (
+                        "security_top_signals",
+                        lambda: service.client.execute(
+                            f"/* value:waf_signals */ SELECT trimBoth(sig) AS signal, count() AS cnt "
+                            f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
+                            f"WHERE {where} AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
+                            f"GROUP BY signal ORDER BY cnt DESC LIMIT 10",
+                            params,
+                        ),
+                    )
+                )
         if "bots" in wanted:
             from backend.high_scale import security as hs_security
             from backend.repositories.security import _BOT_UA_CLASSIFY_LIMIT
@@ -3095,19 +3182,39 @@ def value_summary(
                     )
                 )
             elif ua_cnt > 0:
-                followup_tasks.append(
-                    (
-                        "bot_uas",
-                        lambda: service.client.execute(
-                            f"/* value:bot_uas */ SELECT custom_fields['ua'] AS ua, count() AS cnt "
-                            f"FROM request_facts WHERE {where} AND custom_fields['ua'] != '' "
-                            f"GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {int(_BOT_UA_CLASSIFY_LIMIT)}",
-                            params,
-                        ),
+                if can_use_agg_followups:
+                    ua_sql, ua_params = _agg_dim_top_query(
+                        service.client,
+                        service.service_id,
+                        tag="value:bot_uas",
+                        dimension="ua",
+                        alias="ua",
+                        limit=int(_BOT_UA_CLASSIFY_LIMIT),
+                        order_by="cnt DESC, ua ASC",
+                        start_dt=req_start_dt,
+                        end_dt=req_end_dt,
                     )
-                )
+                    followup_tasks.append(("bot_uas", lambda: service.client.execute(ua_sql, ua_params)))
+                    followup_sources["bot_uas"] = "projection"
+                else:
+                    followup_tasks.append(
+                        (
+                            "bot_uas",
+                            lambda: service.client.execute(
+                                f"/* value:bot_uas */ SELECT custom_fields['ua'] AS ua, count() AS cnt "
+                                f"FROM request_facts WHERE {where} AND custom_fields['ua'] != '' "
+                                f"GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {int(_BOT_UA_CLASSIFY_LIMIT)}",
+                                params,
+                            ),
+                        )
+                    )
         followup_res = (
-            trace.run_parallel(followup_tasks, source="fact", max_workers=2, thread_name_prefix="hs-val-fu")
+            trace.run_parallel(
+                followup_tasks,
+                source=lambda key: followup_sources.get(key, "fact"),
+                max_workers=2,
+                thread_name_prefix="hs-val-fu",
+            )
             if followup_tasks
             else {}
         )
@@ -3196,25 +3303,53 @@ def value_summary(
             ifmt_expr = "nullIf(coalesce(nullIf(custom_fields['io_input_format'], ''), custom_fields['ifmt']), '')"
             io_in_expr = "toInt64OrNull(nullIf(custom_fields['io_input_bytes'], ''))"
             io_out_expr = "toInt64OrNull(nullIf(custom_fields['io_output_bytes'], ''))"
-            io_res = trace.run_parallel(
-                [
+            fold_io_summary = skip_combined_buckets
+
+            def _io_where_clause(*extra: str) -> str:
+                parts = [*bucket_where_parts, *extra]
+                return f" WHERE {' AND '.join(parts)}" if parts else ""
+
+            io_summary_cols = (
+                f"countIf({is_img_expr}) AS image_requests, "
+                f"sumIf({bytes_expr}, {is_img_expr}) AS image_bytes, "
+                f"countIf({ofmt_expr} IS NOT NULL) AS io_count, "
+                f"sumIf({bytes_expr}, {ofmt_expr} IS NOT NULL) AS io_bytes, "
+                f"sumIf({bytes_expr}, {ofmt_expr} IS NOT NULL AND {shield_cond}) AS io_shield_bytes, "
+                f"sumIf({io_in_expr}, {io_out_expr} IS NOT NULL) AS input_bytes, "
+                f"sumIf({io_out_expr}, {io_in_expr} IS NOT NULL) AS output_bytes, "
+                f"sumIf({io_in_expr} - {io_out_expr}, {io_in_expr} IS NOT NULL AND {io_out_expr} IS NOT NULL) AS actual_saved, "
+                f"countIf({io_in_expr} IS NOT NULL AND {io_out_expr} IS NOT NULL) AS io_pair_count"
+            )
+            io_series_cols = (
+                f"toDateTime(intDiv(toUInt32(event_timestamp), {bucket_sec}) * {bucket_sec}, 'UTC') AS bucket, "
+                + (
+                    f"count() AS total, {io_summary_cols}"
+                    if fold_io_summary
+                    else (
+                        f"countIf({ofmt_expr} IS NOT NULL) AS io_count, "
+                        f"sumIf({bytes_expr}, {ofmt_expr} IS NOT NULL) AS io_bytes, "
+                        f"sumIf({io_in_expr} - {io_out_expr}, {io_in_expr} IS NOT NULL AND {io_out_expr} IS NOT NULL) AS actual_saved"
+                    )
+                )
+            )
+            io_tasks: list[tuple[str, Any]] = []
+            if not fold_io_summary:
+                io_tasks.append(
                     (
                         "io_summary",
                         lambda: service.client.execute(
-                            f"/* value:io_summary */ SELECT "
-                            f"countIf({is_img_expr}) AS image_requests, "
-                            f"sumIf({bytes_expr}, {is_img_expr}) AS image_bytes, "
-                            f"countIf({ofmt_expr} IS NOT NULL) AS io_count, "
-                            f"sumIf({bytes_expr}, {ofmt_expr} IS NOT NULL) AS io_bytes, "
-                            f"sumIf({bytes_expr}, {ofmt_expr} IS NOT NULL AND {shield_cond}) AS io_shield_bytes, "
-                            f"sumIf({io_in_expr}, {io_out_expr} IS NOT NULL) AS input_bytes, "
-                            f"sumIf({io_out_expr}, {io_in_expr} IS NOT NULL) AS output_bytes, "
-                            f"sumIf({io_in_expr} - {io_out_expr}, {io_in_expr} IS NOT NULL AND {io_out_expr} IS NOT NULL) AS actual_saved, "
-                            f"countIf({io_in_expr} IS NOT NULL AND {io_out_expr} IS NOT NULL) AS io_pair_count "
-                            f"FROM request_facts WHERE {where}",
+                            f"/* value:io_summary */ SELECT {io_summary_cols} "
+                            f"FROM request_facts PREWHERE {bucket_prewhere}{_io_where_clause()}",
                             params,
                         ),
-                    ),
+                    )
+                )
+            opp_ctype_cond = (
+                f"({ctype_expr} IN ('image/jpeg', 'image/jpg', 'image/png', 'image/gif') "
+                f"OR ({ctype_expr} = '' AND {url_raster_ext_expr}))"
+            )
+            io_tasks.extend(
+                [
                     (
                         "io_formats",
                         lambda: service.client.execute(
@@ -3224,7 +3359,7 @@ def value_summary(
                             f"if({ctype_expr} = '', {url_img_fmt_expr}, NULL)"
                             f") AS format, "
                             f"count() AS cnt FROM request_facts "
-                            f"WHERE {where} AND ({ofmt_expr} IS NOT NULL OR {is_img_expr}) "
+                            f"PREWHERE {bucket_prewhere}{_io_where_clause(f'({ofmt_expr} IS NOT NULL OR {is_img_expr})')} "
                             f"GROUP BY format HAVING format IS NOT NULL AND format != '' ORDER BY cnt DESC",
                             params,
                         ),
@@ -3234,10 +3369,8 @@ def value_summary(
                         lambda: service.client.execute(
                             f"/* value:io_opportunities */ SELECT url, count() AS request_count, "
                             f"sum({bytes_expr}) AS total_bytes, avg({bytes_expr}) / 1024.0 AS avg_kb "
-                            f"FROM request_facts WHERE {where} "
-                            f"AND ({ctype_expr} IN ('image/jpeg', 'image/jpg', 'image/png', 'image/gif') "
-                            f"OR ({ctype_expr} = '' AND {url_raster_ext_expr})) "
-                            f"AND {ofmt_expr} IS NULL AND {bytes_expr} > 51200 "
+                            f"FROM request_facts "
+                            f"PREWHERE {bucket_prewhere}{_io_where_clause(opp_ctype_cond, f'{ofmt_expr} IS NULL', f'{bytes_expr} > 51200')} "
                             f"GROUP BY url ORDER BY total_bytes DESC LIMIT 20",
                             params,
                         ),
@@ -3247,7 +3380,8 @@ def value_summary(
                         lambda: service.client.execute(
                             f"/* value:io_conversions */ SELECT {ifmt_expr} AS input_format, {ofmt_expr} AS output_format, "
                             f"count() AS cnt, avg({io_in_expr} / nullIf(toFloat64({io_out_expr}), 0)) AS avg_ratio "
-                            f"FROM request_facts WHERE {where} AND {ifmt_expr} IS NOT NULL AND {ofmt_expr} IS NOT NULL "
+                            f"FROM request_facts "
+                            f"PREWHERE {bucket_prewhere}{_io_where_clause(f'{ifmt_expr} IS NOT NULL AND {ofmt_expr} IS NOT NULL')} "
                             f"GROUP BY input_format, output_format ORDER BY cnt DESC LIMIT 20",
                             params,
                         ),
@@ -3255,22 +3389,42 @@ def value_summary(
                     (
                         "io_series",
                         lambda: service.client.execute(
-                            f"/* value:io_series */ SELECT "
-                            f"toDateTime(intDiv(toUInt32(event_timestamp), {bucket_sec}) * {bucket_sec}, 'UTC') AS bucket, "
-                            f"countIf({ofmt_expr} IS NOT NULL) AS io_count, "
-                            f"sumIf({bytes_expr}, {ofmt_expr} IS NOT NULL) AS io_bytes, "
-                            f"sumIf({io_in_expr} - {io_out_expr}, {io_in_expr} IS NOT NULL AND {io_out_expr} IS NOT NULL) AS actual_saved "
-                            f"FROM request_facts WHERE {where} GROUP BY bucket ORDER BY bucket",
+                            f"/* value:io_series */ SELECT {io_series_cols} "
+                            f"FROM request_facts PREWHERE {bucket_prewhere}{_io_where_clause()} "
+                            f"GROUP BY bucket ORDER BY bucket",
                             params,
                         ),
                     ),
-                ],
+                ]
+            )
+            io_res = trace.run_parallel(
+                io_tasks,
                 source="fact",
-                max_workers=5,
+                max_workers=len(io_tasks),
                 thread_name_prefix="hs-val-io",
             )
-            io_sum_rows = io_res["io_summary"]
-            io_s = io_sum_rows[0] if io_sum_rows else {}
+            io_ser_rows = io_res["io_series"]
+            if fold_io_summary:
+
+                def _sum_opt_int(key: str) -> int | None:
+                    vals = [int(r[key]) for r in io_ser_rows if r.get(key) is not None]
+                    return sum(vals) if vals else None
+
+                total_requests = sum(int(r.get("total") or 0) for r in io_ser_rows)
+                io_s: dict[str, Any] = {
+                    "image_requests": sum(int(r.get("image_requests") or 0) for r in io_ser_rows),
+                    "image_bytes": _sum_opt_int("image_bytes"),
+                    "io_count": sum(int(r.get("io_count") or 0) for r in io_ser_rows),
+                    "io_bytes": _sum_opt_int("io_bytes"),
+                    "io_shield_bytes": _sum_opt_int("io_shield_bytes"),
+                    "input_bytes": _sum_opt_int("input_bytes"),
+                    "output_bytes": _sum_opt_int("output_bytes"),
+                    "actual_saved": _sum_opt_int("actual_saved"),
+                    "io_pair_count": _sum_opt_int("io_pair_count"),
+                }
+            else:
+                io_sum_rows = io_res["io_summary"]
+                io_s = io_sum_rows[0] if io_sum_rows else {}
             io_count = int(io_s.get("io_count") or 0)
             img_count = int(io_s.get("image_requests") or 0)
             has_io_pairs = int(io_s.get("io_pair_count") or 0) > 0 or (
@@ -3295,7 +3449,6 @@ def value_summary(
             )
             opp_rows = io_res["io_opportunities"]
             conv_rows = io_res["io_conversions"]
-            io_ser_rows = io_res["io_series"]
             io_ts = [{"time": safe_iso(r["bucket"]), "value": int(r["io_count"])} for r in io_ser_rows]
             io_bw_ts = [
                 {"time": safe_iso(r["bucket"]), "value": int(r["io_bytes"])}
