@@ -957,6 +957,17 @@ def _assets_rollup_rows(
         "AND kind IN ('large', 'low_ttl') "
         "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
     )
+    hs_pending_where = (
+        "service_id={service_id:String} AND kind IN ('large', 'low_ttl') "
+        "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)} "
+        "AND batch_id IN ("
+        "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='assets_hotspots' "
+        "AND updated_at >= now() - INTERVAL 300 SECOND "
+        "GROUP BY generation, batch_id "
+        "HAVING argMax(publication_state, manifest_version) != 'visible'"
+        ")"
+    )
     agg_table = request_aggregates_read_table()
     agg_where = (
         f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
@@ -972,26 +983,41 @@ def _assets_rollup_rows(
     cov_sql = f"""
         /* assets:rollup_coverage */
         SELECT
-            (SELECT count() FROM {ASSETS_DIMS_TABLE} WHERE {dims_where}) AS dim_rows,
-            (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_DIMS_TABLE} WHERE {dims_where}) AS dim_legacy,
+            dim_rows,
+            dim_legacy,
             (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}) AS hs_legacy,
-            (SELECT count() FROM (
-                SELECT batch_id FROM high_scale_batch_publications
-                WHERE service_id={{service_id:String}} AND domain='assets_hotspots'
-                  AND updated_at >= now() - INTERVAL 300 SECOND
-                GROUP BY generation, batch_id
-                HAVING argMax(publication_state, manifest_version) != 'visible'
-            )) AS pending_hotspots,
-            (SELECT count() FROM (
-                SELECT bucket_start FROM {agg_table}
-                WHERE {agg_where} AND dimension = 'status'
-                GROUP BY bucket_start
-                HAVING bucket_start NOT IN (
-                    SELECT bucket_start FROM {ASSETS_DIMS_TABLE}
+            (SELECT count() FROM (SELECT 1 FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_pending_where} LIMIT 1)) AS pending_hotspots,
+            uncovered_minutes
+        FROM (
+            SELECT
+                sum(d_rows) AS dim_rows,
+                sum(d_legacy) AS dim_legacy,
+                countIf(has_agg = 1 AND has_dim = 0) AS uncovered_minutes
+            FROM (
+                SELECT
+                    bucket_start,
+                    max(has_dim) AS has_dim,
+                    max(has_agg) AS has_agg,
+                    sum(d_rows) AS d_rows,
+                    sum(d_legacy) AS d_legacy
+                FROM (
+                    SELECT bucket_start, toUInt8(1) AS has_dim, toUInt8(0) AS has_agg,
+                           count() AS d_rows,
+                           countIf(semantic_version < {{sem_ver:UInt8}}) AS d_legacy
+                    FROM {ASSETS_DIMS_TABLE}
                     WHERE {dims_where}
                     GROUP BY bucket_start
+                    UNION ALL
+                    SELECT bucket_start, toUInt8(0) AS has_dim, toUInt8(1) AS has_agg,
+                           toUInt64(0) AS d_rows,
+                           toUInt64(0) AS d_legacy
+                    FROM {agg_table}
+                    WHERE {agg_where} AND dimension = 'status'
+                    GROUP BY bucket_start
                 )
-            )) AS uncovered_minutes
+                GROUP BY bucket_start
+            )
+        )
     """
     cov_rows = service.client.execute(cov_sql, params)
     if not cov_rows:
@@ -1145,7 +1171,7 @@ def _assets_rollup_rows(
                 FROM ({union_sql})
                 GROUP BY kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible, url, status
             )
-            WHERE (kind = 'dim')
+            WHERE (kind = 'dim' AND out_requests > 0)
                OR (kind = 'large' AND url != '' AND metric_float >= 10240)
                OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
         )
