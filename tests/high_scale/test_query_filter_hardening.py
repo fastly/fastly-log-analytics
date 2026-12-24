@@ -294,7 +294,11 @@ def test_direct_fact_tables_and_rum_page_load_facts_enforce_table_filters(
     atf = ast.literal_eval(atf_raw)
     assert isinstance(atf, dict) and expected_fact_table in atf
     assert "svc_alpha" in atf[expected_fact_table]
-    assert "high_scale_batch_publications FINAL" in atf[expected_fact_table]
+    assert "high_scale_batch_publications FINAL" not in atf[expected_fact_table]
+    assert (
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'"
+        in atf[expected_fact_table]
+    )
 
     view_name = f"masked_{expected_fact_table}_v1"
     hs_query.query_endpoint(
@@ -900,12 +904,13 @@ def test_console_precise_request_time_scope_executes_in_clickhouse(tmp_path, sql
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id String, domain String, batch_id UUID, publication_state String) "
-            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         db.query(
             "INSERT INTO high_scale_batch_publications VALUES "
-            "('svc','request','00000000-0000-0000-0000-000000000001','visible')"
+            "('svc','request','1','00000000-0000-0000-0000-000000000001','visible',1)"
         )
         db.query(
             "INSERT INTO request_facts VALUES "
@@ -1301,8 +1306,9 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
     sess = chdb_session.Session(tmpdir)
     sess.query(
         "CREATE TABLE high_scale_batch_publications ("
-        "service_id String, domain String, batch_id String, publication_state String"
-        ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+        "service_id String, domain String, generation String, batch_id String, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
     )
     sess.query(
         "CREATE TABLE request_facts ("
@@ -1317,8 +1323,8 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
 
     sess.query(
         "INSERT INTO high_scale_batch_publications VALUES "
-        "('svc_alpha', 'request', 'b1', 'visible'), "
-        "('svc_other', 'request', 'b2', 'visible')"
+        "('svc_alpha', 'request', '1', 'b1', 'visible', 1), "
+        "('svc_other', 'request', '1', 'b2', 'visible', 1)"
     )
     sess.query(
         "INSERT INTO request_facts VALUES "
@@ -1515,8 +1521,9 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
     sess = chdb_session.Session(tmpdir)
     sess.query(
         "CREATE TABLE high_scale_batch_publications ("
-        "service_id String, domain String, batch_id String, publication_state String"
-        ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+        "service_id String, domain String, generation String, batch_id String, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
     )
     sess.query(
         "CREATE TABLE request_facts ("
@@ -1531,8 +1538,8 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
 
     sess.query(
         "INSERT INTO high_scale_batch_publications VALUES "
-        "('svc_alpha', 'request', 'b1', 'visible'), "
-        "('svc_other', 'request', 'b2', 'visible')"
+        "('svc_alpha', 'request', '1', 'b1', 'visible', 1), "
+        "('svc_other', 'request', '1', 'b2', 'visible', 1)"
     )
     pii_cf = (
         "{'status': '200', 'edge': '1', 'pop': 'DEN', "
@@ -1818,8 +1825,9 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
     sess = chdb_session.Session(tmpdir)
     sess.query(
         "CREATE TABLE high_scale_batch_publications ("
-        "service_id String, domain String, batch_id String, publication_state String"
-        ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+        "service_id String, domain String, generation String, batch_id String, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
     )
     sess.query(
         "CREATE TABLE request_facts ("
@@ -1832,7 +1840,7 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
     sess.query("CREATE TABLE rum_vitals_facts (service_id String, batch_id String, publication_state String, event_timestamp DateTime64(6, 'UTC')) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)")
     sess.query("CREATE TABLE rum_error_facts (service_id String, batch_id String, publication_state String, event_timestamp DateTime64(6, 'UTC')) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)")
 
-    sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', 'b1', 'visible')")
+    sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', '1', 'b1', 'visible', 1)")
     row1_cf = (
         "{'status': '200', 'bytes': '250', 'origin_time_ms': '-12.5', "
         "'filter-origin-ip': '203.0.113.10', 'filter-session-id': 'fsess-secret-11', "
@@ -2140,8 +2148,9 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
     sess = chdb_session.Session(tmpdir)
     sess.query(
         "CREATE TABLE high_scale_batch_publications ("
-        "service_id String, domain String, batch_id String, publication_state String"
-        ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+        "service_id String, domain String, generation String, batch_id String, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
     )
     sess.query(
         "CREATE TABLE request_facts ("
@@ -2154,7 +2163,7 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
     sess.query("CREATE TABLE rum_vitals_facts (service_id String, batch_id String, publication_state String, event_timestamp DateTime64(6, 'UTC')) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)")
     sess.query("CREATE TABLE rum_error_facts (service_id String, batch_id String, publication_state String, event_timestamp DateTime64(6, 'UTC')) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)")
 
-    sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', 'b1', 'visible')")
+    sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', '1', 'b1', 'visible', 1)")
 
     def _ch_lit(s: str) -> str:
         return "'" + s.replace("\\\\", "\\\\\\\\").replace("'", "\\\\'") + "'"
@@ -2723,10 +2732,11 @@ benign_keys = (
 sess = chdb.session.Session()
 sess.query(
     "CREATE TABLE high_scale_batch_publications ("
-    "service_id String, domain String, batch_id String, publication_state String"
-    ") ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id)"
+    "service_id String, domain String, generation String, batch_id String, "
+    "publication_state String, manifest_version UInt64"
+    ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
 )
-sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', 'b1', 'visible')")
+sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', '1', 'b1', 'visible', 1)")
 sess.query(
     "CREATE TABLE request_facts ("
     "service_id String, batch_id String, publication_state String, "
@@ -3271,10 +3281,11 @@ benign_keys = (
 sess = chdb.session.Session()
 sess.query(
     "CREATE TABLE high_scale_batch_publications ("
-    "service_id String, domain String, batch_id String, publication_state String"
-    ") ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id)"
+    "service_id String, domain String, generation String, batch_id String, "
+    "publication_state String, manifest_version UInt64"
+    ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
 )
-sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', 'b1', 'visible')")
+sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', '1', 'b1', 'visible', 1)")
 sess.query(
     "CREATE TABLE request_facts ("
     "service_id String, batch_id String, publication_state String, "
@@ -3856,10 +3867,11 @@ benign_keys = (
 sess = chdb.session.Session()
 sess.query(
     "CREATE TABLE high_scale_batch_publications ("
-    "service_id String, domain String, batch_id String, publication_state String"
-    ") ENGINE = ReplacingMergeTree ORDER BY (service_id, domain, batch_id)"
+    "service_id String, domain String, generation String, batch_id String, "
+    "publication_state String, manifest_version UInt64"
+    ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
 )
-sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', 'b1', 'visible')")
+sess.query("INSERT INTO high_scale_batch_publications VALUES ('svc_alpha', 'request', '1', 'b1', 'visible', 1)")
 sess.query(
     "CREATE TABLE request_facts ("
     "service_id String, batch_id String, publication_state String, "
@@ -5617,8 +5629,8 @@ def test_hs_query_order_by_timestamp_rewrites_to_event_timestamp_and_read_in_ord
 
         def rewrite_publication_fence(self, sql: str, params: dict[str, Any]) -> str:
             return sql.replace(
-                "high_scale_batch_publications FINAL",
-                "high_scale_batch_publications PREWHERE updated_at >= {fence_at:DateTime64(3)}",
+                "high_scale_batch_publications WHERE",
+                "high_scale_batch_publications PREWHERE updated_at >= {fence_at:DateTime64(3)} WHERE",
             )
 
     svc = SimpleNamespace(service_id="svc-order", client=_RealOrderClient())
@@ -5842,9 +5854,9 @@ def test_table_filters_uses_key_subcolumn_and_keeps_custom_fields_lazy(tmp_path)
     try:
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
-            "service_id LowCardinality(String), domain LowCardinality(String), "
-            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)"
-            ") ENGINE = ReplacingMergeTree() ORDER BY (service_id, domain, batch_id)"
+            "service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         db.query(
             "CREATE TABLE request_facts ("
@@ -5862,7 +5874,7 @@ def test_table_filters_uses_key_subcolumn_and_keeps_custom_fields_lazy(tmp_path)
         )
         db.query(
             "INSERT INTO high_scale_batch_publications VALUES "
-            "('svc1', 'request', '00000000-0000-0000-0000-000000000001', 'visible')"
+            "('svc1', 'request', '1', '00000000-0000-0000-0000-000000000001', 'visible', 1)"
         )
         base_ms = 1797793979000  # 2026-12-20T19:12:59.000Z
         edge_rows = [
@@ -6146,12 +6158,13 @@ def test_admin_query_promoted_cf_merge_and_fallback_in_clickhouse(tmp_path) -> N
         )
         db.query(
             "CREATE TABLE high_scale_batch_publications "
-            "(service_id String, domain String, batch_id UUID, publication_state String) "
-            "ENGINE=ReplacingMergeTree ORDER BY batch_id"
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
         db.query(
             "INSERT INTO high_scale_batch_publications VALUES "
-            "('svc','request','00000000-0000-0000-0000-000000000001','visible')"
+            "('svc','request','1','00000000-0000-0000-0000-000000000001','visible',1)"
         )
         db.query(
             "INSERT INTO request_facts VALUES "

@@ -116,7 +116,10 @@ def test_request_rum_and_cmcd_facts_queries() -> None:
         client, service_id="svc", start=t0, end=t1, cursor_secret=b"secret", watermark=_watermark(),
         limit=1, now=datetime(2026, 9, 11, 20, 6, tzinfo=UTC),
     )  # fmt: skip
-    assert "publication_state = 'visible'" in client.sql and "high_scale_batch_publications FINAL" in client.sql
+    assert "publication_state = 'visible'" in client.sql
+    assert "high_scale_batch_publications FINAL" not in client.sql
+    assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in client.sql
+    assert "domain='request'" in client.sql
     assert page.rows == (client.rows[0],)
     assert page.next_cursor and KeysetCursor.decode(page.next_cursor, b"secret").event_id == "event-1"
     assert page.metadata.exact is True and page.metadata.freshness_lag_seconds == 60

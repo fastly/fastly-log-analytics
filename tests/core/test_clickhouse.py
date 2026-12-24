@@ -2248,11 +2248,14 @@ def test_publication_fence_rewrite_keeps_occurrences_without_domain_or_service_p
 
 @pytest.mark.no_postgres
 def test_publication_fence_rewrite_copies_literal_service_predicate_into_delta(fence_client) -> None:
-    c = fence_client(_snapshot({"request": (_BATCH_A,)}))
-    literal_fence = (
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id = 'svc_alpha' AND domain = 'request' AND publication_state = 'visible')"
+    from backend.high_scale._common import (
+        unpublished_batch_fence_sql,
+        visible_literal_publication_fence_sql,
+        visible_rollup_publication_fence_sql,
     )
+
+    c = fence_client(_snapshot({"request": (_BATCH_A,)}))
+    literal_fence = visible_literal_publication_fence_sql("svc_alpha", "request")
     out = c.rewrite_publication_fence(_fenced(literal_fence), {"service_id": "svc_alpha"})
     assert "PREWHERE updated_at >= toDateTime64('2026-12-14 09:58:00.250', 3, 'UTC') " in out
     assert (
@@ -2260,8 +2263,27 @@ def test_publication_fence_rewrite_copies_literal_service_predicate_into_delta(f
         "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')" in out
     )
     assert f"batch_id NOT IN (toUUID('{_BATCH_A}')) AND " in out
-    other_service = literal_fence.replace("'svc_alpha'", "'svc_beta'")
+    assert "high_scale_batch_publications FINAL" not in literal_fence
+    other_service = visible_literal_publication_fence_sql("svc_beta", "request")
     assert c.rewrite_publication_fence(_fenced(other_service), {"service_id": "svc_alpha"}) == _fenced(other_service)
+    quoted_fence = visible_literal_publication_fence_sql("svc'alpha", "request")
+    quoted_out = c.rewrite_publication_fence(_fenced(quoted_fence), {"service_id": "svc'alpha"})
+    assert "WHERE service_id = 'svc\\'alpha' AND domain = 'request' " in quoted_out
+    assert f"batch_id NOT IN (toUUID('{_BATCH_A}')) AND " in quoted_out
+
+    rollup_fence = visible_rollup_publication_fence_sql("request")
+    assert c.rewrite_publication_fence(_fenced(rollup_fence), {"service_id": "svc_alpha"}) == _fenced(
+        f"(batch_id NOT IN (toUUID('{_BATCH_A}')) AND {_REQUEST_DELTA})"
+    )
+
+    unpub_fence = _fenced(unpublished_batch_fence_sql("domain_0"))
+    assert c.rewrite_publication_fence(unpub_fence, {"service_id": "svc_alpha", "domain_0": "request"}) == unpub_fence
+
+    legacy_literal = (
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
+        "WHERE service_id = 'svc_alpha' AND domain = 'request' AND publication_state = 'visible')"
+    )
+    assert c.rewrite_publication_fence(_fenced(legacy_literal), {"service_id": "svc_alpha"}) == out
 
 
 @pytest.mark.no_postgres

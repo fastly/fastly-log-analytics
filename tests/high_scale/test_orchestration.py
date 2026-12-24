@@ -2609,11 +2609,16 @@ def test_every_referenced_fact_table_is_pinned_by_a_setting_not_by_sql_text() ->
     filters = settings["additional_table_filters"]
     assert filters.startswith("{'request_facts': ")
     for token in (
-        "service_id = \\'svc\\'", "high_scale_batch_publications FINAL", "domain = \\'request\\'",
-        "publication_state = \\'visible\\'", "toDateTime64(\\'2026-09-15 00:00:00.000000\\', 6, \\'UTC\\')",
+        "service_id = \\'svc\\'",
+        "high_scale_batch_publications WHERE",
+        "domain = \\'request\\'",
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = \\'visible\\'",
+        "publication_state = \\'visible\\'",
+        "toDateTime64(\\'2026-09-15 00:00:00.000000\\', 6, \\'UTC\\')",
         "toDateTime64(\\'2026-09-15 01:00:00.000000\\', 6, \\'UTC\\')",
     ):
         assert token in filters
+    assert "high_scale_batch_publications FINAL" not in filters
 
 
 @pytest.mark.security_regression

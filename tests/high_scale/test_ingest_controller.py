@@ -3541,7 +3541,9 @@ def test_all_queries_are_scoped_to_the_service_published_batches_and_window() ->
     for sql, params in client.calls:
         assert "FROM cmcd_projection_facts" in sql and "service_id={service_id:String}" in sql
         assert "publication_state='visible'" in sql
-        assert "high_scale_batch_publications FINAL" in sql and "domain='cmcd'" in sql
+        assert "high_scale_batch_publications FINAL" not in sql
+        assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
+        assert "domain='cmcd'" in sql
         assert params["service_id"] == "svc"
         assert "event_timestamp >= {start:DateTime64(3)}" in sql and "event_timestamp < {end:DateTime64(3)}" in sql
     assert any(params.get("bucket_seconds") == 300 for _, params in client.calls)

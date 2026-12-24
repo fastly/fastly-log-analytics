@@ -1474,9 +1474,7 @@ def _top_bots(service: HighScaleService, scope: _Scope, n: int = 10) -> dict[str
             union_sql += (
                 " UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM request_aggregates "
                 f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} "
-                "AND publication_state='visible' AND batch_id IN ("
-                "SELECT batch_id FROM high_scale_batch_publications FINAL "
-                "WHERE service_id={service_id:String} AND domain='request_aggregate' AND publication_state='visible') "
+                f"AND {visible_publication_fence_sql('request_aggregate')} "
                 "GROUP BY ua"
             )
         ua_sql = f"SELECT ua, sum(cnt) AS cnt FROM ({union_sql}) GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"

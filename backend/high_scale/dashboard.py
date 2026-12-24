@@ -30,6 +30,7 @@ from backend.high_scale._common import (
     normalize_cache_bound,
     normalize_request_dimension_values,
     request_filter_clauses,
+    unpublished_batch_fence_sql,
     visible_fact_clauses,
     visible_publication_fence_sql,
 )
@@ -157,12 +158,6 @@ def _parse_extent_row(row: Mapping[str, Any] | None) -> tuple[int, str | None, s
     )
 
 
-_UNPUBLISHED_BATCH_IDS = (
-    "SELECT toUUID(batch_id) FROM high_scale_batch_publications FINAL "
-    "WHERE service_id={{service_id:String}} AND domain={{{param}:String}} AND publication_state != 'visible'"
-)
-
-
 @dataclass(frozen=True)
 class _ExtentSource:
     label: str
@@ -176,7 +171,7 @@ def _unpublished_predicate(client: Any, source_id: str, domain: str, domain_para
     if is_real_clickhouse_client(client) and callable(getattr(client, "unpublished_batch_clause", None)):
         if (clause := client.unpublished_batch_clause(source_id, domain, domain_param)) is not None:
             return clause
-    return f"batch_id IN ({_UNPUBLISHED_BATCH_IDS.format(param=domain_param)})"
+    return unpublished_batch_fence_sql(domain_param)
 
 
 def _every_row_extent(src: _ExtentSource) -> str:
@@ -507,11 +502,7 @@ def _time_series(
     clauses = [
         "service_id={service_id:String}",
         "dimension={count_dimension:String}",
-        "publication_state='visible'",
-        "batch_id IN ("
-        "SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id={service_id:String} AND domain='request_aggregate' "
-        "AND publication_state='visible')",
+        visible_publication_fence_sql("request_aggregate"),
     ]
     interval_norm = _normalize_chart_interval(chart_interval, default="1 minute")
     bucket_seconds = chart_interval_seconds(interval_norm, default=60)
@@ -549,10 +540,7 @@ def _time_series(
             union_sql += (
                 " UNION ALL SELECT bucket_start, sum(request_count) AS request_count FROM request_aggregates "
                 "WHERE service_id={service_id:String} AND dimension={count_dimension:String} "
-                f"AND {edge_clause} AND publication_state='visible' AND batch_id IN ("
-                "SELECT batch_id FROM high_scale_batch_publications FINAL "
-                "WHERE service_id={service_id:String} AND domain='request_aggregate' "
-                "AND publication_state='visible') "
+                f"AND {edge_clause} AND {visible_publication_fence_sql('request_aggregate')} "
                 "GROUP BY bucket_start"
             )
         try:

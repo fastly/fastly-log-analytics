@@ -508,7 +508,9 @@ def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_t
     from backend.high_scale._common import (
         VISIBLE_PUBLICATION_FENCE_SQL,
         build_published_projection_where,
+        unpublished_batch_fence_sql,
         visible_fact_clauses,
+        visible_literal_publication_fence_sql,
         visible_publication_fence_sql,
         visible_rollup_publication_fence_sql,
     )
@@ -580,11 +582,38 @@ def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_t
             visible_publication_fence_sql(),
             visible_publication_fence_sql("request"),
             visible_rollup_publication_fence_sql("request"),
+            visible_literal_publication_fence_sql("svc-a", "request"),
             " AND ".join(visible_fact_clauses("request")),
             proj_where,
         ]
         for pred in predicates:
             assert " FINAL" not in pred
             assert _query(pred) == expected_domain
+
+        db.query(
+            "CREATE TABLE request_facts_uuid (service_id String, batch_id UUID, publication_state String) "
+            "ENGINE = MergeTree ORDER BY (service_id, batch_id)"
+        )
+        db.query(
+            "INSERT INTO request_facts_uuid VALUES "
+            + ", ".join(f"('svc-a', toUUID('{b}'), 'visible')" for b in (b_prom, b_dem, b_pend, b_xdom, b_xgen, b_xsvc))
+        )
+
+        def _query_uuid(where_sql: str) -> list[str]:
+            bound = where_sql.replace("{service_id:String}", "'svc-a'").replace("{domain_0:String}", "'request'")
+            raw = db.query(
+                f"SELECT toString(batch_id) FROM request_facts_uuid WHERE {bound} ORDER BY batch_id", "TabSeparated"
+            )
+            return raw.bytes().decode().splitlines()
+
+        expected_unpublished = sorted([b_dem, b_pend, b_xgen, b_xsvc])
+        final_unpublished = (
+            "batch_id IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications FINAL "
+            "WHERE service_id={service_id:String} AND domain={domain_0:String} AND publication_state != 'visible')"
+        )
+        unpub_pred = unpublished_batch_fence_sql("domain_0")
+        assert " FINAL" not in unpub_pred
+        assert _query_uuid(final_unpublished) == expected_unpublished
+        assert _query_uuid(unpub_pred) == expected_unpublished
     finally:
         db.close()

@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from backend.high_scale._common import MAX_PAGE_SIZE, REQUEST_TIMESTAMP_SQL, KeysetCursor
+from backend.high_scale._common import (
+    MAX_PAGE_SIZE,
+    REQUEST_TIMESTAMP_SQL,
+    KeysetCursor,
+    visible_rollup_publication_fence_sql,
+)
 from backend.high_scale.archive import ServingWatermark
 from backend.utils.date_utils import ensure_utc
 from backend.utils.telemetry import _RECORDING_TELEMETRY, get_page_load_id, get_query_execution_count, track_query
@@ -208,15 +213,7 @@ def _query_facts(
             f"AND {event_column} > {{cursor_event_id:UUID}}))"
         )
     extra_filter_sql = "".join(filter_clauses)
-    common_where = (
-        "batch_id IN ("
-        "SELECT batch_id FROM high_scale_batch_publications FINAL "
-        "WHERE service_id={service_id:String} AND domain={domain:String} "
-        "AND publication_state = 'visible'"
-        ")"
-        f"{extra_filter_sql}"
-        f"{cursor_clause}"
-    )
+    common_where = f"{visible_rollup_publication_fence_sql(domain)}{extra_filter_sql}{cursor_clause}"
     if domain == "request":
         micro_clause = ""
         if start_utc.microsecond:

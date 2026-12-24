@@ -33,6 +33,7 @@ from backend.core.catalog import (
     get_virtual_csv_columns,
     get_virtual_field_ids,
 )
+from backend.core.sql_validator import SAFE_IDENT_RE
 from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs, normalize_filter_key
 from backend.utils.date_utils import ensure_utc, safe_iso
 
@@ -406,6 +407,28 @@ def visible_rollup_publication_fence_sql(domain: str) -> str:
         "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
         f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
         "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+    )
+
+
+def visible_literal_publication_fence_sql(service_id: str, domain: str) -> str:
+    """Return a publication fence with literal ``service_id`` and ``domain`` for settings filters."""
+    if not _DOMAIN_IDENT_RE.fullmatch(domain):
+        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
+    return (
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        f"WHERE service_id = {clickhouse_string_literal(service_id)} AND domain = '{domain}' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+    )
+
+
+def unpublished_batch_fence_sql(domain_param: str) -> str:
+    """Return a ``batch_id`` predicate matching batches whose latest receipt is not visible."""
+    if not SAFE_IDENT_RE.fullmatch(domain_param):
+        raise ValueError(f"Invalid publication domain parameter: {domain_param!r}")
+    return (
+        "batch_id IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+        f"WHERE service_id={{service_id:String}} AND domain={{{domain_param}:String}} "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
     )
 
 

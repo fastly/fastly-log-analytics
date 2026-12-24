@@ -48,6 +48,7 @@ from backend.high_scale._common import (
     decode_pct,
     format_iso_utc_or_empty,
     recover_request_timestamp,
+    visible_literal_publication_fence_sql,
 )
 from backend.high_scale._common import range_value as _range_value
 from backend.high_scale.archive import (
@@ -668,10 +669,7 @@ def _table_filters(
     for table, domain in domains.items():
         clauses: list[str] = []
         if not scoped_by_view:
-            fence = (
-                "batch_id IN (SELECT batch_id FROM high_scale_batch_publications FINAL "
-                f"WHERE service_id = {_literal(service_id)} AND domain = '{domain}' AND publication_state = 'visible')"
-            )
+            fence = visible_literal_publication_fence_sql(service_id, domain)
             if fence_rewriter is not None:
                 fence = fence_rewriter(fence)
             clauses += [

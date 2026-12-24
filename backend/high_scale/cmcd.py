@@ -15,6 +15,7 @@ from backend.high_scale._common import (
     normalize_cache_bound,
     parse_time_window,
     range_value,
+    visible_rollup_publication_fence_sql,
 )
 from backend.high_scale.archive import build_cmcd_projection_key
 from backend.models.analytics import CmcdRequest
@@ -291,11 +292,7 @@ def _cmcd_scope(
     domain = "request" if use_request_facts else "cmcd"
     from_table = "request_facts" if use_request_facts else "cmcd_projection_facts"
     asn_expr = "toInt32OrNull(nullIf(custom_fields['asn'], '')) AS asn" if use_request_facts else "asn"
-    batch_clause = (
-        "batch_id IN ("
-        "SELECT batch_id FROM high_scale_batch_publications FINAL "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' AND publication_state='visible')"
-    )
+    batch_clause = visible_rollup_publication_fence_sql(domain)
     prewhere_parts = [
         "service_id={service_id:String}",
         "publication_state='visible'",
