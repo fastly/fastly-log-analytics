@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CloudBudgetError, cloudFileSource, ensureCloudRange, scopedFetchJson } from "./range-loader";
+import { CloudBudgetError, cloudFileSource, ensureCloudRange, resetRangeLoaderCache, scopedFetchJson } from "./range-loader";
 import {
   clearManifestCache,
   fetchManifest,
@@ -1852,7 +1852,7 @@ describe("Cloud first-page analytical range loading", () => {
     expect(dataRangeBytes).toBeLessThan(bytes.byteLength * 0.2);
   });
 
-  it("reuses a cached whole file across a second projection pass with zero footer or range reads", async () => {
+  it("reuses Pass 1 cached ranges across a second projection pass without whole-file re-download or wasted bytes", async () => {
     const rgRows = 300;
     const rowGroups = 10;
     const totalRows = rgRows * rowGroups;
@@ -1885,8 +1885,10 @@ describe("Cloud first-page analytical range loading", () => {
     const wholeCache = new Map<string, ArrayBuffer>();
     let networkWholeFetches = 0;
     let totalRangeCalls = 0;
+    let totalRangeBytes = 0;
     source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
       totalRangeCalls++;
+      totalRangeBytes += end - start;
       return bytes.slice(start, end);
     });
     source.fetchFile.mockImplementation(async (_key: string, _sig?: AbortSignal, mode?: { identity?: string }) => {
@@ -1913,8 +1915,9 @@ describe("Cloud first-page analytical range loading", () => {
     expect(await pass2.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
     pass2.release?.();
 
-    expect(networkWholeFetches).toBe(1);
-    expect(totalRangeCalls).toBe(rangesAfterPass1);
+    expect(networkWholeFetches).toBe(0);
+    expect(totalRangeBytes).toBeLessThanOrEqual(bytes.byteLength);
+    expect(totalRangeCalls).toBeLessThanOrEqual(rangesAfterPass1 + 4);
   });
 
   it("fetches compacts up to preferWholeUpToBytes once with zero range calls across /sessions Pass 1 and Pass 2", async () => {
@@ -3255,5 +3258,82 @@ describe("Cloud first-page analytical range loading", () => {
     });
     expect(budgetErr.chunks).toHaveLength(4);
     expect(source.fetchFile).not.toHaveBeenCalled();
+  });
+
+  it("reuses Phase 1 byte ranges across unpruned Phase 2 reads without re-fetching pruned row groups or returning incomplete rows", async () => {
+    const rgRows = 600;
+    const rowGroups = 4;
+    const totalRows = rgRows * rowGroups;
+    const pad = "x".repeat(450);
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, (_, i) => i >= rgRows * 2) },
+        { name: "prid", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => (i < rgRows * 2 ? `prid-${String(i).padStart(55, "0")}` : null)) },
+        { name: "rid", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `rid-${String(i).padStart(56, "0")}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `${i}-${pad}`) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(512 * 1024);
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=12/day=24/hour=05/compact=net-phase.parquet",
+      end: new Date(Date.now() + 60_000).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"compact-net-phase-1"',
+    };
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    let fetchedRanges: [number, number][] = [];
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      if (end < bytes.byteLength) fetchedRanges.push([start, end]);
+      return bytes.slice(start, end);
+    });
+
+    const phase1Read = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "edge", "prid", "rid"],
+        requireAnyColumns: ["prid"],
+      },
+    });
+    expect(await phase1Read.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: rgRows * 2 }]);
+    const phase1Ranges = fetchedRanges;
+    expect(phase1Ranges.length).toBe(2);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    phase1Read.release?.();
+
+    // Phase 2 misses Phase 1's `{ rowGroups: [0, 1] }` derived projection but must reuse its byte ranges.
+    fetchedRanges = [];
+    const phase2Read = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "edge", "prid", "rid"] },
+    });
+    expect(await phase2Read.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+    const phase2Ranges = fetchedRanges;
+    expect(phase2Ranges.length).toBe(2);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    for (const [s2, e2] of phase2Ranges) {
+      for (const [s1, e1] of phase1Ranges) {
+        expect(e2 <= s1 || s2 >= e1).toBe(true);
+      }
+    }
+    phase2Read.release?.();
+
+    // After cache reset (e.g. logout/identity switch), clearing derived projections triggers fresh range reads.
+    resetRangeLoaderCache();
+    derived.clear();
+    await getDuckDBEngine().reset();
+    fetchedRanges = [];
+    const postResetRead = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "edge", "prid", "rid"] },
+    });
+    expect(await postResetRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+    expect(fetchedRanges.length).toBe(4);
+    postResetRead.release?.();
   });
 });

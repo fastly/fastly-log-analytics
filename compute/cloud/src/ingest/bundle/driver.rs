@@ -413,7 +413,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if !self.room(3) {
                 return Ok(None);
             }
-            let day = crate::ingest::catalog::read_day(self.store, key)?;
+            let day = crate::ingest::catalog::read_day_reserving(self.store, key, self.reserve)?;
             self.catalog_day_cache.insert(key.to_owned(), day);
         }
         Ok(self.catalog_day_cache.get(key))
@@ -1729,7 +1729,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if !self.room(3) || !crate::ingest::catalog::bundles::admitted(self.store) {
                 return Ok(false);
             }
-            let file = match crate::ingest::catalog::bundles::load(self.store, reference) {
+            let file = match crate::ingest::catalog::bundles::load_reserving(
+                self.store,
+                reference,
+                self.reserve,
+            ) {
                 Ok(coverage) => coverage.file.key,
                 // No coverage, no file: an empty name is never listed.
                 Err(error) if error == "catalog_object_not_visible" => String::new(),
@@ -2132,7 +2136,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     if !self.room(3) || !crate::ingest::catalog::bundles::admitted(self.store) {
                         return Ok(Step::Pending);
                     }
-                    let coverage = crate::ingest::catalog::bundles::load(self.store, reference)?;
+                    let coverage = crate::ingest::catalog::bundles::load_reserving(
+                        self.store,
+                        reference,
+                        self.reserve,
+                    )?;
                     state
                         .catalog_hours
                         .insert(*hour, (reference.clone(), coverage.file.key));

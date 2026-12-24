@@ -297,7 +297,7 @@ pub(crate) fn validate_day(day: &Day, service_id: &str) -> Result<(), &'static s
     Ok(())
 }
 
-fn read_day_reserving<R: Runtime>(
+pub(crate) fn read_day_reserving<R: Runtime>(
     store: &Store<'_, R>,
     key: &str,
     reserve: u32,
@@ -305,10 +305,6 @@ fn read_day_reserving<R: Runtime>(
     let day: Day = read_reserving(store, key, reserve)?;
     validate_day(&day, &store.service.service_id)?;
     Ok(day)
-}
-
-pub(crate) fn read_day<R: Runtime>(store: &Store<'_, R>, key: &str) -> Result<Day, String> {
-    read_day_reserving(store, key, 0)
 }
 
 /// Results of catalog reads sent ahead of need, by key.

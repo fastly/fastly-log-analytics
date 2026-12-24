@@ -252,8 +252,16 @@ pub fn collect_counting<R: Runtime>(
 }
 
 pub fn load<R: Runtime>(store: &Store<'_, R>, reference: &Reference) -> Result<Coverage, String> {
+    load_reserving(store, reference, 0)
+}
+
+pub fn load_reserving<R: Runtime>(
+    store: &Store<'_, R>,
+    reference: &Reference,
+    reserve: u32,
+) -> Result<Coverage, String> {
     let bytes = store
-        .get_direct(&reference.key, COVERAGE_LIMIT)?
+        .get_direct_with_reserve(&reference.key, COVERAGE_LIMIT, reserve)?
         .ok_or("catalog_object_not_visible")?;
     parse(&bytes)
 }
@@ -342,8 +350,8 @@ pub fn publish_with_watermark<R: Runtime>(
             {
                 return Err("catalog_bundle_not_active".into());
             }
-            let closed =
-                load(store, reference).map_err(|_| "catalog_bundle_not_active".to_owned())?;
+            let closed = load_reserving(store, reference, reserve)
+                .map_err(|_| "catalog_bundle_not_active".to_owned())?;
             let name = super::super::bundle::parse_name(&closed.file.key);
             if closed.built_generation >= reference.generation
                 || closed.start != coverage.start
@@ -395,7 +403,7 @@ pub fn publish_with_watermark<R: Runtime>(
     }
     let replaced = previous
         .get(&coverage.start)
-        .map(|reference| load(store, reference))
+        .map(|reference| load_reserving(store, reference, reserve))
         .transpose()?;
     if replaced
         .as_ref()
@@ -452,7 +460,7 @@ pub fn publish_with_watermark<R: Runtime>(
     } else {
         if let Some(open_ref) = root.open_bundles.remove(&coverage.start) {
             // An open bundle whose coverage is gone has nothing left to retire.
-            match load(store, &open_ref) {
+            match load_reserving(store, &open_ref, reserve) {
                 Ok(open_cov) => {
                     root.bundle_retired.insert(
                         open_cov.file.key,
@@ -1752,5 +1760,158 @@ mod tests {
         assert_eq!(committed.generation, 3);
         assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("3"));
         assert_eq!(rt.gets.get(), 0);
+    }
+
+    #[test]
+    fn load_reserving_skips_retry_below_reserve_floor() {
+        use crate::admin::{FosRequest, FosResponse};
+        use crate::setup::SetupStores;
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        struct ReserveRt {
+            remaining: Cell<u32>,
+            calls: Cell<u32>,
+            body: Vec<u8>,
+        }
+        impl SetupStores for ReserveRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ReserveRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_wait(&self, _: u64) {}
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                let left = self.remaining.get().checked_sub(1).expect("call budget");
+                self.remaining.set(left);
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                Ok(if n == 1 {
+                    FosResponse {
+                        status: 503,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }
+                } else {
+                    FosResponse {
+                        status: 200,
+                        body: self.body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }
+                })
+            }
+        }
+
+        let service = test_service();
+        let coverage = Coverage {
+            file: Output {
+                key: format!(
+                    "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h11.parquet",
+                    "a".repeat(64)
+                ),
+                rows: 1,
+                bytes: 10,
+                md5: "md5".into(),
+                metadata: None,
+            },
+            start: 1_800_000_000,
+            end: 1_800_003_600,
+            windows: BTreeSet::new(),
+            hours: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let body = serde_json::to_vec(&coverage).unwrap();
+        let reference = Reference {
+            key: "processed/_catalog/bundle.json".into(),
+            generation: 1,
+        };
+        let rt_low = ReserveRt {
+            remaining: Cell::new(5),
+            calls: Cell::new(0),
+            body: body.clone(),
+        };
+        let store_low = Store {
+            runtime: &rt_low,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert_eq!(
+            load_reserving(&store_low, &reference, 4).err().as_deref(),
+            Some("get_http_503")
+        );
+        assert_eq!(rt_low.calls.get(), 1);
+        assert_eq!(rt_low.remaining.get(), 4);
+
+        let rt_ok = ReserveRt {
+            remaining: Cell::new(6),
+            calls: Cell::new(0),
+            body: body.clone(),
+        };
+        let store_ok = Store {
+            runtime: &rt_ok,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert_eq!(load_reserving(&store_ok, &reference, 4).unwrap(), coverage);
+        assert_eq!(rt_ok.calls.get(), 2);
+        assert_eq!(rt_ok.remaining.get(), 4);
+
+        let rt_default = ReserveRt {
+            remaining: Cell::new(2),
+            calls: Cell::new(0),
+            body,
+        };
+        let store_default = Store {
+            runtime: &rt_default,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert_eq!(load(&store_default, &reference).unwrap(), coverage);
+        assert_eq!(rt_default.calls.get(), 2);
+        assert_eq!(rt_default.remaining.get(), 0);
     }
 }
