@@ -1575,4 +1575,77 @@ describe("query schemas from footers", () => {
       { start: 200_000, end: 230_000 },
     ]);
   });
+
+  it("caps Pass 1 fallback to MAX_PASS1_FALLBACK_RANGES within 0.45 even when a gap exceeds 2 * softMergeMaxGap", async () => {
+    const rgRows = 500;
+    const rowGroups = 16;
+    const totalRows = rgRows * rowGroups;
+    const startMs = Date.parse("2026-12-24T08:00:00Z");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "g1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(76)) },
+        { name: "c2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(16)) },
+        { name: "g2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(76)) },
+        { name: "c3", type: "STRING", data: Array.from({ length: totalRows }, () => noise(16)) },
+        { name: "g3", type: "STRING", data: Array.from({ length: totalRows }, () => noise(76)) },
+        { name: "c4", type: "STRING", data: Array.from({ length: totalRows }, () => noise(16)) },
+        { name: "inter", type: "STRING", data: Array.from({ length: totalRows }, () => noise(536)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(6 * 1024 * 1024);
+    const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
+    const plan = planParquetProjection(footer, new Set(["timestamp", "c2", "c3", "c4"]));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plan.ranges.length).toBeLessThanOrEqual(MAX_PASS1_FALLBACK_RANGES);
+    expect(plannedBytes).toBeLessThanOrEqual(Math.floor(bytes.byteLength * 0.45));
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
+    const parts = await fetchProjectedRanges(plan, ranged(bytes).fetchRange);
+    expect(await query({ "f.parquet": assembleProjectedParquet(plan, parts) },
+      "SELECT count(*)::INT AS n FROM 'f.parquet'")).toEqual([{ n: totalRows }]);
+  });
+
+  it("merges 52 sparse ranges above softMergeMaxGap down to MAX_PASS1_FALLBACK_RANGES while respecting maxSoftBytes", () => {
+    const buildSparsePlan = (count: number, chunkLen: number, smallGap: number, smallCount: number, largeGap: number) => {
+      const ranges: { start: number; end: number }[] = [];
+      let cursor = 4;
+      for (let i = 0; i < count; i++) {
+        ranges.push({ start: cursor, end: cursor + chunkLen });
+        cursor += chunkLen + (i < smallCount ? smallGap : largeGap);
+      }
+      return { ranges, fileSize: cursor + 1024 };
+    };
+    const rangeBytes = (ranges: readonly { start: number; end: number }[]) =>
+      ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+
+    // 52 ranges with 37 gaps of 280 KiB (> 2 * SOFT_MERGE_MAX_GAP) and 14 gaps of 1.2 MiB:
+    // merging the 37 smallest gaps lands at 15 ranges well under 0.45 * fileSize.
+    const withinBudget = buildSparsePlan(52, 4 * 1024, 280 * 1024, 37, 1_200 * 1024);
+    const withinPlan = { footer: { size: withinBudget.fileSize }, ranges: withinBudget.ranges } as ParquetProjection;
+    const mergedDefault = planCoalescedProjectedRanges([withinPlan]);
+    expect(mergedDefault).toHaveLength(MAX_PASS1_FALLBACK_RANGES);
+    expect(rangeBytes(mergedDefault)).toBeLessThanOrEqual(Math.floor(withinBudget.fileSize * 0.45));
+    expect(shouldFallbackToWhole({ ranges: mergedDefault }, withinBudget.fileSize, rangeBytes(mergedDefault))).toBe(false);
+    for (const orig of withinBudget.ranges) {
+      expect(mergedDefault.some((r) => r.start <= orig.start && orig.end <= r.end)).toBe(true);
+    }
+
+    // Explicit softMergeMaxFileRatio = 0.45 matches the default; 0 leaves all 52 ranges unmerged.
+    expect(planCoalescedProjectedRanges([withinPlan], { softMergeMaxFileRatio: 0.45 })).toEqual(mergedDefault);
+    expect(planCoalescedProjectedRanges([withinPlan], { softMergeMaxFileRatio: 0 })).toEqual(withinBudget.ranges);
+
+    // Tight byte budget where reaching 15 ranges (or even merging one pair) exceeds maxSoftBytes leaves ranges unmerged.
+    const tightBudget = buildSparsePlan(52, 4 * 1024, 280 * 1024, 51, 280 * 1024);
+    const tightPlan = { footer: { size: tightBudget.fileSize }, ranges: tightBudget.ranges } as ParquetProjection;
+    expect(planCoalescedProjectedRanges([tightPlan])).toEqual(tightBudget.ranges);
+    expect(planCoalescedProjectedRanges([tightPlan], { softMergeMaxFileRatio: 0.25 })).toEqual(tightBudget.ranges);
+    expect(planCoalescedProjectedRanges([tightPlan], { softMergeMaxFileRatio: 0.02 })).toEqual(tightBudget.ranges);
+
+    // Single range stays untouched.
+    const singlePlan = { footer: { size: 10 * 1024 * 1024 }, ranges: [{ start: 4, end: 4096 }] } as ParquetProjection;
+    expect(planCoalescedProjectedRanges([singlePlan])).toEqual([{ start: 4, end: 4096 }]);
+    expect(planCoalescedProjectedRanges([singlePlan], { softMergeMaxFileRatio: 0 })).toEqual([{ start: 4, end: 4096 }]);
+  });
 });

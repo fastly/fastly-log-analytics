@@ -558,6 +558,25 @@ function findSmallestGap(ranges: readonly { start: number; end: number }[]): { i
   return { index, gap };
 }
 
+function mergeToRangeCapWithinBytes(
+  source: readonly { start: number; end: number }[],
+  sourceBytes: number,
+  rangeCap: number,
+  maxBytes: number,
+): { ranges: { start: number; end: number }[]; bytes: number } {
+  const bounded = source.map((r) => ({ ...r }));
+  let boundedBytes = sourceBytes;
+  while (bounded.length > rangeCap) {
+    const { index, gap } = findSmallestGap(bounded);
+    const nextBytes = boundedBytes + gap;
+    if (!(nextBytes <= maxBytes)) break;
+    bounded[index].end = bounded[index + 1].end;
+    bounded.splice(index + 1, 1);
+    boundedBytes = nextBytes;
+  }
+  return { ranges: bounded, bytes: boundedBytes };
+}
+
 /**
  * The cheapest coalescing of the chunks (sorted by start) by bytes plus request cost,
  * subject to at most [`MAX_RANGES_PER_FILE`] ranges.
@@ -606,6 +625,7 @@ function coalesceRanges(
   // If Pass 2 could not reduce high fan-out below the fallback threshold and instead
   // inflated a narrow Pass 1 plan past the floor (or into whole-file fallback), keep the
   // cheapest safe Pass 1 merges instead of reverting all the way to unmerged Pass 1.
+  let attemptedRangeCap = false;
   if (
     pass1Ranges
     && pass1Ranges.length <= MAX_RANGES_PER_FILE
@@ -641,24 +661,35 @@ function coalesceRanges(
       fallbackBytes = nextBytes;
     }
     if (enforceFloor && fallback.length > MAX_PASS1_FALLBACK_RANGES) {
-      const fallbackGapCap = softMergeMaxGap * 2;
-      const bounded = fallback.map((r) => ({ ...r }));
-      let boundedBytes = fallbackBytes;
-      while (bounded.length > MAX_PASS1_FALLBACK_RANGES) {
-        const { index, gap } = findSmallestGap(bounded);
-        if (gap > fallbackGapCap || boundedBytes + gap > maxSoftBytes) break;
-        bounded[index].end = bounded[index + 1].end;
-        bounded.splice(index + 1, 1);
-        boundedBytes += gap;
-      }
+      attemptedRangeCap = true;
+      const bounded = mergeToRangeCapWithinBytes(fallback, fallbackBytes, MAX_PASS1_FALLBACK_RANGES, maxSoftBytes);
       if (
-        bounded.length <= MAX_PASS1_FALLBACK_RANGES
-        && !shouldFallbackToWhole({ ranges: bounded }, fileSize, boundedBytes)
+        bounded.ranges.length <= MAX_PASS1_FALLBACK_RANGES
+        && !shouldFallbackToWhole({ ranges: bounded.ranges }, fileSize, bounded.bytes)
       ) {
-        fallback.splice(0, fallback.length, ...bounded);
+        fallback.splice(0, fallback.length, ...bounded.ranges);
+        fallbackBytes = bounded.bytes;
       }
     }
     ranges.splice(0, ranges.length, ...fallback);
+    totalBytes = fallbackBytes;
+  }
+  // Keep 16-23 sparse ranges above softMergeMaxGap untouched so narrow reads avoid wide byte
+  // inflation, while collapsing extreme fan-out (>= 24) to <= MAX_PASS1_FALLBACK_RANGES when
+  // doing so stays strictly within maxSoftBytes and avoids whole-file fallback.
+  const fallbackRangeCap = Math.max(MAX_PASS1_FALLBACK_RANGES, targetRanges);
+  if (
+    !attemptedRangeCap
+    && ranges.length >= WHOLE_FALLBACK_EXTREME_FANOUT_MIN
+    && ranges.length > fallbackRangeCap
+  ) {
+    const bounded = mergeToRangeCapWithinBytes(ranges, totalBytes, fallbackRangeCap, maxSoftBytes);
+    if (
+      bounded.ranges.length <= fallbackRangeCap
+      && !shouldFallbackToWhole({ ranges: bounded.ranges }, fileSize, bounded.bytes)
+    ) {
+      ranges.splice(0, ranges.length, ...bounded.ranges);
+    }
   }
   // Pass 3 (hard cap): if still above MAX_RANGES_PER_FILE, greedily merge only the
   // smallest remaining gap. This avoids the power-of-2 cliff that collapses uniform
