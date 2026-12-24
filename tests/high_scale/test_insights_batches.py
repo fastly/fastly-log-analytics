@@ -3171,11 +3171,10 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
             filter_clause="",
             row_sample_stride=stride,
         )
-        assert "cand AS (" in b_sql
-        cand_part, meta_part = b_sql.split("meta AS (", 1)
-        assert "groupUniqArray" not in cand_part
-        assert "count() >= 13 AND (max(sec) - min(sec)) >= 12" in cand_part
-        assert "SELECT entity FROM cand" in meta_part or "SELECT g_ip, entity FROM cand" in meta_part
+        assert "cand AS (" not in b_sql
+        assert "UNION ALL" not in b_sql
+        assert b_sql.count("FROM base") == 1
+        assert "n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12" in b_sql
 
     assert _IP_OUTLIER_CANDIDATE_LIMIT == 2000
     cand_sql = _build_ip_outlier_candidates(
@@ -3249,7 +3248,7 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     assert ls_pre.index("service_id=") < ls_pre.index("multiSearchAnyCaseInsensitive(url,")
     assert ls_pre.index("cityHash64(client_ip) % 4 = 0") < ls_pre.index("multiSearchAnyCaseInsensitive(url,")
 
-    # Sampled batch_beaconing pushes hash predicate into PREWHERE and filters before ARRAY JOIN.
+    # Sampled batch_beaconing pushes hash predicate into PREWHERE and scans base once.
     bcn_sql, _ = _build_beaconing(
         {"repeated_patterns", "repeated_patterns_fp"},
         present={"ja4"},
@@ -3259,8 +3258,9 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     )
     bcn_pre = bcn_sql.split("PREWHERE ", 1)[1].split(" WHERE (", 1)[0]
     assert "cityHash64(client_ip) % 20 = 0) OR (" in bcn_pre
-    meta_part = bcn_sql.split("meta AS (", 1)[1]
-    assert meta_part.index("SELECT entity FROM cand WHERE g_ip = 0") < meta_part.index("ARRAY JOIN ")
+    assert "cand AS (" not in bcn_sql
+    assert bcn_sql.count("FROM base") == 1
+    assert "ARRAY JOIN arrayFilter(x -> x.2 != ''" in bcn_sql
 
     # batch_window_url guards empty/zero numeric fields and gates resp_bytes/ua behind _IMG_COND.
     win_sql, _ = _build_window_url(

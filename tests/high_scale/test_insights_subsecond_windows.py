@@ -342,16 +342,28 @@ def test_hour_coverage_cache_skips_unchanged_hours_and_never_caches_mismatches()
     evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
     assert len(cov_calls) == 2
 
+    # Routine ingest invalidation keeps per-hour coverage warm because keys include row count and checksum.
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    invalidate_service_cache("svc-ch-hour-cov", scope="ingest")
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 2
+
     # Service invalidation clears per-hour coverage cache too.
     evaluator._invalidate_history("svc-ch-hour-cov")
     evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
     assert len(cov_calls) == 3
+
+    # Full scope invalidation clears per-hour coverage cache via _invalidate_finished_hours.
+    invalidate_service_cache("svc-ch-hour-cov", scope="all")
+    evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
+    assert len(cov_calls) == 4
 
     # Changing one hour's raw checksum re-queries only that hour.
     state["checksum_bump"] = 1
     evaluator._INSIGHTS_HISTORY_CACHE.clear()
     evaluator._INSIGHTS_COVERAGE_CACHE.clear()
     evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
-    assert len(cov_calls) == 4
-    assert cov_calls[3][1]["coverage_start"] == datetime.fromtimestamp(bumped_h, UTC)
-    assert cov_calls[3][1]["coverage_end"] == datetime.fromtimestamp(bumped_h + 3600, UTC)
+    assert len(cov_calls) == 5
+    assert cov_calls[4][1]["coverage_start"] == datetime.fromtimestamp(bumped_h, UTC)
+    assert cov_calls[4][1]["coverage_end"] == datetime.fromtimestamp(bumped_h + 3600, UTC)

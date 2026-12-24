@@ -131,12 +131,16 @@ def _invalidate_history(service_id: str) -> int:
     return _clear_service(service_id, _INSIGHTS_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE, _INSIGHTS_HOUR_COVERAGE_CACHE)
 
 
+def _invalidate_history_on_ingest(service_id: str) -> int:
+    return _clear_service(service_id, _INSIGHTS_HISTORY_CACHE, _INSIGHTS_COVERAGE_CACHE)
+
+
 def _invalidate_finished_hours(service_id: str) -> int:
-    return _clear_service(service_id, _INSIGHTS_HOUR_HISTORY_CACHE)
+    return _clear_service(service_id, _INSIGHTS_HOUR_HISTORY_CACHE, _INSIGHTS_HOUR_COVERAGE_CACHE)
 
 
-register_service_cache_invalidator(_invalidate_history)
-# New logs arrive every few seconds; the hour they belong to is told by its request total.
+register_service_cache_invalidator(_invalidate_history_on_ingest)
+# New logs arrive every few seconds; per-hour entries key on request totals or row counts and batch checksums.
 register_service_cache_invalidator(_invalidate_finished_hours, on_ingest=False)
 # One evaluation scans the whole baseline once per detection (minutes on a busy service), so page requests
 # never run it themselves: they get the last result at once while a single background evaluation per
