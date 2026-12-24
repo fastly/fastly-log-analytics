@@ -1303,24 +1303,20 @@ def _base_sql(
                 "stale_browser_version",
                 "shield_path_degradation",
                 "orphaned_deep_crawl",
-                "low_and_slow",
                 "request_size_anomaly",
                 "connection_abuse",
                 "network_asn_health",
             )
         ):
-            extra_pre = ""
-            if insight_id == "low_and_slow" and row_sample_stride > 1:
-                extra_pre = f" AND client_ip != '' AND cityHash64({COLUMNS['ip']}) % {max(1, row_sample_stride)} = 0"
             where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
             from_clause = (
                 f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{extra_pre}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
                 f"{cand_prewhere} AND ({detection.prewhere}){where_filter}"
             )
         else:
             entity_sample = (
-                f" AND cityHash64({COLUMNS['ip']}) % {max(1, row_sample_stride)} = 0"
+                f" AND client_ip != '' AND cityHash64({COLUMNS['ip']}) % {max(1, row_sample_stride)} = 0"
                 if insight_id == "low_and_slow" and row_sample_stride > 1
                 else ""
             )
