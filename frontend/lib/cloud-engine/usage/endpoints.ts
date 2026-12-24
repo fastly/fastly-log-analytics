@@ -156,7 +156,9 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         : summary.storage.totalBytes;
       const liveFiles = liveIntervals.length;
       const deletedBytes = sb?.deletedBytes ?? 0;
-      const billedGbHours = sb?.summary.totalGbHours ?? 0;
+      const billedGbHours =
+        sb && !sb.summary.complete ? null : (sb?.summary.totalGbHours ?? 0);
+      const billedGbHoursWire = billedGbHours ?? 0;
       const archiveBytes = (sb?.impact.processedRequestBytes ?? 0) + (sb?.impact.processedRumBytes ?? 0);
       const archiveObjects = sb?.impact.processedObjects ?? 0;
       const observedAtMs = sb?.observedAt ?? summary.storage.snapshotAt;
@@ -184,7 +186,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         deleted_bytes_provenance: sb?.deletedBytesProvenance ?? "unknown",
         quarantine_bytes: sb?.quarantineBytes ?? 0,
         total_billed_bytes: liveBytes + deletedBytes,
-        total_billed_gb_hours: billedGbHours,
+        total_billed_gb_hours: billedGbHoursWire,
         storage_billing_complete: sb?.summary.complete ?? false,
         storage_billing_provenance: sb?.summary.provenance ?? [],
         live_billed_gb_hours: sb?.summary.liveGbHours ?? 0,
@@ -225,12 +227,23 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
     },
 
     operations(): CloudUsageOperationsResponse {
-      const complete = input.settings.enabled && !derivedFos && input.telemetryCoverage?.fos_usage === true;
+      const coverage = input.telemetryCoverage;
+      const provenance = [
+        derivedFos ? "cron_runs" : "fos_usage",
+        ...(coverage?.api_telemetry === false ? ["api_telemetry_incomplete"] : []),
+        ...(coverage?.cron_runs === false ? ["cron_runs_incomplete"] : []),
+      ];
+      const complete =
+        input.settings.enabled &&
+        !derivedFos &&
+        coverage?.fos_usage === true &&
+        coverage.api_telemetry !== false &&
+        coverage.cron_runs !== false;
       return {
         _is_cached: false,
         source: "local",
         complete,
-        provenance: [derivedFos ? "cron_runs" : "fos_usage"],
+        provenance,
         granularity: by,
         note: derivedFos
           ? "Estimated from cron runs because the Object Storage operation ledger is empty."

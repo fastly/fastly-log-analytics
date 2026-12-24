@@ -127,10 +127,10 @@ describe('session scorer in the High-Scale monthly estimate', () => {
     expect(result.costScorerVcpu).toBeCloseTo(50_000 * rate, 8)
   })
 
-  it('includes scorer delivery even when raw-file reads bypass the CDN', () => {
+  it('keeps scorer bandwidth out of delivery when raw-file reads bypass the CDN', () => {
     const result = calculate(withScorer({ cdnEnabled: false, scorerBandwidthBytesPerReq: 10_000 }))
-    expect(result.cdnEgressGB).toBe(150)
-    expect(result.costEgress).toBeCloseTo(6)
+    expect(result.cdnEgressGB).toBe(0)
+    expect(result.costEgress).toBe(0)
   })
 
   it('adds nothing when session scoring is off', () => {

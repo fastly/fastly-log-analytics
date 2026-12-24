@@ -1110,7 +1110,7 @@ describe("fetchUsageInput", () => {
     expect(input.days).toBe(7);
     expect(input.now).toBeGreaterThanOrEqual(before);
     expect(input.settings).toEqual(fixtureUsageInput.settings);
-    expect(input.telemetryCoverage).toEqual({ fos_usage: true });
+    expect(input.telemetryCoverage).toEqual({ fos_usage: true, api_telemetry: true, cron_runs: true });
     expect(input.rows.fos_usage).toEqual([fixtureUsageInput.rows.fos_usage[0]]);
     expect(input.rows.cron_runs).toHaveLength(1);
     expect(input.rows.api_telemetry).toEqual([]);
@@ -1131,7 +1131,7 @@ describe("fetchUsageInput", () => {
 
     const input = await fetchUsageInput(7, identity, read);
 
-    expect(input.telemetryCoverage).toEqual({ fos_usage: false });
+    expect(input.telemetryCoverage).toEqual({ fos_usage: false, api_telemetry: true, cron_runs: true });
   });
 
   it("reads the idle tick counters on cron_runs rows", async () => {
@@ -1783,7 +1783,7 @@ describe("incurredCost", () => {
     expect(kv({ ...app, kv_store_class_b_operations: null })).toMatchObject({ usd: null, source: "none" });
   });
 
-  it("does not present delivery as complete when scorer bandwidth is unavailable", () => {
+  it("keeps delivery available when scorer bandwidth is unavailable", () => {
     const { lines } = incurredCost({
       ...base,
       billing: {
@@ -1792,7 +1792,7 @@ describe("incurredCost", () => {
         scorerUnavailable: "request_failed",
       },
     });
-    expect(lines.find((line) => line.id === "delivery")).toMatchObject({ usd: null, source: "none" });
+    expect(lines.find((line) => line.id === "delivery")).toMatchObject({ usd: 0, source: "fastly" });
   });
 
   it("falls back to logged Compute and egress and leaves KV and secrets unpriced without Fastly figures", () => {
@@ -2330,11 +2330,11 @@ describe("session scorer billing", () => {
     covered_to: 86_400,
   };
 
-  it("includes the scorer service's measured bandwidth in delivery", () => {
+  it("keeps the scorer service's measured bandwidth out of delivery", () => {
     const billing = parseComputeBilling({
       services: [{ ...app, bandwidth: 3e9 }, { ...scorer, bandwidth: 5e9 }],
     });
-    expect(billing.computeBandwidthBytes).toBe(8e9);
+    expect(billing.computeBandwidthBytes).toBe(3e9);
     expect(billing.scorer?.bandwidthBytes).toBe(5e9);
   });
 
@@ -2422,7 +2422,7 @@ describe("session scorer billing", () => {
     const line = (id: string) => lines.find((l) => l.id === id);
     expect(line("scorer_compute")).toMatchObject({ usd: 0.5, source: "fastly" });
     expect(line("scorer_kv")).toMatchObject({ usd: null, source: "none" });
-    expect(line("delivery")).toMatchObject({ usd: null, source: "none" });
+    expect(line("delivery")).toMatchObject({ usd: 0, source: "logged" });
     expect(line("kv")?.source).toBe("fastly");
   });
 
@@ -2448,7 +2448,7 @@ describe("session scorer billing", () => {
       },
     });
     const line = (id: string) => lines.find((l) => l.id === id);
-    expect(line("delivery")?.usd).toBeCloseTo(0.43, 10);
+    expect(line("delivery")?.usd).toBeCloseTo(0.03, 10);
     expect(line("scorer_compute")?.usd).toBeCloseTo(10, 10);
     expect(line("scorer_kv")?.usd).toBeCloseTo(0.4, 10);
   });

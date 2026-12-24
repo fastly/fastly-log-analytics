@@ -463,6 +463,8 @@ export async function dispatchCloudUsageRequest(
   };
   checkUsageEpoch();
   const now = Date.now();
+  const rawUsageServiceId = queryOrHeaderServiceId(request, searchParams);
+  const usageServiceId = rawUsageServiceId ? deps.decodeUriStrict(rawUsageServiceId) : "";
   const days = Number(searchParams.get("days") ?? 30) || 30;
   const fromMs =
     searchParams.get("start_time") || searchParams.get("start")
@@ -474,7 +476,7 @@ export async function dispatchCloudUsageRequest(
       : now;
 
   if (pathname === "/api/usage/prefill/rates") {
-    const settings = await fetchUsageSettings(request.signal).catch((err: unknown) => {
+    const settings = await fetchUsageSettings(request.signal, usageServiceId || undefined).catch((err: unknown) => {
       checkUsageEpoch();
       if (deps.isAdapterAbortError(err)) throw err;
       return DEFAULT_SETTINGS;
@@ -504,7 +506,7 @@ export async function dispatchCloudUsageRequest(
     );
   }
   if (pathname === "/api/usage/compute") {
-    const computed = await computeUsage({ from: fromMs, to: toMs }, request.signal);
+    const computed = await computeUsage({ from: fromMs, to: toMs }, request.signal, undefined, usageServiceId || undefined);
     checkUsageEpoch();
     return deps.jsonResponse(
       computed,
@@ -514,7 +516,7 @@ export async function dispatchCloudUsageRequest(
   }
 
   // Shares the Compute and front CDN stats read; resolves to null on failure.
-  const costBilling = usageComputeBilling({ from: fromMs, to: toMs }, request.signal);
+  const costBilling = usageComputeBilling({ from: fromMs, to: toMs }, request.signal, usageServiceId || undefined);
   const summaryRef: { current?: ReturnType<typeof fetchUsageSummary> } = {};
   const omitIntervals =
     searchParams.get("include_intervals") === "0" ||
@@ -538,6 +540,7 @@ export async function dispatchCloudUsageRequest(
     from: fromMs,
     to: toMs,
     signal: request.signal,
+    serviceId: usageServiceId || undefined,
   });
   summaryRef.current = summaryRead;
   const usageRes = await summaryRead;
@@ -554,8 +557,6 @@ export async function dispatchCloudUsageRequest(
   checkUsageEpoch();
   const resolvedStorageBilling = storageBillingRead ? await storageBillingRead : null;
   checkUsageEpoch();
-  const rawUsageServiceId = queryOrHeaderServiceId(request, searchParams);
-  const usageServiceId = rawUsageServiceId ? deps.decodeUriStrict(rawUsageServiceId) : "";
   const endpointsCacheKey = JSON.stringify([
     usageServiceId,
     fromMs,

@@ -44,6 +44,7 @@ self.onmessage = createWorkerRpcHost<JobMessage>(async (msg, ctx) => {
     msg.identity,
     {
       getPageLoadId: () => msg.pageLoadId ?? "",
+      serviceId: "serviceId" in msg.options ? msg.options.serviceId : undefined,
       onApiCall: msg.reportApiCalls
         ? (call) => ctx.post({ id: msg.id, type: "apiCall", call })
         : undefined,

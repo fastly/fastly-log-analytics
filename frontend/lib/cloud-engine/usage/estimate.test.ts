@@ -1274,14 +1274,14 @@ describe("session scorer in the Cloud monthly estimate", () => {
     expect(line(on, "kv").usd).toBeCloseTo(line(off, "kv").usd, 10);
   });
 
-  it("includes scorer bandwidth in delivery and scales it with scored requests", () => {
+  it("keeps scorer bandwidth out of delivery estimates", () => {
     const inputs = { ...DEFAULT_INPUTS, edgeRequestsPerDay: 1_000_000, scorerSharePct: 50 };
     const without = estimateMonthly(inputs, DEFAULT_UNITS, LIST_PRICE_RATES);
     const withBandwidth = estimateMonthly(
       inputs, { ...DEFAULT_UNITS, scorerBandwidthBytesPerRequest: 10000 }, LIST_PRICE_RATES,
     );
-    expect(withBandwidth.totals.egressGb - without.totals.egressGb).toBeCloseTo(150, 8);
-    expect(line(withBandwidth, "delivery").usd).toBeGreaterThan(line(without, "delivery").usd);
+    expect(withBandwidth.totals.egressGb).toBeCloseTo(without.totals.egressGb, 8);
+    expect(line(withBandwidth, "delivery").usd).toBeCloseTo(line(without, "delivery").usd, 8);
   });
 
   it("does not count scorer bandwidth twice in measured delivery units", () => {

@@ -90,13 +90,13 @@ describe('highScaleIncurredLines', () => {
     expect(kv?.usd).toBeCloseTo((4 / 1e6) * 6.5 + (250_000 / 1e6) * 0.55, 10)
   })
 
-  it('includes scorer bandwidth in delivery cost', () => {
+  it('keeps scorer bandwidth out of delivery cost', () => {
     const lines = highScaleIncurredLines({
       ...base, compute: { ...scorer, bandwidth_bytes: 10e9 }, rates: RATES,
     })
     const delivery = lines.find(line => line.id === 'delivery')!
-    expect(delivery.parts?.[0].usd).toBeCloseTo(1.6)
-    expect(delivery.detail).toContain('20.00 GB')
+    expect(delivery.parts?.[0].usd).toBeCloseTo(0.4)
+    expect(delivery.detail).toContain('10.00 GB')
     expect(delivery.source).toBe('fastly')
   })
 
@@ -113,11 +113,11 @@ describe('highScaleIncurredLines', () => {
     expect(lines.find(line => line.id === 'delivery')).toMatchObject({ usd: null, source: 'none' })
   })
 
-  it('marks delivery unavailable when scorer bandwidth was not measured', () => {
+  it('keeps delivery available when scorer bandwidth was not measured', () => {
     const lines = highScaleIncurredLines({
       ...base, compute: { ...scorer, bandwidth_bytes: null }, rates: RATES,
     })
-    expect(lines.find(line => line.id === 'delivery')).toMatchObject({ usd: null, source: 'none' })
+    expect(lines.find(line => line.id === 'delivery')).toMatchObject({ usd: expect.any(Number), source: 'fastly' })
   })
 
   it('applies the monthly CDN request free tier at its exact boundary', () => {
@@ -214,7 +214,7 @@ describe('highScaleIncurredLines', () => {
     })
     expect(lines.find((l) => l.id === 'compute')?.usd).toBeCloseTo(0.175, 10)
     expect(lines.find((l) => l.id === 'kv')).toMatchObject({ usd: null, source: 'none', detail: 'Needs Fastly stats' })
-    expect(lines.find((l) => l.id === 'delivery')).toMatchObject({ usd: null, source: 'none' })
+    expect(lines.find((l) => l.id === 'delivery')).toMatchObject({ usd: expect.any(Number), source: 'fastly' })
   })
 
   it('omits the scorer lines when session scoring is off', () => {

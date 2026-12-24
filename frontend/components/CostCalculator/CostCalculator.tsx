@@ -365,8 +365,7 @@ export function Results({ s, r }: ResultsProps) {
     .join(' · ')
   const lines = [
     storageLine(storageTierDetail, r.classAPerMonth, r.classBPerMonth, s.rateA, s.rateB, r.costStorage, r.costA, r.costB),
-    deliveryLine(r.cdnEgressGB, r.cdnRequestsPerMonth, 'raw-file reads (1M free)', r.costEgress, r.costCdnRequests,
-      r.scorerRequestsPerMonth > 0 && s.scorerBandwidthBytesPerReq == null),
+    deliveryLine(r.cdnEgressGB, r.cdnRequestsPerMonth, 'raw-file reads (1M free)', r.costEgress, r.costCdnRequests),
     ...r.scorerLines,
   ]
   return (

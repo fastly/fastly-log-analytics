@@ -513,12 +513,11 @@ export function storageLine(detail: string, a: number, b: number, rateA: number,
 }
 
 export function deliveryLine(egressGb: number, requests: number, detail: string,
-  egressUsd: number, requestsUsd: number, missingScorerBandwidth: boolean): EstimateLine {
+  egressUsd: number, requestsUsd: number): EstimateLine {
   return {
     id: "delivery",
     label: "CDN delivery",
-    detail: `${gb(egressGb)} GB (100 GB free) · ${count(requests)} ${detail}${missingScorerBandwidth ? " · Scorer bandwidth unavailable" : ""}`,
-    partial: missingScorerBandwidth,
+    detail: `${gb(egressGb)} GB (100 GB free) · ${count(requests)} ${detail}`,
     ...priced([{ label: "Egress", usd: egressUsd }, { label: "Requests", usd: requestsUsd }]),
   };
 }
@@ -642,7 +641,7 @@ export function estimateMonthly(
   const scorer = scorerVolume(inputs.edgeRequestsPerDay, inputs.scorerSharePct ?? 0, units.scorerBandwidthBytesPerRequest);
   const deliveryGb = month(
     units.deliveryGbPerDay + rawGbPerDay + (probesPerDay * units.clockProbeBytes) / 1e9,
-  ) + scorer.egressGb;
+  );
   const computeRequests = month(
     units.appRequestsPerDay + units.workerRequestsPerFile * F,
   );
@@ -946,8 +945,7 @@ export function estimateMonthly(
     },
     deliveryLine(all.egressGb, all.frontRequests,
       `front reqs (1M free), incl. ${count(probesPerDay)} clock probes/day (${probeIntervalS} s tick / ${FLUSH_CLOCK_INTERVAL_S} s flush)`,
-      egressUsd(all.egressGb), frontUsd(all.frontRequests),
-      scorer.requests > 0 && units.scorerBandwidthBytesPerRequest == null),
+      egressUsd(all.egressGb), frontUsd(all.frontRequests)),
     {
       id: "compute",
       label: "Compute (app + worker)",

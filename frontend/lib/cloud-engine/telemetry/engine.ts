@@ -167,6 +167,7 @@ export type ReadLogsOptions = {
   kind: OpsKind;
   from: string;
   to: string;
+  serviceId?: string;
   signal?: AbortSignal;
   onProgress?: (progress: RunProgress) => void;
   /**
