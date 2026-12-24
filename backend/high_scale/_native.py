@@ -115,14 +115,12 @@ def _load_library() -> ctypes.CDLL | None:
         lib = ctypes.CDLL(str(path))
         lib.hs_fast_version.argtypes = []
         lib.hs_fast_version.restype = ctypes.c_uint32
-        if lib.hs_fast_version() != 1:
+        if lib.hs_fast_version() != 2:
             logger.warning("hs_fast library %s has unsupported ABI version", path)
             return None
         lib.hs_fast_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.hs_fast_free.restype = None
         lib.hs_fast_encode_request_facts_rb_zstd.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
             ctypes.c_char_p,
             ctypes.c_size_t,
             ctypes.c_char_p,
@@ -198,7 +196,6 @@ def encode_request_facts_rb_zstd(
     meta: list[Any] = []
     min_dt: datetime | None = None
     max_dt: datetime | None = None
-    raw_lines_list: list[str] = []
     for row in rows:
         if not isinstance(row, dict) or row.get("_record_kind") == "event":
             return None
@@ -208,7 +205,6 @@ def encode_request_facts_rb_zstd(
         raw_json = row.get("raw_json")
         if not isinstance(raw_json, str) or not raw_json or "\n" in raw_json:
             return None
-        raw_lines_list.append(raw_json)
         ts_val = row.get("timestamp")
         if isinstance(ts_val, str):
             s = ts_val.strip()
@@ -277,6 +273,9 @@ def encode_request_facts_rb_zstd(
                 cmcd_pairs.append((k, v))
         counter = _retrans_counter(row)
         retrans_verified = counter is not None and _verify_retrans_against_raw(raw_json, counter)
+        payload_row = row.copy()
+        for dk in drop_keys:
+            payload_row.pop(dk, None)
         meta.append(
             [
                 event_id,
@@ -289,14 +288,11 @@ def encode_request_facts_rb_zstd(
                 country,
                 client_ip,
                 url,
-                None,
+                payload_row,
                 cmcd_pairs,
                 retrans_verified,
-                None,
             ]
         )
-
-    raw_lines_bytes = "\n".join(raw_lines_list).encode("utf-8")
 
     global _EVENT_NAMESPACE
     if _EVENT_NAMESPACE is None:
@@ -321,8 +317,6 @@ def encode_request_facts_rb_zstd(
     rc = lib.hs_fast_encode_request_facts_rb_zstd(
         cfg_bytes,
         len(cfg_bytes),
-        raw_lines_bytes,
-        len(raw_lines_bytes),
         meta_bytes,
         len(meta_bytes),
         ctypes.byref(out_ptr),

@@ -37,10 +37,9 @@ struct RowMeta(
     String,                        // 7: country
     String,                        // 8: client_ip
     String,                        // 9: url
-    Option<Map<String, Value>>,    // 10: extra_overrides (non-raw fields)
+    Map<String, Value>,            // 10: normalized/enriched row (minus drop-safe core keys)
     Option<Vec<(String, String)>>, // 11: normalized cmcd map pairs
-    bool,                          // 12: has_retrans_in_row
-    Option<String>,                // 13: retrans_val_str (when verified from row)
+    bool,                          // 12: retrans_verified
 );
 
 #[inline]
@@ -364,11 +363,7 @@ fn write_request_row<'a>(
     }
 }
 
-fn encode_impl(
-    cfg_bytes: &[u8],
-    raw_lines: &[u8],
-    meta_bytes: &[u8],
-) -> Result<Vec<u8>, &'static str> {
+fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
     let cfg: Config = serde_json::from_slice(cfg_bytes).map_err(|_| "bad_config")?;
     let metas: Vec<RowMeta> = serde_json::from_slice(meta_bytes).map_err(|_| "bad_meta")?;
     let batch_uuid_raw = sha1::hex_to_16(&cfg.batch_uuid_hex).ok_or("bad_batch_uuid")?;
@@ -397,101 +392,53 @@ fn encode_impl(
         zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
     let mut zstd_out = Vec::with_capacity(metas.len() * 64 + 1024);
 
-    if raw_lines.is_empty() {
-        // Single-parse fast path: Python verified `retrans` and sent the row once in meta.10.
-        let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
-        let mut unknown_map: AHashMap<&str, FieldVal<'_>> = AHashMap::with_capacity(16);
-        let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
-        for meta in &metas {
-            if meta.0.is_empty() {
-                return Err("empty_event_id");
-            }
-            let row_obj = meta.10.as_ref().ok_or("missing_row")?;
-            let nested_obj = match row_obj.get("custom_fields") {
-                None | Some(Value::Null) => None,
-                Some(Value::Object(m)) => Some(m),
-                _ => return Err("bad_custom_fields"),
-            };
+    // Single-parse path: Python normalized/enriched the row, verified `retrans`, and sent it once in meta.10.
+    let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
+    let mut unknown_map: AHashMap<&str, FieldVal<'_>> = AHashMap::with_capacity(16);
+    let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
+    for meta in &metas {
+        if meta.0.is_empty() {
+            return Err("empty_event_id");
+        }
+        let row_obj = &meta.10;
+        let nested_obj = match row_obj.get("custom_fields") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m),
+            _ => return Err("bad_custom_fields"),
+        };
 
-            promoted_vals.fill(None);
-            unknown_map.clear();
-            let mut mask: u32 = 0;
-            let mut insight_mask: u32 = 0;
-            let mut nested_ptype_str = false;
-            let mut top_has_ptype = false;
-            let mut top_ptype_str = false;
-            let mut waf_nested_nonnull: u32 = 0;
-            let mut waf_top_seen: u32 = 0;
-            let mut waf_top_nonnull: u32 = 0;
+        promoted_vals.fill(None);
+        unknown_map.clear();
+        let mut mask: u32 = 0;
+        let mut insight_mask: u32 = 0;
+        let mut nested_ptype_str = false;
+        let mut top_has_ptype = false;
+        let mut top_ptype_str = false;
+        let mut waf_nested_nonnull: u32 = 0;
+        let mut waf_top_seen: u32 = 0;
+        let mut waf_top_nonnull: u32 = 0;
 
-            if let Some(no) = nested_obj {
-                for (k, v) in no {
-                    let ks = k.as_str();
-                    let km = key_meta.get(ks).copied().unwrap_or_default();
-                    mask |= km.presence_bit;
-                    insight_mask |= km.insight_bit;
-                    if km.flags & FLAG_IS_PTYPE != 0 && matches!(v, Value::String(_)) {
-                        nested_ptype_str = true;
-                    }
-                    if km.flags & FLAG_WAF != 0 && !v.is_null() {
-                        waf_nested_nonnull |= 1u32 << km.waf_idx;
-                    }
-                    if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
-                        mask |= cfg.encoding_bit;
-                    }
-                    if km.flags & FLAG_IGNORE_NESTED != 0 {
-                        continue;
-                    }
-                    match value_to_field_val(v)? {
-                        None => {
-                            if km.flags & FLAG_WAF == 0 {
-                                if km.promoted_idx != NO_PROMOTED {
-                                    promoted_vals[km.promoted_idx as usize] =
-                                        Some(FieldVal::Borrowed(""));
-                                } else if !is_cmcd_key(ks) {
-                                    unknown_map.insert(ks, FieldVal::Borrowed(""));
-                                }
-                            }
-                        }
-                        Some(s) => {
-                            if km.promoted_idx != NO_PROMOTED {
-                                promoted_vals[km.promoted_idx as usize] = Some(s);
-                            } else if !is_cmcd_key(ks) {
-                                unknown_map.insert(ks, s);
-                            }
-                        }
-                    }
-                }
-            }
-
-            for (k, v) in row_obj {
+        if let Some(no) = nested_obj {
+            for (k, v) in no {
                 let ks = k.as_str();
                 let km = key_meta.get(ks).copied().unwrap_or_default();
                 mask |= km.presence_bit;
                 insight_mask |= km.insight_bit;
-                if km.flags & FLAG_IS_PTYPE != 0 {
-                    top_has_ptype = true;
-                    top_ptype_str = matches!(v, Value::String(_));
+                if km.flags & FLAG_IS_PTYPE != 0 && matches!(v, Value::String(_)) {
+                    nested_ptype_str = true;
                 }
-                if km.flags & FLAG_WAF != 0 {
-                    let wf = 1u32 << km.waf_idx;
-                    waf_top_seen |= wf;
-                    if !v.is_null() {
-                        waf_top_nonnull |= wf;
-                    }
-                }
-                if km.flags & FLAG_IS_CLIENT_IP != 0 {
-                    mask |= cfg.ip_bit;
+                if km.flags & FLAG_WAF != 0 && !v.is_null() {
+                    waf_nested_nonnull |= 1u32 << km.waf_idx;
                 }
                 if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
                     mask |= cfg.encoding_bit;
                 }
-                if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
+                if km.flags & FLAG_IGNORE_NESTED != 0 {
                     continue;
                 }
                 match value_to_field_val(v)? {
                     None => {
-                        if km.flags & FLAG_WAF == 0 && km.insight_bit != 0 {
+                        if km.flags & FLAG_WAF == 0 {
                             if km.promoted_idx != NO_PROMOTED {
                                 promoted_vals[km.promoted_idx as usize] =
                                     Some(FieldVal::Borrowed(""));
@@ -509,216 +456,96 @@ fn encode_impl(
                     }
                 }
             }
-
-            if if top_has_ptype {
-                top_ptype_str
-            } else {
-                nested_ptype_str
-            } {
-                insight_mask |= cfg.proxy_type_bit;
-            }
-            if insight_mask != 0 {
-                mask |= cfg.map_verified_bit;
-            }
-            for (idx, &(_, bit)) in cfg.waf_rule_fields.iter().enumerate() {
-                let wf = 1u32 << idx;
-                let nonnull = if (waf_top_seen & wf) != 0 {
-                    (waf_top_nonnull & wf) != 0
-                } else {
-                    (waf_nested_nonnull & wf) != 0
-                };
-                if nonnull {
-                    mask |= bit;
-                }
-            }
-            if meta.12 {
-                mask |= cfg.retrans_bit;
-            }
-
-            write_request_row(
-                &mut rb,
-                &cfg,
-                &batch_uuid_rb,
-                &event_ns,
-                meta,
-                mask,
-                insight_mask,
-                &mut promoted_vals,
-                &mut unknown_map,
-                &mut keys_buf,
-                &insight_slots,
-                enc_idx,
-                ce_idx,
-                enc_captured_idx,
-                insight_captured_idx,
-                ptype_idx,
-            );
         }
-    } else {
-        // Legacy path when raw JSON lines are supplied directly alongside optional extra_overrides.
-        let mut lines_iter = raw_lines.split(|&b| b == b'\n');
-        for meta in &metas {
-            let raw_line_bytes = lines_iter.next().ok_or("line_count_mismatch")?;
-            let raw_line = std::str::from_utf8(raw_line_bytes).map_err(|_| "bad_utf8")?;
-            let parsed: Value = serde_json::from_slice(raw_line_bytes).map_err(|_| "bad_json")?;
-            let raw_obj = parsed.as_object().ok_or("row_not_object")?;
-            let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
 
-            if meta.0.is_empty() {
-                return Err("empty_event_id");
+        for (k, v) in row_obj {
+            let ks = k.as_str();
+            let km = key_meta.get(ks).copied().unwrap_or_default();
+            mask |= km.presence_bit;
+            insight_mask |= km.insight_bit;
+            if km.flags & FLAG_IS_PTYPE != 0 {
+                top_has_ptype = true;
+                top_ptype_str = matches!(v, Value::String(_));
             }
-
-            let extra_obj = meta.10.as_ref();
-            let cf_top = extra_obj
-                .and_then(|eo| eo.get("custom_fields"))
-                .or_else(|| raw_obj.get("custom_fields"));
-            let nested_obj = match cf_top {
-                None | Some(Value::Null) => None,
-                Some(Value::Object(m)) => Some(m),
-                _ => return Err("bad_custom_fields"),
-            };
-
-            let mut mask: u32 = 0;
-            let has_key = |k: &str| -> bool {
-                extra_obj.is_some_and(|eo| eo.contains_key(k))
-                    || raw_obj.contains_key(k)
-                    || nested_obj.is_some_and(|no| no.contains_key(k))
-            };
-            for (name, bit) in &cfg.presence_bits {
-                if has_key(name) {
-                    mask |= *bit;
+            if km.flags & FLAG_WAF != 0 {
+                let wf = 1u32 << km.waf_idx;
+                waf_top_seen |= wf;
+                if !v.is_null() {
+                    waf_top_nonnull |= wf;
                 }
             }
-            let mut insight_mask: u32 = 0;
-            for (name, bit) in &cfg.insight_bits {
-                if has_key(name) {
-                    insight_mask |= *bit;
-                }
-            }
-            let p_type_val = match extra_obj.and_then(|eo| eo.get("p_type")) {
-                Some(v) => Some(v),
-                None => match raw_obj.get("p_type") {
-                    Some(v) => Some(v),
-                    None => nested_obj.and_then(|no| no.get("p_type")),
-                },
-            };
-            if matches!(p_type_val, Some(Value::String(_))) {
-                insight_mask |= cfg.proxy_type_bit;
-            }
-            if insight_mask != 0 {
-                mask |= cfg.map_verified_bit;
-            }
-            for (name, bit) in &cfg.waf_rule_fields {
-                let v = match extra_obj.and_then(|eo| eo.get(name)) {
-                    Some(v) => Some(v),
-                    None => match raw_obj.get(name) {
-                        Some(v) => Some(v),
-                        None => nested_obj.and_then(|no| no.get(name)),
-                    },
-                };
-                if let Some(val) = v {
-                    if !val.is_null() {
-                        mask |= *bit;
-                    }
-                }
-            }
-            if extra_obj.is_some_and(|eo| eo.contains_key("client_ip"))
-                || raw_obj.contains_key("client_ip")
-            {
+            if km.flags & FLAG_IS_CLIENT_IP != 0 {
                 mask |= cfg.ip_bit;
             }
-            if has_key("content_encoding") {
+            if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
                 mask |= cfg.encoding_bit;
             }
-            if meta.12 {
-                mask |= cfg.retrans_bit;
+            if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
+                continue;
             }
-
-            let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
-            let mut unknown_map: AHashMap<&str, FieldVal<'_>> = AHashMap::new();
-            if let Some(no) = nested_obj {
-                for (k, v) in no {
-                    let ks = k.as_str();
-                    let km = key_meta.get(ks).copied().unwrap_or_default();
-                    if km.flags & FLAG_IGNORE_NESTED != 0 {
-                        continue;
-                    }
-                    match value_to_field_val(v)? {
-                        None => {
-                            if km.flags & FLAG_WAF == 0 {
-                                if km.promoted_idx != NO_PROMOTED {
-                                    promoted_vals[km.promoted_idx as usize] =
-                                        Some(FieldVal::Borrowed(""));
-                                } else if !is_cmcd_key(ks) {
-                                    unknown_map.insert(ks, FieldVal::Borrowed(""));
-                                }
-                            }
-                        }
-                        Some(s) => {
-                            if km.promoted_idx != NO_PROMOTED {
-                                promoted_vals[km.promoted_idx as usize] = Some(s);
-                            } else if !is_cmcd_key(ks) {
-                                unknown_map.insert(ks, s);
-                            }
+            match value_to_field_val(v)? {
+                None => {
+                    if km.flags & FLAG_WAF == 0 && km.insight_bit != 0 {
+                        if km.promoted_idx != NO_PROMOTED {
+                            promoted_vals[km.promoted_idx as usize] = Some(FieldVal::Borrowed(""));
+                        } else if !is_cmcd_key(ks) {
+                            unknown_map.insert(ks, FieldVal::Borrowed(""));
                         }
                     }
                 }
-            }
-            macro_rules! apply_top {
-                ($map:expr) => {
-                    for (k, v) in $map {
-                        let ks = k.as_str();
-                        let km = key_meta.get(ks).copied().unwrap_or_default();
-                        if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
-                            continue;
-                        }
-                        match value_to_field_val(v)? {
-                            None => {
-                                if km.flags & FLAG_WAF == 0 && (insight_mask & km.insight_bit) != 0
-                                {
-                                    if km.promoted_idx != NO_PROMOTED {
-                                        promoted_vals[km.promoted_idx as usize] =
-                                            Some(FieldVal::Borrowed(""));
-                                    } else if !is_cmcd_key(ks) {
-                                        unknown_map.insert(ks, FieldVal::Borrowed(""));
-                                    }
-                                }
-                            }
-                            Some(s) => {
-                                if km.promoted_idx != NO_PROMOTED {
-                                    promoted_vals[km.promoted_idx as usize] = Some(s);
-                                } else if !is_cmcd_key(ks) {
-                                    unknown_map.insert(ks, s);
-                                }
-                            }
-                        }
+                Some(s) => {
+                    if km.promoted_idx != NO_PROMOTED {
+                        promoted_vals[km.promoted_idx as usize] = Some(s);
+                    } else if !is_cmcd_key(ks) {
+                        unknown_map.insert(ks, s);
                     }
-                };
+                }
             }
-            apply_top!(raw_obj);
-            if let Some(eo) = extra_obj {
-                apply_top!(eo);
-            }
-
-            write_request_row(
-                &mut rb,
-                &cfg,
-                &batch_uuid_rb,
-                &event_ns,
-                meta,
-                mask,
-                insight_mask,
-                &mut promoted_vals,
-                &mut unknown_map,
-                &mut keys_buf,
-                &insight_slots,
-                enc_idx,
-                ce_idx,
-                enc_captured_idx,
-                insight_captured_idx,
-                ptype_idx,
-            );
         }
+
+        if if top_has_ptype {
+            top_ptype_str
+        } else {
+            nested_ptype_str
+        } {
+            insight_mask |= cfg.proxy_type_bit;
+        }
+        if insight_mask != 0 {
+            mask |= cfg.map_verified_bit;
+        }
+        for (idx, &(_, bit)) in cfg.waf_rule_fields.iter().enumerate() {
+            let wf = 1u32 << idx;
+            let nonnull = if (waf_top_seen & wf) != 0 {
+                (waf_top_nonnull & wf) != 0
+            } else {
+                (waf_nested_nonnull & wf) != 0
+            };
+            if nonnull {
+                mask |= bit;
+            }
+        }
+        if meta.12 {
+            mask |= cfg.retrans_bit;
+        }
+
+        write_request_row(
+            &mut rb,
+            &cfg,
+            &batch_uuid_rb,
+            &event_ns,
+            meta,
+            mask,
+            insight_mask,
+            &mut promoted_vals,
+            &mut unknown_map,
+            &mut keys_buf,
+            &insight_slots,
+            enc_idx,
+            ce_idx,
+            enc_captured_idx,
+            insight_captured_idx,
+            ptype_idx,
+        );
     }
 
     zstd_out.clear();
@@ -732,7 +559,7 @@ fn encode_impl(
 
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    1
+    2
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_rb_zstd`.
@@ -746,7 +573,7 @@ pub unsafe extern "C" fn hs_fast_free(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Encodes a batch of request_facts rows from raw JSON lines + per-row metadata into
+/// Encodes a batch of request_facts rows from normalized per-row metadata into
 /// zstd-compressed ClickHouse RowBinary. Returns 0 on success, non-zero to fall back to Python.
 ///
 /// # Safety
@@ -756,8 +583,6 @@ pub unsafe extern "C" fn hs_fast_free(ptr: *mut u8, len: usize) {
 pub unsafe extern "C" fn hs_fast_encode_request_facts_rb_zstd(
     cfg_ptr: *const u8,
     cfg_len: usize,
-    raw_lines_ptr: *const u8,
-    raw_lines_len: usize,
     meta_ptr: *const u8,
     meta_len: usize,
     out_ptr: *mut *mut u8,
@@ -767,13 +592,8 @@ pub unsafe extern "C" fn hs_fast_encode_request_facts_rb_zstd(
         return 1;
     }
     let cfg = slice::from_raw_parts(cfg_ptr, cfg_len);
-    let raw_lines = if raw_lines_ptr.is_null() || raw_lines_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(raw_lines_ptr, raw_lines_len)
-    };
     let meta = slice::from_raw_parts(meta_ptr, meta_len);
-    match encode_impl(cfg, raw_lines, meta) {
+    match encode_impl(cfg, meta) {
         Ok(compressed) => {
             let mut boxed = compressed.into_boxed_slice();
             *out_len = boxed.len();
@@ -818,6 +638,11 @@ mod tests {
         ] {
             assert_eq!(format_i64_stack(n, &mut buf), n.to_string().as_bytes());
         }
+    }
+
+    #[test]
+    fn hs_fast_abi_version_is_2() {
+        assert_eq!(hs_fast_version(), 2);
     }
 
     #[test]
