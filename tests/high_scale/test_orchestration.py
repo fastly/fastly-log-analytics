@@ -3129,6 +3129,13 @@ def server() -> Iterator[_Server]:
         rows += [_row("svc-b", f"/b/{i}", 10 + i, BATCH_B, f"198.51.100.{i + 1}", f"sess-b{i}") for i in range(7)]
         rows += [_row("svc-a", "/a/noip", 5, BATCH_A, "", "")]
         srv.admin_sql("INSERT INTO request_facts FORMAT JSONEachRow", "\n".join(json.dumps(r) for r in rows))
+        srv.admin_sql(
+            "INSERT INTO slo_burn_5m (service_id, window_start, batch_id, total_requests, error_requests) "
+            "SELECT service_id, toStartOfFiveMinutes(event_timestamp), batch_id, toUInt64(count()), "
+            "toUInt64(countIf(toInt32OrZero(custom_fields['status']) >= 500)) "
+            "FROM request_facts WHERE publication_state = 'visible' "
+            "GROUP BY service_id, toStartOfFiveMinutes(event_timestamp), batch_id"
+        )
         rum = {
             "service_id": "svc-a", "event_id": str(uuid.uuid4()), "event_timestamp": NOW.isoformat(),
             "ingest_timestamp": NOW.isoformat(), "batch_id": BATCH_A_RUM, "publication_state": "visible",
@@ -6403,36 +6410,38 @@ def test_console_view_merges_promoted_cf_columns_without_exposing_or_unmasking()
         ("_cf_cache", "cache"),
         ("_cf_client_ip", "client_ip"),
     ]
-    db = Session()
-    db.query(
-        "CREATE TABLE high_scale_batch_publications "
-        "(service_id String, batch_id String, domain String, publication_state String) "
-        "ENGINE=ReplacingMergeTree ORDER BY (service_id, batch_id)"
-    )
-    db.query("INSERT INTO high_scale_batch_publications VALUES ('svc', 'b1', 'request', 'visible')")
-    db.query(
-        "CREATE TABLE request_facts (service_id String, batch_id String, publication_state String, "
-        "custom_fields Map(String, String), cmcd Map(String, String), "
-        "_cf_status String, _cf_method String, _cf_pop String, _cf_cache String, _cf_client_ip String) ENGINE=Memory"
-    )
-    db.query(
-        "INSERT INTO request_facts VALUES "
-        "('svc', 'b1', 'visible', map('lt_run', 'r1'), map(), '200', 'GET', 'IAD', 'MISS', '192.0.2.1')"
-    )
-    for masked in (False, True):
-        view_name = f"cv_{int(masked)}"
-        db.query(f"CREATE VIEW {view_name} AS {_view_select('default', 'request_facts', cols, 'svc', masked, promoted_cf_cols=promoted)}")
-        row = json.loads(
-            str(
-                db.query(
-                    f"SELECT custom_fields['status'] AS st, custom_fields['method'] AS m, "
-                    f"custom_fields['pop'] AS p, custom_fields['cache'] AS c, "
-                    f"custom_fields['client_ip'] AS ip, custom_fields['lt_run'] AS rid FROM {view_name}",
-                    "JSON",
-                )
+    with Session() as db:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, batch_id String, domain String, publication_state String) "
+            "ENGINE=ReplacingMergeTree ORDER BY (service_id, batch_id)"
+        )
+        db.query("INSERT INTO high_scale_batch_publications VALUES ('svc', 'b1', 'request', 'visible')")
+        db.query(
+            "CREATE TABLE request_facts (service_id String, batch_id String, publication_state String, "
+            "custom_fields Map(String, String), cmcd Map(String, String), "
+            "_cf_status String, _cf_method String, _cf_pop String, _cf_cache String, _cf_client_ip String) ENGINE=Memory"
+        )
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            "('svc', 'b1', 'visible', map('lt_run', 'r1'), map(), '200', 'GET', 'IAD', 'MISS', '192.0.2.1')"
+        )
+        for masked in (False, True):
+            view_name = f"cv_{int(masked)}"
+            db.query(
+                f"CREATE VIEW {view_name} AS {_view_select('default', 'request_facts', cols, 'svc', masked, promoted_cf_cols=promoted)}"
             )
-        )["data"][0]
-        assert (row["st"], row["m"], row["p"], row["c"], row["rid"]) == ("200", "GET", "IAD", "MISS", "r1")
-        assert row["ip"] == (REDACTED if masked else "192.0.2.1")
-        desc = json.loads(str(db.query(f"DESCRIBE TABLE {view_name}", "JSON")))["data"]
-        assert not any(col["name"].startswith("_cf_") for col in desc)
+            row = json.loads(
+                str(
+                    db.query(
+                        f"SELECT custom_fields['status'] AS st, custom_fields['method'] AS m, "
+                        f"custom_fields['pop'] AS p, custom_fields['cache'] AS c, "
+                        f"custom_fields['client_ip'] AS ip, custom_fields['lt_run'] AS rid FROM {view_name}",
+                        "JSON",
+                    )
+                )
+            )["data"][0]
+            assert (row["st"], row["m"], row["p"], row["c"], row["rid"]) == ("200", "GET", "IAD", "MISS", "r1")
+            assert row["ip"] == (REDACTED if masked else "192.0.2.1")
+            desc = json.loads(str(db.query(f"DESCRIBE TABLE {view_name}", "JSON")))["data"]
+            assert not any(col["name"].startswith("_cf_") for col in desc)

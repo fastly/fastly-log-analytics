@@ -1733,13 +1733,18 @@ def test_complete_capture_evaluates_every_insight(traffic: _Fixture, monkeypatch
     monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
     monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
     monkeypatch.setattr("backend.utils.pop_utils.get_pop_lat_lon_map", lambda: {"SJC": (37.36, -121.93)})
+    db_name = f"test_complete_capture_{uuid.uuid4().hex}"
     with Session() as db:
-        db.query(
-            "SET session_timezone='UTC'; SET date_time_input_format='best_effort'; "
-            "SET max_threads=1; SET output_format_json_quote_64bit_integers=0"
-        )
-        db.query(traffic.seed)
-        cards = _insight_cards(SimpleNamespace(service_id=SERVICE, client=EmbeddedInsightClient(db)))
+        db.query(f"CREATE DATABASE {db_name}; USE {db_name}")
+        try:
+            db.query(
+                "SET session_timezone='UTC'; SET date_time_input_format='best_effort'; "
+                "SET max_threads=1; SET output_format_json_quote_64bit_integers=0"
+            )
+            db.query(traffic.seed)
+            cards = _insight_cards(SimpleNamespace(service_id=SERVICE, client=EmbeddedInsightClient(db)))
+        finally:
+            db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")
     assert set(cards) == {definition.id for definition in registry.get_all()}
     assert not {k: c["summary"] for k, c in cards.items() if c.get("not_evaluated") or c["severity"] == "error"}
     _assert_planted_anomalies(cards)
@@ -2850,7 +2855,7 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
 
 
 @pytest.mark.no_postgres
-def test_performance_summary_ttl_columns_upgrade_is_safe_and_idempotent(tmp_path: Path) -> None:
+def test_performance_summary_ttl_columns_upgrade_is_safe_and_idempotent() -> None:
     import json
 
     from backend.high_scale.archive.clickhouse_batch import promote_cf_columns_and_mvs
@@ -2888,44 +2893,46 @@ def test_performance_summary_ttl_columns_upgrade_is_safe_and_idempotent(tmp_path
             assert alters == []
 
     chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session(str(tmp_path))
-    try:
-        db.query(
-            "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
-            "component_count UInt64, edge_processing_sum_ms Float64, origin_wait_sum_ms Float64, "
-            "origin_download_sum_ms Float64, client_download_sum_ms Float64, batch_id UUID, "
-            "publication_state String, first_byte_count UInt64 DEFAULT 0, last_byte_count UInt64 DEFAULT 0, "
-            "semantic_version UInt8 DEFAULT 1) ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
-        )
-        db.query(
-            "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:00:00', "
-            "5, 10.0, 20.0, 5.0, 15.0, '00000000-0000-0000-0000-0000000000aa', 'visible', 5, 5, 3)"
-        )
+    db_name = f"test_perf_ttl_{uuid.uuid4().hex}"
+    with chdb.Session() as db:
+        db.query(f"CREATE DATABASE {db_name}; USE {db_name}")
+        try:
+            db.query(
+                "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
+                "component_count UInt64, edge_processing_sum_ms Float64, origin_wait_sum_ms Float64, "
+                "origin_download_sum_ms Float64, client_download_sum_ms Float64, batch_id UUID, "
+                "publication_state String, first_byte_count UInt64 DEFAULT 0, last_byte_count UInt64 DEFAULT 0, "
+                "semantic_version UInt8 DEFAULT 1) ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
+            )
+            db.query(
+                "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:00:00', "
+                "5, 10.0, 20.0, 5.0, 15.0, '00000000-0000-0000-0000-0000000000aa', 'visible', 5, 5, 3)"
+            )
 
-        class _ChdbClient:
-            def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
-                out = db.query(sql, "JSONEachRow")
-                return [json.loads(line) for line in str(out).splitlines() if line.strip()]
+            class _ChdbClient:
+                def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+                    out = db.query(sql, "JSONEachRow")
+                    return [json.loads(line) for line in str(out).splitlines() if line.strip()]
 
-        ch = _ChdbClient()
-        promote_cf_columns_and_mvs(ch)  # type: ignore[arg-type]
-        promote_cf_columns_and_mvs(ch)  # type: ignore[arg-type]
-        rows = ch.execute(
-            "SELECT semantic_version, ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
-            "FROM performance_minute_summary"
-        )
-        assert rows == [
-            {
-                "semantic_version": 3,
-                "ttl_lt_60s": 0,
-                "ttl_1m_1h": 0,
-                "ttl_1h_1d": 0,
-                "ttl_gt_1d": 0,
-                "ttl_semantic_version": 0,
-            }
-        ]
-    finally:
-        db.close()
+            ch = _ChdbClient()
+            promote_cf_columns_and_mvs(ch)  # type: ignore[arg-type]
+            promote_cf_columns_and_mvs(ch)  # type: ignore[arg-type]
+            rows = ch.execute(
+                "SELECT semantic_version, ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version "
+                "FROM performance_minute_summary"
+            )
+            assert rows == [
+                {
+                    "semantic_version": 3,
+                    "ttl_lt_60s": 0,
+                    "ttl_1m_1h": 0,
+                    "ttl_1h_1d": 0,
+                    "ttl_gt_1d": 0,
+                    "ttl_semantic_version": 0,
+                }
+            ]
+        finally:
+            db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")
 
 
 @pytest.mark.no_postgres

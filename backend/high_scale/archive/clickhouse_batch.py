@@ -93,9 +93,9 @@ def apply_schema_files(execute: Callable[[str], object], log: logging.Logger, me
         if not path.exists():
             continue
         content = prepare_schema_sql(path.read_text("utf-8"))
-        for raw_stmt in content.split(";"):
-            lines = [line for line in raw_stmt.splitlines() if not line.lstrip().startswith("--")]
-            stmt = "\n".join(lines).strip()
+        cleaned = "\n".join(line for line in content.splitlines() if not line.lstrip().startswith("--"))
+        for raw_stmt in cleaned.split(";"):
+            stmt = raw_stmt.strip()
             if stmt:
                 try:
                     execute(stmt)
