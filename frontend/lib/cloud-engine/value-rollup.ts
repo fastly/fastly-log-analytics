@@ -5,8 +5,12 @@ import {
   loadWellKnownBots,
   type WellKnownBot,
 } from "./bots/classify";
-import { cacheOutcome, cacheRatio, type CacheOutcome } from "./cache-state";
-import type { PrefetchedRollupManifest, Rollup, RollupResult, RollupValue } from "./dashboard/rollup-query";
+import { parquetMetadata } from "hyparquet";
+import { cacheOutcome, cacheRatio, isBlankCacheState, type CacheOutcome } from "./cache-state";
+import { readColumns } from "./dashboard/parquet";
+import type {
+  PrefetchedRollupManifest, Rollup, RollupAgg, RollupResidual, RollupResult, RollupValue,
+} from "./dashboard/rollup-query";
 import {
   allCacheOutcomesKnown,
   CACHE_V2_COLUMN,
@@ -19,6 +23,10 @@ import {
 } from "./dashboard/rollup-query";
 import { normalizeProtocolBucket, parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
+import {
+  getOrCreateAgg, parquetKind, toBoolean, toFiniteNumber, type ParquetKind,
+} from "./residual-primitives";
+import { sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 import {
   hasFilterValues, singleLowCardFilter, VALUE_ROLLUP_SECTIONS, type FilteredRollupFilter,
 } from "./rollup-sections";
@@ -102,7 +110,7 @@ export function valueRollupEligible(path: string, body: ValueRollupBody): boolea
   if (hasFilterValues(body.filters, body.custom_filters)) {
     if (!Array.isArray(body.sections) || body.sections.length === 0) return false;
     if (!body.sections.every((section) => FILTERED_VALUE_SECTIONS.has(section))) return false;
-    return singleLowCardFilter(body.filters, body.custom_filters, body) !== null;
+    return singleLowCardFilter(body.filters, body.custom_filters, body, { requireHourAlignment: false }) !== null;
   }
   const servable = new Set<string>(VALUE_ROLLUP_SECTIONS);
   return Array.isArray(body.sections) && body.sections.length > 0 &&
@@ -820,15 +828,253 @@ export const VALUE_FILTERED_SUMMARY_SPEC = defineSummarySpec({
   fields: {
     ins_source: ["!sampling:unsampled_v2"],
   },
+  wholeBelowBytes: 512 * 1024,
 });
 
+const FILTERED_SERIES_STEP_MS = 300_000;
+const FILTERED_DAY_MS = 86_400_000;
+const FILTERED_RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
+const FILTERED_PARQUET_KIND_POLICY = { boolean: true, int32: true, float32: true } as const;
+const FILTERED_VALUE_METRICS = ["cache", "shield", "proto", "tls", "is_ipv6"] as const;
+const FILTERED_CACHE_CLASS: Record<CacheOutcome, string> = {
+  hit: "HIT", miss: "MISS", pass: "PASS", synthetic: "SYNTH", error: "ERROR", other: "OTHER",
+};
+
+function matchesFilteredValue(filter: FilteredRollupFilter, raw: unknown): boolean {
+  if (raw == null) return false;
+  if (filter.field === "edge") {
+    const flag = toBoolean(raw);
+    return flag !== null && (flag ? "true" : "false") === filter.value;
+  }
+  if (filter.field === "content_type") {
+    if (typeof raw !== "string") return false;
+    const base = raw.split(";")[0].trim().toLowerCase();
+    return base !== "" && base === filter.value;
+  }
+  let text: string | null = null;
+  if (typeof raw === "string") text = raw;
+  else if (typeof raw === "number" || typeof raw === "bigint") text = String(raw);
+  else if (typeof raw === "boolean") text = raw ? "true" : "false";
+  return text !== null && text !== "" && text === filter.value;
+}
+
+function residualProtoBucket(raw: unknown): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const lower = trimmed.toLowerCase();
+  if (trimmed === "" || lower === "-" || lower === "null") return "";
+  const bucket = normalizeProtocolBucket(trimmed);
+  return bucket === "HTTP/3" || bucket === "HTTP/2" || bucket === "HTTP/1.1" ? bucket : "Other";
+}
+
+function residualTlsState(raw: unknown): "true" | "false" | null {
+  if (typeof raw === "boolean") return raw ? "true" : "false";
+  if (typeof raw !== "string") return null;
+  if (raw === "") return "false";
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "" || trimmed === "-" || trimmed === "null") return null;
+  return "true";
+}
+
+function residualIpv6State(raw: unknown): "true" | "false" | null {
+  if (typeof raw === "boolean") return raw ? "true" : "false";
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed === "true" ? "true" : trimmed === "false" ? "false" : null;
+}
+
+function getOrCreateFilteredValue(
+  table: Map<string, Map<string, Map<number, RollupValue>>>,
+  field: string,
+  key: string,
+  bucket: number,
+): RollupValue {
+  let byKey = table.get(field);
+  if (!byKey) {
+    byKey = new Map();
+    table.set(field, byKey);
+  }
+  let byBucket = byKey.get(key);
+  if (!byBucket) {
+    byBucket = new Map();
+    byKey.set(key, byBucket);
+  }
+  let sums = byBucket.get(bucket);
+  if (!sums) {
+    sums = emptyValue();
+    byBucket.set(bucket, sums);
+  }
+  return sums;
+}
+
+function createFilteredValueResidual(filter: FilteredRollupFilter): RollupResidual {
+  const columns = [...new Set([
+    "timestamp",
+    filter.field,
+    "cache",
+    "edge",
+    "resp_bytes",
+    "elapsed",
+    "proto",
+    "tls",
+    "is_ipv6",
+    "sample_prob",
+    "_fla_source_fields_v1",
+  ])];
+  const frKey = `filtered_rollups/${filter.field}`;
+  const fvFields = FILTERED_VALUE_METRICS.map((metric) => `${filter.field}:${metric}`);
+  const keys = new Set<string>([
+    frKey,
+    ...fvFields.map((field) => `filtered_value/${field}`),
+    VALUE_UNSAMPLED_COVERAGE,
+    VALUE_RAW_ONLY,
+  ]);
+  const [cacheField, shieldField, protoField, tlsField, ipv6Field] = fvFields;
+  const keyCache = new Map<string, string>();
+  const encodedKey = (dimVal: string): string => {
+    let encoded = keyCache.get(dimVal);
+    if (encoded === undefined) {
+      encoded = JSON.stringify([filter.value, dimVal]);
+      keyCache.set(dimVal, encoded);
+    }
+    return encoded;
+  };
+  return {
+    id: `value-filtered-residual-v1:${filter.field}=${filter.value}`,
+    columns,
+    maxBytes: FILTERED_RESIDUAL_MAX_BYTES,
+    keys,
+    accumulate(fromMs, toMs) {
+      const frValues = new Map<string, RollupAgg>();
+      const filteredValue = new Map<string, Map<string, Map<number, RollupValue>>>();
+      let unsampled = true;
+      const samplingMarkers = new Map<unknown, boolean | null>();
+      return {
+        async add(file) {
+          const kinds = new Map<string, ParquetKind>(
+            parquetMetadata(file).schema.slice(1).map((element) => [
+              element.name,
+              parquetKind(element, FILTERED_PARQUET_KIND_POLICY),
+            ]),
+          );
+          if (kinds.get("timestamp") !== "ts") return;
+          const presentCols = columns.filter((name) => kinds.get(name));
+          const { rows, columns: colMap } = await readColumns(file, presentCols);
+          const empty: ArrayLike<unknown> = { length: rows };
+          const ts = colMap.get("timestamp") ?? empty;
+          const filterCol = colMap.get(filter.field) ?? empty;
+          const cacheCol = colMap.get("cache") ?? empty;
+          const edgeCol = colMap.get("edge") ?? empty;
+          const respBytesCol = colMap.get("resp_bytes") ?? empty;
+          const elapsedCol = colMap.get("elapsed") ?? empty;
+          const protoCol = colMap.get("proto") ?? empty;
+          const tlsCol = colMap.get("tls") ?? empty;
+          const ipv6Col = colMap.get("is_ipv6") ?? empty;
+          const sampleProb = colMap.get("sample_prob") ?? empty;
+          const sourceMarkers = colMap.get("_fla_source_fields_v1") ?? empty;
+          const sampleProbKind = kinds.get("sample_prob");
+
+          for (let i = 0; i < rows; i++) {
+            const tsMs = toFiniteNumber(ts[i]);
+            if (tsMs === null || tsMs < fromMs || tsMs >= toMs) continue;
+
+            if (unsampled) {
+              const marker = sourceMarkers[i];
+              if (!samplingMarkers.has(marker)) {
+                if (samplingMarkers.size >= 128) unsampled = false;
+                else samplingMarkers.set(marker, sourceMarkerCompleteProbabilityV2(marker));
+              }
+              const enabled = samplingMarkers.get(marker);
+              const prob = sampleProb[i];
+              if (
+                enabled == null ||
+                (sampleProbKind !== undefined && sampleProbKind !== "f") ||
+                (enabled ? prob !== 1 : prob != null)
+              ) {
+                unsampled = false;
+              }
+            }
+
+            if (!matchesFilteredValue(filter, filterCol[i])) continue;
+
+            const body = toFiniteNumber(respBytesCol[i]);
+            const bodyInt = body !== null ? Math.trunc(body) : 0;
+            const elapsedVal = toFiniteNumber(elapsedCol[i]);
+            const edgeBool = toBoolean(edgeCol[i]);
+            const cacheCell = cacheCol[i];
+            const rawCache = typeof cacheCell === "string" && cacheCell.length > 0 ? cacheCell : null;
+            const outcome = rawCache && !isBlankCacheState(rawCache) ? cacheOutcome(rawCache) : null;
+            const cls = outcome ? FILTERED_CACHE_CLASS[outcome] : "";
+
+            const agg = getOrCreateAgg(frValues, filter.value);
+            agg.requests += 1;
+            agg.respBytes += bodyInt;
+            if (outcome === "hit") {
+              agg.cacheHits += 1;
+              agg.hitRequests += 1;
+            } else if (outcome === "miss") {
+              agg.missRequests += 1;
+            } else if (outcome === "pass") {
+              agg.passRequests += 1;
+            } else if (outcome === "error") {
+              agg.errorRequests += 1;
+            }
+
+            const day = Math.floor(tsMs / FILTERED_DAY_MS) * FILTERED_DAY_MS;
+            const clsKey = encodedKey(cls);
+            const vCache = getOrCreateFilteredValue(filteredValue, cacheField, clsKey, day);
+            vCache.requests += 1;
+            if (body !== null) {
+              vCache.respBytes += bodyInt;
+              vCache.bytesCount += 1;
+            }
+            if (elapsedVal !== null) {
+              vCache.elapsedSum += elapsedVal;
+              vCache.elapsedCount += 1;
+            }
+            if (edgeBool === false) {
+              getOrCreateFilteredValue(filteredValue, shieldField, clsKey, day).requests += 1;
+            }
+            const step = Math.floor(tsMs / FILTERED_SERIES_STEP_MS) * FILTERED_SERIES_STEP_MS;
+            getOrCreateFilteredValue(filteredValue, protoField, encodedKey(residualProtoBucket(protoCol[i])), step).requests += 1;
+            const tlsState = residualTlsState(tlsCol[i]);
+            if (tlsState !== null) {
+              getOrCreateFilteredValue(filteredValue, tlsField, encodedKey(tlsState), day).requests += 1;
+            }
+            const ipv6State = residualIpv6State(ipv6Col[i]);
+            if (ipv6State !== null) {
+              getOrCreateFilteredValue(filteredValue, ipv6Field, encodedKey(ipv6State), day).requests += 1;
+            }
+          }
+        },
+        finish(): Rollup {
+          return {
+            dims: new Map(),
+            series: new Map(),
+            seriesStepMs: FILTERED_SERIES_STEP_MS,
+            fields: new Map(),
+            truncated: new Set(),
+            groups: new Map([["filtered_rollups", new Map([[filter.field, frValues]])]]),
+            present: new Set([
+              frKey,
+              ...fvFields.map((field) => `filtered_value/${field}`),
+              VALUE_RAW_ONLY,
+              ...(unsampled ? [VALUE_UNSAMPLED_COVERAGE] : []),
+            ]),
+            filteredValue,
+          };
+        },
+      };
+    },
+  };
+}
+
 /**
- * Answers an unfiltered Cloud /fastly-value read (or an hour-aligned single
- * low-cardinality filtered overview/caching/network read) from v3 summaries, or
- * returns null when the raw scan must: unsupported filters, summaries written
- * before the `value` / `filtered_value` rows a section reads, a chart interval
- * other than a day for a section with a series, or a range the summaries don't
- * cover (see `queryRollup`).
+ * Answers an unfiltered Cloud /fastly-value read (or a single low-cardinality
+ * filtered overview/caching/network read, using boundary/open-hour residuals)
+ * from v3 summaries, or returns null when the raw scan must: unsupported
+ * filters, summaries written before the `value` / `filtered_value` rows a
+ * section reads, a chart interval other than a day for a section with a series,
+ * or a range the summaries (and residual budget) don't cover (see `queryRollup`).
  */
 export async function valueFromRollup(
   path: string,
@@ -844,10 +1090,12 @@ export async function valueFromRollup(
   const toMs = parseEpochMs(body.end_time ?? undefined);
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
   if (hasFilterValues(body.filters, body.custom_filters)) {
-    const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
+    const filter = singleLowCardFilter(body.filters, body.custom_filters, body, { requireHourAlignment: false });
     if (!filter) return null;
-    const filteredSpec = spec === undefined ? VALUE_FILTERED_SUMMARY_SPEC : spec;
     const reqSections = (body.sections ?? []) as (keyof ValueSummary)[];
+    const daily = (CHART_INTERVAL_SECONDS[body.chart_interval ?? "1 day"] ?? 86400) === 86400;
+    if (reqSections.includes("caching") && !daily) return null;
+    const filteredSpec = spec === undefined ? VALUE_FILTERED_SUMMARY_SPEC : spec;
     const wantCache = reqSections.includes("overview") || reqSections.includes("caching");
     const wantShield = reqSections.includes("caching");
     const wantNet = reqSections.includes("network");
@@ -856,6 +1104,7 @@ export async function valueFromRollup(
       toMs,
       signal,
       spec: filteredSpec ?? undefined,
+      residual: createFilteredValueResidual(filter),
       acceptPart: (part) => {
         if (!part.loaded || part.loaded.has("filtered_rollups")) {
           const found = rollupGroup(part, "filtered_rollups", filter.field)?.get(filter.value);

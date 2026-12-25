@@ -1257,9 +1257,12 @@ async function cloudSectionRollup(
   const truthyFlag = (v: unknown) => v === "1" || v === "true" || v === true || v === 1;
   const deferResources = path === "/api/rum/analytics" && truthyFlag(params.defer_resources);
   const resourcesOnly = path === "/api/rum/analytics" && truthyFlag(params.resources_only);
-  if (!resourcesOnly && !route.eligible(path, params)) return null;
-  if (!resourcesOnly) prewarmRollupWorker();
   const tokenWindow = resolveRangeTokenWindow(params.range_token, params.anchor);
+  const eligibilityParams = tokenWindow
+    ? { ...params, start_time: tokenWindow.start, end_time: tokenWindow.end }
+    : params;
+  if (!resourcesOnly && !route.eligible(path, eligibilityParams)) return null;
+  if (!resourcesOnly) prewarmRollupWorker();
   let end = tokenWindow?.end ?? String(params.end_time ?? params.end ?? "");
   if (!end) {
     const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));

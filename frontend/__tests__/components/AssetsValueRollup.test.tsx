@@ -448,27 +448,47 @@ describe('FastlyValueClient on Cloud', () => {
     expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
   })
 
-  it('keeps a single raw read for a single low-cardinality filter when the range is not hour-aligned or is auto', async () => {
+  it('keeps the rollup leg for unaligned and fixed relative 24h ranges, and keeps a single raw read for auto', async () => {
     setCloudModeRuntime(true)
-    layout.filterPayload = { cache: { mode: 'include', values: ['HIT'] } }
-    layout.startTime = '2027-01-15T08:15:00Z'
-    layout.endTime = '2027-01-15T10:15:00Z'
-    const unaligned = recordPosts('/api/value/summary', () => ({ overview, network, caching: null }))
-    const { unmount } = renderBootstrapped(<FastlyValueClient />, { withNuqs: true })
+    const prevRelativeRange = useFilterStore.getState().relativeRange
+    const prevAutoRange = useFilterStore.getState().isAutoRange
+    const prevEndTime = useFilterStore.getState().endTime
+    try {
+      layout.filterPayload = { cache: { mode: 'include', values: ['HIT'] } }
+      layout.startTime = '2027-01-15T08:15:00Z'
+      layout.endTime = '2027-01-15T10:15:00Z'
+      const unaligned = recordPosts('/api/value/summary', () => ({ overview, network, caching: null, rollup: meta }))
+      const { unmount } = renderBootstrapped(<FastlyValueClient />, { withNuqs: true })
 
-    expect(await screen.findByText('4.3k')).toBeInTheDocument()
-    expect(unaligned).toEqual([['overview', 'caching', 'network']])
-    expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
-    unmount()
+      expect(await screen.findByText('4.3k')).toBeInTheDocument()
+      expect(unaligned).toEqual([['overview', 'caching', 'network']])
+      expect(within(screen.getByTestId('rollup-data-through-slot')).getByText(/Data through 09:45/)).toBeInTheDocument()
+      unmount()
 
-    layout.startTime = null
-    layout.endTime = null
-    const autoRange = recordPosts('/api/value/summary', () => ({ overview, network, caching: null }))
-    renderBootstrapped(<FastlyValueClient />, { withNuqs: true })
+      layout.filterPayload = { status: { mode: 'include', values: ['200'] } }
+      layout.startTime = null
+      layout.endTime = null
+      act(() => useFilterStore.setState({ relativeRange: '24h', isAutoRange: false, endTime: '2027-01-15T10:17:26Z' }))
+      const relative = recordPosts('/api/value/summary', () => ({ overview, network, caching: null, rollup: meta }))
+      const { unmount: unmountRelative } = renderBootstrapped(<FastlyValueClient />, { withNuqs: true })
 
-    expect(await screen.findByText('4.3k')).toBeInTheDocument()
-    expect(autoRange).toEqual([['overview', 'caching', 'network']])
-    expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
+      expect(await screen.findByText('4.3k')).toBeInTheDocument()
+      expect(relative).toEqual([['overview', 'caching', 'network']])
+      expect(within(screen.getByTestId('rollup-data-through-slot')).getByText(/Data through 09:45/)).toBeInTheDocument()
+      unmountRelative()
+
+      layout.startTime = null
+      layout.endTime = null
+      act(() => useFilterStore.setState({ relativeRange: null, isAutoRange: true, endTime: undefined }))
+      const autoRange = recordPosts('/api/value/summary', () => ({ overview, network, caching: null }))
+      renderBootstrapped(<FastlyValueClient />, { withNuqs: true })
+
+      expect(await screen.findByText('4.3k')).toBeInTheDocument()
+      expect(autoRange).toEqual([['overview', 'caching', 'network']])
+      expect(screen.queryByTestId('rollup-data-through-slot')).not.toBeInTheDocument()
+    } finally {
+      act(() => useFilterStore.setState({ relativeRange: prevRelativeRange, isAutoRange: prevAutoRange, endTime: prevEndTime }))
+    }
   })
 
   it('shows an error card instead of silent dashes when /api/value/summary fails', async () => {

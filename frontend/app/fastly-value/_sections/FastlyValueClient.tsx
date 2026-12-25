@@ -11,7 +11,7 @@ import { CardErrorState } from '@/components/AnalyticsCard'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Skeleton } from '@/components/ui/skeleton'
-import { hasFilterValues, singleLowCardFilter, VALUE_ROLLUP_SECTIONS } from '@/lib/cloud-engine/rollup-sections'
+import { hasFilterValues, isFixedRelativeRange, singleLowCardFilter, VALUE_ROLLUP_SECTIONS } from '@/lib/cloud-engine/rollup-sections'
 import type { components, FiltersPayload } from '@/types/api'
 import { AssetsReportContent } from '@/app/assets-shield/_sections/AssetsClient'
 import {
@@ -58,13 +58,22 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
     return [activeTab]
   }, [activeTab]) as ValueSection[]
   // Cloud answers VALUE_ROLLUP_SECTIONS from summaries when unfiltered, and SUMMARY_SECTIONS
-  // from filtered_rollups/filtered_value for a single low-cardinality include filter on an
-  // hour-aligned range; split them only when valueRollupEligible will actually serve the rollup leg.
+  // from filtered_rollups/filtered_value (plus boundary residuals) for a single low-cardinality
+  // include filter; split them only when valueRollupEligible will actually serve the rollup leg.
   const { analytics_rollup_first: analyticsRollupFirst } = useCapabilities()
   const rollupFirst = analyticsRollupFirst && !hasFilterValues(filterPayload)
   const filteredRollup =
     analyticsRollupFirst &&
-    singleLowCardFilter(filterPayload, undefined, { start_time: startTime, end_time: endTime }) !== null
+    (startTime || endTime
+      ? singleLowCardFilter(
+          filterPayload,
+          undefined,
+          { start_time: startTime, end_time: endTime },
+          { requireHourAlignment: false },
+        ) !== null
+      : !isAutoRange &&
+        isFixedRelativeRange(relativeRange, anchor) &&
+        singleLowCardFilter(filterPayload) !== null)
   const [rollupSections, rawSections] = React.useMemo(() => {
     if (activeTab === 'assets') return [[], sections]
     if (rollupFirst) {

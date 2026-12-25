@@ -580,8 +580,8 @@ describe("valueFromRollup", () => {
     const hour = FIXTURES.origin.files("hour")[0];
     const hourStart = Date.parse(hour.start);
     const t = new Date(hourStart);
-    const sourceWith = (v2Requests: number | null) => fixtureSource(
-      [fixturePage(FIXTURES.origin.files("raw"))],
+    const sourceWith = (v2Requests: number | null, rawSize?: number) => fixtureSource(
+      [fixturePage(rawSize === undefined ? FIXTURES.origin.files("raw") : FIXTURES.origin.files("raw").map((f) => ({ ...f, size: rawSize })))],
       { [hour.key]: summaryOf(v2Requests) },
       { json: [], files: [] },
       [fixturePage([hour])],
@@ -612,8 +612,10 @@ describe("valueFromRollup", () => {
       filters: { status: { mode: "include", values: ["200"] } },
     };
     expect(valueRollupEligible("/api/value/summary", reqBody)).toBe(true);
-    expect(await valueFromRollup("/api/value/summary", reqBody, sourceWith(79))).toBeNull();
-    expect(await valueFromRollup("/api/value/summary", reqBody, sourceWith(null))).toBeNull();
+    // Legacy cache_state_v2_requests fails acceptPart; when residual exceeds budget, returns null.
+    const overBudget = 64 * 1024 * 1024 + 1;
+    expect(await valueFromRollup("/api/value/summary", reqBody, sourceWith(79, overBudget))).toBeNull();
+    expect(await valueFromRollup("/api/value/summary", reqBody, sourceWith(null, overBudget))).toBeNull();
     const served = await valueFromRollup("/api/value/summary", reqBody, sourceWith(80));
     expect(served).not.toBeNull();
     expect(served!.overview).toEqual({
@@ -627,7 +629,9 @@ describe("valueFromRollup", () => {
     });
     expect(served!.rollup.lower_bound).toEqual([]);
 
-    expect(valueRollupEligible("/api/value/summary", { ...reqBody, start_time: new Date(hourStart + 60_000).toISOString() })).toBe(false);
+    expect(valueRollupEligible("/api/value/summary", { ...reqBody, start_time: new Date(hourStart + 60_000).toISOString() })).toBe(true);
+    expect(valueRollupEligible("/api/value/summary", { ...reqBody, start_time: reqBody.end_time })).toBe(false);
+    expect(valueRollupEligible("/api/value/summary", { ...reqBody, start_time: undefined })).toBe(false);
     expect(valueRollupEligible("/api/value/summary", { ...reqBody, sections: ["overview", "caching", "network"] })).toBe(true);
     expect(await valueFromRollup("/api/value/summary", { ...reqBody, sections: ["overview", "caching", "network"] }, sourceWith(80))).toBeNull();
     expect(await valueFromRollup("/api/value/summary", { ...reqBody, sections: ["caching"] }, sourceWith(80))).toBeNull();
@@ -818,11 +822,21 @@ describe("valueFromRollup", () => {
         makeSrc(buildSummary({ dayBundle: true }), `processed/summary_bundle/request/year=2027/month=01/day=15/${dayName}`),
       )).toBeNull();
 
-      // Absent filtered_value, truncated metric, or legacy cache_state_v2_requests falls back to null.
+      // Absent filtered_value or truncated metric falls back to null; legacy cache_state_v2_requests replans via residual.
       expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ includeFv: false })))).toBeNull();
       expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ truncatedFields: new Set(["status:proto"]) })))).toBeNull();
-      expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ badV2Field: "status:cache" })))).toBeNull();
-      expect(await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ badV2Field: "status:shield" })))).toBeNull();
+      for (const badV2Field of ["status:cache", "status:shield"] as const) {
+        const telemetry: RollupTelemetry[] = [];
+        const badSrc = Object.assign(makeSrc(buildSummary({ badV2Field })), {
+          onRollupTelemetry: (t: RollupTelemetry) => telemetry.push(t),
+        });
+        const recovered = await valueFromRollup("/api/value/summary", baseReq, badSrc);
+        expect(recovered).not.toBeNull();
+        const { rollup: _rm, ...recoveredSections } = recovered!;
+        expect(recoveredSections).toEqual(want);
+        expect(badSrc.log.files).toContain(rawKey);
+        expect(telemetry[0]).toMatchObject({ rejectedCount: 1, replanCount: 1 });
+      }
 
       // Without unsampled proof, ipv6_pct is null while other network metrics stay exact.
       const noProof = await valueFromRollup("/api/value/summary", baseReq, makeSrc(buildSummary({ includeUnsampled: false })));
@@ -927,7 +941,26 @@ describe("valueFromRollup", () => {
           { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
         ],
       });
-      const rawFile = manifestEntry(rawKey, start.toISOString(), new Date(endMs).toISOString(), 1);
+      const rawBytes = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [start] },
+          { name: "status", type: "INT64", data: [BigInt(200)] },
+          { name: "cache", type: "STRING", data: ["HIT"] },
+          { name: "edge", type: "BOOLEAN", data: [true] },
+          { name: "resp_bytes", type: "INT64", data: [BigInt(100)] },
+          { name: "elapsed", type: "INT64", data: [BigInt(1_000)] },
+          { name: "proto", type: "STRING", data: ["HTTP/2"] },
+          { name: "tls", type: "STRING", data: ["TLSv1.3"] },
+          { name: "is_ipv6", type: "BOOLEAN", data: [true] },
+          { name: "sample_prob", type: "DOUBLE", data: [1] },
+          {
+            name: "_fla_source_fields_v1",
+            type: "STRING",
+            data: [fixtureSourceMarker(["status", "cache", "edge", "resp_bytes", "elapsed", "proto", "tls", "is_ipv6", "sample_prob"], { completeProbability: true })],
+          },
+        ],
+      });
+      const rawFile = { ...manifestEntry(rawKey, start.toISOString(), new Date(endMs).toISOString(), 1), size: rawBytes.byteLength };
       const sumFile = {
         ...manifestEntry(sumKey, start.toISOString(), new Date(endMs).toISOString(), 1),
         size: sumBytes.byteLength,
@@ -936,7 +969,7 @@ describe("valueFromRollup", () => {
       };
       const telemetry: RollupTelemetry[] = [];
       const src = Object.assign(
-        fixtureSource([fixturePage([rawFile])], { [sumKey]: sumBytes }, { json: [], files: [] }, [fixturePage([sumFile])]),
+        fixtureSource([fixturePage([rawFile])], { [sumKey]: sumBytes, [rawKey]: rawBytes }, { json: [], files: [] }, [fixturePage([sumFile])]),
         { onRollupTelemetry: (t: RollupTelemetry) => telemetry.push(t) },
       );
       const base = {
@@ -951,11 +984,13 @@ describe("valueFromRollup", () => {
       expect(telemetry[0]).toMatchObject({ rejectedCount: 0, replanCount: 0 });
 
       const ovNet = await valueFromRollup("/api/value/summary", { ...base, sections: ["overview", "network"] }, src);
-      expect(ovNet).toBeNull();
+      expect(ovNet?.overview?.total_requests).toBe(1);
+      expect(ovNet?.network?.total_requests).toBe(1);
       expect(telemetry[1]).toMatchObject({ rejectedCount: 1, replanCount: 1 });
+      expect(src.log.files).toContain(rawKey);
 
       const net = await valueFromRollup("/api/value/summary", { ...base, sections: ["network"] }, src);
-      expect(net).toBeNull();
+      expect(net?.network?.total_requests).toBe(1);
       expect(telemetry[2]).toMatchObject({ rejectedCount: 1, replanCount: 1 });
     },
   );
@@ -1008,6 +1043,7 @@ describe("valueFromRollup", () => {
     expect([...(VALUE_FILTERED_SUMMARY_SPEC.only.get("elapsed_count") ?? [])]).toEqual(["filtered_value"]);
     expect(VALUE_FILTERED_SUMMARY_SPEC.groups.has("filtered_value")).toBe(true);
     expect([...(VALUE_FILTERED_SUMMARY_SPEC.fields?.get("ins_source") ?? [])]).toEqual(["!sampling:unsampled_v2"]);
+    expect(VALUE_FILTERED_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
     expect(VALUE_SUMMARY_SPEC.groups.has("assets")).toBe(true);
     expect([...(VALUE_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toContain("assets");
     expect([...(VALUE_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["assets", "bins", "overview", "series5", "value"]);
@@ -1202,5 +1238,227 @@ describe("valueFromRollup", () => {
     const res = acc.finish();
     expect(res.overview?.requests).toBe(3);
     expect(res.overview?.threatsBlocked).toBe(1);
+  });
+
+  it("serves minute-aligned 24h +status:200 from interior hour bundles plus head/tail residuals without reading interior raw files", async () => {
+    const startMs = Date.UTC(2026, 11, 24, 22, 17, 0);
+    const endMs = startMs + 24 * HOUR;
+    const firstWholeHour = Date.UTC(2026, 11, 24, 23, 0, 0);
+    const marker = fixtureSourceMarker(
+      ["status", "cache", "edge", "resp_bytes", "elapsed", "proto", "tls", "is_ipv6", "sample_prob"],
+      { completeProbability: true },
+    );
+    type Row = {
+      ts: number;
+      status: number;
+      cache: string;
+      edge: boolean;
+      resp_bytes: number | null;
+      elapsed: number | null;
+      proto: string | null;
+      tls: string | null;
+      is_ipv6: boolean | null;
+    };
+    const writeRaw = (rows: Row[]) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ts_ms", type: "INT64", data: rows.map((r) => BigInt(r.ts)) },
+        { name: "status", type: "INT64", data: rows.map((r) => BigInt(r.status)) },
+        { name: "cache", type: "STRING", data: rows.map((r) => r.cache) },
+        { name: "edge", type: "BOOLEAN", data: rows.map((r) => r.edge) },
+        { name: "resp_bytes", type: "INT64", data: rows.map((r) => (r.resp_bytes === null ? null : BigInt(r.resp_bytes))) },
+        { name: "elapsed", type: "INT64", data: rows.map((r) => (r.elapsed === null ? null : BigInt(r.elapsed))) },
+        { name: "proto", type: "STRING", data: rows.map((r) => r.proto) },
+        { name: "tls", type: "STRING", data: rows.map((r) => r.tls) },
+        { name: "is_ipv6", type: "BOOLEAN", data: rows.map((r) => r.is_ipv6) },
+        { name: "sample_prob", type: "DOUBLE", data: rows.map(() => 1) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: rows.map(() => marker) },
+      ],
+    });
+    const writeHourSummary = (hourStartMs: number, rows: Row[]) => {
+      const dayMs = Math.floor(hourStartMs / (24 * HOUR)) * 24 * HOUR;
+      const bkt = new Date(dayMs);
+      const start = new Date(hourStartMs);
+      const matched = rows.filter((r) => r.status === 200);
+      const byCache = new Map<string, { reqs: number; bytes: number; bcnt: number; esum: number; ecnt: number; hit: number; miss: number; pass: number; err: number }>();
+      const byShield = new Map<string, number>();
+      const byProto = new Map<string, number>();
+      const byTls = new Map<string, number>();
+      const byIp6 = new Map<string, number>();
+      const clsOf = (c: string) =>
+        c.startsWith("HIT") ? "HIT" : c.startsWith("MISS") ? "MISS" : c === "PASS" ? "PASS" : "OTHER";
+      for (const r of matched) {
+        const cls = clsOf(r.cache);
+        const cur = byCache.get(cls) ?? { reqs: 0, bytes: 0, bcnt: 0, esum: 0, ecnt: 0, hit: 0, miss: 0, pass: 0, err: 0 };
+        cur.reqs += 1;
+        if (r.resp_bytes !== null) { cur.bytes += r.resp_bytes; cur.bcnt += 1; }
+        if (r.elapsed !== null) { cur.esum += r.elapsed; cur.ecnt += 1; }
+        if (cls === "HIT") cur.hit += 1;
+        if (cls === "MISS") cur.miss += 1;
+        if (cls === "PASS") cur.pass += 1;
+        byCache.set(cls, cur);
+        if (!r.edge) byShield.set(cls, (byShield.get(cls) ?? 0) + 1);
+        const step = Math.floor(r.ts / 300_000) * 300_000;
+        const p = !r.proto || r.proto.trim() === "" || r.proto.trim() === "-" ? "" : r.proto;
+        const pk = `${step}\0${p}`;
+        byProto.set(pk, (byProto.get(pk) ?? 0) + 1);
+        if (r.tls !== null) {
+          const tv = r.tls === "" ? "false" : r.tls.trim() === "-" ? null : "true";
+          if (tv) byTls.set(tv, (byTls.get(tv) ?? 0) + 1);
+        }
+        if (r.is_ipv6 !== null) {
+          const iv = r.is_ipv6 ? "true" : "false";
+          byIp6.set(iv, (byIp6.get(iv) ?? 0) + 1);
+        }
+      }
+      const sRows: Array<{
+        bundle: string; bucket: Date; field: string; value: string; reqs: number;
+        hit: number | null; miss: number | null; pass: number | null; err: number | null;
+        v2: number | null; bytes: number | null; count: number | null; esum: number | null; ecnt: number | null; trunc: boolean | null;
+      }> = [
+        { bundle: "overview", bucket: start, field: "", value: "", reqs: rows.length, hit: null, miss: null, pass: null, err: null, v2: rows.length, bytes: null, count: null, esum: null, ecnt: null, trunc: null },
+        { bundle: "dim_totals", bucket: start, field: "!sampling:unsampled_v2", value: "ins_source", reqs: 0, hit: null, miss: null, pass: null, err: null, v2: null, bytes: null, count: null, esum: null, ecnt: null, trunc: false },
+        { bundle: "dim_totals", bucket: start, field: "status", value: "filtered_rollups", reqs: rows.length, hit: null, miss: null, pass: null, err: null, v2: null, bytes: null, count: null, esum: null, ecnt: null, trunc: false },
+        {
+          bundle: "filtered_rollups", bucket: start, field: "status", value: "200", reqs: matched.length,
+          hit: [...byCache.values()].reduce((n, v) => n + v.hit, 0),
+          miss: [...byCache.values()].reduce((n, v) => n + v.miss, 0),
+          pass: [...byCache.values()].reduce((n, v) => n + v.pass, 0),
+          err: 0, v2: matched.length,
+          bytes: [...byCache.values()].reduce((n, v) => n + v.bytes, 0),
+          count: matched.length, esum: null, ecnt: null, trunc: null,
+        },
+      ];
+      for (const metric of ["cache", "shield", "proto", "tls", "is_ipv6"]) {
+        sRows.push({ bundle: "dim_totals", bucket: start, field: `status:${metric}`, value: "filtered_value", reqs: rows.length, hit: null, miss: null, pass: null, err: null, v2: null, bytes: null, count: null, esum: null, ecnt: null, trunc: false });
+      }
+      for (const [cls, v] of byCache) {
+        sRows.push({ bundle: "filtered_value", bucket: bkt, field: "status:cache", value: JSON.stringify(["200", cls]), reqs: v.reqs, hit: null, miss: null, pass: null, err: null, v2: v.reqs, bytes: v.bytes, count: v.bcnt, esum: v.esum, ecnt: v.ecnt, trunc: null });
+      }
+      for (const [cls, n] of byShield) {
+        sRows.push({ bundle: "filtered_value", bucket: bkt, field: "status:shield", value: JSON.stringify(["200", cls]), reqs: n, hit: null, miss: null, pass: null, err: null, v2: n, bytes: null, count: null, esum: null, ecnt: null, trunc: null });
+      }
+      for (const [pk, n] of byProto) {
+        const [stepStr, protoVal] = pk.split("\0");
+        sRows.push({ bundle: "filtered_value", bucket: new Date(Number(stepStr)), field: "status:proto", value: JSON.stringify(["200", protoVal]), reqs: n, hit: null, miss: null, pass: null, err: null, v2: n, bytes: null, count: null, esum: null, ecnt: null, trunc: null });
+      }
+      for (const [tv, n] of byTls) {
+        sRows.push({ bundle: "filtered_value", bucket: bkt, field: "status:tls", value: JSON.stringify(["200", tv]), reqs: n, hit: null, miss: null, pass: null, err: null, v2: n, bytes: null, count: null, esum: null, ecnt: null, trunc: null });
+      }
+      for (const [iv, n] of byIp6) {
+        sRows.push({ bundle: "filtered_value", bucket: bkt, field: "status:is_ipv6", value: JSON.stringify(["200", iv]), reqs: n, hit: null, miss: null, pass: null, err: null, v2: n, bytes: null, count: null, esum: null, ecnt: null, trunc: null });
+      }
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: sRows.map((r) => r.bundle) },
+          { name: "bucket", type: "TIMESTAMP", data: sRows.map((r) => r.bucket) },
+          { name: "field", type: "STRING", data: sRows.map((r) => r.field) },
+          { name: "value", type: "STRING", data: sRows.map((r) => r.value) },
+          { name: "requests", type: "INT64", data: sRows.map((r) => BigInt(r.reqs)) },
+          { name: "hit_requests", type: "INT64", data: sRows.map((r) => (r.hit === null ? null : BigInt(r.hit))) },
+          { name: "miss_requests", type: "INT64", data: sRows.map((r) => (r.miss === null ? null : BigInt(r.miss))) },
+          { name: "pass_requests", type: "INT64", data: sRows.map((r) => (r.pass === null ? null : BigInt(r.pass))) },
+          { name: "error_requests", type: "INT64", data: sRows.map((r) => (r.err === null ? null : BigInt(r.err))) },
+          { name: "cache_state_v2_requests", type: "INT64", data: sRows.map((r) => (r.v2 === null ? null : BigInt(r.v2))) },
+          { name: "resp_bytes_sum", type: "INT64", data: sRows.map((r) => (r.bytes === null ? null : BigInt(r.bytes))) },
+          { name: "count", type: "INT64", data: sRows.map((r) => (r.count === null ? null : BigInt(r.count))) },
+          { name: "elapsed_sum", type: "DOUBLE", data: sRows.map((r) => r.esum) },
+          { name: "elapsed_count", type: "INT64", data: sRows.map((r) => (r.ecnt === null ? null : BigInt(r.ecnt))) },
+          { name: "truncated", type: "BOOLEAN", data: sRows.map((r) => r.trunc) },
+        ],
+      });
+    };
+
+    const rawFiles: ManifestFile[] = [];
+    const sumFiles: ManifestFile[] = [];
+    const buffers: Record<string, ArrayBuffer> = {};
+    const allRawRows: Row[] = [];
+    const interiorRawKeys = new Set<string>();
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const hourPath = (ms: number) => {
+      const d = new Date(ms);
+      return `year=${d.getUTCFullYear()}/month=${pad2(d.getUTCMonth() + 1)}/day=${pad2(d.getUTCDate())}`;
+    };
+
+    // Head partial hour [22:00, 23:00): includes row before 22:17 (must be excluded) and after 22:17 (must be included).
+    const headStart = Date.UTC(2026, 11, 24, 22, 0, 0);
+    const headRows: Row[] = [
+      { ts: headStart + 5 * 60_000, status: 200, cache: "HIT", edge: true, resp_bytes: 99_999, elapsed: 5_000, proto: "HTTP/3", tls: "TLSv1.3", is_ipv6: true },
+      { ts: headStart + 20 * 60_000, status: 200, cache: "HIT", edge: false, resp_bytes: 400, elapsed: 2_000, proto: "HTTP/3", tls: "TLSv1.3", is_ipv6: true },
+      { ts: headStart + 35 * 60_000, status: 404, cache: "MISS", edge: true, resp_bytes: 7_777, elapsed: 9_000, proto: "HTTP/2", tls: "TLSv1.3", is_ipv6: false },
+    ];
+    const headSuffix = `${Math.floor(headStart / 1000)}-${Math.floor((headStart + HOUR) / 1000)}-head-n${headRows.length}`;
+    const headKey = `processed/request/${hourPath(headStart)}/hour=22/window=${headSuffix}.parquet`;
+    const headBytes = writeRaw(headRows);
+    rawFiles.push({ ...manifestEntry(headKey, new Date(headStart).toISOString(), new Date(headStart + HOUR).toISOString(), headRows.length), size: headBytes.byteLength });
+    buffers[headKey] = headBytes;
+    allRawRows.push(...headRows);
+
+    // 23 closed interior hours covered by hour_bundles.
+    for (let h = 0; h < 23; h++) {
+      const hStart = firstWholeHour + h * HOUR;
+      const hEnd = hStart + HOUR;
+      const hh = pad2(new Date(hStart).getUTCHours());
+      const rows: Row[] = [
+        { ts: hStart + 60_000, status: 200, cache: h % 2 === 0 ? "HIT" : "MISS", edge: h % 3 !== 0, resp_bytes: 100 + h, elapsed: h % 2 === 0 ? 1_000 : 4_000, proto: h % 2 === 0 ? "HTTP/2" : "HTTP/3", tls: "TLSv1.3", is_ipv6: h % 2 === 0 },
+        { ts: hStart + 120_000, status: 500, cache: "MISS", edge: true, resp_bytes: 500, elapsed: 20_000, proto: "HTTP/1.1", tls: "", is_ipv6: false },
+      ];
+      const suffix = `${Math.floor(hStart / 1000)}-${Math.floor(hEnd / 1000)}-h${h}-n${rows.length}`;
+      const rKey = `processed/request/${hourPath(hStart)}/hour=${hh}/window=${suffix}.parquet`;
+      const sName = `hour_bundle=${hh}-c1-n${rows.length}-h${fnv1a64([`summary=${suffix}.parquet`]).toString(16).padStart(16, "0")}.parquet`;
+      const sKey = `processed/summary_bundle/request/${hourPath(hStart)}/${sName}`;
+      const rBytes = writeRaw(rows);
+      const sBytes = writeHourSummary(hStart, rows);
+      rawFiles.push({ ...manifestEntry(rKey, new Date(hStart).toISOString(), new Date(hEnd).toISOString(), rows.length), size: rBytes.byteLength });
+      sumFiles.push({ ...manifestEntry(sKey, new Date(hStart).toISOString(), new Date(hEnd).toISOString(), rows.length), size: sBytes.byteLength, etag: `"h-${h}"`, kind: "hour" });
+      buffers[rKey] = rBytes;
+      buffers[sKey] = sBytes;
+      interiorRawKeys.add(rKey);
+      allRawRows.push(...rows);
+    }
+
+    // Open tail hour [22:00, 22:20): includes rows before 22:17 (included) and after 22:17 (excluded), NO summary file.
+    const tailStart = Date.UTC(2026, 11, 25, 22, 0, 0);
+    const tailRows: Row[] = [
+      { ts: tailStart + 10 * 60_000, status: 200, cache: "MISS", edge: false, resp_bytes: 250, elapsed: 6_000, proto: "HTTP/1.1", tls: "", is_ipv6: false },
+      { ts: tailStart + 18 * 60_000, status: 200, cache: "HIT", edge: true, resp_bytes: 88_888, elapsed: 1_000, proto: "HTTP/3", tls: "TLSv1.3", is_ipv6: true },
+    ];
+    const tailSuffix = `${Math.floor(tailStart / 1000)}-${Math.floor((tailStart + 20 * 60_000) / 1000)}-tail-n${tailRows.length}`;
+    const tailKey = `processed/request/${hourPath(tailStart)}/hour=22/window=${tailSuffix}.parquet`;
+    const tailBytes = writeRaw(tailRows);
+    rawFiles.push({ ...manifestEntry(tailKey, new Date(tailStart).toISOString(), new Date(tailStart + 20 * 60_000).toISOString(), tailRows.length), size: tailBytes.byteLength });
+    buffers[tailKey] = tailBytes;
+    allRawRows.push(...tailRows);
+
+    const engine = new ParquetEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile("all.parquet", "all.parquet", writeRaw(allRawRows), undefined, undefined, "request", { deferView: true });
+      await lease.publishView();
+      const req = {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        filters: { status: { mode: "include" as const, values: ["200"] } },
+        sections: ["overview", "caching", "network"] as ("overview" | "caching" | "network")[],
+        chart_interval: "1 day",
+      };
+      const want = await queryValueSummary({ ...req, engine: lease.readContext() });
+      const src = fixtureSource([fixturePage(rawFiles)], buffers, { json: [], files: [] }, [fixturePage(sumFiles)]);
+      const got = await valueFromRollup("/api/value/summary", req, src);
+      expect(got).not.toBeNull();
+      const { rollup: meta, ...sections } = got!;
+      expect(sections).toEqual(want);
+      expect(meta.data_from).toBe(new Date(startMs).toISOString());
+      expect(meta.data_through).toBe(new Date(endMs).toISOString());
+      // All 23 interior hours hit hour_bundles; only head and tail raw files are read.
+      expect(src.log.files.filter((k) => interiorRawKeys.has(k))).toEqual([]);
+      expect(src.log.files).toContain(headKey);
+      expect(src.log.files).toContain(tailKey);
+      expect(src.log.files.filter((k) => k.includes("/hour_bundle="))).toHaveLength(23);
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
   });
 });

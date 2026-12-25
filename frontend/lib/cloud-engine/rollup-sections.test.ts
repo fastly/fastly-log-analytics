@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { normalizeContentType, singleLowCardFilter } from "./rollup-sections";
+import { isFixedRelativeRange, normalizeContentType, singleLowCardFilter } from "./rollup-sections";
 
 describe("normalizeContentType", () => {
   it.each([
@@ -203,4 +203,40 @@ describe("singleLowCardFilter content_type", () => {
       expect(filterOf(sentinel)).toBeNull();
     },
   );
+});
+
+describe("singleLowCardFilter range alignment and fixed relative ranges", () => {
+  const status200 = { status: { mode: "include", values: ["200"] } };
+
+  it("keeps whole-hour alignment by default and accepts unaligned valid ranges when requireHourAlignment is false", () => {
+    const unaligned = {
+      start_time: "2026-12-24T22:17:00Z",
+      end_time: "2026-12-25T22:17:00Z",
+    };
+    expect(singleLowCardFilter(status200, undefined, unaligned)).toBeNull();
+    expect(
+      singleLowCardFilter(status200, undefined, unaligned, { requireHourAlignment: false }),
+    ).toEqual({ field: "status", value: "200" });
+    expect(
+      singleLowCardFilter(
+        status200,
+        undefined,
+        { start_time: "2026-12-25T22:17:00Z", end_time: "2026-12-24T22:17:00Z" },
+        { requireHourAlignment: false },
+      ),
+    ).toBeNull();
+    expect(
+      singleLowCardFilter(status200, undefined, { start_time: null, end_time: null }, { requireHourAlignment: false }),
+    ).toBeNull();
+  });
+
+  it("recognizes fixed relative ranges with a valid anchor", () => {
+    expect(isFixedRelativeRange("24h", "2026-12-25T22:17:26Z")).toBe(true);
+    expect(isFixedRelativeRange("1h", "2026-12-25T22:17:26Z")).toBe(true);
+    expect(isFixedRelativeRange("30d", "2026-12-25T22:17:26Z")).toBe(true);
+    expect(isFixedRelativeRange("auto", "2026-12-25T22:17:26Z")).toBe(false);
+    expect(isFixedRelativeRange(null, "2026-12-25T22:17:26Z")).toBe(false);
+    expect(isFixedRelativeRange("24h", "")).toBe(false);
+    expect(isFixedRelativeRange("24h", "not-a-date")).toBe(false);
+  });
 });
