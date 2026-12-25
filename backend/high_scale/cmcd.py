@@ -9,7 +9,11 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.core.clickhouse.client import MATERIALIZED_CMCD_COLS
-from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
+    cmcd_rollup_read_enabled,
+    request_facts_read_table,
+)
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     is_live_clickhouse_client,
@@ -449,6 +453,7 @@ def cmcd_aggregates(
             "m": bool(mask_ips),
             "f": serialize_filters_for_key(req.filters or {}),
             "rt": request_facts_read_table(),
+            "cr": bool(cmcd_rollup_read_enabled()),
         },
         {"name": service.service_id, "service_id": service.service_id},
     )
@@ -476,6 +481,43 @@ def _cmcd_aggregates_compute(
     eff_bs = clamp_bucket_seconds(int(req.bucket_seconds), start, end, max_buckets=8640)
     if eff_bs != int(req.bucket_seconds):
         req = req.model_copy(update={"bucket_seconds": eff_bs})
+    from backend import config as svcconfig
+
+    try:
+        svc_cfg = svcconfig.load_config(service.service_id)
+    except Exception:
+        svc_cfg = None
+    if svc_cfg is not None:
+        cmcd_available = svcconfig.is_cmcd_enabled(svc_cfg) or ("cmcd_sid" in svcconfig.active_log_field_ids(svc_cfg))
+    else:
+        cmcd_available = True
+
+    trace = HighScaleSections(service.service_id, "cmcd")
+    if cmcd_rollup_read_enabled():
+        prewhere_filters, where_filters, _, _ = _filter_clauses(
+            req.filters or {}, service_id=service.service_id, table=request_facts_read_table()
+        )
+        if not prewhere_filters and not where_filters:
+            from backend.high_scale.cmcd_rollup import try_cmcd_rollup_aggregates
+
+            rollup_result = try_cmcd_rollup_aggregates(
+                service,
+                req,
+                start,
+                end,
+                sections,
+                cmcd_available=cmcd_available,
+                trace=trace,
+                format_bucket_ts=_format_bucket_ts,
+                pad_fn=_pad,
+                round_fn=_round,
+                sessions_ts_fn=_sessions_ts,
+                asn_names_fn=_asn_names,
+                duration_buckets=_DURATION_BUCKETS,
+                bitrate_ladder_tiers=_BITRATE_LADDER_TIERS,
+            )
+            if rollup_result is not None:
+                return rollup_result
     live_ch = _is_live_clickhouse_client(service.client)
     sample_stride = _cmcd_sample_stride((end - start).total_seconds()) if (live_ch and allow_sampling) else 1
     from_table, asn_expr, prewhere, where, params = _cmcd_scope(
@@ -501,7 +543,6 @@ def _cmcd_aggregates_compute(
     def wanted(name: str) -> bool:
         return sections is None or name in sections
 
-    trace = HighScaleSections(service.service_id, "cmcd")
     want_overview = wanted("overview")
     req_ts = {
         "sessions_ts": wanted("sessions_ts"),
@@ -519,17 +560,6 @@ def _cmcd_aggregates_compute(
     req_ladder = wanted("bitrate_ladder")
     req_st = wanted("stream_type_dist")
     fold_probe_into_ts = live_ch and any(req_ts.values())
-
-    from backend import config as svcconfig
-
-    try:
-        svc_cfg = svcconfig.load_config(service.service_id)
-    except Exception:
-        svc_cfg = None
-    if svc_cfg is not None:
-        cmcd_available = svcconfig.is_cmcd_enabled(svc_cfg) or ("cmcd_sid" in svcconfig.active_log_field_ids(svc_cfg))
-    else:
-        cmcd_available = True
 
     tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
     if not fold_probe_into_ts:
