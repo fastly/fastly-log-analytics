@@ -266,7 +266,10 @@ def test_rollup_accepts_serialized_utc_bounds_without_scanning_facts(monkeypatch
             fixture = (
                 "WITH request_insight_hourly_v2_effective AS ("
                 "SELECT 'bounds' AS service_id, 'misc' AS shape, 7 AS row_count, "
-                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') + number * 3600 AS bucket_start FROM numbers(2)) "
+                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') + number * 3600 AS bucket_start FROM numbers(2)), "
+                "request_insight_hourly_v2_repair_marker AS ("
+                "SELECT 'bounds' AS service_id, "
+                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') AS bucket_start) "
             )
             bound = {k: _date_value(v) if isinstance(v, datetime) else v for k, v in params.items()}
             return json.loads(str(chdb.query(fixture + sql, "JSON", params=bound)))["data"]
@@ -276,7 +279,9 @@ def test_rollup_accepts_serialized_utc_bounds_without_scanning_facts(monkeypatch
     accounting._CLICKHOUSE_COUNTS_CACHE.clear()
     counts = accounting._clickhouse_row_counts_per_bucket({"name": "bounds"}, start, end, "hour")
     assert counts == {start.strftime("%Y-%m-%dT%H"): 7}
-    assert len(queries) == 1
+    assert len(queries) == 2
+    assert "request_insight_hourly_v2_repair_marker" in queries[0]
+    assert "request_insight_hourly_v2_effective" in queries[1]
 
 
 @pytest.mark.no_postgres
@@ -297,6 +302,8 @@ def test_log_accounting_prefers_hourly_rollup_and_caches_logging_policy(monkeypa
     class _FakeCH:
         def execute(self, sql, params=None):
             seen_sql.append(sql)
+            if "request_insight_hourly_v2_repair_marker" in sql:
+                return [{"hour": int((start + timedelta(hours=i)).timestamp())} for i in range(24)]
             if "request_insight_hourly_v2_effective" in sql:
                 return [{"bucket": bucket_lbl, "n": 321}]
             raise AssertionError(f"unexpected fallback query: {sql}")
@@ -304,7 +311,9 @@ def test_log_accounting_prefers_hourly_rollup_and_caches_logging_policy(monkeypa
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: _FakeCH())
     counts = _la._clickhouse_row_counts_per_bucket({"name": "svc-rollup"}, start, now_hr, "hour")
     assert counts == {bucket_lbl: 321}
-    assert len(seen_sql) == 1 and "request_insight_hourly_v2_effective" in seen_sql[0]
+    assert len(seen_sql) == 2
+    assert "request_insight_hourly_v2_repair_marker" in seen_sql[0]
+    assert "request_insight_hourly_v2_effective" in seen_sql[1]
 
     assert _la._FASTLY_COUNTS_TTL == 300.0
     assert _la._CLICKHOUSE_COUNTS_TTL == 300.0
@@ -716,7 +725,7 @@ def test_clickhouse_row_counts_per_bucket_uses_prewhere(monkeypatch):
     class _FakeCHClient:
         def execute(self, sql: str, _params: dict):
             captured.append(sql)
-            if "request_insight_hourly_v2_effective" in sql:
+            if "request_insight_hourly_v2_repair_marker" in sql or "request_insight_hourly_v2_effective" in sql:
                 return []
             return [{"bucket": "2026-12-11T10", "n": 42}]
 
@@ -810,3 +819,218 @@ def test_usage_bandwidth_ignores_cdn_service_matching_logged_service(monkeypatch
     assert called is False
     assert resp.complete is False
     assert resp.data == []
+
+
+@pytest.mark.no_postgres
+def test_log_accounting_mixed_sealed_and_unsealed_hours_match_request_facts(monkeypatch):
+    from uuid import UUID
+
+    from backend.core.clickhouse.params import _date_value
+    from backend.services import log_accounting as accounting
+
+    chdb = pytest.importorskip("chdb")
+    session = chdb.session.Session()
+    base = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    h0, h1, h2, h3 = (base + timedelta(hours=i) for i in range(4))
+    end = base + timedelta(hours=4)
+    b0 = "00000000-0000-0000-0000-000000000010"
+    b1 = "00000000-0000-0000-0000-000000000011"
+    b2 = "00000000-0000-0000-0000-000000000012"
+    b3 = "00000000-0000-0000-0000-000000000013"
+    b_pending = "00000000-0000-0000-0000-000000000099"
+
+    session.query(
+        """
+        CREATE TABLE request_facts (
+            service_id String,
+            event_timestamp DateTime64(3, 'UTC'),
+            batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2)
+        ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+        """
+    )
+    session.query(
+        """
+        CREATE TABLE request_insight_hourly_v2_effective (
+            service_id String,
+            bucket_start DateTime('UTC'),
+            shape String,
+            batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2),
+            row_count UInt64
+        ) ENGINE = MergeTree() ORDER BY (service_id, shape, bucket_start)
+        """
+    )
+    session.query(
+        """
+        CREATE TABLE request_insight_hourly_v2_repair_marker (
+            service_id String,
+            bucket_start DateTime('UTC'),
+            batch_id UUID,
+            repair_generation UInt64,
+            source_checksum String
+        ) ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)
+        """
+    )
+
+    def _ts(dt: datetime) -> str:
+        return dt.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+    # h0 (sealed): 11 visible rows (+ 2 pending excluded).
+    # h1 (unsealed, stale rollup row present): 5 visible rows (includes exact hour-start and hour-end-1ms).
+    # h2 (sealed, non-contiguous): 7 visible rows.
+    # h3 (unsealed, absent from rollup): 13 visible rows.
+    fact_values = (
+        [(h0 + timedelta(minutes=i), b0, "visible") for i in range(11)]
+        + [(h0 + timedelta(minutes=1), b_pending, "pending") for _ in range(2)]
+        + [
+            (h1, b1, "visible"),
+            (h1 + timedelta(minutes=15), b1, "visible"),
+            (h1 + timedelta(minutes=30), b1, "visible"),
+            (h1 + timedelta(minutes=45), b1, "visible"),
+            (h2 - timedelta(milliseconds=1), b1, "visible"),
+        ]
+        + [(h2 + timedelta(minutes=i), b2, "visible") for i in range(7)]
+        + [(h3 + timedelta(minutes=i), b3, "visible") for i in range(13)]
+    )
+    session.query(
+        "INSERT INTO request_facts VALUES "
+        + ", ".join(
+            f"('svc-gap', toDateTime64('{_ts(ts)}', 3, 'UTC'), '{bid}', '{state}')" for ts, bid, state in fact_values
+        )
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_effective VALUES "
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), 'misc', '{b0}', 'visible', 11), "
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), 'url_status', '{b0}', 'visible', 11), "
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), 'misc', '{b_pending}', 'pending', 2), "
+        f"('svc-gap', toDateTime('{_ts(h1)[:-4]}', 'UTC'), 'misc', '{b1}', 'visible', 1), "
+        f"('svc-gap', toDateTime('{_ts(h2)[:-4]}', 'UTC'), 'misc', '{b2}', 'visible', 7)"
+    )
+    # Only h0 and h2 carry repair markers; h1 and h3 are unsealed.
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker VALUES "
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), '{b0}', 1, 'ok'), "
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), '{b0}', 2, 'ok'), "
+        f"('svc-gap', toDateTime('{_ts(h2)[:-4]}', 'UTC'), '{b2}', 1, 'ok')"
+    )
+
+    executed: list[str] = []
+
+    class _GapClient:
+        def execute(self, sql: str, params=None):
+            executed.append(sql)
+            bound = {
+                k: (_date_value(v) if isinstance(v, datetime) else str(v) if isinstance(v, UUID) else v)
+                for k, v in (params or {}).items()
+            }
+            return json.loads(str(session.query(sql, "JSON", params=bound)))["data"]
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", _GapClient)
+    monkeypatch.setattr(
+        "backend.high_scale._common.visible_publication_fence_sql",
+        lambda *a, **kw: "publication_state = 'visible'",
+    )
+
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    hourly = accounting._clickhouse_row_counts_per_bucket({"name": "svc-gap"}, base, end, "hour")
+    assert hourly == {
+        h0.strftime("%Y-%m-%dT%H"): 11,
+        h1.strftime("%Y-%m-%dT%H"): 5,
+        h2.strftime("%Y-%m-%dT%H"): 7,
+        h3.strftime("%Y-%m-%dT%H"): 13,
+    }
+    marker_q = [q for q in executed if "request_insight_hourly_v2_repair_marker" in q]
+    rollup_q = [q for q in executed if "request_insight_hourly_v2_effective" in q]
+    facts_q = [q for q in executed if "FROM request_facts" in q]
+    assert len(marker_q) == 1 and "FINAL" not in marker_q[0]
+    assert len(rollup_q) == 1 and "OR" in rollup_q[0]
+    assert len(facts_q) == 1 and "OR" in facts_q[0]
+
+    # by="day" must sum sealed + unsealed hours in the same day with zero double-counting.
+    executed.clear()
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    daily = accounting._clickhouse_row_counts_per_bucket({"name": "svc-gap"}, base, end, "day")
+    assert daily == {base.strftime("%Y-%m-%d"): 36}
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("mode", ["no_markers", "marker_error", "rollup_error", "gap_facts_error"])
+def test_log_accounting_rollup_fallbacks_never_return_partial_counts(monkeypatch, mode):
+    from backend.services import log_accounting as accounting
+
+    end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    start = end - timedelta(hours=3)
+    h0, h1, h2 = (start + timedelta(hours=i) for i in range(3))
+    queries: list[str] = []
+
+    class _FallbackClient:
+        def execute(self, sql: str, params=None):
+            queries.append(sql)
+            if "request_insight_hourly_v2_repair_marker" in sql:
+                if mode == "marker_error":
+                    raise RuntimeError("marker unavailable")
+                if mode == "no_markers":
+                    return []
+                return [{"hour": int(h0.timestamp())}]
+            if "request_insight_hourly_v2_effective" in sql:
+                if mode == "rollup_error":
+                    raise RuntimeError("rollup unavailable")
+                return [{"bucket": h0.strftime("%Y-%m-%dT%H"), "n": 11}]
+            if "FROM request_facts" in sql:
+                if mode == "gap_facts_error":
+                    raise RuntimeError("facts unavailable")
+                return [
+                    {"bucket": h0.strftime("%Y-%m-%dT%H"), "n": 11},
+                    {"bucket": h1.strftime("%Y-%m-%dT%H"), "n": 5},
+                    {"bucket": h2.strftime("%Y-%m-%dT%H"), "n": 7},
+                ]
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", _FallbackClient)
+    monkeypatch.setattr("backend.high_scale._common.visible_publication_fence_sql", lambda *a, **kw: "1")
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    counts = accounting._clickhouse_row_counts_per_bucket({"name": f"svc-{mode}"}, start, end, "hour")
+
+    if mode == "gap_facts_error":
+        assert counts == {}
+    else:
+        assert counts == {
+            h0.strftime("%Y-%m-%dT%H"): 11,
+            h1.strftime("%Y-%m-%dT%H"): 5,
+            h2.strftime("%Y-%m-%dT%H"): 7,
+        }
+    if mode == "no_markers":
+        assert not any("request_insight_hourly_v2_effective" in q for q in queries)
+    if mode in ("no_markers", "marker_error", "rollup_error"):
+        facts_q = next(q for q in queries if "FROM request_facts" in q)
+        assert " OR " not in facts_q
+
+
+@pytest.mark.no_postgres
+def test_log_accounting_query_fn_merges_sealed_and_unsealed_hours(monkeypatch):
+    from backend.services import log_accounting as accounting
+
+    end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    start = end - timedelta(hours=2)
+    h0, h1 = start, start + timedelta(hours=1)
+    seen: list[str] = []
+
+    class _QueryClient:
+        def query(self, sql: str, parameters=None):
+            seen.append(sql)
+            if "request_insight_hourly_v2_repair_marker" in sql:
+                return SimpleNamespace(result_rows=[(int(h0.timestamp()),)])
+            if "request_insight_hourly_v2_effective" in sql:
+                return SimpleNamespace(result_rows=[(h0.strftime("%Y-%m-%dT%H"), 10)])
+            if "FROM request_facts" in sql:
+                assert "req_start_time" in sql and "event_timestamp" not in sql
+                return SimpleNamespace(result_rows=[(h1.strftime("%Y-%m-%dT%H"), 4)])
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", _QueryClient)
+    monkeypatch.setattr("backend.high_scale._common.visible_publication_fence_sql", lambda *a, **kw: "1")
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    counts = accounting._clickhouse_row_counts_per_bucket({"name": "svc-query-fn"}, start, end, "hour")
+    assert counts == {h0.strftime("%Y-%m-%dT%H"): 10, h1.strftime("%Y-%m-%dT%H"): 4}
+    assert len(seen) == 3
