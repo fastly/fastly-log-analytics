@@ -56,15 +56,21 @@ const SVC_TRIM_CALLS: u32 = 2;
 /// same flush costs one lookup, not two.
 const SCAN_KEEP_BYTES: usize = 16 << 20;
 /// Core Cache operations a flush leaves for its caller: up to four telemetry bucket replaces,
-/// the status-cache purge and the schedule release, plus two of headroom so an execution stays
-/// within the 56-op soft budget the harness and Tick & Budget Health flag (hard limit 64).
-pub const FLUSH_CACHE_RESERVE: u32 = 8;
+/// the status-cache purge and the schedule release, plus headroom so `sdk.rs`'s `kv_coord_put`
+/// guard (`cache_ops + 8 < CACHE_OP_BUDGET`) still persists `logs:cursor:` dead generations and
+/// `cron:state` coordination within the 56-op soft budget (hard limit 64).
+pub const FLUSH_CACHE_RESERVE: u32 = 10;
 /// Bucket reads a scan leaves for `collect` when nothing looks due yet.
-const COLLECT_MIN_OPS: u32 = 8;
+const COLLECT_MIN_OPS: u32 = 6;
 /// Bucket reads a scan leaves for `collect` when the pending rows already look due.
-const COLLECT_DUE_OPS: u32 = 44;
+const COLLECT_DUE_OPS: u32 = 42;
 /// Rows held in memory by one flush; later sources stay pending for the next one.
 const MAX_COLLECT_ROWS: usize = 5_000;
+/// Closed outbox buckets required to trigger a periodic flush before `flush_max_age_s` (~10 min
+/// at `OUTBOX_BUCKET_S = 300`, while a single `cron_runs` row from a flush still does not
+/// self-trigger the next flush).
+const OUTBOX_DUE_BATCH: usize = 2;
+/// Maximum closed outbox buckets drained in one flush so backlogs still catch up quickly.
 const MAX_OUTBOX_BATCH: usize = 8;
 pub const FLUSH_VCPU_SOFT_MS: u64 = 700;
 /// Cursor entries held in KV; scanning pauses at the cap (cache TTL still bounds data loss and
@@ -287,10 +293,8 @@ fn outbox_hint_key(sid: &str) -> String {
 fn outbox_poll_s(depth: u64) -> u64 {
     if depth == 0 {
         960
-    } else if depth >= 4 {
-        180
     } else {
-        600
+        180
     }
 }
 
@@ -524,9 +528,9 @@ fn check_due(
         || now.saturating_sub(cursor.last_flush_s) >= settings.flush_min_interval_s.into();
     let aged = oldest_s
         .is_some_and(|oldest| now.saturating_sub(oldest) >= u64::from(settings.flush_max_age_s));
-    // Wait for a full `MAX_OUTBOX_BATCH` of closed buckets (or `flush_max_age_s`) so a single
+    // Wait for `OUTBOX_DUE_BATCH` closed buckets (or `flush_max_age_s`) so a single
     // `cron_runs` row written by a flush does not trigger another flush every `flush_min_interval_s`.
-    let closed_outbox = outbox.len() >= MAX_OUTBOX_BATCH;
+    let closed_outbox = outbox.len() >= OUTBOX_DUE_BATCH;
     Due {
         due: floor_passed
             && (cursor.behind || closed_outbox || rows >= settings.flush_max_rows.into() || aged),
@@ -1979,6 +1983,11 @@ fn finish_active_txn<R: Runtime>(
             }
             CursorCommit::Deferred => {
                 report.status = FlushStatus::Deferred;
+                report.next_due_at = Some(
+                    runtime
+                        .now()
+                        .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+                );
             }
             CursorCommit::Fenced => {
                 return Err("flush_fenced".into());
@@ -2051,6 +2060,11 @@ pub fn log_flush_reserving(
         Ok(loaded) => loaded,
         Err(err) if err == STALE_CONFIRMATION_ERR => {
             report.status = FlushStatus::Deferred;
+            report.next_due_at = Some(
+                runtime
+                    .now()
+                    .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+            );
             return Ok(report);
         }
         Err(err) => return Err(err),
@@ -2152,6 +2166,11 @@ pub fn log_flush_reserving(
                         }
                         CursorCommit::Deferred => {
                             report.status = FlushStatus::Deferred;
+                            report.next_due_at = Some(
+                                runtime
+                                    .now()
+                                    .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+                            );
                             return Ok(false);
                         }
                         CursorCommit::Fenced => {
@@ -2207,6 +2226,11 @@ pub fn log_flush_reserving(
             Ok(loaded) => loaded,
             Err(err) if err == STALE_CONFIRMATION_ERR => {
                 report.status = FlushStatus::Deferred;
+                report.next_due_at = Some(
+                    runtime
+                        .now()
+                        .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+                );
                 return Ok(report);
             }
             Err(err) => return Err(err),
@@ -2294,7 +2318,7 @@ pub fn log_flush_reserving(
                 None => hint.depth == 0,
             };
             let poll_s = outbox_poll_s(hint.depth).min(u64::from(settings.flush_max_age_s));
-            hint.depth < MAX_OUTBOX_BATCH as u64
+            hint.depth < OUTBOX_DUE_BATCH as u64
                 && cursor.pending.rows.saturating_add(hint.depth)
                     < u64::from(settings.flush_max_rows)
                 && age_ok
@@ -2315,7 +2339,7 @@ pub fn log_flush_reserving(
         let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
         if !due.due
             && !more
-            && depth < MAX_OUTBOX_BATCH as u64
+            && depth < OUTBOX_DUE_BATCH as u64
             && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
         {
             let outbox_oldest_s = outbox_page
