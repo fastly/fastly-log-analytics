@@ -1656,7 +1656,7 @@ def traffic(fixture: _Fixture) -> _Fixture:
     for index in range(30):
         add(fixture.request(window[0] + timedelta(minutes=index), "/login", ip="198.51.100.9", status=401))
     for index, path in enumerate(("/admin", "/.env", "/wp-login", "/admin", "/.env", "/wp-login")):
-        add(fixture.request(baseline[0] + timedelta(minutes=30 * index), path, ip="198.51.100.10", status=404))
+        add(fixture.request(window[0] + timedelta(minutes=15 * index), path, ip="198.51.100.10", status=404))
     for index in range(60):
         add(
             fixture.request(

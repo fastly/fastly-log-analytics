@@ -62,14 +62,19 @@ def test_probe_prewhere_uses_multi_search_before_match() -> None:
     for insight_id in ("new_probe_urls", "low_and_slow"):
         assert DETECTIONS[insight_id].prewhere == _PROBE_PREWHERE
         sql = _base_sql(DETECTIONS[insight_id], insight_id)
-        pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
-        assert pre is not None
-        assert pre.group(1) == _PROBE_PREWHERE
         if insight_id == "new_probe_urls":
+            pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
+            assert pre is not None
+            assert pre.group(1) == _PROBE_PREWHERE
             assert "match(url, {probe_regex:String})" in DETECTIONS[insight_id].row_filter
             assert sql.count("{probe_regex:String}") == 1
             assert sql.index("WHERE ") < sql.index("{probe_regex:String}")
         else:
+            ls_pre, ls_where = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (", 1)
+            assert "service_id={service_id:String}" in ls_pre
+            assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+            assert _PROBE_PREWHERE not in ls_pre
+            assert _PROBE_PREWHERE in ls_where
             assert DETECTIONS[insight_id].row_filter == "ip != ''"
             assert "match(" not in sql
             assert "{probe_regex:String}" not in sql
