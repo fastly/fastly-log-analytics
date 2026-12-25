@@ -90,7 +90,7 @@ def test_evaluate_alert_absolute_triggers_and_formats_webhook_snapshot() -> None
     now = datetime.now(UTC).replace(microsecond=0)
 
     def handler(sql: str, params: dict[str, Any] | None) -> list[dict[str, Any]]:
-        if "SELECT max(event_timestamp)" in sql:
+        if "SELECT max(bucket_start)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
         return [{"val": 25.0, "req_count": 100}]
 
@@ -138,7 +138,7 @@ def test_evaluate_alert_guards_stale_data_cooldown_and_min_requests() -> None:
         )
 
     def fresh_handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
-        if "SELECT max(event_timestamp)" in sql:
+        if "SELECT max(bucket_start)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
         return [{"val": 25.0, "req_count": 100}]
 
@@ -155,7 +155,7 @@ def test_evaluate_alert_guards_stale_data_cooldown_and_min_requests() -> None:
         )
 
     def low_vol_rel_handler(sql: str, params: dict[str, Any] | None) -> list[dict[str, Any]]:
-        if "SELECT max(event_timestamp)" in sql:
+        if "SELECT max(bucket_start)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
         if params and params["end"] < now - timedelta(minutes=10):
             return [{"val": 10.0, "req_count": 20}]
@@ -177,7 +177,7 @@ def test_evaluate_alert_zscore_triggers_and_validates_wire_model() -> None:
     now = datetime.now(UTC).replace(microsecond=0)
 
     def zscore_handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
-        if "SELECT max(event_timestamp)" in sql:
+        if "SELECT max(bucket_start)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 200}]
         if "stddevSamp(val)" in sql:
             return [{"mean_val": 10.0, "stddev_val": 2.0}]
@@ -291,7 +291,7 @@ def test_evaluate_alert_shares_max_ts_across_tick_and_caches_zscore_baseline() -
 
     def handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
         queries.append(sql)
-        if "SELECT max(event_timestamp)" in sql:
+        if "SELECT max(bucket_start)" in sql:
             return [{"max_ts": now - timedelta(minutes=1), "cnt": 200}]
         if "stddevSamp(val)" in sql:
             return [{"mean_val": 10.0, "stddev_val": 2.0}]
@@ -307,7 +307,7 @@ def test_evaluate_alert_shares_max_ts_across_tick_and_caches_zscore_baseline() -
     ):
         alerts_mod._evaluate_alert("svc-zs-cache", {"name": "prod"}, a1, _tick_state=tick_state)
         alerts_mod._evaluate_alert("svc-zs-cache", {"name": "prod"}, a2, _tick_state=tick_state)
-    assert sum(1 for sql in queries if "SELECT max(event_timestamp)" in sql) == 1
+    assert sum(1 for sql in queries if "SELECT max(bucket_start)" in sql) == 1
     assert sum(1 for sql in queries if "stddevSamp(val)" in sql) == 1
 
 
@@ -343,3 +343,199 @@ def test_preview_alert_series_slo_burn_uses_request_aggregates(monkeypatch: pyte
     assert res["times"] == ["2026-11-18T12:05:00+00:00", "2026-11-18T12:10:00+00:00"]
     assert res["values"] == [0.5, 2.0]
     assert res["threshold_values"] == [pytest.approx(1.44), pytest.approx(1.44)]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("metric", "status_codes"),
+    [
+        ("requests", None),
+        ("5xx", None),
+        ("5xx_rate", None),
+        ("4xx", None),
+        ("4xx_rate", None),
+        ("specific_status", [502, 503]),
+        ("specific_status_rate", [429]),
+    ],
+)
+def test_alert_rollup_routing_for_eligible_metrics(
+    monkeypatch: pytest.MonkeyPatch, metric: str, status_codes: list[int] | None
+) -> None:
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    queries: list[str] = []
+
+    def handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
+        queries.append(sql)
+        if "SELECT max(bucket_start)" in sql:
+            return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
+        return [{"val": 12.0, "req_count": 100}]
+
+    alert = _make_alert(metric=metric, status_codes=status_codes, evaluation_scope="all", window_min=5.0)
+    with patch.object(alerts_mod, "_resolve_ch_client", return_value=_ScriptedClickHouseClient(handler)):
+        alerts_mod._evaluate_alert("svc-rollup", {"name": "prod"}, alert.model_dump())
+
+    assert len(queries) == 2
+    assert all("FROM request_aggregates_v2" in q for q in queries)
+    assert all("domain='request_aggregate'" in q for q in queries)
+    assert all("dimension='status'" in q for q in queries)
+    assert all("request_facts" not in q for q in queries)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("metric", "eval_scope", "window_min"),
+    [
+        ("p95_latency", "all", 5.0),
+        ("hit_rate", "all", 5.0),
+        ("bandwidth", "all", 5.0),
+        ("5xx", "edge", 5.0),
+        ("5xx", "origin", 5.0),
+        ("requests", "all", 0.5),
+    ],
+)
+def test_alert_keeps_request_facts_for_non_rollup_metrics_scopes_and_subminute(
+    metric: str, eval_scope: str, window_min: float
+) -> None:
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    queries: list[str] = []
+
+    def handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
+        queries.append(sql)
+        if "SELECT max(event_timestamp)" in sql:
+            return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
+        return [{"val": 12.0, "req_count": 100}]
+
+    alert_dict = _make_alert(metric=metric, evaluation_scope=eval_scope).model_dump()
+    alert_dict["window_min"] = window_min
+    with (
+        patch.object(alerts_mod, "_resolve_ch_client", return_value=_ScriptedClickHouseClient(handler)),
+        patch.object(alerts_mod.svcconfig, "load_config", return_value=None),
+    ):
+        alerts_mod._evaluate_alert("svc-raw", {"name": "prod"}, alert_dict)
+
+    assert len(queries) == 2
+    assert all("FROM request_facts" in q for q in queries)
+
+
+@pytest.mark.no_postgres
+def test_alert_hourly_rollup_for_multiday_baselines_and_long_previews(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from chdb.session import Session
+
+    class _HourlyClient:
+        enable_hourly_rollups = True
+
+        def __init__(self, db: Any) -> None:
+            self._db = db
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            bound = dict(params or {})
+            self.calls.append((sql, bound))
+            rendered = sql
+            for key, val in bound.items():
+                if isinstance(val, datetime):
+                    lit = f"toDateTime64('{val.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')"
+                    rendered = rendered.replace(f"{{{key}:DateTime64(3)}}", lit)
+                elif isinstance(val, int):
+                    rendered = rendered.replace(f"{{{key}:UInt8}}", str(val))
+                else:
+                    rendered = rendered.replace(f"{{{key}:String}}", f"'{val}'")
+            raw = str(self._db.query(rendered, "JSONEachRow")).strip()
+            rows = [json.loads(line) for line in raw.splitlines() if line]
+            for row in rows:
+                if isinstance(row.get("ts"), str):
+                    row["ts"] = datetime.fromisoformat(row["ts"]).replace(tzinfo=UTC)
+            return rows
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    anchor = datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+    batch = "00000000-0000-0000-0000-000000000099"
+    with Session() as db:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications "
+            "(service_id String, domain String, generation String, batch_id UUID, "
+            "publication_state String, manifest_version UInt64) "
+            "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "CREATE TABLE request_aggregates_v2 "
+            "(service_id String, bucket_start DateTime('UTC'), dimension String, value String, "
+            "request_count UInt64, batch_id UUID, publication_state String) "
+            "ENGINE=MergeTree ORDER BY (service_id, dimension, bucket_start)"
+        )
+        db.query(
+            "CREATE TABLE request_aggregates_1h_v2 "
+            "(service_id String, bucket_start DateTime('UTC'), dimension String, value String, "
+            "request_count UInt64, generation UInt64) "
+            "ENGINE=MergeTree ORDER BY (service_id, dimension, bucket_start, generation)"
+        )
+        db.query(
+            "CREATE TABLE request_aggregates_1h_v2_marker "
+            "(service_id String, bucket_start DateTime('UTC'), generation UInt64, built_at UInt64) "
+            "ENGINE=MergeTree ORDER BY (service_id, bucket_start, generation)"
+        )
+        db.query(
+            "CREATE TABLE request_aggregates_1h_v2_dirty "
+            "(service_id String, bucket_start DateTime('UTC'), dirty_at UInt64) "
+            "ENGINE=MergeTree ORDER BY (service_id, bucket_start)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc-alert-chdb','request_aggregate','1','{batch}','visible',1)"
+        )
+        # Day 18 12:00 (sealed): 100 total, 10 5xx (minute table holds stale 999)
+        # Day 19 12:00 (dirty): 100 total, 20 5xx (rollup holds stale 999)
+        # Day 20 12:00 (open edge): 100 total, 5 5xx (minute table only)
+        db.query(
+            f"INSERT INTO request_aggregates_v2 VALUES "
+            f"('svc-alert-chdb','2026-12-18 12:10:00','status','500',999,'{batch}','visible'),"
+            f"('svc-alert-chdb','2026-12-19 12:10:00','status','200',80,'{batch}','visible'),"
+            f"('svc-alert-chdb','2026-12-19 12:10:00','status','500',20,'{batch}','visible'),"
+            f"('svc-alert-chdb','2026-12-20 12:00:00','status','200',95,'{batch}','visible'),"
+            f"('svc-alert-chdb','2026-12-20 12:00:00','status','502',5,'{batch}','visible')"
+        )
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2 VALUES "
+            "('svc-alert-chdb','2026-12-18 12:00:00','status','200',90,1),"
+            "('svc-alert-chdb','2026-12-18 12:00:00','status','500',10,1),"
+            "('svc-alert-chdb','2026-12-19 12:00:00','status','500',999,1)"
+        )
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2_marker VALUES "
+            "('svc-alert-chdb','2026-12-18 12:00:00',1,100),"
+            "('svc-alert-chdb','2026-12-19 12:00:00',1,100)"
+        )
+        db.query("INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-alert-chdb','2026-12-19 12:00:00',200)")
+
+        client = _HourlyClient(db)
+        preview_alert = _make_alert(
+            metric="5xx_rate",
+            evaluation_type="anomaly_zscore",
+            baseline_period_days=3,
+            zscore_threshold=2.0,
+        )
+        with (
+            patch.object(alerts_mod, "_resolve_ch_client", return_value=client),
+            patch.object(alerts_mod.svcconfig, "get_status", return_value={"latest_log_at": anchor.isoformat()}),
+        ):
+            res = alerts_mod._preview_alert_series("svc-alert-chdb", {"name": "prod"}, "prod", preview_alert, 72)
+
+        assert len(client.calls) == 2
+        assert all("request_aggregates_1h_v2" in sql for sql, _ in client.calls)
+        assert all("request_facts" not in sql for sql, _ in client.calls)
+        assert res["values"] == [pytest.approx(10.0), pytest.approx(20.0), pytest.approx(5.0)]
+        assert res["hist_values"] == [pytest.approx(15.0), pytest.approx(15.0), pytest.approx(15.0)]
+
+        # Also verify specific_status_rate and 4xx preview execute cleanly on chdb with exact math.
+        client.calls.clear()
+        spec_alert = _make_alert(metric="specific_status_rate", status_codes=[502], evaluation_type="absolute")
+        with (
+            patch.object(alerts_mod, "_resolve_ch_client", return_value=client),
+            patch.object(alerts_mod.svcconfig, "get_status", return_value={"latest_log_at": anchor.isoformat()}),
+        ):
+            spec_res = alerts_mod._preview_alert_series("svc-alert-chdb", {"name": "prod"}, "prod", spec_alert, 72)
+        assert spec_res["values"] == [0.0, 0.0, pytest.approx(5.0)]
+        assert "request_aggregates_1h_v2" in client.calls[0][0]

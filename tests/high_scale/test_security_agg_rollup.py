@@ -171,8 +171,11 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
             e_time,
             sections={"fingerprint_coverage", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist"},
         )
-        assert len(client.calls) == 1
-        ov_sql = client.calls[0][0]
+        win_row_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" in sql]
+        fact_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" not in sql]
+        assert len(win_row_calls) <= 1
+        assert len(fact_calls) == 1
+        ov_sql = fact_calls[0]
         assert "/* hs_security:overview_5in1 */" in ov_sql
         assert "tls_ciphers_sha" in ov_sql and "is_ipv6" in ov_sql and "p_type" in ov_sql
 

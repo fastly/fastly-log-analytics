@@ -306,7 +306,9 @@ def _evaluate(
     if is_real_ch:
         from backend.high_scale.network import _hs_estimated_window_rows, _network_row_count_stride
 
-        est_window_rows = _hs_estimated_window_rows(service.client, service.service_id, window_start, now)
+        est_window_rows = _hs_estimated_window_rows(
+            service.client, service.service_id, window_start, now, query_aggregates=True
+        )
         if est_window_rows is not None:
             row_sample_stride = _network_row_count_stride(est_window_rows)
     scope = " AND ".join(visible_fact_clauses("request"))
@@ -1884,6 +1886,83 @@ def _bucket_interval(total_hours: float) -> str:
     return select_insight_bucket_interval(total_hours, clickhouse=True)
 
 
+def _contiguous_hour_spans_sec(hours: Sequence[int]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for h in sorted(hours):
+        if spans and h == spans[-1][1]:
+            spans[-1] = (spans[-1][0], h + 3600)
+        else:
+            spans.append((h, h + 3600))
+    return spans
+
+
+def _uncovered_hour_clauses(
+    scan_start_ts: int, window_end_ts: int, covered_spans: Sequence[tuple[int, int]]
+) -> list[str]:
+    clauses: list[str] = []
+    cursor = scan_start_ts
+    for lo, hi in covered_spans:
+        if lo > cursor:
+            clauses.append(
+                f"(event_timestamp >= toDateTime({cursor}, 'UTC') AND event_timestamp < toDateTime({lo}, 'UTC'))"
+            )
+        cursor = max(cursor, hi)
+    if cursor < window_end_ts:
+        clauses.append(f"event_timestamp >= toDateTime({cursor}, 'UTC')")
+    return clauses
+
+
+def _cache_collapse_covered_hours(service: HighScaleService, baseline_start: datetime, now: datetime) -> list[int]:
+    if not is_real_clickhouse_client(service.client):
+        return []
+    first_full_h = int(ceil_utc_hour(baseline_start).timestamp())
+    last_full_h = int(floor_utc_hour(now).timestamp())
+    if first_full_h >= last_full_h:
+        return []
+    del_gen = batch_delete_generation()
+    client_tok = client_cache_token(service.client)
+    candidates: dict[int, dict[str, Any]] = {}
+    for h in range(first_full_h, last_full_h, 3600):
+        cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get((service.service_id, client_tok, del_gen, h))
+        if cached_h is not None:
+            candidates[h] = cached_h
+    if not candidates:
+        return []
+    min_h = min(candidates)
+    max_h = max(candidates) + 3600
+    hour_requests = _requests_by_hour(
+        service,
+        datetime.fromtimestamp(min_h, UTC),
+        datetime.fromtimestamp(max_h, UTC),
+        service.client.execute,
+    )
+    if hour_requests is None:
+        return []
+    covered: list[int] = []
+    for h, cached_h in sorted(candidates.items()):
+        if cached_h.get("requests") != hour_requests.get(h, 0):
+            continue
+        if cached_h.get("empty"):
+            covered.append(h)
+            continue
+        raw_count = int(cached_h.get("row_count") or 0)
+        raw_cs = cached_h.get("batch_checksum") or "0"
+        h_rows = _INSIGHTS_HOUR_COVERAGE_CACHE.get((service.service_id, client_tok, del_gen, h, raw_count, raw_cs))
+        if h_rows is None:
+            continue
+        if raw_count == 0 and not h_rows:
+            covered.append(h)
+            continue
+        if any(
+            str(r.get("shape")) == "url_cache"
+            and int(str(r["covered_rows"] if "covered_rows" in r else r["row_count"])) == raw_count
+            and int(str(r["batch_checksum"])) == int(str(raw_cs))
+            for r in h_rows
+        ):
+            covered.append(h)
+    return covered
+
+
 def cache_collapse_detail_endpoint(
     service: HighScaleService, req: Any, clamp_start: str | None, clamp_end: str | None, mask_ips: bool = False
 ) -> CacheCollapseDetailResponse:
@@ -1891,8 +1970,10 @@ def cache_collapse_detail_endpoint(
     window_hours = float(req.window_size_hrs)
     baseline_hours = float(req.baseline_hours)
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
+    scan_start = baseline_start.replace(microsecond=0)
+    fact_scope = " AND ".join(visible_fact_clauses("request"))
     clauses = [
-        *visible_fact_clauses("request"),
+        fact_scope,
         "url = {url:String}",
         "event_timestamp >= {scan_start:DateTime64(3)}",
         "event_timestamp < {window_end:DateTime64(3)}",
@@ -1906,34 +1987,113 @@ def cache_collapse_detail_endpoint(
         "service_id": service.service_id,
         "url": req.url,
         "baseline_start": baseline_start,
-        "scan_start": baseline_start.replace(microsecond=0),
+        "scan_start": scan_start,
         "window_start": window_start,
         "window_end": now,
     }
     use_cf = _use_materialized_cf(service.client)
     cache = "custom_fields['cache']"
     hit, miss, passed = ch_outcome_in(cache, "hit"), ch_outcome_in(cache, "miss"), ch_outcome_in(cache, "pass")
+    r_hit, r_miss, r_pass = (
+        ch_outcome_in("cf_cache", "hit"),
+        ch_outcome_in("cf_cache", "miss"),
+        ch_outcome_in("cf_cache", "pass"),
+    )
     window_timestamp = REQUEST_TIMESTAMP_SQL if window_start.microsecond else "event_timestamp"
     is_w = f"{window_timestamp} >= {{window_start:DateTime64(3)}}"
     is_b = f"{window_timestamp} < {{window_start:DateTime64(3)}}"
-    rates_sql = rewrite_materialized_cf(
-        "/* insight:cache_collapse_rates */ SELECT "
-        f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
-        f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
-        f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
-        f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
-        f"FROM request_facts PREWHERE {scope}",
-        params,
-        use_cf=use_cf,
-    )
-    timeline_sql = rewrite_materialized_cf(
-        "/* insight:cache_collapse_timeline */ SELECT "
-        f"toStartOfInterval(event_timestamp, {_bucket_interval(window_hours + baseline_hours)}) AS bucket, "
-        f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
-        f"FROM request_facts PREWHERE {scope} GROUP BY bucket ORDER BY bucket ASC",
-        params,
-        use_cf=use_cf,
-    )
+    covered_hours = _cache_collapse_covered_hours(service, baseline_start, now)
+    scan_start_ts = int(scan_start.timestamp())
+    window_end_ts = int(now.timestamp()) + (1 if now.microsecond else 0)
+
+    w_floor = int(floor_utc_hour(window_start).timestamp())
+    w_ceil = int(ceil_utc_hour(window_start).timestamp())
+    rate_hours = [h for h in covered_hours if h + 3600 <= w_floor or h >= w_ceil]
+    if rate_hours:
+        rate_spans = _contiguous_hour_spans_sec(rate_hours)
+        rollup_rates_sql = (
+            "SELECT "
+            f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_hit}) AS w_hits, "
+            f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_miss}) AS w_miss, "
+            f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_pass}) AS w_pass, "
+            "sumIf(row_count, bucket_start >= {window_start:DateTime64(3)}) AS w_total, "
+            f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_hit}) AS b_hits, "
+            f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_miss}) AS b_miss, "
+            f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_pass}) AS b_pass, "
+            "sumIf(row_count, bucket_start < {window_start:DateTime64(3)}) AS b_total "
+            f"FROM {ROLLUP_TABLE} WHERE {fact_scope} AND shape = 'url_cache' AND url = {{url:String}} "
+            f"AND {_pk_range_or_expr(rate_spans, column='bucket_start')}"
+        )
+        uncovered_rate_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, rate_spans)
+        if uncovered_rate_clauses:
+            raw_rates_sql = rewrite_materialized_cf(
+                "SELECT "
+                f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
+                f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
+                f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
+                f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
+                f"FROM request_facts PREWHERE {scope} AND ({' OR '.join(uncovered_rate_clauses)})",
+                params,
+                use_cf=use_cf,
+            )
+            rates_body = f"{rollup_rates_sql} UNION ALL {raw_rates_sql}"
+        else:
+            rates_body = rollup_rates_sql
+        rates_sql = (
+            "/* insight:cache_collapse_rates */ SELECT "
+            "sum(w_hits) AS w_hits, sum(w_miss) AS w_miss, sum(w_pass) AS w_pass, sum(w_total) AS w_total, "
+            "sum(b_hits) AS b_hits, sum(b_miss) AS b_miss, sum(b_pass) AS b_pass, sum(b_total) AS b_total "
+            f"FROM ({rates_body})"
+        )
+    else:
+        rates_sql = rewrite_materialized_cf(
+            "/* insight:cache_collapse_rates */ SELECT "
+            f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
+            f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
+            f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
+            f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
+            f"FROM request_facts PREWHERE {scope}",
+            params,
+            use_cf=use_cf,
+        )
+
+    total_hours = window_hours + baseline_hours
+    bucket_interval = _bucket_interval(total_hours)
+    if covered_hours and total_hours > 48:
+        tl_spans = _contiguous_hour_spans_sec(covered_hours)
+        rollup_tl_sql = (
+            f"SELECT toStartOfInterval(bucket_start, {bucket_interval}) AS bucket, "
+            f"sum(row_count) AS total_requests, sumIf(row_count, {r_hit}) AS real_hits, "
+            f"sumIf(row_count, {r_miss}) AS misses "
+            f"FROM {ROLLUP_TABLE} WHERE {fact_scope} AND shape = 'url_cache' AND url = {{url:String}} "
+            f"AND {_pk_range_or_expr(tl_spans, column='bucket_start')} GROUP BY bucket"
+        )
+        uncovered_tl_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, tl_spans)
+        if uncovered_tl_clauses:
+            raw_tl_sql = rewrite_materialized_cf(
+                f"SELECT toStartOfInterval(event_timestamp, {bucket_interval}) AS bucket, "
+                f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
+                f"FROM request_facts PREWHERE {scope} AND ({' OR '.join(uncovered_tl_clauses)}) GROUP BY bucket",
+                params,
+                use_cf=use_cf,
+            )
+            tl_body = f"{rollup_tl_sql} UNION ALL {raw_tl_sql}"
+        else:
+            tl_body = rollup_tl_sql
+        timeline_sql = (
+            "/* insight:cache_collapse_timeline */ SELECT bucket, "
+            "sum(total_requests) AS total_requests, sum(real_hits) AS real_hits, sum(misses) AS misses "
+            f"FROM ({tl_body}) GROUP BY bucket ORDER BY bucket ASC"
+        )
+    else:
+        timeline_sql = rewrite_materialized_cf(
+            "/* insight:cache_collapse_timeline */ SELECT "
+            f"toStartOfInterval(event_timestamp, {bucket_interval}) AS bucket, "
+            f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
+            f"FROM request_facts PREWHERE {scope} GROUP BY bucket ORDER BY bucket ASC",
+            params,
+            use_cf=use_cf,
+        )
     miss_sql = rewrite_materialized_cf(
         f"/* insight:cache_collapse_misses */ SELECT {REQUEST_TIMESTAMP_SQL} AS timestamp, "
         f"{cache} AS cache, custom_fields['pop'] AS pop, client_ip AS ip, toInt32OrNull(custom_fields['status']) AS status "

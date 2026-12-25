@@ -801,3 +801,127 @@ def test_dense_short_window_inside_multiday_dataset_samples_consistently_across_
         hs_network._pop_rollup_cache.clear()
         hs_network._pop_fact_cache.clear()
         clear_network_caches()
+
+
+def test_hs_window_rows_from_aggregates_uses_hourly_rollup_and_shielding_queries_aggregates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from chdb.session import Session
+
+    hs_network._window_rows_cache.clear()
+    hs_network._SHIELD_ACTIVE_CACHE.clear()
+    end = datetime(2026, 12, 20, 14, 15, 0, tzinfo=UTC)
+    start = datetime(2026, 12, 20, 11, 30, 0, tzinfo=UTC)
+
+    class _ChdbRealClient:
+        enable_hourly_rollups = True
+
+        def __init__(self, db: Any) -> None:
+            self._db = db
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            bound = dict(params or {})
+            self.calls.append((sql, bound))
+            rendered = sql
+            for key, val in bound.items():
+                if isinstance(val, datetime):
+                    lit = f"toDateTime64('{val.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')"
+                    rendered = rendered.replace(f"{{{key}:DateTime64(3)}}", lit)
+                else:
+                    rendered = rendered.replace(f"{{{key}:String}}", f"'{val}'")
+            raw = str(self._db.query(rendered, "JSONEachRow")).strip()
+            return [json.loads(line) for line in raw.splitlines() if line]
+
+    try:
+        with Session() as db:
+            db.query(
+                "CREATE TABLE high_scale_batch_publications "
+                "(service_id String, domain String, generation String, batch_id UUID, "
+                "publication_state String, manifest_version UInt64) "
+                "ENGINE=ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates "
+                "(service_id String, bucket_start DateTime('UTC'), dimension String, value String, "
+                "request_count UInt64, batch_id UUID, publication_state String) "
+                "ENGINE=MergeTree ORDER BY (service_id, bucket_start)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates_1h_v2 "
+                "(service_id String, bucket_start DateTime('UTC'), dimension String, value String, "
+                "request_count UInt64, generation UInt64) "
+                "ENGINE=MergeTree ORDER BY (service_id, dimension, bucket_start, generation)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates_1h_v2_marker "
+                "(service_id String, bucket_start DateTime('UTC'), generation UInt64, built_at UInt64) "
+                "ENGINE=MergeTree ORDER BY (service_id, bucket_start, generation)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates_1h_v2_dirty "
+                "(service_id String, bucket_start DateTime('UTC'), dirty_at UInt64) "
+                "ENGINE=MergeTree ORDER BY (service_id, bucket_start)"
+            )
+            batch_vis = "00000000-0000-0000-0000-000000000001"
+            db.query(
+                f"INSERT INTO high_scale_batch_publications VALUES "
+                f"('svc-hr-win','request_aggregate','1','{batch_vis}','visible',1)"
+            )
+            # Partial leading hour [11:30, 12:00): 40 visible minute rows
+            # Sealed hour [12:00, 13:00): 100 in hourly rollup (minute table has stale 999 to prove rollup is read)
+            # Dirty hour [13:00, 14:00): 200 in minute table (rollup has stale 111)
+            # Partial trailing hour [14:00, 14:15): 50 in minute table (+ 300 at 14:30 outside window)
+            db.query(
+                f"INSERT INTO request_aggregates VALUES "
+                f"('svc-hr-win','2026-12-20 11:30:00','cache','HIT',40,'{batch_vis}','visible'),"
+                f"('svc-hr-win','2026-12-20 12:10:00','cache','HIT',999,'{batch_vis}','visible'),"
+                f"('svc-hr-win','2026-12-20 13:20:00','cache','HIT',200,'{batch_vis}','visible'),"
+                f"('svc-hr-win','2026-12-20 14:05:00','cache','HIT',50,'{batch_vis}','visible'),"
+                f"('svc-hr-win','2026-12-20 14:30:00','cache','HIT',300,'{batch_vis}','visible')"
+            )
+            db.query(
+                "INSERT INTO request_aggregates_1h_v2 VALUES "
+                "('svc-hr-win','2026-12-20 12:00:00','cache','HIT',100,1),"
+                "('svc-hr-win','2026-12-20 13:00:00','cache','HIT',111,1)"
+            )
+            db.query(
+                "INSERT INTO request_aggregates_1h_v2_marker VALUES "
+                "('svc-hr-win','2026-12-20 12:00:00',1,100),"
+                "('svc-hr-win','2026-12-20 13:00:00',1,100)"
+            )
+            db.query("INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-hr-win','2026-12-20 13:00:00',200)")
+            client = _ChdbRealClient(db)
+            total = _hs_estimated_window_rows(client, "svc-hr-win", start, end, query_aggregates=True)
+            assert total == 390.0
+            sql, params = client.calls[0]
+            assert "request_aggregates_1h_v2" in sql
+            assert params["h_start"] == datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+            assert params["h_end"] == datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+
+        # _shielding_analysis passes query_aggregates=True on >7d windows so small services stay unsampled.
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        end_sh = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+        start_30d = end_sh - timedelta(days=30)
+
+        def _sh_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* hs_network:window_rows */" in sql:
+                return [{"total_rows": 200_000}]
+            if "SELECT count() AS n" in sql:
+                return [{"n": 0}]
+            return []
+
+        sh_client = FakeRealCHClient(_sh_handler)
+        hs_network._shielding_analysis(
+            make_ch_test_service(sh_client, "svc-sh-small-30d", b"secret"), start_30d, end_sh, None
+        )
+        assert any("/* hs_network:window_rows */" in s for s, _, _ in sh_client.calls)
+        probe_sql = next(s for s, _, _ in sh_client.calls if "SELECT count() AS n" in s)
+        assert "event_timestamp >= toDateTime(" not in probe_sql
+    finally:
+        hs_network._window_rows_cache.clear()
+        hs_network._SHIELD_ACTIVE_CACHE.clear()

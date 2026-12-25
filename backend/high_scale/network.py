@@ -274,17 +274,57 @@ def _hs_window_rows_from_aggregates(
             return float(inner)
         try:
             agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
-            sql = (
-                "/* hs_network:window_rows */ "
-                "SELECT sum(request_count) AS total_rows "
-                f"FROM {agg_table} "
-                "WHERE service_id={service_id:String} "
-                "AND dimension='cache' "
-                "AND bucket_start >= {start:DateTime64(3)} "
-                "AND bucket_start < {end:DateTime64(3)} "
-                f"AND {agg_fence}"
+            from backend.high_scale.aggregate_query import (
+                _hourly_edge_time_clause,
+                can_use_hourly_rollup,
+                hourly_rollup_params,
+                hourly_rollup_sql,
             )
-            rows = client.execute(sql, {"service_id": service_id, "start": start_min, "end": end_min})
+            from backend.utils.date_utils import floor_utc_hour
+
+            raw_h_bounds = can_use_hourly_rollup(client, "request", start_min, end_min)
+            h_start_end: tuple[datetime, datetime] | None = None
+            if raw_h_bounds is not None:
+                cand_start, cand_end = raw_h_bounds[0], min(raw_h_bounds[1], floor_utc_hour(end_min))
+                if cand_start < cand_end:
+                    h_start_end = (cand_start, cand_end)
+            if h_start_end is not None:
+                h_start, h_end = h_start_end
+                edge_clause = _hourly_edge_time_clause(start_min, end_min, h_start, h_end)
+                union_sql = hourly_rollup_sql(
+                    client,
+                    service_id,
+                    select="sum(request_count) AS request_count",
+                    where="dimension='cache'",
+                )
+                if edge_clause is not None:
+                    union_sql += (
+                        f" UNION ALL SELECT sum(request_count) AS request_count FROM {agg_table} "
+                        "WHERE service_id={service_id:String} AND dimension='cache' "
+                        f"AND {edge_clause} AND {agg_fence}"
+                    )
+                sql = f"/* hs_network:window_rows */ SELECT sum(request_count) AS total_rows FROM ({union_sql})"
+                rows = client.execute(
+                    sql,
+                    {
+                        "service_id": service_id,
+                        "start": start_min,
+                        "end": end_min,
+                        **hourly_rollup_params(h_start, h_end),
+                    },
+                )
+            else:
+                sql = (
+                    "/* hs_network:window_rows */ "
+                    "SELECT sum(request_count) AS total_rows "
+                    f"FROM {agg_table} "
+                    "WHERE service_id={service_id:String} "
+                    "AND dimension='cache' "
+                    "AND bucket_start >= {start:DateTime64(3)} "
+                    "AND bucket_start < {end:DateTime64(3)} "
+                    f"AND {agg_fence}"
+                )
+                rows = client.execute(sql, {"service_id": service_id, "start": start_min, "end": end_min})
             if not rows or "total_rows" not in rows[0]:
                 _window_rows_cache[cache_key] = _WINDOW_ROWS_MISS
                 return None
@@ -764,7 +804,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                     end,
                     max_rows=5_000_000,
                     max_span_s=31 * 86400.0,
-                    query_aggregates=False,
+                    query_aggregates=True,
                 )
             ):
                 candidate_stride = min(50, _network_sample_stride(sh_span_s))

@@ -686,3 +686,43 @@ def test_security_overview_skips_unenriched_vb_when_ngwaf_unconfigured(monkeypat
     assert "toUInt64(0) AS unenriched_vb" in overview_sql
     assert "custom_fields['ngwaf_bot']" not in overview_sql
     assert "custom_fields['waf_sig']" not in overview_sql
+
+
+def test_security_queries_aggregates_for_window_rows_and_skips_budget_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale import network as hs_network
+
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    hs_network._window_rows_cache.clear()
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 7_000_000}]
+        if "/* hs_security:window_budget */" in sql:
+            raise AssertionError("window_budget fallback must not run when window_rows succeeds")
+        if "/* hs_security:overview_5in1 */" in sql:
+            return [{"bucket_ts": 1_790_002_800, "h_b_0": 10, "c_b_0": 10}]
+        return []
+
+    try:
+        client = _FakeRealCHClient(_handler)
+        res = hs_security.security_aggregates(
+            _service(client, "svc-sec-win-rows-agg"),
+            SimpleNamespace(filters={}, bucket_seconds=300),
+            "2026-09-21T16:00:00Z",
+            "2026-09-21T17:00:00Z",
+            sections={"conn_reuse_dist", "req_size_dist"},
+        ).model_dump(by_alias=True)
+        assert any("/* hs_network:window_rows */" in sql for sql, _ in client.calls)
+        assert not any("/* hs_security:window_budget */" in sql for sql, _ in client.calls)
+        assert res["_approx"] is True
+        assert res["_approx_note"] == "Security counts are sampled at 1/5 and scaled."
+        assert res["req_size_dist"] == [{"bucket": "0-256B", "count": 50}]
+    finally:
+        hs_network._window_rows_cache.clear()
+        hs_security._security_memo.cache.clear()
+        hs_security._security_memo._telemetry_cache.clear()

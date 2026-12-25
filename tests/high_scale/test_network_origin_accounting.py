@@ -152,7 +152,8 @@ def test_transport_cache_distinguishes_same_wall_time_at_different_offsets(bundl
 
     assert read("2026-09-14T12:00:00Z", "2026-09-14T12:00:30Z") == 100
     assert read("2026-09-14T12:00:00+01:00", "2026-09-14T12:00:30+01:00") == 0
-    assert len(client.calls) == 2
+    assert len([sql for sql, _ in client.calls if "proto_map" in sql]) == 2
+    assert len([sql for sql, _ in client.calls if "/* hs_network:window_rows */" in sql]) <= 2
 
 
 @pytest.mark.no_postgres
@@ -361,6 +362,8 @@ def test_pop_health_24h_uses_rollup_errors_and_skips_fact_tdigest(monkeypatch: p
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def responder(sql: str, _params: dict[str, Any]):
+        if "/* hs_network:window_rows */" in sql:
+            return []
         if "UNION ALL" in sql:
             return [
                 {
@@ -403,8 +406,9 @@ def test_pop_health_24h_uses_rollup_errors_and_skips_fact_tdigest(monkeypatch: p
     svc = HighScaleService(service_id="svc-pop-ch", client=client, cursor_secret=b"s", request_watermark=None)
     resp = get_pop_health(svc, datetime(2026, 11, 24, 11, 0, tzinfo=UTC), datetime(2026, 11, 25, 11, 0, tzinfo=UTC))
 
-    assert len(client.calls) == 1
-    sql = client.calls[0][0]
+    data_calls = [(s, p) for s, p in client.calls if "/* hs_network:window_rows */" not in s]
+    assert len(data_calls) == 1
+    sql = data_calls[0][0]
     assert "event_timestamp >= toDateTime(" in sql
     assert "% 20 = 0" not in sql
     assert "cityHash64(event_id)" not in sql

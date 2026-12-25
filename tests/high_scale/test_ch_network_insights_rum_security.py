@@ -108,23 +108,25 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     assert "event_timestamp >= toDateTime(" not in probe_7d_sql
 
     # Different/longer window (30d) still probes because shorter windows did not poison service-wide key,
-    # and falls back from the sampled probe to an exact probe before caching False.
+    # checks window_rows via request aggregates, and falls back from the sampled probe to an exact probe
+    # before caching False.
     res_30d = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d.has_data is False
     assert res_30d.edge_only is None
-    assert len(short_client.calls) == 5
-    assert "event_timestamp >= toDateTime(" in short_client.calls[3][0]
-    assert "event_timestamp >= toDateTime(" not in short_client.calls[4][0]
+    assert len(short_client.calls) == 6
+    assert "/* hs_network:window_rows */" in short_client.calls[3][0]
+    assert "event_timestamp >= toDateTime(" in short_client.calls[4][0]
+    assert "event_timestamp >= toDateTime(" not in short_client.calls[5][0]
 
     res_30d_2 = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d_2.has_data is False
     assert res_30d_2.edge_only is None
-    assert len(short_client.calls) == 5
+    assert len(short_client.calls) == 6
 
     hs_network._invalidate_network_caches(short_svc.service_id)
     assert len(hs_network._SHIELD_ACTIVE_CACHE) == 0
     hs_network._shielding_analysis(short_svc, start_30d, end, None)
-    assert len(short_client.calls) == 7
+    assert len(short_client.calls) == 9
 
 
 def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_health(
@@ -333,9 +335,11 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
     with patch("backend.core.fos_client.get_asn_names", return_value={13335: "Cloudflare"}):
         resp = hs_network.network_bundle(svc, NetworkBundleRequest(), start_30d.isoformat(), end.isoformat())
 
-    assert len(client.calls) <= 8, (
-        f"Expected <= 8 queries, got {len(client.calls)}: {[s[:80] for s, _, _ in client.calls]}"
-    )
+    win_row_calls = [s for s, _, _ in client.calls if "/* hs_network:window_rows */" in s]
+    data_calls = [s for s, _, _ in client.calls if "/* hs_network:window_rows */" not in s]
+    assert len(win_row_calls) <= 1
+    assert all("request_aggregates_1h_v2" in s for s in win_row_calls)
+    assert len(data_calls) <= 8, f"Expected <= 8 data queries, got {len(data_calls)}: {[s[:80] for s in data_calls]}"
     assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1
     assert sum(1 for sql, _, _ in client.calls if "'region' AS dimension" in sql) == 1
     assert resp.pop_health is not None and len(resp.pop_health) == 1
@@ -800,8 +804,11 @@ def test_security_bundle_folds_tls_fingerprints_and_top_ips_header_to_at_most_7_
             mask_ips=True,
         )
 
-    assert len(client.calls) <= 7, (
-        f"Expected <= 7 queries for security_bundle, got {len(client.calls)}: {[s[:60] for s, _, _ in client.calls]}"
+    win_row_calls = [sql for sql, _, _ in client.calls if "/* hs_network:window_rows */" in sql]
+    data_calls = [sql for sql, _, _ in client.calls if "/* hs_network:window_rows */" not in sql]
+    assert len(win_row_calls) <= 1
+    assert len(data_calls) <= 7, (
+        f"Expected <= 7 data queries for security_bundle, got {len(data_calls)}: {[s[:60] for s in data_calls]}"
     )
     assert any("/* hs_security:tls_and_ips */" in sql for sql, _, _ in client.calls)
     assert not any("/* hs_security:tls_fingerprints */" in sql for sql, _, _ in client.calls)
@@ -885,7 +892,10 @@ def test_security_bundle_folds_tls_ciphers_with_tls_and_ips_within_budget() -> N
             mask_ips=True,
         )
 
-    assert len(client.calls) <= 7
+    win_row_calls = [sql for sql, _, _ in client.calls if "/* hs_network:window_rows */" in sql]
+    data_calls = [sql for sql, _, _ in client.calls if "/* hs_network:window_rows */" not in sql]
+    assert len(win_row_calls) <= 1
+    assert len(data_calls) <= 7
     assert any("/* hs_security:tls_and_ips */" in sql for sql, _, _ in client.calls)
     assert not any("/* hs_security:tls_ciphers */" in sql for sql, _, _ in client.calls)
     dumped = res.model_dump()
