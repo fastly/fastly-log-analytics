@@ -752,10 +752,22 @@ fn retention_sweep_folds_last_sweep_and_purge_pending_with_admin_cas_gen() {
     };
     let settings = OperationalLogSettings::default();
 
-    // 1. Seed existing state (steady state after first sweep), then sweep with expired data.
+    // 1. Seed existing state (other datasets already swept today), then sweep with expired data.
+    let done_days: serde_json::Map<String, Value> =
+        ingest::retention::datasets(&service, &settings)
+            .into_iter()
+            .filter(|(name, _, days)| name != "ops:cron_runs" && *days > 0)
+            .map(|(name, _, days)| {
+                let cutoff = (BASE as i64 - i64::from(days) * 86_400).div_euclid(3600) * 3600;
+                let hour = ingest::hour_dir(cutoff);
+                let day = &hour[..hour.len() - "hour=00/".len()];
+                let marker = json!(format!("{name}@{day}"));
+                (name, marker)
+            })
+            .collect();
     rt.inner.kv.borrow_mut().insert(
         ingest::retention::STATE_KEY.into(),
-        (1, json!({"done_days": {}, "datasets": {}})),
+        (1, json!({"done_days": done_days, "datasets": {}})),
     );
     rt.inner.bucket.borrow_mut().insert(
         "processed/ops/cron_runs/year=2026/month=01/day=01/hour=00/part.parquet".into(),
