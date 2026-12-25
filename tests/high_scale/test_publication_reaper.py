@@ -1753,3 +1753,435 @@ def test_publication_reaper_skips_archive_scan_when_zero_pending_publications() 
     control.committed_archive_manifests.assert_not_called()
     assert reaper._cursor.get("svc-idle") is None
     assert reaper._next_interval["svc-idle"] == 60.0
+
+
+class _ChdbParamClient:
+    """Minimal ClickHouseClient-like wrapper over chdb.session with ``{name:Type}`` binding."""
+
+    def __init__(self, session) -> None:
+        self._session = session
+
+    def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+        import re
+
+        bound = sql
+        for name, value in (params or {}).items():
+
+            def _sub(match: re.Match[str], val=value) -> str:
+                ch_type = match.group(1)
+                escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+                if ch_type == "UUID":
+                    return f"toUUID('{escaped}')"
+                return f"'{escaped}'"
+
+            bound = re.sub(rf"\{{{re.escape(name)}:([A-Za-z0-9_()]+)\}}", _sub, bound)
+        raw = self._session.query(bound, "JSON")
+        payload = json.loads(raw.bytes())
+        int_cols = {col["name"] for col in payload.get("meta", []) if "Int" in col.get("type", "")}
+        rows: list[dict] = []
+        for row in payload.get("data", []):
+            rows.append({k: int(v) if k in int_cols and isinstance(v, str) else v for k, v in row.items()})
+        return rows
+
+
+def _create_dup_orphan_chdb(session) -> None:
+    session.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
+        "generation String, batch_digest String, expected_rows UInt64, visible_rows UInt64, "
+        "quorum_acked UInt8, publication_state Enum8('pending' = 1, 'visible' = 2), "
+        "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+        ") ENGINE = ReplacingMergeTree(manifest_version) "
+        "ORDER BY (service_id, domain, generation, batch_id)"
+    )
+    session.query(
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), event_id UUID, "
+        "event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2)"
+        ") ENGINE = MergeTree "
+        "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    session.query(
+        "CREATE TABLE request_facts_v2 ("
+        "service_id LowCardinality(String), event_id UUID, "
+        "event_timestamp DateTime64(3, 'UTC'), batch_id UUID"
+        ") ENGINE = MergeTree "
+        "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+
+
+@pytest.mark.no_postgres
+def test_duplicate_orphan_checker_chdb_verifies_receipts_rows_and_fence(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import UUID
+
+    from backend.high_scale._common import visible_publication_fence_sql
+
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+
+    session = chdb.Session(str(tmp_path))
+    try:
+        _create_dup_orphan_chdb(session)
+        b_vis_1, b_vis_2, b_other_svc, b_other_pend = (str(UUID(int=i)) for i in (1, 2, 3, 4))
+        b_dup_ok, b_missing_one, b_only_in_pend, b_only_other_svc = (str(UUID(int=i)) for i in (10, 11, 12, 13))
+        b_nil_eid, b_vis_receipt, b_vis_rows, b_quorum = (str(UUID(int=i)) for i in (14, 15, 16, 17))
+        b_unmerged_vis, b_ever_vis, b_no_receipt, b_too_big = (str(UUID(int=i)) for i in (18, 19, 20, 21))
+        b_self_only, b_row_vis_rcpt_pend, b_bad_v2 = (str(UUID(int=i)) for i in (22, 23, 24))
+        b_v2_empty = str(UUID(int=25))
+
+        e1, e2, e3, e4, e5, e6 = (str(UUID(int=100 + i)) for i in range(6))
+        e_nil = "00000000-0000-0000-0000-000000000000"
+        ts = "2026-12-01 12:00:00.000"
+
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_vis_1}', 'svc-a', 'request', '1', 'd', 2, 2, 1, 'visible', 1, '{ts}'), "
+            f"('{b_vis_2}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, '{ts}'), "
+            f"('{b_other_svc}', 'svc-b', 'request', '1', 'd', 1, 1, 1, 'visible', 1, '{ts}'), "
+            f"('{b_other_pend}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_row_vis_rcpt_pend}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_dup_ok}', 'svc-a', 'request', '1', 'd', 2, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_missing_one}', 'svc-a', 'request', '1', 'd', 2, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_only_in_pend}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_only_other_svc}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_nil_eid}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_vis_receipt}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, '{ts}'), "
+            f"('{b_vis_rows}', 'svc-a', 'request', '1', 'd', 1, 1, 0, 'pending', 1, '{ts}'), "
+            f"('{b_quorum}', 'svc-a', 'request', '1', 'd', 1, 0, 1, 'pending', 1, '{ts}'), "
+            f"('{b_unmerged_vis}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_ever_vis}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, '{ts}'), "
+            f"('{b_too_big}', 'svc-a', 'request', '1', 'd', 3, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_self_only}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_bad_v2}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_v2_empty}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}')"
+        )
+        # Separate INSERT so ReplacingMergeTree holds both versions as unmerged parts.
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_unmerged_vis}', 'svc-a', 'request', '1', 'd', 1, 1, 1, 'visible', 2, '{ts}'), "
+            f"('{b_ever_vis}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 2, '{ts}')"
+        )
+
+        # Visible batches hold e1, e2 (in b_vis_1), e3 (in b_vis_2), e_nil (even nil in visible must not allow nil orphan).
+        # Pending-only e4 lives in b_other_pend (and in b_row_vis_rcpt_pend with row publication_state='visible').
+        # Cross-service e5 lives only in svc-b visible batch.
+        # Unmatched e6 exists nowhere else.
+        session.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc-a', '{e1}', '{ts}', '{b_vis_1}', 'visible'), "
+            f"('svc-a', '{e2}', '{ts}', '{b_vis_1}', 'visible'), "
+            f"('svc-a', '{e3}', '{ts}', '{b_vis_2}', 'visible'), "
+            f"('svc-a', '{e_nil}', '{ts}', '{b_vis_1}', 'visible'), "
+            f"('svc-a', '{e4}', '{ts}', '{b_other_pend}', 'pending'), "
+            f"('svc-a', '{e4}', '{ts}', '{b_row_vis_rcpt_pend}', 'visible'), "
+            f"('svc-b', '{e5}', '{ts}', '{b_other_svc}', 'visible'), "
+            # (a) 100% duplicated across two different visible batches (e1 in b_vis_1, e3 in b_vis_2).
+            f"('svc-a', '{e1}', '{ts}', '{b_dup_ok}', 'pending'), "
+            f"('svc-a', '{e3}', '{ts}', '{b_dup_ok}', 'pending'), "
+            # (b) Even 1 missing/unmatched event_id.
+            f"('svc-a', '{e1}', '{ts}', '{b_missing_one}', 'pending'), "
+            f"('svc-a', '{e6}', '{ts}', '{b_missing_one}', 'pending'), "
+            # Present only in non-visible batches (including row='visible' with receipt='pending').
+            f"('svc-a', '{e4}', '{ts}', '{b_only_in_pend}', 'pending'), "
+            # Present only in another service_id's visible batch.
+            f"('svc-a', '{e5}', '{ts}', '{b_only_other_svc}', 'pending'), "
+            # (c) Nil UUID event_id.
+            f"('svc-a', '{e_nil}', '{ts}', '{b_nil_eid}', 'pending'), "
+            # Receipt guards.
+            f"('svc-a', '{e1}', '{ts}', '{b_vis_receipt}', 'pending'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_vis_rows}', 'pending'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_quorum}', 'pending'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_unmerged_vis}', 'pending'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_ever_vis}', 'pending'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_no_receipt}', 'pending'), "
+            # Bounded row count (3 > max_rows=2).
+            f"('svc-a', '{e1}', '{ts}', '{b_too_big}', 'pending'), "
+            f"('svc-a', '{e2}', '{ts}', '{b_too_big}', 'pending'), "
+            f"('svc-a', '{e3}', '{ts}', '{b_too_big}', 'pending'), "
+            # Self-match only (no other batch holds e6).
+            f"('svc-a', '{e6}', '{ts}', '{b_self_only}', 'pending'), "
+            # Dual-write cases: v1 duplicated, v2 unmatched vs v2 empty.
+            f"('svc-a', '{e1}', '{ts}', '{b_bad_v2}', 'pending'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_v2_empty}', 'pending')"
+        )
+        session.query(
+            "INSERT INTO request_facts_v2 VALUES "
+            f"('svc-a', '{e1}', '{ts}', '{b_vis_1}'), "
+            f"('svc-a', '{e1}', '{ts}', '{b_bad_v2}'), "
+            f"('svc-a', '{e6}', '{ts}', '{b_bad_v2}')"
+        )
+
+        client = _ChdbParamClient(session)
+        checker = publication_reaper.clickhouse_batch_is_duplicate_orphan(client, max_rows=2)
+
+        assert checker("svc-a", "request", "1", b_dup_ok) is True
+        assert checker("svc-a", "request", "1", b_missing_one) is False
+        assert checker("svc-a", "request", "1", b_only_in_pend) is False
+        assert checker("svc-a", "request", "1", b_only_other_svc) is False
+        assert checker("svc-a", "request", "1", b_nil_eid) is False
+        assert checker("svc-a", "request", "1", b_vis_receipt) is False
+        assert checker("svc-a", "request", "1", b_vis_rows) is False
+        assert checker("svc-a", "request", "1", b_quorum) is False
+        assert checker("svc-a", "request", "1", b_unmerged_vis) is False
+        assert checker("svc-a", "request", "1", b_ever_vis) is False
+        assert checker("svc-a", "request", "1", b_no_receipt) is False
+        assert checker("svc-a", "request", "1", b_too_big) is False
+        assert checker("svc-a", "request", "1", b_self_only) is False
+        # Wrong generation fails closed (receipt not found for generation '2').
+        assert checker("svc-a", "request", "2", b_dup_ok) is False
+        # (d) Non-request dataset fails closed without touching ClickHouse.
+        assert checker("svc-a", "rum_vitals", "1", b_dup_ok) is False
+        assert checker("svc-a", "request_aggregate", "1", b_dup_ok) is False
+        assert checker("svc-a", "cmcd", "1", b_dup_ok) is False
+        # Dual-write checks both request_facts and request_facts_v2.
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+        assert checker("svc-a", "request", "1", b_v2_empty) is True
+        assert checker("svc-a", "request", "1", b_bad_v2) is False
+        assert checker("svc-a", "request", "1", b_dup_ok) is True
+
+        # Verify SQL injection / invalid UUID rejected.
+        with pytest.raises(ValueError):
+            checker("svc-a", "request", "1", "x') OR 1=1 --")
+
+        # Verify visible publication fence still hides b_dup_ok rows completely (never double-counted).
+        v1_fence = visible_publication_fence_sql("request", table="request_facts")
+        v1_visible = client.execute(
+            f"SELECT toString(batch_id) AS bid FROM request_facts WHERE service_id={{service_id:String}} AND {v1_fence}",
+            {"service_id": "svc-a"},
+        )
+        assert b_dup_ok not in {r["bid"] for r in v1_visible}
+        assert {r["bid"] for r in v1_visible} == {b_vis_1, b_vis_2}
+        assert len(v1_visible) == 4  # e1, e2, e_nil from b_vis_1 + e3 from b_vis_2
+
+        v2_fence = visible_publication_fence_sql("request", table="request_facts_v2")
+        v2_visible = client.execute(
+            "SELECT toString(batch_id) AS bid FROM request_facts_v2 "
+            f"WHERE service_id={{service_id:String}} AND {v2_fence}",
+            {"service_id": "svc-a"},
+        )
+        assert [r["bid"] for r in v2_visible] == [b_vis_1]
+    finally:
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_duplicate_orphan_checker_chdb_rejects_null_and_empty_string_event_ids(tmp_path) -> None:
+    from uuid import UUID
+
+    chdb = pytest.importorskip("chdb.session")
+    session = chdb.Session(str(tmp_path))
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
+            "generation String, batch_digest String, expected_rows UInt64, visible_rows UInt64, "
+            "quorum_acked UInt8, publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) "
+            "ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_id Nullable(String), "
+            "event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2)"
+            ") ENGINE = MergeTree "
+            "ORDER BY (service_id, event_timestamp)"
+        )
+        b_vis, b_null, b_empty, b_blank = (str(UUID(int=i)) for i in (1, 2, 3, 4))
+        ts = "2026-12-01 12:00:00.000"
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_vis}', 'svc-a', 'request', '1', 'd', 3, 3, 1, 'visible', 1, '{ts}'), "
+            f"('{b_null}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_empty}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}'), "
+            f"('{b_blank}', 'svc-a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '{ts}')"
+        )
+        session.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc-a', NULL, '{ts}', '{b_vis}', 'visible'), "
+            f"('svc-a', '', '{ts}', '{b_vis}', 'visible'), "
+            f"('svc-a', '   ', '{ts}', '{b_vis}', 'visible'), "
+            f"('svc-a', NULL, '{ts}', '{b_null}', 'pending'), "
+            f"('svc-a', '', '{ts}', '{b_empty}', 'pending'), "
+            f"('svc-a', '   ', '{ts}', '{b_blank}', 'pending')"
+        )
+        checker = publication_reaper.clickhouse_batch_is_duplicate_orphan(_ChdbParamClient(session))
+        assert checker("svc-a", "request", "1", b_null) is False
+        assert checker("svc-a", "request", "1", b_empty) is False
+        assert checker("svc-a", "request", "1", b_blank) is False
+    finally:
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_duplicate_orphan_checker_fails_closed_on_bad_responses_and_errors() -> None:
+    from uuid import UUID
+
+    uid = str(UUID(int=42))
+    valid_receipt = [
+        {
+            "receipt_rows": 1,
+            "visible_receipt_rows": 0,
+            "latest_publication_state": "pending",
+            "latest_visible_rows": 0,
+            "latest_quorum_acked": 0,
+        }
+    ]
+    valid_stats = [{"total_rows": 2, "invalid_rows": 0}]
+
+    # Non-request domain makes zero ClickHouse calls.
+    spy = MagicMock()
+    checker = publication_reaper.clickhouse_batch_is_duplicate_orphan(spy)
+    assert checker("svc-a", "rum_vitals", "1", uid) is False
+    spy.execute.assert_not_called()
+
+    bad_sequences = [
+        [[]],
+        [
+            [
+                {
+                    "receipt_rows": True,
+                    "visible_receipt_rows": 0,
+                    "latest_publication_state": "pending",
+                    "latest_visible_rows": 0,
+                    "latest_quorum_acked": 0,
+                }
+            ]
+        ],
+        [
+            [
+                {
+                    "receipt_rows": "1",
+                    "visible_receipt_rows": 0,
+                    "latest_publication_state": "pending",
+                    "latest_visible_rows": 0,
+                    "latest_quorum_acked": 0,
+                }
+            ]
+        ],
+        [valid_receipt, [{"total_rows": 0, "invalid_rows": 0}]],
+        [valid_receipt, [{"total_rows": "2", "invalid_rows": 0}]],
+        [valid_receipt, valid_stats, [{"orphan_rows": 1, "unmatched_rows": 0}]],  # TOCTOU mismatch
+        [valid_receipt, valid_stats, [{"orphan_rows": 2, "unmatched_rows": "0"}]],
+        [valid_receipt, valid_stats, None],
+    ]
+    for seq in bad_sequences:
+        client = MagicMock()
+        client.execute.side_effect = seq
+        assert publication_reaper.clickhouse_batch_is_duplicate_orphan(client)("svc-a", "request", "1", uid) is False
+
+
+@pytest.mark.no_postgres
+def test_reaper_supersedes_duplicate_orphan_and_never_promotes_or_abandons(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    b_dup = "b-dup-req"
+    b_dup_missing_src = "b-dup-src-missing"
+    b_unmatched = "b-unmatched-req"
+    b_rum = "b-rum-rows"
+
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("request", "rum_vitals")
+    control.committed_archive_manifests.return_value = []
+    control.publication_manifest_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains.return_value = {}
+    control.pending_publication_manifests.return_value = [
+        {
+            "batch_id": b_dup,
+            "domain": "request",
+            "generation": "1",
+            "expected_rows": 10,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": ("raw/req/1.gz",),
+        },
+        {
+            "batch_id": b_dup_missing_src,
+            "domain": "request",
+            "generation": "1",
+            "expected_rows": 5,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": ("raw/req/miss.gz",),
+        },
+        {
+            "batch_id": b_unmatched,
+            "domain": "request",
+            "generation": "1",
+            "expected_rows": 10,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": ("raw/req/2.gz",),
+        },
+        {
+            "batch_id": b_rum,
+            "domain": "rum_vitals",
+            "generation": "1",
+            "expected_rows": 4,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": ("raw/rum/1.gz",),
+        },
+    ]
+    control.source_statuses_for_keys.side_effect = lambda _sid, doms, _keys: (
+        {
+            "raw/req/1.gz": "appended",
+            "raw/req/miss.gz": "source_missing",
+            "raw/req/2.gz": "appended",
+        }
+        if doms == ("request",)
+        else {"raw/rum/1.gz": "appended"}
+    )
+    control.mark_publications_superseded.return_value = 2
+
+    dup_calls: list[tuple[str, str, str, str]] = []
+    dup_uuids = {
+        publication_batch_uuid("svc-a", "request", "1", b_dup),
+        publication_batch_uuid("svc-a", "request", "1", b_dup_missing_src),
+    }
+
+    def _dup_check(sid: str, dom: str, gen: str, uid: str) -> bool:
+        dup_calls.append((sid, dom, gen, uid))
+        if uid == publication_batch_uuid("svc-a", "request", "1", b_unmatched):
+            raise RuntimeError("ch timeout")
+        return uid in dup_uuids
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        duplicate_orphan_checker=_dup_check,
+    )
+
+    dry = reaper.reap("svc-a", apply=False, grace_seconds=300.0)
+    assert set(dry.superseded) == {b_dup, b_dup_missing_src}
+    assert dry.applied == 0
+    assert dry.abandoned == ()
+    assert dry.reconciled == ()
+    assert dry.kept == {"clickhouse_rows_present": 2}
+    control.mark_publications_superseded.assert_not_called()
+    control.mark_publications_visible.assert_not_called()
+    control.mark_publications_abandoned.assert_not_called()
+
+    applied = reaper.reap("svc-a", apply=True, grace_seconds=300.0)
+    assert set(applied.superseded) == {b_dup, b_dup_missing_src}
+    assert applied.applied == 2
+    assert applied.abandoned == ()
+    assert applied.reconciled == ()
+    assert applied.kept == {"clickhouse_rows_present": 2}
+    control.mark_publications_superseded.assert_called_once_with("svc-a", tuple(sorted([b_dup, b_dup_missing_src])))
+    control.mark_publications_visible.assert_not_called()
+    control.mark_publications_abandoned.assert_not_called()
+    assert all(dom == "request" for _, dom, _, _ in dup_calls)
+
+    env_reaper = publication_reaper.reaper_from_environment(control, MagicMock())
+    assert env_reaper is not None and env_reaper._duplicate_orphan_checker is not None
