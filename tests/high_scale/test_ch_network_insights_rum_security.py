@@ -268,6 +268,23 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
                     "speed_map": {},
                 }
             ]
+        if "AS lat" in sql:
+            return [
+                {
+                    "is_metro": 0,
+                    "country": "US",
+                    "city": "San Jose",
+                    "region": "California",
+                    "metro": "807",
+                    "bucket_ts": int(start_30d.timestamp()),
+                    "lat": "37.33",
+                    "lon": "-121.89",
+                    "rtt_quants": [10000.0, 20000.0],
+                    "avg_ploss": 0.0,
+                    "error_pct": 0.0,
+                    "reqs": 50,
+                }
+            ]
         if "FROM network_minute_dimensions" in sql:
             return [
                 {

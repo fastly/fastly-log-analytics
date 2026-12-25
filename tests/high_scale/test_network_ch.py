@@ -585,8 +585,9 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
     start_6h = end - timedelta(hours=6)
+    start_8d = end - timedelta(days=8)
 
-    # 3a: Proves zero edge='false' rows -> zero request_facts queries, window cached False, service key untouched.
+    # 3a: Warm <20d window_rows (as populated by network_health) proves zero edge='false' rows -> zero request_facts queries.
     def _all_edge(sql: str, _p: dict) -> list[dict]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 5000}]
@@ -596,6 +597,7 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
 
     c_edge = _RecordingCHClient(_all_edge)
     s_edge = HighScaleService(service_id="svc-sh-edge-only", client=c_edge, cursor_secret=b"s", request_watermark=None)
+    assert hs_network._hs_window_rows_from_aggregates(c_edge, s_edge.service_id, start_6h, end) == 5000.0
     res_edge = _shielding_analysis(s_edge, start_6h, end, None)
     assert res_edge.has_data is False
     assert res_edge.edge_only is None
@@ -611,6 +613,48 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     )
     assert hs_network._SHIELD_ACTIVE_CACHE[win_key] is False
     assert (s_edge.service_id, client_cache_token(c_edge)) not in hs_network._SHIELD_ACTIVE_CACHE
+
+    # 3a-long: Cold >7d window automatically fetches window_rows and edge rollup to short-circuit.
+    hs_network._invalidate_network_caches("all")
+    c_8d = _RecordingCHClient(_all_edge)
+    s_8d = HighScaleService(service_id="svc-sh-edge-8d", client=c_8d, cursor_secret=b"s", request_watermark=None)
+    res_8d = _shielding_analysis(s_8d, start_8d, end, None)
+    assert res_8d.has_data is False
+    assert any("/* hs_network:window_rows */" in s for s, _, _ in c_8d.calls)
+    assert any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_8d.calls)
+    assert not any("FROM request_facts" in s for s, _, _ in c_8d.calls)
+
+    # 3a-cold-short: Cold <=7d direct call skips rollup probe overhead and goes straight to request_facts probe.
+    hs_network._invalidate_network_caches("all")
+    c_cold_6h = _RecordingCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
+    s_cold_6h = HighScaleService(
+        service_id="svc-sh-cold-6h", client=c_cold_6h, cursor_secret=b"s", request_watermark=None
+    )
+    _shielding_analysis(s_cold_6h, start_6h, end, None)
+    assert not any("/* hs_network:window_rows */" in s for s, _, _ in c_cold_6h.calls)
+    assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_cold_6h.calls)
+    assert len(c_cold_6h.calls) == 1
+
+    # 3a-known-shield: Service already known to have shields skips edge rollup check.
+    hs_network._invalidate_network_caches("all")
+    c_known = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"total_rows": 5000}]
+            if "/* hs_network:window_rows */" in sql
+            else (
+                [{"n": 1, "prids": ["p1"]}]
+                if "SELECT count() AS n" in sql
+                else [
+                    {"edge_pop": "SJC", "shield_pop": "IAD", "requests": 1, "p50_ms": 5.0, "p95_ms": 6.0, "p99_ms": 7.0}
+                ]
+            )
+        )
+    )
+    s_known = HighScaleService(service_id="svc-sh-known", client=c_known, cursor_secret=b"s", request_watermark=None)
+    hs_network._SHIELD_ACTIVE_CACHE[(s_known.service_id, client_cache_token(c_known))] = True
+    assert hs_network._hs_window_rows_from_aggregates(c_known, s_known.service_id, start_6h, end) == 5000.0
+    assert _shielding_analysis(s_known, start_6h, end, None).has_data is True
+    assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_known.calls)
 
     # 3b: edge_false_rows > 0, incomplete rollup, or unknown edge values must fall back to request_facts probe.
     for case_name, edge_row in (
@@ -635,14 +679,23 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
         s_fb = HighScaleService(
             service_id=f"svc-sh-fb-{case_name}", client=c_fb, cursor_secret=b"s", request_watermark=None
         )
+        assert hs_network._hs_window_rows_from_aggregates(c_fb, s_fb.service_id, start_6h, end) == 5000.0
         res_fb = _shielding_analysis(s_fb, start_6h, end, None)
         assert res_fb.has_data is True, case_name
+        assert any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_fb.calls), case_name
         assert any("SELECT count() AS n" in s for s, _, _ in c_fb.calls), case_name
 
-    # 3c: Filtered or partial-minute windows never query shield_edge_rollup.
+    # 3c: Filtered or partial-minute windows never query shield_edge_rollup even when window_rows is warm or >7d.
     hs_network._invalidate_network_caches("all")
-    c_skip = _RecordingCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
+    c_skip = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"total_rows": 5000}]
+            if "/* hs_network:window_rows */" in sql
+            else ([{"n": 0}] if "SELECT count() AS n" in sql else [])
+        )
+    )
     s_skip = HighScaleService(service_id="svc-sh-skip", client=c_skip, cursor_secret=b"s", request_watermark=None)
+    assert hs_network._hs_window_rows_from_aggregates(c_skip, s_skip.service_id, start_6h, end) == 5000.0
     _shielding_analysis(s_skip, start_6h, end, {"country": {"mode": "include", "values": ["US"]}})
-    _shielding_analysis(s_skip, start_6h + timedelta(seconds=30), end, None)
+    _shielding_analysis(s_skip, start_8d + timedelta(seconds=30), end, None)
     assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_skip.calls)
