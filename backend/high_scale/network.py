@@ -240,12 +240,12 @@ def _network_row_count_stride(est_window_rows: float, *, max_rows: int = _HS_EXA
     return _NETWORK_ROW_SAMPLE_TIERS[-1]
 
 
-def _hs_window_rows_from_aggregates(
+def _window_rows_cache_key(
     client: Any,
     service_id: str,
     start: datetime,
     end: datetime,
-) -> float | None:
+) -> tuple[tuple[Any, ...], datetime, datetime, str] | None:
     start_utc, end_utc = ensure_utc(start), ensure_utc(end)
     start_min = start_utc.replace(second=0, microsecond=0)
     end_floor = end_utc.replace(second=0, microsecond=0)
@@ -260,6 +260,36 @@ def _hs_window_rows_from_aggregates(
         normalize_cache_bound(start_min),
         normalize_cache_bound(end_min),
     )
+    return cache_key, start_min, end_min, agg_table
+
+
+def _cached_window_rows(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+) -> float | None:
+    if start is None or end is None:
+        return None
+    key_info = _window_rows_cache_key(client, service_id, start, end)
+    if key_info is None:
+        return None
+    cached = _window_rows_cache.get(key_info[0])
+    if cached is None or cached is _WINDOW_ROWS_MISS:
+        return None
+    return float(cached)
+
+
+def _hs_window_rows_from_aggregates(
+    client: Any,
+    service_id: str,
+    start: datetime,
+    end: datetime,
+) -> float | None:
+    key_info = _window_rows_cache_key(client, service_id, start, end)
+    if key_info is None:
+        return None
+    cache_key, start_min, end_min, agg_table = key_info
     cached = _window_rows_cache.get(cache_key)
     if cached is _WINDOW_ROWS_MISS:
         return None
@@ -985,7 +1015,14 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             if len(cached_win) == 4 and isinstance(cached_win[3], tuple) and len(cached_win[3]) == 2:
                 shield_time_bounds = cached_win[3]
         else:
-            if not filter_sql and _shield_edge_rollup_proves_no_shields(service.client, service.service_id, start, end):
+            shield_active = _SHIELD_ACTIVE_CACHE.get(shield_cache_key) if use_shield_cache else None
+            cached_win_rows = _cached_window_rows(service.client, service.service_id, start, end)
+            if (
+                not filter_sql
+                and shield_active is not True
+                and (sh_span_s > 604800 or (cached_win_rows is not None and cached_win_rows > 0))
+                and _shield_edge_rollup_proves_no_shields(service.client, service.service_id, start, end)
+            ):
                 if use_shield_cache and shield_win_key is not None:
                     _SHIELD_ACTIVE_CACHE[shield_win_key] = False
                 return ShieldingAnalysis(
@@ -2877,7 +2914,12 @@ def get_transport_metrics(
                 if not filter_sql and start is not None and end is not None:
                     from backend.high_scale.aggregate_query import _is_partial_minute_window
 
-                    if not _is_partial_minute_window(start, end):
+                    cached_win_rows = _cached_window_rows(service.client, service.service_id, start, end)
+                    if (
+                        cached_win_rows is not None
+                        and cached_win_rows > 0
+                        and not _is_partial_minute_window(start, end)
+                    ):
                         proto_rollup_result = trace.run(
                             "protocols",
                             lambda: _fetch_proto_rollup(service.client, service.service_id, start, end),
