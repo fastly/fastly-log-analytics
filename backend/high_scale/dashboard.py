@@ -2142,9 +2142,10 @@ def bundle(
     is_real_ch = is_real_clickhouse_client(service.client)
     start_dt = _range_value(start_time)
     end_dt = _range_value(end_time)
-    bundle_interval = _normalize_chart_interval(req.chart_interval)
+    req_chart_interval = getattr(req, "chart_interval", None)
+    bundle_interval = _normalize_chart_interval(req_chart_interval)
     if (
-        (req.chart_interval is None or "chart_interval" not in getattr(req, "model_fields_set", set()))
+        (req_chart_interval is None or "chart_interval" not in getattr(req, "model_fields_set", set()))
         and is_real_ch
         and start_dt is not None
         and end_dt is not None

@@ -107,17 +107,24 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
             [
                 {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
                 {"dimension": "asn", "label": "13335", "rtt_ms": 20.0, "reqs": 1000},
-                {"dimension": "region", "label": "California", "rtt_ms": 18.0, "reqs": 500},
             ]
             if "FROM network_minute_dimensions" in sql
-            else [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 200
+            else (
+                [{"dimension": "region", "label": "California", "rtt_ms": 18.0, "reqs": 500}]
+                if "'region' AS dimension" in sql
+                else [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 200
+            )
         )
     )
     q_svc = HighScaleService(service_id="svc-q-30d", client=q_client, cursor_secret=b"s", request_watermark=None)
     network_quality(q_svc, NetworkQualityRequest(), start_30d.isoformat(), end.isoformat())
     bars_sql = next(s for s, _, _ in q_client.calls if "FROM network_minute_dimensions" in s)
-    assert len(_parse_windows(bars_sql)) == 16
+    assert "request_facts" not in bars_sql
+    assert "bucket_start >=" in bars_sql
     assert "% 100" not in bars_sql
+    region_sql = next(s for s, _, _ in q_client.calls if "'region' AS dimension" in s)
+    assert len(_parse_windows(region_sql)) == 16
+    assert "% 100" not in region_sql
 
     nh_client = _RecordingCHClient(
         lambda sql, _p: (

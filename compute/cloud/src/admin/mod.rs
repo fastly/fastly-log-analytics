@@ -6764,9 +6764,9 @@ mod audit_outbox_tests {
             schedule::next_ingest_at(&mirror),
             t1 + schedule::ingest_tail_poll_s(60)
         );
-        assert!(!schedule::due(&mirror, jobs.ingest.retry_after - 1)
+        assert!(schedule::due(&mirror, jobs.ingest.retry_after - 1)
             .ingest
-            .is_some());
+            .is_none());
         assert!(schedule::due(&mirror, jobs.ingest.retry_after)
             .ingest
             .is_some());

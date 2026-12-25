@@ -292,7 +292,10 @@ def test_network_prewhere_filtered_pop_sampling_and_bundle_concurrency(monkeypat
     network_quality(svc, NetworkQualityRequest(), start.isoformat(), end.isoformat())
     dims_sql = next(s for s, _, _ in client.calls if "FROM network_minute_dimensions" in s)
     assert "FROM network_minute_dimensions PREWHERE " in dims_sql
-    assert "custom_fields['tcp_rtt'] != '0'" in dims_sql
+    assert "request_facts" not in dims_sql
+    assert "tcp_rtt_count > 0" in dims_sql
+    region_sql = next(s for s, _, _ in client.calls if "'region' AS dimension" in s)
+    assert "custom_fields['tcp_rtt'] != '0'" in region_sql
     scatter_sql = next(s for s, _, _ in client.calls if "AS ttfb_ms" in s)
     assert "custom_fields['tcp_rtt'] != '0'" in scatter_sql
     assert "custom_fields['ttfb'] != '0'" in scatter_sql

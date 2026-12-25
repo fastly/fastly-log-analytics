@@ -219,7 +219,7 @@ def test_network_sample_stride_14d_is_500_and_standalone_quality_shares_pop_roll
                     "bandwidth_bytes": 4000,
                 },
             ]
-        if "FROM network_minute_dimensions" in sql and "UNION ALL" in sql:
+        if "FROM network_minute_dimensions" in sql and "GROUP BY dimension, label" in sql:
             return [
                 {
                     "dimension": "country",
