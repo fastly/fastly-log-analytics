@@ -20,7 +20,7 @@ use super::{
 };
 use crate::ingest::{
     cmcd_summary, hour_dir, raw_key_minute, raw_prefix, rum_summary, scope,
-    storage::{Object, Store, CDN_READ_LIMIT},
+    storage::{ListRequest, Object, Store, CDN_READ_LIMIT},
     summary, WATERMARK_KEY,
 };
 use crate::shell::Runtime;
@@ -303,6 +303,13 @@ pub(super) enum Step {
     Pending,
 }
 
+const PRESENT_LIST_BATCH: usize = 8;
+const REVISIT_LIST_BATCH: usize = 4;
+
+type ListKey = (String, Option<&'static str>);
+type PrefetchedLists = HashMap<ListKey, Result<Vec<Object>, String>>;
+type ListResults = Vec<Option<Result<Vec<Object>, String>>>;
+
 pub(super) struct Ctx<'s, 'a, R: Runtime> {
     pub(super) store: &'s Store<'a, R>,
     pub(super) cdn_key: &'s str,
@@ -314,6 +321,8 @@ pub(super) struct Ctx<'s, 'a, R: Runtime> {
     pub(super) now: i64,
     /// Hours with a window folder, per day listed this execution.
     pub(super) present: HashMap<i64, BTreeSet<i64>>,
+    /// Prefetched full prefix listings from `list_all_many`, keyed by `(prefix, delimiter)`.
+    pub(super) prefetched_lists: PrefetchedLists,
     pub(super) report: BundleReport,
     pub(super) catalog: crate::ingest::catalog::Head,
     /// Decoded catalog day indexes fetched this execution, keyed by immutable day key.
@@ -624,6 +633,133 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
     }
 
+    fn list_all_many(&self, requests: &[(&str, Option<&'static str>)]) -> ListResults {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        if requests.len() == 1 {
+            let (prefix, delimiter) = requests[0];
+            return vec![match self.list_all(prefix, delimiter) {
+                Ok(Some(objects)) => Some(Ok(objects)),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            }];
+        }
+        let mut out: ListResults = vec![None; requests.len()];
+        let mut accum: Vec<(Vec<Object>, Option<String>)> =
+            (0..requests.len()).map(|_| (Vec::new(), None)).collect();
+        let mut pending: Vec<usize> = (0..requests.len()).collect();
+        while !pending.is_empty() {
+            if !self.room(pending.len() as u32) {
+                break;
+            }
+            let round = std::mem::take(&mut pending);
+            let reqs: Vec<ListRequest<'_>> = round
+                .iter()
+                .map(|&idx| {
+                    let (prefix, delimiter) = requests[idx];
+                    ListRequest {
+                        prefix,
+                        start_after: None,
+                        token: accum[idx].1.as_deref(),
+                        max_keys: 1000,
+                        delimiter,
+                    }
+                })
+                .collect();
+            let pages = self.store.list_many(&reqs);
+            for (idx, page) in round.into_iter().zip(pages) {
+                match page {
+                    Ok(page) => {
+                        let (objects, token) = &mut accum[idx];
+                        objects.extend(page.objects);
+                        objects.extend(page.prefixes.into_iter().map(|key| Object {
+                            key,
+                            size: 0,
+                            last_modified: None,
+                        }));
+                        match page.next_token {
+                            Some(next) => {
+                                *token = Some(next);
+                                pending.push(idx);
+                            }
+                            None => {
+                                out[idx] = Some(Ok(std::mem::take(objects)));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        out[idx] = Some(Err(err));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn prefetch_lists(&mut self, requests: &[(&str, Option<&'static str>)]) {
+        if !self.store.runtime.admin_fos_concurrent() {
+            return;
+        }
+        let mut unique: Vec<(&str, Option<&'static str>)> = Vec::new();
+        for &(prefix, delimiter) in requests {
+            if !self
+                .prefetched_lists
+                .contains_key(&(prefix.to_owned(), delimiter))
+                && !unique.contains(&(prefix, delimiter))
+            {
+                unique.push((prefix, delimiter));
+            }
+        }
+        if unique.len() < 2 {
+            return;
+        }
+        let results = self.list_all_many(&unique);
+        for ((prefix, delimiter), result) in unique.into_iter().zip(results) {
+            if let Some(res) = result {
+                self.prefetched_lists
+                    .insert((prefix.to_owned(), delimiter), res);
+            }
+        }
+    }
+
+    fn prefetch_present_days(&mut self, from_hour: i64, end_inclusive: i64) {
+        if !self.store.runtime.admin_fos_concurrent() {
+            return;
+        }
+        let mut days: Vec<String> = Vec::new();
+        let mut h = from_hour;
+        while h <= end_inclusive && days.len() < PRESENT_LIST_BATCH {
+            let day = h.div_euclid(DAY_S) * DAY_S;
+            if !self.present.contains_key(&day) {
+                let prefix = format!("{}{}", self.windows, day_dir(day));
+                if !days.contains(&prefix) {
+                    days.push(prefix);
+                }
+            }
+            h += HOUR_S;
+        }
+        if days.len() >= 2 && self.room(days.len() as u32 + 2) {
+            let reqs: Vec<(&str, Option<&'static str>)> =
+                days.iter().map(|p| (p.as_str(), Some("/"))).collect();
+            self.prefetch_lists(&reqs);
+        }
+    }
+
+    fn take_or_list_all(
+        &mut self,
+        prefix: &str,
+        delimiter: Option<&'static str>,
+    ) -> Result<Option<Vec<Object>>, String> {
+        if let Some(result) = self
+            .prefetched_lists
+            .remove(&(prefix.to_owned(), delimiter))
+        {
+            return result.map(Some);
+        }
+        self.list_all(prefix, delimiter)
+    }
+
     /// Hours of `day` that have a window folder; `None` when out of calls.
     pub(super) fn present(&mut self, day: i64) -> Result<Option<&BTreeSet<i64>>, String> {
         if !self.present.contains_key(&day) {
@@ -644,7 +780,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             let day_rel = day_dir(day);
             let prefix = format!("{}{day_rel}", self.windows);
-            let Some(listed) = self.list_all(&prefix, Some("/"))? else {
+            let Some(listed) = self.take_or_list_all(&prefix, Some("/"))? else {
                 return Ok(None);
             };
             let hours: BTreeSet<i64> = listed
@@ -1872,7 +2008,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 }
                 (committed, partials, partial_sizes)
             } else {
-                let Some(listed) = self.list_all(&folder, None)? else {
+                let Some(listed) = self.take_or_list_all(&folder, None)? else {
                     return Ok(Step::Pending);
                 };
                 let (mut windows, mut partials, mut partial_sizes) =
@@ -3279,6 +3415,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         marker: spec.marker,
         now: runtime.now() as i64,
         present: HashMap::new(),
+        prefetched_lists: HashMap::new(),
         report: BundleReport::default(),
         catalog: crate::ingest::catalog::Head::default(),
         catalog_day_cache: HashMap::new(),
@@ -3575,6 +3712,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         let ctx = &mut ctx;
         let state = &mut state;
         if let Some(closed) = closed {
+            if !spec.catalog {
+                ctx.prefetch_present_days(next, closed.saturating_sub(HOUR_S));
+            }
             while next + HOUR_S <= closed {
                 if stop_or_memory(ctx) {
                     ctx.report.more_pending = true;
@@ -3713,6 +3853,29 @@ pub(super) fn run<R: Runtime, A: Fold>(
                         ctx.report.more_pending = true;
                         return Ok(());
                     }
+                    if !spec.catalog && ctx.store.runtime.admin_fos_concurrent() {
+                        let mut folders: Vec<String> = Vec::new();
+                        let mut h = hour;
+                        while h < next && folders.len() < REVISIT_LIST_BATCH {
+                            let day = h.div_euclid(DAY_S) * DAY_S;
+                            let Some(hours) = ctx.present.get(&day) else {
+                                break;
+                            };
+                            if hours.contains(&h) {
+                                let folder = format!("{}{}", ctx.windows, hour_dir(h));
+                                if ctx.prefetched_lists.contains_key(&(folder.clone(), None)) {
+                                    break;
+                                }
+                                folders.push(folder);
+                            }
+                            h += HOUR_S;
+                        }
+                        if folders.len() >= 2 && ctx.room(folders.len() as u32 + 4) {
+                            let reqs: Vec<(&str, Option<&'static str>)> =
+                                folders.iter().map(|p| (p.as_str(), None)).collect();
+                            ctx.prefetch_lists(&reqs);
+                        }
+                    }
                     match ctx.hour::<A>(state, hour) {
                         Ok(Step::Done) => {}
                         Ok(Step::Pending) => {
@@ -3736,6 +3899,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         }
         if state.revisit.is_some() || now - state.revisited_at >= REVISIT_INTERVAL_S {
             let mut hour = state.revisit.unwrap_or(revisit_from).max(revisit_from);
+            if !spec.catalog && hour < next {
+                ctx.prefetch_present_days(hour, next - 1);
+            }
             while hour < next {
                 if stop_or_memory(ctx) {
                     state.revisit = Some(hour);
@@ -3769,6 +3935,29 @@ pub(super) fn run<R: Runtime, A: Fold>(
                                 }
                             }
                         }
+                    }
+                }
+                if !spec.catalog && ctx.store.runtime.admin_fos_concurrent() {
+                    let mut folders: Vec<String> = Vec::new();
+                    let mut h = hour;
+                    while h < next && folders.len() < REVISIT_LIST_BATCH {
+                        let day = h.div_euclid(DAY_S) * DAY_S;
+                        let Some(hours) = ctx.present.get(&day) else {
+                            break;
+                        };
+                        if hours.contains(&h) {
+                            let folder = format!("{}{}", ctx.windows, hour_dir(h));
+                            if ctx.prefetched_lists.contains_key(&(folder.clone(), None)) {
+                                break;
+                            }
+                            folders.push(folder);
+                        }
+                        h += HOUR_S;
+                    }
+                    if folders.len() >= 2 && ctx.room(folders.len() as u32 + 4) {
+                        let reqs: Vec<(&str, Option<&'static str>)> =
+                            folders.iter().map(|p| (p.as_str(), None)).collect();
+                        ctx.prefetch_lists(&reqs);
                     }
                 }
                 match ctx.hour::<A>(state, hour) {
@@ -4416,6 +4605,7 @@ mod tests {
             marker: "summary=",
             now: HOUR + HOUR_S,
             present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
             report: BundleReport::default(),
             catalog,
             catalog_day_cache: HashMap::new(),
@@ -6549,6 +6739,7 @@ mod tests {
             marker: "summary=",
             now: DAY + DAY_S + 3600,
             present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
             catalog_day_cache: HashMap::new(),
@@ -6812,6 +7003,7 @@ mod tests {
                 marker: "summary=",
                 now: DAY + DAY_S + 3600,
                 present: HashMap::new(),
+                prefetched_lists: HashMap::new(),
                 report: BundleReport::default(),
                 catalog: Head::default(),
                 catalog_day_cache: HashMap::new(),
@@ -7015,6 +7207,7 @@ mod tests {
             marker: "summary=",
             now: DAY + DAY_S + 3600,
             present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
             catalog_day_cache: HashMap::new(),
@@ -7229,6 +7422,7 @@ mod tests {
             marker: "summary=",
             now: HOUR + HOUR_S,
             present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
             catalog_day_cache: HashMap::new(),
@@ -7451,6 +7645,7 @@ mod tests {
             marker: "summary=",
             now: HOUR + HOUR_S,
             present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
             report: BundleReport::default(),
             catalog: Head::default(),
             catalog_day_cache: HashMap::new(),
@@ -7871,6 +8066,7 @@ mod tests {
                 marker: "summary=",
                 now: now_s,
                 present: HashMap::new(),
+                prefetched_lists: HashMap::new(),
                 report: BundleReport {
                     more_pending,
                     ..BundleReport::default()
@@ -8293,5 +8489,396 @@ mod tests {
         let second = bundle_datasets_with_pass_cache(&store, "ck", 2, 4, &mut cache).unwrap();
         assert!(second.request.unwrap().is_ok());
         assert!(rt.purged_tags.borrow().is_empty());
+    }
+
+    #[test]
+    fn list_all_many_batches_paginates_isolates_errors_and_respects_budget() {
+        type ListRounds = Vec<Vec<(String, Option<String>)>>;
+        struct BatchListRt {
+            remaining: Cell<u32>,
+            rounds: RefCell<ListRounds>,
+        }
+        impl SetupStores for BatchListRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for BatchListRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_fos_concurrent(&self) -> bool {
+                true
+            }
+            fn admin_fos_many(
+                &self,
+                requests: Vec<crate::admin::FosRequest<'_>>,
+            ) -> Vec<Result<crate::admin::FosResponse, String>> {
+                let mut round = Vec::new();
+                let mut out = Vec::new();
+                for req in requests {
+                    let mut prefix = String::new();
+                    let mut token = None;
+                    for (k, v) in url::form_urlencoded::parse(req.query.as_bytes()) {
+                        if k == "prefix" {
+                            prefix = v.into_owned();
+                        } else if k == "continuation-token" {
+                            token = Some(v.into_owned());
+                        }
+                    }
+                    self.remaining.set(self.remaining.get().saturating_sub(1));
+                    let resp = match (prefix.as_str(), token.as_deref()) {
+                        ("p1/", None) => Ok(crate::admin::FosResponse {
+                            status: 200,
+                            body: br#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p1/a</Key><Size>10</Size></Contents></ListBucketResult>"#.to_vec(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        ("p2/", None) => Ok(crate::admin::FosResponse {
+                            status: 200,
+                            body: br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t2</NextContinuationToken><Contents><Key>p2/a</Key><Size>1</Size></Contents></ListBucketResult>"#.to_vec(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        ("p2/", Some("t2")) => Ok(crate::admin::FosResponse {
+                            status: 200,
+                            body: br#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>p2/b</Key><Size>2</Size></Contents></ListBucketResult>"#.to_vec(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        ("p3/", None) => Ok(crate::admin::FosResponse {
+                            status: 503,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        _ => Ok(crate::admin::FosResponse {
+                            status: 200,
+                            body: br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t4</NextContinuationToken><Contents><Key>p4/a</Key><Size>1</Size></Contents></ListBucketResult>"#.to_vec(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                    };
+                    round.push((prefix, token));
+                    out.push(resp);
+                }
+                self.rounds.borrow_mut().push(round);
+                out
+            }
+        }
+
+        let svc = test_service();
+        let rt = BatchListRt {
+            remaining: Cell::new(10),
+            rounds: RefCell::new(Vec::new()),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: WINDOWS.into(),
+            bundles: BUNDLES.into(),
+            marker: "summary=",
+            now: HOUR + HOUR_S,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+        };
+        let res = ctx.list_all_many(&[("p1/", None), ("p2/", None), ("p3/", None)]);
+        assert_eq!(
+            *rt.rounds.borrow(),
+            vec![
+                vec![
+                    ("p1/".into(), None),
+                    ("p2/".into(), None),
+                    ("p3/".into(), None),
+                ],
+                vec![("p2/".into(), Some("t2".into()))],
+            ]
+        );
+        assert_eq!(res[0].as_ref().unwrap().as_ref().unwrap()[0].key, "p1/a");
+        let p2_keys: Vec<&str> = res[1]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect();
+        assert_eq!(p2_keys, vec!["p2/a", "p2/b"]);
+        assert_eq!(
+            res[2].as_ref().unwrap().as_ref().unwrap_err(),
+            "list_http_503"
+        );
+
+        rt.rounds.borrow_mut().clear();
+        rt.remaining.set(4);
+        let cut = ctx.list_all_many(&[("p1/", None), ("p4/", None)]);
+        assert_eq!(rt.rounds.borrow().len(), 1);
+        assert!(cut[0].as_ref().unwrap().is_ok());
+        assert!(cut[1].is_none());
+    }
+
+    #[test]
+    fn revisit_prefetches_multiple_non_catalog_hours_in_one_list_many_round() {
+        struct RevisitBatchRt {
+            kv: RefCell<BTreeMap<String, (u64, serde_json::Value)>>,
+            remaining: Cell<u32>,
+            rounds: RefCell<Vec<Vec<String>>>,
+            hours: Vec<i64>,
+            windows: String,
+            now_s: u64,
+        }
+        impl SetupStores for RevisitBatchRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for RevisitBatchRt {
+            fn now(&self) -> u64 {
+                self.now_s
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok(match name {
+                    "cdn_key" => Some("cdn".into()),
+                    "ak" => Some("ak".into()),
+                    "sk" => Some("sk".into()),
+                    _ => None,
+                })
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(32)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                Ok(self
+                    .kv
+                    .borrow()
+                    .get(key)
+                    .map(|(g, v)| crate::admin::Record {
+                        generation: g.to_string(),
+                        value: v.clone(),
+                    }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &serde_json::Value,
+            ) -> Result<bool, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.to_string()).as_deref() != expected {
+                    return Ok(false);
+                }
+                let next_gen = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.to_owned(), (next_gen, value.clone()));
+                Ok(true)
+            }
+            fn admin_fos_concurrent(&self) -> bool {
+                true
+            }
+            fn admin_fos(
+                &self,
+                req: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.admin_fos_many(vec![req]).pop().unwrap()
+            }
+            fn admin_fos_many(
+                &self,
+                requests: Vec<crate::admin::FosRequest<'_>>,
+            ) -> Vec<Result<crate::admin::FosResponse, String>> {
+                let mut prefixes = Vec::new();
+                let mut out = Vec::new();
+                for req in requests {
+                    self.remaining.set(self.remaining.get().saturating_sub(1));
+                    let mut prefix = String::new();
+                    let mut delimiter = None;
+                    for (k, v) in url::form_urlencoded::parse(req.query.as_bytes()) {
+                        if k == "prefix" {
+                            prefix = v.into_owned();
+                        } else if k == "delimiter" {
+                            delimiter = Some(v.into_owned());
+                        }
+                    }
+                    let mut body =
+                        String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                    if delimiter.as_deref() == Some("/") {
+                        let mut seen = BTreeSet::new();
+                        for &h in &self.hours {
+                            let hdir = format!("{}{}", self.windows, hour_dir(h));
+                            if let Some(rest) = hdir.strip_prefix(&prefix) {
+                                if let Some(slash) = rest.find('/') {
+                                    let common = format!("{prefix}{}", &rest[..=slash]);
+                                    if seen.insert(common.clone()) {
+                                        body.push_str(&format!(
+                                            "<CommonPrefixes><Prefix>{common}</Prefix></CommonPrefixes>"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    } else if prefix == format!("{}{}", self.windows, hour_dir(self.hours[3])) {
+                        out.push(Ok(crate::admin::FosResponse {
+                            status: 503,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }));
+                        prefixes.push(prefix);
+                        continue;
+                    }
+                    body.push_str("</ListBucketResult>");
+                    prefixes.push(prefix);
+                    out.push(Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: body.into_bytes(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }));
+                }
+                self.rounds.borrow_mut().push(prefixes);
+                out
+            }
+        }
+
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 1;
+        let base_day = 1_700_006_400i64;
+        let hours: Vec<i64> = (0..5).map(|i| base_day + i * HOUR_S).collect();
+        let next = base_day + 5 * HOUR_S;
+        let now_s = (next + 120) as u64;
+        let svc_scope = scope(&svc);
+        let windows = format!("{svc_scope}processed/{CMCD_TABLE}/");
+        let bundles = bundle_prefix(&svc_scope, CMCD_TABLE);
+        let rt = RevisitBatchRt {
+            kv: RefCell::new(BTreeMap::from([(
+                CMCD_STATE_KEY.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        next_hour: Some(next),
+                        revisited_at: 0,
+                        healed: now_s as i64,
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            )])),
+            remaining: Cell::new(32),
+            rounds: RefCell::new(Vec::new()),
+            hours: hours.clone(),
+            windows: windows.clone(),
+            now_s,
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm_cache = None;
+        let report = run::<_, FakeFold>(
+            &store,
+            "ck",
+            2,
+            None,
+            true,
+            &mut wm_cache,
+            Spec {
+                dataset: CMCD_TABLE,
+                state_key: CMCD_STATE_KEY,
+                windows,
+                bundles,
+                marker: "summary=",
+                caller: "test",
+                catalog: false,
+                pass: DatasetPass::default(),
+            },
+        )
+        .unwrap();
+        let expected_hour_batch: Vec<String> = hours[1..5]
+            .iter()
+            .map(|&h| format!("{}{}", rt.windows, hour_dir(h)))
+            .collect();
+        assert!(
+            rt.rounds.borrow().contains(&expected_hour_batch),
+            "expected batched revisit hour list_many round {expected_hour_batch:?}, got {:?}",
+            *rt.rounds.borrow()
+        );
+        assert_eq!(report.errors, vec!["list_http_503".to_owned()]);
     }
 }

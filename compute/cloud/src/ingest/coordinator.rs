@@ -348,6 +348,7 @@ fn pack(
     window_s: i64,
     period_s: i64,
     balance: bool,
+    puts_per_window: usize,
 ) -> Vec<Vec<(String, u64)>> {
     let cap = (SHARD_MAX_OBJECTS >> replans.min(8)).max(1);
     let zstd_bytes: u64 = objects.iter().map(|o| o.1).sum();
@@ -367,7 +368,7 @@ fn pack(
         keys.len() <= limit
             && zstd_bytes <= SHARD_MAX_ZSTD_BYTES
             && estimated_windows(&keys, raw_prefix, window_s, period_s)
-                <= worker::window_room(keys.len())
+                <= worker::window_room_for(keys.len(), puts_per_window)
     };
     let mut shards: Vec<Vec<(String, u64)>> = Vec::new();
     let mut current: Vec<(String, u64)> = Vec::new();
@@ -569,6 +570,7 @@ fn layout(
     period_s: i64,
     balance: bool,
     segment_bytes: u64,
+    puts_per_window: usize,
 ) -> Layout {
     let mut shards: Vec<(Vec<String>, Option<convert::Segment>)> = Vec::new();
     let mut taken = 0;
@@ -592,6 +594,7 @@ fn layout(
             window_s,
             period_s,
             balance,
+            puts_per_window,
         );
         let packed_objects: usize = packed.iter().map(Vec::len).sum();
         shards.extend(
@@ -662,6 +665,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     }
     fn raw_prefix(&self) -> String {
         format!("{}raw/{}/", scope(self.store.service), self.options.stream)
+    }
+    fn puts_per_window(&self) -> usize {
+        if !self.rum() && super::cmcd_summary::schema_has_cmcd(&self.custom) {
+            worker::CMCD_PUTS_PER_WINDOW
+        } else {
+            worker::DEFAULT_PUTS_PER_WINDOW
+        }
     }
     fn rum(&self) -> bool {
         self.options.stream == super::rum::STREAM
@@ -1096,6 +1106,7 @@ fn plan_new<R: Runtime>(
         _ if recovering => capped_segment_bytes(RECOVERY_SEGMENT_BYTES, largest),
         bytes => capped_segment_bytes(bytes, largest),
     };
+    let puts_per_window = ctx.puts_per_window();
     let lay = |objects: &[(String, u64)]| {
         layout(
             objects,
@@ -1106,6 +1117,7 @@ fn plan_new<R: Runtime>(
             ctx.period_s(),
             true,
             segment_bytes,
+            puts_per_window,
         )
     };
     // A run that cannot take every listed object stops at a window boundary, so the next run
@@ -1715,6 +1727,7 @@ fn plan_backfill<R: Runtime>(
         window_s,
         ctx.period_s(),
         true,
+        ctx.puts_per_window(),
     );
     let taken: usize = shards.iter().map(Vec::len).sum();
     let chosen = &objects[..taken];
@@ -1998,6 +2011,7 @@ fn sweep<R: Runtime>(
         window_s,
         ctx.period_s(),
         true,
+        ctx.puts_per_window(),
     );
     let taken: usize = shards.iter().map(Vec::len).sum();
     let chosen = &found[..taken];
@@ -3582,6 +3596,7 @@ fn cleanup_and_replan<R: Runtime>(
         ctx.period_s(),
         false,
         layout_segment_bytes,
+        ctx.puts_per_window(),
     );
     let nonce = new_nonce(runtime)?;
     let schema = ctx.schema_hash.clone();
@@ -3675,7 +3690,16 @@ mod tests {
     #[test]
     fn pack_keeps_each_window_in_one_shard() {
         let objects = objects(&[(0, 8), (1, 8), (2, 8)]);
-        let shards = pack(&objects, 8, 0, PREFIX, 60, 60, true);
+        let shards = pack(
+            &objects,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
         assert_eq!(shards.iter().map(Vec::len).sum::<usize>(), 24);
         for shard in &shards {
             assert!(shard.len() <= SHARD_MAX_OBJECTS);
@@ -3694,12 +3718,91 @@ mod tests {
     #[test]
     fn pack_deals_a_window_larger_than_a_shard_object_by_object() {
         let objects = objects(&[(0, 30)]);
-        let shards = pack(&objects, 8, 0, PREFIX, 60, 60, true);
+        let shards = pack(
+            &objects,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
         assert_eq!(
             shards.iter().map(Vec::len).collect::<Vec<_>>(),
             [15, 15],
             "balanced split of one oversized window"
         );
+    }
+
+    #[test]
+    fn pack_respects_cmcd_three_puts_per_window_without_shrinking_non_cmcd() {
+        let objects = objects(&[
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+            (7, 1),
+        ]);
+        let non_cmcd = pack(
+            &objects,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
+        let cmcd = pack(
+            &objects,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::CMCD_PUTS_PER_WINDOW,
+        );
+        assert_eq!(non_cmcd.len(), 1);
+        assert!(cmcd.len() >= 2);
+        for shard in &cmcd {
+            let keys: Vec<&str> = shard.iter().map(|o| o.0.as_str()).collect();
+            assert!(
+                estimated_windows(&keys, PREFIX, 60, 60)
+                    <= worker::window_room_for(keys.len(), worker::CMCD_PUTS_PER_WINDOW)
+            );
+        }
+        let single_window = super::tests::objects(&[(0, 26)]);
+        assert_eq!(
+            pack(
+                &single_window,
+                8,
+                0,
+                PREFIX,
+                60,
+                60,
+                true,
+                worker::DEFAULT_PUTS_PER_WINDOW,
+            )
+            .len(),
+            1
+        );
+        let cmcd_single = pack(
+            &single_window,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::CMCD_PUTS_PER_WINDOW,
+        );
+        assert_eq!(cmcd_single.len(), 2);
+        assert!(cmcd_single.iter().all(|s| s.len() <= 24));
     }
 
     #[test]
