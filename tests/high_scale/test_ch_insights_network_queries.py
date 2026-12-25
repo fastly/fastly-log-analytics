@@ -267,11 +267,25 @@ def test_network_sample_stride_14d_is_500_and_standalone_quality_shares_pop_roll
     svc = _service(client, "svc-ch-pop-cache")
 
     hs_network.network_quality(svc, NetworkQualityRequest(), start_30d.isoformat(), end.isoformat())
-    assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1
+    assert (
+        sum(
+            1
+            for sql, _, _ in client.calls
+            if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+        )
+        == 1
+    )
 
     client.calls.clear()
     pop_30d = hs_network.get_pop_health(svc, start_30d, end)
-    assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 0
+    assert (
+        sum(
+            1
+            for sql, _, _ in client.calls
+            if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+        )
+        == 0
+    )
     assert len(client.calls) == 1
     assert pop_30d.data[0].pop == "SJC"
     assert pop_30d.data[0].requests == 1200
@@ -282,4 +296,11 @@ def test_network_sample_stride_14d_is_500_and_standalone_quality_shares_pop_roll
 
     client.calls.clear()
     hs_network.get_pop_health(svc, start_24h, end)
-    assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1
+    assert (
+        sum(
+            1
+            for sql, _, _ in client.calls
+            if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+        )
+        == 1
+    )

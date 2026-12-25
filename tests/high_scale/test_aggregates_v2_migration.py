@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -90,233 +93,238 @@ def _table_count(db: Any, table: str) -> int:
     return int(json.loads(str(db.query(f"SELECT count() AS n FROM {table}", "JSON")))["data"][0]["n"])
 
 
+@contextmanager
+def _isolated_chdb() -> Iterator[Any]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"agg_v2_mig_{uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            _create_tables(db)
+            yield db
+        finally:
+            db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")
+
+
 def test_backfill_multihour_idempotent_skips_dual_written_and_passes_parity() -> None:
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session()
-    _create_tables(db)
-    client = _EmbeddedMigrationClient(db)
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
 
-    now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
-    h1 = now - timedelta(hours=3)
-    h2 = now - timedelta(hours=2)
-    h3 = now - timedelta(hours=1)
-    too_old = now - timedelta(days=31)
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=3)
+        h2 = now - timedelta(hours=2)
+        h3 = now - timedelta(hours=1)
+        too_old = now - timedelta(days=31)
 
-    _insert_agg_rows(
-        db,
-        mig.SOURCE_TABLE,
-        [
-            ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible"),
-            ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "cache", "HIT", 10, _B1, "visible"),
-            ("svc-a", h1.strftime("%Y-%m-%d %H:15:00"), "status", "404", 3, _B2, "visible"),
-            ("svc-b", h2.strftime("%Y-%m-%d %H:20:00"), "status", "500", 7, _B3, "pending"),
-            ("svc-b", h2.strftime("%Y-%m-%d %H:20:00"), "country", "US", 7, _B3, "pending"),
-            ("svc-a", h3.strftime("%Y-%m-%d %H:30:00"), "country", "DE", 4, _B4, "visible"),
-            ("svc-a", too_old.strftime("%Y-%m-%d %H:00:00"), "status", "200", 99, _B1, "visible"),
-        ],
-    )
-    # Simulate _B2 already dual-written to request_aggregates_v2.
-    _insert_agg_rows(
-        db,
-        mig.TARGET_TABLE,
-        [
-            ("svc-a", h1.strftime("%Y-%m-%d %H:15:00"), "status", "404", 3, _B2, "visible"),
-        ],
-    )
+        _insert_agg_rows(
+            db,
+            mig.SOURCE_TABLE,
+            [
+                ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible"),
+                ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "cache", "HIT", 10, _B1, "visible"),
+                ("svc-a", h1.strftime("%Y-%m-%d %H:15:00"), "status", "404", 3, _B2, "visible"),
+                ("svc-b", h2.strftime("%Y-%m-%d %H:20:00"), "status", "500", 7, _B3, "pending"),
+                ("svc-b", h2.strftime("%Y-%m-%d %H:20:00"), "country", "US", 7, _B3, "pending"),
+                ("svc-a", h3.strftime("%Y-%m-%d %H:30:00"), "country", "DE", 4, _B4, "visible"),
+                ("svc-a", too_old.strftime("%Y-%m-%d %H:00:00"), "status", "200", 99, _B1, "visible"),
+            ],
+        )
+        # Simulate _B2 already dual-written to request_aggregates_v2.
+        _insert_agg_rows(
+            db,
+            mig.TARGET_TABLE,
+            [
+                ("svc-a", h1.strftime("%Y-%m-%d %H:15:00"), "status", "404", 3, _B2, "visible"),
+            ],
+        )
 
-    dry = mig.backfill_aggregates_v2(
-        client,
-        start=too_old,
-        end=now,
-        now=now,
-        chunk_size="hour",
-        apply=False,
-    )
-    assert dry.mode == "dry-run"
-    assert dry.ttl_clamped is True
-    assert dry.skipped_ttl_hours > 0
-    assert _table_count(db, mig.TARGET_TABLE) == 1
-    assert not any(sql.startswith("INSERT INTO") for sql in client.executed)
-    assert sum(c.skipped_existing_batches for c in dry.chunks) == 1
-    assert sum(c.skipped_existing_rows for c in dry.chunks) == 1
-    assert sum(c.candidate_rows for c in dry.chunks) == 5
+        dry = mig.backfill_aggregates_v2(
+            client,
+            start=too_old,
+            end=now,
+            now=now,
+            chunk_size="hour",
+            apply=False,
+        )
+        assert dry.mode == "dry-run"
+        assert dry.ttl_clamped is True
+        assert dry.skipped_ttl_hours > 0
+        assert _table_count(db, mig.TARGET_TABLE) == 1
+        assert not any(sql.startswith("INSERT INTO") for sql in client.executed)
+        assert sum(c.skipped_existing_batches for c in dry.chunks) == 1
+        assert sum(c.skipped_existing_rows for c in dry.chunks) == 1
+        assert sum(c.candidate_rows for c in dry.chunks) == 5
 
-    applied = mig.backfill_aggregates_v2(
-        client,
-        start=h1,
-        end=now,
-        now=now,
-        chunk_size="hour",
-        apply=True,
-    )
-    assert applied.mode == "apply"
-    assert applied.ok is True
-    assert applied.parity is not None
-    assert applied.parity.ok is True
-    assert applied.parity.buckets_checked == 3
-    assert applied.parity.source_rows == 6
-    assert applied.parity.v2_rows == 6
-    assert applied.parity.source_request_count == 41
-    assert applied.parity.v2_request_count == 41
-    assert _table_count(db, mig.TARGET_TABLE) == 6
-    assert sum(c.applied for c in applied.chunks) == 3
+        applied = mig.backfill_aggregates_v2(
+            client,
+            start=h1,
+            end=now,
+            now=now,
+            chunk_size="hour",
+            apply=True,
+        )
+        assert applied.mode == "apply"
+        assert applied.ok is True
+        assert applied.parity is not None
+        assert applied.parity.ok is True
+        assert applied.parity.buckets_checked == 3
+        assert applied.parity.source_rows == 6
+        assert applied.parity.v2_rows == 6
+        assert applied.parity.source_request_count == 41
+        assert applied.parity.v2_request_count == 41
+        assert _table_count(db, mig.TARGET_TABLE) == 6
+        assert sum(c.applied for c in applied.chunks) == 3
 
-    rerun = mig.backfill_aggregates_v2(
-        client,
-        start=h1,
-        end=now,
-        now=now,
-        chunk_size="day",
-        apply=True,
-    )
-    assert rerun.ok is True
-    assert sum(c.applied for c in rerun.chunks) == 0
-    assert sum(c.skipped_existing_batches for c in rerun.chunks) == 4
-    assert sum(c.skipped_existing_rows for c in rerun.chunks) == 6
-    assert _table_count(db, mig.TARGET_TABLE) == 6
+        rerun = mig.backfill_aggregates_v2(
+            client,
+            start=h1,
+            end=now,
+            now=now,
+            chunk_size="day",
+            apply=True,
+        )
+        assert rerun.ok is True
+        assert sum(c.applied for c in rerun.chunks) == 0
+        assert sum(c.skipped_existing_batches for c in rerun.chunks) == 4
+        assert sum(c.skipped_existing_rows for c in rerun.chunks) == 6
+        assert _table_count(db, mig.TARGET_TABLE) == 6
 
 
 def test_parity_audit_catches_single_row_value_mismatch_and_missing_bucket() -> None:
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session()
-    _create_tables(db)
-    client = _EmbeddedMigrationClient(db)
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
 
-    now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
-    h1 = now - timedelta(hours=2)
-    h2 = now - timedelta(hours=1)
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=2)
+        h2 = now - timedelta(hours=1)
 
-    _insert_agg_rows(
-        db,
-        mig.SOURCE_TABLE,
-        [
-            ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible"),
-            ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "cache", "HIT", 10, _B1, "visible"),
-            ("svc-b", h2.strftime("%Y-%m-%d %H:10:00"), "country", "JP", 5, _B2, "visible"),
-        ],
-    )
-    _insert_agg_rows(
-        db,
-        mig.TARGET_TABLE,
-        [
-            # Deliberate 1-row publication_state + count mismatch on status row.
-            ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 9, _B1, "pending"),
-            ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "cache", "HIT", 10, _B1, "visible"),
-            # Extra bucket present only in v2.
-            ("svc-c", h2.strftime("%Y-%m-%d %H:15:00"), "status", "200", 1, _B3, "visible"),
-        ],
-    )
+        _insert_agg_rows(
+            db,
+            mig.SOURCE_TABLE,
+            [
+                ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible"),
+                ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "cache", "HIT", 10, _B1, "visible"),
+                ("svc-b", h2.strftime("%Y-%m-%d %H:10:00"), "country", "JP", 5, _B2, "visible"),
+            ],
+        )
+        _insert_agg_rows(
+            db,
+            mig.TARGET_TABLE,
+            [
+                # Deliberate 1-row publication_state + count mismatch on status row.
+                ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 9, _B1, "pending"),
+                ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "cache", "HIT", 10, _B1, "visible"),
+                # Extra bucket present only in v2.
+                ("svc-c", h2.strftime("%Y-%m-%d %H:15:00"), "status", "200", 1, _B3, "visible"),
+            ],
+        )
 
-    parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
-    assert parity.ok is False
-    assert len(parity.mismatches) == 3
+        parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
+        assert parity.ok is False
+        assert len(parity.mismatches) == 3
 
-    by_service = {m.service_id: m for m in parity.mismatches}
-    assert by_service["svc-a"].kind == "value_mismatch"
-    assert set(by_service["svc-a"].diff_fields) == {
-        "total_request_count",
-        "status_request_count",
-        "row_hash_xor",
-    }
-    assert by_service["svc-b"].kind == "missing_in_v2"
-    assert by_service["svc-b"].diff_fields == ("bucket_present",)
-    assert by_service["svc-c"].kind == "extra_in_v2"
-    assert by_service["svc-c"].diff_fields == ("bucket_present",)
+        by_service = {m.service_id: m for m in parity.mismatches}
+        assert by_service["svc-a"].kind == "value_mismatch"
+        assert set(by_service["svc-a"].diff_fields) == {
+            "total_request_count",
+            "status_request_count",
+            "row_hash_xor",
+        }
+        assert by_service["svc-b"].kind == "missing_in_v2"
+        assert by_service["svc-b"].diff_fields == ("bucket_present",)
+        assert by_service["svc-c"].kind == "extra_in_v2"
+        assert by_service["svc-c"].diff_fields == ("bucket_present",)
 
 
 def test_parity_audit_catches_duplicate_row_even_when_xor_cancels() -> None:
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session()
-    _create_tables(db)
-    client = _EmbeddedMigrationClient(db)
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
 
-    now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
-    h1 = now - timedelta(hours=1)
-    row = ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible")
-    _insert_agg_rows(db, mig.SOURCE_TABLE, [row])
-    _insert_agg_rows(db, mig.TARGET_TABLE, [row, row, row])
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=1)
+        row = ("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible")
+        _insert_agg_rows(db, mig.SOURCE_TABLE, [row])
+        _insert_agg_rows(db, mig.TARGET_TABLE, [row, row, row])
 
-    parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
-    assert parity.ok is False
-    assert len(parity.mismatches) == 1
-    assert set(parity.mismatches[0].diff_fields) == {
-        "row_count",
-        "total_request_count",
-        "status_request_count",
-    }
+        parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
+        assert parity.ok is False
+        assert len(parity.mismatches) == 1
+        assert set(parity.mismatches[0].diff_fields) == {
+            "row_count",
+            "total_request_count",
+            "status_request_count",
+        }
 
 
 def test_parity_audit_catches_hash_only_mutation_with_identical_counts() -> None:
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session()
-    _create_tables(db)
-    client = _EmbeddedMigrationClient(db)
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
 
-    now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
-    h1 = now - timedelta(hours=1)
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=1)
 
-    _insert_agg_rows(
-        db,
-        mig.SOURCE_TABLE,
-        [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible")],
-    )
-    _insert_agg_rows(
-        db,
-        mig.TARGET_TABLE,
-        [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "pending")],
-    )
+        _insert_agg_rows(
+            db,
+            mig.SOURCE_TABLE,
+            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible")],
+        )
+        _insert_agg_rows(
+            db,
+            mig.TARGET_TABLE,
+            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "pending")],
+        )
 
-    parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
-    assert parity.ok is False
-    assert len(parity.mismatches) == 1
-    assert parity.mismatches[0].diff_fields == ("row_hash_xor",)
+        parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
+        assert parity.ok is False
+        assert len(parity.mismatches) == 1
+        assert parity.mismatches[0].diff_fields == ("row_hash_xor",)
 
 
 def test_cli_modes_default_dry_run_apply_and_verify(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session()
-    _create_tables(db)
-    client = _EmbeddedMigrationClient(db)
-    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: client)
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
+        monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: client)
 
-    now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
-    h1 = now - timedelta(hours=2)
-    _insert_agg_rows(
-        db,
-        mig.SOURCE_TABLE,
-        [("svc-cli", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 4, _B1, "visible")],
-    )
+        now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+        h1 = now - timedelta(hours=2)
+        _insert_agg_rows(
+            db,
+            mig.SOURCE_TABLE,
+            [("svc-cli", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 4, _B1, "visible")],
+        )
 
-    rc_dry = mig.main(["--service-id", "svc-cli", "--days", "1", "--json"])
-    assert rc_dry == 0
-    dry_payload = json.loads(capsys.readouterr().out)
-    assert dry_payload["mode"] == "dry-run"
-    assert dry_payload["candidate_rows"] == 1
-    assert _table_count(db, mig.TARGET_TABLE) == 0
+        rc_dry = mig.main(["--service-id", "svc-cli", "--days", "1", "--json"])
+        assert rc_dry == 0
+        dry_payload = json.loads(capsys.readouterr().out)
+        assert dry_payload["mode"] == "dry-run"
+        assert dry_payload["candidate_rows"] == 1
+        assert _table_count(db, mig.TARGET_TABLE) == 0
 
-    rc_verify_fail = mig.main(["--service-id", "svc-cli", "--days", "1", "--verify", "--json"])
-    assert rc_verify_fail == 1
-    verify_fail = json.loads(capsys.readouterr().out)
-    assert verify_fail["mode"] == "verify"
-    assert verify_fail["ok"] is False
-    assert verify_fail["parity"]["mismatch_count"] == 1
+        rc_verify_fail = mig.main(["--service-id", "svc-cli", "--days", "1", "--verify", "--json"])
+        assert rc_verify_fail == 1
+        verify_fail = json.loads(capsys.readouterr().out)
+        assert verify_fail["mode"] == "verify"
+        assert verify_fail["ok"] is False
+        assert verify_fail["parity"]["mismatch_count"] == 1
 
-    rc_apply = mig.main(["--service-id", "svc-cli", "--days", "1", "--apply", "--json"])
-    assert rc_apply == 0
-    apply_payload = json.loads(capsys.readouterr().out)
-    assert apply_payload["mode"] == "apply"
-    assert apply_payload["ok"] is True
-    assert apply_payload["applied_chunks"] == 1
-    assert _table_count(db, mig.TARGET_TABLE) == 1
+        rc_apply = mig.main(["--service-id", "svc-cli", "--days", "1", "--apply", "--json"])
+        assert rc_apply == 0
+        apply_payload = json.loads(capsys.readouterr().out)
+        assert apply_payload["mode"] == "apply"
+        assert apply_payload["ok"] is True
+        assert apply_payload["applied_chunks"] == 1
+        assert _table_count(db, mig.TARGET_TABLE) == 1
 
-    rc_verify_ok = mig.main(["--service-id", "svc-cli", "--days", "1", "--verify"])
-    assert rc_verify_ok == 0
-    out = capsys.readouterr().out
-    assert "ok=true" in out
-    assert "mismatches=0" in out
+        rc_verify_ok = mig.main(["--service-id", "svc-cli", "--days", "1", "--verify"])
+        assert rc_verify_ok == 0
+        out = capsys.readouterr().out
+        assert "ok=true" in out
+        assert "mismatches=0" in out
 
 
 def test_resolve_window_rejects_invalid_and_expired_windows() -> None:

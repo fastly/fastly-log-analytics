@@ -525,12 +525,25 @@ def _ingest_batch(
                     cols = ["service_id", "bucket_start", *metric_cols, "batch_id", "publication_state"]
                 rb_file = tmp_path / f"{dom}_{uuid4().hex[:8]}.rb"
                 rb_file.write_bytes(raw_rb)
-                db.query(f"INSERT INTO {table} ({', '.join(cols)}) FROM INFILE '{rb_file}' FORMAT RowBinary")
                 if row_states and row_states.get(dom) == "pending":
-                    db.query(
-                        f"ALTER TABLE {table} UPDATE publication_state = 'pending' "
-                        f"WHERE batch_id = '{uuids[dom]}' SETTINGS mutations_sync = 2"
-                    )
+                    # publication_state is in ORDER BY on cmcd_minute_* tables, so rewrite via a staging table.
+                    stage = f"_stage_{uuid4().hex[:8]}"
+                    select_cols = [
+                        "CAST('pending' AS Enum8('pending' = 1, 'visible' = 2)) AS publication_state"
+                        if c == "publication_state"
+                        else c
+                        for c in cols
+                    ]
+                    db.query(f"CREATE TABLE {stage} AS {table}")
+                    try:
+                        db.query(f"INSERT INTO {stage} ({', '.join(cols)}) FROM INFILE '{rb_file}' FORMAT RowBinary")
+                        db.query(
+                            f"INSERT INTO {table} ({', '.join(cols)}) SELECT {', '.join(select_cols)} FROM {stage}"
+                        )
+                    finally:
+                        db.query(f"DROP TABLE IF EXISTS {stage}")
+                else:
+                    db.query(f"INSERT INTO {table} ({', '.join(cols)}) FROM INFILE '{rb_file}' FORMAT RowBinary")
                 p_state = (pub_states or {}).get(dom, "visible")
                 _insert_publication(db, service_id, dom, uuids[dom], state=p_state, rows=got.row_count)
         return uuids

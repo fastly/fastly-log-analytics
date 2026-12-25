@@ -172,7 +172,7 @@ def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_heal
                     "p95_ttfb_ms": 42.0,
                 },
             ]
-        if "FROM network_minute_dimensions" in sql:
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql:
             return [
                 {
                     "pop": "SJC",
@@ -285,7 +285,7 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
                     "reqs": 50,
                 }
             ]
-        if "FROM network_minute_dimensions" in sql:
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql:
             return [
                 {
                     "dimension": "country",
@@ -353,11 +353,24 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
         resp = hs_network.network_bundle(svc, NetworkBundleRequest(), start_30d.isoformat(), end.isoformat())
 
     win_row_calls = [s for s, _, _ in client.calls if "/* hs_network:window_rows */" in s]
-    data_calls = [s for s, _, _ in client.calls if "/* hs_network:window_rows */" not in s]
+    cov_calls = [s for s, _, _ in client.calls if "/* network:v2_coverage */" in s]
+    data_calls = [
+        s
+        for s, _, _ in client.calls
+        if "/* hs_network:window_rows */" not in s and "/* network:v2_coverage */" not in s
+    ]
     assert len(win_row_calls) <= 1
     assert all("request_aggregates_1h_v2" in s for s in win_row_calls)
+    assert len(cov_calls) == 1
     assert len(data_calls) <= 8, f"Expected <= 8 data queries, got {len(data_calls)}: {[s[:80] for s in data_calls]}"
-    assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1
+    assert (
+        sum(
+            1
+            for sql, _, _ in client.calls
+            if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+        )
+        == 1
+    )
     assert sum(1 for sql, _, _ in client.calls if "'region' AS dimension" in sql) == 1
     assert resp.pop_health is not None and len(resp.pop_health) == 1
     sjc = resp.pop_health[0]
@@ -387,7 +400,14 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
         qp_resp = hs_network.network_bundle(
             svc2, NetworkBundleRequest(sections=["quality", "pop_health"]), start_30d.isoformat(), end.isoformat()
         )
-    assert sum(1 for sql, _, _ in client2.calls if "FROM network_minute_dimensions" in sql) == 1
+    assert (
+        sum(
+            1
+            for sql, _, _ in client2.calls
+            if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+        )
+        == 1
+    )
     assert qp_resp.pop_health is not None and qp_resp.pop_health[0].requests == 1200
 
 

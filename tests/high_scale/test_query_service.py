@@ -2565,7 +2565,7 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     def responder(sql, params):
         if "FROM request_aggregates" in sql:
             return [{"asn": 7922, "cnt": 3000}]
-        if "FROM network_minute_dimensions" in sql:
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql:
             return [
                 {
                     "asn": 7922,
@@ -2646,7 +2646,7 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert resp.leaderboard[0].p95_rtt_us == pytest.approx((40000.0 * 2500 + 44000.0 * 500) / 3000)
     assert resp.leaderboard[0].p99_rtt_us == pytest.approx((60000.0 * 2500 + 66000.0 * 500) / 3000)
 
-    assert not client.matching("FROM network_minute_dimensions")
+    assert not [c for c in client.matching("FROM network_minute_dimensions") if "/* network:v2_coverage */" not in c[0]]
     assert client.matching("sumMap(")
 
     # Heatmap uses two-stage TDigest state+merge + the hit-outcome predicate, and single-modulo line_ordinal sampling for >24 buckets.
@@ -2744,7 +2744,7 @@ def test_network_health_real_ch_falls_back_when_network_rollup_empty(monkeypatch
     req = NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=300, top_n=30)
     resp = network_health(svc, req, start_s, end_s)
 
-    assert not client.matching("FROM network_minute_dimensions")
+    assert not [c for c in client.matching("FROM network_minute_dimensions") if "/* network:v2_coverage */" not in c[0]]
     assert client.matching("sumMap(")
     assert resp.leaderboard[0].p95_rtt_us == 45000.0
     assert resp.leaderboard[0].c_speed_mix == {"fast": 1.0}
@@ -3996,12 +3996,18 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
     client = _InsightsClient()
     _run_insights(client)
     sql, _ = client.queries()[insight_id]
-    prewhere = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
-    assert prewhere, sql
-    assert prewhere.group(1) == _PROBE_PREWHERE
     if insight_id == "new_probe_urls":
+        prewhere = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
+        assert prewhere, sql
+        assert prewhere.group(1) == _PROBE_PREWHERE
         assert sql.count("{probe_regex:String}") == 1
     else:
+        ls_pre, ls_where = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (", 1)
+        assert "service_id={service_id:String}" in ls_pre
+        assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+        assert _PROBE_PREWHERE not in ls_pre
+        assert "multiSearchAnyCaseInsensitive" not in ls_pre
+        assert _PROBE_PREWHERE in ls_where
         assert sql.count("{probe_regex:String}") == 0
         assert "match(" not in sql
         assert "url != ''" not in sql
@@ -4495,6 +4501,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
     for insight_id, card in cards_short.items():
         if insight_id in {
             "impossible_distance",
+            "low_and_slow",
             "repeated_patterns",
             "repeated_patterns_fp",
             "tail_latency",
@@ -4520,6 +4527,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "batch_window_url",
         "origin_ip_failure",
         "impossible_distance",
+        "low_and_slow",
         "vary_fragmentation",
         "ddos_detection_events",
     }  # type: ignore[union-attr]

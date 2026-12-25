@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -22,15 +23,13 @@ from backend.core.clickhouse.params import _date_value
 from backend.high_scale import _common
 from backend.high_scale import performance as hs_perf
 from backend.high_scale._native import (
-    FINALIZE_FLAG_EMIT_DERIVED_RB,
-    FINALIZE_FLAG_EMIT_PROJECTIONS,
-    FINALIZE_FLAG_EMIT_VALUE_ROLLUP,
     finalize_request_batch,
     native_abi_version,
     native_available,
     prepare_request_batch,
 )
 from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields, prepare_schema_sql
+from backend.high_scale.ingest_controller.service import _ORIGIN_COLUMNS
 from backend.high_scale.performance import value_summary
 from backend.high_scale.value_rollup import (
     VALUE_SUMMARY_SEMANTIC_VERSION,
@@ -372,25 +371,30 @@ def _insert_value_rollup(
     state: str = "visible",
     semantic_version: int = VALUE_SUMMARY_SEMANTIC_VERSION,
 ) -> None:
-    rows = _build_value_summary_rows(batch_id, events, state=state, semantic_version=semantic_version)
     if native_available() and native_abi_version() >= 8 and state == "visible" and semantic_version == 1:
-        raw_lines = [json.dumps({**ev, "event_id": str(uuid4())}).encode("utf-8") for ev in events]
-        prepared = prepare_request_batch(
-            _SVC, [{"source_object_key": "src.log", "source_object_version": "v1", "raw_lines": raw_lines}], {}
-        )
-        fin = finalize_request_batch(
-            prepared,
-            list(range(len(raw_lines))),
-            batch_id,
-            flags=(FINALIZE_FLAG_EMIT_PROJECTIONS | FINALIZE_FLAG_EMIT_DERIVED_RB | FINALIZE_FLAG_EMIT_VALUE_ROLLUP),
-            derived_batch_uuids={"value_summary": batch_id},
-            omit_projections_json=True,
-        )
-        assert fin is not None and "value_summary" in fin.derived_rb
-        val_out = fin.derived_rb["value_summary"]
-        raw_rb = zstd.ZstdDecompressor().decompress(val_out.rb_zstd, max_output_size=val_out.uncomp_bytes)
-        sess.query(f"INSERT INTO {VALUE_SUMMARY_TABLE} FORMAT RowBinary", data=raw_rb)
+        raw = ("\n".join(json.dumps({**ev, "event_id": str(uuid4())}) for ev in events) + "\n").encode("utf-8")
+        with prepare_request_batch([("src.log", "v1", raw)], service_id=_SVC, transform_version="v1") as prepared:
+            assert prepared is not None
+            fin = finalize_request_batch(
+                prepared,
+                tuple(range(len(prepared.sources))),
+                batch_id,
+                emit_projections=True,
+                derived_batch_uuids={"value_summary": batch_id},
+                omit_projections_json=True,
+                emit_value_rollup=True,
+            )
+            assert fin is not None and "value_summary" in fin.derived_rb
+            val_out = fin.derived_rb["value_summary"]
+            raw_rb = zstd.ZstdDecompressor().decompress(val_out.rb_zstd, max_output_size=val_out.uncomp_bytes)
+        table, metric_cols = _ORIGIN_COLUMNS["value_summary"]
+        cols = ["service_id", "bucket_start", *metric_cols, "batch_id", "publication_state"]
+        with tempfile.NamedTemporaryFile(suffix=".rb") as rb_file:
+            rb_file.write(raw_rb)
+            rb_file.flush()
+            sess.query(f"INSERT INTO {table} ({', '.join(cols)}) FROM INFILE '{rb_file.name}' FORMAT RowBinary")
         return
+    rows = _build_value_summary_rows(batch_id, events, state=state, semantic_version=semantic_version)
     payload = "\n".join(json.dumps(r) for r in rows)
     sess.query(f"INSERT INTO {VALUE_SUMMARY_TABLE} FORMAT JSONEachRow\n{payload}")
 
