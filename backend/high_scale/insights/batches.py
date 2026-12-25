@@ -132,6 +132,7 @@ def _base_cte(
     *,
     rollup_shape: str | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
     rollup_projections: list[tuple[str, str]] | None = None,
     window_only: bool = False,
     row_filter: str = "",
@@ -161,8 +162,19 @@ def _base_cte(
     raw_where = f" WHERE {' AND '.join(extra_where_parts)}" if extra_where_parts else ""
     raw_proj = ", ".join(f"{expr} AS {alias}" for alias, expr in projections)
     b_sample = baseline_sample_stride if not window_only else 1
+    use_b_rollup = bool(rollup_shape and rollup_span and not filter_clause and not window_only)
+    use_w_rollup = bool(rollup_shape and window_rollup_span and not filter_clause and not window_only)
+    use_mixed_rollup = use_b_rollup or use_w_rollup
     w_sample = window_sample_stride
-    use_mixed_rollup = bool(rollup_shape and rollup_span and not filter_clause and not window_only)
+    if use_w_rollup and window_start is not None and window_end is not None and window_rollup_span is not None:
+        w_ts = to_utc_epoch_s(window_start)
+        e_ts = to_utc_epoch_s(window_end)
+        wr_s = max(w_ts, to_utc_epoch_s(window_rollup_span[0]))
+        wr_e = min(e_ts, to_utc_epoch_s(window_rollup_span[1]))
+        uncovered_w_s = max(0, e_ts - w_ts) if wr_s >= wr_e else max(0, (wr_s - w_ts) + (e_ts - wr_e))
+        # Read partial boundary hours (<= 2h total) exact instead of sampling tiny tails.
+        if uncovered_w_s <= 7200:
+            w_sample = 1
     baseline_sample = build_pk_time_sample_clause(
         b_stride=b_sample,
         w_stride=w_sample,
@@ -170,7 +182,8 @@ def _base_cte(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
-        rollup_span=rollup_span if use_mixed_rollup else None,
+        rollup_span=rollup_span if use_b_rollup else None,
+        window_rollup_span=window_rollup_span if use_w_rollup else None,
     )
     if w_sample > 1 and b_sample > 1:
         stride_weight = (
@@ -188,27 +201,45 @@ def _base_cte(
     if use_mixed_rollup:
         r_projections = rollup_projections if rollup_projections is not None else projections
         rollup_proj = ", ".join(f"{_to_rollup(expr)} AS {alias}" for alias, expr in r_projections)
+        exclude_clauses = []
+        if use_b_rollup:
+            exclude_clauses.append(
+                " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
+            )
+        if use_w_rollup:
+            exclude_clauses.append(
+                " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
+            )
         raw = (
             f"SELECT {raw_proj}, "
             "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
             f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
             f"FROM {target} PREWHERE {fact_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-            "AND event_timestamp < {window_end:DateTime64(3)} "
-            f"AND (event_timestamp < {{rollup_start:DateTime64(3)}} OR event_timestamp >= {{rollup_end:DateTime64(3)}}){baseline_sample}"
+            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"{''.join(exclude_clauses)}{baseline_sample}"
             f"{raw_where}"
         )
-        rollup_sample_clause, rollup_weight = _rollup_hour_sample_clause_and_weight(
-            rollup_span,
-            sampled=sample_rollup_hours and window_start is not None,
-            baseline_hours=baseline_hours,
-        )
-        rollup = (
-            f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
-            f"FROM {ROLLUP_TABLE} WHERE shape = '{rollup_shape}' "
-            "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
-            f"{rollup_sample_clause} AND {scope}{_to_rollup(rf)}"
-        )
-        return f"/* insight:batch_{name} */ WITH base AS ({raw} UNION ALL {rollup})", "mixed"
+        branches = [raw]
+        if use_b_rollup:
+            rollup_sample_clause, rollup_weight = _rollup_hour_sample_clause_and_weight(
+                rollup_span,
+                sampled=sample_rollup_hours and window_start is not None,
+                baseline_hours=baseline_hours,
+            )
+            branches.append(
+                f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
+                f"FROM {ROLLUP_TABLE} WHERE shape = '{rollup_shape}' "
+                "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
+                f"{rollup_sample_clause} AND {scope}{_to_rollup(rf)}"
+            )
+        if use_w_rollup:
+            branches.append(
+                f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
+                f"FROM {ROLLUP_TABLE} WHERE shape = '{rollup_shape}' "
+                "AND bucket_start >= {w_rollup_start:DateTime64(3)} AND bucket_start < {w_rollup_end:DateTime64(3)}"
+                f" AND {scope}{_to_rollup(rf)}"
+            )
+        return f"/* insight:batch_{name} */ WITH base AS ({' UNION ALL '.join(branches)})", "mixed"
 
     lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
     weight_col = f", {raw_weight}" if (weighted or rollup_shape) else ""
@@ -293,9 +324,12 @@ def _build_misc(
     rollup_span: tuple[datetime, datetime] | None,
     filter_clause: str,
     baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -323,15 +357,20 @@ def _build_misc(
         rollup_proj.append(("c_speed", COLUMNS["c_speed"]))
 
     b_stride = _baseline_sample_stride(baseline_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     cte, source = _base_cte(
         "misc",
         proj,
         rollup_shape="misc",
         rollup_span=rollup_span,
+        window_rollup_span=window_rollup_span,
         rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=b_stride,
+        window_sample_stride=w_stride,
+        sample_rollup_hours=window_hours > 0 or row_sample_stride > 1,
+        baseline_hours=baseline_hours,
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
@@ -512,6 +551,8 @@ def _build_geo(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     has_country = "new_country_traffic" in active
@@ -529,11 +570,12 @@ def _build_geo(
         proj,
         rollup_shape="geo",
         rollup_span=rollup_span,
+        window_rollup_span=window_rollup_span,
         rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=_baseline_sample_stride(baseline_hours),
-        window_sample_stride=_window_sample_stride(window_hours),
+        window_sample_stride=max(_window_sample_stride(window_hours), max(1, row_sample_stride)),
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
@@ -634,6 +676,8 @@ def _build_asn(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     proj: list[tuple[str, str]] = [("asn", _column_expr("asn", table))]
@@ -646,11 +690,12 @@ def _build_asn(
         proj,
         rollup_shape="asn",
         rollup_span=rollup_span,
+        window_rollup_span=window_rollup_span,
         rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=_baseline_sample_stride(baseline_hours),
-        window_sample_stride=_window_sample_stride(window_hours),
+        window_sample_stride=max(_window_sample_stride(window_hours), max(1, row_sample_stride)),
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
@@ -734,14 +779,17 @@ def _build_url_cache(
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
 ) -> tuple[str, QuerySource]:
     b_stride = _baseline_sample_stride(baseline_hours)
-    w_stride = _window_sample_stride(window_hours)
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     cte, source = _base_cte(
         "url_cache",
         [("url", COLUMNS["url"]), ("cache", COLUMNS["cache"])],
         rollup_shape="url_cache",
         rollup_span=rollup_span,
+        window_rollup_span=window_rollup_span,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=b_stride,
@@ -3239,6 +3287,8 @@ def _build_beaconing(
     rollup_span: tuple[datetime, datetime] | None,
     filter_clause: str,
     row_sample_stride: int = 1,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     ip_expr = _column_expr("ip", table)
@@ -3260,7 +3310,17 @@ def _build_beaconing(
                 ("s_fp", f"if({fp_keep}, {fp_expr}, '')"),
             ]
         )
-        prewhere_clause = f"({ip_keep} OR {fp_keep})"
+        hash_prewhere = f"({ip_keep} OR {fp_keep})"
+        prewhere_clause = hash_prewhere
+        if window_start is not None and window_end is not None:
+            w_ts = to_utc_epoch_s(window_start)
+            e_ts = to_utc_epoch_s(window_end)
+            span_s = e_ts - w_ts
+            # Prune granules via the event_timestamp PK before cityHash64 runs row-by-row;
+            # keep at least 1/6 of the window (>= 1h) so fast/medium beacons (<= ~18m on 24h) keep >= 13 hits.
+            sub_s = max(3600, span_s // min(stride, 6))
+            if 0 < sub_s < span_s:
+                prewhere_clause = f"event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC') AND {hash_prewhere}"
         row_filter = bot_filter
         meta_sql = (
             "meta AS ("

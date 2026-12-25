@@ -365,8 +365,11 @@ def test_r26_crawler_request_size_and_low_and_slow_sql_optimizations() -> None:
         window_start=w_start,
         window_end=now,
     )
-    ls_prewhere = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert ls_prewhere == _PROBE_PREWHERE
+    ls_prewhere, ls_where = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE (", 1)
+    assert "service_id=" in ls_prewhere
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_prewhere
+    assert _PROBE_PREWHERE not in ls_prewhere
+    assert _PROBE_PREWHERE in ls_where
     assert "toUnixTimestamp(event_timestamp) AS sec" in ls_sql
     assert "toInt64(toUnixTimestamp(event_timestamp))" not in ls_sql
     assert "toInt64(max(sec) - min(sec)) AS span_s" in ls_sql

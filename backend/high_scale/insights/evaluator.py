@@ -693,6 +693,7 @@ def _evaluate(
         ]
 
     coverage_start, coverage_end = baseline_hours_span(baseline_start, window_start)
+    w_cov_start, w_cov_end = baseline_hours_span(window_start, now)
     coverage_params = {**params, "coverage_start": coverage_start, "coverage_end": coverage_end}
 
     cov_settings: Mapping[str, str] | None = (
@@ -733,7 +734,7 @@ def _evaluate(
         return ROLLUP_TABLE if has_markers else ROLLUP_BASE_TABLE
 
     def read_coverage(
-        cache_key: tuple[Any, ...],
+        cache_key: tuple[Any, ...] | None,
         *,
         cov_spans: Sequence[tuple[int, int]],
         cov_params: dict[str, Any],
@@ -741,9 +742,12 @@ def _evaluate(
         uncached_hours: list[int],
         hour_rows_map: dict[int, int],
         hour_cs_map: dict[int, str],
+        marker: str = "/* insight:rollup_coverage */",
     ) -> list[dict[str, Any]]:
         cov_table = _coverage_table_for_range(cov_params["coverage_start"], cov_params["coverage_end"])
         cov_sql = coverage_sql_for_spans(cov_spans, table=cov_table)
+        if marker != "/* insight:rollup_coverage */":
+            cov_sql = cov_sql.replace("/* insight:rollup_coverage */", marker, 1)
         try:
             rows = (
                 service.client.execute(cov_sql, cov_params, settings=cov_settings)
@@ -777,7 +781,8 @@ def _evaluate(
                     _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
                 ] = h_rows
         combined = [*cached_rows, *rows]
-        _INSIGHTS_COVERAGE_CACHE[cache_key] = combined
+        if cache_key is not None:
+            _INSIGHTS_COVERAGE_CACHE[cache_key] = combined
         return combined
 
     # Pending cards need only history; the coverage read finishes behind them.
@@ -800,6 +805,8 @@ def _evaluate(
     meta_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-insights-meta")
     fut_coverage = None
     cached_coverage: list[dict[str, Any]] | None = None
+    fut_window_coverage = None
+    cached_window_coverage: list[dict[str, Any]] | None = None
     try:
         fut_history = (
             trace.submit(meta_pool, "history", _run_history_query, source="fact") if cached_history is None else None
@@ -834,9 +841,16 @@ def _evaluate(
             history_hours = compute_available_history_hours(window_start, start)
         if fut_history is not None or (history and cached_history is not None and history is not cached_history):
             _INSIGHTS_HISTORY_CACHE[history_cache_key] = history
-        if use_rollup and coverage_start < coverage_end and history_hours >= baseline_hours and history[0].get("hours"):
-            cov_start_ts = int(coverage_start.timestamp())
-            cov_end_ts = int(coverage_end.timestamp())
+        enabled_early = set(enabled_fields)
+        # Only check window-hour rollup coverage when a window-rollup batch can run;
+        # keep it separate so live window checksum churn never busts the baseline coverage cache.
+        window_rollup_eligible = (
+            len({"cache", "transport", "ost", "p_type", "method", "c_type"} & enabled_early) >= 2
+            or {"url", "cache"} <= enabled_early
+            or {"country", "city", "region"} <= enabled_early
+            or "asn" in enabled_early
+        )
+        if use_rollup and history and history[0].get("hours") and history_hours >= baseline_hours:
             hour_rows_map = {
                 int(h): int(rc)
                 for h, rc in zip(history[0].get("hours") or [], history[0].get("hour_rows") or [], strict=False)
@@ -845,23 +859,75 @@ def _evaluate(
                 int(h): str(cs)
                 for h, cs in zip(history[0].get("hours") or [], history[0].get("hour_checksums") or [], strict=False)
             }
-            cov_pairs = tuple(sorted((h, hour_cs_map[h]) for h in hour_cs_map if cov_start_ts <= h < cov_end_ts))
-            coverage_cache_key = _with_read_table_key(
-                (
-                    service.service_id,
-                    client_tok,
-                    del_gen,
-                    cov_start_ts,
-                    cov_end_ts,
-                    cov_pairs,
-                ),
-                table,
-            )
-            cached_coverage = None if bypass_history_cache else _INSIGHTS_COVERAGE_CACHE.get(coverage_cache_key)
-            if cached_coverage is None:
-                cached_cov_rows: list[dict[str, Any]] = []
-                uncached_cov_hours: list[int] = []
-                for h in range(cov_start_ts, cov_end_ts, 3600):
+            if coverage_start < coverage_end:
+                cov_start_ts = int(coverage_start.timestamp())
+                cov_end_ts = int(coverage_end.timestamp())
+                cov_pairs = tuple(sorted((h, hour_cs_map[h]) for h in hour_cs_map if cov_start_ts <= h < cov_end_ts))
+                coverage_cache_key = _with_read_table_key(
+                    (
+                        service.service_id,
+                        client_tok,
+                        del_gen,
+                        cov_start_ts,
+                        cov_end_ts,
+                        cov_pairs,
+                    ),
+                    table,
+                )
+                cached_coverage = None if bypass_history_cache else _INSIGHTS_COVERAGE_CACHE.get(coverage_cache_key)
+                if cached_coverage is None:
+                    cached_cov_rows: list[dict[str, Any]] = []
+                    uncached_cov_hours: list[int] = []
+                    for h in range(cov_start_ts, cov_end_ts, 3600):
+                        h_entry = (
+                            None
+                            if bypass_history_cache
+                            else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
+                                _hour_coverage_key(
+                                    service.service_id,
+                                    client_tok,
+                                    del_gen,
+                                    h,
+                                    hour_rows_map.get(h, 0),
+                                    hour_cs_map.get(h, "0"),
+                                    table,
+                                )
+                            )
+                        )
+                        if h_entry is not None:
+                            cached_cov_rows.extend(h_entry)
+                        else:
+                            uncached_cov_hours.append(h)
+                    if not uncached_cov_hours:
+                        cached_coverage = cached_cov_rows
+                        _INSIGHTS_COVERAGE_CACHE[coverage_cache_key] = cached_coverage
+                    else:
+                        uncached_spans = _contiguous_hour_spans(uncached_cov_hours)
+                        cov_query_params = {
+                            **coverage_params,
+                            "coverage_start": datetime.fromtimestamp(uncached_spans[0][0], UTC),
+                            "coverage_end": datetime.fromtimestamp(uncached_spans[-1][1], UTC),
+                        }
+                        fut_coverage = trace.submit(
+                            meta_pool,
+                            "rollup_coverage",
+                            lambda: read_coverage(
+                                coverage_cache_key,
+                                cov_spans=uncached_spans,
+                                cov_params=cov_query_params,
+                                cached_rows=cached_cov_rows,
+                                uncached_hours=uncached_cov_hours,
+                                hour_rows_map=hour_rows_map,
+                                hour_cs_map=hour_cs_map,
+                            ),
+                            source="projection",
+                        )
+            if window_rollup_eligible and w_cov_start < w_cov_end:
+                w_cov_start_ts = int(w_cov_start.timestamp())
+                w_cov_end_ts = int(w_cov_end.timestamp())
+                cached_w_cov_rows: list[dict[str, Any]] = []
+                uncached_w_cov_hours: list[int] = []
+                for h in range(w_cov_start_ts, w_cov_end_ts, 3600):
                     h_entry = (
                         None
                         if bypass_history_cache
@@ -878,30 +944,30 @@ def _evaluate(
                         )
                     )
                     if h_entry is not None:
-                        cached_cov_rows.extend(h_entry)
+                        cached_w_cov_rows.extend(h_entry)
                     else:
-                        uncached_cov_hours.append(h)
-                if not uncached_cov_hours:
-                    cached_coverage = cached_cov_rows
-                    _INSIGHTS_COVERAGE_CACHE[coverage_cache_key] = cached_coverage
+                        uncached_w_cov_hours.append(h)
+                if not uncached_w_cov_hours:
+                    cached_window_coverage = cached_w_cov_rows
                 else:
-                    uncached_spans = _contiguous_hour_spans(uncached_cov_hours)
-                    cov_query_params = {
+                    w_uncached_spans = _contiguous_hour_spans(uncached_w_cov_hours)
+                    w_cov_query_params = {
                         **coverage_params,
-                        "coverage_start": datetime.fromtimestamp(uncached_spans[0][0], UTC),
-                        "coverage_end": datetime.fromtimestamp(uncached_spans[-1][1], UTC),
+                        "coverage_start": datetime.fromtimestamp(w_uncached_spans[0][0], UTC),
+                        "coverage_end": datetime.fromtimestamp(w_uncached_spans[-1][1], UTC),
                     }
-                    fut_coverage = trace.submit(
+                    fut_window_coverage = trace.submit(
                         meta_pool,
-                        "rollup_coverage",
+                        "rollup_window_coverage",
                         lambda: read_coverage(
-                            coverage_cache_key,
-                            cov_spans=uncached_spans,
-                            cov_params=cov_query_params,
-                            cached_rows=cached_cov_rows,
-                            uncached_hours=uncached_cov_hours,
+                            None,
+                            cov_spans=w_uncached_spans,
+                            cov_params=w_cov_query_params,
+                            cached_rows=cached_w_cov_rows,
+                            uncached_hours=uncached_w_cov_hours,
                             hour_rows_map=hour_rows_map,
                             hour_cs_map=hour_cs_map,
+                            marker="/* insight:rollup_window_coverage */",
                         ),
                         source="projection",
                     )
@@ -1281,6 +1347,11 @@ def _evaluate(
         inputs = window_inputs if batch.window_only else range_inputs
         build_kwargs: dict[str, Any] = {"present": inputs, "rollup_span": span, "filter_clause": filter_clause}
         build_params = inspect.signature(batch.build_sql).parameters
+        w_span = (
+            window_rollup_spans.get(batch.rollup_shape)
+            if (batch.rollup_shape and "window_rollup_span" in build_params)
+            else None
+        )
         for kw_name, kw_val in (
             ("baseline_hours", baseline_hours),
             ("window_hours", window_hours),
@@ -1288,12 +1359,16 @@ def _evaluate(
             ("window_start", window_start),
             ("window_end", now),
             ("row_sample_stride", row_sample_stride),
+            ("window_rollup_span", w_span),
         ):
             if kw_name in build_params:
                 build_kwargs[kw_name] = kw_val
-        query_params = (
-            {**params, "rollup_start": span[0], "rollup_end": span[1]} if (batch.rollup_shape and span) else params
-        )
+        extra_rollup_params: dict[str, Any] = {}
+        if batch.rollup_shape and span:
+            extra_rollup_params["rollup_start"], extra_rollup_params["rollup_end"] = span
+        if w_span is not None:
+            extra_rollup_params["w_rollup_start"], extra_rollup_params["w_rollup_end"] = w_span
+        query_params = {**params, **extra_rollup_params} if extra_rollup_params else params
 
         def _on_error(exc: Exception) -> list[tuple[str, dict[str, Any]]]:
             msg = _failure_message(exc)
@@ -1682,6 +1757,7 @@ def _evaluate(
             rollup_dependent_groups.add(_group_name_for(definition.id))
 
     rollup_spans: dict[str, tuple[datetime, datetime]] = {}
+    window_rollup_spans: dict[str, tuple[datetime, datetime]] = {}
     early_grouped: dict[str, list[_QueryUnit]] = {}
     deferred_batches: list[tuple[DetectionBatch, list[tuple[InsightDefinition, Detection]]]] = []
     deferred_standalone: list[tuple[InsightDefinition, Detection]] = []
@@ -1703,7 +1779,11 @@ def _evaluate(
             pool.submit(contextvars.copy_context().run, partial(_run_group, g, u)) for g, u in early_grouped.items()
         ]
         coverage = fut_coverage.result() if fut_coverage is not None else (cached_coverage or [])
+        window_coverage = (
+            fut_window_coverage.result() if fut_window_coverage is not None else (cached_window_coverage or [])
+        )
         rollup_spans = _rollup_spans(history[0] if history else {}, coverage, baseline_start, window_start)
+        window_rollup_spans = _rollup_spans(history[0] if history else {}, window_coverage, window_start, now)
         for future in early_futures:
             group_cards, group_sampling = future.result()
             for insight_id, card in group_cards:
