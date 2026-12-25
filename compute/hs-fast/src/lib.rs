@@ -4,7 +4,7 @@ mod phase_b;
 mod sha1;
 
 use ahash::{AHashMap, AHashSet};
-use phase_b::HsFastPrepared;
+use phase_b::{HsFastPrepared, HsFastPreparedBatch};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -34,6 +34,8 @@ struct Config {
     vcl_enum_decode: Vec<(String, HashMap<String, String>)>,
     #[serde(default)]
     projection_keys: Vec<String>,
+    #[serde(default)]
+    promoted_v2_types: Vec<u8>,
 }
 
 struct InsightSlot {
@@ -53,7 +55,9 @@ pub struct HsFastHandle {
     enc_captured_idx: Option<usize>,
     insight_captured_idx: Option<usize>,
     ptype_idx: Option<usize>,
+    ts_ms_idx: Option<usize>,
     n_promoted: usize,
+    promoted_v2_types: Vec<u8>,
     encoding_bit: u32,
     retrans_bit: u32,
     map_verified_bit: u32,
@@ -797,6 +801,7 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
     let enc_captured_idx = lookup_promoted("_fla_encoding_captured_v1");
     let insight_captured_idx = lookup_promoted("_fla_insight_capture_v1");
     let ptype_idx = lookup_promoted("p_type");
+    let ts_ms_idx = lookup_promoted("ts_ms");
     let insight_slots = cfg
         .insight_bits
         .iter()
@@ -818,7 +823,9 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
         enc_captured_idx,
         insight_captured_idx,
         ptype_idx,
+        ts_ms_idx,
         n_promoted: cfg.promoted_keys.len(),
+        promoted_v2_types: cfg.promoted_v2_types,
         encoding_bit: cfg.encoding_bit,
         retrans_bit: cfg.retrans_bit,
         map_verified_bit: cfg.map_verified_bit,
@@ -1133,7 +1140,7 @@ fn encode_with_handle(
 
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    4
+    5
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
@@ -1405,6 +1412,182 @@ pub unsafe extern "C" fn hs_fast_finalize_request_object_v4(
     }
 }
 
+/// Phase B.2 step 1: bounded multi-source prepare over a contiguous raw buffer.
+///
+/// `sources_meta_ptr` holds UTF-8 JSON `[[obj_key, obj_ver, raw_offset, raw_len], ...]`.
+/// Returns 0 on success, 1 on bad arguments, 2 for whole-batch Python fallback, 3 on fatal
+/// source-0 / single-source payload error (with `{"error": ...}` in `out_meta_ptr`/`out_meta_len`).
+///
+/// # Safety
+/// All non-optional input pointers must be valid for their lengths, and all `out_*` pointers must
+/// be valid writable pointers. Outputs are freed with `hs_fast_free` / `hs_fast_prepared_batch_free`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_prepare_request_batch_v5(
+    handle: *const HsFastHandle,
+    raw_concat_ptr: *const u8,
+    raw_concat_len: usize,
+    sources_meta_ptr: *const u8,
+    sources_meta_len: usize,
+    max_batch_decoded_bytes: usize,
+    service_ptr: *const u8,
+    service_len: usize,
+    xform_ver_ptr: *const u8,
+    xform_ver_len: usize,
+    out_prepared: *mut *mut HsFastPreparedBatch,
+    out_waf_ids_ptr: *mut *mut u8,
+    out_waf_ids_len: *mut usize,
+    out_meta_ptr: *mut *mut u8,
+    out_meta_len: *mut usize,
+) -> i32 {
+    if handle.is_null()
+        || (raw_concat_ptr.is_null() && raw_concat_len > 0)
+        || sources_meta_ptr.is_null()
+        || service_ptr.is_null()
+        || xform_ver_ptr.is_null()
+        || out_prepared.is_null()
+        || out_waf_ids_ptr.is_null()
+        || out_waf_ids_len.is_null()
+        || out_meta_ptr.is_null()
+        || out_meta_len.is_null()
+    {
+        return 1;
+    }
+    *out_prepared = std::ptr::null_mut();
+    *out_waf_ids_ptr = std::ptr::null_mut();
+    *out_waf_ids_len = 0;
+    *out_meta_ptr = std::ptr::null_mut();
+    *out_meta_len = 0;
+
+    let raw_concat = if raw_concat_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(raw_concat_ptr, raw_concat_len)
+    };
+    let sources_meta_bytes = slice::from_raw_parts(sources_meta_ptr, sources_meta_len);
+    let Ok(sources_meta) =
+        serde_json::from_slice::<Vec<(String, String, usize, usize)>>(sources_meta_bytes)
+    else {
+        return 1;
+    };
+    if sources_meta.is_empty() {
+        return 1;
+    }
+    for (_, _, offset, len) in &sources_meta {
+        match offset.checked_add(*len) {
+            Some(end) if end <= raw_concat.len() => {}
+            _ => return 1,
+        }
+    }
+    let Ok(service_id) = std::str::from_utf8(slice::from_raw_parts(service_ptr, service_len))
+    else {
+        return 2;
+    };
+    let Ok(xform_ver) = std::str::from_utf8(slice::from_raw_parts(xform_ver_ptr, xform_ver_len))
+    else {
+        return 2;
+    };
+
+    match phase_b::prepare_request_batch(
+        &*handle,
+        raw_concat,
+        &sources_meta,
+        max_batch_decoded_bytes,
+        service_id,
+        xform_ver,
+    ) {
+        Ok(prepared) => {
+            write_owned_buf(prepared.waf_ids_json(), out_waf_ids_ptr, out_waf_ids_len);
+            write_owned_buf(prepared.meta_json(), out_meta_ptr, out_meta_len);
+            *out_prepared = Box::into_raw(Box::new(prepared));
+            0
+        }
+        Err(phase_b::PrepareError::Fallback) => 2,
+        Err(phase_b::PrepareError::PayloadError(msg)) => {
+            let err_json =
+                serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
+            if !err_json.is_empty() {
+                write_owned_buf(err_json, out_meta_ptr, out_meta_len);
+            }
+            3
+        }
+    }
+}
+
+/// Frees a prepared batch previously returned by `hs_fast_prepare_request_batch_v5`.
+///
+/// # Safety
+/// `prepared` must be null or a live pointer returned by `hs_fast_prepare_request_batch_v5`.
+#[no_mangle]
+pub unsafe extern "C" fn hs_fast_prepared_batch_free(prepared: *mut HsFastPreparedBatch) {
+    if !prepared.is_null() {
+        let _ = Box::from_raw(prepared);
+    }
+}
+
+/// Phase B.2 step 2: finalizes surviving `source_indices` into one SHA-256 digest, slim JSON
+/// projection array, pre-split v1 RowBinary+zstd chunks, and optional v2 RowBinary+zstd chunks.
+///
+/// Envelope: `[meta_len: u32 LE][meta_json][v1_zstd_0..][v2_zstd_0..]`.
+///
+/// # Safety
+/// `handle` and `prepared` must be live pointers, `source_indices_ptr` must be valid for
+/// `source_indices_len` entries, `batch_uuid_16` must point to 16 bytes, `ngwaf_map_ptr` may be
+/// null if `ngwaf_map_len == 0`, and `out_ptr`/`out_len` must be writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_finalize_request_batch_v5(
+    handle: *const HsFastHandle,
+    prepared: *const HsFastPreparedBatch,
+    source_indices_ptr: *const usize,
+    source_indices_len: usize,
+    batch_uuid_16: *const u8,
+    ngwaf_map_ptr: *const u8,
+    ngwaf_map_len: usize,
+    max_chunk_bytes: usize,
+    emit_v2: u8,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if handle.is_null()
+        || prepared.is_null()
+        || source_indices_ptr.is_null()
+        || source_indices_len == 0
+        || batch_uuid_16.is_null()
+        || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
+        || out_ptr.is_null()
+        || out_len.is_null()
+    {
+        return 1;
+    }
+    *out_ptr = std::ptr::null_mut();
+    *out_len = 0;
+
+    let source_indices = slice::from_raw_parts(source_indices_ptr, source_indices_len);
+    let uuid_slice = slice::from_raw_parts(batch_uuid_16, 16);
+    let batch_uuid_raw: [u8; 16] = uuid_slice.try_into().unwrap();
+    let ngwaf_bytes = if ngwaf_map_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ngwaf_map_ptr, ngwaf_map_len)
+    };
+    match phase_b::finalize_request_batch(
+        &*handle,
+        &*prepared,
+        source_indices,
+        &batch_uuid_raw,
+        ngwaf_bytes,
+        max_chunk_bytes,
+        emit_v2 != 0,
+    ) {
+        Ok(envelope) => {
+            write_owned_buf(envelope, out_ptr, out_len);
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1468,8 +1651,8 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_4() {
-        assert_eq!(hs_fast_version(), 4);
+    fn hs_fast_abi_version_is_5() {
+        assert_eq!(hs_fast_version(), 5);
     }
 
     #[test]

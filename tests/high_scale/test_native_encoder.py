@@ -16,9 +16,12 @@ from backend.core.clickhouse.rowbinary import encode_rowbinary
 from backend.high_scale import _native, capture
 from backend.high_scale._common import recover_request_timestamp
 from backend.high_scale._native import (
+    PROMOTED_V2_TYPES,
     encode_request_facts_rb_zstd,
+    finalize_request_batch,
     finalize_request_object,
     native_available,
+    prepare_request_batch,
     prepare_request_object,
 )
 from backend.high_scale.archive import ArchiveSourceObject
@@ -266,7 +269,7 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
     _assert_parity(rows)
 
 
-@pytest.mark.parametrize("abi_version", [1, 2, 3, 5])
+@pytest.mark.parametrize("abi_version", [1, 2, 3, 4, 6])
 def test_load_library_rejects_mismatched_abi_version(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, abi_version: int
 ) -> None:
@@ -287,7 +290,7 @@ def test_load_library_falls_back_when_handle_create_fails(monkeypatch: pytest.Mo
     fake_so = tmp_path / "libhs_fast.so"
     fake_so.write_bytes(b"")
     fake_lib = MagicMock()
-    fake_lib.hs_fast_version.return_value = 4
+    fake_lib.hs_fast_version.return_value = 5
     fake_lib.hs_fast_handle_create.return_value = 2
     monkeypatch.delenv("FLA_DISABLE_NATIVE_INGEST", raising=False)
     monkeypatch.setenv("FLA_HS_FAST_LIB", str(fake_so))
@@ -928,3 +931,389 @@ def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest
     ]
     with pytest.raises(ValueError, match="digest mismatch"):
         ClickHouseBatchAdapter(client2).insert_pre_encoded(batch, pre)
+
+
+def test_phase_b2_multi_source_budget_corrupt_fallback_and_v2_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+    import gzip
+    import uuid as _uuid
+
+    from backend.high_scale import request_facts_v2_migration as mig
+    from backend.high_scale.archive.clickhouse_batch import (
+        _split_request_facts_v2_rowbinary,
+        _v1_request_rows_to_v2,
+        prepare_schema_sql,
+    )
+
+    chdb_session = pytest.importorskip("chdb.session")
+    sql_root = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+    base = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+    base_ms = int(base.timestamp() * 1000)
+
+    src_a_lines = [
+        json.dumps(
+            {
+                "timestamp": base.isoformat(),
+                "ts_ms": str(base_ms + 345),
+                "url": "/v4",
+                "country": "US",
+                "client_ip": "1.2.3.4",
+                "custom_fields": {"status": True, "retrans": 1.0},
+                "oretries": "3",
+                "asn": "64500",
+                "edge_score_exec_us": -1234,
+                "ttfb": "12.5",
+                "is_bot": "yes",
+                "waf": "",
+                "edge": "0",
+                "is_ssl": "true",
+                "is_shield": "1",
+                "ipv6": "false",
+                "content_encoding": "gzip",
+                "ua": "Agent/1.0",
+                "waf_req_id": "w-a",
+                "null_empty_cf": None,
+                "empty_str_cf": "",
+            }
+        ).encode(),
+        json.dumps(
+            {
+                "timestamp": (base + timedelta(seconds=1)).isoformat(),
+                "ts_ms": base_ms + 1789,
+                "url": "/v6",
+                "country": "GB",
+                "client_ip": "2001:db8::1",
+                "status": 200,
+                "bytes": (1 << 64) - 1,
+                "retrans": "abc",
+                "edge_score": "nan",
+                "edge_score_l1": "inf",
+                "edge_score_l2": "-inf",
+                "lat": -0.0,
+                "p_type": "A",
+            }
+        ).encode(),
+    ]
+    src_b_lines = [
+        json.dumps(
+            {
+                "timestamp": (base + timedelta(seconds=2, microseconds=250000)).isoformat(),
+                "ts_ms": base_ms + 2999,
+                "url": "/invalid-ip",
+                "country": "DE",
+                "client_ip": "not-an-ip",
+                "status": 99999,
+                "waf_req_id": "w-b",
+                "cmcd_br": "1500",
+                "cmcd_sid": "sess-v2",
+            }
+        ).encode(),
+        json.dumps(
+            {
+                "timestamp": (base + timedelta(seconds=3)).isoformat(),
+                "url": "/mapped-ip",
+                "country": "JP",
+                "client_ip": "::ffff:01.02.03.04",
+                "status": 404,
+            }
+        ).encode(),
+    ]
+    p_a = gzip.compress(b"\n".join(src_a_lines) + b"\n")
+    p_b = gzip.compress(b"\n".join(src_b_lines) + b"\n")
+    batch_uuid = "00000000-0000-4000-8000-000000000555"
+
+    # 1. Multi-source prepare + finalize with emit_v2=False emits zero chunks_v2.
+    with prepare_request_batch(
+        [("raw/a.gz", "v1", p_a), ("raw/corrupt.gz", "v1", b"\x1f\x8bbad"), ("raw/b.gz", "v2", p_b)],
+        service_id="svc-v2",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        assert prep.deferred_from_index is None
+        assert [s.error is not None for s in prep.sources] == [False, True, False]
+        assert set(prep.waf_req_ids) == {"w-a", "w-b"}
+
+        fin_no_v2 = finalize_request_batch(prep, (0, 2), batch_uuid, emit_v2=False)
+        assert fin_no_v2 is not None
+        assert fin_no_v2.rb_zstd_chunks_v2 == ()
+        assert fin_no_v2.chunk_uncomp_bytes_v2 == ()
+
+        fin_v2 = finalize_request_batch(prep, (0, 2), batch_uuid, max_chunk_bytes=1, emit_v2=True)
+        assert fin_v2 is not None
+        assert fin_v2.digest == fin_no_v2.digest
+        assert [n for _, n in fin_v2.rb_zstd_chunks] == [1, 1, 1, 1]
+        assert [n for _, n in fin_v2.rb_zstd_chunks_v2] == [1, 1, 1, 1]
+
+        # Single-chunk v2 split check.
+        fin_v2_one = finalize_request_batch(prep, (0, 2), batch_uuid, max_chunk_bytes=10_000_000, emit_v2=True)
+        assert fin_v2_one is not None
+        assert len(fin_v2_one.rb_zstd_chunks_v2) == 1
+        raw_v2_one = zstd.ZstdDecompressor().decompress(fin_v2_one.rb_zstd_chunks_v2[0][0], max_output_size=1_000_000)
+        (left_rb, left_n), (right_rb, right_n) = _split_request_facts_v2_rowbinary(raw_v2_one, 4, PROMOTED_V2_TYPES)
+        assert (left_n, right_n) == (2, 2)
+        assert left_rb + right_rb == raw_v2_one
+
+        # Invalid source indices fail cleanly (None).
+        assert finalize_request_batch(prep, (1,), batch_uuid, emit_v2=False) is None
+        assert finalize_request_batch(prep, (0, 0), batch_uuid, emit_v2=False) is None
+
+    # 2. Budget deferral: source 0 exceeding raises ValueError; source k>0 sets deferred_from_index.
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        prepare_request_batch(
+            [("raw/a.gz", "v1", p_a)],
+            service_id="svc-v2",
+            transform_version="t1",
+            max_batch_decoded_bytes=10,
+        )
+    with prepare_request_batch(
+        [("raw/a.gz", "v1", p_a), ("raw/b.gz", "v2", p_b)],
+        service_id="svc-v2",
+        transform_version="t1",
+        max_batch_decoded_bytes=len(b"\n".join(src_a_lines)) + 5,
+    ) as prep_def:
+        assert prep_def is not None
+        assert len(prep_def.sources) == 1
+        assert prep_def.deferred_from_index == 1
+
+    # 3. Single corrupt raises ValueError; Fallback in source 1 returns None for whole batch.
+    with pytest.raises(ValueError, match="gzip"):
+        prepare_request_batch(
+            [("raw/bad.gz", "v1", b"\x1f\x8bbad")],
+            service_id="svc-v2",
+            transform_version="t1",
+        )
+    p_fb = b'{"timestamp":"2026-12-25T12:00:00Z","url":["bad"]}\n'
+    assert (
+        prepare_request_batch(
+            [("raw/a.gz", "v1", p_a), ("raw/fb.log", "v1", p_fb)],
+            service_id="svc-v2",
+            transform_version="t1",
+        )
+        is None
+    )
+
+    # 4. Real chDB parity test for BOTH Rust single-pass v1+v2 AND Python fallback conversion.
+    db_name = f"rf_v2_dual_{_uuid.uuid4().hex[:10]}"
+    v1_cols = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+    v2_cols = list(mig.REQUEST_FACTS_V2_COLUMNS)
+    v1_sql_cols = ", ".join(f"`{c}`" for c in v1_cols)
+    v2_sql_cols = ", ".join(f"`{c}`" for c in v2_cols)
+
+    def _exec_ddl(db: object, filename: str, only_table: str) -> None:
+        ddl = prepare_schema_sql((sql_root / filename).read_text("utf-8"), replicated=False)
+        for stmt in ddl.split(";"):
+            cleaned = "\n".join(line for line in stmt.splitlines() if not line.lstrip().startswith("--")).strip()
+            if cleaned and (
+                f"CREATE TABLE IF NOT EXISTS {only_table}\n" in cleaned
+                or cleaned.startswith(f"CREATE TABLE IF NOT EXISTS {only_table} ")
+            ):
+                db.query(cleaned)  # type: ignore[attr-defined]
+
+    class _ChdbClient:
+        def __init__(self, db: object) -> None:
+            self._db = db
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            from backend.core.clickhouse.params import _date_value
+
+            bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in (params or {}).items()}
+            raw = str(self._db.query(sql, "JSON", params=bound)).strip()  # type: ignore[attr-defined]
+            return [] if not raw else json.loads(raw)["data"]
+
+    with chdb_session.Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            _exec_ddl(db, "request_schema.sql", "request_facts")
+            _exec_ddl(db, "request_facts_v2_schema.sql", "request_facts_v2")
+            v1_raw = b"".join(
+                zstd.ZstdDecompressor().decompress(z, max_output_size=1_000_000) for z, _ in fin_v2.rb_zstd_chunks
+            )
+            v2_raw = b"".join(
+                zstd.ZstdDecompressor().decompress(z, max_output_size=1_000_000) for z, _ in fin_v2.rb_zstd_chunks_v2
+            )
+            import tempfile
+
+            with tempfile.TemporaryDirectory() as tmp:
+                p1 = Path(tmp) / "v1.rb"
+                p2 = Path(tmp) / "v2.rb"
+                p1.write_bytes(v1_raw)
+                p2.write_bytes(v2_raw)
+                types_v1 = {
+                    r["name"]: r["type"]
+                    for r in json.loads(str(db.query("DESCRIBE TABLE request_facts", "JSON")))["data"]
+                }
+                types_v2 = {
+                    r["name"]: r["type"]
+                    for r in json.loads(str(db.query("DESCRIBE TABLE request_facts_v2", "JSON")))["data"]
+                }
+                schema_v1 = ", ".join(f"`{c}` {types_v1[c]}" for c in v1_cols)
+                schema_v2 = ", ".join(f"`{c}` {types_v2[c]}" for c in v2_cols)
+                db.query(
+                    f"INSERT INTO request_facts ({v1_sql_cols}) "
+                    f"SELECT {v1_sql_cols} FROM file('{p1}', 'RowBinary', '{schema_v1.replace(chr(39), chr(92) + chr(39))}')"
+                )
+                db.query(
+                    f"INSERT INTO request_facts_v2 ({v2_sql_cols}) "
+                    f"SELECT {v2_sql_cols} FROM file('{p2}', 'RowBinary', '{schema_v2.replace(chr(39), chr(92) + chr(39))}')"
+                )
+                parity = mig.verify_parity(
+                    _ChdbClient(db),
+                    service_id="svc-v2",
+                    start=base,
+                    end=base + timedelta(hours=1),
+                    now=base + timedelta(hours=1),
+                )
+                assert parity.ok is True, parity.to_dict()
+                assert parity.source_rows == 4 and parity.v2_rows == 4
+
+                # Verify key typed values directly in request_facts_v2.
+                v2_rows = json.loads(
+                    str(
+                        db.query(
+                            "SELECT url, toUnixTimestamp64Milli(event_timestamp) AS ts_ms, "
+                            "toString(client_ip) AS ip, _cf_status, _cf_retrans, "
+                            "toString(_cf_bytes) AS bytes, _cf_oretries, _cf_edge_score_exec_us, "
+                            "_cf_is_bot, _cf_waf, toString(_cf_edge_score) AS es, "
+                            "toString(_cf_edge_score_l1) AS es1, toString(_cf_edge_score_l2) AS es2 "
+                            "FROM request_facts_v2 ORDER BY url",
+                            "JSON",
+                        )
+                    )
+                )["data"]
+                by_url = {r["url"]: r for r in v2_rows}
+                assert by_url["/v4"]["ip"] == "::ffff:1.2.3.4"
+                assert int(by_url["/v4"]["ts_ms"]) == base_ms + 345
+                assert by_url["/v4"]["_cf_status"] is None
+                assert by_url["/v4"]["_cf_retrans"] is None
+                assert by_url["/v4"]["_cf_oretries"] == 3
+                assert int(by_url["/v4"]["_cf_edge_score_exec_us"]) == -1234
+                assert by_url["/v4"]["_cf_is_bot"] == 1
+                assert by_url["/v4"]["_cf_waf"] == 0
+                assert by_url["/v6"]["_cf_waf"] is None
+                assert by_url["/v6"]["ip"] == "2001:db8::1"
+                assert int(by_url["/v6"]["ts_ms"]) == base_ms + 1789
+                assert by_url["/v6"]["bytes"] == str((1 << 64) - 1)
+                assert by_url["/v6"]["es"] == "nan"
+                assert by_url["/v6"]["es1"] == "inf"
+                assert by_url["/v6"]["es2"] == "-inf"
+                assert by_url["/invalid-ip"]["ip"] is None
+                assert by_url["/invalid-ip"]["_cf_status"] is None
+                assert by_url["/mapped-ip"]["ip"] == "::ffff:1.2.3.4"
+
+                # Verify Python fallback encoder produces byte-for-byte identical v2 RowBinary.
+                py_a = decode_source_object(
+                    ArchiveSourceObject("svc-v2", "request", "raw/a.gz", "c", len(p_a), "v1"),
+                    p_a,
+                    transform_version="t1",
+                    domain="request",
+                )
+                py_b = decode_source_object(
+                    ArchiveSourceObject("svc-v2", "request", "raw/b.gz", "c", len(p_b), "v2"),
+                    p_b,
+                    transform_version="t1",
+                    domain="request",
+                )
+                py_events = (*py_a.events, *py_b.events)
+                py_v1_rows = _rows_for_domain(
+                    HighScaleBatch("b-py", "svc-v2", "request", "1", py_events), batch_uuid, direct_cf=True
+                )
+                py_v2_rows = _v1_request_rows_to_v2(v1_cols, py_v1_rows)
+                py_v2_rb = encode_rowbinary("request_facts_v2", v2_cols, py_v2_rows)
+                assert py_v2_rb == v2_raw
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+
+
+def test_clickhouse_adapter_v2_dual_write_fail_closed_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+
+    from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+    ts = "2026-12-25T12:00:00+00:00"
+    raw = json.dumps({"timestamp": ts, "url": "/ok", "country": "US", "client_ip": "1.2.3.4", "status": 200}).encode()
+    with prepare_request_batch([("raw/k", "v1", raw)], service_id="svc", transform_version="t1") as prep:
+        assert prep is not None
+        fin = finalize_request_batch(prep, (0,), "00000000-0000-4000-8000-0000000000aa", emit_v2=True)
+        assert fin is not None and fin.min_ts is not None and fin.max_ts is not None
+
+    batch = HighScaleBatch("b-v2", "svc", "request", "1", ())
+    pre = PreEncodedRequestFacts(
+        rb_zstd_chunks=fin.rb_zstd_chunks,
+        digest=fin.digest,
+        row_count=fin.row_count,
+        min_ts=fin.min_ts,
+        max_ts=fin.max_ts,
+        rb_zstd_chunks_v2=fin.rb_zstd_chunks_v2,
+    )
+
+    # 1. Fail closed when request_facts_v2 table is absent.
+    absent_client = MagicMock()
+    absent_client.execute.side_effect = [
+        [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS],
+        [],
+    ]
+    with pytest.raises(RuntimeError, match="request_facts_v2 table is absent"):
+        ClickHouseBatchAdapter(absent_client).insert_pre_encoded(batch, pre)
+
+    # 2. Retry when v1 already has row_count=1 and v2 has row_count=0 inserts v2 only before flipping visible.
+    events: list[str] = []
+    retry_client = MagicMock()
+
+    def _retry_exec(sql: str, *_a: object, **_kw: object) -> list[dict]:
+        if "table = 'request_facts'" in sql:
+            return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
+        if "table = 'request_facts_v2'" in sql:
+            return [{"name": col} for col in REQUEST_FACTS_V2_COLUMNS]
+        if "high_scale_batch_publications" in sql:
+            return [
+                {
+                    "service_id": "svc",
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_digest": fin.digest,
+                    "expected_rows": 1,
+                    "publication_state": "pending",
+                    "manifest_version": 1,
+                }
+            ]
+        if "FROM `request_facts` " in sql:
+            events.append("count:v1")
+            return [{"row_count": 1}]
+        if "FROM `request_facts_v2` " in sql:
+            count = 1 if "insert:request_facts_v2" in events else 0
+            events.append(f"count:v2={count}")
+            return [{"row_count": count}]
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+    retry_client.execute.side_effect = _retry_exec
+    retry_client.insert_rowbinary.side_effect = lambda tbl, _cols, _data, n, **_kw: (
+        events.append(f"insert:{tbl}"),
+        n,
+    )[1]
+    retry_client.insert_rows.side_effect = lambda tbl, _cols, rows: (
+        events.append(f"pub:{rows[0][8]}"),
+        len(rows),
+    )[1]
+
+    receipt = ClickHouseBatchAdapter(retry_client).insert_pre_encoded(batch, pre)
+    assert receipt.rows_inserted == 1
+    assert events == ["count:v1", "count:v2=0", "pub:pending", "insert:request_facts_v2", "count:v2=1", "pub:visible"]
+
+    # 3. Missing chunks_v2 on pre_encoded fails closed.
+    pre_missing_v2 = PreEncodedRequestFacts(
+        rb_zstd_chunks=fin.rb_zstd_chunks,
+        digest=fin.digest,
+        row_count=fin.row_count,
+        min_ts=fin.min_ts,
+        max_ts=fin.max_ts,
+        rb_zstd_chunks_v2=(),
+    )
+    with pytest.raises(ValueError, match="request_facts_v2 payload is missing"):
+        ClickHouseBatchAdapter(retry_client).insert_pre_encoded(batch, pre_missing_v2)
