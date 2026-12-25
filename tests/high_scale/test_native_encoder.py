@@ -14,11 +14,30 @@ import zstandard as zstd
 from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
 from backend.core.clickhouse.rowbinary import encode_rowbinary
 from backend.high_scale import _native, capture
-from backend.high_scale._native import encode_request_facts_rb_zstd, native_available
-from backend.high_scale.archive.clickhouse_batch import _DOMAIN_COLUMNS, HighScaleBatch, _rows_for_domain
+from backend.high_scale._common import recover_request_timestamp
+from backend.high_scale._native import (
+    encode_request_facts_rb_zstd,
+    finalize_request_object,
+    native_available,
+    prepare_request_object,
+)
+from backend.high_scale.archive import ArchiveSourceObject
+from backend.high_scale.archive.clickhouse_batch import (
+    _DOMAIN_COLUMNS,
+    ClickHouseBatchAdapter,
+    HighScaleBatch,
+    PreEncodedRequestFacts,
+    _rows_for_domain,
+)
 from backend.high_scale.capture import _WIRE_COUNTERS, _retrans_counter, covers
-from backend.high_scale.ingest_controller.ngwaf_enrichment import _apply_high_scale_ngwaf_bots
-from backend.high_scale.query import _normalize_serving_fields
+from backend.high_scale.cmcd import project_cmcd
+from backend.high_scale.ingest_controller import ngwaf_enrichment
+from backend.high_scale.ingest_controller.ngwaf_enrichment import (
+    _apply_high_scale_ngwaf_bots,
+    _lookup_high_scale_ngwaf_bots_by_ids,
+)
+from backend.high_scale.query import _normalize_serving_fields, decode_source_object
+from backend.high_scale.request_projections import build_request_projections
 
 pytestmark = pytest.mark.no_postgres
 
@@ -247,7 +266,7 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
     _assert_parity(rows)
 
 
-@pytest.mark.parametrize("abi_version", [1, 2, 4])
+@pytest.mark.parametrize("abi_version", [1, 2, 3, 5])
 def test_load_library_rejects_mismatched_abi_version(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, abi_version: int
 ) -> None:
@@ -268,7 +287,7 @@ def test_load_library_falls_back_when_handle_create_fails(monkeypatch: pytest.Mo
     fake_so = tmp_path / "libhs_fast.so"
     fake_so.write_bytes(b"")
     fake_lib = MagicMock()
-    fake_lib.hs_fast_version.return_value = 3
+    fake_lib.hs_fast_version.return_value = 4
     fake_lib.hs_fast_handle_create.return_value = 2
     monkeypatch.delenv("FLA_DISABLE_NATIVE_INGEST", raising=False)
     monkeypatch.setenv("FLA_HS_FAST_LIB", str(fake_so))
@@ -453,3 +472,459 @@ def test_native_encoder_returns_none_for_fallback_cases() -> None:
         )
         is None
     )
+
+
+def test_phase_b_full_parity_rowbinary_digest_event_id_and_slim_projections() -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+    import gzip
+
+    service_id = "svc-café-🚀"
+    obj_key = "logs/2026/中文-part-1.gz"
+    obj_ver = "ver-λ-1"
+    xform_ver = "xf-π-v2"
+    batch_uuid = "00000000-0000-4000-8000-000000000042"
+    base = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    base_ms = int(base.timestamp() * 1000)
+
+    raw_lines = [
+        json.dumps(
+            {
+                "timestamp": base.isoformat(),
+                "ts_ms": base_ms + 345,
+                "url": "/café/🚀?a=1",
+                "country": "US",
+                "client_ip": "198.51.100.1",
+                "status": "00200",
+                "ttfb": "12",
+                "elapsed": 15000,
+                "ottfb": 4000,
+                "ottlb": 9000,
+                "ttl": 120,
+                "resp_bytes": "2048",
+                "cache": "MISS",
+                "pop": "JFK",
+                "asn": "13335",
+                "is_ipv6": "true",
+                "edge": "0",
+                "p_type": "A",
+                "c_speed": "B",
+                "p_desc": "v",
+                "content_type": "text/html; charset=utf-8",
+                "cc_flags": "stale-while-revalidate=30, public, no-cache=Set-Cookie",
+                "resp_vary": "Origin ,  Accept-Encoding, café-" + "é-" * 40,
+                "waf_req_id": "req-bot-1",
+                "retrans": "001.00",
+                "waf_logged_rules": None,
+                "cmcd_br": "1200",
+                "cmcd.sid": "sess-1",
+                "cmcd-ot": "v",
+                "CMCD_BL": 400,
+                "custom_fields": {
+                    "waf_logged_rules": "stale-rule",
+                    "p_type": "C",
+                    "content_type": "application/json; charset=utf-8",
+                    "keep_nested": "ignored-by-slim",
+                },
+                "extra_utf8": 'hello/world\x00\x01\x08\t\n\f\r\x1f\x7f"\\\u2028\u2029中文🚀',
+                "extra_neg_zero": -0.0,
+                "extra_pos_zero": 0.0,
+                "extra_int_float": 1.0,
+                "extra_sci_small": 1e-5,
+                "extra_sci_tiny": 1e-6,
+                "extra_sci_15": 1e15,
+                "extra_sci_16": 1e16,
+                "extra_sci_20": 1e20,
+                "extra_subnormal": 5e-324,
+                "extra_max_f64": 1.7976931348623157e308,
+                "extra_i64_min": -(1 << 63),
+                "extra_u64_max": (1 << 64) - 1,
+                "extra_wide_pos": 999999999999999999999999999,
+                "extra_wide_neg": -999999999999999999999999999,
+                "extra_int_pos": 42,
+                "extra_int_neg": -42,
+                "extra_bool_t": True,
+                "extra_bool_f": False,
+                "extra_null": None,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8"),
+        # Duplicate keys (last-write-wins) + out-of-window ts_ms + decoy retrans in string + NGWAF empty cat/null wk.
+        (
+            f'{{"timestamp":"{(base + timedelta(seconds=1)).isoformat()}","ts_ms":{base_ms + 9999},'
+            '"status":404,"status":201,"url":"/dup?x=\\"retrans\\":1","country":"DE","ip":"198.51.100.2",'
+            '"waf_req_id":"req-bot-2","retrans":1,"c_speed":"M","p_desc":"x",'
+            '"content_encoding":"zstd","content_type":"application/problem+json","cc_flags":"private, must-revalidate",'
+            '"resp_vary":"User-Agent , Accept-Language","cmcd_empty":"","retrans_dup_check":1}'
+        ).encode(),
+        # Valid timestamp with microseconds (ts_ms must not override) + invalid JSON dead-letter interleaved.
+        b'{"bad": NaN}',
+        (
+            f'{{"timestamp":"{(base + timedelta(seconds=2, microseconds=123000)).isoformat()}","ts_ms":{base_ms + 2999},'
+            '"url":"/retrans-ok","country":"GB","client_ip":"198.51.100.3","status":500,'
+            '"re\\u0074rans":3,"waf_req_id":"req-bot-1","cmcd":{"custom":"x"}}'
+        ).encode(),
+        b"   \t  ",
+        b"[1,2,3]",
+        b'{"timestamp":"'
+        + (base + timedelta(seconds=3)).isoformat().encode("utf-8")
+        + b'","url":"/no-cmcd","retrans":1.5}',
+    ]
+    payload = gzip.compress(b"\n".join(raw_lines) + b"\n") + (b"\x00" * 12)
+    src = ArchiveSourceObject(
+        service_id=service_id,
+        domain="request",
+        object_key=obj_key,
+        checksum="chk-1",
+        size_bytes=len(payload),
+        version=obj_ver,
+    )
+    py_decoded = decode_source_object(src, payload, transform_version=xform_ver, domain="request")
+    ngwaf_bots = {
+        "req-bot-1": ("GoodBot", "search", "Googlebot"),
+        "req-bot-2": ("PlainBot", "", None),
+    }
+
+    with prepare_request_object(
+        payload,
+        service_id=service_id,
+        source_object_key=obj_key,
+        source_object_version=obj_ver,
+        transform_version=xform_ver,
+    ) as prepared:
+        assert prepared is not None
+        assert prepared.decoded_rows == py_decoded.decoded_rows
+        assert prepared.accepted_rows == py_decoded.accepted_rows
+        assert prepared.quarantined_rows == py_decoded.quarantined_rows
+        assert prepared.decoded_bytes == py_decoded.decoded_bytes
+        assert prepared.log_lines == py_decoded.log_lines
+        assert set(prepared.waf_req_ids) == {str(e["waf_req_id"]) for e in py_decoded.events if e.get("waf_req_id")}
+        assert [(d[0], d[1]) for d in prepared.dead_letters] == [
+            (d.line_ordinal, d.raw_line) for d in py_decoded.dead_letters
+        ]
+        assert all(reason for _, _, reason in prepared.dead_letters)
+
+        # Call finalize twice with different NGWAF maps to prove prepared stays immutable.
+        fin_empty = finalize_request_object(prepared, batch_uuid, ngwaf_bots=None)
+        fin = finalize_request_object(prepared, batch_uuid, ngwaf_bots=ngwaf_bots)
+        assert fin_empty is not None and fin is not None
+        assert fin_empty.digest != fin.digest
+
+    py_events = [e.copy() for e in py_decoded.events]
+    _apply_high_scale_ngwaf_bots(py_events, ngwaf_bots)
+    py_batch = HighScaleBatch("b-phase-b", service_id, "request", "1", tuple(py_events))
+    assert fin.digest == py_batch.digest
+    assert fin.row_count == len(py_events)
+
+    py_ts = [
+        recover_request_timestamp(datetime.fromisoformat(e["timestamp"]), e.get("ts_ms"))
+        if isinstance(e.get("ts_ms"), int) and not isinstance(e.get("ts_ms"), bool)
+        else datetime.fromisoformat(e["timestamp"])
+        for e in py_events
+    ]
+    assert fin.min_ts == min(py_ts)
+    assert fin.max_ts == max(py_ts)
+
+    cols = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+    mapped = _rows_for_domain(py_batch, batch_uuid, direct_cf=True)
+    py_rb = encode_rowbinary("request_facts", cols, mapped)
+    rs_rb = b"".join(zstd.ZstdDecompressor().decompress(z, max_output_size=1_000_000) for z, _ in fin.rb_zstd_chunks)
+    assert sum(n for _, n in fin.rb_zstd_chunks) == len(py_events)
+
+    pp = rp = 0
+    for idx in range(len(py_events)):
+        pd, pp = _decode_request_row(py_rb, pp)
+        rd, rp = _decode_request_row(rs_rb, rp)
+        assert pd == rd, f"RowBinary mismatch at row {idx}"
+    assert pp == len(py_rb) and rp == len(rs_rb)
+
+    # Verify event_id multi-byte char-length parity directly.
+    assert [r["event_id"] for r in fin.slim_rows] == [e["event_id"] for e in py_events]
+    for slim in fin.slim_rows:
+        assert "raw_json" not in slim
+        if "cmcd" in slim:
+            assert slim["cmcd"]
+    assert "cmcd" not in fin.slim_rows[-1]
+
+    assert build_request_projections(tuple(fin.slim_rows)) == build_request_projections(tuple(py_events))
+    assert [project_cmcd(r) for r in fin.slim_rows if r.get("cmcd")] == [
+        project_cmcd(e) for e in py_events if e.get("cmcd")
+    ]
+
+
+def test_phase_b_compression_chunk_split_dead_letters_and_depth_limit() -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+    import gzip
+
+    ts = "2026-12-22T12:00:00+00:00"
+    line1 = json.dumps({"timestamp": ts, "url": "/a", "country": "US", "client_ip": "198.51.100.1"}).encode()
+    line2 = json.dumps({"timestamp": ts, "url": "/b", "country": "GB", "client_ip": "198.51.100.2"}).encode()
+
+    # Multi-member gzip + trailing NULs.
+    multi_gz = gzip.compress(line1 + b"\n") + gzip.compress(line2 + b"\n") + b"\x00\x00\x00"
+    with prepare_request_object(
+        multi_gz,
+        service_id="svc",
+        source_object_key="k",
+        source_object_version="v1",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        assert prep.accepted_rows == 2
+        assert prep.decoded_bytes == len(line1) + 1 + len(line2) + 1
+        # Force 1-row pre-split chunks via tiny max_chunk_bytes.
+        fin = finalize_request_object(prep, "00000000-0000-4000-8000-000000000009", max_chunk_bytes=1)
+        assert fin is not None
+        assert len(fin.rb_zstd_chunks) == 2
+        assert [n for _, n in fin.rb_zstd_chunks] == [1, 1]
+
+    # Zstd payload.
+    zstd_payload = zstd.ZstdCompressor(level=1).compress(line1 + b"\r\n" + line2 + b"\r")
+    with prepare_request_object(
+        zstd_payload,
+        service_id="svc",
+        source_object_key="k",
+        source_object_version="v1",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        assert prep.accepted_rows == 2
+
+    # Corrupt/trailing garbage/oversized payloads raise ValueError.
+    with pytest.raises(ValueError, match="gzip"):
+        prepare_request_object(
+            gzip.compress(line1 + b"\n") + b"junk",
+            service_id="svc",
+            source_object_key="k",
+            source_object_version="v1",
+            transform_version="t1",
+        )
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        prepare_request_object(
+            multi_gz,
+            service_id="svc",
+            source_object_key="k",
+            source_object_version="v1",
+            transform_version="t1",
+            max_decompressed_bytes=len(line1) + 5,
+        )
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        prepare_request_object(
+            zstd_payload,
+            service_id="svc",
+            source_object_key="k",
+            source_object_version="v1",
+            transform_version="t1",
+            max_decompressed_bytes=10,
+        )
+    with pytest.raises(ValueError, match="zstd"):
+        prepare_request_object(
+            b"\x28\xb5\x2f\xfdnot-valid-zstd",
+            service_id="svc",
+            source_object_key="k",
+            source_object_version="v1",
+            transform_version="t1",
+        )
+
+    # Dead-letters and depth limits (<=1024 accepted, >1024 dead-lettered).
+    depth_ok = b'{"timestamp":"' + ts.encode() + b'","d":' + b"[" * 1020 + b"]" * 1020 + b"}"
+    depth_bad = b'{"timestamp":"' + ts.encode() + b'","d":' + b"[" * 1030 + b"]" * 1030 + b"}"
+    mixed = b"\n".join(
+        [
+            b'{"a":Infinity}',
+            b'{"a":-Infinity}',
+            b'{"a":1e309}',
+            b'{"a":"\\uD800"}',
+            b'{"a":01}',
+            b"\xff\xfe",
+            b'{"cmcd":null,"timestamp":"' + ts.encode() + b'","url":"/cmcd-null-ok"}',
+            b'{"cmcd":null,"cmcd_br":"100","timestamp":"' + ts.encode() + b'"}',
+            depth_bad,
+        ]
+    )
+    src = ArchiveSourceObject(
+        service_id="svc", domain="request", object_key="k", checksum="c", size_bytes=len(mixed), version="v1"
+    )
+    py_dec = decode_source_object(src, mixed, transform_version="t1", domain="request")
+    with prepare_request_object(
+        mixed,
+        service_id="svc",
+        source_object_key="k",
+        source_object_version="v1",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        assert prep.accepted_rows == py_dec.accepted_rows == 1
+        assert prep.quarantined_rows == py_dec.quarantined_rows == 8
+        assert [d[0] for d in prep.dead_letters] == [d.line_ordinal for d in py_dec.dead_letters]
+
+    # Deep nesting <= 1024 and custom_fields=null dead-lettering (non-scalar action 6 triggers None fallback).
+    assert (
+        prepare_request_object(
+            depth_ok,
+            service_id="svc",
+            source_object_key="k",
+            source_object_version="v1",
+            transform_version="t1",
+        )
+        is None
+    )
+    depth_ok_nested_cf = (
+        b'{"timestamp":"' + ts.encode() + b'","custom_fields":{"d":' + b"[" * 1020 + b"]" * 1020 + b"}}"
+    )
+    with prepare_request_object(
+        depth_ok_nested_cf,
+        service_id="svc",
+        source_object_key="k",
+        source_object_version="v1",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        assert prep.accepted_rows == 1
+    with prepare_request_object(
+        b'{"custom_fields":null,"timestamp":"' + ts.encode() + b'"}',
+        service_id="svc",
+        source_object_key="k",
+        source_object_version="v1",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        assert prep.accepted_rows == 0 and prep.quarantined_rows == 1
+
+    # Non-scalar value in action 4/5/6 triggers clean None fallback.
+    assert (
+        prepare_request_object(
+            b'{"timestamp":"' + ts.encode() + b'","url":["not-a-str"]}',
+            service_id="svc",
+            source_object_key="k",
+            source_object_version="v1",
+            transform_version="t1",
+        )
+        is None
+    )
+
+
+def test_lookup_ngwaf_bots_by_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.metadata import base as pg_connection
+
+    cur = MagicMock()
+    cur.fetchall.return_value = [
+        {"waf_req_id": "w1", "bot_name": "BotA", "category": "search", "wellknown_bot_name": "Googlebot"},
+        ("w2", "BotB", "", None),
+    ]
+    conn = MagicMock()
+    conn.execute.return_value = cur
+    monkeypatch.setattr(pg_connection, "get_pg_readonly_connection", lambda: conn)
+
+    assert _lookup_high_scale_ngwaf_bots_by_ids([]) == {}
+    got = _lookup_high_scale_ngwaf_bots_by_ids(["w1", "w2", ""])
+    assert got == {
+        "w1": ("BotA", "search", "Googlebot"),
+        "w2": ("BotB", "", None),
+    }
+    conn.close.assert_called_once()
+
+    def _boom() -> object:
+        raise RuntimeError("pg down")
+
+    monkeypatch.setattr(pg_connection, "get_pg_readonly_connection", _boom)
+    assert ngwaf_enrichment._lookup_high_scale_ngwaf_bots([{"waf_req_id": "w1"}]) == {}
+
+
+def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+
+    ts = "2026-12-22T12:00:00+00:00"
+    raw = "\n".join(
+        json.dumps({"timestamp": ts, "url": f"/p/{i}", "country": "US", "client_ip": f"198.51.100.{i}"})
+        for i in range(4)
+    ).encode()
+    batch_uuid_placeholder = "00000000-0000-4000-8000-000000000099"
+    with prepare_request_object(
+        raw,
+        service_id="svc",
+        source_object_key="k",
+        source_object_version="v1",
+        transform_version="t1",
+    ) as prep:
+        assert prep is not None
+        fin = finalize_request_object(prep, batch_uuid_placeholder)
+        assert fin is not None
+        assert fin.min_ts is not None and fin.max_ts is not None
+
+    class _NoDigestBatch(HighScaleBatch):
+        @property
+        def digest(self) -> str:  # type: ignore[override]
+            raise AssertionError("pre-encoded path must not compute HighScaleBatch.digest")
+
+    def _forbid_native(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("pre-encoded path must not re-encode via _native.encode_request_facts_rb_zstd")
+
+    monkeypatch.setattr(_native, "encode_request_facts_rb_zstd", _forbid_native)
+
+    batch = _NoDigestBatch("b-pre", "svc", "request", "1", ())
+    pre = PreEncodedRequestFacts(
+        rb_zstd_chunks=fin.rb_zstd_chunks,
+        digest=fin.digest,
+        row_count=fin.row_count,
+        min_ts=fin.min_ts,
+        max_ts=fin.max_ts,
+    )
+
+    class _ChOomErr(RuntimeError):
+        ch_code = 241
+
+    inserted_chunks: list[tuple[bytes, int]] = []
+    pub_rows: list[tuple] = []
+    raised_oom = False
+
+    def _insert_rb(_table: str, _cols: list[str], data: bytes, n: int, **_kw: object) -> int:
+        nonlocal raised_oom
+        if not raised_oom and n == 4:
+            raised_oom = True
+            raise _ChOomErr("Code: 241 memory limit")
+        inserted_chunks.append((data, n))
+        return n
+
+    client = MagicMock()
+    client.execute.side_effect = [
+        [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS],
+        [],
+        [{"row_count": 4}],
+    ]
+    client.insert_rowbinary.side_effect = _insert_rb
+    client.insert_rows.side_effect = lambda _tbl, _cols, rows: pub_rows.extend(rows)
+
+    adapter = ClickHouseBatchAdapter(client)
+    receipt = adapter.insert_pre_encoded(batch, pre)
+    assert receipt.batch_id == "b-pre"
+    assert receipt.rows_inserted == 4
+    assert receipt.digest == fin.digest
+    assert [n for _, n in inserted_chunks] == [2, 2]
+    assert pub_rows[0][4] == fin.digest and pub_rows[0][5] == 4 and pub_rows[0][8] == "pending"
+    assert pub_rows[1][4] == fin.digest and pub_rows[1][6] == 4 and pub_rows[1][8] == "visible"
+
+    orig_rb = zstd.ZstdDecompressor().decompress(fin.rb_zstd_chunks[0][0], max_output_size=1_000_000)
+    split_rb = b"".join(zstd.ZstdDecompressor().decompress(c, max_output_size=1_000_000) for c, _ in inserted_chunks)
+    assert split_rb == orig_rb
+
+    # Digest mismatch on existing pending publication must still fail closed.
+    client2 = MagicMock()
+    client2.execute.side_effect = [
+        [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS],
+        [
+            {
+                "service_id": "svc",
+                "domain": "request",
+                "generation": "1",
+                "batch_digest": "sha256:" + "0" * 64,
+                "expected_rows": 4,
+                "publication_state": "pending",
+                "manifest_version": 1,
+            }
+        ],
+    ]
+    with pytest.raises(ValueError, match="digest mismatch"):
+        ClickHouseBatchAdapter(client2).insert_pre_encoded(batch, pre)
