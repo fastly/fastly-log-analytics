@@ -5715,9 +5715,42 @@ def test_deferred_request_native_phase_b_matches_python_and_skips_decoded_cache(
     assert [row[8] for row in pub_rows] == ["pending", "pending", "visible", "visible"]
     manifest = rs_manifests.get(rs_res.publication.batch_id)
     assert manifest is not None and manifest.digest == py_fact_batch.digest
-    assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_aggs.batches] == [
-        (b.batch_id, b.domain, b.digest, b.rows) for b in py_aggs.batches
+    assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_aggs.batches if b.domain != "network_dimensions"] == [
+        (b.batch_id, b.domain, b.digest, b.rows) for b in py_aggs.batches if b.domain != "network_dimensions"
     ]
+    rs_net = [b for b in rs_aggs.batches if b.domain == "network_dimensions"]
+    py_net = [b for b in py_aggs.batches if b.domain == "network_dimensions"]
+    assert len(rs_net) == len(py_net) == 1
+    assert rs_net[0].batch_id == py_net[0].batch_id
+    if _native.native_abi_version() >= 8:
+        # ABI v8 expands network_dimensions to v2 columns and adds proto/summary rows.
+        rs_by_key = {(r["dimension"], r["value"]): r for r in rs_net[0].rows}
+        py_by_key = {(r["dimension"], r["value"]): r for r in py_net[0].rows}
+        assert set(rs_by_key) == set(py_by_key) | {("proto", "Other"), ("summary", "")}
+        for key, py_row in py_by_key.items():
+            rs_row = rs_by_key[key]
+            for col, val in py_row.items():
+                assert rs_row[col] == val, (key, col)
+            assert rs_row["semantic_version"] == 2
+        for key in (("proto", "Other"), ("summary", "")):
+            row = rs_by_key[key]
+            assert (
+                row["requests"],
+                row["errors"],
+                row["bytes"],
+                row["cache_hits"],
+                row["cache_cacheable"],
+                row["non_tq_count"],
+                row["ttfb_count"],
+                row["semantic_version"],
+            ) == (2, 0, 4096, 1, 2, 2, 2, 2)
+        assert (
+            rs_net[0].digest
+            == HighScaleBatch(rs_net[0].batch_id, "svc-1", "network_dimensions", "1", rs_net[0].rows).digest
+        )
+    else:
+        assert rs_net[0].digest == py_net[0].digest
+        assert rs_net[0].rows == py_net[0].rows
     assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_cmcd_batches] == [
         (b.batch_id, b.domain, b.digest, b.rows) for b in py_cmcd_batches
     ]
@@ -5885,9 +5918,68 @@ def test_deferred_request_native_phase_b_fallbacks_and_multi_source(monkeypatch:
     assert rs_manifest is not None and rs_manifest.digest == py_fact_batch.digest
     rs_rb = b"".join(zstd.ZstdDecompressor().decompress(blob, max_output_size=1_000_000) for blob, _ in chunks_3)
     assert rs_rb == expected_rb
-    assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_aggs_3.batches] == [
-        (b.batch_id, b.domain, b.digest, b.rows) for b in py_aggs.batches
-    ]
+    assert [
+        (b.batch_id, b.domain, b.digest, b.rows) for b in rs_aggs_3.batches if b.domain != "network_dimensions"
+    ] == [(b.batch_id, b.domain, b.digest, b.rows) for b in py_aggs.batches if b.domain != "network_dimensions"]
+    rs_net = [b for b in rs_aggs_3.batches if b.domain == "network_dimensions"]
+    py_net = [b for b in py_aggs.batches if b.domain == "network_dimensions"]
+    if _native.native_abi_version() >= 8:
+        # ABI v8 always emits network_dimensions v2 summary/proto rows even without country/asn/pop/region fields.
+        assert py_net == []
+        assert len(rs_net) == 1
+        base_net_row = {
+            "bucket_start": "2026-12-20T19:17:00+00:00",
+            "c_speed": "",
+            "requests": 2,
+            "errors": 0,
+            "tcp_rtt_count": 0,
+            "tcp_rtt_sum": None,
+            "tcp_rtt_p50_us": None,
+            "tcp_rtt_p95_us": None,
+            "tcp_rtt_p99_us": None,
+            "ploss_sum": None,
+            "ploss_count": 0,
+            "ttfb_p50_us": None,
+            "ttfb_p95_us": None,
+            "bytes": 0,
+            "cache_hits": 0,
+            "cache_cacheable": 0,
+            "delivery_rate_sum": 0.0,
+            "delivery_rate_count": 0,
+            "non_tq_count": 2,
+            "retrans_pos_count": 0,
+            "retrans_unverified_count": 0,
+            "tcp_count": 0,
+            "lat": None,
+            "lon": None,
+            "ttfb_count": 0,
+            "tcp_rtt_sk_v": [],
+            "tcp_rtt_sk_w": [],
+            "ttfb_sk_v": [],
+            "ttfb_sk_w": [],
+            "rtt_min_sk_v": [],
+            "rtt_min_sk_w": [],
+            "rtt_cong_sk_v": [],
+            "rtt_cong_sk_w": [],
+            "rtt_var_sk_v": [],
+            "rtt_var_sk_w": [],
+            "throughput_sk_v": [],
+            "throughput_sk_w": [],
+            "semantic_version": 2,
+        }
+        expected_net_rows = (
+            {**base_net_row, "dimension": "proto", "value": "Other"},
+            {**base_net_row, "dimension": "summary", "value": ""},
+        )
+        assert rs_net[0].rows == expected_net_rows
+        assert (
+            rs_net[0].digest
+            == HighScaleBatch(rs_net[0].batch_id, "svc-1", "network_dimensions", "1", expected_net_rows).digest
+        )
+    else:
+        assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_net] == [
+            (b.batch_id, b.domain, b.digest, b.rows) for b in py_net
+        ]
 
     # 4. CLICKHOUSE_INSERT_FORMAT=json disables native Phase B.
     monkeypatch.setenv("CLICKHOUSE_INSERT_FORMAT", "json")
