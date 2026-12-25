@@ -28,7 +28,7 @@ import {
 } from "./residual-primitives";
 import { sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 import {
-  hasFilterValues, singleLowCardFilter, VALUE_ROLLUP_SECTIONS, type FilteredRollupFilter,
+  hasFilterValues, normalizeContentType, singleLowCardFilter, VALUE_ROLLUP_SECTIONS, type FilteredRollupFilter,
 } from "./rollup-sections";
 import { emptyValueSummary, type ValueQueryParams } from "./value";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
@@ -848,8 +848,8 @@ function matchesFilteredValue(filter: FilteredRollupFilter, raw: unknown): boole
   }
   if (filter.field === "content_type") {
     if (typeof raw !== "string") return false;
-    const base = raw.split(";")[0].trim().toLowerCase();
-    return base !== "" && base === filter.value;
+    const label = normalizeContentType(raw);
+    return label !== "" && label === filter.value;
   }
   let text: string | null = null;
   if (typeof raw === "string") text = raw;
