@@ -96,10 +96,11 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     )
     pop_svc = HighScaleService(service_id="svc-pop-30d", client=pop_client, cursor_secret=b"s", request_watermark=None)
     pop_res = get_pop_health(pop_svc, start_30d, end)
-    assert len(pop_client.calls) == 2
-    assert _RANGE_RE.search(pop_client.calls[0][0])
-    assert "% 100" not in pop_client.calls[0][0]
-    assert not _RANGE_RE.search(pop_client.calls[1][0])
+    pop_calls = [c for c in pop_client.calls if "/* network:v2_coverage */" not in c[0]]
+    assert len(pop_calls) == 2
+    assert _RANGE_RE.search(pop_calls[0][0])
+    assert "% 100" not in pop_calls[0][0]
+    assert not _RANGE_RE.search(pop_calls[1][0])
     assert pop_res.data[0].pop == "SJC"
 
     q_client = _RecordingCHClient(

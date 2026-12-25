@@ -245,7 +245,11 @@ def test_network_minute_dimensions_7d_and_30d_pk_sampling_and_scaling(
         start_30d.isoformat(),
         end.isoformat(),
     )
-    dim_sql = next(sql for sql, _, _ in q_client.calls if "FROM network_minute_dimensions" in sql)
+    dim_sql = next(
+        sql
+        for sql, _, _ in q_client.calls
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+    )
     dim_windows = [(int(a), int(b)) for a, b in _DIM_RANGE_RE.findall(dim_sql)]
     assert 1 <= len(dim_windows) <= 16
     assert all(b > a and (b - a) % 60 == 0 for a, b in dim_windows)
@@ -274,7 +278,11 @@ def test_network_minute_dimensions_7d_and_30d_pk_sampling_and_scaling(
 
     pop_client = _FakeRealCHClient(_pop_fallback_handler)
     pop_res = hs_network.get_pop_health(_service(pop_client, "svc-ch-pop"), start_30d, end)
-    dim_calls = [sql for sql, _, _ in pop_client.calls if "FROM network_minute_dimensions" in sql]
+    dim_calls = [
+        sql
+        for sql, _, _ in pop_client.calls
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
+    ]
     assert len(dim_calls) == 2
     assert 1 <= len(_DIM_RANGE_RE.findall(dim_calls[0])) <= 16
     assert "* 20" in dim_calls[0]
@@ -754,6 +762,8 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
 
     def _pop_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         nonlocal execute_calls, window_rows_calls
+        if "/* network:v2_coverage */" in sql:
+            return []
         if "/* hs_network:window_rows */" in sql:
             with call_lock:
                 window_rows_calls += 1
@@ -805,7 +815,8 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
 
     assert window_rows_calls == 1
     assert execute_calls == 1
-    assert len(client.calls) == 2
+    non_cov_calls = [c for c in client.calls if "/* network:v2_coverage */" not in c[0]]
+    assert len(non_cov_calls) == 2
     assert res_a.data[0].pop == "SJC"
     assert res_b.data[0].pop == "SJC"
     assert res_a.data[0].requests == res_b.data[0].requests == 500

@@ -406,7 +406,11 @@ def test_pop_health_24h_uses_rollup_errors_and_skips_fact_tdigest(monkeypatch: p
     svc = HighScaleService(service_id="svc-pop-ch", client=client, cursor_secret=b"s", request_watermark=None)
     resp = get_pop_health(svc, datetime(2026, 11, 24, 11, 0, tzinfo=UTC), datetime(2026, 11, 25, 11, 0, tzinfo=UTC))
 
-    data_calls = [(s, p) for s, p in client.calls if "/* hs_network:window_rows */" not in s]
+    data_calls = [
+        (s, p)
+        for s, p in client.calls
+        if "/* hs_network:window_rows */" not in s and "/* network:v2_coverage */" not in s
+    ]
     assert len(data_calls) == 1
     sql = data_calls[0][0]
     assert "event_timestamp >= toDateTime(" in sql
