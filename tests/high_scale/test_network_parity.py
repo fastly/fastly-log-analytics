@@ -919,11 +919,13 @@ def test_network_quality_mean_rtt_country_labels_and_hash_scatter(monkeypatch: p
     ((reg_sql, _),) = client.matching("custom_fields['region']")
     assert "toMinute" not in reg_sql
     assert "avg(" in reg_sql and "median(" not in reg_sql
-    assert rollup_sql == reg_sql
+    assert rollup_sql != reg_sql
+    assert "request_facts" not in rollup_sql
     sc_sql = client.matching("cache_state")[0][0]
-    assert "line_ordinal % 16 = 0" in sc_sql and "toUnixTimestamp64Milli" not in sc_sql
+    assert "line_ordinal" not in sc_sql and "toUnixTimestamp64Milli" not in sc_sql
+    assert "UNION ALL" in sc_sql and "event_timestamp >= toDateTime(" in sc_sql
     assert resp.by_country[0].label == "United States" and resp.by_country[0].value == "US"
-    assert len(client.calls) == 2
+    assert len(client.calls) == 3
 
 
 @pytest.mark.no_postgres
@@ -1140,9 +1142,9 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     resp_ord = network_quality(svc_ord, NetworkQualityRequest(), start_s, end_s)
 
     assert len(client_ord.matching("FROM network_minute_dimensions")) == 1
-    ord_followups = [
-        sql for sql, _ in client_ord.matching("'region' AS dimension") if "FROM network_minute_dimensions" not in sql
-    ]
+    ord_queries = [sql for sql, _ in client_ord.matching("'region' AS dimension")]
+    assert len(ord_queries) == 2
+    ord_followups = ord_queries[1:]
     assert len(ord_followups) == 1
     assert "line_ordinal % 10 = 0" in ord_followups[0]
     assert "toUInt64(count() * 10) AS reqs" in ord_followups[0]
@@ -1157,7 +1159,7 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
                 {"dimension": "asn", "label": "15169", "rtt_ms": 20.0, "reqs": 1000},
                 {"dimension": "pop", "label": "IAD", "rtt_ms": 20.0, "reqs": 1000},
             ]
-        if "'region' AS dimension" in sql and "line_ordinal % 10 = 0" not in sql:
+        if "'region' AS dimension" in sql and "line_ordinal % 10 = 0" not in sql and "OR (" not in sql:
             return [{"dimension": "region", "label": "NV", "rtt_ms": 18.0, "reqs": 95}]
         if "cache_state" in sql:
             return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
@@ -1169,9 +1171,9 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     )
     resp_exact = network_quality(svc_exact, NetworkQualityRequest(), start_s, end_s)
 
-    exact_followups = [
-        sql for sql, _ in client_exact.matching("'region' AS dimension") if "FROM network_minute_dimensions" not in sql
-    ]
+    exact_queries = [sql for sql, _ in client_exact.matching("'region' AS dimension")]
+    assert len(exact_queries) == 3
+    exact_followups = exact_queries[1:]
     assert len(exact_followups) == 2
     assert "line_ordinal % 10 = 0" in exact_followups[0]
     assert "toUInt64(count() * 1) AS reqs" in exact_followups[1]
@@ -1183,10 +1185,9 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
 
     def responder_with_region(sql: str, params: dict[str, Any]):
         if "FROM network_minute_dimensions" in sql:
-            return [
-                {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
-                {"dimension": "region", "label": "TX", "rtt_ms": 12.0, "reqs": 300},
-            ]
+            return [{"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000}]
+        if "'region' AS dimension" in sql:
+            return [{"dimension": "region", "label": "TX", "rtt_ms": 12.0, "reqs": 300}]
         if "cache_state" in sql:
             return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
         return []
@@ -1196,12 +1197,8 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
         service_id="svc-region-present", client=client_present, cursor_secret=b"secret", request_watermark=None
     )
     resp_present = network_quality(svc_present, NetworkQualityRequest(), start_s, end_s)
-    region_present_followups = [
-        sql
-        for sql, _ in client_present.matching("'region' AS dimension")
-        if "FROM network_minute_dimensions" not in sql
-    ]
-    assert region_present_followups == []
+    region_present_queries = [sql for sql, _ in client_present.matching("'region' AS dimension")]
+    assert len(region_present_queries) == 1
     assert [(r.value, r.reqs) for r in resp_present.by_region] == [("TX", 300)]
 
 

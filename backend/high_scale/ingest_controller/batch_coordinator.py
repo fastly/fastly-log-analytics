@@ -454,10 +454,14 @@ class HighScaleIngestController:
                     accepted_rows=decoded.accepted_rows,
                     malformed_rows=decoded.quarantined_rows,
                 )
-            if self._defer_archive_flush and self._snapshot_cache_max_bytes <= 0:
+            if self._defer_archive_flush:
                 archive_rows: list[dict[str, Any]] = []
             else:
-                archive_rows = [dict(event, _record_kind="event") for event in decoded.events]
+                archive_rows = []
+                for event in decoded.events:
+                    copied = event.copy()
+                    copied["_record_kind"] = "event"
+                    archive_rows.append(copied)
                 archive_rows.extend(
                     {
                         "_record_kind": "dead_letter",
@@ -468,8 +472,7 @@ class HighScaleIngestController:
                     }
                     for item in decoded.dead_letters
                 )
-                if not self._defer_archive_flush:
-                    source_batches.append((archive_source, archive_rows))
+                source_batches.append((archive_source, archive_rows))
             all_events.extend(decoded.events)
             sibling_quarantined += src_sibling_quarantined
             sibling_events.extend(src_sibling_events)
@@ -557,6 +560,7 @@ class HighScaleIngestController:
                             released.update(poison_keys)
                         sources_payloads = [(it[0], it[1]) for it in healthy_items]
                         source_batches = [(it[2], it[4]) for it in healthy_items]
+                        per_source_decoded = healthy_items
                         all_events = [e for it in healthy_items for e in it[3].events]
                         sibling_events = [e for it in healthy_items for e in it[5]]
                         sibling_quarantined = sum(it[6] for it in healthy_items)
@@ -609,14 +613,8 @@ class HighScaleIngestController:
 
         if self._defer_archive_flush:
             source_batches.clear()
-            decoded_by_key: dict[str, tuple[list[dict[str, Any]], int, bool]] = {}
-            if self._snapshot_cache_max_bytes > 0:
-                for it in per_source_decoded:
-                    rows = it[4]
-                    if domain == "request":
-                        _mark_ngwaf_enrichment(rows, ngwaf_bots)
-                    decoded_by_key[it[0].object_key] = (rows, it[3].decoded_bytes, True)
-            per_source_decoded.clear()
+            if self._snapshot_cache_max_bytes <= 0:
+                per_source_decoded.clear()
             publication_id = _build_ingest_publication_id(
                 service_id, domain, sources_payloads, self._schema_version, self._transform_version
             )
@@ -625,7 +623,13 @@ class HighScaleIngestController:
             )
             if current_owner.current_owner != "high_scale" or current_owner.owner_epoch != owner.owner_epoch:
                 raise RuntimeError(f"high-scale owner epoch changed during ingest for {service_id}")
-            if domain == "request":
+            if domain == "request" and ngwaf_bots:
+                if self._snapshot_cache_max_bytes > 0:
+                    # Copy only matched dicts so decoded.events stay unmutated for canonical_digest parity.
+                    all_events = [
+                        e.copy() if e.get("waf_req_id") and str(e["waf_req_id"]) in ngwaf_bots else e
+                        for e in all_events
+                    ]
                 _apply_high_scale_ngwaf_bots(all_events, ngwaf_bots)
             try:
                 if claim_fence is not None:
@@ -643,11 +647,13 @@ class HighScaleIngestController:
             except _StaleSourceClaimError:
                 all_events.clear()
                 sibling_events.clear()
+                per_source_decoded.clear()
                 released.update(object_keys)
                 raise
             except Exception as exc:
                 all_events.clear()
                 sibling_events.clear()
+                per_source_decoded.clear()
                 self._fail_deferred_sources(
                     service_id, object_keys, owner.owner_epoch, str(exc), tokens_by_key, released=released
                 )
@@ -655,6 +661,7 @@ class HighScaleIngestController:
             all_events.clear()
             sibling_events.clear()
             if not derived_ok:
+                per_source_decoded.clear()
                 self._fail_deferred_sources(
                     service_id, object_keys, owner.owner_epoch, derived_err, tokens_by_key, released=released
                 )
@@ -682,6 +689,31 @@ class HighScaleIngestController:
                     gen = cur_src.lease_generation if cur_src is not None else 1
                     if cur_src is None or cur_src.status not in {"appended", "acknowledged"}:
                         self._ledger.mark_appended(service_id, desc.object_key, gen)
+            decoded_by_key: dict[str, tuple[list[dict[str, Any]], int, bool]] = {}
+            if self._snapshot_cache_max_bytes > 0:
+                for desc, payload, _, decoded, _, _, _ in per_source_decoded:
+                    if len(payload) > self._snapshot_cache_max_bytes or (
+                        decoded.decoded_bytes > HIGH_SCALE_BATCH_DECODED_MAX_BYTES
+                    ):
+                        continue
+                    # Tag in place only after publish cleared all_events; _native.py rejects _record_kind="event".
+                    for event in decoded.events:
+                        event["_record_kind"] = "event"
+                    rows = list(decoded.events)
+                    rows.extend(
+                        {
+                            "_record_kind": "dead_letter",
+                            "source_object_key": item.source_object_key,
+                            "line_ordinal": item.line_ordinal,
+                            "raw_line_base64": item.raw_line_base64,
+                            "reason": item.reason,
+                        }
+                        for item in decoded.dead_letters
+                    )
+                    if domain == "request":
+                        _mark_ngwaf_enrichment(rows, ngwaf_bots)
+                    decoded_by_key[desc.object_key] = (rows, decoded.decoded_bytes, True)
+            per_source_decoded.clear()
             self._cache_pending_payloads(service_id, domain, sources_payloads, decoded_by_key=decoded_by_key)
             return BatchIngestResult(
                 None,
@@ -1489,9 +1521,15 @@ class HighScaleWorkerCoordinator:
             discovered_by_key = {}
             next_cursor = listing_cursor
 
+        has_postgres_queue = self._has_postgres_discovered_queue()
         processed = duplicates = failed = missing = 0
         active_sources: list[SourceObjectDescriptor] = list(expired_sources)
         active_keys = {s.object_key for s in active_sources}
+        if has_postgres_queue:
+            for s in self._queued_discovered_descriptors(service_id, domain):
+                if s.object_key not in active_keys:
+                    active_sources.append(s)
+                    active_keys.add(s.object_key)
         for s in objects:
             if s.object_key in active_keys:
                 continue
@@ -1507,6 +1545,7 @@ class HighScaleWorkerCoordinator:
                 active_sources.append(s)
                 active_keys.add(s.object_key)
 
+        is_final_chunk = True
         if active_sources:
             source_chunks = self._chunk_active_sources(active_sources)
             for chunk_idx, source_chunk in enumerate(source_chunks):
@@ -1714,8 +1753,9 @@ class HighScaleWorkerCoordinator:
                                             service_id, src.object_key, cur.lease_generation, str(exc)
                                         )
                             failed += len(valid_payloads)
+                    break
 
-        if should_list and failed == 0:
+        if should_list and failed == 0 and (is_final_chunk or has_postgres_queue):
             if page is None:
                 raise RuntimeError("source listing completed without a page")
             if (
@@ -1856,6 +1896,25 @@ class HighScaleWorkerCoordinator:
         if current:
             chunks.append(current)
         return chunks
+
+    def _has_postgres_discovered_queue(self) -> bool:
+        from backend.high_scale.postgres_control import PostgresControlPlane
+
+        return isinstance(self._control, PostgresControlPlane)
+
+    def _queued_discovered_descriptors(self, service_id: str, domain: str) -> list[SourceObjectDescriptor]:
+        from backend.high_scale.postgres_control import PostgresControlPlane
+
+        if not isinstance(self._control, PostgresControlPlane):
+            return []
+        with self._control.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT object_key, checksum, size_bytes, version FROM high_scale_source_objects "
+                "WHERE service_id=%s AND domain=%s AND status='discovered' AND lease_until IS NULL "
+                "ORDER BY discovered_at, object_key LIMIT %s",
+                (service_id, domain, self._page_size),
+            ).fetchall()
+        return [SourceObjectDescriptor(str(r[0]), str(r[1]), int(r[2] or 0), r[3]) for r in rows]
 
     def _expired_claim_descriptors(self, service_id: str, domain: str) -> list[SourceObjectDescriptor]:
         expired_claims = getattr(self._control if self._control is not None else self._ledger, "expired_claims", None)

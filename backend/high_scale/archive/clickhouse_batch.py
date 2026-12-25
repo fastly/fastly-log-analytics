@@ -22,6 +22,7 @@ from uuid import UUID, uuid5
 import structlog
 import zstandard as zstd
 from cachetools import LRUCache
+from pydantic_core import to_json
 
 from backend.core import json_compat
 from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES, get_clickhouse_client
@@ -316,10 +317,73 @@ _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 6 * 1024 * 1024
 _ESTIMATED_REQUEST_FACTS_ROW_BYTES = 1024
 _MIN_REQUEST_FACTS_ROW_BYTES = 256
 _MAX_REQUEST_FACTS_ROW_BYTES = 65536
+_REQUEST_FACTS_ROW_FIXED_OVERHEAD_BYTES = 512
+_REQUEST_FACTS_RAW_JSON_FACTOR = 1.25
+_REQUEST_FACTS_ESTIMATE_SAMPLE_SIZE = 32
 _REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR = 0.90
 _REQUEST_FACTS_ROW_BYTES_EMA_ALPHA_UP = 0.50
 _REQUEST_FACTS_ROW_BYTES_EMA_ALPHA_DOWN = 0.10
 _CH_MEMORY_LIMIT_EXCEEDED = 241
+_I64_MIN = -(1 << 63)
+_U64_MAX = (1 << 64) - 1
+_DIGEST_SCALARS = frozenset({str, float, bool, type(None)})
+
+
+def _estimate_request_facts_row_bytes(rows: Sequence[dict[str, Any]]) -> float | None:
+    n = len(rows)
+    if n == 0:
+        return None
+    step = max(1, n // _REQUEST_FACTS_ESTIMATE_SAMPLE_SIZE)
+    raw_sizes: list[int] = []
+    for i in range(0, n, step):
+        row = rows[i]
+        raw_json = row.get("raw_json") if isinstance(row, Mapping) else None
+        if isinstance(raw_json, str) and raw_json:
+            raw_sizes.append(len(raw_json.encode("utf-8")))
+        if len(raw_sizes) >= _REQUEST_FACTS_ESTIMATE_SAMPLE_SIZE:
+            break
+    if not raw_sizes:
+        return None
+    mean_raw = sum(raw_sizes) / len(raw_sizes)
+    est = mean_raw * _REQUEST_FACTS_RAW_JSON_FACTOR + _REQUEST_FACTS_ROW_FIXED_OVERHEAD_BYTES
+    return float(min(_MAX_REQUEST_FACTS_ROW_BYTES, max(_MIN_REQUEST_FACTS_ROW_BYTES, est)))
+
+
+def _fast_digest_row(row: Any) -> bytes | None:
+    if type(row) is not dict:
+        return None
+    try:
+        sorted_row: dict[str, Any] = {}
+        for k in sorted(row):
+            if type(k) is not str:
+                return None
+            v = row[k]
+            tv = type(v)
+            if tv is int:
+                if v < _I64_MIN or v > _U64_MAX:
+                    return None
+                sorted_row[k] = v
+            elif tv in _DIGEST_SCALARS:
+                sorted_row[k] = v
+            elif tv is dict:
+                inner: dict[str, Any] = {}
+                for ik in sorted(v):
+                    if type(ik) is not str:
+                        return None
+                    iv = v[ik]
+                    tiv = type(iv)
+                    if tiv is int:
+                        if iv < _I64_MIN or iv > _U64_MAX:
+                            return None
+                    elif tiv not in _DIGEST_SCALARS:
+                        return None
+                    inner[ik] = iv
+                sorted_row[k] = inner
+            else:
+                return None
+        return to_json(sorted_row, inf_nan_mode="null")
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_memory_limit_error(exc: BaseException) -> bool:
@@ -339,7 +403,12 @@ def _zstd_content_size(payload: bytes) -> int | None:
     return size
 
 
-def _insert_chunk_limits(table: str, *, row_bytes_ema: float | None = None) -> tuple[int, int | None]:
+def _insert_chunk_limits(
+    table: str,
+    *,
+    row_bytes_ema: float | None = None,
+    batch_row_bytes_estimate: float | None = None,
+) -> tuple[int, int | None]:
     chunk_rows = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
     if table != "request_facts":
         return chunk_rows, None
@@ -347,10 +416,15 @@ def _insert_chunk_limits(table: str, *, row_bytes_ema: float | None = None) -> t
         1,
         int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
     )
-    if row_bytes_ema is None:
-        est_rows = max(1, max_chunk_bytes // _ESTIMATED_REQUEST_FACTS_ROW_BYTES)
-    else:
+    if row_bytes_ema is not None and batch_row_bytes_estimate is not None:
+        effective_row_bytes = max(row_bytes_ema, batch_row_bytes_estimate)
+        est_rows = max(1, int(max_chunk_bytes * _REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR / effective_row_bytes))
+    elif row_bytes_ema is not None:
         est_rows = max(1, int(max_chunk_bytes * _REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR / row_bytes_ema))
+    elif batch_row_bytes_estimate is not None:
+        est_rows = max(1, int(max_chunk_bytes * _REQUEST_FACTS_ROW_BYTES_SAFETY_FACTOR / batch_row_bytes_estimate))
+    else:
+        est_rows = max(1, max_chunk_bytes // _ESTIMATED_REQUEST_FACTS_ROW_BYTES)
     return min(chunk_rows, est_rows), max_chunk_bytes
 
 
@@ -500,7 +574,14 @@ class BaseClickHouseBatchAdapter:
                 self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
                 self._client.delete_derived_batch_rows(table, batch_uuid, service_id=batch.service_id)
             row_bytes_ema = self._get_request_facts_row_bytes_ema() if table == "request_facts" else None
-            effective_rows, max_chunk_bytes = _insert_chunk_limits(table, row_bytes_ema=row_bytes_ema)
+            batch_row_bytes_estimate = (
+                _estimate_request_facts_row_bytes(batch.rows) if table == "request_facts" else None
+            )
+            effective_rows, max_chunk_bytes = _insert_chunk_limits(
+                table,
+                row_bytes_ema=row_bytes_ema,
+                batch_row_bytes_estimate=batch_row_bytes_estimate,
+            )
             inserted_any = False
             ts_min: datetime | None = None
             ts_max: datetime | None = None
@@ -534,7 +615,6 @@ class BaseClickHouseBatchAdapter:
                                 if uncomp_bytes is not None:
                                     self._record_request_facts_row_bytes(uncomp_bytes, len(row_chunk))
                                     if len(row_chunk) > 1 and uncomp_bytes > max_chunk_bytes:
-                                        mid = len(row_chunk) // 2
                                         est_rows = max(
                                             1,
                                             int(
@@ -545,8 +625,9 @@ class BaseClickHouseBatchAdapter:
                                             ),
                                         )
                                         effective_rows = min(effective_rows, est_rows)
-                                        pending_rows.append(row_chunk[mid:])
-                                        pending_rows.append(row_chunk[:mid])
+                                        step = max(1, min(len(row_chunk) // 2, est_rows))
+                                        for start in range(((len(row_chunk) - 1) // step) * step, -1, -step):
+                                            pending_rows.append(row_chunk[start : start + step])
                                         continue
                             _maybe_heartbeat()
                             try:
@@ -1089,14 +1170,20 @@ class HighScaleBatch:
 
     @cached_property
     def digest(self) -> str:
+        # Keep raw_json in the exact canonical SHA-256 so pending rows stay compatible across rolling deploys.
         h = hashlib.sha256()
+        update = h.update
         for i, row in enumerate(self.rows):
             if i > 0:
-                h.update(b"\n")
+                update(b"\n")
+            encoded = _fast_digest_row(row)
+            if encoded is not None:
+                update(encoded)
+                continue
             try:
-                h.update(json_compat.dumps(row, sort_keys=True))
+                update(json_compat.dumps(row, sort_keys=True))
             except (TypeError, ValueError):
-                h.update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         return f"sha256:{h.hexdigest()}"
 
 

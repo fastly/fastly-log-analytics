@@ -1179,3 +1179,340 @@ def test_bundle_reuses_ua_rollup_and_fuses_virtual_custom_cards(monkeypatch: pyt
     )
     assert "cache" in res_no_ua["aggregates"].data
     assert any("/* hs_security:top_bots_ua */" in sql for sql in seen)
+
+
+def test_partial_minute_window_splits_interior_aggregates_and_edge_facts() -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    p_start = "2026-09-14T00:00:15+00:00"
+    p_end = "2026-09-14T02:00:45+00:00"
+
+    def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "chart_bucket" in sql:
+            assert params["start"] == datetime(2026, 9, 14, 0, 1, tzinfo=UTC)
+            assert params["end"] == datetime(2026, 9, 14, 2, 0, tzinfo=UTC)
+            return [
+                {"chart_bucket": datetime(2026, 9, 14, 0, 0, tzinfo=UTC), "value": 100},
+                {"chart_bucket": datetime(2026, 9, 14, 1, 0, tzinfo=UTC), "value": 200},
+                {"chart_bucket": datetime(2026, 9, 14, 2, 0, tzinfo=UTC), "value": 50},
+            ]
+        if "FROM request_aggregates" in sql:
+            assert params["start"] == datetime(2026, 9, 14, 0, 1, tzinfo=UTC)
+            assert params["end"] == datetime(2026, 9, 14, 2, 0, tzinfo=UTC)
+            dims = [str(v) for k, v in params.items() if k.startswith(("dim_", "mdim_", "hdim_"))]
+            rows: list[dict[str, Any]] = []
+            if "cache" in dims:
+                rows.append({"dimension": "cache", "value": "HIT", "aggregate_count": 350, "dim_total": 350})
+            if "country" in dims:
+                rows.append({"dimension": "country", "value": "US", "aggregate_count": 300, "dim_total": 350})
+                rows.append({"dimension": "country", "value": "", "aggregate_count": 50, "dim_total": 350})
+            if "url" in dims:
+                # /u10 sits at rank 11 in interior (count 10) and jumps into top 10 once edge adds 50
+                for i in range(10):
+                    rows.append({"dimension": "url", "value": f"/u{i}", "aggregate_count": 30 - i, "dim_total": 350})
+                rows.append({"dimension": "url", "value": "/u10", "aggregate_count": 10, "dim_total": 350})
+            return rows
+        if "FROM request_facts" in sql and "approx_top_kIf" in sql:
+            assert params["edge_0_s"] == datetime(2026, 9, 14, 0, 0, 15, tzinfo=UTC)
+            assert params["edge_0_e"] == datetime(2026, 9, 14, 0, 1, 0, tzinfo=UTC)
+            assert params["edge_1_s"] == datetime(2026, 9, 14, 2, 0, 0, tzinfo=UTC)
+            assert params["edge_1_e"] == datetime(2026, 9, 14, 2, 0, 45, tzinfo=UTC)
+            return [
+                {
+                    "__total_count__": 70,
+                    "__min_sample_prob__": None,
+                    "_nn_cache": 70,
+                    "_f_cache": [{"item": "HIT", "count": 70}],
+                    "_nn_country": 60,
+                    "_f_country": [{"item": "US", "count": 40}, {"item": "GB", "count": 20}],
+                    "_nn_url": 70,
+                    "_f_url": [{"item": "/u10", "count": 50}, {"item": "/u0", "count": 20}],
+                    "__ts_buckets__": [
+                        {"item": datetime(2026, 9, 14, 0, 0, tzinfo=UTC), "count": 25},
+                        {"item": datetime(2026, 9, 14, 2, 0, tzinfo=UTC), "count": 45},
+                    ],
+                }
+            ]
+        return []
+
+    client = FakeRealCHClient(_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    svc = HighScaleService("svc-cards", client, b"secret", _watermark())
+    resp = aggregates(svc, AggregatesRequest(fields=["url", "country"], chart_interval="1 hour"), p_start, p_end)
+    assert any("FROM request_aggregates" in sql for sql, _, _ in client.calls)
+    edge_calls = [sql for sql, _, _ in client.calls if "FROM request_facts" in sql]
+    assert len(edge_calls) == 1
+    assert resp.total_rows == 420
+    assert resp.data["url"].total == 420
+    assert resp.data["url"].top[0].value == "/u10" and resp.data["url"].top[0].count == 60
+    assert resp.data["url"].top[1].value == "/u0" and resp.data["url"].top[1].count == 50
+    # country: interior 350 (with 50 empty sentinel dropped) + edge non-empty 60 = 360
+    assert resp.data["country"].total == 360
+    assert {(m.country, m.count) for m in resp.map_data} == {("US", 340), ("GB", 20)}
+    assert [(p.time[:13], p.value) for p in resp.time_series] == [
+        ("2026-09-14T00", 125.0),
+        ("2026-09-14T01", 200.0),
+        ("2026-09-14T02", 95.0),
+    ]
+
+    # Empty interior (crosses only one minute boundary) falls back cleanly to _filtered_aggregates
+    hs_dashboard._dashboard_memo.cache.clear()
+    empty_int_client = FakeRealCHClient(lambda _sql, _p: [], pending=_PENDING_SNAPSHOTS["empty"])
+    empty_int_svc = HighScaleService("svc-cards", empty_int_client, b"secret", _watermark())
+    aggregates(
+        empty_int_svc,
+        AggregatesRequest(fields=["url", "country"], include_time_series=False),
+        "2026-09-14T00:00:15+00:00",
+        "2026-09-14T00:01:45+00:00",
+    )
+    assert not any("FROM request_aggregates" in sql for sql, _, _ in empty_int_client.calls)
+    assert any("FROM request_facts" in sql for sql, _, _ in empty_int_client.calls)
+
+    # Edge slice with sample_prob < 1 falls back cleanly to weighted _filtered_aggregates
+    hs_dashboard._dashboard_memo.cache.clear()
+
+    def _weighted_edge_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "FROM request_facts" in sql and "edge_0_s" in sql:
+            return [{"__total_count__": 10, "__min_sample_prob__": 0.25}]
+        if "AS min_sample_prob" in sql:
+            return [{"min_sample_prob": 0.25}]
+        if "AS c FROM request_facts" in sql:
+            return [{"c": 40}]
+        if "SELECT pair.1 AS field_name" in sql:
+            return [{"field_name": "url", "v": "/w", "c": 40}]
+        return []
+
+    w_client = FakeRealCHClient(_weighted_edge_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    w_svc = HighScaleService("svc-cards", w_client, b"secret", _watermark())
+    w_resp = aggregates(
+        w_svc, AggregatesRequest(fields=["url", "country", "status"], include_time_series=False), p_start, p_end
+    )
+    assert w_resp.approx is True
+    assert w_resp.total_rows == 40
+
+
+def test_filtered_top_n_collapses_materialized_chunks_and_folds_sample_prob() -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    # All materialized => 1 scan (not 3), and min_sample_prob folded into that single PREWHERE scan
+    mat_client = FakeRealCHClient(
+        lambda _sql, _p: [{"__total_count__": 10, "__min_sample_prob__": None}],
+        materialized_cf=True,
+        pending=_PENDING_SNAPSHOTS["empty"],
+    )
+    mat_svc = HighScaleService("svc-mat-1scan", mat_client, b"secret", _watermark())
+    aggregates(
+        mat_svc,
+        AggregatesRequest(
+            fields=["url", "country", "asn", "pop", "ua"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+            include_time_series=False,
+            include_map_data=False,
+        ),
+        _START,
+        _END,
+    )
+    approx_calls = [sql for sql, _, _ in mat_client.calls if "approx_top_kIf" in sql]
+    assert len(approx_calls) == 1
+    assert "AS __min_sample_prob__" in approx_calls[0]
+    assert "FROM request_facts PREWHERE " in approx_calls[0]
+    assert not [sql for sql, _, _ in mat_client.calls if "AS min_sample_prob" in sql]
+
+    # Non-materialized => keeps 3-way bucket grouping
+    hs_dashboard._dashboard_memo.cache.clear()
+    unmat_client = FakeRealCHClient(lambda _sql, _p: [], materialized_cf=False, pending=_PENDING_SNAPSHOTS["empty"])
+    unmat_svc = HighScaleService("svc-unmat-3scan", unmat_client, b"secret", _watermark())
+    aggregates(
+        unmat_svc,
+        AggregatesRequest(
+            fields=["url", "country", "asn", "pop", "ua"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+            include_time_series=False,
+            include_map_data=False,
+        ),
+        _START,
+        _END,
+    )
+    assert len([sql for sql, _, _ in unmat_client.calls if "approx_top_kIf" in sql]) == 3
+
+    # Materialized + custom Map key => keeps bucket grouping
+    hs_dashboard._dashboard_memo.cache.clear()
+    mixed_client = FakeRealCHClient(lambda _sql, _p: [], materialized_cf=True, pending=_PENDING_SNAPSHOTS["empty"])
+    mixed_svc = HighScaleService("svc-mixed-map", mixed_client, b"secret", _watermark())
+    aggregates(
+        mixed_svc,
+        AggregatesRequest(
+            fields=["url", "country", "asn", "pop", "my_custom_key"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+            include_time_series=False,
+            include_map_data=False,
+        ),
+        _START,
+        _END,
+    )
+    assert len([sql for sql, _, _ in mixed_client.calls if "approx_top_kIf" in sql]) >= 2
+
+    # Standalone sampling query (<= 2 fields) uses PREWHERE when fence is rewritten
+    hs_dashboard._dashboard_memo.cache.clear()
+    small_client = FakeRealCHClient(lambda _sql, _p: [], materialized_cf=True, pending=_PENDING_SNAPSHOTS["empty"])
+    small_svc = HighScaleService("svc-small-prewhere", small_client, b"secret", _watermark())
+    aggregates(
+        small_svc,
+        AggregatesRequest(
+            fields=["url"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+            include_time_series=False,
+            include_map_data=False,
+        ),
+        _START,
+        _END,
+    )
+    sample_calls = [sql for sql, _, _ in small_client.calls if "AS min_sample_prob" in sql]
+    assert len(sample_calls) == 1
+    assert "FROM request_facts PREWHERE " in sample_calls[0]
+
+    # Folded min_sample_prob < 1 falls back cleanly to exact weighted query
+    hs_dashboard._dashboard_memo.cache.clear()
+
+    def _folded_weighted_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "approx_top_kIf" in sql:
+            return [{"__total_count__": 2, "__min_sample_prob__": 0.25}]
+        if "SELECT pair.1 AS field_name" in sql:
+            return [{"field_name": "url", "v": "/home", "c": 8}]
+        if "AS c FROM request_facts" in sql:
+            return [{"c": 8}]
+        return []
+
+    fw_client = FakeRealCHClient(_folded_weighted_handler, materialized_cf=True, pending=_PENDING_SNAPSHOTS["empty"])
+    fw_svc = HighScaleService("svc-folded-weighted", fw_client, b"secret", _watermark())
+    fw_resp = aggregates(
+        fw_svc,
+        AggregatesRequest(
+            fields=["url", "country", "asn"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+            include_time_series=False,
+            include_map_data=False,
+        ),
+        _START,
+        _END,
+    )
+    assert fw_resp.approx is True
+    assert fw_resp.total_rows == 8
+    assert fw_resp.data["url"].top[0].value == "/home"
+
+
+def test_bundle_partial_minute_reuses_ua_sink_and_filtered_path_seeds_sink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import Future
+
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.high_scale import security as hs_security
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    hs_security._security_memo.cache.clear()
+    hs_security._security_memo._telemetry_cache.clear()
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    crawler = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    seen: list[str] = []
+
+    def _split_handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append(sql)
+        if "chart_bucket" in sql:
+            return [{"chart_bucket": _START, "value": 50}]
+        if "FROM request_aggregates" in sql:
+            dims = [str(v) for k, v in params.items() if k.startswith(("dim_", "mdim_", "hdim_"))]
+            rows: list[dict[str, Any]] = []
+            if "cache" in dims:
+                rows.append({"dimension": "cache", "value": "HIT", "aggregate_count": 50, "dim_total": 50})
+            if "ua" in dims:
+                rows.append({"dimension": "ua", "value": crawler, "aggregate_count": 30, "dim_total": 50})
+            return rows
+        if "FROM request_facts" in sql and "approx_top_kIf" in sql:
+            return [
+                {
+                    "__total_count__": 20,
+                    "__min_sample_prob__": None,
+                    "_nn_ua": 20,
+                    "_f_ua": [{"item": crawler, "count": 15}],
+                    "__ts_buckets__": [{"item": datetime(2026, 9, 14, 0, 0, tzinfo=UTC), "count": 20}],
+                }
+            ]
+        return []
+
+    svc = HighScaleService(
+        "svc-cards",
+        FakeRealCHClient(_split_handler, pending=_PENDING_SNAPSHOTS["empty"]),
+        b"secret",
+        _watermark(),
+    )
+    res = hs_dashboard.bundle(
+        svc,
+        AggregatesRequest(fields=["cache", "ua"]),
+        "2026-09-14T00:00:15+00:00",
+        "2026-09-14T02:00:45+00:00",
+    )
+    assert not any("/* hs_security:top_bots_ua */" in sql for sql in seen)
+    bots = res["top_bots"].model_dump()["bots"]
+    assert any("Google Crawler" in str(b.get("name") or "") and int(b.get("request_count") or 0) == 45 for b in bots)
+
+    # Empty-interior partial-minute bundle runs filtered path first and avoids redundant top_bots_ua
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_security._security_memo.cache.clear()
+    seen.clear()
+
+    def _filtered_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append(sql)
+        if "approx_top_kIf" in sql:
+            return [
+                {
+                    "__total_count__": 12,
+                    "__min_sample_prob__": None,
+                    "_nn_cache": 12,
+                    "_f_cache": [{"item": "HIT", "count": 12}],
+                    "_nn_country": 12,
+                    "_f_country": [{"item": "US", "count": 12}],
+                    "_nn_ua": 12,
+                    "_f_ua": [{"item": crawler, "count": 12}],
+                    "__ngwaf_bot__": [{"item": "googlebot\x1fsearch", "count": 12}],
+                    "__ts_buckets__": [{"item": datetime(2026, 9, 14, 0, 0, tzinfo=UTC), "count": 12}],
+                }
+            ]
+        return []
+
+    empty_svc = HighScaleService(
+        "svc-cards",
+        FakeRealCHClient(_filtered_handler, materialized_cf=True, pending=_PENDING_SNAPSHOTS["empty"]),
+        b"secret",
+        _watermark(),
+    )
+    res_empty = hs_dashboard.bundle(
+        empty_svc,
+        AggregatesRequest(fields=["cache", "country", "ua"]),
+        "2026-09-14T00:00:15+00:00",
+        "2026-09-14T00:01:45+00:00",
+    )
+    assert not any("/* hs_security:top_bots_ua */" in sql for sql in seen)
+    assert any(
+        "Google Crawler" in str(b.get("name") or "") and int(b.get("request_count") or 0) == 12
+        for b in res_empty["top_bots"].model_dump()["bots"]
+    )
+
+    # Direct _dashboard_aggregates with ua_rows_sink on filtered path populates sink with ua rows (not None)
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_security._security_memo.cache.clear()
+    sink: Future[list[tuple[str, int]] | None] = Future()
+    hs_dashboard._dashboard_aggregates(
+        empty_svc,
+        AggregatesRequest(
+            fields=["cache", "country", "ua"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+        ),
+        _START,
+        _END,
+        ua_rows_sink=sink,
+    )
+    assert sink.done() and sink.result() == [(crawler, 12)]

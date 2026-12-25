@@ -1465,7 +1465,7 @@ sub api_cache_honors_surrogate_control_and_strips_vary_cookie {
   set req.http.x-fla-api-cache = "status";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/json";
-  set beresp.http.Cache-Control = "private, max-age=15, stale-while-revalidate=30";
+  set beresp.http.Cache-Control = "private, max-age=15";
   set beresp.http.Surrogate-Control = "max-age=30, stale-while-revalidate=15";
   set beresp.http.Surrogate-Key = "fla-status-AAAAAAAAAAAAAAAAAAAAAA";
   set beresp.http.Vary = "Cookie";
@@ -1473,7 +1473,7 @@ sub api_cache_honors_surrogate_control_and_strips_vary_cookie {
   assert.true(beresp.cacheable);
   assert.equal(beresp.ttl, 30s);
   assert.equal(beresp.stale_while_revalidate, 15s);
-  assert.equal(beresp.http.Cache-Control, "private, max-age=15, stale-while-revalidate=30");
+  assert.equal(beresp.http.Cache-Control, "private, max-age=15");
   assert.is_notset(beresp.http.Vary);
   assert.state(deliver);
 
@@ -1523,14 +1523,14 @@ sub api_cache_deliver_strips_surrogate_and_internal_headers_keeping_private {
   set req.url = "/api/log-extents";
   set req.http.x-fla-api-cache = "status";
   set resp.status = 200;
-  set resp.http.Cache-Control = "private, max-age=15, stale-while-revalidate=30";
+  set resp.http.Cache-Control = "private, max-age=15";
   set resp.http.Surrogate-Key = "fla-status-AAAAAAAAAAAAAAAAAAAAAA";
   set resp.http.Surrogate-Control = "max-age=30, stale-while-revalidate=15";
   set resp.http.x-fla-api-sid = "AAAAAAAAAAAAAAAAAAAAAA";
   set resp.http.x-fla-api-role = "analyst";
   set resp.http.x-fla-api-cache = "status";
   testing.call_subroutine("vcl_deliver");
-  assert.equal(resp.http.Cache-Control, "private, max-age=15, stale-while-revalidate=30");
+  assert.equal(resp.http.Cache-Control, "private, max-age=15");
   assert.is_notset(resp.http.Surrogate-Key);
   assert.is_notset(resp.http.Surrogate-Control);
   assert.is_notset(resp.http.x-fla-api-sid);
@@ -2083,7 +2083,7 @@ sub api_cache_bootstrap_shared_and_realtime_tick_fetch {
 
   set req.url = "/api/bootstrap/shared";
   set req.http.x-fla-api-cache = "bootstrap-shared";
-  set beresp.http.Cache-Control = "private, max-age=30, stale-while-revalidate=60";
+  set beresp.http.Cache-Control = "private, max-age=30";
   set beresp.http.Surrogate-Control = "max-age=300, stale-while-revalidate=60";
   set beresp.http.Surrogate-Key = "fla-bootstrap-AAAAAAAAAAAAAAAAAAAAAA";
   testing.call_subroutine("vcl_fetch");

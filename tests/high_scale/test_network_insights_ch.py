@@ -155,12 +155,17 @@ def test_pop_health_quality_transport_and_shielding_use_granule_skipping_and_fas
     q_svc = HighScaleService(service_id="svc-q", client=q_client, cursor_secret=b"s", request_watermark=None)
     network_quality(q_svc, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
     q_sqls = [sql for sql, _, _ in q_client.calls]
-    rollup_union = next(s for s in q_sqls if "FROM network_minute_dimensions" in s)
-    assert "event_timestamp >= toDateTime(" in rollup_union
-    assert "% 20 = 0" not in rollup_union
-    assert "line_ordinal % 20" not in rollup_union
+    rollup_q = next(s for s in q_sqls if "FROM network_minute_dimensions" in s)
+    assert "bucket_start >= {start:DateTime64(3)}" in rollup_q
+    assert "request_facts" not in rollup_q
+    assert "% 20 = 0" not in rollup_q
+    assert "line_ordinal % 20" not in rollup_q
+    region_q = next(s for s in q_sqls if "'region' AS dimension" in s)
+    assert "event_timestamp >= toDateTime(" in region_q
     scatter_q = next(s for s in q_sqls if "AS ttfb_ms" in s)
-    assert scatter_q.index("custom_fields['tcp_rtt'] != ''") < scatter_q.index("line_ordinal % 16 = 0")
+    assert "line_ordinal" not in scatter_q
+    assert "event_timestamp >= toDateTime(" in scatter_q
+    assert scatter_q.index("event_timestamp >= toDateTime(") < scatter_q.index("custom_fields['tcp_rtt'] != ''")
 
     tr_client = _RecordingCHClient(
         [

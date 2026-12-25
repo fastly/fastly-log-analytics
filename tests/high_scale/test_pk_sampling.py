@@ -269,3 +269,260 @@ def test_transport_row_count_sampling_exact_under_threshold_and_sampled_at_21m(
         hs_dashboard._header_metrics_cache._cache.clear()
         hs_network._pop_fact_cache.clear()
         clear_network_caches()
+
+
+def test_hs_estimated_window_rows_short_window_no_86400_floor() -> None:
+    hs_dashboard._header_metrics_cache._cache.clear()
+    try:
+        end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        start_10m = end - timedelta(seconds=600)
+        start_1m = end - timedelta(seconds=60)
+        client = FakeRealCHClient([])
+        svc = make_ch_test_service(client, "svc-est-short", b"secret")
+        _seed_header_cache(client, svc.service_id, total_rows=5_000_000, earliest=start_10m, latest=end)
+        assert _hs_estimated_window_rows(client, svc.service_id, start_10m, end) == pytest.approx(5_000_000)
+        assert _hs_estimated_window_rows(client, svc.service_id, start_1m, end) == pytest.approx(500_000)
+
+        zero_client = FakeRealCHClient([])
+        zero_svc = make_ch_test_service(zero_client, "svc-est-zero", b"secret")
+        _seed_header_cache(zero_client, zero_svc.service_id, total_rows=5_000_000, earliest=end, latest=end)
+        assert _hs_estimated_window_rows(zero_client, zero_svc.service_id, start_1m, end) == pytest.approx(5_000_000)
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+
+def test_network_row_count_sampling_applies_to_health_map_and_quality_region() -> None:
+    from backend.models.analytics import NetworkHealthRequest, NetworkQualityRequest
+
+    clear_network_caches()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_10m = end - timedelta(seconds=600)
+    start_10s = end - timedelta(seconds=10)
+    b0 = int(start_10m.timestamp())
+
+    try:
+        # 21M rows in 10m => stride 20 for health (heatmap + map) and quality.region
+        def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "AS throughput_bps" in sql:
+                return [
+                    {
+                        "is_whole": 0,
+                        "asn": 7922,
+                        "bucket_ts": b0,
+                        "reqs": 100,
+                        "throughput_bps": 1_000_000.0,
+                        "rtt_avg_us": 20_000.0,
+                        "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
+                        "rtt_baseline_us": 10_000.0,
+                        "rtt_congestion_us": 10_000.0,
+                        "avg_ploss": 0.0,
+                        "rtt_jitter_us": 500.0,
+                        "error_pct": 0.0,
+                        "speed_map": {"broadband": 100},
+                    }
+                ]
+            if "AS lat" in sql and "AS rtt_quants" in sql:
+                return [
+                    {
+                        "is_metro": 0,
+                        "country": "US",
+                        "city": "San Jose",
+                        "region": "CA",
+                        "metro": "",
+                        "bucket_ts": b0,
+                        "lat": "37.33",
+                        "lon": "-121.89",
+                        "rtt_quants": [10_000.0, 20_000.0],
+                        "avg_ploss": 0.0,
+                        "error_pct": 0.0,
+                        "reqs": 50,
+                    }
+                ]
+            if "FROM network_minute_dimensions" in sql:
+                return [
+                    {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
+                    {"dimension": "asn", "label": "7922", "rtt_ms": 20.0, "reqs": 1000},
+                ]
+            if "'region' AS dimension" in sql:
+                return [{"dimension": "region", "label": "CA", "rtt_ms": 18.0, "reqs": 2000}]
+            return []
+
+        client = FakeRealCHClient(_handler)
+        svc = make_ch_test_service(client, "svc-net-dense-10m", b"secret")
+        _seed_header_cache(client, svc.service_id, total_rows=21_000_000, earliest=start_10m, latest=end)
+        shared: Future[list[int] | None] = Future()
+        shared.set_result([7922])
+        h_resp = hs_network.network_health(
+            svc,
+            NetworkHealthRequest(bucket_seconds=300, top_n=10, sections=["health"]),
+            start_10m.isoformat(),
+            end.isoformat(),
+            top_asn_fut=shared,
+        )
+        heatmap_sql = next(sql for sql, _, _ in client.calls if "AS throughput_bps" in sql)
+        map_sql = next(sql for sql, _, _ in client.calls if "AS lat" in sql and "AS rtt_quants" in sql)
+        assert _parse_windows(heatmap_sql)
+        assert _parse_windows(map_sql)
+        assert h_resp.approx is True
+        assert h_resp.approx_note is not None and "sampled at 1/20" in h_resp.approx_note
+        assert h_resp.heatmap[0].total_reqs == 2000
+        assert h_resp.map_buckets[0].cities[0].reqs == 1000
+
+        q_resp = hs_network.network_quality(svc, NetworkQualityRequest(), start_10m.isoformat(), end.isoformat())
+        region_sql = next(sql for sql, _, _ in client.calls if "'region' AS dimension" in sql)
+        assert _parse_windows(region_sql)
+        assert "toUInt64(count() * 20) AS reqs" in region_sql
+        assert q_resp.by_region[0].reqs == 2000
+
+        # Under _HS_EXACT_MAX_ROWS stays exact (no sampling clause, no scaling)
+        exact_client = FakeRealCHClient(_handler)
+        exact_svc = make_ch_test_service(exact_client, "svc-net-exact-10m", b"secret")
+        _seed_header_cache(exact_client, exact_svc.service_id, total_rows=1_200_000, earliest=start_10m, latest=end)
+        shared_exact: Future[list[int] | None] = Future()
+        shared_exact.set_result([7922])
+        h_exact = hs_network.network_health(
+            exact_svc,
+            NetworkHealthRequest(bucket_seconds=300, top_n=10, sections=["health"]),
+            start_10m.isoformat(),
+            end.isoformat(),
+            top_asn_fut=shared_exact,
+        )
+        assert not _parse_windows(next(sql for sql, _, _ in exact_client.calls if "AS throughput_bps" in sql))
+        assert h_exact.heatmap[0].total_reqs == 100
+        hs_network.network_quality(exact_svc, NetworkQualityRequest(), start_10m.isoformat(), end.isoformat())
+        exact_region_sql = next(sql for sql, _, _ in exact_client.calls if "'region' AS dimension" in sql)
+        assert not _parse_windows(exact_region_sql)
+        assert "toUInt64(count() * 1) AS reqs" in exact_region_sql
+
+        # span_s <= stride produces no sampling clause so scale_factor must stay 1 (never over-scale)
+        tiny_client = FakeRealCHClient(_handler)
+        tiny_svc = make_ch_test_service(tiny_client, "svc-net-tiny-10s", b"secret")
+        _seed_header_cache(tiny_client, tiny_svc.service_id, total_rows=21_000_000, earliest=start_10s, latest=end)
+        shared_tiny: Future[list[int] | None] = Future()
+        shared_tiny.set_result([7922])
+        h_tiny = hs_network.network_health(
+            tiny_svc,
+            NetworkHealthRequest(bucket_seconds=300, top_n=10, sections=["health"]),
+            start_10s.isoformat(),
+            end.isoformat(),
+            top_asn_fut=shared_tiny,
+        )
+        assert not _parse_windows(next(sql for sql, _, _ in tiny_client.calls if "AS throughput_bps" in sql))
+        assert h_tiny.heatmap[0].total_reqs == 100
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+        clear_network_caches()
+
+
+def test_network_quality_splits_rollup_and_region_and_resolves_top_asn_sink_immediately() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.models.analytics import NetworkQualityRequest
+
+    clear_network_caches()
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start = end - timedelta(hours=6)
+
+    # 1. top_asn_sink resolves before region_bars completes
+    allow_region = threading.Event()
+    top_asn_sink: Future[list[int] | None] = Future()
+
+    def _blocking_region_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "FROM network_minute_dimensions" in sql:
+            assert "request_facts" not in sql
+            return [
+                {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 100},
+                {"dimension": "asn", "label": "7922", "rtt_ms": 20.0, "reqs": 100},
+                {"dimension": "pop", "label": "SJC", "rtt_ms": 18.0, "reqs": 100},
+            ]
+        if "'region' AS dimension" in sql:
+            assert allow_region.wait(timeout=3.0), "region should be unblocked after top_asn_sink resolves"
+            return [{"dimension": "region", "label": "CA", "rtt_ms": 19.0, "reqs": 50}]
+        return [{"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}] * 60
+
+    svc = make_ch_test_service(FakeRealCHClient(_blocking_region_handler), "svc-q-split", b"secret")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(
+            hs_network.network_quality,
+            svc,
+            NetworkQualityRequest(),
+            start.isoformat(),
+            end.isoformat(),
+            top_asn_sink=top_asn_sink,
+        )
+        assert top_asn_sink.result(timeout=1.0) == [7922]
+        allow_region.set()
+        resp = fut.result(timeout=3.0)
+    assert [r.value for r in resp.by_asn] == ["7922"]
+    assert [r.value for r in resp.by_region] == ["CA"]
+
+    # 2. rollup error resolves top_asn_sink to None immediately
+    err_sink: Future[list[int] | None] = Future()
+
+    def _err_rollup_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "FROM network_minute_dimensions" in sql:
+            raise RuntimeError("rollup boom")
+        return []
+
+    err_svc = make_ch_test_service(FakeRealCHClient(_err_rollup_handler), "svc-q-split-err", b"secret")
+    with pytest.raises(RuntimeError, match="rollup boom"):
+        hs_network.network_quality(
+            err_svc, NetworkQualityRequest(), start.isoformat(), end.isoformat(), top_asn_sink=err_sink
+        )
+    assert err_sink.done() and err_sink.result() is None
+
+    # 3. empty rollup resolves top_asn_sink to None immediately
+    empty_sink: Future[list[int] | None] = Future()
+    empty_svc = make_ch_test_service(FakeRealCHClient([]), "svc-q-split-empty", b"secret")
+    hs_network.network_quality(
+        empty_svc, NetworkQualityRequest(), start.isoformat(), end.isoformat(), top_asn_sink=empty_sink
+    )
+    assert empty_sink.done() and empty_sink.result() is None
+
+
+def test_network_quality_scatter_uses_pk_time_slices_not_line_ordinal() -> None:
+    from backend.models.analytics import NetworkQualityRequest
+
+    clear_network_caches()
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS ttfb_ms" in sql:
+            return [{"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}] * 60
+        return []
+
+    c1 = FakeRealCHClient(_handler)
+    s1 = make_ch_test_service(c1, "svc-scatter-pk", b"secret")
+    hs_network.network_quality(s1, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
+    sc1 = next(sql for sql, _, _ in c1.calls if "AS ttfb_ms" in sql)
+    assert "line_ordinal" not in sc1
+    assert "UNION ALL" in sc1
+    assert "LIMIT 125" in sc1
+    assert sc1.endswith("LIMIT 2000")
+    windows = _parse_windows(sc1)
+    assert 2 <= len(windows) <= 16
+    assert all(windows[i][1] <= windows[i + 1][0] for i in range(len(windows) - 1))
+
+    # Deterministic across calls
+    clear_network_caches()
+    c2 = FakeRealCHClient(_handler)
+    s2 = make_ch_test_service(c2, "svc-scatter-pk", b"secret")
+    hs_network.network_quality(s2, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
+    sc2 = next(sql for sql, _, _ in c2.calls if "AS ttfb_ms" in sql)
+    assert sc1 == sc2
+
+    # Fallback when fewer than 50 rows returned
+    clear_network_caches()
+    c3 = FakeRealCHClient(
+        lambda sql, _p: [{"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}] * 10 if "AS ttfb_ms" in sql else []
+    )
+    s3 = make_ch_test_service(c3, "svc-scatter-fb", b"secret")
+    hs_network.network_quality(s3, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
+    sc_fb = [sql for sql, _, _ in c3.calls if "AS ttfb_ms" in sql]
+    assert len(sc_fb) == 2
+    assert "line_ordinal" not in sc_fb[0] and "line_ordinal" not in sc_fb[1]
+    assert "UNION ALL" in sc_fb[0] and "UNION ALL" not in sc_fb[1]
+    assert "LIMIT 2000" in sc_fb[1]

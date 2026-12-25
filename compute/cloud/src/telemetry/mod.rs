@@ -31,6 +31,7 @@ use crate::admin::Record;
 use crate::shell::{CoreCacheEntry, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -594,6 +595,25 @@ pub fn outbox_bucket(key: &str, sid: &str) -> Option<u64> {
     key.strip_prefix(&outbox_stem(sid))?.get(..10)?.parse().ok()
 }
 
+/// Minimum value treated as a Unix-second epoch rather than a legacy bucket index (`now / 120`).
+const UNIX_SECONDS_MIN: u64 = 1_000_000_000;
+/// One full bucket of boundary slack kept before `since` when pruning Unix-second outbox keys.
+const OUTBOX_PRUNE_MARGIN_S: u64 = OUTBOX_BUCKET_S;
+
+fn outbox_bucket_may_match_since(bucket: u64, since_ms: Option<i64>) -> bool {
+    let Some(since_ms) = since_ms.filter(|&since| since > 0) else {
+        return true;
+    };
+    if bucket < UNIX_SECONDS_MIN {
+        return true;
+    }
+    let since_s = (since_ms / 1000) as u64;
+    if since_s < UNIX_SECONDS_MIN {
+        return true;
+    }
+    bucket.saturating_add(OUTBOX_BUCKET_S + OUTBOX_PRUNE_MARGIN_S) > since_s
+}
+
 /// Appends NDJSON rows to the current bucket's outbox key with a generation CAS. A lost CAS
 /// re-reads, merges and retries up to `OUTBOX_RETRIES` times; a full key rolls to `_<n>`. When
 /// retries, rollovers or the call budget run out, the rows go to a create-only overflow key
@@ -965,8 +985,13 @@ fn read_live_sources(
     let mut scanned_rows = 0;
     let mut calls = 0;
     loop {
-        if state.key.is_none() && !state.pending.is_empty() {
-            state.key = Some(format!("{stem}{}", state.pending.remove(0)));
+        while state.key.is_none() && !state.pending.is_empty() {
+            let candidate = format!("{stem}{}", state.pending.remove(0));
+            if outbox_bucket(&candidate, sid)
+                .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
+            {
+                state.key = Some(candidate);
+            }
         }
         if state.key.is_none() && state.done {
             return Ok(LivePage {
@@ -1010,7 +1035,10 @@ fn read_live_sources(
             state.pending = page
                 .keys
                 .iter()
-                .filter(|key| outbox_bucket(key, sid).is_some())
+                .filter(|key| {
+                    outbox_bucket(key, sid)
+                        .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
+                })
                 .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
                 .collect();
             continue;
@@ -1032,11 +1060,15 @@ fn read_live_sources(
         if state.offset > body.len() || !body.is_char_boundary(state.offset) {
             return Err(LiveReadError::SourceChanged);
         }
-        // Sources only grow between pages, so the hash covers the part already read.
-        if state.hash.as_ref().is_some_and(|expected| {
-            expected != &compute_common::crypto::sha256_hex(&body.as_bytes()[..state.offset])
-        }) {
-            return Err(LiveReadError::SourceChanged);
+        // Sources only grow between pages, so extend one incremental SHA-256 over the
+        // unread slice instead of re-hashing the already-verified prefix a second time.
+        let start_offset = state.offset;
+        let mut hasher = Sha256::new();
+        if let Some(expected) = state.hash.as_ref() {
+            hasher.update(&body.as_bytes()[..start_offset]);
+            if expected != &hex::encode(hasher.clone().finalize()) {
+                return Err(LiveReadError::SourceChanged);
+            }
         }
         for line in body[state.offset..].split_inclusive('\n') {
             if rows.len() >= limit || scanned_rows >= MAX_PAGE {
@@ -1071,9 +1103,8 @@ fn read_live_sources(
             state.offset = 0;
             state.hash = None;
         } else {
-            state.hash = Some(compute_common::crypto::sha256_hex(
-                &body.as_bytes()[..state.offset],
-            ));
+            hasher.update(&body.as_bytes()[start_offset..state.offset]);
+            state.hash = Some(hex::encode(hasher.finalize()));
         }
     }
 }
@@ -1453,7 +1484,10 @@ pub fn read_live(
             let mut keys = match list_all(runtime, &outbox_stem(sid)) {
                 Ok(keys) => keys
                     .into_iter()
-                    .filter(|key| outbox_bucket(key, sid).is_some())
+                    .filter(|key| {
+                        outbox_bucket(key, sid)
+                            .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
+                    })
                     .collect(),
                 Err(e) if e.contains("budget") => {
                     truncated = true;
@@ -1869,5 +1903,323 @@ mod audit_rows_tests {
         let err = audit_rows(&rt, "svc1", &json!({"audit_seq": 5}), &mut rows).unwrap_err();
         assert_eq!(err, "transient_error");
         assert_eq!(rt.lists.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod live_source_tests {
+    use super::*;
+    use crate::setup::SetupStores;
+    use crate::shell::KvPage;
+
+    #[derive(Default)]
+    struct LiveRt {
+        kv: RefCell<BTreeMap<String, Record>>,
+        gets: RefCell<Vec<String>>,
+        lists: Cell<u32>,
+    }
+
+    impl LiveRt {
+        fn put_ndjson(&self, key: &str, body: &str) {
+            self.kv.borrow_mut().insert(
+                key.into(),
+                Record {
+                    generation: "1".into(),
+                    value: json!({ "ndjson": body }),
+                },
+            );
+        }
+    }
+
+    impl SetupStores for LiveRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for LiveRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_700_001_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn kv_ops(&self) -> u32 {
+            self.gets.borrow().len() as u32 + self.lists.get()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.gets.borrow_mut().push(key.into());
+            Ok(self.kv.borrow().get(key).cloned())
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.lists.set(self.lists.get() + 1);
+            Ok(KvPage::from_sorted_keys(
+                self.kv.borrow().keys().cloned(),
+                prefix,
+                cursor,
+                limit,
+            ))
+        }
+    }
+
+    fn line(id: &str, timestamp_ms: i64) -> String {
+        format!(
+            "{}\n",
+            json!({"kind": "cron_runs", "timestamp": timestamp_ms, "event_id": id})
+        )
+    }
+
+    #[test]
+    fn outbox_bucket_pruning_keeps_boundary_and_legacy_buckets_and_skips_expired() {
+        // 1_700_000_700 is an exact multiple of OUTBOX_BUCKET_S (300).
+        let since_s = 1_700_000_750i64;
+        let since_ms = since_s * 1000;
+        assert!(!outbox_bucket_may_match_since(
+            1_700_000_100,
+            Some(since_ms)
+        ));
+        assert!(!outbox_bucket_may_match_since(
+            1_700_000_150,
+            Some(since_ms)
+        ));
+        assert!(outbox_bucket_may_match_since(1_700_000_151, Some(since_ms)));
+        assert!(outbox_bucket_may_match_since(1_700_000_400, Some(since_ms)));
+        assert!(outbox_bucket_may_match_since(1_700_000_700, Some(since_ms)));
+        // Exact boundary where since_s sits at the start of bucket 1_700_000_700.
+        assert!(!outbox_bucket_may_match_since(
+            1_700_000_100,
+            Some(1_700_000_700_000)
+        ));
+        assert!(outbox_bucket_may_match_since(
+            1_700_000_400,
+            Some(1_700_000_700_000)
+        ));
+        // Legacy bucket indices (< 1_000_000_000) and unset/non-positive `since` are preserved.
+        assert!(outbox_bucket_may_match_since(
+            1_700_000_100 / 120,
+            Some(since_ms)
+        ));
+        assert!(outbox_bucket_may_match_since(1, Some(since_ms)));
+        assert!(outbox_bucket_may_match_since(1_700_000_100, None));
+        assert!(outbox_bucket_may_match_since(1_700_000_100, Some(0)));
+        assert!(outbox_bucket_may_match_since(u64::MAX, Some(since_ms)));
+    }
+
+    #[test]
+    fn read_live_sources_prunes_expired_buckets_without_getting_them() {
+        let rt = LiveRt::default();
+        let since_s = 1_700_000_750u64;
+        let since_ms = (since_s * 1000) as i64;
+        let expired = outbox_key("svc1", 1_700_000_100, None);
+        let expired_roll = outbox_key("svc1", 1_700_000_100, Some("1"));
+        let expired_overflow = outbox_key("svc1", 1_700_000_100, Some("xdeadbeef"));
+        let boundary = outbox_key("svc1", 1_700_000_400, None);
+        let current = outbox_key("svc1", 1_700_000_700, None);
+        let legacy = outbox_key("svc1", since_s / 120, None);
+        let unparseable = "logq_svc1_notabucket".to_owned();
+
+        rt.put_ndjson(&expired, &line("exp", since_ms));
+        rt.put_ndjson(&expired_roll, &line("exp-roll", since_ms));
+        rt.put_ndjson(&expired_overflow, &line("exp-ovf", since_ms));
+        rt.put_ndjson(&boundary, &line("bnd", since_ms));
+        rt.put_ndjson(
+            &current,
+            &format!(
+                "{}{}",
+                line("too-old", since_ms - 1),
+                line("cur", since_ms + 5)
+            ),
+        );
+        rt.put_ndjson(&legacy, &line("leg", since_ms + 10));
+        rt.put_ndjson(&unparseable, &line("bad", since_ms + 20));
+
+        // Seconds-valued `since` is normalized to milliseconds before pruning.
+        let page = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_s as i64),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert!(page.next_cursor.is_none());
+        let ids: Vec<&str> = page
+            .rows
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["leg", "bnd", "cur"]);
+        let gets = rt.gets.borrow().clone();
+        assert_eq!(
+            gets,
+            vec![legacy.clone(), boundary.clone(), current.clone()]
+        );
+
+        // Unbounded `since = None` still fetches older Unix-second buckets.
+        rt.gets.borrow_mut().clear();
+        let all = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            None,
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert!(all.rows.iter().any(|r| r["event_id"] == "exp"));
+        assert!(rt.gets.borrow().contains(&expired));
+        assert!(!rt.gets.borrow().contains(&unparseable));
+    }
+
+    #[test]
+    fn read_live_sources_skips_expired_pending_entries_from_existing_cursor() {
+        let rt = LiveRt::default();
+        let since_ms = 1_700_000_750_000i64;
+        let expired = outbox_key("svc1", 1_700_000_100, None);
+        let current = outbox_key("svc1", 1_700_000_700, None);
+        rt.put_ndjson(&expired, &line("exp", since_ms));
+        rt.put_ndjson(&current, &line("cur", since_ms));
+
+        let stem = outbox_stem("svc1");
+        let state = LiveSourceCursor {
+            sid: "svc1".into(),
+            kind: LogKind::CronRuns.as_str().into(),
+            since: Some(since_ms),
+            list: None,
+            done: true,
+            pending: vec![
+                expired.strip_prefix(&stem).unwrap().into(),
+                current.strip_prefix(&stem).unwrap().into(),
+            ],
+            key: None,
+            offset: 0,
+            hash: None,
+        };
+        let cursor = format!(
+            "{LIVE_SOURCE_CURSOR}:{}",
+            crate::auth::encode(&serde_json::to_vec(&state).unwrap())
+        );
+        let page = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(10),
+            Some(&cursor),
+        )
+        .unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["event_id"], "cur");
+        assert!(page.next_cursor.is_none());
+        assert_eq!(*rt.gets.borrow(), vec![current]);
+    }
+
+    #[test]
+    fn read_live_sources_incremental_hash_pages_and_detects_prefix_rewrite() {
+        let rt = LiveRt::default();
+        let since_ms = 1_700_000_750_000i64;
+        let key = outbox_key("svc1", 1_700_000_700, None);
+        let r1 = line("r1", since_ms);
+        let r2 = line("r2", since_ms + 1);
+        let r3 = line("r3", since_ms + 2);
+        let body = format!("{r1}{r2}{r3}");
+        rt.put_ndjson(&key, &body);
+
+        let p1 = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(1),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        let c1 = p1.next_cursor.unwrap();
+        assert_eq!(p1.rows[0]["event_id"], "r1");
+
+        // Append r4 and page through r2 -> r3 -> r4.
+        let r4 = line("r4", since_ms + 3);
+        rt.put_ndjson(&key, &format!("{body}{r4}"));
+        let p2 = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(1),
+            Some(&c1),
+        )
+        .unwrap();
+        let c2 = p2.next_cursor.unwrap();
+        assert_eq!(p2.rows[0]["event_id"], "r2");
+
+        let p3 = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(1),
+            Some(&c2),
+        )
+        .unwrap();
+        let c3 = p3.next_cursor.unwrap();
+        assert_eq!(p3.rows[0]["event_id"], "r3");
+
+        let p4 = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(1),
+            Some(&c3),
+        )
+        .unwrap();
+        assert_eq!(p4.rows[0]["event_id"], "r4");
+        assert!(p4.next_cursor.is_none());
+
+        // Modifying bytes in the already-verified prefix triggers SourceChanged even with unchanged generation.
+        let tampered = format!("{}{r2}{r3}{r4}", line("xx", since_ms));
+        rt.put_ndjson(&key, &tampered);
+        assert_eq!(
+            read_live(
+                &rt,
+                "svc1",
+                LogKind::CronRuns,
+                Some(since_ms),
+                Some(1),
+                Some(&c2),
+            )
+            .unwrap_err(),
+            LiveReadError::SourceChanged
+        );
     }
 }

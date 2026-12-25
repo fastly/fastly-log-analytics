@@ -493,10 +493,7 @@ mod tests {
     #[test]
     fn with_etag_returns_304_preserving_cache_and_cookie_headers() {
         let base = Response::json(200, &serde_json::json!({"ok": true}))
-            .header(
-                "cache-control",
-                "private, max-age=15, stale-while-revalidate=30",
-            )
+            .header("cache-control", "private, max-age=15")
             .header("surrogate-key", "fla-status-svc1")
             .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
             .cookie("fla_cdn=val; Path=/; HttpOnly; Secure; SameSite=Lax");
@@ -515,10 +512,7 @@ mod tests {
             ..Default::default()
         };
         let fresh_base = Response::json(200, &serde_json::json!({"ok": true}))
-            .header(
-                "cache-control",
-                "private, max-age=15, stale-while-revalidate=30",
-            )
+            .header("cache-control", "private, max-age=15")
             .header("surrogate-key", "fla-status-svc1")
             .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
             .cookie("fla_cdn=val; Path=/; HttpOnly; Secure; SameSite=Lax");
@@ -526,10 +520,7 @@ mod tests {
         assert_eq!(hit.status, 304);
         assert!(hit.body.is_empty());
         assert_eq!(hit.headers["etag"], expected_etag);
-        assert_eq!(
-            hit.headers["cache-control"],
-            "private, max-age=15, stale-while-revalidate=30"
-        );
+        assert_eq!(hit.headers["cache-control"], "private, max-age=15");
         assert_eq!(hit.headers["vary"], "Cookie");
         assert_eq!(hit.headers["surrogate-key"], "fla-status-svc1");
         assert_eq!(

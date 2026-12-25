@@ -847,10 +847,7 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
             if !unavailable {
                 outcome.response = outcome
                     .response
-                    .header(
-                        "cache-control",
-                        "private, max-age=60, stale-while-revalidate=60",
-                    )
+                    .header("cache-control", "private, max-age=60")
                     .header("surrogate-control", "max-age=60, stale-while-revalidate=60")
                     .header("surrogate-key", traffic_rows_surrogate(&service.service_id));
             }
@@ -6394,6 +6391,14 @@ mod tests {
 
         let traffic_ok = logged_traffic(&rt);
         assert_eq!(traffic_ok.response.status, 200);
+        assert_eq!(
+            traffic_ok
+                .response
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, max-age=60")
+        );
         assert_eq!(
             traffic_ok
                 .response

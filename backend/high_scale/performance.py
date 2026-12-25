@@ -312,7 +312,7 @@ def _add_waterfall_and_scatter(
 
 def _sample_key(row: Mapping[str, Any], index: int) -> int:
     identity = _text(row.get("event_id")) or f"{row.get('timestamp')}|{row.get('url')}|{index}"
-    return int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big")
+    return int.from_bytes(hashlib.blake2b(identity.encode(), digest_size=8).digest(), "big")
 
 
 def _summary_row(bucket: datetime, sums: _WaterfallSums) -> dict[str, Any]:

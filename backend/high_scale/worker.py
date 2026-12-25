@@ -448,16 +448,39 @@ class HighScaleWorkerLoop:
             except Exception:
                 _worker_logger.debug("periodic clickhouse system tables maintenance failed")
 
+    def _has_queued_discovered_rows(self, results: tuple[WorkerPageResult, ...]) -> bool:
+        if not isinstance(self._control_plane, PostgresControlPlane):
+            return False
+        pairs = list(dict.fromkeys((r.service_id, r.domain) for r in results if r.error is None and r.page is not None))
+        if not pairs:
+            return False
+        clause = " OR ".join("(service_id=%s AND domain=%s)" for _ in pairs)
+        params = [value for pair in pairs for value in pair]
+        with self._control_plane.transaction(read_only=True) as connection:
+            row = connection.execute(
+                f"SELECT 1 FROM high_scale_source_objects "
+                f"WHERE ({clause}) AND status='discovered' AND lease_until IS NULL LIMIT 1",
+                params,
+            ).fetchone()
+        return row is not None
+
     def _has_full_page(self, results: tuple[WorkerPageResult, ...]) -> bool:
         if not self._coordinators:
             return False
+        from backend.high_scale.ingest_controller.batch_coordinator import HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS
+
         coord_map = dict(self._coordinators)
+        max_batch_objects = max(
+            1, int(os.getenv("HIGH_SCALE_MAX_BATCH_OBJECTS", str(HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS)))
+        )
         for r in results:
             if r.page is not None:
                 page_size = getattr(coord_map.get(r.service_id), "_page_size", None)
                 if page_size is not None and page_size > 0 and r.page.discovered >= page_size:
                     return True
-        return False
+                if r.page.processed >= max_batch_objects:
+                    return True
+        return self._has_queued_discovered_rows(results)
 
     def run(self, *, max_iterations: int | None = None) -> None:
         if max_iterations is not None and max_iterations < 0:
@@ -587,8 +610,8 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     validate_mock_modes()
     ensure_pg_schema()
     os.environ.setdefault("HIGH_SCALE_SNAPSHOT_MAX_OBJECTS", "50")
-    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_MAX_BYTES", str(8 * 1024 * 1024))
-    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES", str(8 * 1024 * 1024))
+    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_MAX_BYTES", str(32 * 1024 * 1024))
+    os.environ.setdefault("HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES", str(32 * 1024 * 1024))
     high_scale_config = from_environment()
     topology = high_scale_config.topology_profile()
     _worker_logger.info(

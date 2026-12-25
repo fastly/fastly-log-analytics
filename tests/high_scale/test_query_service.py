@@ -2035,6 +2035,13 @@ def test_build_performance_projection_rows() -> None:
     assert [
         r["sample_key"] for r in build_performance_projection_rows(tuple(reversed(sample_events))).scatter_rows
     ] == keys
+    import hashlib
+
+    from backend.high_scale.performance import _sample_key
+
+    assert _sample_key({"event_id": "evt-0"}, 0) == int.from_bytes(
+        hashlib.blake2b(b"evt-0", digest_size=8).digest(), "big"
+    )
 
     dim_proj = build_performance_projection_rows(
         (_perf_event(asn=7922), _perf_event(event_id="e2", url="/b", asn=15169))
