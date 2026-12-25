@@ -17,11 +17,11 @@ from typing import Any, Literal
 
 from backend.core import json_compat
 from backend.core.cache_state import ch_ratio
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.clickhouse.params import _parameter
 from backend.core.insight_definitions import insight_result_limit
 from backend.high_scale._common import clickhouse_string_literal, visible_fact_clauses
 from backend.high_scale.capture import capture_mask
-from backend.high_scale.sampling import clickhouse_sample_weight_sql
 from backend.repositories.insights.shaping import AUTH_PATHS
 
 from .rollup import ROLLUP_TABLE, _rollup_hour_sample_clause_and_weight, _to_rollup
@@ -32,8 +32,10 @@ from .sql_queries import (
     _P95,
     _PASS,
     COLUMNS,
+    _column_expr,
     _pk_range_or_expr,
     _pk_range_windows,
+    _sample_weight_sql,
     baseline_sample_stride,
     build_pk_time_sample_clause,
     to_utc_epoch_s,
@@ -109,12 +111,28 @@ def _candidate_in_clause(
     return f"{col_expr} IN {arr_sql}"
 
 
+def _ip_candidate_in_clause(
+    values: list[str],
+    prefix: str,
+    candidate_params: dict[str, Any] | None,
+    *,
+    is_v2: bool = False,
+) -> str:
+    if not is_v2:
+        return _candidate_in_clause("client_ip", values, prefix, candidate_params)
+    if not values:
+        return "0 = 1"
+    arr_sql = _candidate_in_clause("__IP__", values, prefix, candidate_params).removeprefix("__IP__ IN ")
+    return f"client_ip IN arrayFilter(x -> isNotNull(x), arrayMap(x -> toIPv6OrNull(x), {arr_sql}))"
+
+
 def _base_cte(
     name: str,
     projections: list[tuple[str, str]],
     *,
     rollup_shape: str | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
+    rollup_projections: list[tuple[str, str]] | None = None,
     window_only: bool = False,
     row_filter: str = "",
     prewhere_clause: str = "",
@@ -128,9 +146,12 @@ def _base_cte(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     cte_name: str = "base",
+    table: str | None = None,
 ) -> tuple[str, QuerySource]:
-    fact_scope = " AND ".join(visible_fact_clauses("request"))
-    scope = f"{fact_scope} AND ({filter_clause})" if filter_clause else fact_scope
+    target = request_facts_read_table() if table is None else table
+    fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
+    rollup_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_TABLE))
+    scope = f"{rollup_scope} AND ({filter_clause})" if filter_clause else rollup_scope
     rf = f" AND ({row_filter})" if row_filter else ""
     extra_where_parts: list[str] = []
     if filter_clause:
@@ -163,14 +184,15 @@ def _base_cte(
         stride_weight = f"if(event_timestamp < {{window_start:DateTime64(3)}}, toFloat64({b_sample}), toFloat64(1))"
     else:
         stride_weight = "toFloat64(1)"
-    raw_weight = f"({stride_weight}) * ({clickhouse_sample_weight_sql()}) AS n"
+    raw_weight = f"({stride_weight}) * ({_sample_weight_sql(target)}) AS n"
     if use_mixed_rollup:
-        rollup_proj = ", ".join(f"{_to_rollup(expr)} AS {alias}" for alias, expr in projections)
+        r_projections = rollup_projections if rollup_projections is not None else projections
+        rollup_proj = ", ".join(f"{_to_rollup(expr)} AS {alias}" for alias, expr in r_projections)
         raw = (
             f"SELECT {raw_proj}, "
             "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
             f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
-            f"FROM request_facts PREWHERE {fact_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+            f"FROM {target} PREWHERE {fact_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
             "AND event_timestamp < {window_end:DateTime64(3)} "
             f"AND (event_timestamp < {{rollup_start:DateTime64(3)}} OR event_timestamp >= {{rollup_end:DateTime64(3)}}){baseline_sample}"
             f"{raw_where}"
@@ -195,7 +217,7 @@ def _base_cte(
         f"SELECT {raw_proj}, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
         f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w{weight_col} "
-        f"FROM request_facts PREWHERE {fact_scope} AND event_timestamp >= {lower} "
+        f"FROM {target} PREWHERE {fact_scope} AND event_timestamp >= {lower} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}{prewhere_extra}{raw_where}"
     )
     return f"/* insight:batch_{name} */ WITH {cte_name} AS ({raw})", "fact"
@@ -209,9 +231,11 @@ def _window_from(
     sample_stride: int = 1,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    table: str | None = None,
 ) -> str:
     """Window-only FROM/PREWHERE clause so IN-subquery pre-filters prune baseline partitions."""
-    fact_scope = " AND ".join(visible_fact_clauses("request"))
+    target = request_facts_read_table() if table is None else table
+    fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
     sample_clause = build_pk_time_sample_clause(
         w_stride=sample_stride,
         window_only=True,
@@ -226,7 +250,7 @@ def _window_from(
         extra.append(f"({row_filter})")
     where = f" WHERE {' AND '.join(extra)}" if extra else ""
     return (
-        f"FROM request_facts PREWHERE {fact_scope} "
+        f"FROM {target} PREWHERE {fact_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{sample_clause}{prewhere_extra}{where}"
     )
@@ -273,20 +297,30 @@ def _build_misc(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     proj: list[tuple[str, str]] = []
+    rollup_proj: list[tuple[str, str]] = []
     if "cache_hit_cliff" in active:
         proj.append(("cache", COLUMNS["cache"]))
+        rollup_proj.append(("cache", COLUMNS["cache"]))
     if "http3_fallback" in active:
         proj.append(("transport", COLUMNS["transport"]))
+        rollup_proj.append(("transport", COLUMNS["transport"]))
     if "origin_error_rate" in active:
-        proj.append(("ost_str", "custom_fields['ost']"))
+        proj.append(("ost_str", "ifNull(toString(`_cf_ost`), '')" if is_v2 else "custom_fields['ost']"))
+        rollup_proj.append(("ost_str", "custom_fields['ost']"))
     if "proxy_surge" in active:
         proj.append(("p_type", COLUMNS["p_type"]))
+        rollup_proj.append(("p_type", COLUMNS["p_type"]))
     if "method_drift" in active:
         proj.append(("method", COLUMNS["method"]))
+        rollup_proj.append(("method", COLUMNS["method"]))
     if "connection_type_mix" in active:
         proj.append(("c_type", COLUMNS["c_type"]))
         proj.append(("c_speed", COLUMNS["c_speed"]))
+        rollup_proj.append(("c_type", COLUMNS["c_type"]))
+        rollup_proj.append(("c_speed", COLUMNS["c_speed"]))
 
     b_stride = _baseline_sample_stride(baseline_hours)
     cte, source = _base_cte(
@@ -294,12 +328,14 @@ def _build_misc(
         proj,
         rollup_shape="misc",
         rollup_span=rollup_span,
+        rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=b_stride,
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     sets: list[str] = []
     if "cache_hit_cliff" in active or "http3_fallback" in active:
@@ -477,18 +513,23 @@ def _build_geo(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
     has_country = "new_country_traffic" in active
     city_ids = active & {"city_surges", "city_error_spikes", "new_city_traffic"}
     proj: list[tuple[str, str]] = [("country", COLUMNS["country"])]
+    rollup_proj: list[tuple[str, str]] = [("country", COLUMNS["country"])]
     if city_ids:
         proj.extend([("city", COLUMNS["city"]), ("region", COLUMNS["region"])])
+        rollup_proj.extend([("city", COLUMNS["city"]), ("region", COLUMNS["region"])])
     if "city_error_spikes" in active:
-        proj.append(("status", COLUMNS["status"]))
+        proj.append(("status", _column_expr("status", table)))
+        rollup_proj.append(("status", COLUMNS["status"]))
     cte, source = _base_cte(
         "geo",
         proj,
         rollup_shape="geo",
         rollup_span=rollup_span,
+        rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=_baseline_sample_stride(baseline_hours),
@@ -496,6 +537,7 @@ def _build_geo(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     use_sets = has_country and bool(city_ids)
     g_city = "grouping(city)" if use_sets else ("toUInt8(0)" if city_ids else "toUInt8(1)")
@@ -593,14 +635,18 @@ def _build_asn(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
 ) -> tuple[str, QuerySource]:
-    proj: list[tuple[str, str]] = [("asn", COLUMNS["asn"])]
+    table = request_facts_read_table()
+    proj: list[tuple[str, str]] = [("asn", _column_expr("asn", table))]
+    rollup_proj: list[tuple[str, str]] = [("asn", COLUMNS["asn"])]
     if "asn_hosting_shift" in active:
         proj.append(("p_type", COLUMNS["p_type"]))
+        rollup_proj.append(("p_type", COLUMNS["p_type"]))
     cte, source = _base_cte(
         "asn",
         proj,
         rollup_shape="asn",
         rollup_span=rollup_span,
+        rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=_baseline_sample_stride(baseline_hours),
@@ -608,6 +654,7 @@ def _build_asn(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     host_cols = (
         "sumIf(n, is_w AND p_type = 'hosting') AS w_hosting, "
@@ -775,38 +822,71 @@ def _build_window_url(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    img_cond = (
+        f"{_column_expr('status', table)} = 200 AND multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']) "
+        "AND NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif'])"
+        if is_v2
+        else _IMG_COND
+    )
     w_stride = max(1, row_sample_stride)
     weighted = w_stride > 1
     proj: list[tuple[str, str]] = [("url", COLUMNS["url"])]
     if "tail_latency" in active:
-        proj.append(("elapsed", f"if(custom_fields['elapsed'] != '', {COLUMNS['elapsed']}, NULL)"))
-    if "cache_ttl_mismatch" in active:
-        proj.extend(
-            [
-                ("ttl", f"if(custom_fields['ttl'] != '', {COLUMNS['ttl']}, NULL)"),
-                (
-                    "hits",
-                    f"if(custom_fields['ttl'] NOT IN ('', '0') AND custom_fields['hits'] != '', {COLUMNS['hits']}, NULL)",
-                ),
-                (
-                    "age",
-                    f"if(custom_fields['ttl'] NOT IN ('', '0') AND custom_fields['age'] != '', {COLUMNS['age']}, NULL)",
-                ),
-            ]
+        proj.append(
+            (
+                "elapsed",
+                "toFloat64(`_cf_elapsed`)"
+                if is_v2
+                else f"if(custom_fields['elapsed'] != '', {COLUMNS['elapsed']}, NULL)",
+            )
         )
+    if "cache_ttl_mismatch" in active:
+        if is_v2:
+            proj.extend(
+                [
+                    ("ttl", "`_cf_ttl`"),
+                    ("hits", "if(isNotNull(`_cf_ttl`) AND `_cf_ttl` != 0, toFloat64(`_cf_hits`), NULL)"),
+                    ("age", "if(isNotNull(`_cf_ttl`) AND `_cf_ttl` != 0, `_cf_age`, NULL)"),
+                ]
+            )
+        else:
+            proj.extend(
+                [
+                    ("ttl", f"if(custom_fields['ttl'] != '', {COLUMNS['ttl']}, NULL)"),
+                    (
+                        "hits",
+                        f"if(custom_fields['ttl'] NOT IN ('', '0') AND custom_fields['hits'] != '', {COLUMNS['hits']}, NULL)",
+                    ),
+                    (
+                        "age",
+                        f"if(custom_fields['ttl'] NOT IN ('', '0') AND custom_fields['age'] != '', {COLUMNS['age']}, NULL)",
+                    ),
+                ]
+            )
     if "image_optimization_opportunities" in active:
         proj.extend(
             [
-                ("_is_img", f"({_IMG_COND})"),
+                ("_is_img", f"({img_cond})"),
                 (
                     "resp_bytes",
-                    f"if(({_IMG_COND}) AND custom_fields['resp_bytes'] != '', {COLUMNS['resp_bytes']}, NULL)",
+                    f"if(({img_cond}), toInt64(`_cf_resp_bytes`), NULL)"
+                    if is_v2
+                    else f"if(({_IMG_COND}) AND custom_fields['resp_bytes'] != '', {COLUMNS['resp_bytes']}, NULL)",
                 ),
-                ("ua", f"if(({_IMG_COND}), {COLUMNS['ua']}, '')"),
+                ("ua", f"if(({img_cond}), {COLUMNS['ua']}, '')"),
             ]
         )
     if "origin_retries" in active:
-        proj.append(("oretries", f"if(custom_fields['oretries'] NOT IN ('', '0'), {COLUMNS['oretries']}, NULL)"))
+        proj.append(
+            (
+                "oretries",
+                "if(isNotNull(`_cf_oretries`) AND `_cf_oretries` != 0, toInt32(`_cf_oretries`), NULL)"
+                if is_v2
+                else f"if(custom_fields['oretries'] NOT IN ('', '0'), {COLUMNS['oretries']}, NULL)",
+            )
+        )
 
     cte, source = _base_cte(
         "window_url",
@@ -817,6 +897,7 @@ def _build_window_url(
         window_sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     sel = ["url"]
     having: list[str] = []
@@ -957,25 +1038,33 @@ def _build_latency_dim(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
-    proj: list[tuple[str, str]] = [("elapsed", COLUMNS["elapsed"])]
+    proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
     dims: list[str] = []
     if "pop_latency_regression" in active:
         proj.append(("pop", COLUMNS["pop"]))
         dims.append("pop")
     if "region_latency" in active:
+        ottfb_expr = (
+            "if(event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND {COLUMNS['server_region']} != '', toFloat64(`_cf_ottfb`), NULL)"
+            if is_v2
+            else (
+                "if(event_timestamp >= {window_start:DateTime64(3)} "
+                f"AND {COLUMNS['server_region']} != '' AND custom_fields['ottfb'] != '', "
+                f"{COLUMNS['ottfb']}, NULL)"
+            )
+        )
         proj.extend(
             [
                 ("server_region", COLUMNS["server_region"]),
-                (
-                    "ottfb",
-                    "if(event_timestamp >= {window_start:DateTime64(3)} "
-                    f"AND {COLUMNS['server_region']} != '' AND custom_fields['ottfb'] != '', "
-                    f"{COLUMNS['ottfb']}, NULL)",
-                ),
+                ("ottfb", ottfb_expr),
             ]
         )
         dims.append("reg")
@@ -983,10 +1072,11 @@ def _build_latency_dim(
         city_col = COLUMNS["city"]
         city_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{city_col} != '' AND custom_fields['elapsed'] != ''",
+            row_filter=f"{city_col} != '' AND {elapsed_non_empty}",
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
         city_count = f"count(){w_scale}" if w_stride > 1 else "count()"
         win_cities = f"SELECT {city_col} {city_win_from} GROUP BY {city_col} HAVING {city_count} >= 10"
@@ -1002,13 +1092,14 @@ def _build_latency_dim(
         "latency_dim",
         proj,
         row_filter="elapsed IS NOT NULL",
-        prewhere_clause="custom_fields['elapsed'] != ''",
+        prewhere_clause=elapsed_non_empty,
         filter_clause=filter_clause,
         baseline_sample_stride=b_stride,
         window_sample_stride=w_stride,
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     use_array_join = len(dims) > 1
     has_city = "city" in dims
@@ -1143,24 +1234,28 @@ def _build_url_perf_candidates(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> str:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
+    elapsed_expr = _column_expr("elapsed", table)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     url_win_from = _window_from(
         filter_clause=filter_clause,
         row_filter="url != ''",
-        prewhere_clause="custom_fields['elapsed'] != ''",
+        prewhere_clause=elapsed_non_empty,
         sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     having_parts: list[str] = []
     if "latency_regression" in active:
         having_parts.append(
-            f"(countIf(custom_fields['elapsed'] != ''){w_scale} >= 5 "
-            "AND maxIf(toFloat64OrNull(custom_fields['elapsed']), custom_fields['elapsed'] != '') >= 200000)"
+            f"(countIf({elapsed_non_empty}){w_scale} >= 5 AND maxIf({elapsed_expr}, {elapsed_non_empty}) >= 200000)"
         )
     if not having_parts:
-        having_parts.append(f"countIf(custom_fields['elapsed'] != ''){w_scale} >= 5")
+        having_parts.append(f"countIf({elapsed_non_empty}){w_scale} >= 5")
     return (
         f"/* insight:batch_url_perf_candidates */ SELECT url AS k {url_win_from} "
         f"GROUP BY url HAVING {' OR '.join(having_parts)} "
@@ -1197,9 +1292,12 @@ def _build_url_perf(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
     proj = [
         ("url", COLUMNS["url"]),
-        ("elapsed", COLUMNS["elapsed"]),
+        ("elapsed", _column_expr("elapsed", table)),
     ]
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
@@ -1211,9 +1309,7 @@ def _build_url_perf(
         if isinstance(url_cands, list) and url_cands
         else ""
     )
-    prewhere_clause = (
-        f"custom_fields['elapsed'] != '' AND {cand_clause}" if cand_clause else "custom_fields['elapsed'] != ''"
-    )
+    prewhere_clause = f"{elapsed_non_empty} AND {cand_clause}" if cand_clause else elapsed_non_empty
     cte, source = _base_cte(
         "url_perf",
         proj,
@@ -1225,6 +1321,7 @@ def _build_url_perf(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     base_filter = "" if cand_clause else "WHERE url != '' "
     sql = (
@@ -1264,17 +1361,27 @@ def _build_ip_outlier_candidates(
     filter_clause: str,
     row_sample_stride: int = 1,
 ) -> str:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     stride = max(1, row_sample_stride)
-    ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
+    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ""
+    non_empty = (
+        "(isNotNull(`_cf_req_header_bytes`) OR isNotNull(`_cf_conn_requests`))"
+        if is_v2
+        else "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '')"
+    )
     ip_out_win_from = _window_from(
         filter_clause=filter_clause,
-        row_filter="client_ip != '' AND (custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '')",
+        row_filter=f"{ip_not_empty} AND {non_empty}",
         prewhere_clause=ip_hash_pre,
+        table=table,
     )
     return (
-        f"/* insight:batch_ip_outlier_candidates */ SELECT client_ip AS k {ip_out_win_from} "
-        f"GROUP BY client_ip HAVING countIf({COLUMNS['req_header_bytes']} > 0) >= 3 "
-        f"OR countIf({COLUMNS['conn_requests']} > 0) >= 5 "
+        f"/* insight:batch_ip_outlier_candidates */ SELECT {ip_expr} AS k {ip_out_win_from} "
+        f"GROUP BY {ip_expr} HAVING countIf({_column_expr('req_header_bytes', table)} > 0) >= 3 "
+        f"OR countIf({_column_expr('conn_requests', table)} > 0) >= 5 "
         f"LIMIT {_IP_OUTLIER_CANDIDATE_LIMIT + 1}"
     )
 
@@ -1294,23 +1401,32 @@ def _build_ip_outlier(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     proj = [
-        ("ip", COLUMNS["ip"]),
-        ("req_header_bytes", COLUMNS["req_header_bytes"]),
-        ("conn_requests", COLUMNS["conn_requests"]),
+        ("ip", ip_expr),
+        ("req_header_bytes", _column_expr("req_header_bytes", table)),
+        ("conn_requests", _column_expr("conn_requests", table)),
     ]
     stride = max(1, row_sample_stride)
-    ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
+    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ""
     ip_cands = candidates.get("ip") if candidates is not None else None
     empty_ip_cands = isinstance(ip_cands, list) and not ip_cands
     prewhere_clause = (
-        _candidate_in_clause("client_ip", ip_cands, "cand_ip", candidate_params)
+        _ip_candidate_in_clause(ip_cands, "cand_ip", candidate_params, is_v2=is_v2)
         if isinstance(ip_cands, list) and ip_cands
         else ""
     )
     non_empty_pred = (
-        "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
+        "(isNotNull(`_cf_req_header_bytes`) OR isNotNull(`_cf_conn_requests`)) AND "
         "(req_header_bytes > 0 OR conn_requests > 0)"
+        if is_v2
+        else (
+            "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
+            "(req_header_bytes > 0 OR conn_requests > 0)"
+        )
     )
     if empty_ip_cands:
         row_filter = "0 = 1"
@@ -1318,7 +1434,7 @@ def _build_ip_outlier(
     elif prewhere_clause:
         row_filter = non_empty_pred
     else:
-        row_filter = non_empty_pred if ip_hash_pre else f"client_ip != '' AND {non_empty_pred}"
+        row_filter = non_empty_pred if ip_hash_pre else f"{ip_not_empty} AND {non_empty_pred}"
         prewhere_clause = ip_hash_pre
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
@@ -1335,6 +1451,7 @@ def _build_ip_outlier(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     sql = (
         f"{cte} SELECT ip, "
@@ -1395,19 +1512,18 @@ _AUTH_LITERAL_LIST = ", ".join(clickhouse_string_literal(p) for p in AUTH_PATHS)
 _AUTH_URL_PRED = f"url != '' AND multiSearchAnyCaseInsensitive(url, [{_AUTH_LITERAL_LIST}]) != 0 AND match(url, {{auth_regex:String}})"
 
 
-def _ip_abuse_lowcard_prewhere(active: set[str]) -> str:
+def _ip_abuse_lowcard_prewhere(active: set[str], *, is_v2: bool = False) -> str:
     """1-byte LowCardinality `_cf_*` predicates safe for PREWHERE before reading `url`/`client_ip`."""
     statuses: list[str] = []
     if "content_discovery" in active:
-        statuses.append("'404'")
+        statuses.append("404" if is_v2 else "'404'")
     if "credential_enumeration" in active:
-        statuses.extend(("'401'", "'403'"))
+        statuses.extend(("401", "403") if is_v2 else ("'401'", "'403'"))
     parts: list[str] = []
     if statuses:
+        status_col = "`_cf_status`" if is_v2 else "custom_fields['status']"
         parts.append(
-            f"custom_fields['status'] = {statuses[0]}"
-            if len(statuses) == 1
-            else f"custom_fields['status'] IN ({', '.join(statuses)})"
+            f"{status_col} = {statuses[0]}" if len(statuses) == 1 else f"{status_col} IN ({', '.join(statuses)})"
         )
     if "session_harvesting" in active:
         parts.append("custom_fields['edge_sid'] != ''")
@@ -1416,16 +1532,19 @@ def _ip_abuse_lowcard_prewhere(active: set[str]) -> str:
     return " OR ".join(parts)
 
 
-def _ip_abuse_materialized_prefilter(active: set[str], *, allow_non_denied_auth: bool = False) -> str:
+def _ip_abuse_materialized_prefilter(
+    active: set[str], *, allow_non_denied_auth: bool = False, is_v2: bool = False
+) -> str:
     """Cheap materialized predicates to prune rows via `_cf_*` columns and `url` substring pre-check."""
     parts: list[str] = []
     if "content_discovery" in active:
-        parts.append("url != '' AND custom_fields['status'] = '404'")
+        parts.append("url != '' AND `_cf_status` = 404" if is_v2 else "url != '' AND custom_fields['status'] = '404'")
     if "credential_enumeration" in active:
         if allow_non_denied_auth:
             parts.append(_AUTH_URL_PRED)
         else:
-            parts.append(f"custom_fields['status'] IN ('401', '403') AND {_AUTH_URL_PRED}")
+            status_pred = "`_cf_status` IN (401, 403)" if is_v2 else "custom_fields['status'] IN ('401', '403')"
+            parts.append(f"{status_pred} AND {_AUTH_URL_PRED}")
     if "session_harvesting" in active:
         parts.append("custom_fields['edge_sid'] != ''")
     if "orphaned_deep_crawl" in active:
@@ -1434,22 +1553,24 @@ def _ip_abuse_materialized_prefilter(active: set[str], *, allow_non_denied_auth:
 
 
 def _ip_abuse_candidate_exprs(
-    active: set[str], *, w_stride: int = 1, exact_referer_capture: bool = False
+    active: set[str], *, w_stride: int = 1, exact_referer_capture: bool = False, is_v2: bool = False
 ) -> list[tuple[str, str, str]]:
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     sh_min = max(2, math.ceil(20 / w_stride)) if w_stride > 1 else 20
+    st_404 = "`_cf_status` = 404" if is_v2 else "custom_fields['status'] = '404'"
+    st_denied = "`_cf_status` IN (401, 403)" if is_v2 else "custom_fields['status'] IN ('401', '403')"
     out: list[tuple[str, str, str]] = []
     if "content_discovery" in active:
-        cond = f"countIf(url != '' AND custom_fields['status'] = '404'){w_scale} >= 20"
+        cond = f"countIf(url != '' AND {st_404}){w_scale} >= 20"
         if w_stride == 1:
-            cond = f"({cond} AND uniqCombinedIf(url, url != '' AND custom_fields['status'] = '404') >= 15)"
+            cond = f"({cond} AND uniqCombinedIf(url, url != '' AND {st_404}) >= 15)"
         out.append(("content_discovery", "c_cd", cond))
     if "credential_enumeration" in active:
         out.append(
             (
                 "credential_enumeration",
                 "c_ce",
-                f"countIf({_AUTH_URL_PRED} AND custom_fields['status'] IN ('401', '403')){w_scale} >= 20",
+                f"countIf({_AUTH_URL_PRED} AND {st_denied}){w_scale} >= 20",
             )
         )
     if "session_harvesting" in active:
@@ -1471,11 +1592,13 @@ def _ip_abuse_candidate_exprs(
     return out
 
 
-def _ip_abuse_pre_having(active: set[str], *, w_stride: int = 1, exact_referer_capture: bool = True) -> list[str]:
+def _ip_abuse_pre_having(
+    active: set[str], *, w_stride: int = 1, exact_referer_capture: bool = True, is_v2: bool = False
+) -> list[str]:
     return [
         expr
         for _, _, expr in _ip_abuse_candidate_exprs(
-            active, w_stride=w_stride, exact_referer_capture=exact_referer_capture
+            active, w_stride=w_stride, exact_referer_capture=exact_referer_capture, is_v2=is_v2
         )
     ]
 
@@ -1491,14 +1614,18 @@ def _build_ip_abuse_candidates(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> str:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     w_stride = _window_sample_stride(window_hours)
     stride = max(1, row_sample_stride)
-    lowcard_pre = _ip_abuse_lowcard_prewhere(active)
+    lowcard_pre = _ip_abuse_lowcard_prewhere(active, is_v2=is_v2)
     if stride > 1:
-        ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0"
+        ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0"
         lowcard_pre = f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre
-    prefilter = _ip_abuse_materialized_prefilter(active)
-    row_filter = f"client_ip != '' AND ({prefilter})" if prefilter else "client_ip != ''"
+    prefilter = _ip_abuse_materialized_prefilter(active, is_v2=is_v2)
+    row_filter = f"{ip_not_empty} AND ({prefilter})" if prefilter else ip_not_empty
     ip_abuse_win_from = _window_from(
         filter_clause=filter_clause,
         row_filter=row_filter,
@@ -1506,14 +1633,15 @@ def _build_ip_abuse_candidates(
         sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
-    cand_exprs = _ip_abuse_candidate_exprs(active, w_stride=w_stride, exact_referer_capture=False)
+    cand_exprs = _ip_abuse_candidate_exprs(active, w_stride=w_stride, exact_referer_capture=False, is_v2=is_v2)
     flag_proj = ", ".join(f"({expr}) AS {alias}" for _, alias, expr in cand_exprs)
     having_aliases = " OR ".join(alias for _, alias, _ in cand_exprs)
-    sel_cols = f"client_ip AS k, {flag_proj}" if flag_proj else "client_ip AS k"
+    sel_cols = f"{ip_expr} AS k, {flag_proj}" if flag_proj else f"{ip_expr} AS k"
     return (
         f"/* insight:batch_ip_abuse_candidates */ SELECT {sel_cols} {ip_abuse_win_from} "
-        f"GROUP BY client_ip HAVING {having_aliases} LIMIT {_IP_ABUSE_CANDIDATE_LIMIT + 1}"
+        f"GROUP BY {ip_expr} HAVING {having_aliases} LIMIT {_IP_ABUSE_CANDIDATE_LIMIT + 1}"
     )
 
 
@@ -1539,12 +1667,14 @@ def _parse_ip_abuse_candidates(
     return parsed
 
 
-def _ip_abuse_projections(eff_active: set[str]) -> list[tuple[str, str]]:
-    proj: list[tuple[str, str]] = [("ip", COLUMNS["ip"])]
+def _ip_abuse_projections(eff_active: set[str], *, table: str | None = None) -> list[tuple[str, str]]:
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    proj: list[tuple[str, str]] = [("ip", _column_expr("ip", target))]
     if eff_active & {"content_discovery", "credential_enumeration", "orphaned_deep_crawl"}:
         proj.append(("url", COLUMNS["url"]))
     if eff_active & {"content_discovery", "credential_enumeration"}:
-        proj.append(("status", "custom_fields['status']"))
+        proj.append(("status", "ifNull(toString(`_cf_status`), '')" if is_v2 else "custom_fields['status']"))
     if "credential_enumeration" in eff_active:
         proj.append(("is_auth", _AUTH_URL_PRED))
     if "session_harvesting" in eff_active:
@@ -1570,11 +1700,15 @@ def _build_ip_abuse(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     stride = max(1, row_sample_stride)
-    ip_hash_pre = f"client_ip != '' AND cityHash64(client_ip) % {stride} = 0" if stride > 1 else ""
+    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ""
     ip_cands = candidates.get("ip") if candidates is not None else None
     prewhere_clause = (
-        _candidate_in_clause("client_ip", ip_cands, "cand_ip", candidate_params)
+        _ip_candidate_in_clause(ip_cands, "cand_ip", candidate_params, is_v2=is_v2)
         if isinstance(ip_cands, list) and ip_cands
         else ""
     )
@@ -1586,11 +1720,11 @@ def _build_ip_abuse(
         else active
     )
 
-    proj = _ip_abuse_projections(eff_active)
+    proj = _ip_abuse_projections(eff_active, table=table)
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     sel = ["ip"]
-    pre_having = _ip_abuse_pre_having(eff_active)
+    pre_having = _ip_abuse_pre_having(eff_active, is_v2=is_v2)
     having: list[str] = []
 
     if "content_discovery" in eff_active:
@@ -1658,14 +1792,14 @@ def _build_ip_abuse(
     if use_window_split:
         win_prewhere = prewhere_clause
         if eff_active <= {"session_harvesting", "orphaned_deep_crawl"}:
-            lowcard_win_pre = _ip_abuse_lowcard_prewhere(eff_active)
+            lowcard_win_pre = _ip_abuse_lowcard_prewhere(eff_active, is_v2=is_v2)
             if lowcard_win_pre:
                 win_prewhere = f"({prewhere_clause}) AND ({lowcard_win_pre})"
-        win_row_filter = "client_ip != ''"
+        win_row_filter = ip_not_empty
         if "content_discovery" not in eff_active:
-            win_pred = _ip_abuse_materialized_prefilter(eff_active, allow_non_denied_auth=True)
+            win_pred = _ip_abuse_materialized_prefilter(eff_active, allow_non_denied_auth=True, is_v2=is_v2)
             if win_pred:
-                win_row_filter = f"client_ip != '' AND ({win_pred})"
+                win_row_filter = f"{ip_not_empty} AND ({win_pred})"
         cte, source = _base_cte(
             "ip_abuse",
             proj,
@@ -1675,28 +1809,29 @@ def _build_ip_abuse(
             filter_clause=filter_clause,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
         return f"{cte} SELECT {', '.join(sel)} FROM base GROUP BY ip HAVING {' OR '.join(having)}", source
 
     if prewhere_clause:
         # Filter only baseline rows with materialized predicates; window rows need full request totals.
-        prefilter = _ip_abuse_materialized_prefilter(eff_active)
+        prefilter = _ip_abuse_materialized_prefilter(eff_active, is_v2=is_v2)
         row_filter = (
-            f"client_ip != '' AND (event_timestamp >= {{window_start:DateTime64(3)}} OR ({prefilter}))"
+            f"{ip_not_empty} AND (event_timestamp >= {{window_start:DateTime64(3)}} OR ({prefilter}))"
             if prefilter and window_start is not None
-            else "client_ip != ''"
+            else ip_not_empty
         )
     else:
-        lowcard_pre = _ip_abuse_lowcard_prewhere(eff_active)
+        lowcard_pre = _ip_abuse_lowcard_prewhere(eff_active, is_v2=is_v2)
         if ip_hash_pre:
             lowcard_pre = f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre
-        prefilter = _ip_abuse_materialized_prefilter(eff_active)
-        fallback_filter = f"client_ip != '' AND ({prefilter})" if prefilter else "client_ip != ''"
+        prefilter = _ip_abuse_materialized_prefilter(eff_active, is_v2=is_v2)
+        fallback_filter = f"{ip_not_empty} AND ({prefilter})" if prefilter else ip_not_empty
         ip_abuse_win_from = _window_from(
-            filter_clause=filter_clause, row_filter=fallback_filter, prewhere_clause=lowcard_pre
+            filter_clause=filter_clause, row_filter=fallback_filter, prewhere_clause=lowcard_pre, table=table
         )
         win_ips = f"SELECT client_ip {ip_abuse_win_from} GROUP BY client_ip HAVING {' OR '.join(pre_having)}"
-        row_filter = f"client_ip != '' AND client_ip IN ({win_ips})"
+        row_filter = f"{ip_not_empty} AND client_ip IN ({win_ips})"
         prewhere_clause = ip_hash_pre
     cte, source = _base_cte(
         "ip_abuse",
@@ -1708,6 +1843,7 @@ def _build_ip_abuse(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     sql = f"{cte} SELECT {', '.join(sel)} FROM base GROUP BY ip HAVING {' OR '.join(having)}"
     return sql, source
@@ -1751,13 +1887,15 @@ def _build_ip_abuse_baseline(
     if not base_active:
         return None
 
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     base_params: dict[str, Any] = {}
-    ip_pre = _candidate_in_clause("client_ip", qual_ips, "qual_ip", base_params)
-    lowcard_pre = _ip_abuse_lowcard_prewhere(base_active)
-    prefilter = _ip_abuse_materialized_prefilter(base_active)
-    fact_scope = " AND ".join(visible_fact_clauses("request"))
+    ip_pre = _ip_candidate_in_clause(qual_ips, "qual_ip", base_params, is_v2=is_v2)
+    lowcard_pre = _ip_abuse_lowcard_prewhere(base_active, is_v2=is_v2)
+    prefilter = _ip_abuse_materialized_prefilter(base_active, is_v2=is_v2)
+    fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
 
     sample_clause = ""
     if b_stride > 1:
@@ -1767,7 +1905,7 @@ def _build_ip_abuse_baseline(
         else:
             sample_clause = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0"
 
-    proj = _ip_abuse_projections(base_active)
+    proj = _ip_abuse_projections(base_active, table=table)
     raw_proj = ", ".join(f"{expr} AS {alias}" for alias, expr in proj)
     where_parts = ([f"({filter_clause})"] if filter_clause else []) + ([f"({prefilter})"] if prefilter else [])
     where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
@@ -1775,7 +1913,7 @@ def _build_ip_abuse_baseline(
     if lowcard_pre:
         pre_extra += f" AND ({lowcard_pre})"
     raw_sql = (
-        f"SELECT {raw_proj} FROM request_facts PREWHERE {fact_scope} "
+        f"SELECT {raw_proj} FROM {table} PREWHERE {fact_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause}{pre_extra}{where_sql}"
     )
@@ -1807,9 +1945,12 @@ def _build_ip_abuse_legacy_referer(
     )
     if not legacy_ips:
         return None
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
     params: dict[str, Any] = {}
-    ip_pre = _candidate_in_clause("client_ip", legacy_ips, "leg_w_ip", params)
-    fact_scope = " AND ".join(visible_fact_clauses("request"))
+    ip_pre = _ip_candidate_in_clause(legacy_ips, "leg_w_ip", params, is_v2=is_v2)
+    fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
     exact_deep = (
         f"{_DEEP_URL_PATH} AND (custom_fields['referer'] = '-' "
         f"OR (custom_fields['referer'] = '' AND (bitAnd(capture_v1, {_REFERER_CAPTURE_MASK}) != 0 "
@@ -1817,12 +1958,12 @@ def _build_ip_abuse_legacy_referer(
     )
     where_parts = ([f"({filter_clause})"] if filter_clause else []) + [exact_deep]
     sql = (
-        f"/* insight:batch_ip_abuse_legacy_referer */ SELECT client_ip AS ip, "
+        f"/* insight:batch_ip_abuse_legacy_referer */ SELECT {ip_expr} AS ip, "
         f"count() AS od_w_reqs, uniqCombined(url) AS od_w_distinct "
-        f"FROM request_facts PREWHERE {fact_scope} "
+        f"FROM {table} PREWHERE {fact_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)} "
         f"AND ({ip_pre}) AND custom_fields['referer'] IN ('', '-') "
-        f"WHERE {' AND '.join(where_parts)} GROUP BY client_ip"
+        f"WHERE {' AND '.join(where_parts)} GROUP BY {ip_expr}"
     )
     return sql, params
 
@@ -1839,11 +1980,14 @@ def _build_ip_abuse_baseline_legacy_referer(
     legacy_ips = sorted({str(r.get("ip") or "") for r in rows if r.get("ip") and _int(r.get("od_b_legacy_rows")) > 0})
     if not legacy_ips or baseline_hours <= 0:
         return None
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     params: dict[str, Any] = {}
-    ip_pre = _candidate_in_clause("client_ip", legacy_ips, "leg_b_ip", params)
-    fact_scope = " AND ".join(visible_fact_clauses("request"))
+    ip_pre = _ip_candidate_in_clause(legacy_ips, "leg_b_ip", params, is_v2=is_v2)
+    fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
     sample_clause = ""
     if b_stride > 1:
         if baseline_start is not None and window_start is not None:
@@ -1853,13 +1997,13 @@ def _build_ip_abuse_baseline_legacy_referer(
             sample_clause = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0"
     where_parts = ([f"({filter_clause})"] if filter_clause else []) + [_DEEP_URL_PATH]
     sql = (
-        f"/* insight:batch_ip_abuse_baseline_legacy_referer */ SELECT client_ip AS ip, "
+        f"/* insight:batch_ip_abuse_baseline_legacy_referer */ SELECT {ip_expr} AS ip, "
         f"countIf(mapContains(custom_fields, 'referer')){b_scale} AS od_b_legacy_confirmed "
-        f"FROM request_facts PREWHERE {fact_scope} "
+        f"FROM {table} PREWHERE {fact_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} AND ({ip_pre}) "
         "AND capture_v1 = 0 AND custom_fields['referer'] = '' "
-        f"WHERE {' AND '.join(where_parts)} GROUP BY client_ip"
+        f"WHERE {' AND '.join(where_parts)} GROUP BY {ip_expr}"
     )
     return sql, params
 
@@ -1923,9 +2067,14 @@ def _build_origin_perf_candidates(
     rollup_span: tuple[datetime, datetime] | None,
     filter_clause: str,
 ) -> str:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     win_from = _window_from(
         filter_clause=filter_clause,
-        row_filter=f"custom_fields['ottfb'] != '' AND {COLUMNS['ottfb']} IS NOT NULL",
+        row_filter="isNotNull(`_cf_ottfb`)"
+        if is_v2
+        else f"custom_fields['ottfb'] != '' AND {COLUMNS['ottfb']} IS NOT NULL",
+        table=table,
     )
     return f"/* insight:batch_origin_perf_candidates */ SELECT 1 AS ok FROM (SELECT 1 {win_from} LIMIT 10) HAVING count() >= 10"
 
@@ -1956,10 +2105,12 @@ def _build_origin_perf(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     proj = [
-        ("ottfb", COLUMNS["ottfb"]),
+        ("ottfb", _column_expr("ottfb", table)),
         ("url", COLUMNS["url"]),
-        ("oconnect_ms", COLUMNS["oconnect_ms"]),
+        ("oconnect_ms", _column_expr("oconnect_ms", table)),
     ]
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
@@ -1969,13 +2120,14 @@ def _build_origin_perf(
         "origin_perf",
         proj,
         row_filter="ottfb IS NOT NULL",
-        prewhere_clause="custom_fields['ottfb'] != ''",
+        prewhere_clause="isNotNull(`_cf_ottfb`)" if is_v2 else "custom_fields['ottfb'] != ''",
         filter_clause=filter_clause,
         baseline_sample_stride=b_stride,
         window_sample_stride=w_stride,
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     read_ms = "greatest(ottfb / 1000.0 - oconnect_ms, 0)"
     has_conn = "oconnect_ms IS NOT NULL"
@@ -2037,24 +2189,40 @@ def _build_network_asn_candidates(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> str:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     w_count = f"count(){w_scale}"
-    metro_col = COLUMNS["metro"]
+    asn_str = "ifNull(toString(`_cf_asn`), '')" if is_v2 else "custom_fields['asn']"
+    metro_col = _column_expr("metro", table)
     has_nah = "network_asn_health" in active
     has_amp = "asn_metro_performance" in active
     has_mdd = "metro_delivery_degradation" in active
     active_count = int(has_nah) + int(has_amp) + int(has_mdd)
-    nah_cond = "custom_fields['asn'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL"
-    amp_cond = (
-        f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND {metro_col} != '' "
-        f"AND custom_fields['tcp_rtt'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL "
-        f"AND {COLUMNS['tcp_rtt']} > 0"
-    )
-    mdd_cond = f"{metro_col} != '' AND custom_fields['delivery_rate'] != '' AND {COLUMNS['delivery_rate']} > 0"
-    ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
-    rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
-    retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
+    if is_v2:
+        nah_cond = "isNotNull(`_cf_asn`)"
+        amp_cond = (
+            f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
+            "AND isNotNull(`_cf_tcp_rtt`) AND toFloat64(`_cf_tcp_rtt`) > 0"
+        )
+        mdd_cond = "isNotNull(`_cf_metro`) AND isNotNull(`_cf_delivery_rate`) AND toFloat64(`_cf_delivery_rate`) > 0"
+        ploss_expr = "`_cf_ploss`"
+        rtt_var_expr = "toFloat64(`_cf_rtt_var`)"
+        retrans_expr = "toFloat64(`_cf_retrans`)"
+        tcp_rtt_expr = "toFloat64(`_cf_tcp_rtt`)"
+    else:
+        nah_cond = "custom_fields['asn'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL"
+        amp_cond = (
+            f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND {metro_col} != '' "
+            f"AND custom_fields['tcp_rtt'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL "
+            f"AND {COLUMNS['tcp_rtt']} > 0"
+        )
+        mdd_cond = f"{metro_col} != '' AND custom_fields['delivery_rate'] != '' AND {COLUMNS['delivery_rate']} > 0"
+        ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
+        rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
+        retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
+        tcp_rtt_expr = f"if(custom_fields['tcp_rtt'] != '', {COLUMNS['tcp_rtt']}, NULL)"
     if active_count == 1:
         if has_nah:
             nah_win_from = _window_from(
@@ -2063,10 +2231,11 @@ def _build_network_asn_candidates(
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
+                table=table,
             )
             branch = (
-                f"SELECT 'nah_asn' AS kind, custom_fields['asn'] AS k, '' AS k2 {nah_win_from} "
-                f"GROUP BY custom_fields['asn'] HAVING {w_count} >= 50 "
+                f"SELECT 'nah_asn' AS kind, {asn_str} AS k, '' AS k2 {nah_win_from} "
+                f"GROUP BY {asn_str} HAVING {w_count} >= 50 "
                 f"AND (coalesce(avg({ploss_expr}), 0) >= 0.02 "
                 f"OR ifNull(quantile(0.95)({rtt_var_expr}), 0) >= 20000 "
                 f"OR coalesce(avg({retrans_expr}), 0) >= 0.5) LIMIT {_CANDIDATE_LIMIT + 1}"
@@ -2078,11 +2247,12 @@ def _build_network_asn_candidates(
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
+                table=table,
             )
             branch = (
-                f"SELECT 'amp' AS kind, custom_fields['asn'] AS k, {metro_col} AS k2 {amp_win_from} "
-                f"GROUP BY custom_fields['asn'], {metro_col} HAVING {w_count} >= 20 "
-                f"AND ifNull(quantile(0.50)({COLUMNS['tcp_rtt']}), 0) / 1000.0 >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
+                f"SELECT 'amp' AS kind, {asn_str} AS k, {metro_col} AS k2 {amp_win_from} "
+                f"GROUP BY {asn_str}, {metro_col} HAVING {w_count} >= 20 "
+                f"AND ifNull(quantile(0.50)({_column_expr('tcp_rtt', table)}), 0) / 1000.0 >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
             )
         else:
             mdd_win_from = _window_from(
@@ -2091,6 +2261,7 @@ def _build_network_asn_candidates(
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
+                table=table,
             )
             branch = (
                 f"SELECT 'mdd_metro' AS kind, {metro_col} AS k, '' AS k2 {mdd_win_from} "
@@ -2099,7 +2270,7 @@ def _build_network_asn_candidates(
         return f"/* insight:batch_network_asn_candidates */ {branch}"
 
     row_conds: list[str] = []
-    inner_cols: list[str] = ["custom_fields['asn'] AS asn", f"{metro_col} AS metro"]
+    inner_cols: list[str] = [f"{asn_str} AS asn", f"{metro_col} AS metro"]
     agg_cols: list[str] = ["grouping(asn) AS g_asn", "grouping(metro) AS g_metro", "asn", "metro"]
     sets: list[str] = []
     havings: list[str] = []
@@ -2108,9 +2279,9 @@ def _build_network_asn_candidates(
         inner_cols.extend(
             [
                 f"({nah_cond}) AS is_nah",
-                f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss",
-                f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var",
-                f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans",
+                f"{ploss_expr} AS ploss",
+                f"{rtt_var_expr} AS rtt_var",
+                f"{retrans_expr} AS retrans",
             ]
         )
         agg_cols.extend(
@@ -2131,7 +2302,7 @@ def _build_network_asn_candidates(
         inner_cols.extend(
             [
                 f"({amp_cond}) AS is_amp",
-                f"if(custom_fields['tcp_rtt'] != '', {COLUMNS['tcp_rtt']}, NULL) AS tcp_rtt",
+                f"{tcp_rtt_expr} AS tcp_rtt",
             ]
         )
         agg_cols.extend(
@@ -2155,6 +2326,7 @@ def _build_network_asn_candidates(
         sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     sql = (
         "/* insight:batch_network_asn_candidates */ "
@@ -2315,25 +2487,39 @@ def _build_network_asn(
         and ("metro_delivery_degradation" not in effective_active or bounded_mdd_metro)
     )
     use_inner_raw = detailed_cands and len(effective_active) >= 2
-    metro_col = COLUMNS["metro"]
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    asn_str = "ifNull(toString(`_cf_asn`), '')" if is_v2 else "custom_fields['asn']"
+    asn_not_empty = "isNotNull(`_cf_asn`)" if is_v2 else "custom_fields['asn'] != ''"
+    metro_col = _column_expr("metro", table)
+    metro_not_empty = "isNotNull(`_cf_metro`)" if is_v2 else f"{metro_col} != ''"
+    tcp_rtt_non_empty = "isNotNull(`_cf_tcp_rtt`)" if is_v2 else "custom_fields['tcp_rtt'] != ''"
+    delivery_rate_non_empty = "isNotNull(`_cf_delivery_rate`)" if is_v2 else "custom_fields['delivery_rate'] != ''"
+    ploss_col = _column_expr("ploss", table)
+    rtt_var_col = _column_expr("rtt_var", table)
+    retrans_col = _column_expr("retrans", table)
+    tcp_rtt_col = _column_expr("tcp_rtt", table)
+    delivery_rate_col = _column_expr("delivery_rate", table)
 
     def _win_asns_sql() -> str:
         asn_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter="custom_fields['asn'] != ''",
+            row_filter=asn_not_empty,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
-        return f"SELECT custom_fields['asn'] {asn_win_from} GROUP BY custom_fields['asn'] HAVING {win_count} >= 20"
+        return f"SELECT {asn_str} {asn_win_from} GROUP BY {asn_str} HAVING {win_count} >= 20"
 
     def _win_metros_sql() -> str:
         metro_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{metro_col} != ''",
+            row_filter=metro_not_empty,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
         return f"SELECT {metro_col} {metro_win_from} GROUP BY {metro_col} HAVING {win_count} >= 20"
 
@@ -2341,7 +2527,7 @@ def _build_network_asn(
         raw_proj: list[tuple[str, str]] = []
         base_proj: list[tuple[str, str]] = []
         if has_asn:
-            raw_proj.append(("_asn", "custom_fields['asn']"))
+            raw_proj.append(("_asn", asn_str))
             if use_flag_asn:
                 asn_flags = [
                     flag
@@ -2364,50 +2550,70 @@ def _build_network_asn(
                 base_proj.append(("metro", f"if(_metro != '' AND _metro IN ({_win_metros_sql()}), _metro, '')"))
         if "network_asn_health" in effective_active:
             nah_in_sql = (
-                _candidate_in_clause("custom_fields['asn']", nah_cands, "cand_nah_asn", candidate_params)
+                _candidate_in_clause(asn_str, nah_cands, "cand_nah_asn", candidate_params)
                 if nah_cands
-                else "custom_fields['asn'] != ''"
+                else asn_not_empty
             )
-            raw_proj.extend(
-                [
-                    ("is_nah", f"({nah_in_sql})"),
-                    ("_ploss", "custom_fields['ploss']"),
-                    ("_rtt_var", "custom_fields['rtt_var']"),
-                    ("_retrans", "custom_fields['retrans']"),
-                ]
-            )
-            base_proj.extend(
-                [
-                    ("ploss", "if(is_nah AND _ploss != '', toFloat64OrNull(_ploss), NULL)"),
-                    ("rtt_var", "if(is_nah AND _rtt_var != '', toFloat64OrNull(_rtt_var), NULL)"),
-                    ("retrans", "if(is_nah AND _retrans != '', toFloat64OrNull(_retrans), NULL)"),
-                ]
-            )
+            if is_v2:
+                raw_proj.extend(
+                    [
+                        ("is_nah", f"({nah_in_sql})"),
+                        ("_ploss", ploss_col),
+                        ("_rtt_var", rtt_var_col),
+                        ("_retrans", retrans_col),
+                    ]
+                )
+                base_proj.extend(
+                    [
+                        ("ploss", "if(is_nah, _ploss, NULL)"),
+                        ("rtt_var", "if(is_nah, _rtt_var, NULL)"),
+                        ("retrans", "if(is_nah, _retrans, NULL)"),
+                    ]
+                )
+            else:
+                raw_proj.extend(
+                    [
+                        ("is_nah", f"({nah_in_sql})"),
+                        ("_ploss", "custom_fields['ploss']"),
+                        ("_rtt_var", "custom_fields['rtt_var']"),
+                        ("_retrans", "custom_fields['retrans']"),
+                    ]
+                )
+                base_proj.extend(
+                    [
+                        ("ploss", "if(is_nah AND _ploss != '', toFloat64OrNull(_ploss), NULL)"),
+                        ("rtt_var", "if(is_nah AND _rtt_var != '', toFloat64OrNull(_rtt_var), NULL)"),
+                        ("retrans", "if(is_nah AND _retrans != '', toFloat64OrNull(_retrans), NULL)"),
+                    ]
+                )
             sets.append("(asn_str)")
             prewhere_preds.append(f"({nah_in_sql})")
         if "asn_metro_performance" in effective_active:
-            amp_parts = [f"{COLUMNS['country']} = 'US'", "custom_fields['tcp_rtt'] != ''"]
+            amp_parts = [f"{COLUMNS['country']} = 'US'", tcp_rtt_non_empty]
             amp_parts.append(
-                _candidate_in_clause("custom_fields['asn']", amp_asn_cands, "cand_amp_asn", candidate_params)
+                _candidate_in_clause(asn_str, amp_asn_cands, "cand_amp_asn", candidate_params)
                 if amp_asn_cands
-                else "custom_fields['asn'] != ''"
+                else asn_not_empty
             )
             amp_parts.append(
                 _candidate_in_clause(metro_col, amp_metro_cands, "cand_amp_metro", candidate_params)
                 if amp_metro_cands
-                else f"{metro_col} != ''"
+                else metro_not_empty
             )
             amp_in_sql = " AND ".join(amp_parts)
             raw_proj.extend(
                 [
                     ("is_amp", f"({amp_in_sql})"),
-                    ("_tcp_rtt", "custom_fields['tcp_rtt']"),
+                    ("_tcp_rtt", tcp_rtt_col if is_v2 else "custom_fields['tcp_rtt']"),
                     ("country", COLUMNS["country"]),
                 ]
             )
             base_proj.extend(
                 [
-                    ("tcp_rtt", "if(is_amp, toFloat64OrNull(_tcp_rtt), NULL)"),
+                    (
+                        "tcp_rtt",
+                        "if(is_amp, _tcp_rtt, NULL)" if is_v2 else "if(is_amp, toFloat64OrNull(_tcp_rtt), NULL)",
+                    ),
                     ("country", "country"),
                 ]
             )
@@ -2417,16 +2623,23 @@ def _build_network_asn(
             mdd_metro_sql = (
                 _candidate_in_clause(metro_col, mdd_metro_cands, "cand_mdd_metro", candidate_params)
                 if mdd_metro_cands
-                else f"{metro_col} != ''"
+                else metro_not_empty
             )
-            mdd_in_sql = f"custom_fields['delivery_rate'] != '' AND {mdd_metro_sql}"
+            mdd_in_sql = f"{delivery_rate_non_empty} AND {mdd_metro_sql}"
             raw_proj.extend(
                 [
                     ("is_mdd", f"({mdd_in_sql})"),
-                    ("_delivery_rate", "custom_fields['delivery_rate']"),
+                    ("_delivery_rate", delivery_rate_col if is_v2 else "custom_fields['delivery_rate']"),
                 ]
             )
-            base_proj.append(("delivery_rate", "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL)"))
+            base_proj.append(
+                (
+                    "delivery_rate",
+                    "if(is_mdd, _delivery_rate, NULL)"
+                    if is_v2
+                    else "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL)",
+                )
+            )
             sets.append("(metro)")
             prewhere_preds.append(f"({mdd_in_sql})")
         base_proj.extend([("is_b", "is_b"), ("is_w", "is_w")])
@@ -2442,31 +2655,32 @@ def _build_network_asn(
             window_start=window_start,
             window_end=window_end,
             cte_name="raw",
+            table=table,
         )
         base_select = ", ".join(alias if expr == alias else f"{expr} AS {alias}" for alias, expr in base_proj)
         cte = f"{raw_cte}, base AS (SELECT {base_select} FROM raw)"
     else:
         if has_asn:
             if use_flag_asn:
-                proj.append(("asn_str", "custom_fields['asn']"))
+                proj.append(("asn_str", asn_str))
             elif not detailed_cands and isinstance(asn_cands, list) and asn_cands:
-                asn_in = _candidate_in_clause("custom_fields['asn']", asn_cands, "cand_asn", candidate_params)
+                asn_in = _candidate_in_clause(asn_str, asn_cands, "cand_asn", candidate_params)
                 prewhere_preds.append(f"({asn_in})")
                 proj.append(
                     (
                         "asn_str",
-                        f"if({asn_in}, custom_fields['asn'], '')" if has_metro else "custom_fields['asn']",
+                        f"if({asn_in}, {asn_str}, '')" if has_metro else asn_str,
                     )
                 )
             else:
                 proj.append(
                     (
                         "asn_str",
-                        f"if(custom_fields['asn'] != '' AND custom_fields['asn'] IN ({_win_asns_sql()}), custom_fields['asn'], '')",
+                        f"if({asn_str} != '' AND {asn_str} IN ({_win_asns_sql()}), {asn_str}, '')",
                     )
                 )
                 if not detailed_cands:
-                    asn_metro_filters.append("custom_fields['asn'] != ''")
+                    asn_metro_filters.append(asn_not_empty)
         if has_metro:
             if use_flag_metro:
                 proj.append(("metro", metro_col))
@@ -2487,57 +2701,75 @@ def _build_network_asn(
                     )
                 )
                 if not detailed_cands:
-                    asn_metro_filters.append("custom_fields['metro'] != ''")
+                    asn_metro_filters.append(metro_not_empty)
 
         if "network_asn_health" in effective_active:
             nah_in_sql = (
-                _candidate_in_clause("custom_fields['asn']", nah_cands, "cand_nah_asn", candidate_params)
+                _candidate_in_clause(asn_str, nah_cands, "cand_nah_asn", candidate_params)
                 if (detailed_cands and nah_cands)
-                else "custom_fields['asn'] != ''"
+                else asn_not_empty
             )
             if detailed_cands:
                 proj.extend(
                     [
-                        ("ploss", f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"),
-                        ("rtt_var", f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"),
-                        ("retrans", f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"),
+                        (
+                            "ploss",
+                            ploss_col if is_v2 else f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)",
+                        ),
+                        (
+                            "rtt_var",
+                            rtt_var_col if is_v2 else f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)",
+                        ),
+                        (
+                            "retrans",
+                            retrans_col if is_v2 else f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)",
+                        ),
                     ]
                 )
                 prewhere_preds.append(f"({nah_in_sql})")
             else:
                 proj.extend(
                     [
-                        ("ploss", f"if(({nah_in_sql}) AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"),
+                        (
+                            "ploss",
+                            f"if({nah_in_sql}, {ploss_col}, NULL)"
+                            if is_v2
+                            else f"if(({nah_in_sql}) AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)",
+                        ),
                         (
                             "rtt_var",
-                            f"if(({nah_in_sql}) AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)",
+                            f"if({nah_in_sql}, {rtt_var_col}, NULL)"
+                            if is_v2
+                            else f"if(({nah_in_sql}) AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)",
                         ),
                         (
                             "retrans",
-                            f"if(({nah_in_sql}) AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)",
+                            f"if({nah_in_sql}, {retrans_col}, NULL)"
+                            if is_v2
+                            else f"if(({nah_in_sql}) AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)",
                         ),
                     ]
                 )
             sets.append("(asn_str)")
         if "asn_metro_performance" in effective_active:
-            amp_parts = [f"{COLUMNS['country']} = 'US'", "custom_fields['tcp_rtt'] != ''"]
+            amp_parts = [f"{COLUMNS['country']} = 'US'", tcp_rtt_non_empty]
             if detailed_cands:
                 amp_parts.append(
-                    _candidate_in_clause("custom_fields['asn']", amp_asn_cands, "cand_amp_asn", candidate_params)
+                    _candidate_in_clause(asn_str, amp_asn_cands, "cand_amp_asn", candidate_params)
                     if amp_asn_cands
-                    else "custom_fields['asn'] != ''"
+                    else asn_not_empty
                 )
                 amp_parts.append(
                     _candidate_in_clause(metro_col, amp_metro_cands, "cand_amp_metro", candidate_params)
                     if amp_metro_cands
-                    else f"{metro_col} != ''"
+                    else metro_not_empty
                 )
             amp_in_sql = " AND ".join(amp_parts)
             proj.extend(
                 [
                     (
                         "tcp_rtt",
-                        COLUMNS["tcp_rtt"] if detailed_cands else f"if({amp_in_sql}, {COLUMNS['tcp_rtt']}, NULL)",
+                        tcp_rtt_col if detailed_cands else f"if({amp_in_sql}, {tcp_rtt_col}, NULL)",
                     ),
                     ("country", COLUMNS["country"]),
                 ]
@@ -2549,15 +2781,13 @@ def _build_network_asn(
             mdd_metro_sql = (
                 _candidate_in_clause(metro_col, mdd_metro_cands, "cand_mdd_metro", candidate_params)
                 if (detailed_cands and mdd_metro_cands)
-                else f"{metro_col} != ''"
+                else metro_not_empty
             )
-            mdd_in_sql = f"custom_fields['delivery_rate'] != '' AND {mdd_metro_sql}"
+            mdd_in_sql = f"{delivery_rate_non_empty} AND {mdd_metro_sql}"
             proj.append(
                 (
                     "delivery_rate",
-                    COLUMNS["delivery_rate"]
-                    if detailed_cands
-                    else f"if({mdd_in_sql}, {COLUMNS['delivery_rate']}, NULL)",
+                    delivery_rate_col if detailed_cands else f"if({mdd_in_sql}, {delivery_rate_col}, NULL)",
                 )
             )
             sets.append("(metro)")
@@ -2576,6 +2806,7 @@ def _build_network_asn(
             baseline_start=baseline_start,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
     g_asn = "grouping(asn_str)" if has_asn else "toUInt8(1)"
     g_metro = "grouping(metro)" if has_metro else "toUInt8(1)"
@@ -2747,6 +2978,10 @@ def _build_fingerprint_spread_candidates(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
 ) -> str:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     fp = _fp_col(present) or "ja4"
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
     has_cipher = "cipher_spread" in active
@@ -2758,30 +2993,32 @@ def _build_fingerprint_spread_candidates(
         fp_hash_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else ""
         fp_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{fp_col} != '' AND client_ip != ''",
+            row_filter=f"{fp_col} != '' AND {ip_not_empty}",
             prewhere_clause=fp_hash_pre,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
         branches.append(
             f"SELECT 'fp' AS kind, {fp_col} AS k {fp_win_from} "
-            f"GROUP BY {fp_col} HAVING uniqCombined(client_ip) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
+            f"GROUP BY {fp_col} HAVING uniqCombined({ip_expr}) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
         )
     if has_cipher:
         cipher_col = COLUMNS["tls_ciphers_sha"]
         cipher_hash_pre = f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else ""
         cipher_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{cipher_col} != '' AND client_ip != ''",
+            row_filter=f"{cipher_col} != '' AND {ip_not_empty}",
             prewhere_clause=cipher_hash_pre,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
+            table=table,
         )
         branches.append(
             f"SELECT 'cipher' AS kind, {cipher_col} AS k {cipher_win_from} "
-            f"GROUP BY {cipher_col} HAVING uniqCombined(client_ip) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
+            f"GROUP BY {cipher_col} HAVING uniqCombined({ip_expr}) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
         )
     if len(branches) == 1:
         return f"/* insight:batch_fingerprint_spread_candidates */ {branches[0]}"
@@ -2832,11 +3069,15 @@ def _build_fingerprint_spread(
     w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
-    proj: list[tuple[str, str]] = [("ip_h", "cityHash64(client_ip)")]
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+    proj: list[tuple[str, str]] = [("ip_h", f"cityHash64({ip_expr})")]
     if has_fp:
         proj.append((fp, COLUMNS[fp]))
     if has_fp and "residential_fingerprint_dispersion" in active:
-        proj.extend([("asn", COLUMNS["asn"]), ("p_type", COLUMNS["p_type"])])
+        proj.extend([("asn", _column_expr("asn", table)), ("p_type", COLUMNS["p_type"])])
     if has_cipher:
         proj.append(("tls_ciphers_sha", COLUMNS["tls_ciphers_sha"]))
 
@@ -2851,13 +3092,14 @@ def _build_fingerprint_spread(
             fp_hash_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else ""
             fp_win_from = _window_from(
                 filter_clause=filter_clause,
-                row_filter=f"{fp_col} != '' AND client_ip != ''",
+                row_filter=f"{fp_col} != '' AND {ip_not_empty}",
                 prewhere_clause=fp_hash_pre,
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
+                table=table,
             )
-            win_fps = f"SELECT {fp_col} {fp_win_from} GROUP BY {fp_col} HAVING uniqCombined(client_ip) >= 4"
+            win_fps = f"SELECT {fp_col} {fp_win_from} GROUP BY {fp_col} HAVING uniqCombined({ip_expr}) >= 4"
             fp_guard = f"{fp_hash_pre} AND " if fp_hash_pre else f"{fp_col} != '' AND "
             where_preds.append(f"({fp_guard}{fp_col} IN ({win_fps}))")
     if has_cipher:
@@ -2871,14 +3113,15 @@ def _build_fingerprint_spread(
             cipher_hash_pre = f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else ""
             cipher_win_from = _window_from(
                 filter_clause=filter_clause,
-                row_filter=f"{cipher_col} != '' AND client_ip != ''",
+                row_filter=f"{cipher_col} != '' AND {ip_not_empty}",
                 prewhere_clause=cipher_hash_pre,
                 sample_stride=w_stride,
                 window_start=window_start,
                 window_end=window_end,
+                table=table,
             )
             win_ciphers = (
-                f"SELECT {cipher_col} {cipher_win_from} GROUP BY {cipher_col} HAVING uniqCombined(client_ip) >= 4"
+                f"SELECT {cipher_col} {cipher_win_from} GROUP BY {cipher_col} HAVING uniqCombined({ip_expr}) >= 4"
             )
             cipher_guard = f"{cipher_hash_pre} AND " if cipher_hash_pre else f"{cipher_col} != '' AND "
             where_preds.append(f"({cipher_guard}{cipher_col} IN ({win_ciphers}))")
@@ -2900,6 +3143,7 @@ def _build_fingerprint_spread(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        table=table,
     )
     use_sets = has_fp and has_cipher
     g_fp = f"grouping({fp})" if use_sets else ("toUInt8(0)" if has_fp else "toUInt8(1)")
@@ -2996,6 +3240,8 @@ def _build_beaconing(
     filter_clause: str,
     row_sample_stride: int = 1,
 ) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    ip_expr = _column_expr("ip", table)
     fp = _fp_col(present) or "ja4"
     stride = max(1, row_sample_stride)
     bot_filter = "NOT (ua != '' AND match(ua, {bot_ua_regex:String}))"
@@ -3003,9 +3249,8 @@ def _build_beaconing(
         "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
         "CAST([], 'Array(Int64)')) AS gaps_arr"
     )
-    proj = [("sec", COLUMNS["sec"]), ("ip", COLUMNS["ip"]), ("ua", COLUMNS["ua"]), (fp, COLUMNS[fp])]
+    proj = [("sec", COLUMNS["sec"]), ("ip", ip_expr), ("ua", COLUMNS["ua"]), (fp, COLUMNS[fp])]
     if stride > 1:
-        ip_expr = COLUMNS["ip"]
         fp_expr = COLUMNS[fp]
         ip_keep = f"({ip_expr} != '' AND cityHash64({ip_expr}) % {stride} = 0)"
         fp_keep = f"({fp_expr} != '' AND cityHash64({fp_expr}) % {stride} = 0)"
@@ -3049,6 +3294,7 @@ def _build_beaconing(
         row_filter=row_filter,
         prewhere_clause=prewhere_clause,
         filter_clause=filter_clause,
+        table=table,
     )
     sql = (
         f"{cte}, {meta_sql}"

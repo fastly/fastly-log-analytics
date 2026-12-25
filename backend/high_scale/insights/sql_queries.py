@@ -11,8 +11,18 @@ from typing import Any
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates
 from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.insight_definitions import insight_result_limit
-from backend.high_scale._common import clickhouse_string_literal, pk_range_or_expr, visible_fact_clauses
+from backend.high_scale._common import (
+    _V2_FLOAT_NULL_KEYS,
+    _V2_INT_CF_KEYS,
+    _V2_TYPED_CF_KEYS,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
+    clickhouse_string_literal,
+    pk_range_or_expr,
+    v2_typed_cf_string_expr,
+    visible_fact_clauses,
+)
 from backend.high_scale.sampling import (
     clickhouse_sample_weight_sql,
     weight_clickhouse_counts,
@@ -98,14 +108,160 @@ for _catalog_entry in _LOG_FIELD_CATALOG:
     else:
         COLUMNS[_fid] = f"custom_fields['{_fid}']"
 
+_V2_SAMPLE_WEIGHT_SQL = (
+    "ifNull(if(isFinite(`_cf_sample_prob`) "
+    "AND `_cf_sample_prob` > 0 "
+    "AND `_cf_sample_prob` <= 1, "
+    "1.0 / `_cf_sample_prob`, 1.0), 1.0)"
+)
+_V2_COLUMNS: dict[str, str] = {
+    "ip": REQUEST_FACTS_V2_CLIENT_IP_SQL,
+    "status": "toInt32(`_cf_status`)",
+    "ost": "toInt32(`_cf_ost`)",
+    "elapsed": "toFloat64(`_cf_elapsed`)",
+    "ottfb": "toFloat64(`_cf_ottfb`)",
+    "oconnect_ms": "toFloat64(`_cf_oconnect_ms`)",
+    "oretries": "toInt32(`_cf_oretries`)",
+    "asn": "toInt64(`_cf_asn`)",
+    "metro": "ifNull(toString(`_cf_metro`), '')",
+    "delivery_rate": "toFloat64(`_cf_delivery_rate`)",
+    "resp_bytes": "toInt64(`_cf_resp_bytes`)",
+    "req_header_bytes": "ifNull(toInt64(`_cf_req_header_bytes`), toInt64(0))",
+    "conn_requests": "toInt64(`_cf_conn_requests`)",
+    "edge": "multiIf(`_cf_edge` = 1, 'true', `_cf_edge` = 0, 'false', '')",
+    "ploss": "`_cf_ploss`",
+    "rtt_var": "toFloat64(`_cf_rtt_var`)",
+    "retrans": "toFloat64(`_cf_retrans`)",
+    "ttl": "`_cf_ttl`",
+    "hits": "toFloat64(`_cf_hits`)",
+    "age": "`_cf_age`",
+    "lat": "`_cf_lat`",
+    "lon": "`_cf_lon`",
+    "tcp_rtt": "toFloat64(`_cf_tcp_rtt`)",
+}
+for _col_id, _col_expr in COLUMNS.items():
+    if _col_id in _V2_COLUMNS or _col_id not in _V2_TYPED_CF_KEYS:
+        continue
+    if _col_id in _V2_INT_CF_KEYS and _col_expr.startswith("toInt64OrNull("):
+        _V2_COLUMNS[_col_id] = f"toInt64(`_cf_{_col_id}`)"
+    elif _col_id in _V2_INT_CF_KEYS and _col_expr.startswith("toFloat64OrNull("):
+        _V2_COLUMNS[_col_id] = f"toFloat64(`_cf_{_col_id}`)"
+    elif _col_id in _V2_FLOAT_NULL_KEYS and _col_expr.startswith("toFloat64OrNull("):
+        _V2_COLUMNS[_col_id] = f"`_cf_{_col_id}`"
+    elif _col_id in _V2_FLOAT_NULL_KEYS and _col_expr.startswith("toInt64OrNull("):
+        _V2_COLUMNS[_col_id] = f"toInt64(`_cf_{_col_id}`)"
+    elif (_typed_str := v2_typed_cf_string_expr(_col_id)) is not None:
+        _V2_COLUMNS[_col_id] = _typed_str
+
+
+def _is_v2_table(table: str | None = None) -> bool:
+    return (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
+
+
+def _sample_weight_sql(table: str | None = None) -> str:
+    return _V2_SAMPLE_WEIGHT_SQL if _is_v2_table(table) else clickhouse_sample_weight_sql()
+
+
+def _column_expr(column: str, table: str | None = None) -> str:
+    if _is_v2_table(table) and column in _V2_COLUMNS:
+        return _V2_COLUMNS[column]
+    return COLUMNS[column]
+
+
+def _stale_chrome_in_window_sql(table: str) -> str:
+    if table != REQUEST_FACTS_V2_TABLE:
+        return _STALE_CHROME_IN_WINDOW
+    scope = " AND ".join(visible_fact_clauses("request", table=table))
+    return (
+        r"chrome_version IN (SELECT extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') FROM "
+        f"{table} PREWHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__ WHERE {_STALE_CHROME_WIN_FILTER} "
+        f"GROUP BY 1 HAVING sum({_sample_weight_sql(table)})__W_SCALE__ >= 500)"
+    )
+
+
+def _shield_in_window_sql(table: str) -> str:
+    if table != REQUEST_FACTS_V2_TABLE:
+        return _SHIELD_IN_WINDOW
+    scope = " AND ".join(visible_fact_clauses("request", table=table))
+    return (
+        f"(SELECT count() FROM (SELECT 1 FROM {table} "
+        f"PREWHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        "AND event_timestamp < {window_end:DateTime64(3)} "
+        "WHERE `_cf_edge` = 1 "
+        "AND custom_fields['rid'] != '' AND isNotNull(`_cf_ottfb`) "
+        f"GROUP BY custom_fields['pop'] HAVING sum({_sample_weight_sql(table)}) >= 5 LIMIT 1)) > 0"
+    )
+
+
+def _prewhere_for_table(insight_id: str, prewhere: str, table: str) -> str:
+    if not prewhere or table != REQUEST_FACTS_V2_TABLE:
+        return prewhere
+    if insight_id == "request_size_anomaly":
+        return "isNotNull(`_cf_req_header_bytes`) AND isNotNull(client_ip)"
+    if insight_id == "connection_abuse":
+        return "isNotNull(`_cf_conn_requests`) AND isNotNull(client_ip)"
+    if insight_id == "network_asn_health":
+        return "isNotNull(`_cf_asn`)"
+    if insight_id == "shield_path_degradation":
+        return "isNotNull(`_cf_ottfb`) AND `_cf_edge` = 1 AND custom_fields['rid'] != ''"
+    if insight_id == "repeated_patterns":
+        return "isNotNull(client_ip)"
+    if insight_id == "impossible_distance":
+        return (
+            prewhere.replace("custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')", "`_cf_edge` = 1")
+            .replace("custom_fields['tcp_rtt'] != ''", "isNotNull(`_cf_tcp_rtt`)")
+            .replace("custom_fields['lat'] != ''", "isNotNull(`_cf_lat`)")
+            .replace("custom_fields['lon'] != ''", "isNotNull(`_cf_lon`)")
+            .replace(
+                "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100",
+                "`_cf_tcp_rtt` > 0 AND `_cf_tcp_rtt` <= 100100",
+            )
+        )
+    return prewhere
+
+
+def _row_filter_for_table(insight_id: str, row_filter: str, table: str) -> str:
+    if not row_filter or table != REQUEST_FACTS_V2_TABLE:
+        return row_filter
+    if insight_id == "shield_path_degradation":
+        return row_filter.replace(_SHIELD_IN_WINDOW, _shield_in_window_sql(table)).replace(
+            "custom_fields['ottfb'] != ''", "isNotNull(`_cf_ottfb`)"
+        )
+    if insight_id == "stale_browser_version":
+        return row_filter.replace(_STALE_CHROME_IN_WINDOW, _stale_chrome_in_window_sql(table))
+    return row_filter
+
+
+def _detection_sql_for_table(insight_id: str, body_sql: str, table: str) -> str:
+    if table != REQUEST_FACTS_V2_TABLE or insight_id != "shield_path_degradation":
+        return body_sql
+    return body_sql.replace(
+        "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
+        "toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts PREWHERE __SHIELD_PREWHERE__ "
+        "AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') AND custom_fields['prid'] != '' "
+        "AND custom_fields['ottfb'] != '' WHERE toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL",
+        "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
+        "toFloat64(`_cf_ottfb`) AS ottfb FROM request_facts_v2 PREWHERE __SHIELD_PREWHERE__ "
+        "AND `_cf_edge` = 0 AND custom_fields['prid'] != '' "
+        "AND isNotNull(`_cf_ottfb`) WHERE isNotNull(`_cf_ottfb`)",
+    )
+
+
 _HIT, _CACHEABLE = ch_ratio_predicates("hit_ratio", "cache")
 _PASS = ch_outcome_in("cache", "pass")
 _P95 = "quantileTDigestIf(0.95)"
 COMPRESSION_SCAN_MAX_ROWS = 1_000_000
 
 
-def compression_snapshot_sql(scope: str, *, sample_clause: str = "") -> str:
+def compression_snapshot_sql(scope: str, *, sample_clause: str = "", table: str | None = None) -> str:
     """Derive coverage and rates from one bounded fact stream, without sampled proof."""
+    target = request_facts_read_table() if table is None else table
+    encoding_captured = (
+        "toString(`_cf__fla_encoding_captured_v1`)"
+        if target == REQUEST_FACTS_V2_TABLE
+        else "custom_fields['_fla_encoding_captured_v1']"
+    )
     eligible = "status = 200 AND resp_bytes >= 1024 AND url != '' AND match(url, {compress_regex:String})"
     uncompressed = "NOT multiSearchAnyCaseInsensitive(encoding, ['gzip', 'br', 'zstd', 'deflate'])"
     return (
@@ -127,11 +283,11 @@ def compression_snapshot_sql(scope: str, *, sample_clause: str = "") -> str:
         f"sumIf(1.0 / sample_prob, NOT is_w AND {eligible} AND {uncompressed}) AS b_uncompressed "
         "FROM (SELECT "
         "url, event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
-        f"{COLUMNS['status']} AS status, {COLUMNS['resp_bytes']} AS resp_bytes, "
+        f"{_column_expr('status', target)} AS status, {_column_expr('resp_bytes', target)} AS resp_bytes, "
         "custom_fields['resp_header_content_encoding'] AS encoding, "
-        "custom_fields['_fla_encoding_captured_v1'] AS encoding_captured, "
-        f"assumeNotNull(1.0 / ({clickhouse_sample_weight_sql()})) AS sample_prob "
-        f"FROM request_facts PREWHERE {scope} "
+        f"{encoding_captured} AS encoding_captured, "
+        f"assumeNotNull(1.0 / ({_sample_weight_sql(target)})) AS sample_prob "
+        f"FROM {target} PREWHERE {scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         "AND event_timestamp < {window_end:DateTime64(3)}"
         f"{sample_clause} "
@@ -1133,9 +1289,11 @@ def botnet_grouping(fingerprint_column: str) -> Detection:
     return Detection(("ip", fingerprint_column), _fingerprint_spread(fingerprint_column, with_ratio=True))
 
 
-def rewrite_materialized_cf(sql: str, params: Mapping[str, Any] | None = None, *, use_cf: bool = False) -> str:
+def rewrite_materialized_cf(
+    sql: str, params: Mapping[str, Any] | None = None, *, use_cf: bool = False, table: str | None = None
+) -> str:
     """Rewrite known ``custom_fields[...]`` references to materialized ``_cf_*`` columns when enabled."""
-    return rewrite_materialized_cf_sql(sql, params) if use_cf else sql
+    return rewrite_materialized_cf_sql(sql, params, table=table) if use_cf else sql
 
 
 def _base_sql(
@@ -1153,10 +1311,16 @@ def _base_sql(
     constant_sample_weight: bool = False,
     row_sample_stride: int = 1,
     row_sample_exact: bool = False,
+    table: str | None = None,
 ) -> str:
-    projection = ", ".join(f"{COLUMNS[column]} AS {column}" for column in detection.columns)
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    prewhere_sql = _prewhere_for_table(insight_id, detection.prewhere, target)
+    row_filter_sql = _row_filter_for_table(insight_id, detection.row_filter, target)
+    projection = ", ".join(f"{_column_expr(column, target)} AS {column}" for column in detection.columns)
     lower = "{window_start:DateTime64(3)}" if detection.window_only else "{baseline_start:DateTime64(3)}"
-    scope = " AND ".join(visible_fact_clauses("request"))
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    sample_weight_inline = _sample_weight_sql(target)
     b_stride = (
         baseline_sample_stride(baseline_hours) if (detection.baseline_sampled and not detection.window_only) else 1
     )
@@ -1191,12 +1355,12 @@ def _base_sql(
     if window_start is not None and insight_id in ("request_size_anomaly", "connection_abuse"):
         col_name = "req_header_bytes" if insight_id == "request_size_anomaly" else "conn_requests"
         win_floor = 3 if insight_id == "request_size_anomaly" else 5
-        cnt_expr = f"sum({_INLINE_SAMPLE_WEIGHT})" if (weight_counts and not constant_sample_weight) else "count()"
+        cnt_expr = f"sum({sample_weight_inline})" if (weight_counts and not constant_sample_weight) else "count()"
         win_ip_sql = (
-            f"SELECT client_ip FROM request_facts PREWHERE {scope} "
+            f"SELECT client_ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-            f"AND ({detection.prewhere}) WHERE {COLUMNS[col_name]} > 0 "
+            f"AND ({prewhere_sql}) WHERE {_column_expr(col_name, target)} > 0 "
             f"GROUP BY client_ip HAVING {cnt_expr}{w_scale} >= {win_floor}"
         )
         cand_prewhere = f" AND client_ip IN ({win_ip_sql})"
@@ -1205,48 +1369,66 @@ def _base_sql(
     elif insight_id == "connection_abuse":
         cand_filter_fallback = "WHERE ip IN (SELECT ip FROM base WHERE is_w GROUP BY ip HAVING count() >= 5)"
     elif insight_id == "crawler_disparity":
-        ua_col = COLUMNS["ua"]
-        rb_raw = "custom_fields['resp_bytes']"
+        ua_col = _column_expr("ua", target)
+        if is_v2:
+            bot_rb = "if(is_bot_ua, ifNull(toInt64(`_cf_resp_bytes`), toInt64(0)), toInt64(0))"
+        else:
+            rb_raw = "custom_fields['resp_bytes']"
+            bot_rb = f"if(is_bot_ua AND {rb_raw} != '', coalesce(toInt64OrNull({rb_raw}), toInt64(0)), toInt64(0))"
         projection = (
-            f"{ua_col} AS ua, {COLUMNS['referer']} AS referer, {COLUMNS['ip']} AS ip, "
+            f"{ua_col} AS ua, {_column_expr('referer', target)} AS referer, {_column_expr('ip', target)} AS ip, "
             f"multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua, "
-            f"if(is_bot_ua AND {rb_raw} != '', coalesce(toInt64OrNull({rb_raw}), toInt64(0)), toInt64(0)) AS bot_resp_bytes"
+            f"{bot_rb} AS bot_resp_bytes"
         )
     elif insight_id == "low_and_slow":
-        projection = f"{COLUMNS['ip']} AS ip, {COLUMNS['url']} AS url, toUnixTimestamp(event_timestamp) AS sec"
-    elif insight_id == "network_asn_health":
-        ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
-        rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
-        retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
         projection = (
-            f"{COLUMNS['asn']} AS asn, {ploss_expr} AS ploss, {rtt_var_expr} AS rtt_var, {retrans_expr} AS retrans"
+            f"{_column_expr('ip', target)} AS ip, {_column_expr('url', target)} AS url, "
+            "toUnixTimestamp(event_timestamp) AS sec"
+        )
+    elif insight_id == "network_asn_health":
+        if is_v2:
+            ploss_expr = "`_cf_ploss`"
+            rtt_var_expr = "toFloat64(`_cf_rtt_var`)"
+            retrans_expr = "toFloat64(`_cf_retrans`)"
+        else:
+            ploss_expr = f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL)"
+            rtt_var_expr = f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL)"
+            retrans_expr = f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL)"
+        projection = (
+            f"{_column_expr('asn', target)} AS asn, {ploss_expr} AS ploss, "
+            f"{rtt_var_expr} AS rtt_var, {retrans_expr} AS retrans"
         )
     elif window_start is not None and insight_id == "orphaned_deep_crawl":
-        ref_col = COLUMNS["referer"]
+        ref_col = _column_expr("referer", target)
         od_ref_cond = (
             f"(({ref_col} = '' AND (bitAnd(capture_v1, 32768) != 0 "
             f"OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR {ref_col} = '-')"
-            if "mapContains(custom_fields, 'referer')" in detection.row_filter
+            if "mapContains(custom_fields, 'referer')" in row_filter_sql
             else f"(({ref_col} = '' AND bitAnd(capture_v1, 32768) != 0) OR {ref_col} = '-')"
         )
+        ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
         win_od_sql = (
-            f"SELECT client_ip FROM request_facts PREWHERE {scope} "
+            f"SELECT client_ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             "AND event_timestamp < {window_end:DateTime64(3)} "
-            f"AND ({detection.prewhere}) "
+            f"{ip_guard}AND ({prewhere_sql}) "
             "WHERE startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 "
             f"AND {od_ref_cond} GROUP BY client_ip HAVING count() >= 50 AND uniqExact(url) >= 10"
         )
-        cand_prewhere = f" AND client_ip IN ({win_od_sql})"
+        cand_prewhere = (
+            f" AND isNotNull(client_ip) AND client_ip IN ({win_od_sql})"
+            if is_v2
+            else f" AND client_ip IN ({win_od_sql})"
+        )
 
     if insight_id == "new_probe_urls":
         projection = (
-            f"url AS url, if(event_timestamp >= {{window_start:DateTime64(3)}}, {COLUMNS['status']}, "
+            f"url AS url, if(event_timestamp >= {{window_start:DateTime64(3)}}, {_column_expr('status', target)}, "
             "CAST(NULL, 'Nullable(Int32)')) AS status"
         )
-        row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
+        row_filter = f" AND ({row_filter_sql})" if row_filter_sql else ""
         lead_cte = (
-            f"probe_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {detection.prewhere} "
+            f"probe_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {prewhere_sql} "
             f"WHERE {scope} AND event_timestamp >= {lower} "
             "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND url != ''{row_filter} "
@@ -1254,26 +1436,26 @@ def _base_sql(
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )
         from_clause = (
-            f"FROM request_facts PREWHERE url IN (SELECT url FROM probe_w_urls) WHERE {scope} "
+            f"FROM {target} PREWHERE url IN (SELECT url FROM probe_w_urls) WHERE {scope} "
             f"AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
         )
     elif insight_id == "error_spikes":
         lead_cte = (
-            f"err_w_urls AS (SELECT DISTINCT url FROM request_facts PREWHERE {COLUMNS['status']} >= 500 "
+            f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
             f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
         )
         where_clause = (
-            f" WHERE ({detection.row_filter}) AND url IN (SELECT url FROM err_w_urls)"
-            if detection.row_filter
+            f" WHERE ({row_filter_sql}) AND url IN (SELECT url FROM err_w_urls)"
+            if row_filter_sql
             else " WHERE url IN (SELECT url FROM err_w_urls)"
         )
         from_clause = (
-            f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
+            f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
-    elif detection.prewhere:
-        row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
+    elif prewhere_sql:
+        row_filter = f" AND ({row_filter_sql})" if row_filter_sql else ""
         if insight_id == "repeated_patterns" or (
             window_start is not None
             and insight_id
@@ -1287,41 +1469,43 @@ def _base_sql(
                 "network_asn_health",
             )
         ):
-            where_filter = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
+            where_filter = f" WHERE ({row_filter_sql})" if row_filter_sql else ""
             pre_order = (
-                f" AND ({detection.prewhere}){cand_prewhere}"
+                f" AND ({prewhere_sql}){cand_prewhere}"
                 if insight_id == "request_size_anomaly"
-                else f"{cand_prewhere} AND ({detection.prewhere})"
+                else f"{cand_prewhere} AND ({prewhere_sql})"
             )
             from_clause = (
-                f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
+                f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
                 f"{pre_order}{where_filter}"
             )
         else:
+            ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
             entity_sample = (
-                f" AND client_ip != '' AND cityHash64({COLUMNS['ip']}) % {max(1, row_sample_stride)} = 0"
+                f" AND {ip_non_empty} AND cityHash64({_column_expr('ip', target)}) % {max(1, row_sample_stride)} = 0"
                 if insight_id == "low_and_slow" and row_sample_stride > 1
                 else ""
             )
             from_clause = (
-                f"FROM request_facts PREWHERE {detection.prewhere} WHERE {scope} AND event_timestamp >= {lower} "
+                f"FROM {target} PREWHERE {prewhere_sql} WHERE {scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{entity_sample}{row_filter}"
             )
     else:
-        where_clause = f" WHERE ({detection.row_filter})" if detection.row_filter else ""
+        where_clause = f" WHERE ({row_filter_sql})" if row_filter_sql else ""
         from_clause = (
-            f"FROM request_facts PREWHERE {scope} AND event_timestamp >= {lower} "
+            f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
-    body_sql = weight_clickhouse_counts(detection.sql) if weight_counts else detection.sql
+    det_sql = _detection_sql_for_table(insight_id, detection.sql, target)
+    body_sql = weight_clickhouse_counts(det_sql) if weight_counts else det_sql
     body_sql = body_sql.replace("__CAND_FILTER__", cand_filter_fallback)
     if "__SHIELD_PREWHERE__" in body_sql:
         shield_prewhere = (
             f"{scope} AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
         )
         body_sql = body_sql.replace("__SHIELD_PREWHERE__", shield_prewhere)
-    sample_weight_sql = "1.0" if constant_sample_weight else clickhouse_sample_weight_sql()
+    sample_weight_sql = "1.0" if constant_sample_weight else sample_weight_inline
     sql = (
         f"/* insight:{insight_id} */ WITH {lead_cte}base AS (SELECT {projection}, "
         f"{sample_weight_sql} AS _sample_weight, "
@@ -1330,9 +1514,9 @@ def _base_sql(
         f"{from_clause}) {body_sql}"
     )
     if constant_sample_weight:
-        sql = sql.replace(f"sum({_INLINE_SAMPLE_WEIGHT})", "count()")
+        sql = sql.replace(f"sum({sample_weight_inline})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
-    return rewrite_materialized_cf(sql, params, use_cf=use_cf)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
 def crawler_disparity_site_total_sql(
@@ -1344,8 +1528,10 @@ def crawler_disparity_site_total_sql(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     row_sample_exact: bool = False,
+    table: str | None = None,
 ) -> str:
     """Window egress byte total used only when ``crawler_disparity`` returns candidate rows."""
+    target = request_facts_read_table() if table is None else table
     base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
     w_stride = max(base_w_stride, max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
@@ -1359,14 +1545,20 @@ def crawler_disparity_site_total_sql(
         if w_stride > 1
         else ""
     )
+    resp_bytes_expr = (
+        "ifNull(toInt64(`_cf_resp_bytes`), toInt64(0))"
+        if target == REQUEST_FACTS_V2_TABLE
+        else "toInt64OrZero(custom_fields['resp_bytes'])"
+    )
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
     sql = (
         "/* insight:crawler_disparity_site_totals */ "
-        f"SELECT greatest(sum(toInt64OrZero(custom_fields['resp_bytes'])){w_scale}, 1) AS site_resp_total "
-        f"FROM request_facts PREWHERE {_CRAWLER_WIN_SCOPE} "
+        f"SELECT greatest(sum({resp_bytes_expr}){w_scale}, 1) AS site_resp_total "
+        f"FROM {target} PREWHERE {scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}"
     )
-    return rewrite_materialized_cf(sql, params, use_cf=use_cf)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
 def _detection_for(insight_id: str, enabled_fields: AbstractSet[str]) -> Detection | None:
