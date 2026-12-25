@@ -884,8 +884,11 @@ def test_assets_and_cmcd_folded_queries_execute_in_chdb() -> None:
     from backend.high_scale import ingest_controller as hs_svc
     from backend.high_scale.capture import capture_mask
 
+    db_name = f"cmcd_rum_{uuid4().hex[:12]}"
     sess = chdb.session.Session()
     try:
+        sess.query(f"CREATE DATABASE {db_name}")
+        sess.query(f"USE {db_name}")
         sess.query(
             """
             CREATE TABLE high_scale_batch_publications (
@@ -1002,7 +1005,10 @@ def test_assets_and_cmcd_folded_queries_execute_in_chdb() -> None:
         assert cmcd_model.rebuffer_by_country[0].country == "US"
         assert cmcd_model.rebuffer_by_asn[0].asn == 7922
     finally:
-        sess.close()
+        try:
+            sess.query(f"DROP DATABASE IF EXISTS {db_name}")
+        finally:
+            sess.close()
 
 
 @_skip_unless_real_ch

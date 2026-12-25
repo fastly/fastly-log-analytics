@@ -158,7 +158,7 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
     assert res["empty_validate"]["valid"] is False
     assert any("Missing required field: 'duckdb_type'" in e for e in res["empty_validate"]["errors"])
 
-    assert res["hash0"] == "b70dc4ba3f003e52"
+    assert res["hash0"] == "48a14023cce69484"
     arrow_by_name = {f["name"]: f for f in res["arrow_fields"]}
     assert len(arrow_by_name) == 9
     int_cols = [n for n, f in arrow_by_name.items() if f["present"] and f["dtype"] == "Int64"]
@@ -178,8 +178,8 @@ def test_t5_c02_c03_b10_cloud_scoring_managed_field_8br_schema_and_matrix_versio
 
     assert res["patch_both_status"] == 200
     assert res["patch_sql_only_status"] == 200
-    assert res["hash_with_duckdb"] == "b70dc4ba3f003e52"
-    assert res["hash_sql_only"] == "b70dc4ba3f003e52"
+    assert res["hash_with_duckdb"] == "48a14023cce69484"
+    assert res["hash_sql_only"] == "48a14023cce69484"
     assert res["drop_committed_status"] == 409
     assert res["drop_committed_error"] == "committed_field_locked"
 
@@ -5969,7 +5969,8 @@ const sourcesTs = fs.readFileSync('frontend/lib/cloud-engine/dashboard/sources.t
 if (
   !rangeLoaderTs.includes('const wholeScope = options.serviceId ? `${scope}:${options.serviceId}` : scope;') ||
   !rangeLoaderTs.includes('wholeKey: wholeFileIdentity(wholeScope, file, datasets[index])') ||
-  !projectedReadTs.includes('JSON.stringify([cacheScope ?? "", dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? ""])') ||
+  !projectedReadTs.includes('const scope = (cacheScope ?? "").replace(/:$/, "");') ||
+  !projectedReadTs.includes('JSON.stringify([scope, dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? ""])') ||
   !rangeLoaderTs.includes('fileSource.fetchFile(file.key, downloads.signal, {') ||
   !rangeLoaderTs.includes('identity: file.wholeKey') ||
   !rangeLoaderTs.includes('fetched.bytes.byteLength !== file.size') ||

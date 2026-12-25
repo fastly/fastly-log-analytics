@@ -1254,6 +1254,8 @@ def _strip_test_timings(obj: Any) -> Any:
                 "debug_queries",
                 "debug_calls",
                 "debug_sqlite",
+                "debug_postgres",
+                "_debug_postgres",
                 "response_cache",
                 "cache_state",
                 "is_cached",
