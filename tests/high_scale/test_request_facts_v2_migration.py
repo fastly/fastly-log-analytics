@@ -502,3 +502,133 @@ def test_verify_parity_fails_on_tampered_row_and_cli_modes(
         tampered = json.loads(capsys.readouterr().out)
         assert tampered["ok"] is False
         assert tampered["parity"]["mismatches"][0]["diff_fields"] == ["row_hash_xor"]
+
+
+def _seed_publication(db: Any, service_id: str, batch_id: str, state: str) -> None:
+    db.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+        "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+        f"('{batch_id}', '{service_id}', 'request', 'g1', 'd1', 1, 1, 1, '{state}', 1, "
+        "toDateTime64('2026-12-25 13:00:00.000', 3, 'UTC'))"
+    )
+
+
+def test_shared_v2_helpers_fences_ipv6_filters_and_sampling_on_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+    from backend.high_scale._common import (
+        REQUEST_TIMESTAMP_SQL,
+        build_clickhouse_filters,
+        build_published_facts_where,
+        request_timestamp_sql,
+        visible_fact_clauses,
+        visible_publication_fence_sql,
+        visible_rollup_publication_fence_sql,
+    )
+    from backend.high_scale.sampling import clickhouse_sample_weight_sql
+
+    # Flag OFF preserves v1 SQL byte-for-byte.
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    assert request_timestamp_sql() == REQUEST_TIMESTAMP_SQL
+    assert request_timestamp_sql("request_facts_v2") == "event_timestamp"
+    assert "publication_state='visible'" in visible_publication_fence_sql("request")
+    assert "publication_state='visible'" in visible_fact_clauses("request")
+    assert "publication_state='visible'" not in visible_publication_fence_sql("request", table="request_facts_v2")
+    assert "publication_state='visible'" not in visible_publication_fence_sql(table="request_facts_v2")
+    assert visible_publication_fence_sql("request", table="request_facts_v2") == visible_rollup_publication_fence_sql(
+        "request"
+    )
+    assert visible_fact_clauses("request", table="request_facts_v2") == [
+        "service_id={service_id:String}",
+        visible_rollup_publication_fence_sql("request"),
+    ]
+    v1_where, _ = build_published_facts_where("svc-ip", None, None)
+    assert "publication_state='visible'" in v1_where
+
+    # Flag ON drops row-level publication_state for request only, keeping other domains and explicit v1 untouched.
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    assert request_timestamp_sql() == "event_timestamp"
+    assert request_timestamp_sql("request_facts") == REQUEST_TIMESTAMP_SQL
+    assert visible_publication_fence_sql("request") == visible_rollup_publication_fence_sql("request")
+    assert "publication_state='visible'" in visible_publication_fence_sql(None)
+    assert "publication_state='visible'" in visible_publication_fence_sql("rum_vitals")
+    assert "publication_state='visible'" in visible_publication_fence_sql("request_aggregate")
+    assert "publication_state='visible'" in visible_publication_fence_sql("request", table="request_facts")
+    assert "publication_state='visible'" in visible_fact_clauses("rum_vitals")
+    assert "publication_state='visible'" in visible_fact_clauses("request", table="request_facts")
+    assert visible_fact_clauses("request") == [
+        "service_id={service_id:String}",
+        visible_rollup_publication_fence_sql("request"),
+    ]
+    flag_on_default_filter_sql, _ = build_clickhouse_filters({"client_ip": {"values": ["1.2.3.4"]}})
+    assert "IPv6NumToString" not in flag_on_default_filter_sql
+
+    with _isolated_chdb() as db:
+        _exec_ddl_file(db, "publication_schema.sql", only_table="high_scale_batch_publications")
+        client = _EmbeddedMigrationClient(db)
+        now = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=1)
+        ts = h1.strftime("%Y-%m-%d %H:10:00.250")
+        _insert_v1_rows(
+            db,
+            [
+                _base_v1_row("svc-s", _E1, ts, _B1, client_ip="1.2.3.4", custom_fields={"sample_prob": "0.25"}),
+                _base_v1_row("svc-s", _E2, ts, _B1, client_ip="2001:db8::1", custom_fields={"sample_prob": "0"}),
+                _base_v1_row("svc-s", _E3, ts, _B1, client_ip="", custom_fields={}),
+                _base_v1_row("svc-s", _E4, ts, _B2, client_ip="1.2.3.4", publication_state="pending"),
+            ],
+        )
+        _seed_publication(db, "svc-s", _B1, "visible")
+        _seed_publication(db, "svc-s", _B2, "pending")
+        report = mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True)
+        assert report.ok is True
+
+        # Batch-level fence on request_facts_v2 shows _B1 and hides pending _B2 with zero publication_state error.
+        where_sql, params = build_published_facts_where("svc-s", None, None, table="request_facts_v2")
+        assert "publication_state='visible'" not in where_sql
+        rows = client.execute(
+            f"SELECT toString(event_id) AS event_id FROM request_facts_v2 WHERE {where_sql} ORDER BY event_id",
+            params,
+        )
+        assert [r["event_id"] for r in rows] == [_E1, _E2, _E3]
+
+        # Flag-ON default filter SQL without table= still executes cleanly against v1 request_facts.
+        v1_ip_where, v1_ip_params = build_published_facts_where(
+            "svc-s", None, None, {"client_ip": {"values": ["1.2.3.4"]}}
+        )
+        v1_ip_rows = client.execute(
+            f"SELECT toString(event_id) AS event_id FROM request_facts WHERE {v1_ip_where}",
+            v1_ip_params,
+        )
+        assert [r["event_id"] for r in v1_ip_rows] == [_E1]
+
+        # Explicit table="request_facts_v2" handles IPv4, IPv6, NULL, exclude, invalid IP, regex, and numeric modes.
+        def _run_ip_filter(flt: dict[str, Any]) -> list[str]:
+            w, p = build_published_facts_where("svc-s", None, None, flt, table="request_facts_v2")
+            res = client.execute(
+                f"SELECT toString(event_id) AS event_id FROM request_facts_v2 WHERE {w} ORDER BY event_id",
+                p,
+            )
+            return [r["event_id"] for r in res]
+
+        assert _run_ip_filter({"client_ip": {"values": ["1.2.3.4"]}}) == [_E1]
+        assert _run_ip_filter({"ip": {"values": ["2001:db8::1"]}}) == [_E2]
+        assert _run_ip_filter({"client_ip": {"values": [None]}}) == [_E3]
+        assert _run_ip_filter({"client_ip": {"mode": "exclude", "values": ["1.2.3.4"]}}) == [_E2, _E3]
+        assert _run_ip_filter({"client_ip": {"values": ["not-an-ip"]}}) == []
+        assert _run_ip_filter({"client_ip": {"mode": "exclude", "values": ["not-an-ip"]}}) == [_E1, _E2, _E3]
+        assert _run_ip_filter({"client_ip": {"mode": "~", "values": [r"^1\.2\."]}}) == [_E1]
+        assert _run_ip_filter({"client_ip": {"mode": "!~", "values": [r"^1\.2\."]}}) == [_E2, _E3]
+        assert _run_ip_filter({"client_ip": {"mode": ">", "values": [0]}}) == []
+
+        # Sample weight SQL survives rewrite_materialized_cf_sql on request_facts_v2 and computes exact weights in chdb.
+        weight_expr = clickhouse_sample_weight_sql()
+        sample_sql = (
+            f"SELECT toString(event_id) AS event_id, {weight_expr} AS w "
+            f"FROM request_facts_v2 WHERE {where_sql} ORDER BY event_id"
+        )
+        rewritten = rewrite_materialized_cf_sql(sample_sql, params, table="request_facts_v2")
+        assert "`_cf_sample_prob`" not in rewritten
+        assert "custom_fields['sample_prob']" in rewritten
+        weights = {r["event_id"]: float(r["w"]) for r in client.execute(rewritten, params)}
+        assert weights == {_E1: 4.0, _E2: 1.0, _E3: 1.0}

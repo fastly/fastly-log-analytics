@@ -79,3 +79,100 @@ def test_drain_handles_multiple_empty_token_urls_without_zero_division():
         drain.train(pre_mask_url(url))
     assert drain.seq_dist([], []) == 1.0
     assert len(drain.clusters) == 1
+
+
+def test_get_patterns_respects_request_facts_v2_read_flag_and_runs_on_chdb(monkeypatch):
+    import json
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from uuid import uuid4
+
+    from backend.core.clickhouse.params import _date_value
+    from backend.high_scale import request_facts_v2_migration as mig
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+    from backend.high_scale.patterns import get_patterns
+    from backend.repositories.patterns import PatternsRequest
+
+    # Flag OFF targets request_facts with row-level publication_state='visible'.
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    mock_client = MagicMock()
+    mock_client.execute.return_value = []
+    mock_client._has_materialized_cf_columns.return_value = False
+    get_patterns(
+        SimpleNamespace(service_id="svc-pat", client=mock_client),
+        PatternsRequest(window_size_hrs=1, baseline_hours=24),
+    )
+    v1_sql = mock_client.execute.call_args.args[0]
+    assert "FROM request_facts\n" in v1_sql
+    assert "publication_state='visible'" in v1_sql
+
+    # Flag ON targets request_facts_v2 without publication_state and executes cleanly in chDB (both with and without _cf_rid rewrite).
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    sql_root = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+    now = datetime.now(UTC).replace(microsecond=0)
+    ts = (now - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.123")
+    b_vis = "11111111-1111-4111-8111-111111111111"
+    b_pend = "22222222-2222-4222-8222-222222222222"
+    db_name = f"pat_v2_{uuid4().hex[:12]}"
+
+    class _ChdbPatternClient:
+        def __init__(self, db, *, use_cf: bool) -> None:
+            self.db = db
+            self.use_cf = use_cf
+            self.executed: list[str] = []
+
+        def _has_materialized_cf_columns(self) -> bool:
+            return self.use_cf
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            self.executed.append(sql)
+            bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in (params or {}).items()}
+            raw = str(self.db.query(sql, "JSON", params=bound)).strip()
+            return json.loads(raw)["data"] if raw else []
+
+    with chdb_session.Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        db.query("SET session_timezone='UTC'")
+        try:
+            for filename, table_name in (
+                ("request_facts_v2_schema.sql", mig.TARGET_TABLE),
+                ("publication_schema.sql", "high_scale_batch_publications"),
+            ):
+                ddl = prepare_schema_sql((sql_root / filename).read_text("utf-8"), replicated=False)
+                for stmt in ddl.split(";"):
+                    cleaned = "\n".join(ln for ln in stmt.splitlines() if not ln.lstrip().startswith("--")).strip()
+                    if cleaned.startswith(f"CREATE TABLE IF NOT EXISTS {table_name}"):
+                        db.query(cleaned)
+            db.query(
+                "INSERT INTO high_scale_batch_publications "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+                f"('{b_vis}', 'svc-pat', 'request', 'g1', 'd1', 2, 2, 1, 'visible', 1, toDateTime64('{ts}', 3, 'UTC')), "
+                f"('{b_pend}', 'svc-pat', 'request', 'g1', 'd2', 1, 0, 0, 'pending', 1, toDateTime64('{ts}', 3, 'UTC'))"
+            )
+            db.query(
+                "INSERT INTO request_facts_v2 "
+                "(service_id, event_id, event_timestamp, ingest_timestamp, batch_id, country, url, custom_fields, `_cf_rid`) VALUES "
+                f"('svc-pat', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', toDateTime64('{ts}', 3, 'UTC'), toDateTime64('{ts}', 3, 'UTC'), toUUID('{b_vis}'), 'US', '/api/items/1', map('rid', 'req-1'), 'req-1'), "
+                f"('svc-pat', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2', toDateTime64('{ts}', 3, 'UTC'), toDateTime64('{ts}', 3, 'UTC'), toUUID('{b_vis}'), 'US', '/api/items/2', map('rid', 'req-2'), 'req-2'), "
+                f"('svc-pat', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3', toDateTime64('{ts}', 3, 'UTC'), toDateTime64('{ts}', 3, 'UTC'), toUUID('{b_pend}'), 'US', '/secret/pending', map('rid', 'req-pend'), 'req-pend')"
+            )
+            for use_cf in (False, True):
+                c = _ChdbPatternClient(db, use_cf=use_cf)
+                resp = get_patterns(
+                    SimpleNamespace(service_id="svc-pat", client=c),
+                    PatternsRequest(window_size_hrs=1, baseline_hours=24, clamp_end=now.isoformat()),
+                )
+                sql = c.executed[0]
+                assert "FROM request_facts_v2\n" in sql
+                assert "publication_state='visible'" not in sql
+                assert ("`_cf_rid`" in sql) is use_cf
+                assert sum(cl.count for cl in resp.clusters) == 2
+                sample_ids = {rid for cl in resp.clusters for rid in cl.sample_req_ids}
+                assert sample_ids == {"req-1", "req-2"}
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")

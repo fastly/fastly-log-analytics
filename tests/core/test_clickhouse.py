@@ -2870,3 +2870,239 @@ def test_probe_materialized_cmcd_cols_excludes_missing_non_materialized_and_muta
         assert "_cmcd_has_event" in got
     finally:
         c.close()
+
+
+@pytest.mark.no_postgres
+def test_request_facts_v2_read_flag_and_domain_tables(settings, monkeypatch) -> None:
+    from backend.core.clickhouse import constants as ch_const
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    assert ch_const.request_facts_v2_read_enabled() is False
+    assert ch_const.request_facts_read_table() == ch_const.REQUEST_FACTS_TABLE
+    assert ch._domain_tables("request") == ("request_facts",)
+    assert "request_facts_v2" not in ch._batch_derived_tables("request_facts")
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    assert ch_const.request_facts_v2_read_enabled() is True
+    assert ch_const.request_facts_read_table() == ch_const.REQUEST_FACTS_V2_TABLE
+    assert ch._domain_tables("request") == ("request_facts", "request_facts_v2")
+    assert "request_facts_v2" not in ch._batch_derived_tables("request_facts")
+
+    assert ch._REQUEST_FACTS_WORD_RE.search("SELECT 1 FROM request_facts")
+    assert ch._REQUEST_FACTS_WORD_RE.search("SELECT 1 FROM request_facts_v2")
+    assert not ch._REQUEST_FACTS_WORD_RE.search("SELECT 1 FROM request_facts_v2_backup")
+    assert not ch._REQUEST_FACTS_WORD_RE.search("SELECT 1 FROM my_request_facts")
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+        with pytest.raises(ValueError, match="unsupported request facts table"):
+            c._ready_materialized_cf_keys(table="other_table")
+        with pytest.raises(ValueError, match="unsupported request facts table"):
+            c._probe_materialized_cf_keys(table="other_table")
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_request_facts_v2_string_cf_keys_match_schema_exactly() -> None:
+    import re
+    from pathlib import Path
+
+    from backend.core.clickhouse import constants as ch_const
+
+    v2_sql = (
+        Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql" / "request_facts_v2_schema.sql"
+    ).read_text("utf-8")
+    schema_str_keys: set[str] = set()
+    schema_non_str_keys: set[str] = set()
+    for line in v2_sql.splitlines():
+        stripped = line.strip().rstrip(",")
+        m = re.match(r"^`(_cf_[A-Za-z0-9_]+)`\s+(.+?)(?:\s+DEFAULT\b|\s+CODEC\b|$)", stripped)
+        if not m:
+            continue
+        key = m.group(1).removeprefix("_cf_")
+        col_type = m.group(2).strip()
+        if col_type in {"String", "LowCardinality(String)"}:
+            schema_str_keys.add(key)
+        else:
+            schema_non_str_keys.add(key)
+
+    assert len(schema_str_keys) == 48
+    assert ch_const.REQUEST_FACTS_V2_STRING_CF_KEYS == frozenset(schema_str_keys)
+    assert ch_const.REQUEST_FACTS_V2_STRING_CF_KEYS.isdisjoint(schema_non_str_keys)
+    for forbidden in (
+        "status",
+        "sample_prob",
+        "is_bot",
+        "retrans",
+        "ts_ms",
+        "_fla_insight_capture_v1",
+        "_fla_encoding_captured_v1",
+    ):
+        assert forbidden not in ch_const.REQUEST_FACTS_V2_STRING_CF_KEYS
+
+
+@pytest.mark.no_postgres
+def test_rewrite_materialized_cf_preserves_string_semantics_on_request_facts_v2(settings, monkeypatch) -> None:
+    class _OverriddenCheckerClient(ch.ClickHouseClient):
+        def _has_materialized_cf_columns(self) -> bool:  # type: ignore[override]
+            return True
+
+    sample_sql = (
+        "SELECT custom_fields['rid'], custom_fields['pop'], custom_fields['status'], "
+        "custom_fields['sample_prob'], custom_fields['ts_ms'], custom_fields['is_bot'], "
+        "custom_fields['_fla_insight_capture_v1'], custom_fields['_fla_encoding_captured_v1'], "
+        "custom_fields[{{k_str:String}}], custom_fields[{{k_num:String}}] "
+        "FROM {tbl}"
+    )
+    params = {"service_id": "svc_alpha", "k_str": "ua", "k_num": "status"}
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    v1_out = ch.rewrite_materialized_cf_sql(sample_sql.format(tbl="request_facts"), params)
+    assert "`_cf_rid`" in v1_out and "`_cf_pop`" in v1_out and "`_cf_ua`" in v1_out
+    assert "`_cf_status`" in v1_out and "`_cf_sample_prob`" in v1_out and "`_cf_ts_ms`" in v1_out
+    assert "`_cf_is_bot`" in v1_out
+
+    # V2 protection applies even when HIGH_SCALE_REQUEST_FACTS_V2_READ is false.
+    v2_out = ch.rewrite_materialized_cf_sql(sample_sql.format(tbl="request_facts_v2"), params)
+    assert "`_cf_rid`" in v2_out and "`_cf_pop`" in v2_out and "`_cf_ua`" in v2_out
+    for untouched in (
+        "status",
+        "sample_prob",
+        "ts_ms",
+        "is_bot",
+        "_fla_insight_capture_v1",
+        "_fla_encoding_captured_v1",
+    ):
+        assert f"`_cf_{untouched}`" not in v2_out
+        assert f"custom_fields['{untouched}']" in v2_out
+    assert "custom_fields[{k_num:String}]" in v2_out
+
+    # Mixed SQL referencing both v1 and v2 fails safe to v2 String-only allowlist.
+    mixed_sql = (
+        "SELECT custom_fields['pop'], custom_fields['status'] FROM request_facts_v2 "
+        "UNION ALL SELECT custom_fields['pop'], custom_fields['status'] FROM request_facts"
+    )
+    mixed_out = ch.rewrite_materialized_cf_sql(mixed_sql)
+    assert "`_cf_pop`" in mixed_out and "custom_fields['status']" in mixed_out and "`_cf_status`" not in mixed_out
+
+    # String literal 'request_facts' must not bypass v2 protection; literal 'request_facts_v2' must not mask v1.
+    lit_v2 = "SELECT custom_fields['pop'], custom_fields['status'], 'request_facts' FROM request_facts_v2"
+    lit_v2_out = ch.rewrite_materialized_cf_sql(lit_v2)
+    assert "`_cf_pop`" in lit_v2_out and "custom_fields['status']" in lit_v2_out
+    lit_v1 = "SELECT custom_fields['pop'], custom_fields['status'], 'request_facts_v2' FROM request_facts"
+    lit_v1_out = ch.rewrite_materialized_cf_sql(lit_v1)
+    assert "`_cf_pop`" in lit_v1_out and "`_cf_status`" in lit_v1_out
+
+    # Table-less WHERE fragment respects flag.
+    frag = "custom_fields['pop'] = 'SJC' AND custom_fields['status'] = '200'"
+    assert "`_cf_status`" in ch.rewrite_materialized_cf_sql(frag)
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    frag_v2 = ch.rewrite_materialized_cf_sql(frag)
+    assert "`_cf_pop`" in frag_v2 and "custom_fields['status']" in frag_v2 and "`_cf_status`" not in frag_v2
+    frag_bypass = ch.rewrite_materialized_cf_sql(f"{frag} AND url = 'request_facts'")
+    assert "`_cf_pop`" in frag_bypass and "custom_fields['status']" in frag_bypass
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    oc = _OverriddenCheckerClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        c._enable_cf_rewrite_in_tests = True
+        assert "`_cf_rid`" in c.rewrite_publication_fence(sample_sql.format(tbl="request_facts_v2"), params)
+        v2_fence_out = c.rewrite_publication_fence(sample_sql.format(tbl="request_facts_v2"), params)
+        assert "`_cf_status`" not in v2_fence_out and "custom_fields['sample_prob']" in v2_fence_out
+        assert "custom_fields['status']" in c.rewrite_publication_fence(frag, params)
+        assert "`_cf_pop`" in c.rewrite_publication_fence(frag, params)
+
+        # Even a subclass overriding _has_materialized_cf_columns() -> True cannot leak typed _cf_* onto v2.
+        oc_out = oc.rewrite_publication_fence(sample_sql.format(tbl="request_facts_v2"), params)
+        assert "`_cf_rid`" in oc_out and "`_cf_pop`" in oc_out
+        assert "`_cf_status`" not in oc_out and "custom_fields['sample_prob']" in oc_out
+    finally:
+        c.close()
+        oc.close()
+
+
+@pytest.mark.no_postgres
+def test_probe_materialized_cf_keys_isolates_v1_v2_and_filters_non_string_v2_types(settings, monkeypatch) -> None:
+    from backend.core.clickhouse import constants as ch_const
+
+    seen_queries: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        seen_queries.append(sql)
+        if "table = 'request_facts_v2'" in sql:
+            if "system.columns" in sql:
+                assert "SELECT name, type, default_kind, default_expression" in sql
+                return [
+                    {"name": "_cf_rid", "type": "String", "default_kind": "", "default_expression": ""},
+                    {
+                        "name": "_cf_pop",
+                        "type": "LowCardinality(String)",
+                        "default_kind": "DEFAULT",
+                        "default_expression": "''",
+                    },
+                    {"name": "_cf_ua", "type": "String", "default_kind": "", "default_expression": ""},
+                    {
+                        "name": "_cf_method",
+                        "type": "LowCardinality(String)",
+                        "default_kind": "DEFAULT",
+                        "default_expression": "''",
+                    },
+                    {"name": "_cf_city", "type": "Int64", "default_kind": "", "default_expression": ""},
+                    {"name": "_cf_region", "default_kind": "", "default_expression": ""},
+                    {"name": "_cf_status", "type": "Nullable(UInt16)", "default_kind": "", "default_expression": ""},
+                    {"name": "_cf_ts_ms", "type": "String", "default_kind": "", "default_expression": ""},
+                    {
+                        "name": "_cf__fla_insight_capture_v1",
+                        "type": "UInt32",
+                        "default_kind": "MATERIALIZED",
+                        "default_expression": "custom_fields['_fla_insight_capture_v1']",
+                    },
+                ]
+            if "system.mutations" in sql:
+                return [{"command": "MATERIALIZE COLUMN _cf_ua"}]
+            if "system.parts_columns" in sql:
+                return [
+                    {"column": "_cf_rid", "with_col": 2},
+                    {"column": "_cf_ua", "with_col": 2},
+                    {"column": "_cf_city", "with_col": 2},
+                    {"column": "_cf_status", "with_col": 2},
+                    {"column": "_cf_ts_ms", "with_col": 2},
+                    {"column": "_cf__fla_insight_capture_v1", "with_col": 1},
+                ]
+            return [{"active_parts": 2}]
+        return _cf_probe_rows(sql)
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._enable_cf_rewrite_in_tests = True
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+        v1_keys = c._ready_materialized_cf_keys()
+        assert v1_keys == frozenset(sorted(ch._MATERIALIZED_CF_KEYS)[1:])
+
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        v2_keys = c._ready_materialized_cf_keys()
+        assert v2_keys == frozenset({"rid", "pop", "method"})
+        assert "city" not in v2_keys
+        assert "region" not in v2_keys
+        assert "ua" not in v2_keys
+        assert "status" not in v2_keys
+        assert "ts_ms" not in v2_keys
+        assert "_fla_insight_capture_v1" not in v2_keys
+
+        # Caches stay separate per table.
+        assert c._cf_materialized_cache[1] == v1_keys
+        assert c._cf_materialized_v2_cache[1] == v2_keys
+        assert c._has_materialized_cf_columns(table="request_facts_v2") is False
+        assert v2_keys < ch_const.REQUEST_FACTS_V2_STRING_CF_KEYS
+
+        # v1 query still hits cached v1 keys; v2 query still hits cached v2 keys without re-probing.
+        assert len(seen_queries) == 8
+        assert c._ready_materialized_cf_keys(table="request_facts") == v1_keys
+        assert c._ready_materialized_cf_keys(table="request_facts_v2") == v2_keys
+        assert len(seen_queries) == 8
+    finally:
+        c.close()

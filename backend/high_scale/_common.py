@@ -33,6 +33,7 @@ from backend.core.catalog import (
     get_virtual_csv_columns,
     get_virtual_field_ids,
 )
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.sql_validator import SAFE_IDENT_RE
 from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs, normalize_filter_key
 from backend.utils.date_utils import ensure_utc, safe_iso
@@ -59,6 +60,12 @@ REQUEST_TIMESTAMP_SQL = (
     "ifNull(toInt64OrNull(custom_fields['ts_ms']), toUnixTimestamp64Milli(event_timestamp)), "
     "toUnixTimestamp64Milli(event_timestamp)), 'UTC')"
 )
+
+
+def request_timestamp_sql(table: str | None = None) -> str:
+    """Return the event timestamp SQL expression for ``table`` (defaulting to the active request read table)."""
+    target = request_facts_read_table() if table is None else table
+    return "event_timestamp" if target == REQUEST_FACTS_V2_TABLE else REQUEST_TIMESTAMP_SQL
 
 
 def recover_request_timestamp(timestamp: datetime, ts_ms: int | str | None) -> datetime:
@@ -375,28 +382,30 @@ def _row_timestamp(row: Mapping[str, Any]) -> datetime | None:
 
 
 _DOMAIN_IDENT_RE = re.compile(r"^[a-z0-9_]+$")
-VISIBLE_PUBLICATION_FENCE_SQL = (
-    "publication_state='visible' AND batch_id IN ("
+_VISIBLE_BATCH_PUBLICATION_FENCE_SQL = (
+    "batch_id IN ("
     "SELECT batch_id FROM high_scale_batch_publications "
     "WHERE service_id={service_id:String} "
     "GROUP BY domain, generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
 )
+VISIBLE_PUBLICATION_FENCE_SQL = f"publication_state='visible' AND {_VISIBLE_BATCH_PUBLICATION_FENCE_SQL}"
+
+
+def _uses_batch_only_publication_fence(domain: str | None, table: str | None) -> bool:
+    if table is not None:
+        return table == REQUEST_FACTS_V2_TABLE
+    return domain == "request" and request_facts_read_table() == REQUEST_FACTS_V2_TABLE
 
 
 def visible_publication_fence_sql(
-    domain: str | None = None, *, client: Any = None, service_id: str | None = None
+    domain: str | None = None, *, client: Any = None, service_id: str | None = None, table: str | None = None
 ) -> str:
     """Return the publication-fence SQL predicate, optionally scoped to ``domain``."""
+    batch_only = _uses_batch_only_publication_fence(domain, table)
     if domain is None:
-        return VISIBLE_PUBLICATION_FENCE_SQL
-    if not _DOMAIN_IDENT_RE.fullmatch(domain):
-        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
-    return (
-        "publication_state='visible' AND batch_id IN ("
-        "SELECT batch_id FROM high_scale_batch_publications "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
-        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
-    )
+        return _VISIBLE_BATCH_PUBLICATION_FENCE_SQL if batch_only else VISIBLE_PUBLICATION_FENCE_SQL
+    batch_fence = visible_rollup_publication_fence_sql(domain)
+    return batch_fence if batch_only else f"publication_state='visible' AND {batch_fence}"
 
 
 def visible_rollup_publication_fence_sql(domain: str) -> str:
@@ -432,17 +441,14 @@ def unpublished_batch_fence_sql(domain_param: str) -> str:
     )
 
 
-def visible_fact_clauses(domain: str, *, client: Any = None, service_id: str | None = None) -> list[str]:
+def visible_fact_clauses(
+    domain: str, *, client: Any = None, service_id: str | None = None, table: str | None = None
+) -> list[str]:
     """Predicates (with a ``{service_id:String}`` parameter) limiting a fact table to visible batches of ``domain``."""
-    if not _DOMAIN_IDENT_RE.fullmatch(domain):
-        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
-    return [
-        "service_id={service_id:String}",
-        "publication_state='visible'",
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
-        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')",
-    ]
+    batch_fence = visible_rollup_publication_fence_sql(domain)
+    if _uses_batch_only_publication_fence(domain, table):
+        return ["service_id={service_id:String}", batch_fence]
+    return ["service_id={service_id:String}", "publication_state='visible'", batch_fence]
 
 
 def event_time_order(direction: Literal["ASC", "DESC"]) -> str:
@@ -737,15 +743,23 @@ def coerce_dashboard_card_value(field: str, norm_str: str) -> str | int | bool:
 
 
 _COLUMNS = {"client_ip": "client_ip", "ip": "client_ip", "country": "country", "url": "url"}
+# request_facts_v2 stores client_ip as Nullable(IPv6), where comparing against '' or match() raises ClickHouse type errors.
+REQUEST_FACTS_V2_CLIENT_IP_SQL = (
+    r"replaceRegexpOne(ifNull(IPv6NumToString(client_ip), ''), "
+    r"'^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$', '\1')"
+)
 _ROUNDED = _ROUNDED_INT_DIMENSIONS
 _BOOLEAN = _BOOLEAN_DIMENSIONS
 _VIRTUAL_CSV_COLUMNS = get_virtual_csv_columns()
 _UNSUPPORTED = (frozenset(get_virtual_field_ids()) - frozenset(_VIRTUAL_CSV_COLUMNS)) | frozenset({"_tunnel_requests"})
 
 
-def _column(key: str, params: dict[str, Any], param: str) -> str:
+def _column(key: str, params: dict[str, Any], param: str, *, table: str | None = None) -> str:
     if key in _COLUMNS:
-        return _COLUMNS[key]
+        col = _COLUMNS[key]
+        if col == "client_ip" and table == REQUEST_FACTS_V2_TABLE:
+            return REQUEST_FACTS_V2_CLIENT_IP_SQL
+        return col
     params[param] = key
     lookup = f"custom_fields[{{{param}:String}}]"
     if key in _ROUNDED:
@@ -781,7 +795,11 @@ def _custom_filter_types(service_id: str) -> dict[str, str]:
 
 
 def request_filter_clauses(
-    filters: Mapping[str, Any] | None, *, prefix: str = "flt", service_id: str | None = None
+    filters: Mapping[str, Any] | None,
+    *,
+    prefix: str = "flt",
+    service_id: str | None = None,
+    table: str | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
     """Return ``(clauses, params)`` AND-ing every non-empty filter in ``filters``."""
     clauses: list[str] = []
@@ -851,7 +869,11 @@ def request_filter_clauses(
             custom_type = custom_types.get(key)
         if mode in (">", "<", ">=", "<="):
             if key in _COLUMNS:
-                raw_num_col = _COLUMNS[key]
+                raw_num_col = (
+                    REQUEST_FACTS_V2_CLIENT_IP_SQL
+                    if _COLUMNS[key] == "client_ip" and table == REQUEST_FACTS_V2_TABLE
+                    else _COLUMNS[key]
+                )
             else:
                 key_param = f"{prefix}_k{i}"
                 params[key_param] = key
@@ -882,7 +904,7 @@ def request_filter_clauses(
                 clauses.append(f"({' OR '.join(num_preds)})")
             continue
         if mode in ("~", "!~"):
-            column = _column(key, params, f"{prefix}_k{i}")
+            column = _column(key, params, f"{prefix}_k{i}", table=table)
             is_inc = mode == "~"
             regex_preds = []
             for j, value in enumerate(concrete):
@@ -898,7 +920,7 @@ def request_filter_clauses(
             clauses.append(f"({joiner.join(parts)})")
             continue
         if key == "conn_requests":
-            column = _column(key, params, f"{prefix}_k{i}")
+            column = _column(key, params, f"{prefix}_k{i}", table=table)
             bucket_preds: list[str] = []
             exact_names: list[str] = []
             for j, value in enumerate(concrete):
@@ -923,7 +945,7 @@ def request_filter_clauses(
             clauses.append(f"({joiner.join(parts)})")
             continue
         names = []
-        column = _column(key, params, f"{prefix}_k{i}")
+        column = _column(key, params, f"{prefix}_k{i}", table=table)
         parts = []
         for j, value in enumerate(concrete):
             name = f"{prefix}_{i}_{j}"
@@ -973,10 +995,14 @@ def request_filter_clauses(
 
 
 def build_clickhouse_filters(
-    filters: Mapping[str, Any] | None, *, prefix: str = "filter", service_id: str | None = None
+    filters: Mapping[str, Any] | None,
+    *,
+    prefix: str = "filter",
+    service_id: str | None = None,
+    table: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return ``(sql, params)`` where ``sql`` is ``1=1`` when no filter is active."""
-    clauses, params = request_filter_clauses(filters, prefix=prefix, service_id=service_id)
+    clauses, params = request_filter_clauses(filters, prefix=prefix, service_id=service_id, table=table)
     return (" AND ".join(clauses) if clauses else "1=1"), params
 
 
@@ -1013,10 +1039,11 @@ def build_published_facts_where(
     *,
     end_inclusive: bool = True,
     domain: str = "request",
+    table: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Build ClickHouse WHERE predicate and params for published fact rows."""
-    filter_sql, filter_params = build_clickhouse_filters(filters, service_id=service_id)
-    clauses = ["service_id={service_id:String}", visible_publication_fence_sql(domain), filter_sql]
+    filter_sql, filter_params = build_clickhouse_filters(filters, service_id=service_id, table=table)
+    clauses = ["service_id={service_id:String}", visible_publication_fence_sql(domain, table=table), filter_sql]
     params: dict[str, Any] = {"service_id": service_id, **filter_params}
     start, end = range_value(start_time), range_value(end_time)
     if start is not None:
