@@ -1198,7 +1198,7 @@ fn filtered_rollups_counts_low_card_filters() {
         .find(|r| {
             r["bundle"] == "filtered_rollups"
                 && r["field"] == "content_type"
-                && r["value"] == "application/json"
+                && r["value"] == "json"
         })
         .expect("normalized content_type row");
     assert_eq!(ct_json["requests"], 1);

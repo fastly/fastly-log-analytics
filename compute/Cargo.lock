@@ -714,6 +714,7 @@ name = "fastly-hs-fast"
 version = "3.0.0-rc2"
 dependencies = [
  "ahash",
+ "compute-common",
  "flate2",
  "serde",
  "serde_json",

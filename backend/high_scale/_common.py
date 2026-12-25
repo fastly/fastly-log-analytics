@@ -573,26 +573,85 @@ def conn_requests_bucket(val: Any) -> str | None:
     return "21+"
 
 
+_CONTENT_TYPE_SENTINELS: frozenset[str] = frozenset({"-", "(null)", "null", "none", "unknown"})
 _NORMALIZED_CONTENT_TYPES: frozenset[str] = frozenset(
-    {"html", "json", "js", "css", "image", "video", "font", "xml", "text", "binary", "other"}
+    {
+        "html",
+        "json",
+        "js",
+        "css",
+        "image",
+        "video",
+        "audio",
+        "font",
+        "xml",
+        "text",
+        "binary",
+        "form",
+        "other",
+    }
 )
 _CONTENT_TYPE_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^(?:text/html|application/xhtml)", re.IGNORECASE), "html"),
-    (re.compile(r"^(?:application/(?:[a-z0-9.+-]+\+)?json|text/json)", re.IGNORECASE), "json"),
-    (re.compile(r"^(?:text|application)/(?:x-)?(?:java|ecma)script", re.IGNORECASE), "js"),
-    (re.compile(r"^text/css", re.IGNORECASE), "css"),
-    (re.compile(r"^image/", re.IGNORECASE), "image"),
-    (re.compile(r"^video/", re.IGNORECASE), "video"),
+    (re.compile(r"^(?:text/html$|application/xhtml)", re.IGNORECASE | re.ASCII), "html"),
     (
         re.compile(
-            r"^(?:font/|application/(?:font|x-font|vnd\.ms-fontobject|(?:[a-z0-9.+-]*-)?(?:woff2?|ttf|otf)))",
-            re.IGNORECASE,
+            r"^(?:text/json$|model/gltf\+json$|application/(?:(?:json|ndjson|x-ndjson|json-seq|csp-report)|[a-z0-9.+-]+\+json)$)",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "json",
+    ),
+    (
+        re.compile(
+            r"^(?:text|application)/(?:x-)?(?:(?:java|ecma)script|typescript)$",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "js",
+    ),
+    (re.compile(r"^text/css$", re.IGNORECASE | re.ASCII), "css"),
+    (re.compile(r"^image/", re.IGNORECASE | re.ASCII), "image"),
+    (
+        re.compile(
+            r"^(?:video/|application/(?:vnd\.apple\.mpegurl|x-mpegurl|dash\+xml|vnd\.ms-sstr\+xml)$|audio/(?:x-)?mpegurl$)",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "video",
+    ),
+    (re.compile(r"^audio/", re.IGNORECASE | re.ASCII), "audio"),
+    (
+        re.compile(
+            r"^(?:font/|application/(?:font|x-font|vnd\.ms-fontobject$|vnd\.ms-opentype$|(?:[a-z0-9.+-]*-)?(?:woff2?|ttf|otf)$))",
+            re.IGNORECASE | re.ASCII,
         ),
         "font",
     ),
-    (re.compile(r"^(?:text/xml|application/(?:[a-z0-9.+-]+\+)?xml)", re.IGNORECASE), "xml"),
-    (re.compile(r"^text/", re.IGNORECASE), "text"),
-    (re.compile(r"^application/(?:octet-stream|pdf|zip|gzip|wasm)", re.IGNORECASE), "binary"),
+    (
+        re.compile(
+            r"^(?:text/xml$|application/(?:xml|[a-z0-9.+-]+\+xml)$)",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "xml",
+    ),
+    (
+        re.compile(
+            r"^(?:application/x-www-form-urlencoded$|multipart/)",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "form",
+    ),
+    (
+        re.compile(
+            r"^(?:text/|application/(?:graphql|sql|yaml|x-yaml|toml|sdp)$|message/http$)",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "text",
+    ),
+    (
+        re.compile(
+            r"^(?:model/gltf-binary$|application/(?:(?:octet-stream|x-binary|pdf|rtf|epub\+zip|zip|x-zip-compressed|gzip|x-gzip|x-tar|x-bzip2|x-xz|x-7z-compressed|zstd|x-zstd|x-rar-compressed|brotli|wasm|protobuf|x-protobuf|msgpack|x-msgpack|cbor|avro|parquet|vnd\.apache\.parquet|java-archive|x-msdownload|x-apple-diskimage|vnd\.android\.package-archive|msword|vnd\.ms-excel|vnd\.ms-powerpoint|x-shockwave-flash|ocsp-response|pkix-cert|x-x509-ca-cert|dns-message)$|grpc|vnd\.openxmlformats-officedocument\.|pgp-|pkcs))",
+            re.IGNORECASE | re.ASCII,
+        ),
+        "binary",
+    ),
 )
 _CC_TOKEN_SPLIT = re.compile(r"[,\s]+")
 _VARY_COMMA_WS = re.compile(r"\s*,\s*")
@@ -600,12 +659,15 @@ _VARY_COMMA_WS = re.compile(r"\s*,\s*")
 
 def normalize_content_type(raw: str) -> str:
     """Classify a raw Content-Type header into a low-cardinality category; idempotent."""
-    s = raw.strip()
+    s = raw.split(";", 1)[0].strip()
     if not s:
         return ""
-    low = s.lower()
-    if low in _NORMALIZED_CONTENT_TYPES:
-        return low
+    if s.isascii():
+        low = s.lower()
+        if low in _CONTENT_TYPE_SENTINELS:
+            return ""
+        if low in _NORMALIZED_CONTENT_TYPES:
+            return low
     for pattern, label in _CONTENT_TYPE_RULES:
         if pattern.match(s):
             return label

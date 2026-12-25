@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 ahash = { workspace = true }
+compute-common = { path = "../common" }
 flate2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
