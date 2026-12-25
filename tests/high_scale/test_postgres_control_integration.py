@@ -443,3 +443,175 @@ def test_hourly_rollup_fence_admits_only_published_receipts() -> None:
         "WHERE service_id={service_id:String} AND domain='request_aggregate' "
         "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
     )
+
+
+class _FakeBatchAdapterClient:
+    def __init__(self, fail_batch_ids: set[str] | None = None) -> None:
+        self.fail_batch_ids = fail_batch_ids or set()
+        self.existing: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if "FROM high_scale_batch_publications" in sql and params:
+            return [
+                row
+                for (_, uid), row in self.existing.items()
+                if row["service_id"] == params["service_id"] and row["generation"] == params["generation"]
+            ]
+        return []
+
+    def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> int:
+        if table == "high_scale_batch_publications":
+            for row in rows:
+                batch_uuid, svc, domain, gen, digest, expected, visible, _is_vis, state, ver, _ts = row
+                self.existing[(domain, batch_uuid)] = {
+                    "batch_id": batch_uuid,
+                    "service_id": svc,
+                    "domain": domain,
+                    "generation": gen,
+                    "latest_batch_digest": digest,
+                    "latest_expected_rows": expected,
+                    "latest_visible_rows": visible,
+                    "latest_publication_state": state,
+                    "latest_manifest_version": ver,
+                }
+        return len(rows)
+
+    def delete_batch_rows(self, table: str, batch_id: str) -> None:
+        pass
+
+
+def test_real_postgres_batch_manifests_round_trip_conflicts_and_tx_count(
+    control: PostgresControlPlane,
+) -> None:
+    from backend.high_scale.archive import BaseClickHouseBatchAdapter, BatchManifest
+
+    service_id, _ = _initialize(control)
+    other_service_id, _ = _initialize(control)
+    keys = ("raw/request/b.log.gz", "raw/request/a.log.gz")
+    sorted_keys = tuple(sorted(keys))
+    ids = [f"batch-{uuid4()}" for _ in range(9)]
+
+    assert control.get_batch_manifests([]) == {}
+    control.put_batch_manifests([])
+
+    pending = [
+        BatchManifest(
+            batch_id=bid,
+            service_id=service_id,
+            domain=f"d{i}",
+            generation="gen-1",
+            digest=f"sha256:{i}",
+            expected_rows=i + 1,
+            status=PublicationStatus.PENDING,
+            visible_rows=0,
+            source_keys=keys,
+        )
+        for i, bid in enumerate(ids)
+    ]
+    control.put_batch_manifests(pending)
+    loaded = control.get_batch_manifests([*ids, f"missing-{uuid4()}", ids[0]])
+    assert set(loaded) == set(ids)
+    for i, bid in enumerate(ids):
+        assert loaded[bid] == replace(pending[i], source_keys=sorted_keys)
+
+    # Duplicate batch_id in one batch matches sequential ON CONFLICT semantics without CardinalityViolation.
+    dup_id = ids[0]
+    control.put_batch_manifests(
+        [
+            BatchManifest(
+                batch_id=dup_id,
+                service_id=other_service_id,
+                domain="mutated",
+                generation="gen-9",
+                digest="sha256:mutated",
+                expected_rows=999,
+                status=PublicationStatus.PENDING,
+                visible_rows=0,
+                source_keys=("raw/request/c.log.gz",),
+            ),
+            BatchManifest(
+                batch_id=dup_id,
+                service_id=other_service_id,
+                domain="mutated-2",
+                generation="gen-10",
+                digest="sha256:mutated-2",
+                expected_rows=1000,
+                status=PublicationStatus.VISIBLE,
+                visible_rows=1,
+                source_keys=(),
+            ),
+        ]
+    )
+    after_dup = control.get_batch_manifest(dup_id)
+    assert after_dup is not None
+    assert after_dup.service_id == service_id
+    assert after_dup.domain == "d0"
+    assert after_dup.generation == "gen-1"
+    assert after_dup.digest == "sha256:0"
+    assert after_dup.expected_rows == 1
+    assert after_dup.status is PublicationStatus.VISIBLE
+    assert after_dup.visible_rows == 1
+    assert after_dup.source_keys == ("raw/request/c.log.gz",)
+
+    # Lookup is by primary key so a cross-service batch_id collision remains visible to _validate_existing.
+    cross = control.get_batch_manifests([dup_id])
+    assert cross[dup_id].service_id == service_id
+
+    # Publish 9 fresh batches through ClickHousePublication.publish_many and verify exactly 3 PG transactions.
+    tx_count = 0
+    orig_tx = control.transaction
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _counting_tx(*, read_only: bool = False) -> Iterator[Any]:
+        nonlocal tx_count
+        tx_count += 1
+        with orig_tx(read_only=read_only) as conn:
+            yield conn
+
+    batches = [
+        HighScaleBatch(
+            f"pub-{uuid4()}",
+            service_id,
+            f"sub_{i}",
+            "gen-2",
+            ({"event_id": f"e-{i}"},),
+            source_keys=sorted_keys,
+        )
+        for i in range(9)
+    ]
+
+    control.transaction = _counting_tx  # type: ignore[method-assign]
+    try:
+
+        class _RealAdapter(BaseClickHouseBatchAdapter):
+            def insert_many(
+                self,
+                batches_in: Any,
+                *,
+                max_workers: int = 1,
+                on_visible: Callable[[InsertReceipt], None] | None = None,
+            ) -> list[InsertReceipt]:
+                receipts = [InsertReceipt(b.batch_id, len(b.rows), b.digest) for b in batches_in]
+                if on_visible is not None:
+                    for r in receipts:
+                        on_visible(r)
+                return receipts
+
+        pub = ClickHousePublication(PostgresBatchManifestStore(control), _RealAdapter(_FakeBatchAdapterClient()))  # type: ignore[arg-type]
+        results = pub.publish_many(batches, max_workers=1)
+        assert len(results) == 9
+        assert all(r.status is PublicationStatus.VISIBLE and not r.duplicate for r in results)
+        assert tx_count == 3
+
+        tx_count = 0
+        repeated = pub.publish_many(batches, max_workers=1)
+        assert all(r.duplicate for r in repeated)
+        assert tx_count == 1
+    finally:
+        control.transaction = orig_tx  # type: ignore[method-assign]
+
+    stored = control.get_batch_manifests([b.batch_id for b in batches])
+    assert len(stored) == 9
+    assert all(m.status is PublicationStatus.VISIBLE and m.source_keys == sorted_keys for m in stored.values())

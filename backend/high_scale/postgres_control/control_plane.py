@@ -1612,6 +1612,48 @@ class PostgresControlPlane:
             source_keys=source_keys,
         )
 
+    def get_batch_manifests(self, batch_ids: Sequence[str]) -> dict[str, Any]:
+        from backend.high_scale.archive import BatchManifest, PublicationStatus
+
+        if not batch_ids:
+            return {}
+        unique_ids: list[str] = []
+        seen: set[str] = set()
+        for batch_id in batch_ids:
+            _require_text(batch_id, "batch_id")
+            if batch_id not in seen:
+                seen.add(batch_id)
+                unique_ids.append(batch_id)
+        with self.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, status, "
+                "source_keys_json FROM high_scale_publication_manifests WHERE batch_id = ANY(%s)",
+                (unique_ids,),
+            ).fetchall()
+        decoded_keys: dict[str, tuple[str, ...]] = {}
+        manifests: dict[str, Any] = {}
+        for row in rows:
+            raw_json = row[8]
+            if not raw_json:
+                source_keys: tuple[str, ...] = ()
+            elif raw_json in decoded_keys:
+                source_keys = decoded_keys[raw_json]
+            else:
+                source_keys = tuple(str(k) for k in json.loads(raw_json))
+                decoded_keys[raw_json] = source_keys
+            manifests[row[0]] = BatchManifest(
+                batch_id=row[0],
+                service_id=row[1],
+                domain=row[2],
+                generation=row[3],
+                digest=row[4],
+                expected_rows=row[5],
+                status=PublicationStatus(row[7]),
+                visible_rows=row[6],
+                source_keys=source_keys,
+            )
+        return manifests
+
     def put_batch_manifest(self, manifest: Any) -> None:
         raw_keys = getattr(manifest, "source_keys", ()) or ()
         normalized_keys = sorted({str(k) for k in raw_keys if k})
@@ -1637,6 +1679,67 @@ class PostgresControlPlane:
                     manifest.status.value,
                     source_keys_json,
                 ),
+            )
+
+    def put_batch_manifests(self, manifests: Sequence[Any]) -> None:
+        if not manifests:
+            return
+        source_keys_cache: dict[tuple[Any, ...], str | None] = {}
+        rows_by_id: dict[str, tuple[Any, ...]] = {}
+        for manifest in manifests:
+            raw_keys = getattr(manifest, "source_keys", ()) or ()
+            if isinstance(raw_keys, tuple) and raw_keys in source_keys_cache:
+                source_keys_json = source_keys_cache[raw_keys]
+            else:
+                normalized_keys = sorted({str(k) for k in raw_keys if k})
+                norm_key = tuple(normalized_keys)
+                if norm_key in source_keys_cache:
+                    source_keys_json = source_keys_cache[norm_key]
+                else:
+                    source_keys_json = json.dumps(normalized_keys) if normalized_keys else None
+                    source_keys_cache[norm_key] = source_keys_json
+                if isinstance(raw_keys, tuple):
+                    source_keys_cache[raw_keys] = source_keys_json
+            prior = rows_by_id.get(manifest.batch_id)
+            if prior is None:
+                rows_by_id[manifest.batch_id] = (
+                    manifest.batch_id,
+                    manifest.service_id,
+                    manifest.domain,
+                    manifest.generation,
+                    manifest.digest,
+                    manifest.expected_rows,
+                    manifest.visible_rows,
+                    manifest.status.value,
+                    source_keys_json,
+                )
+            else:
+                rows_by_id[manifest.batch_id] = (
+                    prior[0],
+                    prior[1],
+                    prior[2],
+                    prior[3],
+                    prior[4],
+                    prior[5],
+                    manifest.visible_rows,
+                    manifest.status.value,
+                    source_keys_json if source_keys_json is not None else prior[8],
+                )
+        # Lock rows in deterministic PK order to avoid cross-transaction deadlocks.
+        ordered_rows = [rows_by_id[bid] for bid in sorted(rows_by_id)]
+        placeholders = ", ".join(["(%s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())"] * len(ordered_rows))
+        params = [value for row in ordered_rows for value in row]
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO high_scale_publication_manifests "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, status, "
+                "source_keys_json, updated_at) "
+                f"VALUES {placeholders} "
+                "ON CONFLICT (batch_id) DO UPDATE SET "
+                "visible_rows=EXCLUDED.visible_rows, status=EXCLUDED.status, "
+                "source_keys_json=COALESCE(EXCLUDED.source_keys_json, high_scale_publication_manifests.source_keys_json), "
+                "updated_at=clock_timestamp()",
+                tuple(params),
             )
 
     def committed_archive_manifests(
