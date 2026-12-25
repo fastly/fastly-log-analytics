@@ -6,6 +6,7 @@ import {
   fetchManifest,
   filesOverlapping,
   IncompleteManifestError,
+  type Manifest,
   type ManifestFile,
 } from "./dashboard/manifest";
 import {
@@ -343,10 +344,10 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
 };
 
 /**
- * Skip footer-tail probes on <=2 MiB bundles where two sequential round trips
+ * Skip footer-tail probes on <=3.5 MiB bundles where two sequential round trips
  * outweigh projection savings, while continuing to project large bundles.
  */
-const INSIGHTS_WHOLE_BELOW_BYTES = 2 * 1024 * 1024;
+const INSIGHTS_WHOLE_BELOW_BYTES = 3.5 * 1024 * 1024;
 
 /** The summary groups and columns the /insights baseline reads. */
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
@@ -628,6 +629,7 @@ async function fetchUncoveredRawFiles(
     uncoveredIntervals,
     UNCOVERED_COALESCE_MAX_SPAN_MS,
     UNCOVERED_COALESCE_MAX_GAP_MS,
+    UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS,
   );
   if (!uncoveredGroups.length) return [];
   const fetchRawInterval = async (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
@@ -1751,6 +1753,7 @@ const DAY_MS = 24 * HOUR_MS;
 const ALIGN_MIN_WINDOW_HOURS = 6;
 const UNCOVERED_COALESCE_MAX_SPAN_MS = DAY_MS;
 const UNCOVERED_COALESCE_MAX_GAP_MS = 12 * HOUR_MS;
+const UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS = 2 * HOUR_MS;
 
 export type CoalescedUncoveredGroup = {
   startMs: number;
@@ -1760,28 +1763,33 @@ export type CoalescedUncoveredGroup = {
 
 /**
  * Coalesces nearby uncovered intervals into bounded `[minStart, maxEnd]` spans
- * (at most `maxSpanMs`, default 24h, and `maxGapMs`, default 2h, between adjacent
- * uncovered intervals) so adjacent gaps share one raw `/api/files` listing without
- * bridging across many already-bundled hours.
+ * (at most `maxSpanMs`, default 24h, and `maxGapMs`, default unbounded, 12h in
+ * `fetchUncoveredRawFiles`; near-adjacent spans crossing `maxSpanMs` still merge
+ * when total bridged gap stays within `maxAdjacentBridgedMs`).
  */
 export function coalesceUncoveredIntervals(
   intervals: readonly TimeInterval[],
   maxSpanMs = UNCOVERED_COALESCE_MAX_SPAN_MS,
   maxGapMs = Number.POSITIVE_INFINITY,
+  maxAdjacentBridgedMs = 0,
 ): CoalescedUncoveredGroup[] {
   const merged = mergeTimeIntervals(intervals);
   const groups: CoalescedUncoveredGroup[] = [];
+  let bridgedMs = 0;
   for (const iv of merged) {
     const prev = groups[groups.length - 1];
+    const gapMs = prev ? iv.startMs - prev.endMs : 0;
     if (
       prev &&
-      iv.startMs - prev.endMs <= maxGapMs &&
-      iv.endMs - prev.startMs <= maxSpanMs
+      gapMs <= maxGapMs &&
+      (iv.endMs - prev.startMs <= maxSpanMs || bridgedMs + gapMs <= maxAdjacentBridgedMs)
     ) {
       prev.endMs = Math.max(prev.endMs, iv.endMs);
       prev.intervals.push(iv);
+      bridgedMs += gapMs;
     } else {
       groups.push({ startMs: iv.startMs, endMs: iv.endMs, intervals: [iv] });
+      bridgedMs = 0;
     }
   }
   return groups;
@@ -1838,12 +1846,58 @@ export async function insightsFromRollup(
         const e = Date.parse(file.end);
         return s < boundaryMs && e > boundaryMs;
       });
-    const canReusePrior = Boolean(
-      priorSummaries
-      && priorSummaries.endMs < toEnd
-      && !findStraddlingDayBundle(priorSummaries.files, effectiveFromStart)
-      && !findStraddlingDayBundle(priorSummaries.files, fromWindow),
-    );
+    const splitDayBundleRanges = (
+      dayStartMs: number,
+      dayEndMs: number,
+      splitMs: number,
+    ): [string, string][] => {
+      const leftTo = isoCeil(splitMs);
+      const rightFrom = isoFloor(splitMs);
+      if (Date.parse(leftTo) < dayEndMs && Date.parse(rightFrom) > dayStartMs) {
+        return [
+          [isoFloor(dayStartMs), leftTo],
+          [rightFrom, isoCeil(dayEndMs)],
+        ];
+      }
+      const mid = dayStartMs + Math.floor((dayEndMs - dayStartMs) / 2);
+      return [
+        [isoFloor(dayStartMs), isoCeil(mid)],
+        [isoFloor(mid), isoCeil(dayEndMs)],
+      ];
+    };
+    const replaceStraddlingDays = async (
+      baseFiles: readonly ManifestFile[],
+      boundaries: readonly number[],
+      extraRange?: [string, string],
+    ): Promise<ManifestFile[] | null> => {
+      const straddlers = new Map<string, { file: ManifestFile; splitMs: number }>();
+      for (const boundaryMs of boundaries) {
+        const straddler = findStraddlingDayBundle(baseFiles, boundaryMs);
+        if (straddler && !straddlers.has(straddler.key)) {
+          straddlers.set(straddler.key, { file: straddler, splitMs: boundaryMs });
+        }
+      }
+      const fetches: Promise<Manifest>[] = [];
+      if (extraRange) {
+        fetches.push(fetchManifest(source.fetchJson, extraRange[0], extraRange[1], signal, undefined, "summary"));
+      }
+      for (const { file, splitMs } of straddlers.values()) {
+        for (const [sliceFrom, sliceTo] of splitDayBundleRanges(Date.parse(file.start), Date.parse(file.end), splitMs)) {
+          fetches.push(fetchManifest(source.fetchJson, sliceFrom, sliceTo, signal, undefined, "summary"));
+        }
+      }
+      if (!fetches.length) return [...baseFiles];
+      const results = await Promise.all(fetches);
+      if (results.some((res) => !res.complete)) return null;
+      const merged = new Map<string, ManifestFile>();
+      for (const f of baseFiles) {
+        if (!straddlers.has(f.key)) merged.set(f.key, f);
+      }
+      for (const res of results) {
+        for (const f of res.files) merged.set(f.key, f);
+      }
+      return [...merged.values()];
+    };
 
     // Fetch view=summary first so multi-day (8d) ranges do not paginate or truncate
     // raw file listings for days already covered by day_bundle/hour_bundle summaries.
@@ -1851,16 +1905,16 @@ export async function insightsFromRollup(
     let windowSummaries: ManifestFile[];
     let baselineSummaries: ManifestFile[];
     try {
-      if (priorSummaries && canReusePrior) {
-        const [tailSum] = await Promise.all([
-          fetchManifest(source.fetchJson, isoFloor(priorSummaries.endMs), isoCeil(toEnd), signal, undefined, "summary"),
+      if (priorSummaries && priorSummaries.endMs < toEnd) {
+        const boundaries = effectiveFromStart >= fromWindow
+          ? [fromWindow]
+          : [fromWindow, effectiveFromStart];
+        const [reused] = await Promise.all([
+          replaceStraddlingDays(priorSummaries.files, boundaries, [isoFloor(priorSummaries.endMs), isoCeil(toEnd)]),
           loadAsnNames(),
         ]);
-        if (!tailSum.complete) return { wRes: null, bRes: null, summaries: null };
-        const merged = new Map<string, ManifestFile>();
-        for (const f of priorSummaries.files) merged.set(f.key, f);
-        for (const f of tailSum.files) merged.set(f.key, f);
-        allSummaries = [...merged.values()];
+        if (!reused) return { wRes: null, bRes: null, summaries: null };
+        allSummaries = reused;
         windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);
         baselineSummaries = effectiveFromStart >= fromWindow
           ? []
@@ -1880,39 +1934,9 @@ export async function insightsFromRollup(
           loadAsnNames(),
         ]);
         if (!supersetSummaries.complete) return { wRes: null, bRes: null, summaries: null };
-        const straddler = findStraddlingDayBundle(supersetSummaries.files, fromWindow);
-        if (straddler) {
-          const dayStartMs = Date.parse(straddler.start);
-          const dayEndMs = Date.parse(straddler.end);
-          const splitLeftTo = isoCeil(fromWindow);
-          const splitRightFrom = isoFloor(fromWindow);
-          if (Date.parse(splitLeftTo) < dayEndMs && Date.parse(splitRightFrom) > dayStartMs) {
-            const [leftSum, rightSum] = await Promise.all([
-              fetchManifest(source.fetchJson, isoFloor(dayStartMs), splitLeftTo, signal, undefined, "summary"),
-              fetchManifest(source.fetchJson, splitRightFrom, isoCeil(dayEndMs), signal, undefined, "summary"),
-            ]);
-            if (!leftSum.complete || !rightSum.complete) return { wRes: null, bRes: null, summaries: null };
-            const merged = new Map<string, ManifestFile>();
-            for (const f of supersetSummaries.files) {
-              if (f.key !== straddler.key) merged.set(f.key, f);
-            }
-            for (const f of leftSum.files) merged.set(f.key, f);
-            for (const f of rightSum.files) merged.set(f.key, f);
-            allSummaries = [...merged.values()];
-          } else {
-            const [wSum, bSum] = await Promise.all([
-              fetchManifest(source.fetchJson, splitRightFrom, isoCeil(toEnd), signal, undefined, "summary"),
-              fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), splitLeftTo, signal, undefined, "summary"),
-            ]);
-            if (!wSum.complete || !bSum.complete) return { wRes: null, bRes: null, summaries: null };
-            const merged = new Map<string, ManifestFile>();
-            for (const f of bSum.files) merged.set(f.key, f);
-            for (const f of wSum.files) merged.set(f.key, f);
-            allSummaries = [...merged.values()];
-          }
-        } else {
-          allSummaries = supersetSummaries.files;
-        }
+        const resolved = await replaceStraddlingDays(supersetSummaries.files, [fromWindow, effectiveFromStart, toEnd]);
+        if (!resolved) return { wRes: null, bRes: null, summaries: null };
+        allSummaries = resolved;
         windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);
         baselineSummaries = filesOverlapping(allSummaries, effectiveFromStart, fromWindow);
       }
