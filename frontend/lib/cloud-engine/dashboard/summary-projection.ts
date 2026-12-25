@@ -87,6 +87,8 @@ export const summaryProjectionLimits = {
 const SUMMARY_TARGET_RANGES = 1;
 // Keep at 128 KiB: with targetRanges = 1, 256 KiB bridges unrelated bundle sections into multi-MB reads.
 const SUMMARY_SOFT_MERGE_MAX_GAP = 128 * 1024;
+const SUMMARY_FALLBACK_MIN_RANGES = 3;
+const SUMMARY_FALLBACK_WHOLE_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_SUMMARY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SUMMARY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
 const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
@@ -338,9 +340,28 @@ function planSummary(footer: ParquetFooter, spec: SummarySpec): Read {
   };
   const unified = planCoalescedProjectedRanges(plans, coalesceOptions);
   const coalescedBytes = unified.reduce((sum, r) => sum + (r.end - r.start), 0) + footer.footerLength + 12;
-  return projected > maxShare * size || coalescedBytes > maxShare * size
-    ? { kind: "whole" }
-    : { kind: "parts", plans, coalesceOptions };
+  if (projected > maxShare * size || coalescedBytes > maxShare * size) {
+    return { kind: "whole" };
+  }
+  if (Number.isFinite(maxShare) && size <= SUMMARY_FALLBACK_WHOLE_MAX_BYTES && unified.length >= SUMMARY_FALLBACK_MIN_RANGES) {
+    const fallbackOptions: CoalesceOptions = {
+      targetRanges: SUMMARY_TARGET_RANGES,
+      softMergeMaxGap: Infinity,
+      softMergeMaxFileRatio,
+      smallFootprintMaxFileRatio: softMergeMaxFileRatio,
+    };
+    const fallbackUnified = planCoalescedProjectedRanges(plans, fallbackOptions);
+    const fallbackBytes = fallbackUnified.reduce((sum, r) => sum + (r.end - r.start), 0) + footer.footerLength + 12;
+    if (
+      fallbackBytes <= maxShare * size
+      && (fallbackUnified.length === 1
+        || (fallbackUnified.length === 2 && fallbackBytes <= SOFT_MERGE_MAX_FILE_RATIO * size))
+    ) {
+      return { kind: "parts", plans, coalesceOptions: fallbackOptions };
+    }
+    return { kind: "whole" };
+  }
+  return { kind: "parts", plans, coalesceOptions };
 }
 
 function splitParts(stored: ArrayBuffer, meta: string, key: string): ArrayBuffer[] {
