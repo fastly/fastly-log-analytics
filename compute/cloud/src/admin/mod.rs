@@ -3079,7 +3079,7 @@ const MAINT_MISS_LIMIT: u32 = 2;
 /// per probe, which otherwise doubles the outbox inflow the flush has to drain.
 const FLUSH_TAIL_CALLS: u32 = 3;
 
-/// Runs the operational-log flush stage and returns its row plus the next due timestamp.
+/// Runs the operational-log flush stage and returns its row, next due timestamp, and whether it deferred.
 fn run_flush_stage(
     runtime: &impl Runtime,
     svc: &Service,
@@ -3088,7 +3088,7 @@ fn run_flush_stage(
     settings: &telemetry::OperationalLogSettings,
     started: std::time::Instant,
     flush_reserve: u32,
-) -> (StageRow, Option<u64>) {
+) -> (StageRow, Option<u64>, bool) {
     if let Some(usage) = runtime.usage_agg() {
         usage.set_caller("cron:log_flush");
     }
@@ -3106,6 +3106,7 @@ fn run_flush_stage(
     let before = runtime.admin_remaining_calls();
     let ops_before = runtime.cache_ops();
     let mut next_due_at = None;
+    let mut deferred = false;
     match log_flush::log_flush_reserving(
         runtime,
         &svc.service_id,
@@ -3120,11 +3121,12 @@ fn run_flush_stage(
             flush.files = report.files;
             flush.bytes = report.bytes_written;
             next_due_at = report.next_due_at;
+            deferred = matches!(report.status, FlushStatus::Deferred);
             (flush.outcome, flush.more_pending) = match report.status {
                 FlushStatus::Committed if report.behind => ("partial", true),
                 FlushStatus::Committed => ("done", false),
                 FlushStatus::Busy => ("busy", false),
-                FlushStatus::Deferred => ("partial", true),
+                FlushStatus::Deferred => ("partial", false),
                 FlushStatus::Stopped | FlushStatus::GcPending => ("partial", true),
                 FlushStatus::NotDue | FlushStatus::Unprovisioned => ("idle", false),
             };
@@ -3138,7 +3140,30 @@ fn run_flush_stage(
     flush.cache_ops = runtime.cache_ops().saturating_sub(ops_before);
     flush.duration_ms = stage_started.elapsed().as_millis() as u64;
     flush.apply_span(runtime, &span);
-    (flush, next_due_at)
+    (flush, next_due_at, deferred)
+}
+
+fn flush_wake_at(
+    now: u64,
+    outcome: &str,
+    more_pending: bool,
+    deferred: bool,
+    next_due_at: Option<u64>,
+    flush_min_interval_s: u32,
+) -> u64 {
+    let max_wait = u64::from(flush_min_interval_s).max(schedule::FLUSH_WAKE_S);
+    match outcome {
+        _ if more_pending => now,
+        "busy" => now.saturating_add(schedule::BUSY_RETRY_S),
+        "error" => now.saturating_add(schedule::RETRY_S),
+        _ if deferred => next_due_at
+            .unwrap_or_else(|| now.saturating_add(schedule::RETRY_S))
+            .clamp(
+                now.saturating_add(schedule::RETRY_S),
+                now.saturating_add(max_wait),
+            ),
+        _ => next_due_at.unwrap_or_else(|| now.saturating_add(max_wait)),
+    }
 }
 
 /// Failure modes for an operational-log flush (`/_flush` on the main Compute service, never the worker).
@@ -3423,7 +3448,7 @@ fn flush_once(
     let pre_flush_kv = runtime.kv_ops();
     let pre_flush_kv_a = runtime.kv_class_a_ops();
     let pre_flush_kv_b = runtime.kv_class_b_ops();
-    let (row, next_due_at) = run_flush_stage(
+    let (row, next_due_at, deferred) = run_flush_stage(
         runtime,
         &svc,
         &ak,
@@ -3432,14 +3457,14 @@ fn flush_once(
         started,
         FLUSH_TAIL_CALLS,
     );
-    let wake_at = match row.outcome {
-        _ if row.more_pending => now,
-        "busy" => now + schedule::BUSY_RETRY_S,
-        "error" => now + schedule::RETRY_S,
-        _ => next_due_at.unwrap_or_else(|| {
-            now.saturating_add(u64::from(settings.flush_min_interval_s).max(schedule::FLUSH_WAKE_S))
-        }),
-    };
+    let wake_at = flush_wake_at(
+        now,
+        row.outcome,
+        row.more_pending,
+        deferred,
+        next_due_at,
+        settings.flush_min_interval_s,
+    );
     let buffer = LogBuffer::new(&svc.service_id, run_id);
     let carried = row.outcome != "idle";
     if carried {
@@ -6988,5 +7013,123 @@ mod audit_outbox_tests {
         update_ingest_schedule(&mut jobs, &prev, t2, p2, 60, "idle", false, 20);
         assert_eq!(jobs.ingest.last_success_period, Some(p2));
         assert_eq!(jobs.ingest.retry_after, 0);
+    }
+
+    #[test]
+    fn flush_once_backs_off_on_deferred_instead_of_immediate_retry() {
+        struct FlushDeferredRt;
+        impl crate::setup::SetupStores for FlushDeferredRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for FlushDeferredRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok(matches!(name, "ak" | "sk").then(|| "val".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                3
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                let value = match key {
+                    "admin:install" => json!({"service_id": "svc", "fence": 0}),
+                    "svc:svc" => json!({
+                        "service_id": "svc", "name": "n", "status": "active",
+                        "created_at": 0, "updated_at": 0, "config_version": 1,
+                        "logging_enabled": true, "logging_endpoint_name": "e",
+                        "log_period": 120, "sample_rate": 1, "edge_only": false,
+                        "custom_condition": "", "fos_bucket": "fos-abcdefghijklmnopqrst12-logs",
+                        "fos_prefix": "", "fos_region": "us-east-1", "fos_endpoint": "x",
+                        "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+                        "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+                        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+                        "last_activated_version": null, "last_reconcile": null,
+                        "pending_job_id": null
+                    }),
+                    _ => return Ok(None),
+                };
+                Ok(Some(Record {
+                    generation: "1".into(),
+                    value,
+                }))
+            }
+        }
+
+        let now = 1_700_000_000u64;
+        let (result, carried, wake_at) = flush_once(
+            &FlushDeferredRt,
+            std::time::Instant::now(),
+            now,
+            "flush-1",
+            (0, 0),
+        );
+        assert!(carried);
+        assert_eq!(result["outcome"], "partial");
+        assert_eq!(result["more_pending"], false);
+        assert_eq!(wake_at, now + schedule::RETRY_S);
+    }
+
+    #[test]
+    fn flush_wake_at_bounds_deferred_and_preserves_other_outcomes() {
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            flush_wake_at(now, "partial", false, true, None, 300),
+            now + schedule::RETRY_S
+        );
+        assert_eq!(
+            flush_wake_at(now, "partial", false, true, Some(now), 300),
+            now + schedule::RETRY_S
+        );
+        assert_eq!(
+            flush_wake_at(now, "partial", false, true, Some(now + 120), 300),
+            now + 120
+        );
+        assert_eq!(
+            flush_wake_at(now, "partial", false, true, Some(now + 10_000), 300),
+            now + 300
+        );
+        assert_eq!(
+            flush_wake_at(now, "partial", true, false, Some(now + 120), 300),
+            now
+        );
+        assert_eq!(
+            flush_wake_at(now, "busy", false, false, Some(now + 120), 300),
+            now + schedule::BUSY_RETRY_S
+        );
+        assert_eq!(
+            flush_wake_at(now, "error", false, false, Some(now + 120), 300),
+            now + schedule::RETRY_S
+        );
+        assert_eq!(
+            flush_wake_at(now, "idle", false, false, Some(now + 180), 300),
+            now + 180
+        );
     }
 }
