@@ -56,10 +56,18 @@ fn col_has_cmcd_value(col: &ArrayRef) -> bool {
     }
 }
 
+pub(super) const MARKERS: [&str; 4] = ["cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot"];
+
+/// True when any non-slot-only custom column matches a raw CMCD base-filter marker.
+pub(super) fn schema_has_cmcd(custom: &[super::convert::CustomColumn]) -> bool {
+    custom
+        .iter()
+        .any(|col| !col.slot_only && MARKERS.contains(&col.name.as_str()))
+}
+
 /// True when any batch carries at least one non-null (and for string columns, non-empty) value in
 /// `cmcd_sid`, `cmcd_br`, `cmcd_bl`, or `cmcd_ot` (the raw CMCD base filter).
 pub fn batches_have_cmcd(batches: &[&RecordBatch]) -> bool {
-    const MARKERS: [&str; 4] = ["cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot"];
     batches.iter().any(|batch| {
         MARKERS
             .iter()
@@ -1539,6 +1547,21 @@ mod tests {
         )
         .unwrap();
         assert!(!batches_have_cmcd(&[&large_batch]));
+    }
+
+    #[test]
+    fn schema_has_cmcd_ignores_slot_only_and_unrelated_columns() {
+        use super::super::convert::{CustomColumn, Kind};
+        let col = |name: &str, slot_only: bool| CustomColumn {
+            name: name.into(),
+            kind: Kind::Utf8,
+            slot_only,
+            legacy_slot: None,
+        };
+        assert!(!schema_has_cmcd(&[]));
+        assert!(!schema_has_cmcd(&[col("tenant", false)]));
+        assert!(!schema_has_cmcd(&[col("cmcd_sid", true)]));
+        assert!(schema_has_cmcd(&[col("cmcd_bl", false)]));
     }
 
     #[test]

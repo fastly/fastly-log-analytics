@@ -141,11 +141,25 @@ pub struct ShardResult {
     pub segment: Option<convert::Segment>,
 }
 
+pub const DEFAULT_PUTS_PER_WINDOW: usize = 2;
+pub const CMCD_PUTS_PER_WINDOW: usize = 3;
+
+/// PUT budget left to a shard of `keys` objects after one GET per object, the manifest PUT and
+/// one spare call (for one retry).
+pub(super) fn put_budget(keys: usize) -> usize {
+    WORKER_CALLS.saturating_sub(WORKER_SECRET_READS + keys + 2)
+}
+
+/// Distinct windows a shard of `keys` objects may write at `puts_per_window` PUTs per window.
+pub fn window_room_for(keys: usize, puts_per_window: usize) -> usize {
+    put_budget(keys) / puts_per_window.max(1)
+}
+
 /// Distinct windows a shard of `keys` objects may write: what is left of the worker's budget after
 /// one GET per object, the manifest PUT and one spare call (for one retry), at two PUTs (window
 /// file and summary) per window.
 pub fn window_room(keys: usize) -> usize {
-    WORKER_CALLS.saturating_sub(WORKER_SECRET_READS + keys + 2) / 2
+    window_room_for(keys, DEFAULT_PUTS_PER_WINDOW)
 }
 
 // Window children keep the same raw key and byte range. Their immutable IDs
@@ -633,8 +647,11 @@ fn convert_shard<R: Runtime>(
     if rum {
         total_puts += rum_window_rows.len();
     }
+    // Compare total PUTs against the exact remaining PUT budget: a request window takes two PUTs
+    // (three when CMCD-bearing), and a RUM window writes one Parquet file per table plus a shared
+    // summary.
     let starts: std::collections::BTreeSet<i64> = by_window.keys().map(|&(_, s)| s).collect();
-    if total_puts > 2 * window_room(shard.keys.len() + retry.used() as usize) {
+    if total_puts > put_budget(shard.keys.len() + retry.used() as usize) {
         return Ok(if shard.keys.len() == 1 {
             // Partition distinct starts, not tables: both RUM tables share a summary.
             Done::Windows(
@@ -722,53 +739,27 @@ fn convert_shard<R: Runtime>(
                     metadata,
                 },
             );
-            if let Some(summary_key) = summary_key {
-                may_put()?;
-                let vcpu = runtime.vcpu_ms();
-                let bytes = summary::write_summary(&batch_refs, window_start);
-                summary_vcpu.set(summary_vcpu.get() + runtime.vcpu_ms().saturating_sub(vcpu));
-                let bytes = bytes?;
-                let size = bytes.len() as u64;
-                remaining_puts = remaining_puts.saturating_sub(1);
-                if !rum && cmcd_key.is_none() {
-                    // Release Arrow buffers before put_verified_retrying clones bytes for retry.
-                    drop(batch_refs);
-                    drop(batches);
-                    let md5 = store.put_verified_retrying(summary_key, bytes, Some(&retry))?;
-                    summary_outputs.push(Output {
-                        key: summary_key.clone(),
-                        rows: *rows,
-                        bytes: size,
-                        md5,
-                        metadata: None,
-                    });
-                    continue;
-                }
-                let md5 = store.put_verified_retrying(summary_key, bytes, Some(&retry))?;
-                summary_outputs.push(Output {
-                    key: summary_key.clone(),
-                    rows: *rows,
-                    bytes: size,
-                    md5,
-                    metadata: None,
-                });
-            }
-            if let Some(cmcd_key) = cmcd_key {
-                may_put()?;
-                let bytes = cmcd_summary::write_cmcd_summary(&batch_refs, window_start)?;
+            if !rum {
                 drop(batch_refs);
-                drop(batches);
-                remaining_puts = remaining_puts.saturating_sub(1);
-                store.put_verified_retrying(cmcd_key, bytes, Some(&retry))?;
+                summary_outputs.extend(put_request_summaries(
+                    store,
+                    batches,
+                    window_start,
+                    *rows,
+                    summary_key.as_deref(),
+                    cmcd_key.as_deref(),
+                    &retry,
+                    summary_vcpu,
+                    &mut remaining_puts,
+                    &may_put,
+                )?);
                 continue;
             }
             drop(batch_refs);
-            if rum {
-                if table == 0 {
-                    vitals_batches = batches;
-                } else {
-                    errors_batches = batches;
-                }
+            if table == 0 {
+                vitals_batches = batches;
+            } else {
+                errors_batches = batches;
             }
         }
         if let Some((rum_summary_key, rum_rows)) = rum_summary_keys.get(&window_start) {
@@ -843,6 +834,66 @@ fn convert_shard<R: Runtime>(
         summaries: summary_outputs,
         segment: shard.segment,
     }))
+}
+
+/// Encodes a request window's summary and optional CMCD summary, drops the Arrow batches, and
+/// only then PUTs them so `put_verified_retrying` never overlaps Arrow buffers with its retry copy.
+#[allow(clippy::too_many_arguments)]
+fn put_request_summaries<R: Runtime>(
+    store: &Store<'_, R>,
+    batches: Vec<RecordBatch>,
+    window_start: i64,
+    rows: u64,
+    summary_key: Option<&str>,
+    cmcd_key: Option<&str>,
+    retry: &Retry,
+    summary_vcpu: &std::cell::Cell<u64>,
+    remaining_puts: &mut usize,
+    may_put: &dyn Fn() -> Result<(), String>,
+) -> Result<Option<Output>, String> {
+    let runtime = store.runtime;
+    let batch_refs: Vec<&RecordBatch> = batches.iter().collect();
+    let summary_bytes = if let Some(summary_key) = summary_key {
+        may_put()?;
+        let vcpu = runtime.vcpu_ms();
+        let bytes = summary::write_summary(&batch_refs, window_start);
+        summary_vcpu.set(summary_vcpu.get() + runtime.vcpu_ms().saturating_sub(vcpu));
+        let bytes = bytes?;
+        let size = bytes.len() as u64;
+        Some((summary_key, bytes, size))
+    } else {
+        None
+    };
+    let cmcd_bytes = if let Some(cmcd_key) = cmcd_key {
+        may_put()?;
+        Some((
+            cmcd_key,
+            cmcd_summary::write_cmcd_summary(&batch_refs, window_start)?,
+        ))
+    } else {
+        None
+    };
+    drop(batch_refs);
+    drop(batches);
+    let summary_output = if let Some((summary_key, bytes, size)) = summary_bytes {
+        *remaining_puts = remaining_puts.saturating_sub(1);
+        let md5 = store.put_verified_retrying(summary_key, bytes, Some(retry))?;
+        Some(Output {
+            key: summary_key.to_owned(),
+            rows,
+            bytes: size,
+            md5,
+            metadata: None,
+        })
+    } else {
+        None
+    };
+    if let Some((cmcd_key, bytes)) = cmcd_bytes {
+        may_put()?;
+        *remaining_puts = remaining_puts.saturating_sub(1);
+        store.put_verified_retrying(cmcd_key, bytes, Some(retry))?;
+    }
+    Ok(summary_output)
 }
 
 /// Uploads `bytes` as `PART_BYTES` multipart parts, each checked by its ETag, and returns the
@@ -1307,5 +1358,212 @@ mod tests {
         let completed = String::from_utf8(rt.completed.borrow().clone()).unwrap();
         assert!(completed.contains("<PartNumber>1</PartNumber>"));
         assert!(completed.contains("<PartNumber>2</PartNumber>"));
+    }
+
+    #[test]
+    fn window_room_for_accounts_for_cmcd_three_puts_per_window() {
+        assert_eq!(put_budget(1), 29);
+        assert_eq!(window_room(1), 14);
+        assert_eq!(window_room_for(1, DEFAULT_PUTS_PER_WINDOW), 14);
+        assert_eq!(window_room_for(1, CMCD_PUTS_PER_WINDOW), 9);
+        assert_eq!(window_room_for(5, DEFAULT_PUTS_PER_WINDOW), 12);
+        assert_eq!(window_room_for(5, CMCD_PUTS_PER_WINDOW), 8);
+        assert_eq!(window_room_for(24, CMCD_PUTS_PER_WINDOW), 2);
+        assert_eq!(window_room_for(25, CMCD_PUTS_PER_WINDOW), 1);
+    }
+
+    #[test]
+    fn cmcd_shard_with_eight_windows_across_five_objects_writes_without_split() {
+        let mut objects = BTreeMap::new();
+        let mut keys = Vec::new();
+        for i in 0..5u64 {
+            let minute = 14 + i * 2;
+            let key = format!(
+                "raw/request/year=2023/month=11/day=14/hour=22/minute={minute:02}/obj-{i}.zst"
+            );
+            let mut raw = String::new();
+            let count = if i < 3 { 2 } else { 1 };
+            for j in 0..count {
+                let ts = (1_700_000_040 + (i * 2 + j) * 60) * 1000;
+                raw.push_str(&format!("{{\"ts_ms\":{ts},\"cmcd_sid\":\"s{i}-{j}\"}}\n"));
+            }
+            objects.insert(
+                key.clone(),
+                zstd::stream::encode_all(raw.as_bytes(), 1).unwrap(),
+            );
+            keys.push(key);
+        }
+        assert_eq!(window_room_for(keys.len(), CMCD_PUTS_PER_WINDOW), 8);
+        let rt = WorkerTestRuntime {
+            objects,
+            started: std::time::Instant::now(),
+        };
+        let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: rt.started,
+            vcpu_start: 0,
+        };
+        let schema = convert::RequestSchema::for_fields(&json!({
+            "custom_fields":[{"name":"cmcd_sid","duckdb_type":"VARCHAR","enabled":true}]
+        }));
+        let dataset = super::super::Dataset::Request(&schema);
+        let shard = ShardRequest {
+            service_id: "svc1".into(),
+            region: "us-east-1".into(),
+            bucket: "bucket-a".into(),
+            prefix: String::new(),
+            plan_id: "0123456789ab".into(),
+            shard: "0".into(),
+            attempt: 1,
+            stream: "request".into(),
+            table: "request".into(),
+            schema: schema.hash().into(),
+            custom: schema.custom().to_vec(),
+            window_s: 60,
+            keys,
+            stop_ms: 20_000,
+            lease_until: 0,
+            created_at: rt.now(),
+            segment: None,
+            segment_bytes: 0,
+        };
+        let done = convert_shard(
+            &store,
+            "ck",
+            &shard,
+            &dataset,
+            Duration::from_secs(20),
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        let Done::Written(result) = done else {
+            panic!("expected Done::Written for 5-object, 8-window CMCD shard");
+        };
+        assert_eq!(result.outputs.len(), 8);
+        assert_eq!(result.summaries.len(), 8);
+    }
+
+    #[test]
+    fn put_request_summaries_drops_arrow_batches_before_summary_and_cmcd_puts() {
+        use arrow_array::StringArray;
+        use arrow_schema::{DataType, Field, Schema};
+        use md5::{Digest, Md5};
+        use std::{cell::RefCell, sync::Arc};
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_ms", DataType::Int64, false),
+            Field::new("cmcd_sid", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1_700_000_040_000i64])),
+                Arc::new(StringArray::from(vec![Some("sess-1")])),
+            ],
+        )
+        .unwrap();
+        let col_weak = Arc::downgrade(batch.column(0));
+
+        struct DropCheckRt {
+            weak: std::sync::Weak<dyn arrow_array::Array>,
+            puts: RefCell<Vec<(String, usize)>>,
+        }
+        impl SetupStores for DropCheckRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        impl Runtime for DropCheckRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.puts
+                    .borrow_mut()
+                    .push((request.key.to_owned(), self.weak.strong_count()));
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                Ok((
+                    FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(etag),
+                ))
+            }
+        }
+
+        let rt = DropCheckRt {
+            weak: col_weak,
+            puts: RefCell::new(Vec::new()),
+        };
+        let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut remaining_puts = 2;
+        let out = put_request_summaries(
+            &store,
+            vec![batch],
+            1_700_000_040,
+            1,
+            Some("processed/summary/s.parquet"),
+            Some("processed/cmcd/c.parquet"),
+            &Retry::new(1, Duration::from_secs(10)),
+            &std::cell::Cell::new(0),
+            &mut remaining_puts,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(out.is_some());
+        assert_eq!(remaining_puts, 0);
+        assert_eq!(
+            *rt.puts.borrow(),
+            vec![
+                ("processed/summary/s.parquet".to_owned(), 0),
+                ("processed/cmcd/c.parquet".to_owned(), 0),
+            ]
+        );
     }
 }
