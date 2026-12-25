@@ -935,6 +935,67 @@ impl std::fmt::Display for LiveReadError {
 
 impl std::error::Error for LiveReadError {}
 
+/// Cheap pre-filter before `serde_json::from_str::<Value>` with zero false negatives for valid
+/// JSON objects: lines without the literal kind name or `\u` escape are skipped only when a
+/// top-level-shaped unescaped `"kind"` field carries another value. Malformed non-object lines
+/// still fall through to `serde_json` so callers fail closed.
+fn has_other_kind_field(bytes: &[u8], text: &str) -> bool {
+    let needle = "\"kind\"";
+    let mut i = 0;
+    while let Some(rel) = text[i..].find(needle) {
+        let pos = i + rel;
+        i = pos + needle.len();
+        if pos > 0 && !matches!(bytes[pos - 1], b'{' | b',' | b' ' | b'\t' | b'\r') {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b':') {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'"') {
+            continue;
+        }
+        j += 1;
+        let start = j;
+        let mut escaped = false;
+        while j < bytes.len() && bytes[j] != b'"' {
+            if bytes[j] == b'\\' {
+                escaped = true;
+                break;
+            }
+            j += 1;
+        }
+        if !escaped && j > start && bytes.get(j) == Some(&b'"') {
+            let mut after = j + 1;
+            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t' | b'\r') {
+                after += 1;
+            }
+            if matches!(bytes.get(after), Some(b',' | b'}')) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn line_may_match_kind(line: &str, kind: LogKind) -> bool {
+    let trimmed = line.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
+        return true;
+    }
+    if trimmed.contains(kind.as_str()) || trimmed.contains("\\u") {
+        return true;
+    }
+    !has_other_kind_field(trimmed.as_bytes(), trimmed)
+}
+
 fn read_live_sources(
     runtime: &impl Runtime,
     sid: &str,
@@ -984,6 +1045,7 @@ fn read_live_sources(
     }
     let mut rows = Vec::new();
     let mut bytes_read = 0;
+    let mut max_bucket_bytes = OUTBOX_VALUE_CAP;
     let mut scanned_rows = 0;
     let mut calls = 0;
     loop {
@@ -1048,7 +1110,11 @@ fn read_live_sources(
         let calls_left = (crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE).saturating_sub(calls);
         let rt_left = crate::shell::kv_ops_remaining(runtime).saturating_sub(LIVE_CALL_RESERVE);
         let rows_left = limit.saturating_sub(rows.len()).max(1);
-        let batch_limit = (calls_left.min(rt_left).min(LIVE_GET_BATCH) as usize).min(rows_left);
+        let bytes_left = LIVE_MAX_BYTES.saturating_sub(bytes_read);
+        let bytes_batch = bytes_left.div_ceil(max_bucket_bytes).max(1);
+        let batch_limit = (calls_left.min(rt_left).min(LIVE_GET_BATCH) as usize)
+            .min(rows_left)
+            .min(bytes_batch);
         let first_key = state.key.take().ok_or_else(invalid)?;
         let mut batch: Vec<(String, Option<String>)> = Vec::with_capacity(batch_limit);
         batch.push((first_key, None));
@@ -1079,6 +1145,7 @@ fn read_live_sources(
                 .as_str()
                 .ok_or("invalid_live_source")?;
             bytes_read += body.len();
+            max_bucket_bytes = max_bucket_bytes.max(body.len());
             if state.offset > body.len() || !body.is_char_boundary(state.offset) {
                 return Err(LiveReadError::SourceChanged);
             }
@@ -1098,6 +1165,9 @@ fn read_live_sources(
                 }
                 state.offset += line.len();
                 if line.trim().is_empty() {
+                    continue;
+                }
+                if !line_may_match_kind(line, kind) {
                     continue;
                 }
                 let Value::Object(mut row) =
@@ -1152,6 +1222,11 @@ fn sort_key(row: &Value) -> (i64, String) {
 
 fn push_lines(rows: &mut Vec<Value>, text: &str, kind: Option<LogKind>) {
     for line in text.lines() {
+        if let Some(kind) = kind {
+            if !line_may_match_kind(line, kind) {
+                continue;
+            }
+        }
         let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -2452,5 +2527,250 @@ mod live_source_tests {
         assert!(pb.next_cursor.is_some());
         assert_eq!(rt_budget.batches.borrow().len(), 1);
         assert_eq!(rt_budget.batches.borrow()[0].len(), 2);
+    }
+
+    #[test]
+    fn read_live_sources_caps_batch_size_before_exceeding_live_max_bytes() {
+        #[derive(Default)]
+        struct BatchLiveRt {
+            inner: LiveRt,
+            batches: RefCell<Vec<Vec<String>>>,
+        }
+        impl SetupStores for BatchLiveRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for BatchLiveRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn kv_ops(&self) -> u32 {
+                self.inner.kv_ops()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<Record>, String>> {
+                self.batches
+                    .borrow_mut()
+                    .push(keys.iter().map(|k| (*k).to_owned()).collect());
+                keys.iter()
+                    .map(|key| {
+                        self.inner.gets.borrow_mut().push((*key).to_owned());
+                        Ok(self.inner.kv.borrow().get(*key).cloned())
+                    })
+                    .collect()
+            }
+            fn kv_list(
+                &self,
+                prefix: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> Result<KvPage, String> {
+                self.inner.kv_list(prefix, cursor, limit)
+            }
+        }
+
+        let since_ms = 1_700_000_750_000i64;
+        let rt = BatchLiveRt::default();
+        // 24 buckets of ~500 KiB each: after 2 full rounds of 8 (16 * 500 KiB = 8,000 KiB),
+        // only 192 KiB remains below LIVE_MAX_BYTES (8,192 KiB), so round 3 must fetch 1 bucket,
+        // not a full LIVE_GET_BATCH of 8.
+        let pad_len = 500 * 1024;
+        let mut keys = Vec::new();
+        for i in 0..24u64 {
+            let key = outbox_key("svc1", 1_700_000_700 + i * 300, None);
+            let row = json!({
+                "kind": "cron_runs",
+                "timestamp": since_ms + i as i64,
+                "event_id": format!("e{i}"),
+                "pad": "x".repeat(pad_len),
+            });
+            rt.inner.put_ndjson(&key, &format!("{row}\n"));
+            keys.push(key);
+        }
+
+        let p1 = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        let batch_sizes: Vec<usize> = rt.batches.borrow().iter().map(Vec::len).collect();
+        assert_eq!(batch_sizes, vec![8, 8, 1]);
+        assert_eq!(p1.rows.len(), 17);
+        assert!(p1.next_cursor.is_some());
+
+        let p2 = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            p1.next_cursor.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(p2.rows.len(), 7);
+        assert!(p2.next_cursor.is_none());
+    }
+
+    #[test]
+    fn read_live_sources_handles_whitespace_escapes_and_exact_kind() {
+        assert!(!line_may_match_kind(
+            r#"{"kind":"ingest_files","timestamp":1,"event_id":"a"}"#,
+            LogKind::CronRuns
+        ));
+        assert!(!line_may_match_kind(
+            r#"{"kind" : "storage_inventory", "timestamp": 1}"#,
+            LogKind::CronRuns
+        ));
+        assert!(!line_may_match_kind(
+            "{\"kind\"\t:\r\"ingest_files\",\"msg\":\"cron_run\"}",
+            LogKind::CronRuns
+        ));
+        assert!(!line_may_match_kind(
+            r#"{"kind":"ingest_files","msg":"a\"b"}"#,
+            LogKind::CronRuns
+        ));
+        assert!(line_may_match_kind(
+            r#"{"kind" : "cron_runs", "timestamp": 1}"#,
+            LogKind::CronRuns
+        ));
+        assert!(line_may_match_kind(
+            r#"{"\u006bind":"cron_runs","timestamp":1}"#,
+            LogKind::CronRuns
+        ));
+        assert!(line_may_match_kind(
+            r#"{"kind":"cron_\u0072uns","timestamp":1}"#,
+            LogKind::CronRuns
+        ));
+        assert!(line_may_match_kind(
+            r#"{"kind":"ingest_files","msg":"cron_runs"}"#,
+            LogKind::CronRuns
+        ));
+        assert!(line_may_match_kind("not json", LogKind::CronRuns));
+        assert!(line_may_match_kind("[1,2]", LogKind::CronRuns));
+        assert!(line_may_match_kind("{bad}", LogKind::CronRuns));
+
+        let rt = LiveRt::default();
+        let since_ms = 1_700_000_750_000i64;
+        let key = outbox_key("svc1", 1_700_000_700, None);
+        let body = [
+            format!(
+                r#"{{"kind":"ingest_files","timestamp":{since_ms},"event_id":"other-compact"}}"#
+            ),
+            format!(
+                r#"{{"kind" : "storage_inventory", "timestamp": {since_ms}, "event_id": "other-ws"}}"#
+            ),
+            format!(
+                r#"{{"kind":"ingest_files","timestamp":{since_ms},"event_id":"prefix-only","msg":"cron_run"}}"#
+            ),
+            format!(
+                r#"{{"kind":"ingest_files","timestamp":{since_ms},"event_id":"escaped-quote","msg":"a\"b"}}"#
+            ),
+            format!(
+                r#"{{"kind" : "cron_runs", "timestamp": {since_ms}, "event_id": "match-ws"}}"#
+            ),
+            format!(
+                "{{\"kind\"\t:\r\"cron_runs\",\"timestamp\":{},\"event_id\":\"match-tab-cr\"}}",
+                since_ms + 1
+            ),
+            format!(
+                "{{\"\\u006bind\":\"cron_runs\",\"timestamp\":{},\"event_id\":\"match-esc-key\"}}",
+                since_ms + 2
+            ),
+            format!(
+                "{{\"kind\":\"cron_\\u0072uns\",\"timestamp\":{},\"event_id\":\"match-esc-val\"}}",
+                since_ms + 3
+            ),
+            format!(
+                r#"{{"nested":{{"kind":"ingest_files"}},"kind":"cron_runs","timestamp":{},"event_id":"match-nested"}}"#,
+                since_ms + 4
+            ),
+            format!(
+                r#"{{"kind":"ingest_files","msg":"cron_runs","timestamp":{},"event_id":"fp-safe"}}"#,
+                since_ms + 5
+            ),
+        ]
+        .join("\n");
+        rt.put_ndjson(&key, &body);
+
+        let page = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        let ids: Vec<&str> = page
+            .rows
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "match-ws",
+                "match-tab-cr",
+                "match-esc-key",
+                "match-esc-val",
+                "match-nested",
+            ]
+        );
+        assert!(page.next_cursor.is_none());
+
+        // Malformed lines still fail closed.
+        for bad in [
+            "not json",
+            "{bad}",
+            r#"{"kind":"cron_runs","event_id":"no-ts"}"#,
+        ] {
+            rt.put_ndjson(&key, bad);
+            assert!(
+                read_live(
+                    &rt,
+                    "svc1",
+                    LogKind::CronRuns,
+                    Some(since_ms),
+                    Some(50),
+                    Some(LIVE_SOURCE_CURSOR),
+                )
+                .is_err(),
+                "expected error for malformed line: {bad}"
+            );
+        }
     }
 }

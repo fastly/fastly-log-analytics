@@ -1583,7 +1583,12 @@ fn closed_outbox_buckets_wait_for_full_batch_or_max_age_after_interval_floor() {
     let one = vec![key(0)];
     assert!(
         !check_due(&cursor, &one, "svc", now, &settings, false).due,
-        "a single fresh closed bucket must wait for MAX_OUTBOX_BATCH or flush_max_age_s"
+        "a single fresh closed bucket must wait for OUTBOX_DUE_BATCH or flush_max_age_s"
+    );
+    let due_batch: Vec<String> = (0..OUTBOX_DUE_BATCH as u64).map(key).collect();
+    assert!(
+        check_due(&cursor, &due_batch, "svc", now, &settings, false).due,
+        "OUTBOX_DUE_BATCH closed buckets are due once the interval floor passes"
     );
     let full: Vec<String> = (0..MAX_OUTBOX_BATCH as u64).map(key).collect();
     assert!(
@@ -4774,33 +4779,26 @@ fn outbox_hint_skips_list_until_adaptive_poll_interval_and_handles_empty_oldest(
     assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
     assert_eq!(rt.outbox_lists.get(), 2);
 
-    // depth == 1..=3 -> poll interval is 600s; depth == 4..=7 -> poll interval is 180s.
-    for (count, interval_s) in [(2u64, 600u64), (4, 180)] {
-        let inner = Rt::new();
-        let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
-        for i in 0..count {
-            inner.put_kv(
-                &outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None),
-                cron_line("r"),
-            );
-        }
-        inner.put_kv(
-            &cursor_key(SID),
-            json!({"scan_min": NOW_MIN - 20, "cache_min": NOW_MIN - 20, "last_flush_s": NOW_S - 400}),
-        );
-        let rt = ListCountRt {
-            inner,
-            outbox_lists: Cell::new(0),
-        };
-        assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
-        assert_eq!(rt.outbox_lists.get(), 1);
-        rt.inner.now.set(NOW_S + interval_s - 1);
-        assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
-        assert_eq!(rt.outbox_lists.get(), 1, "count={count}");
-        rt.inner.now.set(NOW_S + interval_s);
-        assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
-        assert_eq!(rt.outbox_lists.get(), 2, "count={count}");
-    }
+    // depth == 1 -> poll interval is 180s (depth >= OUTBOX_DUE_BATCH triggers flush directly).
+    let inner = Rt::new();
+    let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
+    inner.put_kv(&outbox_key(SID, base_bucket, None), cron_line("r"));
+    inner.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 20, "cache_min": NOW_MIN - 20, "last_flush_s": NOW_S - 400}),
+    );
+    let rt = ListCountRt {
+        inner,
+        outbox_lists: Cell::new(0),
+    };
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 1);
+    rt.inner.now.set(NOW_S + 179);
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 1);
+    rt.inner.now.set(NOW_S + 180);
+    assert_eq!(run_it(&rt, false).status, FlushStatus::NotDue);
+    assert_eq!(rt.outbox_lists.get(), 2);
 
     // manual bypasses the cached hint.
     let inner = Rt::new();
@@ -5588,4 +5586,247 @@ fn log_flush_reserving_defers_on_stale_cursor_confirmation() {
     assert_eq!(rep3.status, FlushStatus::Deferred);
     assert_eq!(stale3.cursor_gets.get(), 3);
     assert!(rt3.cursor().active_txn.is_none());
+}
+
+#[test]
+fn two_closed_outbox_buckets_are_due_once_interval_floor_passes() {
+    let settings = OperationalLogSettings::default();
+    let now = 1_700_000 * 1_000;
+    let bucket = outbox_bucket_start(now) - 3 * OUTBOX_BUCKET_S;
+    let key = |offset: u64| {
+        format!(
+            "{}{:010}",
+            crate::telemetry::outbox_stem("svc"),
+            bucket - offset * OUTBOX_BUCKET_S
+        )
+    };
+    let cursor = Cursor {
+        last_flush_s: now - u64::from(settings.flush_min_interval_s),
+        ..Cursor::default()
+    };
+    assert!(
+        !check_due(&cursor, &[key(0)], "svc", now, &settings, false).due,
+        "a single fresh closed bucket must wait so a flush's own cron_runs row does not self-trigger"
+    );
+    let two = vec![key(0), key(1)];
+    assert!(
+        check_due(&cursor, &two, "svc", now, &settings, false).due,
+        "two closed buckets (~10m) must trigger flush promptly instead of waiting 40m for 8"
+    );
+}
+
+#[test]
+fn outbox_hint_polls_single_closed_bucket_promptly() {
+    assert_eq!(outbox_poll_s(0), 960);
+    assert_eq!(outbox_poll_s(1), 180);
+
+    let rt = Rt::new();
+    let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
+    for i in 0..2u64 {
+        rt.put_kv(
+            &outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None),
+            cron_line(&format!("r{i}")),
+        );
+    }
+    rt.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 20, "cache_min": NOW_MIN - 20, "last_flush_s": NOW_S - 400}),
+    );
+    let report = run(&rt, false);
+    assert_eq!(report.status, FlushStatus::Committed);
+    assert_eq!(string_rows(&rt, "cron_runs").len(), 2);
+}
+
+#[test]
+fn due_flush_leaves_kv_coord_put_headroom_and_stale_cursor_sets_retry_due() {
+    // 1. A due flush with a full pending backlog must leave strictly more than 8 Core Cache ops
+    // free so `sdk.rs`'s `kv_coord_put` guard (`cache_ops + 8 < CACHE_OP_BUDGET`) can persist
+    // `dead_generation` on a 412 conflict (and `cron:state` coordination afterward).
+    let rt = Rt::new();
+    let entries: Vec<Value> = (0..80u64)
+        .map(|i| {
+            let minute = NOW_MIN - 200 + i;
+            seed_api(&rt, minute, &[&format!("r{i}")]);
+            json!(["api_telemetry", minute, 0, 1, SID])
+        })
+        .collect();
+    let purge_due: Vec<Value> = (10..26u64)
+        .map(|h| json!(["api_telemetry", (NOW_MIN / 60).saturating_sub(h), SID]))
+        .collect();
+    rt.put_kv(
+        "logs:cursor:svc1",
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 200, "global_end": 0,
+               "purge_due": purge_due,
+               "pending": {"rows": 80, "oldest_min": NOW_MIN - 200, "nonempty": entries}}),
+    );
+    rt.cache_ops.set(1);
+    let rep = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Committed);
+    assert!(
+        rt.cache_ops.get() + 8 < CACHE_OP_BUDGET,
+        "flush used {} cache ops, leaving insufficient headroom for sdk.rs kv_coord_put (needs < {})",
+        rt.cache_ops.get(),
+        CACHE_OP_BUDGET - 8
+    );
+
+    // 2. Stale cursor confirmation returns Deferred with a bounded retry timestamp, and commits
+    // once the next tick reads the fresh cursor.
+    struct FlakyStaleRt<'a> {
+        inner: &'a Rt,
+        stale_remaining: Cell<u32>,
+    }
+    impl SetupStores for FlakyStaleRt<'_> {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for FlakyStaleRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key == cursor_key(SID) && self.stale_remaining.get() > 0 {
+                self.stale_remaining.set(self.stale_remaining.get() - 1);
+                return Err(STALE_CONFIRMATION_ERR.into());
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            self.inner.admin_cas_gen(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn core_cache_lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_put(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            body: Vec<u8>,
+            meta: Vec<u8>,
+        ) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_put(key, surrogates, ttl, body, meta)
+        }
+        fn core_cache_purge(&self, key: &str) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_purge(key)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    let rt2 = Rt::new();
+    let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
+    for i in 0..2u64 {
+        rt2.put_kv(
+            &outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None),
+            cron_line(&format!("c{i}")),
+        );
+    }
+    rt2.put_kv(
+        &cursor_key(SID),
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "last_flush_s": NOW_S - 400}),
+    );
+    let flaky = FlakyStaleRt {
+        inner: &rt2,
+        stale_remaining: Cell::new(1),
+    };
+    let deferred = log_flush_reserving(
+        &flaky,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(deferred.status, FlushStatus::Deferred);
+    assert_eq!(
+        deferred.next_due_at,
+        Some(NOW_S + crate::admin::schedule::BUSY_RETRY_S)
+    );
+    let recovered = log_flush_reserving(
+        &flaky,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(recovered.status, FlushStatus::Committed);
+    assert_eq!(string_rows(&rt2, "cron_runs").len(), 2);
 }
