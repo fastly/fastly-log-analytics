@@ -1063,12 +1063,23 @@ def test_log_accounting_clickhouse_row_counts_per_bucket():
 
     src = {"name": "test_service", "service_id": "test_service"}
     fake_ch = MagicMock()
-    fake_ch.query.return_value = SimpleNamespace(result_rows=[(prev_lbl, 103), (now_lbl, 3)])
+
+    def _query(sql: str, **_kwargs):
+        if "request_insight_hourly_v2_repair_marker" in sql:
+            return SimpleNamespace(result_rows=[])
+        if "FROM request_facts" in sql:
+            return SimpleNamespace(result_rows=[(prev_lbl, 103), (now_lbl, 3)])
+        raise AssertionError(f"unexpected ClickHouse query: {sql}")
+
+    fake_ch.query.side_effect = _query
 
     with patch("backend.core.clickhouse.get_clickhouse_client", return_value=fake_ch):
         counts = _la._clickhouse_row_counts_per_bucket(src, prev_hr, end_hr, "hour")
     assert counts == {prev_lbl: 103, now_lbl: 3}
-    assert fake_ch.query.call_count == 1
+    assert fake_ch.query.call_count == 2
+    assert "request_insight_hourly_v2_repair_marker" in fake_ch.query.call_args_list[0].args[0]
+    assert "request_aggregates_1h_v2_dirty" in fake_ch.query.call_args_list[0].args[0]
+    assert "FROM request_facts" in fake_ch.query.call_args_list[1].args[0]
 
 
 @pytest.mark.no_postgres

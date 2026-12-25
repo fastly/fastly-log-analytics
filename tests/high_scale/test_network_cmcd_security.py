@@ -40,6 +40,7 @@ def _clear_all_caches() -> None:
     hs_network._pop_rollup_cache.clear()
     hs_network._pop_fact_cache.clear()
     hs_network._SHIELD_ACTIVE_CACHE.clear()
+    hs_network._window_rows_cache.clear()
     hs_cmcd._memo.cache.clear()
     hs_security._security_memo.cache.clear()
     hs_security._security_memo._telemetry_cache.clear()
@@ -103,9 +104,10 @@ def test_shielding_analysis_30d_probe_falls_back_to_exact_before_caching_false(
     assert res1.has_data is False
     assert res1.rows == []
     assert res1.edge_only is None
-    assert len(client.calls) == 2
-    probe_sql = client.calls[0][0]
-    exact_probe_sql = client.calls[1][0]
+    assert len(client.calls) == 3
+    assert "/* hs_network:window_rows */" in client.calls[0][0]
+    probe_sql = client.calls[1][0]
+    exact_probe_sql = client.calls[2][0]
     assert "LIMIT 201" in probe_sql
     assert "event_timestamp >= toDateTime(" in probe_sql
     windows = _RANGE_RE.findall(probe_sql)
@@ -122,7 +124,7 @@ def test_shielding_analysis_30d_probe_falls_back_to_exact_before_caching_false(
     assert res2.has_data is False
     assert res2.rows == []
     assert res2.edge_only is None
-    assert len(client.calls) == 2
+    assert len(client.calls) == 3
 
 
 def test_shielding_analysis_30d_sparse_rows_missed_by_sample_still_join(
@@ -166,12 +168,13 @@ def test_shielding_analysis_30d_sparse_rows_missed_by_sample_still_join(
     res = hs_network._shielding_analysis(svc, start_30d, end, None)
     assert res.has_data is True
     assert [(r.edge_pop, r.shield_pop, r.requests) for r in res.rows] == [("SJC", "IAD", 2)]
-    assert len(client.calls) == 3
-    assert "event_timestamp >= toDateTime(" in client.calls[0][0]
-    assert "LIMIT 201" in client.calls[0][0]
-    assert "event_timestamp >= toDateTime(" not in client.calls[1][0]
-    assert "LIMIT 10001" in client.calls[1][0]
-    join_sql, join_params = client.calls[2][0], client.calls[2][1]
+    assert len(client.calls) == 4
+    assert "/* hs_network:window_rows */" in client.calls[0][0]
+    assert "event_timestamp >= toDateTime(" in client.calls[1][0]
+    assert "LIMIT 201" in client.calls[1][0]
+    assert "event_timestamp >= toDateTime(" not in client.calls[2][0]
+    assert "LIMIT 10001" in client.calls[2][0]
+    join_sql, join_params = client.calls[3][0], client.calls[3][1]
     assert "cityHash64" not in join_sql
     assert "shield_prid_0" in join_sql
     assert join_params["shield_prid_0"] == "req-edge-1"
@@ -743,6 +746,7 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
     end = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
     start_6h = end - timedelta(hours=6)
 
+    window_rows_calls = 0
     execute_calls = 0
     call_lock = threading.Lock()
     entered_ch = threading.Event()
@@ -750,7 +754,11 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
     barrier = threading.Barrier(2, timeout=2.0)
 
     def _pop_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        nonlocal execute_calls
+        nonlocal execute_calls, window_rows_calls
+        if "/* hs_network:window_rows */" in sql:
+            with call_lock:
+                window_rows_calls += 1
+            return []
         with call_lock:
             execute_calls += 1
         entered_ch.set()
@@ -796,8 +804,9 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
         res_a = fut_a.result(timeout=3.0)
         res_b = fut_b.result(timeout=3.0)
 
+    assert window_rows_calls == 1
     assert execute_calls == 1
-    assert len(client.calls) == 1
+    assert len(client.calls) == 2
     assert res_a.data[0].pop == "SJC"
     assert res_b.data[0].pop == "SJC"
     assert res_a.data[0].requests == res_b.data[0].requests == 500

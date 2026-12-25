@@ -139,6 +139,7 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
     hs_network._network_model_cache.clear()
     hs_network._network_json_cache.clear()
     hs_network._pop_rollup_cache.clear()
+    hs_network._window_rows_cache.clear()
 
     end = datetime(2026, 11, 26, 6, 0, tzinfo=UTC)
     start = end - timedelta(hours=6)
@@ -182,7 +183,9 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
         start.isoformat(),
         end.isoformat(),
     )
-    assert not any("FROM request_aggregates" in sql for sql, _ in client.calls)
+    assert not any(
+        "FROM request_aggregates" in sql and "/* hs_network:window_rows */" not in sql for sql, _ in client.calls
+    )
     heatmap_sql = next(sql for sql, _ in client.calls if "AS throughput_bps" in sql)
     assert "'7922'" in heatmap_sql
 
@@ -288,12 +291,15 @@ def test_network_quality_filtered_runs_all_five_queries_concurrently(
 
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     hs_network._network_memo.cache.clear()
+    hs_network._window_rows_cache.clear()
 
     end = datetime(2026, 11, 26, 6, 0, tzinfo=UTC)
     start = end - timedelta(hours=6)
     barrier = threading.Barrier(5, timeout=2.0)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_network:window_rows */" in sql:
+            return []
         barrier.wait()
         if "AS cache_state" in sql:
             return [{"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}] * 60
@@ -313,4 +319,7 @@ def test_network_quality_filtered_runs_all_five_queries_concurrently(
         end.isoformat(),
     )
     assert resp.available is True
-    assert len(client.calls) == 5
+    window_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" in sql]
+    data_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" not in sql]
+    assert len(window_calls) == 1
+    assert len(data_calls) == 5
