@@ -178,12 +178,15 @@ def _build_packed_sessions_page_sql(
     end_s: int,
     sort_by: str,
     sort_dir: str,
+    allow_ipv6: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Pack (IPv4, ja4_id, 30-min bucket) into one UInt64 key when all bits fit.
+    """Pack session GROUP BY keys into fixed-width integers when all bits fit.
 
-    Rows with non-IPv4/0.0.0.0 addresses, timestamps outside the packed range, or
-    JA4 values unseen by the dict probe map to the sentinel (ip4=0, jid=unknown_jid)
-    so the caller detects needs_fallback=1 and falls back to the general CTE.
+    Uses a single UInt64 (IPv4, ja4_id, 30-min bucket) when ``allow_ipv6`` is false,
+    or (UInt128 IPv6/IPv4-mapped addr, UInt32 (is_v4, ja4_id, 30-min bucket)) when true.
+    Sentinel rows (invalid/unspecified IP, non-canonical IPv6, out-of-range timestamp,
+    or JA4 unseen by the dict probe) set needs_fallback=1 so the caller reruns the
+    general CTE.
     """
     if not (1 <= len(ja4_values) <= _MAX_PACKED_JA4):
         return None
@@ -192,18 +195,55 @@ def _build_packed_sessions_page_sql(
     j_mask = (1 << j_bits) - 1
     max_gb = max(0, (end_s - base_s) // 1800 + 1)
     g_bits = max(1, max_gb.bit_length())
-    if 32 + j_bits + g_bits > 64:
-        return None
-    ip_shift = j_bits + g_bits
-    max_s = base_s + (1 << g_bits) * 1800
-    unknown_key = unknown_jid << g_bits
     ja4_params = {f"jk{i}": v for i, v in enumerate(ja4_values)}
     ja4_keys_sql = ", ".join(f"{{jk{i}:String}}" for i in range(len(ja4_values)))
     ja4_ids_sql = ", ".join(str(i) for i in range(len(ja4_values)))
+    max_s = base_s + (1 << g_bits) * 1800
     packed_sort_by = "jid" if sort_by == "ja4" else sort_by
-    sql = f"""/* sessions:page */
-    WITH gap_buckets AS (
-        SELECT
+    if allow_ipv6:
+        if 1 + j_bits + g_bits > 32:
+            return None
+        v4_shift = j_bits + g_bits
+        unknown_jg = unknown_jid << g_bits
+        in_range_sql = (
+            f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
+            f"                AND event_timestamp < toDateTime({max_s}, 'UTC')\n"
+            "                AND (position(client_ip, ':') = 0 OR IPv6NumToString(IPv6StringToNumOrDefault(client_ip)) = client_ip)"
+        )
+        gap_buckets_select = f"""
+            if(
+                {in_range_sql},
+                reinterpretAsUInt128(IPv6StringToNumOrDefault(client_ip)),
+                toUInt128(0)
+            ) AS ip128,
+            if(
+                {in_range_sql},
+                toUInt32(bitOr(
+                    bitShiftLeft(toUInt64(position(client_ip, ':') = 0), {v4_shift}),
+                    bitOr(
+                        bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
+                        toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
+                    )
+                )),
+                toUInt32({unknown_jg})
+            ) AS jg"""
+        gap_buckets_group = "ip128, jg"
+        pair_key_select = f"ip128,\n            bitShiftRight(jg, {g_bits}) AS pjf"
+        pair_key_group = "ip128, pjf"
+        pair_key_cols = "ip128,\n            pjf"
+        ip16_expr = "toFixedString(reinterpretAsFixedString(ip128), 16)"
+        ip_expr = (
+            f"if(bitAnd(bitShiftRight(pjf, {j_bits}), 1) = 1, "
+            f"substring(IPv6NumToString({ip16_expr}), 8), IPv6NumToString({ip16_expr}))"
+        )
+        jid_expr = f"bitAnd(pjf, {j_mask})"
+        needs_fallback_expr = f"toUInt8(ip128 = 0 OR bitAnd(pjf, {j_mask}) = {unknown_jid})"
+    else:
+        if 32 + j_bits + g_bits > 64:
+            return None
+        ip_shift = j_bits + g_bits
+        unknown_key = unknown_jid << g_bits
+        gap_buckets_select = f"""
             if(
                 event_timestamp >= toDateTime({base_s}, 'UTC')
                 AND event_timestamp < toDateTime({max_s}, 'UTC'),
@@ -215,17 +255,27 @@ def _build_packed_sessions_page_sql(
                     )
                 ),
                 toUInt64({unknown_key})
-            ) AS k,
+            ) AS k"""
+        gap_buckets_group = "k"
+        pair_key_select = f"bitShiftRight(k, {g_bits}) AS pk"
+        pair_key_group = "pk"
+        pair_key_cols = "pk"
+        ip_expr = f"IPv4NumToString(toUInt32(bitShiftRight(pk, {j_bits})))"
+        jid_expr = f"bitAnd(pk, {j_mask})"
+        needs_fallback_expr = f"toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid})"
+    sql = f"""/* sessions:page */
+    WITH gap_buckets AS (
+        SELECT{gap_buckets_select},
             min(event_timestamp) AS b_min,
             max(event_timestamp) AS b_max,
             count() AS b_reqs
         FROM request_facts
         PREWHERE {where}
-        GROUP BY k
+        GROUP BY {gap_buckets_group}
     ),
     pair_grouped AS (
         SELECT
-            bitShiftRight(k, {g_bits}) AS pk,
+            {pair_key_select},
             min(b_min) AS p_min,
             max(b_max) AS p_max,
             sum(b_reqs) AS p_reqs,
@@ -235,11 +285,11 @@ def _build_packed_sessions_page_sql(
                 CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')
             ) AS rb
         FROM gap_buckets
-        GROUP BY pk
+        GROUP BY {pair_key_group}
     ),
     pair_sorted AS (
         SELECT
-            pk,
+            {pair_key_cols},
             p_min,
             p_max,
             p_reqs,
@@ -248,7 +298,7 @@ def _build_packed_sessions_page_sql(
     ),
     pair_sessions AS (
         SELECT
-            pk,
+            {pair_key_cols},
             p_min,
             p_max,
             p_reqs,
@@ -265,8 +315,8 @@ def _build_packed_sessions_page_sql(
     ),
     sessions_agg AS (
         SELECT
-            IPv4NumToString(toUInt32(bitShiftRight(pk, {j_bits}))) AS ip,
-            bitAnd(pk, {j_mask}) AS jid,
+            {ip_expr} AS ip,
+            {jid_expr} AS jid,
             if(sess_idx = 0, p_min, fromUnixTimestamp64Milli(toInt64(sb[starts[sess_idx]].1), 'UTC')) AS session_start,
             if(
                 sess_idx = 0,
@@ -291,7 +341,7 @@ def _build_packed_sessions_page_sql(
             toUInt8(0) AS has_edge_sid_row,
             toUInt64(0) AS streaming_reqs,
             if(sess_idx = 0, toUInt32(1), sess_idx) AS sid,
-            toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid}) AS needs_fallback_row
+            {needs_fallback_expr} AS needs_fallback_row
         FROM pair_sessions
         ARRAY JOIN if(length(starts) <= 1, [toUInt32(0)], arrayEnumerate(starts)) AS sess_idx
     ),
@@ -1161,17 +1211,14 @@ def sessions_endpoint(
                             ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
                             if ja4_values:
                                 _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), False))
-                    packed = (
-                        None
-                        if has_ipv6
-                        else _build_packed_sessions_page_sql(
-                            eff_where,
-                            ja4_values=ja4_values,
-                            base_s=int(start_dt.replace(microsecond=0).timestamp()),
-                            end_s=int(end_dt.timestamp()) + 1,
-                            sort_by=sort_by,
-                            sort_dir=sort_dir,
-                        )
+                    packed = _build_packed_sessions_page_sql(
+                        eff_where,
+                        ja4_values=ja4_values,
+                        base_s=int(start_dt.replace(microsecond=0).timestamp()),
+                        end_s=int(end_dt.timestamp()) + 1,
+                        sort_by=sort_by,
+                        sort_dir=sort_dir,
+                        allow_ipv6=has_ipv6,
                     )
                     if packed is not None:
                         packed_sql, ja4_params = packed
