@@ -719,8 +719,8 @@ def _network_dim_time_sample_clause(
 
 
 def _burst_ordinal_fallback_stride(span_s: float, stride: int) -> int:
-    """Intermediate ordinal stride when a PK time-window sample misses concentrated multi-day bursts."""
-    return min(stride, 10) if span_s > 86400 and stride >= 8 else 1
+    """Intermediate ordinal stride when a PK time-window sample misses concentrated bursts."""
+    return min(stride, 10) if stride > 1 and span_s > stride else 1
 
 
 def _network_time_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
@@ -1683,8 +1683,8 @@ def network_health(
                     fallback_specs.append(("metro", metro_sql))
                 if fallback_specs:
                     fb_stride = _burst_ordinal_fallback_stride(nh_span_s, sample_stride)
-                    if fb_stride > 1:
-                        ord_clause = f" AND line_ordinal % {fb_stride} = 0"
+                    ord_clause = f" AND line_ordinal % {fb_stride} = 0"
+                    if fb_stride > 1 and ord_clause != stride_sql:
                         ord_tasks = [
                             (
                                 f"{name}_fallback",

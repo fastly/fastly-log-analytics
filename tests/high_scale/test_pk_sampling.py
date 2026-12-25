@@ -925,3 +925,134 @@ def test_hs_window_rows_from_aggregates_uses_hourly_rollup_and_shielding_queries
     finally:
         hs_network._window_rows_cache.clear()
         hs_network._SHIELD_ACTIVE_CACHE.clear()
+
+
+def test_burst_ordinal_fallback_stride_keeps_sampling_for_6h_and_24h_windows() -> None:
+    fb = hs_network._burst_ordinal_fallback_stride
+    assert fb(21600, 5) == 5
+    assert fb(21600, 10) == 10
+    assert fb(21600, 20) == 10
+    assert fb(21600, 100) == 10
+    assert fb(86400, 5) == 5
+    assert fb(86400, 20) == 10
+    assert fb(86400, 100) == 10
+    assert fb(172800, 5) == 5
+    assert fb(2592000, 1000) == 10
+    assert fb(3600, 20) == 10
+    assert fb(21600, 1) == 1
+    assert fb(10, 20) == 1
+    assert fb(0, 5) == 1
+
+
+def test_transport_6h_burst_fallback_uses_ordinal_stride_5_and_skips_protocols_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clear_network_caches()
+    hs_network._pop_fact_cache.clear()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids",
+        lambda _cfg: ["tcp_rtt", "retrans", "ploss", "delivery_rate", "transport", "proto"],
+    )
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_6h = end - timedelta(hours=6)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 5_000_000}]
+        if "/* hs_network:proto_rollup */" in sql:
+            return [{"proto_clean": "HTTP/2", "reqs": 5_000_000}]
+        if "AS proto_clean" in sql and "FROM request_facts" in sql:
+            raise AssertionError(f"protocols_fallback must not run when ordinal fallback keeps scale_factor=5: {sql}")
+        if "line_ordinal % 5 = 0" in sql:
+            return [
+                {
+                    "total_reqs": 999_900,
+                    "total_bytes": 99_990_000,
+                    "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
+                    "avg_retrans": 0.1,
+                    "avg_ploss_pct": 0.0,
+                    "avg_del_rate_mbps": 12.0,
+                    "pop_reqs_map": {"SJC": 999_900},
+                    "pop_hits_map": {"SJC": 500_000},
+                    "pop_cacheable_map": {"SJC": 999_900},
+                    "pop_bytes_map": {"SJC": 99_990_000},
+                }
+            ]
+        if "event_timestamp >= toDateTime(" in sql:
+            return [{"total_reqs": 0}]
+        raise AssertionError(f"summary_fallback should try line_ordinal % 5 before unsampled full scan: {sql}")
+
+    try:
+        client = FakeRealCHClient(_handler)
+        svc = make_ch_test_service(client, "svc-tr-6h-burst", b"secret")
+        res = get_transport_metrics(svc, start_6h.isoformat(), end.isoformat())
+        fact_calls = [s for s, _, _ in client.calls if "FROM request_facts" in s]
+        assert len(fact_calls) == 2
+        assert "event_timestamp >= toDateTime(" in fact_calls[0]
+        assert "AND line_ordinal % 5 = 0" in fact_calls[1]
+        assert res.total_requests == 4_999_500
+        assert res.approx is True
+        assert res.approx_note is not None and "1/5" in res.approx_note
+        assert [(p.protocol, p.requests) for p in res.protocol_distribution] == [("HTTP/2", 5_000_000)]
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+        hs_network._pop_fact_cache.clear()
+        clear_network_caches()
+
+
+def test_network_health_6h_skips_duplicate_ordinal_fallback() -> None:
+    from backend.models.analytics import NetworkHealthRequest
+
+    clear_network_caches()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_6h = end - timedelta(hours=6)
+    b0 = int(start_6h.timestamp())
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 5_000_000}]
+        if "line_ordinal % 5 = 0" in sql:
+            return []
+        if "AS throughput_bps" in sql:
+            return [
+                {
+                    "is_whole": 0,
+                    "asn": 7922,
+                    "bucket_ts": b0,
+                    "reqs": 12,
+                    "throughput_bps": 1_000_000.0,
+                    "rtt_avg_us": 20_000.0,
+                    "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
+                    "rtt_baseline_us": 10_000.0,
+                    "rtt_congestion_us": 10_000.0,
+                    "avg_ploss": 0.0,
+                    "rtt_jitter_us": 500.0,
+                    "error_pct": 0.0,
+                    "speed_map": {"broadband": 12},
+                }
+            ]
+        return []
+
+    try:
+        client = FakeRealCHClient(_handler)
+        svc = make_ch_test_service(client, "svc-nh-6h-dup", b"secret")
+        shared: Future[list[int] | None] = Future()
+        shared.set_result([7922])
+        resp = hs_network.network_health(
+            svc,
+            NetworkHealthRequest(bucket_seconds=300, top_n=10, sections=["health"]),
+            start_6h.isoformat(),
+            end.isoformat(),
+            top_asn_fut=shared,
+        )
+        hm_calls = [s for s, _, _ in client.calls if "AS throughput_bps" in s]
+        assert len(hm_calls) == 2
+        assert "AND line_ordinal % 5 = 0" in hm_calls[0]
+        assert "line_ordinal" not in hm_calls[1]
+        assert resp.heatmap[0].total_reqs == 12
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+        clear_network_caches()
