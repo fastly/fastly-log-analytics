@@ -9,21 +9,27 @@ from typing import TYPE_CHECKING, Any
 
 from backend.core import json_compat
 from backend.core.clickhouse.client import has_non_publication_subquery
-from backend.core.clickhouse.constants import request_aggregates_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.clickhouse.params import _date_value
 from backend.high_scale._common import (
-    REQUEST_TIMESTAMP_SQL as _REQUEST_TIMESTAMP,
-)
-from backend.high_scale._common import (
-    format_iso_utc_or_empty as _iso,
-)
-from backend.high_scale._common import (
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     is_real_clickhouse_client,
     parse_time_window,
     range_value,
     request_filter_clauses,
+    request_timestamp_sql,
     visible_fact_clauses,
     visible_publication_fence_sql,
+)
+from backend.high_scale._common import (
+    REQUEST_TIMESTAMP_SQL as _REQUEST_TIMESTAMP,  # noqa: F401
+)
+from backend.high_scale._common import (
+    format_iso_utc_or_empty as _iso,
 )
 from backend.models.analytics import SessionDetailRequest, SessionsRequest
 from backend.repositories.utils.response_cache import (
@@ -170,6 +176,33 @@ def _build_ja4_dict_rollup_sql(
     return sql, query_params
 
 
+_V2_EDGE_STR_SQL = "multiIf(`_cf_edge` = 1, 'true', `_cf_edge` = 0, 'false', '')"
+_SESSIONS_V2_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("FROM request_facts", f"FROM {REQUEST_FACTS_V2_TABLE}"),
+    ("client_ip AS ip,", f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip,"),
+    ("toFloat64OrNull(custom_fields['tcp_rtt'])", "toFloat64(`_cf_tcp_rtt`)"),
+    (
+        "lower(custom_fields['edge']) IN ('1', 'true') OR lower(custom_fields['edge']) IN ('0', 'false')",
+        "`_cf_edge` IS NOT NULL",
+    ),
+    ("lower(custom_fields['edge']) IN ('1', 'true')", "ifNull(`_cf_edge` = 1, 0)"),
+    ("lower(custom_fields['edge']) IN ('0', 'false')", "ifNull(`_cf_edge` = 0, 0)"),
+    ("custom_fields['edge'] AS edge,", f"{_V2_EDGE_STR_SQL} AS edge,"),
+    ("toInt64OrZero(custom_fields['resp_bytes'])", "ifNull(toInt64(`_cf_resp_bytes`), 0)"),
+    ("toInt32OrNull(custom_fields['status'])", "toInt32(`_cf_status`)"),
+    ("toInt32OrZero(custom_fields['status'])", "ifNull(toInt32(`_cf_status`), 0)"),
+    ("toInt32OrNull(custom_fields['asn'])", "toInt32(`_cf_asn`)"),
+)
+
+
+def _rewrite_sessions_sql_for_table(sql: str, table: str) -> str:
+    if table != REQUEST_FACTS_V2_TABLE:
+        return sql
+    for old, new in _SESSIONS_V2_REPLACEMENTS:
+        sql = sql.replace(old, new)
+    return sql
+
+
 def _build_packed_sessions_page_sql(
     where: str,
     *,
@@ -179,6 +212,7 @@ def _build_packed_sessions_page_sql(
     sort_by: str,
     sort_dir: str,
     allow_ipv6: bool = False,
+    table: str | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Pack session GROUP BY keys into fixed-width integers when all bits fit.
 
@@ -190,6 +224,8 @@ def _build_packed_sessions_page_sql(
     """
     if not (1 <= len(ja4_values) <= _MAX_PACKED_JA4):
         return None
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
     unknown_jid = len(ja4_values)
     j_bits = max(1, unknown_jid.bit_length())
     j_mask = (1 << j_bits) - 1
@@ -205,21 +241,32 @@ def _build_packed_sessions_page_sql(
             return None
         v4_shift = j_bits + g_bits
         unknown_jg = unknown_jid << g_bits
-        in_range_sql = (
-            f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
-            f"                AND event_timestamp < toDateTime({max_s}, 'UTC')\n"
-            "                AND (position(client_ip, ':') = 0 OR IPv6NumToString(IPv6StringToNumOrDefault(client_ip)) = client_ip)"
-        )
+        if is_v2:
+            ip_non_null = "ifNull(client_ip, toIPv6('::'))"
+            in_range_sql = (
+                f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
+                f"                AND event_timestamp < toDateTime({max_s}, 'UTC')"
+            )
+            ip128_expr = f"reinterpretAsUInt128(reinterpretAsFixedString({ip_non_null}))"
+            is_v4_expr = f"startsWith(IPv6NumToString({ip_non_null}), '::ffff:')"
+        else:
+            in_range_sql = (
+                f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
+                f"                AND event_timestamp < toDateTime({max_s}, 'UTC')\n"
+                "                AND (position(client_ip, ':') = 0 OR IPv6NumToString(IPv6StringToNumOrDefault(client_ip)) = client_ip)"
+            )
+            ip128_expr = "reinterpretAsUInt128(IPv6StringToNumOrDefault(client_ip))"
+            is_v4_expr = "position(client_ip, ':') = 0"
         gap_buckets_select = f"""
             if(
                 {in_range_sql},
-                reinterpretAsUInt128(IPv6StringToNumOrDefault(client_ip)),
+                {ip128_expr},
                 toUInt128(0)
             ) AS ip128,
             if(
                 {in_range_sql},
                 toUInt32(bitOr(
-                    bitShiftLeft(toUInt64(position(client_ip, ':') = 0), {v4_shift}),
+                    bitShiftLeft(toUInt64({is_v4_expr}), {v4_shift}),
                     bitOr(
                         bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
                         toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
@@ -243,12 +290,17 @@ def _build_packed_sessions_page_sql(
             return None
         ip_shift = j_bits + g_bits
         unknown_key = unknown_jid << g_bits
+        ipv4_num_expr = (
+            f"IPv4StringToNumOrDefault({REQUEST_FACTS_V2_CLIENT_IP_SQL})"
+            if is_v2
+            else "IPv4StringToNumOrDefault(client_ip)"
+        )
         gap_buckets_select = f"""
             if(
                 event_timestamp >= toDateTime({base_s}, 'UTC')
                 AND event_timestamp < toDateTime({max_s}, 'UTC'),
                 bitOr(
-                    bitShiftLeft(toUInt64(IPv4StringToNumOrDefault(client_ip)), {ip_shift}),
+                    bitShiftLeft(toUInt64({ipv4_num_expr}), {ip_shift}),
                     bitOr(
                         bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
                         toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
@@ -269,7 +321,7 @@ def _build_packed_sessions_page_sql(
             min(event_timestamp) AS b_min,
             max(event_timestamp) AS b_max,
             count() AS b_reqs
-        FROM request_facts
+        FROM {target}
         PREWHERE {where}
         GROUP BY {gap_buckets_group}
     ),
@@ -846,9 +898,14 @@ def _enrich_paginated_sessions(
     where: str,
     params: dict[str, Any],
     *,
-    request_timestamp: str = _REQUEST_TIMESTAMP,
+    request_timestamp: str | None = None,
     include_rtt: bool = True,
+    table: str | None = None,
 ) -> None:
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    req_ts_sql = request_timestamp_sql(target) if request_timestamp is None else request_timestamp
+    ip_expr = REQUEST_FACTS_V2_CLIENT_IP_SQL if is_v2 else "client_ip"
     pk_idxs: list[int] = []
     pk_ips: list[str] = []
     pk_ja4s: list[str] = []
@@ -898,13 +955,22 @@ def _enrich_paginated_sessions(
     enrich_params["en_uips"] = json_compat.dumps(unique_ips).decode("utf-8")
     is_real_ch = is_real_clickhouse_client(service.client)
     use_prewhere = is_real_ch and not has_non_publication_subquery(where)
-    uip_in = "client_ip IN JSONExtract({en_uips:String}, 'Array(String)')"
+    uip_in = f"{ip_expr} IN JSONExtract({{en_uips:String}}, 'Array(String)')"
     enrich_filter_sql = (
-        f"PREWHERE {where} AND {uip_in} WHERE {request_timestamp} >= pk.pk_start AND {request_timestamp} <= pk.pk_end "
+        f"PREWHERE {where} AND {uip_in} WHERE {req_ts_sql} >= pk.pk_start AND {req_ts_sql} <= pk.pk_end "
         if use_prewhere
-        else f"WHERE {where} AND {uip_in} AND {request_timestamp} >= pk.pk_start AND {request_timestamp} <= pk.pk_end "
+        else f"WHERE {where} AND {uip_in} AND {req_ts_sql} >= pk.pk_start AND {req_ts_sql} <= pk.pk_end "
     )
-    rtt_src_col = "        toFloat64OrNull(custom_fields['tcp_rtt']) AS en_tcp_rtt, " if include_rtt else ""
+    rtt_expr = "toFloat64(`_cf_tcp_rtt`)" if is_v2 else "toFloat64OrNull(custom_fields['tcp_rtt'])"
+    asn_expr = "toInt32(`_cf_asn`)" if is_v2 else "toInt32OrNull(custom_fields['asn'])"
+    status_expr = "ifNull(toInt32(`_cf_status`), 0)" if is_v2 else "toInt32OrZero(custom_fields['status'])"
+    bytes_expr = (
+        "greatest(ifNull(toInt64(`_cf_resp_bytes`), 0), 0)"
+        if is_v2
+        else "greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)"
+    )
+    edge_expr = f"lower({_V2_EDGE_STR_SQL})" if is_v2 else "lower(custom_fields['edge'])"
+    rtt_src_col = f"        {rtt_expr} AS en_tcp_rtt, " if include_rtt else ""
     rtt_select_expr = (
         f"    {'quantileTDigest(0.5)(en_tcp_rtt)' if is_real_ch else 'median(en_tcp_rtt)'} / 1000.0 AS en_median_rtt_ms, "
         if include_rtt
@@ -932,20 +998,20 @@ def _enrich_paginated_sessions(
         "en_rows AS ("
         "    SELECT "
         "        pk.pk_idx AS row_idx, "
-        f"        {request_timestamp} AS en_ts, "
-        "        toInt32OrNull(custom_fields['asn']) AS en_asn_val, "
+        f"        {req_ts_sql} AS en_ts, "
+        f"        {asn_expr} AS en_asn_val, "
         "        country, "
         "        url, "
         "        custom_fields['ua'] AS en_ua_val, "
         f"{rtt_src_col}"
         "        custom_fields['edge_sid'] AS en_edge_sid_val, "
-        "        toInt32OrZero(custom_fields['status']) AS en_status, "
-        "        greatest(toInt64OrZero(custom_fields['resp_bytes']), 0) AS en_bytes, "
-        "        lower(custom_fields['edge']) AS en_edge, "
+        f"        {status_expr} AS en_status, "
+        f"        {bytes_expr} AS en_bytes, "
+        f"        {edge_expr} AS en_edge, "
         "        cmcd['sid'] AS en_cmcd_sid "
-        "    FROM request_facts "
+        f"    FROM {target} "
         "    INNER JOIN page_keys AS pk "
-        "        ON client_ip = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4 "
+        f"        ON {ip_expr} = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4 "
         f"    {enrich_filter_sql}"
         ") "
         "SELECT "
@@ -1001,18 +1067,20 @@ def _enrich_paginated_sessions(
 def sessions_endpoint(
     service: HighScaleService, req: SessionsRequest, start_time: str | None, end_time: str | None
 ) -> dict[str, Any]:
+    table = request_facts_read_table()
+    req_ts_sql = request_timestamp_sql(table)
     start_dt, end_dt = parse_time_window(start_time, end_time, timedelta(days=7))
     min_reqs_flag = req.min_reqs_flag if req.min_reqs_flag is not None else _DEFAULT_MIN_REQS_FLAG
     min_4xx_pct_flag = req.min_4xx_pct_flag if req.min_4xx_pct_flag is not None else _DEFAULT_MIN_4XX_PCT_FLAG
-    filter_clauses, filter_params = request_filter_clauses(req.filters, service_id=service.service_id)
+    filter_clauses, filter_params = request_filter_clauses(req.filters, service_id=service.service_id, table=table)
     precise_bounds = []
     if start_dt.microsecond:
-        precise_bounds.append(f"{_REQUEST_TIMESTAMP} >= {{start_time:DateTime64(3)}}")
+        precise_bounds.append(f"{req_ts_sql} >= {{start_time:DateTime64(3)}}")
     if end_dt.microsecond:
-        precise_bounds.append(f"{_REQUEST_TIMESTAMP} < {{end_time:DateTime64(3)}}")
+        precise_bounds.append(f"{req_ts_sql} < {{end_time:DateTime64(3)}}")
     where = " AND ".join(
         [
-            *visible_fact_clauses("request", client=service.client, service_id=service.service_id),
+            *visible_fact_clauses("request", client=service.client, service_id=service.service_id, table=table),
             "event_timestamp >= {scan_start:DateTime64(3)}",
             "event_timestamp < {end_time:DateTime64(3)}",
             *precise_bounds,
@@ -1038,24 +1106,33 @@ def sessions_endpoint(
         if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
         else where
     )
-    request_timestamp_expr = "event_timestamp" if (is_real_ch and not precise_bounds) else _REQUEST_TIMESTAMP
+    request_timestamp_expr = "event_timestamp" if (is_real_ch and not precise_bounds) else req_ts_sql
     use_slim_index = is_real_ch and use_index_fast and not has_non_publication_subquery(eff_where)
     use_fast_prewhere = is_real_ch and not has_non_publication_subquery(eff_where)
     if use_slim_index:
-        fast_cte = _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where, request_timestamp=request_timestamp_expr)
+        fast_cte = _rewrite_sessions_sql_for_table(
+            _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where, request_timestamp=request_timestamp_expr), table
+        )
     elif use_index_fast:
-        fast_cte = _SESSIONS_INDEX_FAST_CTE.format(
-            where_clause=f"WHERE {where}", request_timestamp=request_timestamp_expr
+        fast_cte = _rewrite_sessions_sql_for_table(
+            _SESSIONS_INDEX_FAST_CTE.format(where_clause=f"WHERE {where}", request_timestamp=request_timestamp_expr),
+            table,
         )
     else:
-        fast_cte = _SESSIONS_FAST_CTE.format(
-            where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
-            request_timestamp=request_timestamp_expr,
+        fast_cte = _rewrite_sessions_sql_for_table(
+            _SESSIONS_FAST_CTE.format(
+                where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
+                request_timestamp=request_timestamp_expr,
+            ),
+            table,
         )
     cte = (
-        _SESSIONS_CTE.format(
-            where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
-            request_timestamp=request_timestamp_expr,
+        _rewrite_sessions_sql_for_table(
+            _SESSIONS_CTE.format(
+                where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
+                request_timestamp=request_timestamp_expr,
+            ),
+            table,
         )
         if sort_by in _FULL_CTE_SORTS
         else fast_cte
@@ -1076,6 +1153,7 @@ def sessions_endpoint(
             "so": bool(req.streaming_only),
             "fc": list(filter_clauses),
             "fp": sorted((k, str(v)) for k, v in filter_params.items()),
+            "rt": table,
         },
     )
     cached = _sessions_memo.get_with_telemetry(memo_key)
@@ -1181,7 +1259,7 @@ def sessions_endpoint(
                                 "e": end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"),
                                 "fc": list(filter_clauses),
                                 "fp": sorted((k, str(v)) for k, v in filter_params.items()),
-                                "t": request_aggregates_read_table() if use_rollup_ja4 else "request_facts",
+                                "t": request_aggregates_read_table() if use_rollup_ja4 else table,
                             },
                         )
                         cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
@@ -1205,7 +1283,7 @@ def sessions_endpoint(
                         else:
                             ja4_dict_sql = (
                                 f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
-                                f"FROM request_facts PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+                                f"FROM {table} PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
                             )
                             ja4_rows = service.client.execute(ja4_dict_sql, params)
                             ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
@@ -1219,6 +1297,7 @@ def sessions_endpoint(
                         sort_by=sort_by,
                         sort_dir=sort_dir,
                         allow_ipv6=has_ipv6,
+                        table=table,
                     )
                     if packed is not None:
                         packed_sql, ja4_params = packed
@@ -1243,6 +1322,7 @@ def sessions_endpoint(
                 params,
                 request_timestamp=request_timestamp_expr,
                 include_rtt=include_rtt,
+                table=table,
             )
         if rows:
             total = int(rows[0]["total_sessions"])
@@ -1323,6 +1403,10 @@ def sessions_detail(
     ip: str,
     ja4: str | None,
 ) -> dict[str, Any]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    req_ts_sql = request_timestamp_sql(table)
+    ip_expr = REQUEST_FACTS_V2_CLIENT_IP_SQL if is_v2 else "client_ip"
     start_dt, end_dt = parse_time_window(start_time, end_time, timedelta(days=7))
     ja4_filter = (ja4 or "") if req.session_token or ja4 else None
     is_real_ch = is_real_clickhouse_client(service.client)
@@ -1337,13 +1421,14 @@ def sessions_detail(
                 "e": end_dt.isoformat(),
                 "ip": ip,
                 "ja4": ja4_filter,
+                "rt": table,
             },
         )
         if (cached := _sessions_memo.get_with_telemetry(memo_key)) is not None:
             return cached
     clauses = [
-        *visible_fact_clauses("request"),
-        "client_ip = {ip:String}",
+        *visible_fact_clauses("request", table=table),
+        f"{ip_expr} = {{ip:String}}",
         "event_timestamp >= {scan_start:DateTime64(3)}",
         "event_timestamp <= {end_time:DateTime64(3)}",
         "precise_timestamp >= {start_time:DateTime64(3)}",
@@ -1359,29 +1444,35 @@ def sessions_detail(
     if ja4_filter is not None:
         clauses.append("custom_fields['ja4'] = {ja4:String}")
         params["ja4"] = ja4_filter
+    status_expr = "ifNull(toInt32(`_cf_status`), 0)" if is_v2 else "toInt32OrZero(custom_fields['status'])"
+    resp_bytes_expr = "ifNull(toInt64(`_cf_resp_bytes`), 0)" if is_v2 else "toInt64OrZero(custom_fields['resp_bytes'])"
+    elapsed_expr = "toFloat64(`_cf_elapsed`)" if is_v2 else "toFloat64OrNull(custom_fields['elapsed'])"
+    tcp_rtt_expr = "ifNull(toFloat64(`_cf_tcp_rtt`), 0.0)" if is_v2 else "toFloat64OrZero(custom_fields['tcp_rtt'])"
+    edge_expr = _V2_EDGE_STR_SQL if is_v2 else "custom_fields['edge']"
+    asn_expr = "toInt32(`_cf_asn`)" if is_v2 else "toInt32OrNull(custom_fields['asn'])"
     data = service.client.execute(
         f"""
     /* sessions:detail */
-    WITH {_REQUEST_TIMESTAMP} AS precise_timestamp
+    WITH {req_ts_sql} AS precise_timestamp
     SELECT
-        client_ip AS ip,
+        {ip_expr} AS ip,
         custom_fields['ja4'] AS ja4,
         precise_timestamp AS timestamp,
         country,
         custom_fields['host'] AS host,
         url,
-        toInt32OrZero(custom_fields['status']) AS status,
+        {status_expr} AS status,
         custom_fields['method'] AS method,
         custom_fields['proto'] AS protocol,
-        toInt64OrZero(custom_fields['resp_bytes']) AS resp_bytes,
-        toFloat64OrNull(custom_fields['elapsed']) AS elapsed,
-        toFloat64OrZero(custom_fields['tcp_rtt']) AS tcp_rtt,
+        {resp_bytes_expr} AS resp_bytes,
+        {elapsed_expr} AS elapsed,
+        {tcp_rtt_expr} AS tcp_rtt,
         custom_fields['cache'] AS cache,
         custom_fields['pop'] AS pop,
-        custom_fields['edge'] AS edge,
+        {edge_expr} AS edge,
         custom_fields['edge_sid'] AS edge_sid,
         custom_fields['ua'] AS ua,
-        toInt32OrNull(custom_fields['asn']) AS asn,
+        {asn_expr} AS asn,
         nullIf(cmcd['ot'], '') AS cmcd_ot,
         toInt64OrNull(cmcd['br']) AS cmcd_br,
         toInt64OrNull(cmcd['bl']) AS cmcd_bl,
@@ -1395,7 +1486,7 @@ def sessions_detail(
         nullIf(cmcd['cid'], '') AS cmcd_cid,
         nullIf(cmcd['sid'], '') AS cmcd_sid,
         toInt32OrNull(cmcd['v']) AS cmcd_v
-    FROM request_facts
+    FROM {table}
     WHERE """
         + " AND ".join(clauses)
         + f" ORDER BY timestamp ASC LIMIT {_DETAIL_LIMIT}",

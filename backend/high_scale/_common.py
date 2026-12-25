@@ -871,7 +871,7 @@ def v2_typed_cf_string_expr(key: str) -> str | None:
     if key in _V2_BOOL_NULL_KEYS:
         return f"multiIf({col} = 1, 'true', {col} = 0, 'false', '')"
     if key in _ROUNDED:
-        return f"if(isFinite({col}), toString(toInt64(round({col}))), '')"
+        return f"ifNull(if(isFinite({col}), toString(toInt64(round({col}))), ''), '')"
     return f"ifNull(toString({col}), '')"
 
 

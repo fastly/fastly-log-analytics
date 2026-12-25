@@ -35,13 +35,13 @@ CREATE TABLE IF NOT EXISTS rum_vitals_facts
     INDEX idx_rum_client_id client_id TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_rum_edge_sid edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_rum_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_publication_state publication_state TYPE minmax GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/rum_vitals_facts', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)
 ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)
-TTL toDateTime(event_timestamp) + INTERVAL 30 DAY;
+TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS rum_error_facts
 (
@@ -81,10 +81,10 @@ CREATE TABLE IF NOT EXISTS rum_error_facts
     INDEX idx_rum_client_id client_id TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_rum_edge_sid edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
     INDEX idx_rum_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_publication_state publication_state TYPE minmax GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/rum_error_facts', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)
 ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)
-TTL toDateTime(event_timestamp) + INTERVAL 30 DAY;
+TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;

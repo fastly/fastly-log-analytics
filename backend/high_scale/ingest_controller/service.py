@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from backend.high_scale._native import PreEncodedDerivedTable
     from backend.high_scale.query_service import QueryClient
 
 from backend.core.cache_state import _CH_WHITESPACE, _SUFFIX_RUN, _base_regex, ch_outcome_in
@@ -22,6 +23,7 @@ from backend.core.clickhouse.constants import (
     ASSETS_HOTSPOTS_TABLE,
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     REQUEST_AGGREGATES_V2_TABLE,
+    REQUEST_FACTS_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
     agg_v2_read_enabled,
@@ -29,6 +31,7 @@ from backend.core.clickhouse.constants import (
     perf_dims_v2_dual_write_enabled,
     perf_dims_v2_read_enabled,
     request_aggregates_read_table,
+    request_facts_read_table,
 )
 from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (  # noqa: F401
@@ -83,7 +86,11 @@ from backend.high_scale.archive import (
     ServingWatermark,
     _batch_uuid,
 )
-from backend.high_scale.archive.clickhouse_batch import _PreparedTableInsert
+from backend.high_scale.archive.clickhouse_batch import (
+    PreEncodedRequestFacts,
+    _PreparedTableInsert,
+    _validate_pre_encoded_derived,
+)
 from backend.high_scale.capture import capture_mask
 from backend.models.analytics import AssetsAggregatesResponse, AssetsRequest
 from backend.repositories.utils.response_cache import (
@@ -100,7 +107,7 @@ from backend.utils.runtime_modes import agg_v1_write_enabled, perf_dims_v1_write
 logger = logging.getLogger("backend.high_scale.ingest_controller")
 
 _WATERMARK_CACHE_TTL = float(os.getenv("HS_WATERMARK_CACHE_TTL_SECONDS", "10"))
-_WATERMARK_CACHE: BoundedTTLCache[tuple[int, str, str, int], ServingWatermark] = BoundedTTLCache(
+_WATERMARK_CACHE: BoundedTTLCache[tuple[int, str, str, int, str], ServingWatermark] = BoundedTTLCache(
     maxsize=256, ttl_seconds=_WATERMARK_CACHE_TTL
 )
 _CacheRegistry.register("hs_watermark_cache", _WATERMARK_CACHE)
@@ -367,13 +374,13 @@ def _default_archive_factory(service_id: str) -> ArchivePublication | None:
 
 
 def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epoch: int) -> ServingWatermark:
-    cache_key = (client_cache_token(client), service_id, domain, int(owner_epoch))
+    table = request_facts_read_table() if domain == "request" else _WATERMARK_TABLES[domain]
+    cache_key = (client_cache_token(client), service_id, domain, int(owner_epoch), table)
     can_cache = not hasattr(client, "responses") and not hasattr(client, "request_coverage_end")
     if can_cache and (cached := _WATERMARK_CACHE.get(cache_key)) is not None:
         return cached
-    table = _WATERMARK_TABLES[domain]
     params: dict[str, Any] = {"service_id": service_id}
-    fence_sql = visible_publication_fence_sql(domain)
+    fence_sql = visible_publication_fence_sql(domain, table=table)
     if hasattr(client, "rewrite_publication_fence"):
         fence_sql = client.rewrite_publication_fence(fence_sql, params)
     event_id_column = "projection_key" if domain == "cmcd" else "event_id"
@@ -744,17 +751,51 @@ def _bucket_start(value: Any) -> datetime:
 
 
 class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
-    def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+    def insert(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> InsertReceipt:
         batch_uuid = _batch_uuid(batch)
         with self._batch_lock(batch_uuid):
-            return self._insert_locked(batch, batch_uuid)
+            return self._insert_locked(batch, batch_uuid, pre_encoded=pre_encoded)
 
-    def _prepare_batch_insert(self, batch: HighScaleBatch, batch_uuid: str) -> _PreparedTableInsert:
+    def insert_pre_encoded(
+        self,
+        batch: HighScaleBatch,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable,
+    ) -> InsertReceipt:
+        """Insert a pre-encoded aggregate batch without computing ``batch.digest`` or re-encoding."""
+        return self.insert(batch, pre_encoded=pre_encoded)
+
+    def _prepare_batch_insert_with_pre_encoded(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None,
+    ) -> _PreparedTableInsert:
+        return self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
+
+    def _prepare_batch_insert(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> _PreparedTableInsert:
         if batch.domain not in _AGGREGATE_TABLES and batch.domain not in _ORIGIN_COLUMNS:
             raise ValueError(f"unsupported aggregate domain: {batch.domain}")
-        if not batch.rows:
+        if pre_encoded is not None:
+            _validate_pre_encoded_derived(pre_encoded, batch.domain)
+            if not callable(getattr(self._client, "insert_rowbinary", None)):
+                raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+            if batch.domain == "request_aggregate" and isinstance(pre_encoded, PreEncodedRequestFacts):
+                raise ValueError("request_aggregate requires PreEncodedDerivedTable with touched_hours")
+        elif not batch.rows:
             raise ValueError("aggregate batch must contain at least one row")
         secondary_tables: tuple[str, ...] = ()
+        mapped_rows: list[tuple[Any, ...]] | None = None
         if batch.domain in _ORIGIN_COLUMNS:
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
             if batch.domain == "performance_dimensions":
@@ -773,53 +814,57 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 elif v2_write:
                     secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
-            defaults: dict[str, Any] = (
-                {
-                    "first_byte_count": 0,
-                    "last_byte_count": 0,
-                    "semantic_version": 1,
-                    "ttl_lt_60s": 0,
-                    "ttl_1m_1h": 0,
-                    "ttl_1h_1d": 0,
-                    "ttl_gt_1d": 0,
-                    "ttl_semantic_version": 0,
-                }
-                if batch.domain == "performance_summary"
-                else {"latency_min_us": None, "latency_max_us": None, "semantic_version": 1}
-                if batch.domain == "performance_dimensions"
-                else {"capture_v1": 0, "semantic_version": 1}
-                if batch.domain in ("origin_summary", "origin_dimensions", "assets_dims")
-                else {"semantic_version": 1}
-                if batch.domain == "assets_hotspots"
-                else {}
-            )
-            mapped_rows = [
-                (
-                    batch.service_id,
-                    _bucket_start(row["bucket_start"]),
-                    *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
-                    batch_uuid,
-                    "visible",
+            if pre_encoded is None:
+                defaults: dict[str, Any] = (
+                    {
+                        "first_byte_count": 0,
+                        "last_byte_count": 0,
+                        "semantic_version": 1,
+                        "ttl_lt_60s": 0,
+                        "ttl_1m_1h": 0,
+                        "ttl_1h_1d": 0,
+                        "ttl_gt_1d": 0,
+                        "ttl_semantic_version": 0,
+                    }
+                    if batch.domain == "performance_summary"
+                    else {"latency_min_us": None, "latency_max_us": None, "semantic_version": 1}
+                    if batch.domain == "performance_dimensions"
+                    else {"capture_v1": 0, "semantic_version": 1}
+                    if batch.domain in ("origin_summary", "origin_dimensions", "assets_dims")
+                    else {"semantic_version": 1}
+                    if batch.domain == "assets_hotspots"
+                    else {}
                 )
-                for row in batch.rows
-            ]
+                mapped_rows = [
+                    (
+                        batch.service_id,
+                        _bucket_start(row["bucket_start"]),
+                        *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
+                        batch_uuid,
+                        "visible",
+                    )
+                    for row in batch.rows
+                ]
         else:
             table, metric_col = _AGGREGATE_TABLES[batch.domain]
             columns = ["service_id", "bucket_start", "dimension", "value", metric_col, "batch_id", "publication_state"]
-            # Readers find the hours a half-written batch touches by these rows, so they must land before the rest.
-            ordered = sorted(batch.rows, key=lambda row: row["dimension"] not in ROLLUP_HOUR_DIMENSIONS)
-            mapped_rows = [
-                (
-                    batch.service_id,
-                    _bucket_start(row["bucket_start"]),
-                    str(row["dimension"]),
-                    str(row["value"]),
-                    int(row["count"]),
-                    batch_uuid,
-                    "visible",
-                )
-                for row in ordered
-            ]
+            if pre_encoded is None:
+                # Readers find the hours a half-written batch touches by these rows, so they must land before the rest.
+                ordered = sorted(batch.rows, key=lambda row: row["dimension"] not in ROLLUP_HOUR_DIMENSIONS)
+                mapped_rows = [
+                    (
+                        batch.service_id,
+                        _bucket_start(row["bucket_start"]),
+                        str(row["dimension"]),
+                        str(row["value"]),
+                        int(row["count"]),
+                        batch_uuid,
+                        "visible",
+                    )
+                    for row in ordered
+                ]
+            else:
+                ordered = []
             if batch.domain == "request_aggregate":
                 from dataclasses import replace
 
@@ -839,7 +884,11 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                             secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
                 elif v2_write:
                     secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
-                touched_hours = {_hour_utc(_bucket_start(row["bucket_start"])) for row in ordered}
+                touched_hours = (
+                    {_hour_utc(h) for h in pre_encoded.touched_hours}
+                    if pre_encoded is not None and not isinstance(pre_encoded, PreEncodedRequestFacts)
+                    else {_hour_utc(_bucket_start(row["bucket_start"])) for row in ordered}
+                )
                 orig_before_visible = batch.before_visible
 
                 def _mark_dirty_then_fence() -> None:
@@ -858,16 +907,24 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
             batch=batch,
             batch_uuid=batch_uuid,
             secondary_tables=secondary_tables,
+            pre_encoded=pre_encoded,
         )
 
-    def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
-        prepared = self._prepare_batch_insert(batch, batch_uuid)
+    def _insert_locked(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> InsertReceipt:
+        prepared = self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
         return self._publish_table_rows(
             table=prepared.table,
             columns=prepared.columns,
             mapped_rows=prepared.mapped_rows,
             batch=prepared.batch,
             batch_uuid=prepared.batch_uuid,
+            pre_encoded=prepared.pre_encoded,
             secondary_tables=prepared.secondary_tables,
         )
 
@@ -916,13 +973,42 @@ def _assets_from_clause(
     branch_clauses: list[str],
     *,
     is_real_ch: bool,
+    table: str | None = None,
 ) -> str:
+    target = request_facts_read_table() if table is None else table
     where_clauses = [*filter_clauses, *branch_clauses]
     if is_real_ch:
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        return f"FROM request_facts PREWHERE {' AND '.join(base_clauses)}{where_sql}"
+        return f"FROM {target} PREWHERE {' AND '.join(base_clauses)}{where_sql}"
     all_clauses = [*base_clauses, *where_clauses]
-    return f"FROM request_facts WHERE {' AND '.join(all_clauses)}"
+    return f"FROM {target} WHERE {' AND '.join(all_clauses)}"
+
+
+def _asset_cf_exprs(table: str) -> dict[str, str]:
+    if table == REQUEST_FACTS_V2_TABLE:
+        return {
+            "status_code": "toInt32(ifNull(`_cf_status`, 200))",
+            "status_not_304_204": "ifNull(toInt32(`_cf_status`), 200) NOT IN (304, 204)",
+            "missing_encoding": "(`_cf__fla_encoding_captured_v1` != 1)",
+            "resp_bytes_u64": "toUInt64(ifNull(`_cf_resp_bytes`, 0))",
+            "resp_bytes_i64": "toInt64(ifNull(`_cf_resp_bytes`, 0))",
+            "low_ttl_val": "if(_is_low_ttl, `_cf_ttl`, CAST(NULL, 'Nullable(Float64)'))",
+            "ttl_val": "`_cf_ttl`",
+        }
+    return {
+        "status_code": "toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200))",
+        "status_not_304_204": (
+            "if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) NOT IN (304, 204)"
+        ),
+        "missing_encoding": "(custom_fields['_fla_encoding_captured_v1'] != '1')",
+        "resp_bytes_u64": "toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), toInt64(0)))",
+        "resp_bytes_i64": "toInt64OrZero(custom_fields['resp_bytes'])",
+        "low_ttl_val": (
+            "if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), "
+            "CAST(NULL, 'Nullable(Float64)'))"
+        ),
+        "ttl_val": "toFloat64OrNull(custom_fields['ttl'])",
+    }
 
 
 from backend.repositories.utils.response_shaping.domains import compute_summary_from_dims  # noqa: E402
@@ -1166,12 +1252,15 @@ def _assets_rollup_rows(
             f"AND event_timestamp < toDateTime64('{gap_end:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC'))"
         )
     if raw_preds:
+        raw_table = request_facts_read_table()
+        cf_expr = _asset_cf_exprs(raw_table)
         raw_time_sql = raw_preds[0] if len(raw_preds) == 1 else f"({' OR '.join(raw_preds)})"
         edge_from = _assets_from_clause(
-            [*visible_fact_clauses("request"), raw_time_sql, "url != ''"],
+            [*visible_fact_clauses("request", table=raw_table), raw_time_sql, "url != ''"],
             [],
             [],
             is_real_ch=True,
+            table=raw_table,
         )
         union_legs.append(
             f"""SELECT
@@ -1207,7 +1296,7 @@ def _assets_rollup_rows(
                 lower(_enc_raw) AS _enc_lower,
                 toUInt8(if(_enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0)) AS _is_compressed,
                 toUInt8(if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0)) AS _is_compressible,
-                toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS _status_code,
+                {cf_expr["status_code"]} AS _status_code,
                 (_is_compressible = 1 AND _is_compressed = 0 AND _status_code NOT IN (304, 204)) AS _is_large,
                 ({_asset_miss_sql("_asset_cache")} AND asset_type != 'API/Dynamic') AS _is_low_ttl
                 SELECT
@@ -1224,9 +1313,9 @@ def _assets_rollup_rows(
                     _is_compressed AS _raw_is_compressed,
                     _is_compressible AS _raw_is_compressible,
                     toUInt64(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
-                    toUInt64(custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
-                    toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), toInt64(0))) AS _resp_bytes,
-                    if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
+                    toUInt64{cf_expr["missing_encoding"]} AS _missing_encoding,
+                    {cf_expr["resp_bytes_u64"]} AS _resp_bytes,
+                    {cf_expr["low_ttl_val"]} AS _ttl_val,
                     if(_is_large, url, '') AS _large_url,
                     toInt32(if(_is_large, _status_code, 0)) AS _large_status,
                     if(_is_low_ttl, url, '') AS _ttl_url,
@@ -1305,6 +1394,7 @@ def assets_aggregates(
 
     is_real_ch = is_real_clickhouse_client(service.client)
     use_rollup_flag = assets_rollup_read_enabled()
+    table = request_facts_read_table()
     cache_key = service_digest_key(
         service.service_id,
         {
@@ -1312,7 +1402,8 @@ def assets_aggregates(
             "s": normalize_cache_bound(start_dt) if is_real_ch else start_dt.isoformat(),
             "e": normalize_cache_bound(end_dt) if is_real_ch else end_dt.isoformat(),
             "f": serialize_filters_for_key(req.filters),
-            "t": ASSETS_DIMS_TABLE if use_rollup_flag else "request_facts",
+            "t": ASSETS_DIMS_TABLE if use_rollup_flag else table,
+            "rt": table,
         },
     )
     cached = _memo.get_with_telemetry(cache_key)
@@ -1322,7 +1413,7 @@ def assets_aggregates(
     def _compute_assets() -> dict[str, Any]:
         if (cached_inner := _memo.get_with_telemetry(cache_key)) is not None:
             return cached_inner
-        filter_clauses, filter_params = request_filter_clauses(req.filters, service_id=service.service_id)
+        filter_clauses, filter_params = request_filter_clauses(req.filters, service_id=service.service_id, table=table)
         rollup_result = (
             _assets_rollup_rows(service, start_dt, end_dt)
             if use_rollup_flag and is_real_ch and not filter_clauses
@@ -1331,8 +1422,9 @@ def assets_aggregates(
         if rollup_result is not None:
             dim_dicts, hotspot_dicts = rollup_result
         else:
+            cf_expr = _asset_cf_exprs(table)
             base_clauses = [
-                *visible_fact_clauses("request"),
+                *visible_fact_clauses("request", table=table),
                 "event_timestamp >= {start_time:DateTime64(3)}",
                 "event_timestamp < {end_time:DateTime64(3)}",
             ]
@@ -1342,7 +1434,9 @@ def assets_aggregates(
                 "end_time": end_dt,
                 **filter_params,
             }
-            dims_from = _assets_from_clause([*base_clauses, "url != ''"], filter_clauses, [], is_real_ch=is_real_ch)
+            dims_from = _assets_from_clause(
+                [*base_clauses, "url != ''"], filter_clauses, [], is_real_ch=is_real_ch, table=table
+            )
             if is_real_ch:
                 # Single-pass GROUPING SETS keeps url and _cf_* columns on one scan across dims and both hotspots.
                 combined_sql = f"""
@@ -1397,7 +1491,7 @@ def assets_aggregates(
                                 lower(_enc_raw) AS _enc_lower,
                                 if(_enc_lower IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS _is_compressed,
                                 if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS _is_compressible,
-                                toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS _status_code,
+                                {cf_expr["status_code"]} AS _status_code,
                                 (_is_compressible = 1 AND _is_compressed = 0 AND _status_code NOT IN (304, 204)) AS _is_large,
                                 ({_asset_miss_sql("_asset_cache")} AND asset_type != 'API/Dynamic') AS _is_low_ttl
                                 SELECT
@@ -1414,9 +1508,9 @@ def assets_aggregates(
                                     _is_compressed AS is_compressed,
                                     _is_compressible AS is_compressible,
                                     (bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS _missing_ttl,
-                                    (custom_fields['_fla_encoding_captured_v1'] != '1') AS _missing_encoding,
-                                    toInt64OrZero(custom_fields['resp_bytes']) AS _resp_bytes,
-                                    if(_is_low_ttl AND custom_fields['ttl'] != '', toFloat64OrNull(custom_fields['ttl']), CAST(NULL, 'Nullable(Float64)')) AS _ttl_val,
+                                    {cf_expr["missing_encoding"]} AS _missing_encoding,
+                                    {cf_expr["resp_bytes_i64"]} AS _resp_bytes,
+                                    {cf_expr["low_ttl_val"]} AS _ttl_val,
                                     if(_is_large, url, '') AS _large_url,
                                     toInt32(if(_is_large, _status_code, 0)) AS _large_status,
                                     if(_is_low_ttl, url, '') AS _ttl_url,
@@ -1445,11 +1539,12 @@ def assets_aggregates(
                     [
                         *base_clauses,
                         "lower(custom_fields['resp_header_content_encoding']) NOT IN ('gzip', 'br', 'deflate', 'zstd')",
-                        "if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200) NOT IN (304, 204)",
+                        cf_expr["status_not_304_204"],
                     ],
                     filter_clauses,
                     [f"_asset_ext IN {_COMPRESSIBLE_EXTS}"],
                     is_real_ch=is_real_ch,
+                    table=table,
                 )
                 low_ttl_from = _assets_from_clause(
                     [*base_clauses, ch_outcome_in("_asset_cache", "miss")],
@@ -1459,6 +1554,7 @@ def assets_aggregates(
                         "asset_type != 'API/Dynamic'",
                     ],
                     is_real_ch=is_real_ch,
+                    table=table,
                 )
                 dims_sql = f"""
                     /* assets:summary_dims */
@@ -1473,9 +1569,9 @@ def assets_aggregates(
                            if(lower(custom_fields['resp_header_content_encoding']) IN ('gzip', 'br', 'deflate', 'zstd'), 1, 0) AS is_compressed,
                            if(_asset_ext IN {_COMPRESSIBLE_EXTS}, 1, 0) AS is_compressible,
                            countIf(bitAnd(capture_v1, {capture_mask("ttl")}) = 0) AS missing_ttl,
-                           countIf(custom_fields['_fla_encoding_captured_v1'] != '1') AS missing_encoding,
+                           countIf{cf_expr["missing_encoding"]} AS missing_encoding,
                            toInt64(count()) AS requests,
-                           toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS bytes
+                           toInt64(sum({cf_expr["resp_bytes_i64"]})) AS bytes
                     {dims_from}
                     GROUP BY asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible
                 """
@@ -1484,9 +1580,9 @@ def assets_aggregates(
                     {_EXT_WITH_CTE}
                     SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
                         SELECT 'large' AS kind, url, toInt64(count()) AS requests,
-                               toFloat64(sum(toInt64OrZero(custom_fields['resp_bytes']))) / nullIf(toFloat64(count()), 0.0) AS metric_float,
-                               toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS total_bytes,
-                               toInt32(if(custom_fields['status'] != '', toInt32OrZero(custom_fields['status']), 200)) AS status,
+                               toFloat64(sum({cf_expr["resp_bytes_i64"]})) / nullIf(toFloat64(count()), 0.0) AS metric_float,
+                               toInt64(sum({cf_expr["resp_bytes_i64"]})) AS total_bytes,
+                               {cf_expr["status_code"]} AS status,
                                any(asset_type) AS asset_type
                         {large_from}
                         GROUP BY url, status HAVING metric_float >= 10240 ORDER BY total_bytes DESC LIMIT 20
@@ -1494,10 +1590,10 @@ def assets_aggregates(
                     UNION ALL
                     SELECT kind, url, requests, metric_float, total_bytes, status, asset_type FROM (
                         SELECT 'low_ttl' AS kind, url, toInt64(count()) AS requests,
-                               toFloat64(sum(coalesce(toFloat64OrNull(custom_fields['ttl']), 0.0))) / nullIf(toFloat64(countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL)), 0.0) AS metric_float,
+                               toFloat64(sum(coalesce({cf_expr["ttl_val"]}, 0.0))) / nullIf(toFloat64(countIf({cf_expr["ttl_val"]} IS NOT NULL)), 0.0) AS metric_float,
                                toInt64(0) AS total_bytes, toInt32(0) AS status, asset_type
                         {low_ttl_from}
-                        GROUP BY url, asset_type HAVING countIf(toFloat64OrNull(custom_fields['ttl']) IS NOT NULL) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
+                        GROUP BY url, asset_type HAVING countIf({cf_expr["ttl_val"]} IS NOT NULL) > 0 AND metric_float < 3600 ORDER BY requests DESC LIMIT 20
                     )
                 """
                 with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets") as pool:

@@ -25,14 +25,19 @@ if TYPE_CHECKING:
 from backend.core.cache_state import ch_outcome_in
 from backend.core.clickhouse import ClickHouseError
 from backend.core.clickhouse.client import batch_delete_generation
-from backend.core.clickhouse.constants import request_aggregates_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
-    REQUEST_TIMESTAMP_SQL,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     build_clickhouse_filters,
     event_time_order,
     is_real_clickhouse_client,
     normalize_cache_bound,
+    request_timestamp_sql,
     visible_fact_clauses,
     visible_publication_fence_sql,
 )
@@ -283,6 +288,22 @@ class _SettingsClientProxy:
         return getattr(self._client, name)
 
 
+def _hour_history_key(service_id: str, client_tok: int, del_gen: int, hour: int, table: str) -> tuple[Any, ...]:
+    base = (service_id, client_tok, del_gen, hour)
+    return (*base, ("rt", table)) if table == REQUEST_FACTS_V2_TABLE else base
+
+
+def _hour_coverage_key(
+    service_id: str, client_tok: int, del_gen: int, hour: int, raw_count: int, raw_cs: str, table: str
+) -> tuple[Any, ...]:
+    base = (service_id, client_tok, del_gen, hour, raw_count, raw_cs)
+    return (*base, ("rt", table)) if table == REQUEST_FACTS_V2_TABLE else base
+
+
+def _with_read_table_key(base_key: tuple[Any, ...], table: str) -> tuple[Any, ...]:
+    return (*base_key, ("rt", table)) if table == REQUEST_FACTS_V2_TABLE else base_key
+
+
 def _evaluate(
     service: HighScaleService,
     window_hours: float,
@@ -320,6 +341,8 @@ def _evaluate(
         _svc_cfg = None
 
     use_cf = _use_materialized_cf(service.client)
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     is_real_ch = is_real_clickhouse_client(service.client)
     skip_shield_path = svcconfig.is_edge_only(_svc_cfg)
     if not skip_shield_path and is_real_ch and not os.getenv("PYTEST_CURRENT_TEST"):
@@ -340,7 +363,7 @@ def _evaluate(
         )
         if est_window_rows is not None:
             row_sample_stride = _network_row_count_stride(est_window_rows)
-    scope = " AND ".join(visible_fact_clauses("request"))
+    scope = " AND ".join(visible_fact_clauses("request", table=table))
     if filter_clause:
         scope = f"{scope} AND ({filter_clause})"
     params: dict[str, Any] = {
@@ -358,9 +381,14 @@ def _evaluate(
     }
     in_range = "event_timestamp >= {baseline_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)}"
     sample_prob = (
-        "if(custom_fields['sample_prob'] = '', 1.0, "
-        "if(isFinite(toFloat64OrNull(custom_fields['sample_prob']) AS _raw_sp) "
-        "AND _raw_sp > 0 AND _raw_sp <= 1, _raw_sp, 1.0))"
+        "if(isNull(`_cf_sample_prob`), 1.0, "
+        "if(isFinite(`_cf_sample_prob`) AND `_cf_sample_prob` > 0 AND `_cf_sample_prob` <= 1, `_cf_sample_prob`, 1.0))"
+        if is_v2
+        else (
+            "if(custom_fields['sample_prob'] = '', 1.0, "
+            "if(isFinite(toFloat64OrNull(custom_fields['sample_prob']) AS _raw_sp) "
+            "AND _raw_sp > 0 AND _raw_sp <= 1, _raw_sp, 1.0))"
+        )
     )
     # The rollup has no per-request columns, so a filtered evaluation always reads raw facts.
     use_rollup = not filter_clause
@@ -385,7 +413,9 @@ def _evaluate(
             cached_h = (
                 None
                 if bypass_history_cache or hour_requests is None
-                else _INSIGHTS_HOUR_HISTORY_CACHE.get((service.service_id, client_tok, del_gen, h))
+                else _INSIGHTS_HOUR_HISTORY_CACHE.get(
+                    _hour_history_key(service.service_id, client_tok, del_gen, h, table)
+                )
             )
             if cached_h is not None and cached_h["requests"] == (hour_requests or {}).get(h, 0):
                 cached_hour_entries[h] = cached_h
@@ -413,8 +443,14 @@ def _evaluate(
     else:
         in_range_expr = in_range
 
-    insight_mask = "toUInt32OrZero(custom_fields['_fla_insight_capture_v1'])"
-    bad_status = "(isNull(toInt32OrNull(custom_fields['status']) AS _st) OR _st <= 0) AS _bad_st "
+    insight_mask = (
+        "`_cf__fla_insight_capture_v1`" if is_v2 else "toUInt32OrZero(custom_fields['_fla_insight_capture_v1'])"
+    )
+    bad_status = (
+        "(isNull(`_cf_status`) OR `_cf_status` <= 0) AS _bad_st "
+        if is_v2
+        else "(isNull(toInt32OrNull(custom_fields['status']) AS _st) OR _st <= 0) AS _bad_st "
+    )
     history_floor = parse_iso_utc(clamp_start)
     if use_rollup:
         # Per-hour row counts and batch checksums let the rollup replace exactly the hours it matches.
@@ -455,7 +491,7 @@ def _evaluate(
             "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w, "
             f"{insight_mask} AS _imask, "
             f"{bad_status}"
-            f"FROM request_facts PREWHERE {scope} AND {in_range_expr}"
+            f"FROM {table} PREWHERE {scope} AND {in_range_expr}"
             ") GROUP BY hour_bucket))"
         )
     else:
@@ -475,10 +511,10 @@ def _evaluate(
             f"{sample_prob} AS _sp, "
             f"{insight_mask} AS _imask, "
             f"{bad_status}"
-            f"FROM request_facts PREWHERE {scope} AND {in_range}"
+            f"FROM {table} PREWHERE {scope} AND {in_range}"
             ")"
         )
-    history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf)
+    history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf, table=table)
     hist_settings: Mapping[str, str] | None = (
         {**(query_settings or {}), "max_threads": "4", "optimize_aggregation_in_order": "1"}
         if (
@@ -532,10 +568,10 @@ def _evaluate(
             prior_params["history_floor"] = history_floor
             prior_scope += " AND event_timestamp >= {history_floor:DateTime64(3)}"
         prior_sql = (
-            f"/* insight:history_prior */ SELECT 1 AS found FROM request_facts "
+            f"/* insight:history_prior */ SELECT 1 AS found FROM {table} "
             f"WHERE {prior_scope} ORDER BY {event_time_order('DESC')} LIMIT 1"
         )
-        prior_sql = rewrite_materialized_cf(prior_sql, prior_params, use_cf=use_cf)
+        prior_sql = rewrite_materialized_cf(prior_sql, prior_params, use_cf=use_cf, table=table)
         return bool(_exec(prior_sql, prior_params))
 
     def _parse_dt(val: Any) -> datetime | None:
@@ -583,7 +619,9 @@ def _evaluate(
         if hour_requests is not None:
             for h in missing_completed_hours:
                 entry = {**returned_by_h.get(h, {"empty": True}), "requests": hour_requests.get(h, 0)}
-                _INSIGHTS_HOUR_HISTORY_CACHE[(service.service_id, client_tok, del_gen, h)] = entry
+                _INSIGHTS_HOUR_HISTORY_CACHE[_hour_history_key(service.service_id, client_tok, del_gen, h, table)] = (
+                    entry
+                )
         if not cached_hour_entries:
             return rows
         combined_hours: dict[int, tuple[int, Any]] = {
@@ -724,7 +762,9 @@ def _evaluate(
             raw_count = hour_rows_map.get(h, 0)
             raw_cs = hour_cs_map.get(h, "0")
             if raw_count == 0 and not h_rows:
-                _INSIGHTS_HOUR_COVERAGE_CACHE[(service.service_id, client_tok, del_gen, h, raw_count, raw_cs)] = []
+                _INSIGHTS_HOUR_COVERAGE_CACHE[
+                    _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
+                ] = []
                 continue
             matched_shapes: set[str] = set()
             for r in h_rows:
@@ -733,23 +773,28 @@ def _evaluate(
                 if cnt == raw_count and cs == int(raw_cs):
                     matched_shapes.add(str(r["shape"]))
             if matched_shapes == expected_shapes:
-                _INSIGHTS_HOUR_COVERAGE_CACHE[(service.service_id, client_tok, del_gen, h, raw_count, raw_cs)] = h_rows
+                _INSIGHTS_HOUR_COVERAGE_CACHE[
+                    _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
+                ] = h_rows
         combined = [*cached_rows, *rows]
         _INSIGHTS_COVERAGE_CACHE[cache_key] = combined
         return combined
 
     # Pending cards need only history; the coverage read finishes behind them.
-    history_cache_key = (
-        service.service_id,
-        client_tok,
-        del_gen,
-        use_rollup,
-        filter_clause,
-        tuple(sorted((k, str(v)) for k, v in filter_params.items())),
-        history_floor,
-        baseline_start,
-        window_start,
-        now,
+    history_cache_key = _with_read_table_key(
+        (
+            service.service_id,
+            client_tok,
+            del_gen,
+            use_rollup,
+            filter_clause,
+            tuple(sorted((k, str(v)) for k, v in filter_params.items())),
+            history_floor,
+            baseline_start,
+            window_start,
+            now,
+        ),
+        table,
     )
     cached_history = None if bypass_history_cache else _INSIGHTS_HISTORY_CACHE.get(history_cache_key)
     meta_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-insights-meta")
@@ -801,13 +846,16 @@ def _evaluate(
                 for h, cs in zip(history[0].get("hours") or [], history[0].get("hour_checksums") or [], strict=False)
             }
             cov_pairs = tuple(sorted((h, hour_cs_map[h]) for h in hour_cs_map if cov_start_ts <= h < cov_end_ts))
-            coverage_cache_key = (
-                service.service_id,
-                client_tok,
-                del_gen,
-                cov_start_ts,
-                cov_end_ts,
-                cov_pairs,
+            coverage_cache_key = _with_read_table_key(
+                (
+                    service.service_id,
+                    client_tok,
+                    del_gen,
+                    cov_start_ts,
+                    cov_end_ts,
+                    cov_pairs,
+                ),
+                table,
             )
             cached_coverage = None if bypass_history_cache else _INSIGHTS_COVERAGE_CACHE.get(coverage_cache_key)
             if cached_coverage is None:
@@ -818,13 +866,14 @@ def _evaluate(
                         None
                         if bypass_history_cache
                         else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
-                            (
+                            _hour_coverage_key(
                                 service.service_id,
                                 client_tok,
                                 del_gen,
                                 h,
                                 hour_rows_map.get(h, 0),
                                 hour_cs_map.get(h, "0"),
+                                table,
                             )
                         )
                     )
@@ -1080,7 +1129,10 @@ def _evaluate(
             return _QueryUnit(
                 key="compression_snapshot",
                 sql=rewrite_materialized_cf(
-                    compression_snapshot_sql(scope, sample_clause=compression_sample_clause), params, use_cf=use_cf
+                    compression_snapshot_sql(scope, sample_clause=compression_sample_clause, table=table),
+                    params,
+                    use_cf=use_cf,
+                    table=table,
                 ),
                 query_params=params,
                 source="fact",
@@ -1106,6 +1158,7 @@ def _evaluate(
                 row_sample_stride=row_sample_stride if definition.id in row_sampled_rollup_ids else 1,
                 window_start=window_start,
                 window_end=now,
+                table=table,
             )
             query_params = {**params, "rollup_start": span[0], "rollup_end": span[1]}
             source = "mixed"
@@ -1149,13 +1202,14 @@ def _evaluate(
                 constant_sample_weight=unsampled_real_ch,
                 row_sample_stride=row_sample_stride if definition.id in row_sampled_ids else 1,
                 row_sample_exact=is_row_sample_exact,
+                table=table,
             )
         if filter_clause:
             sql = sql.replace(
                 "AND event_timestamp < {window_end:DateTime64(3)}",
                 f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
             )
-        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf)
+        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf, table=table)
 
         def _finish(raw_rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
             try:
@@ -1170,13 +1224,14 @@ def _evaluate(
                 window_end=now,
                 row_sample_stride=row_sample_stride,
                 row_sample_exact=is_row_sample_exact,
+                table=table,
             )
             if filter_clause:
                 site_total_sql = site_total_sql.replace(
                     "AND event_timestamp < {window_end:DateTime64(3)}",
                     f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
                 )
-            site_total_sql = rewrite_materialized_cf(site_total_sql, query_params, use_cf=use_cf)
+            site_total_sql = rewrite_materialized_cf(site_total_sql, query_params, use_cf=use_cf, table=table)
 
             def _run_crawler() -> list[tuple[str, dict[str, Any]]]:
                 try:
@@ -1278,6 +1333,7 @@ def _evaluate(
                 batch.build_candidates_sql(active_ids, **cand_kwargs),
                 params,
                 use_cf=use_cf,
+                table=table,
             )
 
             def _run_with_candidates() -> list[tuple[str, dict[str, Any]]]:
@@ -1298,7 +1354,7 @@ def _evaluate(
                         candidate_params=cand_params,
                     )
                     merged_params = {**query_params, **cand_params}
-                    built_sql = rewrite_materialized_cf(built_sql, merged_params, use_cf=use_cf)
+                    built_sql = rewrite_materialized_cf(built_sql, merged_params, use_cf=use_cf, table=table)
                     raw_rows = trace.run(
                         f"batch_{batch.name}", lambda: _exec(built_sql, merged_params), source=built_source
                     )
@@ -1313,7 +1369,7 @@ def _evaluate(
                         if leg_w_spec is not None:
                             leg_w_sql, leg_w_params = leg_w_spec
                             leg_w_merged = {**query_params, **leg_w_params}
-                            leg_w_sql = rewrite_materialized_cf(leg_w_sql, leg_w_merged, use_cf=use_cf)
+                            leg_w_sql = rewrite_materialized_cf(leg_w_sql, leg_w_merged, use_cf=use_cf, table=table)
                             leg_w_rows = trace.run(
                                 "batch_ip_abuse_legacy_referer",
                                 lambda: _exec(leg_w_sql, leg_w_merged),
@@ -1350,7 +1406,7 @@ def _evaluate(
                         if base_spec is not None:
                             base_sql, base_cand_params = base_spec
                             base_merged = {**query_params, **base_cand_params}
-                            base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf)
+                            base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
                             base_rows = trace.run(
                                 f"batch_{batch.name}_baseline",
                                 lambda: _exec(base_sql, base_merged),
@@ -1376,7 +1432,7 @@ def _evaluate(
                         if leg_b_spec is not None:
                             leg_b_sql, leg_b_params = leg_b_spec
                             leg_b_merged = {**query_params, **leg_b_params}
-                            leg_b_sql = rewrite_materialized_cf(leg_b_sql, leg_b_merged, use_cf=use_cf)
+                            leg_b_sql = rewrite_materialized_cf(leg_b_sql, leg_b_merged, use_cf=use_cf, table=table)
                             leg_b_rows = trace.run(
                                 "batch_ip_abuse_baseline_legacy_referer",
                                 lambda: _exec(leg_b_sql, leg_b_merged),
@@ -1412,7 +1468,7 @@ def _evaluate(
             )
 
         sql, source = batch.build_sql(active_ids, **build_kwargs)
-        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf)
+        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf, table=table)
         return _QueryUnit(
             key=f"batch_{batch.name}",
             sql=sql,
@@ -1791,9 +1847,10 @@ def insights_endpoint(
 
     window_hours = float(req.window_size_hrs)
     baseline_hours = float(req.baseline_hours)
+    table = request_facts_read_table()
     req_filters = getattr(req, "filters", None)
     filter_clause, filter_params = (
-        build_clickhouse_filters(req_filters, service_id=service.service_id) if req_filters else ("", {})
+        build_clickhouse_filters(req_filters, service_id=service.service_id, table=table) if req_filters else ("", {})
     )
     requested_end = getattr(req, "clamp_end", None) or getattr(req, "end_time", None)
     # Keep rolling analyst windows shared with prewarmers, but never merge explicit cutoffs.
@@ -1805,16 +1862,19 @@ def insights_endpoint(
     from backend import config as svcconfig
 
     enabled_fields = frozenset(svcconfig.active_log_field_ids(svcconfig.load_config(service.service_id) or {}))
-    cache_key = (
-        service.service_id,
-        id(service.client),
-        window_hours,
-        baseline_hours,
-        key_clamp,
-        int(mask_ips),
-        filter_clause,
-        tuple(sorted((k, str(v)) for k, v in filter_params.items())),
-        tuple(sorted(enabled_fields)),
+    cache_key = _with_read_table_key(
+        (
+            service.service_id,
+            id(service.client),
+            window_hours,
+            baseline_hours,
+            key_clamp,
+            int(mask_ips),
+            filter_clause,
+            tuple(sorted((k, str(v)) for k, v in filter_params.items())),
+            tuple(sorted(enabled_fields)),
+        ),
+        table,
     )
     from backend.high_scale.ingest_controller import HighScaleService
 
@@ -1950,9 +2010,12 @@ def _cache_collapse_covered_hours(service: HighScaleService, baseline_start: dat
         return []
     del_gen = batch_delete_generation()
     client_tok = client_cache_token(service.client)
+    table = request_facts_read_table()
     candidates: dict[int, dict[str, Any]] = {}
     for h in range(first_full_h, last_full_h, 3600):
-        cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get((service.service_id, client_tok, del_gen, h))
+        cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get(
+            _hour_history_key(service.service_id, client_tok, del_gen, h, table)
+        )
         if cached_h is not None:
             candidates[h] = cached_h
     if not candidates:
@@ -1976,7 +2039,9 @@ def _cache_collapse_covered_hours(service: HighScaleService, baseline_start: dat
             continue
         raw_count = int(cached_h.get("row_count") or 0)
         raw_cs = cached_h.get("batch_checksum") or "0"
-        h_rows = _INSIGHTS_HOUR_COVERAGE_CACHE.get((service.service_id, client_tok, del_gen, h, raw_count, raw_cs))
+        h_rows = _INSIGHTS_HOUR_COVERAGE_CACHE.get(
+            _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
+        )
         if h_rows is None:
             continue
         if raw_count == 0 and not h_rows:
@@ -1998,9 +2063,13 @@ def cache_collapse_detail_endpoint(
     """Hit/miss timeline, disposition breakdown and recent misses for one URL, as on the standard path."""
     window_hours = float(req.window_size_hrs)
     baseline_hours = float(req.baseline_hours)
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    req_ts_sql = request_timestamp_sql(table)
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
     scan_start = baseline_start.replace(microsecond=0)
-    fact_scope = " AND ".join(visible_fact_clauses("request"))
+    fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
+    rollup_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_TABLE))
     clauses = [
         fact_scope,
         "url = {url:String}",
@@ -2008,9 +2077,9 @@ def cache_collapse_detail_endpoint(
         "event_timestamp < {window_end:DateTime64(3)}",
     ]
     if baseline_start.microsecond:
-        clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {{baseline_start:DateTime64(3)}}")
+        clauses.append(f"{req_ts_sql} >= {{baseline_start:DateTime64(3)}}")
     if now.microsecond:
-        clauses.append(f"{REQUEST_TIMESTAMP_SQL} < {{window_end:DateTime64(3)}}")
+        clauses.append(f"{req_ts_sql} < {{window_end:DateTime64(3)}}")
     scope = " AND ".join(clauses)
     params: dict[str, Any] = {
         "service_id": service.service_id,
@@ -2028,7 +2097,7 @@ def cache_collapse_detail_endpoint(
         ch_outcome_in("cf_cache", "miss"),
         ch_outcome_in("cf_cache", "pass"),
     )
-    window_timestamp = REQUEST_TIMESTAMP_SQL if window_start.microsecond else "event_timestamp"
+    window_timestamp = req_ts_sql if window_start.microsecond else "event_timestamp"
     is_w = f"{window_timestamp} >= {{window_start:DateTime64(3)}}"
     is_b = f"{window_timestamp} < {{window_start:DateTime64(3)}}"
     covered_hours = _cache_collapse_covered_hours(service, baseline_start, now)
@@ -2050,7 +2119,7 @@ def cache_collapse_detail_endpoint(
             f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_miss}) AS b_miss, "
             f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_pass}) AS b_pass, "
             "sumIf(row_count, bucket_start < {window_start:DateTime64(3)}) AS b_total "
-            f"FROM {ROLLUP_TABLE} WHERE {fact_scope} AND shape = 'url_cache' AND url = {{url:String}} "
+            f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = 'url_cache' AND url = {{url:String}} "
             f"AND {_pk_range_or_expr(rate_spans, column='bucket_start')}"
         )
         uncovered_rate_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, rate_spans)
@@ -2061,9 +2130,10 @@ def cache_collapse_detail_endpoint(
                 f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
                 f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
                 f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
-                f"FROM request_facts PREWHERE {scope} AND ({' OR '.join(uncovered_rate_clauses)})",
+                f"FROM {table} PREWHERE {scope} AND ({' OR '.join(uncovered_rate_clauses)})",
                 params,
                 use_cf=use_cf,
+                table=table,
             )
             rates_body = f"{rollup_rates_sql} UNION ALL {raw_rates_sql}"
         else:
@@ -2081,9 +2151,10 @@ def cache_collapse_detail_endpoint(
             f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
             f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
             f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
-            f"FROM request_facts PREWHERE {scope}",
+            f"FROM {table} PREWHERE {scope}",
             params,
             use_cf=use_cf,
+            table=table,
         )
 
     total_hours = window_hours + baseline_hours
@@ -2094,7 +2165,7 @@ def cache_collapse_detail_endpoint(
             f"SELECT toStartOfInterval(bucket_start, {bucket_interval}) AS bucket, "
             f"sum(row_count) AS total_requests, sumIf(row_count, {r_hit}) AS real_hits, "
             f"sumIf(row_count, {r_miss}) AS misses "
-            f"FROM {ROLLUP_TABLE} WHERE {fact_scope} AND shape = 'url_cache' AND url = {{url:String}} "
+            f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = 'url_cache' AND url = {{url:String}} "
             f"AND {_pk_range_or_expr(tl_spans, column='bucket_start')} GROUP BY bucket"
         )
         uncovered_tl_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, tl_spans)
@@ -2102,9 +2173,10 @@ def cache_collapse_detail_endpoint(
             raw_tl_sql = rewrite_materialized_cf(
                 f"SELECT toStartOfInterval(event_timestamp, {bucket_interval}) AS bucket, "
                 f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
-                f"FROM request_facts PREWHERE {scope} AND ({' OR '.join(uncovered_tl_clauses)}) GROUP BY bucket",
+                f"FROM {table} PREWHERE {scope} AND ({' OR '.join(uncovered_tl_clauses)}) GROUP BY bucket",
                 params,
                 use_cf=use_cf,
+                table=table,
             )
             tl_body = f"{rollup_tl_sql} UNION ALL {raw_tl_sql}"
         else:
@@ -2119,16 +2191,20 @@ def cache_collapse_detail_endpoint(
             "/* insight:cache_collapse_timeline */ SELECT "
             f"toStartOfInterval(event_timestamp, {bucket_interval}) AS bucket, "
             f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
-            f"FROM request_facts PREWHERE {scope} GROUP BY bucket ORDER BY bucket ASC",
+            f"FROM {table} PREWHERE {scope} GROUP BY bucket ORDER BY bucket ASC",
             params,
             use_cf=use_cf,
+            table=table,
         )
+    ip_select = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip" if is_v2 else "client_ip AS ip"
+    status_select = "toInt32(`_cf_status`) AS status" if is_v2 else "toInt32OrNull(custom_fields['status']) AS status"
     miss_sql = rewrite_materialized_cf(
-        f"/* insight:cache_collapse_misses */ SELECT {REQUEST_TIMESTAMP_SQL} AS timestamp, "
-        f"{cache} AS cache, custom_fields['pop'] AS pop, client_ip AS ip, toInt32OrNull(custom_fields['status']) AS status "
-        f"FROM request_facts PREWHERE {scope} WHERE {miss} ORDER BY timestamp DESC LIMIT 50",
+        f"/* insight:cache_collapse_misses */ SELECT {req_ts_sql} AS timestamp, "
+        f"{cache} AS cache, custom_fields['pop'] AS pop, {ip_select}, {status_select} "
+        f"FROM {table} PREWHERE {scope} WHERE {miss} ORDER BY timestamp DESC LIMIT 50",
         params,
         use_cf=use_cf,
+        table=table,
     )
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="hs-cache-collapse") as pool:
         fut_rates = pool.submit(contextvars.copy_context().run, service.client.execute, rates_sql, params)

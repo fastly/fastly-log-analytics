@@ -2,11 +2,11 @@ CREATE TABLE IF NOT EXISTS request_facts
 (
     service_id LowCardinality(String),
     event_id UUID,
-    event_timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
-    ingest_timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+    event_timestamp DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1)),
+    ingest_timestamp DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1)),
     source_object_key String CODEC(ZSTD(1)),
     source_object_version String,
-    line_ordinal UInt64,
+    line_ordinal UInt64 CODEC(Delta, ZSTD(1)),
     transform_version LowCardinality(String),
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
@@ -116,12 +116,11 @@ CREATE TABLE IF NOT EXISTS request_facts
     `_cf_waf_sig` LowCardinality(String) DEFAULT '',
 -- CF_MATERIALIZED_END
     INDEX idx_capture_v1 capture_v1 TYPE minmax GRANULARITY 1,
-    INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
+    INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_mat_cf_trace_id _cf_trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_publication_state publication_state TYPE minmax GRANULARITY 1,
-    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_facts', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)
@@ -129,7 +128,8 @@ ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)
 TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192,
          map_serialization_version = 'basic',
-         map_serialization_version_for_zero_level_parts = 'basic';
+         map_serialization_version_for_zero_level_parts = 'basic',
+         ttl_only_drop_parts = 1;
 
 
 CREATE TABLE IF NOT EXISTS request_aggregates
@@ -163,7 +163,8 @@ CREATE TABLE IF NOT EXISTS request_aggregates
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 -- Replacement for request_aggregates without the duplicate proj_by_dimension projection.
 -- Leading dimension in ORDER BY serves dimension-scoped reads directly, and idx_batch_id
@@ -182,7 +183,8 @@ CREATE TABLE IF NOT EXISTS request_aggregates_v2
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, dimension, bucket_start, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 -- Batch-free hourly rollup populated by rebuilding settled hours from visible request_aggregates rows.
 -- No batch_id and no duplicate projection: generation isolates concurrent/repeated rebuilds atomically
@@ -258,7 +260,8 @@ ENGINE = ReplicatedSummingMergeTree('/clickhouse/tables/{shard}/request_insight_
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, shape, bucket_start, batch_id, publication_state,
           url, country, cf_status, cf_cache, cf_transport, cf_ost, cf_p_type, cf_method, cf_c_type, cf_c_speed, cf_city, cf_region, cf_asn, cf_ua, cf_referer, cf_waf_sig)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair
 (
@@ -293,7 +296,8 @@ ENGINE = ReplicatedReplacingMergeTree(repair_generation)
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, shape, bucket_start, batch_id, publication_state,
           url, country, cf_status, cf_cache, cf_transport, cf_ost, cf_p_type, cf_method, cf_c_type, cf_c_speed, cf_city, cf_region, cf_asn, cf_ua, cf_referer, cf_waf_sig)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker
 (
@@ -308,7 +312,8 @@ ENGINE = ReplicatedReplacingMergeTree(repair_generation)
 ('/clickhouse/tables/{shard}/request_insight_hourly_v2_repair_marker', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE VIEW IF NOT EXISTS request_insight_hourly_v2_effective AS
 WITH latest_markers AS

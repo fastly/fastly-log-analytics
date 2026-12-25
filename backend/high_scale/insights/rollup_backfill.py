@@ -23,6 +23,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
+from backend.high_scale._common import v2_typed_cf_string_expr
 from backend.high_scale.hourly_rollup import HOURLY_V2_DIRTY_TABLE
 from backend.utils.date_utils import floor_utc_hour
 
@@ -115,11 +117,12 @@ def _plan_from_rows(hour: datetime, raw_rows: Sequence[dict], rollup_rows: Seque
     return plan
 
 
-def plan_hour(client: _Client, service_id: str, hour: datetime) -> HourPlan:
+def plan_hour(client: _Client, service_id: str, hour: datetime, *, table: str | None = None) -> HourPlan:
+    target = request_facts_read_table() if table is None else table
     params = {"service_id": service_id, "hour_start": hour, "hour_end": hour + timedelta(hours=1)}
     raw_rows = client.execute(
         "SELECT toString(batch_id) AS batch_id, count() AS row_count, "
-        f"{_source_checksum_sql()} AS source_checksum FROM request_facts "
+        f"{_source_checksum_sql(table=target)} AS source_checksum FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} GROUP BY batch_id",
         params,
     )
@@ -138,10 +141,13 @@ def plan_hour(client: _Client, service_id: str, hour: datetime) -> HourPlan:
     return _plan_from_rows(hour, raw_rows, rollup_rows)
 
 
-def source_batch_checksum(client: _Client, service_id: str, hour: datetime, batch_id: str) -> str:
+def source_batch_checksum(
+    client: _Client, service_id: str, hour: datetime, batch_id: str, *, table: str | None = None
+) -> str:
+    target = request_facts_read_table() if table is None else table
     rows = client.execute(
         "SELECT "
-        f"{_source_checksum_sql()} AS source_checksum FROM request_facts "
+        f"{_source_checksum_sql(table=target)} AS source_checksum FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} AND batch_id=toUUID({{batch_id:String}}) "
         "GROUP BY batch_id",
         {
@@ -159,13 +165,16 @@ def source_batch_checksums(
     service_id: str,
     hour: datetime,
     batch_ids: Sequence[str],
+    *,
+    table: str | None = None,
 ) -> dict[str, str]:
+    target = request_facts_read_table() if table is None else table
     normalized = list(dict.fromkeys(str(UUID(raw_batch_id)) for raw_batch_id in batch_ids))
     if not normalized:
         return {}
     if len(normalized) == 1:
         bid = normalized[0]
-        return {bid: source_batch_checksum(client, service_id, hour, bid)}
+        return {bid: source_batch_checksum(client, service_id, hour, bid, table=target)}
     params: dict[str, Any] = {
         "service_id": service_id,
         "hour_start": hour,
@@ -176,8 +185,8 @@ def source_batch_checksums(
         params[f"batch_id_{idx}"] = bid
         placeholders.append(f"toUUID({{batch_id_{idx}:String}})")
     rows = client.execute(
-        f"SELECT toString(batch_id) AS batch_id, {_source_checksum_sql()} AS source_checksum "
-        "FROM request_facts "
+        f"SELECT toString(batch_id) AS batch_id, {_source_checksum_sql(table=target)} AS source_checksum "
+        f"FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} AND batch_id IN ({', '.join(placeholders)}) "
         "GROUP BY batch_id",
         params,
@@ -198,10 +207,13 @@ def _read_hour_dirty_at(client: _Client, service_id: str, hour_start: datetime) 
     return int(rows[0].get("dirty_at") or 0) if rows else 0
 
 
-def plan_hours(client: _Client, service_id: str, hours: Sequence[datetime]) -> list[HourPlan]:
+def plan_hours(
+    client: _Client, service_id: str, hours: Sequence[datetime], *, table: str | None = None
+) -> list[HourPlan]:
     """Plan a retained-history migration with two aggregate reads instead of one pair per hour."""
     if not hours:
         return []
+    target = request_facts_read_table() if table is None else table
     params = {
         "service_id": service_id,
         "range_start": min(hours),
@@ -209,8 +221,8 @@ def plan_hours(client: _Client, service_id: str, hours: Sequence[datetime]) -> l
     }
     raw_rows = client.execute(
         "SELECT toStartOfHour(event_timestamp) AS hour, toString(batch_id) AS batch_id, count() AS row_count, "
-        f"{_source_checksum_sql()} AS source_checksum "
-        "FROM request_facts WHERE service_id={service_id:String} "
+        f"{_source_checksum_sql(table=target)} AS source_checksum "
+        f"FROM {target} WHERE service_id={{service_id:String}} "
         "AND event_timestamp >= {range_start:DateTime64(3)} AND event_timestamp < {range_end:DateTime64(3)} "
         "GROUP BY hour, batch_id",
         params,
@@ -236,15 +248,26 @@ def plan_hours(client: _Client, service_id: str, hours: Sequence[datetime]) -> l
     return [_plan_from_rows(hour, raw_by_hour.get(hour, []), rolled_by_hour.get(hour, [])) for hour in hours]
 
 
-def _source_checksum_sql() -> str:
-    # v2 checksum hashes columns directly with sipHash64 to avoid per-row toString(tuple(...)) allocations.
-    source = (
-        "sipHash64(publication_state, url, country, "
-        "custom_fields['status'], custom_fields['cache'], custom_fields['transport'], custom_fields['ost'], "
-        "custom_fields['p_type'], custom_fields['method'], custom_fields['c_type'], custom_fields['c_speed'], "
-        "custom_fields['city'], custom_fields['region'], custom_fields['asn'], custom_fields['ua'], "
-        "custom_fields['referer'], custom_fields['waf_sig'], custom_fields['sample_prob'])"
-    )
+def _source_checksum_sql(*, table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    if target == REQUEST_FACTS_V2_TABLE:
+        # Match request_facts.publication_state (Enum8) so sipHash64 checksums stay identical to v1 markers.
+        source = (
+            "sipHash64(CAST('visible', 'Enum8(\\'pending\\' = 1, \\'visible\\' = 2)'), url, country, "
+            f"{v2_typed_cf_string_expr('status')}, `_cf_cache`, `_cf_transport`, {v2_typed_cf_string_expr('ost')}, "
+            "`_cf_p_type`, `_cf_method`, `_cf_c_type`, `_cf_c_speed`, "
+            f"`_cf_city`, `_cf_region`, {v2_typed_cf_string_expr('asn')}, `_cf_ua`, "
+            f"`_cf_referer`, `_cf_waf_sig`, {v2_typed_cf_string_expr('sample_prob')})"
+        )
+    else:
+        # v2 checksum hashes columns directly with sipHash64 to avoid per-row toString(tuple(...)) allocations.
+        source = (
+            "sipHash64(publication_state, url, country, "
+            "custom_fields['status'], custom_fields['cache'], custom_fields['transport'], custom_fields['ost'], "
+            "custom_fields['p_type'], custom_fields['method'], custom_fields['c_type'], custom_fields['c_speed'], "
+            "custom_fields['city'], custom_fields['region'], custom_fields['asn'], custom_fields['ua'], "
+            "custom_fields['referer'], custom_fields['waf_sig'], custom_fields['sample_prob'])"
+        )
     return f"concat('v2:', toString(count()), ':', toString(sum({source})), ':', toString(groupBitXor({source})))"
 
 

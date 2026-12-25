@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.core.clickhouse.client import MATERIALIZED_CMCD_COLS
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     is_live_clickhouse_client,
@@ -222,10 +223,17 @@ def _spec(config: Any) -> tuple[str, list[Any]]:
     return str(getattr(config, "mode", "include")), list(getattr(config, "values", None) or [])
 
 
+def _request_asn_expr(table: str) -> str:
+    if table == REQUEST_FACTS_V2_TABLE:
+        return "toInt32(`_cf_asn`)"
+    return "toInt32OrNull(nullIf(custom_fields['asn'], ''))"
+
+
 def _filter_clauses(
     filters: Mapping[str, Any],
     *,
     service_id: str | None = None,
+    table: str | None = None,
 ) -> tuple[list[str], list[str], dict[str, Any], bool]:
     from backend.repositories.utils.filters import iter_filter_specs
 
@@ -247,14 +255,17 @@ def _filter_clauses(
         direct_filters.append((i, name, mode, values))
 
     use_request_facts = bool(request_filters)
+    req_table = (request_facts_read_table() if table is None else table) if use_request_facts else ""
     if use_request_facts:
         from ._common import request_filter_clauses
 
-        req_clauses, req_params = request_filter_clauses(request_filters, prefix="cmcd_req_flt", service_id=service_id)
+        req_clauses, req_params = request_filter_clauses(
+            request_filters, prefix="cmcd_req_flt", service_id=service_id, table=req_table
+        )
         params.update(req_params)
         where_clauses.extend(req_clauses)
 
-    asn_expr = "toInt32OrNull(nullIf(custom_fields['asn'], ''))" if use_request_facts else "asn"
+    asn_expr = _request_asn_expr(req_table) if use_request_facts else "asn"
     for i, name, mode, values in direct_filters:
         keys: list[str] = []
         for j, value in enumerate(values):
@@ -286,16 +297,17 @@ def _cmcd_scope(
     live_ch: bool = False,
     sample_stride: int = 1,
 ) -> tuple[str, str, str, str, dict[str, Any]]:
+    req_table = request_facts_read_table()
     prewhere_filters, where_filters, filter_params, use_request_facts = _filter_clauses(
-        req.filters or {}, service_id=service.service_id
+        req.filters or {}, service_id=service.service_id, table=req_table
     )
     domain = "request" if use_request_facts else "cmcd"
-    from_table = "request_facts" if use_request_facts else "cmcd_projection_facts"
-    asn_expr = "toInt32OrNull(nullIf(custom_fields['asn'], '')) AS asn" if use_request_facts else "asn"
+    from_table = req_table if use_request_facts else "cmcd_projection_facts"
+    asn_expr = f"{_request_asn_expr(from_table)} AS asn" if use_request_facts else "asn"
     batch_clause = visible_rollup_publication_fence_sql(domain)
     prewhere_parts = [
         "service_id={service_id:String}",
-        "publication_state='visible'",
+        *([] if from_table == REQUEST_FACTS_V2_TABLE else ["publication_state='visible'"]),
         "event_timestamp >= {start:DateTime64(3)}",
         "event_timestamp < {end:DateTime64(3)}",
         *prewhere_filters,
@@ -436,6 +448,7 @@ def cmcd_aggregates(
             "sec": sorted(str(s) for s in sections) if sections else None,
             "m": bool(mask_ips),
             "f": serialize_filters_for_key(req.filters or {}),
+            "rt": request_facts_read_table(),
         },
         {"name": service.service_id, "service_id": service.service_id},
     )
@@ -684,7 +697,7 @@ def _cmcd_aggregates_compute(
                 ts_proj.append("toUInt8(country != '') AS has_country_f")
             if req_asn:
                 asn_flag_expr = (
-                    "toInt32OrNull(nullIf(custom_fields['asn'], ''))" if from_table == "request_facts" else "asn"
+                    _request_asn_expr(from_table) if from_table in ("request_facts", REQUEST_FACTS_V2_TABLE) else "asn"
                 )
                 ts_proj.append(f"toUInt8({asn_flag_expr} IS NOT NULL) AS has_asn_f")
             if req_sf:

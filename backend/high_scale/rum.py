@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.high_scale._common import (
-    REQUEST_TIMESTAMP_SQL,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     decode_pct,
     format_iso_utc_or_empty,
     is_live_clickhouse_client,
@@ -23,6 +24,7 @@ from backend.high_scale._common import (
     parse_time_window,
     pk_range_or_expr,
     range_value,
+    request_timestamp_sql,
     visible_fact_clauses,
 )
 from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs, normalize_filter_key
@@ -366,6 +368,18 @@ def _filter_clauses(
     return [*prewhere_clauses, *where_clauses], params
 
 
+def _req_status_expr(is_v2: bool) -> str:
+    return "toInt64(`_cf_status`)" if is_v2 else "toInt64OrNull(nullIf(_cf_status, ''))"
+
+
+def _req_elapsed_expr(is_v2: bool) -> str:
+    return "toFloat64(`_cf_elapsed`)" if is_v2 else "toFloat64OrNull(nullIf(_cf_elapsed, ''))"
+
+
+def _req_ttfb_expr(is_v2: bool) -> str:
+    return "`_cf_ttfb`" if is_v2 else "toFloat64OrNull(nullIf(_cf_ttfb, ''))"
+
+
 def rum_analytics(
     service: HighScaleService, start_time: str | None, end_time: str | None, filters: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -387,6 +401,7 @@ def rum_analytics(
                 "s": normalize_cache_bound(start_time),
                 "e": normalize_cache_bound(end_time),
                 "f": sorted((str(k), v) for k, v in (filters or {}).items()),
+                "rt": request_facts_read_table(),
             },
             {"name": service.service_id, "service_id": service.service_id},
         )
@@ -588,7 +603,9 @@ def _rum_analytics_compute(
         errors_where_clause = f" WHERE {err_filter_sql}" if err_filter_sql else ""
         ttlb_req_where_clause = f" WHERE {ttlb_where} AND req_id != ''"
 
-    req_edge_scope = " AND ".join(visible_fact_clauses("request"))
+    req_table = request_facts_read_table()
+    req_is_v2 = req_table == REQUEST_FACTS_V2_TABLE
+    req_edge_scope = " AND ".join(visible_fact_clauses("request", table=req_table))
     req_edge_pk = f"AND {req_pk_clause} " if (live_ch and req_pk_clause != "1") else ""
     req_edge_subquery_filter = (
         "AND _cf_rid != '' "
@@ -597,9 +614,10 @@ def _rum_analytics_compute(
     )
 
     def _req_edge_cte(rid_filter: str) -> str:
+        req_asn_expr = "ifNull(toString(any(`_cf_asn`)), '')" if req_is_v2 else "any(_cf_asn)"
         return (
-            f"req_edge AS (SELECT _cf_rid AS rid, any(toFloat64OrNull(nullIf(_cf_elapsed, ''))) / 1000.0 AS edge_ms, "
-            f"any(_cf_asn) AS req_asn FROM request_facts PREWHERE {req_edge_scope} "
+            f"req_edge AS (SELECT _cf_rid AS rid, any({_req_elapsed_expr(req_is_v2)}) / 1000.0 AS edge_ms, "
+            f"{req_asn_expr} AS req_asn FROM {req_table} PREWHERE {req_edge_scope} "
             "AND event_timestamp >= ({start:DateTime64(3, 'UTC')} - INTERVAL 10 MINUTE) "
             "AND event_timestamp < ({end:DateTime64(3, 'UTC')} + INTERVAL 10 MINUTE) "
             f"{req_edge_pk}"
@@ -1705,8 +1723,11 @@ def rum_request_log(
     if not clean_rid or len(clean_rid) > 128 or any(ch.isspace() or ord(ch) < 32 for ch in clean_rid):
         raise ValueError("Invalid request ID")
 
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    req_ts_sql = request_timestamp_sql(table)
     params: dict[str, Any] = {"service_id": service.service_id, "req_id": clean_rid}
-    clauses = [*visible_fact_clauses("request"), "_cf_rid = {req_id:String}"]
+    clauses = [*visible_fact_clauses("request", table=table), "_cf_rid = {req_id:String}"]
     if start_time is not None or end_time is not None:
         start_dt, end_dt = parse_time_window(
             start_time, end_time, default=timedelta(days=7), utc=True, now=datetime.now(UTC)
@@ -1725,20 +1746,23 @@ def rum_request_log(
     clauses.append("event_timestamp >= {scan_start:DateTime64(3, 'UTC')}")
     clauses.append("event_timestamp < {end:DateTime64(3, 'UTC')}")
     if params["start"].microsecond:
-        clauses.append(f"{REQUEST_TIMESTAMP_SQL} >= {{start:DateTime64(3, 'UTC')}}")
+        clauses.append(f"{req_ts_sql} >= {{start:DateTime64(3, 'UTC')}}")
     if params["end"].microsecond:
-        clauses.append(f"{REQUEST_TIMESTAMP_SQL} < {{end:DateTime64(3, 'UTC')}}")
+        clauses.append(f"{req_ts_sql} < {{end:DateTime64(3, 'UTC')}}")
 
+    asn_expr = "ifNull(toString(`_cf_asn`), '')" if is_v2 else "_cf_asn"
+    resp_bytes_expr = "toInt64(`_cf_resp_bytes`)" if is_v2 else "toInt64OrNull(nullIf(_cf_resp_bytes, ''))"
+    client_ip_expr = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS client_ip" if is_v2 else "client_ip"
     sql = (
         "/* rum_request_log */ SELECT "
-        f"{REQUEST_TIMESTAMP_SQL} AS timestamp, _cf_rid AS rid, _cf_method AS method, url, _cf_host AS host, "
-        "toInt64OrNull(nullIf(_cf_status, '')) AS status, _cf_cache AS cache, _cf_pop AS pop, "
-        "country, _cf_city AS city, _cf_region AS region, _cf_asn AS asn, "
-        "toFloat64OrNull(nullIf(_cf_elapsed, '')) / 1000.0 AS elapsed_ms, "
-        "toFloat64OrNull(nullIf(_cf_ttfb, '')) * 1000.0 AS ttfb_ms, "
-        "toInt64OrNull(nullIf(_cf_resp_bytes, '')) AS resp_bytes, "
-        "client_ip, _cf_ua AS ua, _cf_proto AS proto, _cf_tls AS tls "
-        f"FROM request_facts WHERE {' AND '.join(clauses)} "
+        f"{req_ts_sql} AS timestamp, _cf_rid AS rid, _cf_method AS method, url, _cf_host AS host, "
+        f"{_req_status_expr(is_v2)} AS status, _cf_cache AS cache, _cf_pop AS pop, "
+        f"country, _cf_city AS city, _cf_region AS region, {asn_expr} AS asn, "
+        f"{_req_elapsed_expr(is_v2)} / 1000.0 AS elapsed_ms, "
+        f"{_req_ttfb_expr(is_v2)} * 1000.0 AS ttfb_ms, "
+        f"{resp_bytes_expr} AS resp_bytes, "
+        f"{client_ip_expr}, _cf_ua AS ua, _cf_proto AS proto, _cf_tls AS tls "
+        f"FROM {table} WHERE {' AND '.join(clauses)} "
         "ORDER BY timestamp DESC LIMIT 1"
     )
     rows = service.client.execute(sql, params)
@@ -1794,16 +1818,19 @@ def hs_rum_waterfall(
         params["start"] = now - timedelta(hours=24)
         params["end"] = now + timedelta(minutes=5)
 
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    req_ts_sql = request_timestamp_sql(table)
     params["scan_start"] = params["start"].replace(microsecond=0)
     req_filters: list[str] = [
-        *visible_fact_clauses("request"),
+        *visible_fact_clauses("request", table=table),
         "event_timestamp >= {scan_start:DateTime64(3, 'UTC')}",
         "event_timestamp < {end:DateTime64(3, 'UTC')}",
     ]
     if params["start"].microsecond:
-        req_filters.append(f"{REQUEST_TIMESTAMP_SQL} >= {{start:DateTime64(3, 'UTC')}}")
+        req_filters.append(f"{req_ts_sql} >= {{start:DateTime64(3, 'UTC')}}")
     if params["end"].microsecond:
-        req_filters.append(f"{REQUEST_TIMESTAMP_SQL} < {{end:DateTime64(3, 'UTC')}}")
+        req_filters.append(f"{req_ts_sql} < {{end:DateTime64(3, 'UTC')}}")
     rum_v_filters: list[str] = [
         *visible_fact_clauses("rum_vitals"),
         "event_timestamp >= {start:DateTime64(3, 'UTC')}",
@@ -1836,18 +1863,21 @@ def hs_rum_waterfall(
         rum_v_filters.append("pathname = {url_val:String}")
         rum_e_filters.append("pathname = {url_val:String}")
 
+    ottfb_expr = "toFloat64(`_cf_ottfb`)" if is_v2 else "toFloat64OrNull(nullIf(custom_fields['ottfb'], ''))"
+    ottlb_expr = "toFloat64(`_cf_ottlb`)" if is_v2 else "toFloat64OrNull(nullIf(custom_fields['ottlb'], ''))"
+    client_ip_expr = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS client_ip" if is_v2 else "client_ip"
     req_sql = (
         "/* rum_waterfall_req */ SELECT "
-        f"{REQUEST_TIMESTAMP_SQL} AS timestamp, _cf_rid AS rid, _cf_trace_id AS trace_id, "
+        f"{req_ts_sql} AS timestamp, _cf_rid AS rid, _cf_trace_id AS trace_id, "
         "_cf_edge_sid AS edge_sid, _cf_method AS method, url, _cf_host AS host, "
-        "toInt64OrNull(nullIf(_cf_status, '')) AS status, _cf_cache AS cache, _cf_pop AS pop, "
-        "toFloat64OrNull(nullIf(_cf_elapsed, '')) / 1000.0 AS elapsed_ms, "
-        "toFloat64OrNull(nullIf(_cf_ttfb, '')) * 1000.0 AS ttfb_ms, "
-        "toFloat64OrNull(nullIf(custom_fields['ottfb'], '')) / 1000.0 AS origin_ttfb_ms, "
-        "toFloat64OrNull(nullIf(custom_fields['ottlb'], '')) / 1000.0 AS origin_ttlb_ms, "
-        "client_ip, cmcd['bl'] AS cmcd_bl, cmcd['br'] AS cmcd_br, "
+        f"{_req_status_expr(is_v2)} AS status, _cf_cache AS cache, _cf_pop AS pop, "
+        f"{_req_elapsed_expr(is_v2)} / 1000.0 AS elapsed_ms, "
+        f"{_req_ttfb_expr(is_v2)} * 1000.0 AS ttfb_ms, "
+        f"{ottfb_expr} / 1000.0 AS origin_ttfb_ms, "
+        f"{ottlb_expr} / 1000.0 AS origin_ttlb_ms, "
+        f"{client_ip_expr}, cmcd['bl'] AS cmcd_bl, cmcd['br'] AS cmcd_br, "
         "cmcd['ot'] AS cmcd_ot, cmcd['sf'] AS cmcd_sf "
-        f"FROM request_facts PREWHERE {' AND '.join(req_filters)} "
+        f"FROM {table} PREWHERE {' AND '.join(req_filters)} "
         "ORDER BY timestamp ASC LIMIT 10"
     )
     vitals_sql = (

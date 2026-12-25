@@ -293,12 +293,14 @@ def _dispatch_tool(
         if ch_client is None:
             return [summary], "partial", "clickhouse_unconfigured"
         try:
+            from backend.core.clickhouse.constants import request_facts_read_table
             from backend.high_scale._common import visible_publication_fence_sql
 
-            fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
+            table = request_facts_read_table()
+            fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id, table=table)
             ch_rows = ch_client.execute(
                 "SELECT count() AS total_rows, max(event_timestamp) AS latest_event "
-                f"FROM request_facts WHERE service_id = {{service_id:String}} AND {fence}",
+                f"FROM {table} WHERE service_id = {{service_id:String}} AND {fence}",
                 {"service_id": service_id},
             )
             if ch_rows:
@@ -338,12 +340,14 @@ def _dispatch_tool(
             acct_limitations.append("clickhouse_unconfigured")
         else:
             try:
+                from backend.core.clickhouse.constants import request_facts_read_table
                 from backend.high_scale._common import visible_publication_fence_sql
 
-                fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
+                table = request_facts_read_table()
+                fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id, table=table)
                 ch_rows = ch_client.execute(
                     "SELECT formatDateTime(toStartOfHour(event_timestamp), '%Y-%m-%dT%H') AS bucket, "
-                    "count() AS cnt FROM request_facts "
+                    f"count() AS cnt FROM {table} "
                     f"WHERE service_id = {{service_id:String}} AND {fence} "
                     "AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp <= {end:DateTime64(3)} "
                     "GROUP BY bucket ORDER BY bucket ASC",

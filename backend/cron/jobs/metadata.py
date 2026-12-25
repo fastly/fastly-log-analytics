@@ -170,15 +170,17 @@ def oldest_unenriched_timestamp(src: dict) -> str | None:
     """Return the oldest request_facts timestamp with a VERIFIED-BOT waf_req_id."""
     try:
         from backend.core.clickhouse import get_clickhouse_client
+        from backend.core.clickhouse.constants import request_facts_read_table
         from backend.high_scale._common import visible_publication_fence_sql
 
         service_id = str(src.get("service_id") or src.get("name") or "")
         client = get_clickhouse_client()
         if client is None or not service_id:
             return None
-        fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+        table = request_facts_read_table()
+        fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=table)
         rows = client.execute(
-            f"SELECT min(event_timestamp) AS min_ts FROM request_facts "
+            f"SELECT min(event_timestamp) AS min_ts FROM {table} "
             f"WHERE service_id={{service_id:String}} AND {fence} "
             f"AND custom_fields['waf_req_id'] != '' "
             f"AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0",

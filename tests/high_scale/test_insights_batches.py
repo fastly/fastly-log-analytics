@@ -1919,7 +1919,7 @@ def test_ip_abuse_uses_string_status_multisearch_capture_v1_and_targeted_legacy_
     schema_sql = (Path(__file__).resolve().parents[2] / "backend/high_scale/sql/request_schema.sql").read_text(
         encoding="utf-8"
     )
-    assert "INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1" in schema_sql
+    assert "INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4" in schema_sql
     assert "ALTER TABLE" not in schema_sql
 
 

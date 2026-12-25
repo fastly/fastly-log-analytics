@@ -15,6 +15,7 @@ from typing import Any
 
 from backend import config
 from backend.core.clickhouse import ClickHouseClient
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.share_db import (
     _CONSOLE_AFFIX_PREFIX_RE as _PII_AFFIX_PREFIX_RE,
 )
@@ -40,7 +41,11 @@ from backend.core.share_db import (
     SHARED_PII_KEYS,
     classify_console_pii_key,
 )
-from backend.high_scale._common import clickhouse_string_literal
+from backend.high_scale._common import (
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
+    clickhouse_string_literal,
+    v2_typed_cf_string_expr,
+)
 
 logger = logging.getLogger("backend.high_scale.postgres_control")
 
@@ -215,16 +220,28 @@ def _redaction(name: str, type_: str, keys: str) -> str | None:
     return None
 
 
+def _source_table(table: str, request_table: str | None = None) -> str:
+    if table == "request_facts":
+        return request_facts_read_table() if request_table is None else request_table
+    return table
+
+
 def _merged_custom_fields_expr(
     promoted_cf_cols: list[tuple[str, str]],
     *,
     masked: bool = False,
     raw_cf_expr: str = "`custom_fields`",
+    source_table: str = "request_facts",
 ) -> str:
     redacted = _literal(REDACTED)
     entries: list[str] = []
     for col, key in promoted_cf_cols:
-        val_expr = f"toString(`{col}`)"
+        typed = v2_typed_cf_string_expr(key) if source_table == REQUEST_FACTS_V2_TABLE else None
+        if typed is not None:
+            # v2_typed_cf_string_expr's if(isFinite(col), ...) yields Nullable(String) when col is Nullable.
+            val_expr = f"ifNull({typed}, '')" if typed.startswith("if(isFinite(") else typed
+        else:
+            val_expr = f"toString(`{col}`)"
         if masked and _is_console_pii_identifier(key):
             # Classify promoted keys in Python at view-creation time so ClickHouse only regex-scans raw custom_fields.
             val_expr = f"if({val_expr} = '', '', {redacted})"
@@ -242,21 +259,34 @@ def _view_select(
     masked: bool,
     *,
     promoted_cf_cols: tuple[tuple[str, str], ...] | list[tuple[str, str]] = (),
+    source_table: str | None = None,
 ) -> str:
+    src_table = _source_table(table) if source_table is None else source_table
+    is_v2 = table == "request_facts" and src_table == REQUEST_FACTS_V2_TABLE
     sid = _literal(service_id)
     fence = (
         f"batch_id IN (SELECT batch_id FROM `{database}`.`{PUBLICATIONS_TABLE}` FINAL "
         f"WHERE service_id = {sid} AND domain = '{FACT_DOMAINS[table]}' AND publication_state = 'visible')"
     )
-    source = f"FROM `{database}`.`{table}` WHERE service_id = {sid} AND publication_state = 'visible' AND {fence}"
-    promoted = list(promoted_cf_cols) if table == "request_facts" and promoted_cf_cols else []
-    if not masked:
-        cf_expr = _merged_custom_fields_expr(promoted) if promoted else None
-        projection = ", ".join(
-            f"{cf_expr} AS `custom_fields`" if name == "custom_fields" and cf_expr is not None else f"`{name}`"
-            for name, _ in columns
+    if is_v2:
+        source = f"FROM `{database}`.`{src_table}` WHERE service_id = {sid} AND {fence}"
+    else:
+        source = (
+            f"FROM `{database}`.`{src_table}` WHERE service_id = {sid} AND publication_state = 'visible' AND {fence}"
         )
-        return f"SELECT {projection} {source}"
+    promoted = list(promoted_cf_cols) if table == "request_facts" and promoted_cf_cols else []
+    redacted = _literal(REDACTED)
+    if not masked:
+        cf_expr = _merged_custom_fields_expr(promoted, source_table=src_table) if promoted else None
+        projection_parts: list[str] = []
+        for name, _ in columns:
+            if name == "custom_fields" and cf_expr is not None:
+                projection_parts.append(f"{cf_expr} AS `custom_fields`")
+            elif name == "client_ip" and is_v2:
+                projection_parts.append(f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS `client_ip`")
+            else:
+                projection_parts.append(f"`{name}`")
+        return f"SELECT {', '.join(projection_parts)} {source}"
     keys = ", ".join(_literal(key) for key in _MAP_MASKED_KEYS)
     parts: list[str] = []
     for name, type_ in columns:
@@ -265,7 +295,12 @@ def _view_select(
             if raw_redacted is None:
                 raise RuntimeError(f"missing redaction expression for column {name}")
             raw_cf_expr = raw_redacted.removesuffix(f" AS `{name}`")
-            parts.append(f"{_merged_custom_fields_expr(promoted, masked=True, raw_cf_expr=raw_cf_expr)} AS `{name}`")
+            parts.append(
+                f"{_merged_custom_fields_expr(promoted, masked=True, raw_cf_expr=raw_cf_expr, source_table=src_table)} "
+                f"AS `{name}`"
+            )
+        elif name == "client_ip" and is_v2:
+            parts.append(f"if({REQUEST_FACTS_V2_CLIENT_IP_SQL} = '', '', {redacted}) AS `client_ip`")
         else:
             parts.append(_redaction(name, type_, keys) or f"`{name}`")
     return f"SELECT {', '.join(parts)} {source}"
@@ -286,7 +321,11 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
     if not _DATABASE.fullmatch(database):
         raise ValueError("ClickHouse database must be a simple identifier")
     db = f"`{database}`"
-    raw_descriptions = {table: list(admin.execute(f"DESCRIBE TABLE {db}.`{table}`")) for table in FACT_DOMAINS}
+    req_source = request_facts_read_table()
+    source_tables = {table: (req_source if table == "request_facts" else table) for table in FACT_DOMAINS}
+    raw_descriptions = {
+        table: list(admin.execute(f"DESCRIBE TABLE {db}.`{source_tables[table]}`")) for table in FACT_DOMAINS
+    }
     schemas = {
         table: [
             (str(row["name"]), str(row["type"]))
@@ -331,6 +370,7 @@ def provision_console_access(admin: Any, database: str, service_id: str, secret:
                         service_id,
                         masked,
                         promoted_cf_cols=promoted_cf_cols if table == "request_facts" else (),
+                        source_table=source_tables[table],
                     )
                     if table in FACT_DOMAINS
                     else _slo_view_select(database, table, service_id)

@@ -1496,19 +1496,19 @@ def _filtered_aggregates(
                 from backend.high_scale import security as hs_security
 
                 sec_scope = hs_security._scope(service, req, start_time, end_time)
-                bot_memo_key = service_digest_key(
-                    service.service_id,
-                    {
-                        "ep": "hs_sec_top_bots_inner",
-                        "cid": client_cache_token(service.client),
-                        "s": normalize_cache_bound(sec_scope.start),
-                        "e": normalize_cache_bound(sec_scope.end),
-                        "n": 10,
-                        "w": sec_scope.where,
-                        "p": sorted((k, str(v)) for k, v in sec_scope.params.items() if k not in ("start", "end")),
-                        "t": request_aggregates_read_table(),
-                    },
-                )
+                bot_memo_payload: dict[str, Any] = {
+                    "ep": "hs_sec_top_bots_inner",
+                    "cid": client_cache_token(service.client),
+                    "s": normalize_cache_bound(sec_scope.start),
+                    "e": normalize_cache_bound(sec_scope.end),
+                    "n": 10,
+                    "w": sec_scope.where,
+                    "p": sorted((k, str(v)) for k, v in sec_scope.params.items() if k not in ("start", "end")),
+                    "t": request_aggregates_read_table(),
+                }
+                if table == REQUEST_FACTS_V2_TABLE:
+                    bot_memo_payload["rt"] = REQUEST_FACTS_V2_TABLE
+                bot_memo_key = service_digest_key(service.service_id, bot_memo_payload)
                 ngwaf_counts: dict[str, int] = {}
                 ngwaf_cats: dict[str, str] = {}
                 for raw_v, cnt in ngwaf_bot_rows:
