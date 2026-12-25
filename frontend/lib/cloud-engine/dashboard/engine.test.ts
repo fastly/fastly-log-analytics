@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { Aggregator, clearDashboardMemo, runDashboard, searchFieldValues } from "./engine";
+import { Aggregator, DASHBOARD_SUMMARY_SPEC, clearDashboardMemo, runDashboard, searchFieldValues } from "./engine";
+import { summaryProjectionLimits } from "./summary-projection";
 import { loadSummaryFixtures } from "./summary-fixtures";
 import { getDuckDBEngine } from "./duckdb";
 import { fetchManifest } from "./manifest";
@@ -43,6 +44,87 @@ describe("runDashboard", () => {
       Date.parse("2026-10-29T10:00:00Z"),
       Date.parse("2026-10-29T11:00:00Z"),
     );
+  });
+
+  it("reads 2.5 MiB hour_bundles whole without a footer range probe while keeping 512 KiB projection for >8 unbundled files", async () => {
+    clearDashboardMemo();
+    expect(DASHBOARD_SUMMARY_SPEC.wholeBelowBytes).toBe(3 * 1024 * 1024);
+    const prevLimit = summaryProjectionLimits.wholeBelowBytes;
+    summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
+    try {
+      const { files, buffers } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
+      const raw08 = files("raw", (e) => e.key.includes("/hour=08/"));
+      const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
+      const sizedHour = { ...hour08, size: 2.5 * 1024 * 1024 };
+      const fetchRange = vi.fn(async () => {
+        throw new Error("unexpected footer probe on 2.5 MiB dashboard hour bundle");
+      });
+      const base = fixtureSource(
+        [{ files: raw08, next_cursor: null, complete: true }],
+        buffers,
+        undefined,
+        [{ files: [sizedHour], next_cursor: null, complete: true }],
+      );
+      const fetchFile = vi.spyOn(base, "fetchFile");
+      const ranged = {
+        ...base,
+        fetchRange,
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      const result = await runDashboard(
+        ranged,
+        {
+          from: "2027-01-15T08:00:00Z",
+          to: "2027-01-15T09:00:00Z",
+        },
+      );
+      expect(result.totalRequests).toBe(800);
+      expect(fetchRange).not.toHaveBeenCalled();
+      expect(fetchFile).toHaveBeenCalledTimes(1);
+
+      const unbundledRaw = Array.from({ length: 9 }, (_, i) => ({
+        ...raw08[0],
+        key: `processed/request/year=2027/month=01/day=15/hour=08/window=${1799999900 + i * 300}-${1800000200 + i * 300}-u${i}-n${raw08[0].rows}.parquet`,
+        start: new Date(Date.parse("2027-01-15T08:00:00Z") + i * 300_000).toISOString(),
+        end: new Date(Date.parse("2027-01-15T08:05:00Z") + i * 300_000).toISOString(),
+      }));
+      const unbundledBuf = buffers[files("window", (e) => e.key.includes("/hour=08/"))[0].key];
+      const unbundledSummaries = unbundledRaw.map((r, i) => ({
+        ...r,
+        key: `processed/summary/request/year=2027/month=01/day=15/hour=08/summary=${1799999900 + i * 300}-${1800000200 + i * 300}-u${i}-n${raw08[0].rows}.parquet`,
+        size: 768 * 1024,
+      }));
+      const unbundledBuffers = {
+        ...Object.fromEntries(unbundledSummaries.map((s) => [s.key, unbundledBuf])),
+        ...Object.fromEntries(unbundledRaw.map((r) => [r.key, buffers[raw08[0].key]])),
+      };
+      const unbundledRange = vi.fn(async () => {
+        throw new Error("expected footer probe on >8 unbundled summaries");
+      });
+      const unbundledBase = fixtureSource(
+        [{ files: unbundledRaw, next_cursor: null, complete: true }],
+        { ...buffers, ...unbundledBuffers },
+        undefined,
+        [{ files: unbundledSummaries, next_cursor: null, complete: true }],
+      );
+      const unbundledRanged = {
+        ...unbundledBase,
+        fetchRange: unbundledRange,
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      await runDashboard(
+        unbundledRanged,
+        {
+          from: "2027-01-15T08:00:00Z",
+          to: "2027-01-15T09:00:00Z",
+        },
+      );
+      expect(unbundledRange).toHaveBeenCalled();
+    } finally {
+      summaryProjectionLimits.wholeBelowBytes = prevLimit;
+    }
   });
 
   it("reads only the hour_bundle= when both hour_bundle= and its constituent summary= files are listed", async () => {

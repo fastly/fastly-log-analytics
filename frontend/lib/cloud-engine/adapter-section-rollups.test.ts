@@ -86,6 +86,25 @@ describe("Cloud /assets and /fastly-value summary sections", () => {
     expect(json.fastly_reported).toMatchObject({ requests: 120, logged_requests: 100, window_end: "2026-11-05T13:00:00Z" });
   });
 
+  it("resolves range_token and anchor before checking filtered /api/value/summary rollup eligibility", async () => {
+    vi.mocked(valueFromRollup).mockResolvedValueOnce({ served: "filtered-24h" } as never);
+    const value = await post("/api/value/summary", {
+      sections: ["overview", "caching", "network"],
+      filters: { status: { mode: "include", values: ["200"] } },
+      chart_interval: "1 day",
+      range_token: "24h",
+      anchor: "2026-12-25T22:17:26Z",
+    }, "svc-1");
+    expect(await value!.json()).toEqual({ served: "filtered-24h" });
+    expect(valueFromRollup).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(valueFromRollup).mock.calls[0][1]).toMatchObject({
+      start_time: "2026-12-24T22:17:00Z",
+      end_time: "2026-12-25T22:17:00Z",
+      chart_interval: "1 day",
+    });
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+  });
+
   it("scans raw, over only the requested sections' columns, when summaries can't answer or the request isn't theirs", async () => {
     expect((await post("/api/value/summary", { sections: ["overview", "network"] }))!.status).toBe(200);
     expect(valueFromRollup).toHaveBeenCalledTimes(1);

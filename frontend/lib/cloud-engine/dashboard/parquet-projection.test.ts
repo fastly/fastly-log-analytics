@@ -635,7 +635,12 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(8), 1_650_000, Math.floor(1_650_000 * 0.44))).toBe(false);
     expect(shouldFallbackToWhole(planWith(8), 1_650_000, Math.ceil(1_650_000 * 0.45))).toBe(true);
     expect(shouldFallbackToWhole(planWith(10), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(true);
-    expect(shouldFallbackToWhole(planWith(7), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(7), 2 * 1024 * 1024, Math.floor(2 * 1024 * 1024 * 0.55))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(5), Math.floor(2.6 * 1024 * 1024), Math.ceil(2.6 * 1024 * 1024 * 0.45))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(4), Math.floor(2.6 * 1024 * 1024), Math.ceil(2.6 * 1024 * 1024 * 0.45))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(5), 6 * 1024 * 1024, Math.ceil(6 * 1024 * 1024 * 0.60))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(4), 6 * 1024 * 1024, Math.ceil(6 * 1024 * 1024 * 0.60))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(5), 10 * 1024 * 1024, Math.floor(10 * 1024 * 1024 * 0.40))).toBe(false);
     // High/extreme fan-out size fallbacks require planned bytes >= 30% so narrow projections stay ranged.
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.19))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), 7 * 1024 * 1024, Math.floor(7 * 1024 * 1024 * 0.05))).toBe(false);
@@ -1538,6 +1543,30 @@ describe("query schemas from footers", () => {
     expect(readsWholeFirst(closedCompact4MiB, nowMs, ["timestamp", "status"])).toBe(true);
   });
 
+  it("skips closedHourUpToBytes whole-file reads when preferRanges is true while keeping default and tiny-file behavior", () => {
+    const nowMs = Date.parse("2026-11-25T10:30:00Z");
+    const controlRoomCols = ["timestamp", "ts_ms", "status", "url", "pop", "ip"];
+    const closedCompact = {
+      size: 5_498_414,
+      end: "2026-11-25T09:00:00Z",
+      key: "processed/request/year=2026/month=11/day=25/hour=08/compact=c4-n1.parquet",
+    };
+    const openCompact = {
+      ...closedCompact,
+      end: "2026-11-25T10:24:00Z",
+    };
+    const tiny200KiB = {
+      ...closedCompact,
+      size: 200 * 1024,
+    };
+    expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols)).toBe(true);
+    expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols, false)).toBe(true);
+    expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols, true)).toBe(false);
+    expect(readsWholeFirst(openCompact, nowMs, controlRoomCols)).toBe(true);
+    expect(readsWholeFirst(openCompact, nowMs, controlRoomCols, true)).toBe(false);
+    expect(readsWholeFirst(tiny200KiB, nowMs, controlRoomCols, true)).toBe(true);
+  });
+
   it("shares parquetFooterIdentity across empty service suffixes and isolates revisions/services", () => {
     const file = { key: "processed/request/a.parquet", etag: '"e1"', size: 1024, schema_version: "1" };
     const bare = parquetFooterIdentity('["s","id"]', file);
@@ -1729,5 +1758,29 @@ describe("query schemas from footers", () => {
     const result = planCoalescedProjectedRanges([plan]);
     expect(result).toEqual(ranges);
     expect(shouldFallbackToWhole({ ranges: result }, fileSize, initialBytes)).toBe(true);
+  });
+
+  it("coalesces 5-8 sparse ranges with 130-256 KiB gaps on <= 6 MiB files down to TARGET_RANGES_PER_FILE while preserving > 6 MiB selectivity", () => {
+    const chunkLen = 40 * 1024;
+    const gap = 160 * 1024;
+    const ranges: { start: number; end: number }[] = [];
+    let cursor = 4;
+    for (let i = 0; i < 8; i++) {
+      ranges.push({ start: cursor, end: cursor + chunkLen });
+      cursor += chunkLen + gap;
+    }
+    const smallFileSize = Math.floor(2.6 * 1024 * 1024);
+    const smallPlan = { footer: { size: smallFileSize }, ranges } as ParquetProjection;
+    const mergedSmall = planCoalescedProjectedRanges([smallPlan]);
+    const mergedSmallBytes = mergedSmall.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(mergedSmall.length).toBeLessThanOrEqual(TARGET_RANGES_PER_FILE);
+    expect(mergedSmallBytes).toBeLessThanOrEqual(Math.floor(smallFileSize * 0.45));
+    for (const orig of ranges) {
+      expect(mergedSmall.some((r) => r.start <= orig.start && orig.end <= r.end)).toBe(true);
+    }
+
+    const largeFileSize = 7 * 1024 * 1024;
+    const largePlan = { footer: { size: largeFileSize }, ranges } as ParquetProjection;
+    expect(planCoalescedProjectedRanges([largePlan])).toEqual(ranges);
   });
 });

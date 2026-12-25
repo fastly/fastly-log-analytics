@@ -161,6 +161,7 @@ export type FilteredRollupField = (typeof FILTERED_ROLLUP_FIELDS)[number];
 export type FilteredRollupFilter = { field: FilteredRollupField; value: string };
 
 const FILTERED_ROLLUP_FIELD_SET = new Set<string>(FILTERED_ROLLUP_FIELDS);
+const FIXED_RELATIVE_RANGE_TOKENS = new Set(["1h", "3h", "6h", "12h", "24h", "3d", "7d", "30d"]);
 const HOUR_MS = 3_600_000;
 
 const NORMALIZED_CONTENT_TYPES = new Set([
@@ -288,16 +289,24 @@ function parseRangeEpochMs(value: string | number | null | undefined): number | 
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+export function isFixedRelativeRange(relativeRange: unknown, anchor: unknown): boolean {
+  if (typeof relativeRange !== "string" || !FIXED_RELATIVE_RANGE_TOKENS.has(relativeRange)) {
+    return false;
+  }
+  return parseRangeEpochMs(anchor as string | number | null | undefined) !== null;
+}
+
 /**
  * Returns `{ field, value }` iff `customFilters` is empty, `filters` has one
  * active field in `FILTERED_ROLLUP_FIELDS` with `mode === "include"` and one
- * exact value, and (when `range` is provided) the time range aligns to whole
- * hour buckets.
+ * exact value, and (when `range` is provided) the time range is valid and
+ * aligns to whole hour buckets unless `options.requireHourAlignment` is false.
  */
 export function singleLowCardFilter(
   filters: unknown,
   customFilters?: unknown,
   range?: { start_time?: string | number | null; end_time?: string | number | null },
+  options?: { requireHourAlignment?: boolean },
 ): FilteredRollupFilter | null {
   if (hasFilterValues(customFilters)) return null;
   if (!filters || typeof filters !== "object" || Array.isArray(filters)) return null;
@@ -314,7 +323,9 @@ export function singleLowCardFilter(
     const fromMs = parseRangeEpochMs(range.start_time);
     const toMs = parseRangeEpochMs(range.end_time);
     if (fromMs === null || toMs === null || fromMs >= toMs) return null;
-    if (fromMs % HOUR_MS !== 0 || toMs % HOUR_MS !== 0) return null;
+    if (options?.requireHourAlignment !== false && (fromMs % HOUR_MS !== 0 || toMs % HOUR_MS !== 0)) {
+      return null;
+    }
   }
   if (field === "content_type") {
     const normalized = normalizeContentType(raw);

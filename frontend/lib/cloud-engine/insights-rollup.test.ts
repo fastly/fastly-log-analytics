@@ -23,6 +23,10 @@ import {
   fixtureFiles,
   fixturePage,
 } from "./dashboard/summary-fixtures";
+import {
+  readSummaryProjection,
+  summaryProjectionLimits,
+} from "./dashboard/summary-projection";
 import { fixtureSource, projectingSource, rangedReadsOnly } from "./dashboard/test-fixtures";
 import { insightFollowUpChunks, queryCloudInsights } from "./insight-scans";
 import {
@@ -1963,8 +1967,59 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_5xx_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_total_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
-    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
-    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
+    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(3.5 * 1024 * 1024);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(3.5 * 1024 * 1024);
+  });
+
+  it("reads 2.5 MiB bundles whole on /insights without a footer range probe and projects >3.5 MiB bundles", async () => {
+    const prevLimit = summaryProjectionLimits.wholeBelowBytes;
+    summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
+    try {
+      const hourFile = fixtureFiles("hour", (e) => e.sources === 4)[0];
+      const hourBytes = BUFFERS[hourFile.key];
+      for (const spec of [INSIGHTS_SUMMARY_SPEC, INSIGHTS_BASELINE_SUMMARY_SPEC]) {
+        const mediumFile = { ...hourFile, size: 2.5 * 1024 * 1024 };
+        const mediumFetchFile = vi.fn(async () => ({ bytes: hourBytes.slice(0), cached: false }));
+        const mediumFetchRange = vi.fn(async () => {
+          throw new Error("unexpected footer probe on 2.5 MiB bundle");
+        });
+        const mediumRead = await readSummaryProjection(
+          {
+            cacheScope: `ins-whole-${Math.random().toString(36).slice(2)}`,
+            fetchFile: mediumFetchFile,
+            fetchRange: mediumFetchRange,
+            readDerivedFile: async () => null,
+            writeDerivedFile: async () => {},
+          },
+          mediumFile,
+          spec,
+        );
+        expect(mediumRead.whole).toBe(true);
+        expect(mediumFetchFile).toHaveBeenCalledTimes(1);
+        expect(mediumFetchRange).not.toHaveBeenCalled();
+
+        const largeFile = { ...hourFile, size: 4 * 1024 * 1024 };
+        const largeFetchRange = vi.fn(async () => {
+          throw new Error("expected footer probe");
+        });
+        await expect(
+          readSummaryProjection(
+            {
+              cacheScope: `ins-proj-${Math.random().toString(36).slice(2)}`,
+              fetchFile: async () => ({ bytes: hourBytes.slice(0), cached: false }),
+              fetchRange: largeFetchRange,
+              readDerivedFile: async () => null,
+              writeDerivedFile: async () => {},
+            },
+            largeFile,
+            spec,
+          ),
+        ).rejects.toThrow("expected footer probe");
+        expect(largeFetchRange).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      summaryProjectionLimits.wholeBelowBytes = prevLimit;
+    }
   });
 
   const makeHourlyFixture = (alignedEnd: number, extraFiles: { fromMs: number; toMs: number; key: string }[] = []) => {
@@ -2405,6 +2460,99 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(rawParams.get("to")).toBe(new Date(Date.UTC(2025, 0, 8, 13, 0, 0)).toISOString());
   });
 
+  it("splits only the straddling day bundle at its midpoint when fromWindow is within 1s of UTC midnight", async () => {
+    const END = Date.UTC(2025, 0, 9, 0, 0, 0, 500);
+    const { src, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        end_time: new Date(END).toISOString(),
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    // 1 superset call + 2 midpoint slices for Jan 8 (fromWindow) + 2 midpoint slices for Jan 1 (sub-second isoFloor(effectiveFromStart)).
+    expect(summaryCalls).toHaveLength(5);
+    const sliceRanges = summaryCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort();
+    expect(sliceRanges).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 8, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 8, 12, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 8, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 9, 0, 0, 0)).toISOString()],
+    ]);
+  });
+
+  it("reuses prior aligned summaries when fallback shifts across a day_bundle boundary without re-listing the full window", async () => {
+    const ALIGNED_END = Date.UTC(2025, 0, 9, 0, 0, 0);
+    const MID_HOUR_END = Date.UTC(2025, 0, 9, 0, 30, 0);
+    const { src: baseSrc, summaryCalls } = makeMultiDayServer({
+      endMs: MID_HOUR_END,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    // Force the aligned window [Jan 8 00:00Z, Jan 9 00:00Z) to return no requests so fallback runs.
+    const emptyAlignedSrc = {
+      ...baseSrc,
+      async fetchFile(key: string) {
+        if (key.includes("year=2025/month=01/day=08/")) {
+          const emptyBuf = parquetWriteBuffer({
+            kvMetadata: [{ key: "flp_summary", value: "3" }],
+            columnData: [
+              { name: "bundle", type: "STRING", data: ["dim_totals"] },
+              { name: "field", type: "STRING", data: ["proto"] },
+              { name: "value", type: "STRING", data: ["ins_source"] },
+              { name: "truncated", type: "BOOLEAN", data: [false] },
+            ],
+          });
+          return { bytes: emptyBuf, cached: false };
+        }
+        return baseSrc.fetchFile(key);
+      },
+    };
+    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_END });
+    try {
+      await insightsFromRollup(
+        withSettings({
+          ...body,
+          clamp_end: new Date(MID_HOUR_END).toISOString(),
+          window_size_hrs: 24,
+          baseline_hours: 168,
+          earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+        }),
+        [],
+        emptyAlignedSrc,
+        signal,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+    // summaryCalls[0] is the aligned 8-day listing; subsequent fallback calls must only list
+    // the tail [Jan 9 00:00Z, Jan 9 00:30Z) and split slices of straddling day_bundles (<= 1 day each).
+    expect(summaryCalls.length).toBeGreaterThanOrEqual(4);
+    for (const url of summaryCalls.slice(1)) {
+      const p = new URL(url, "http://x").searchParams;
+      const spanMs = Date.parse(p.get("to")!) - Date.parse(p.get("from")!);
+      expect(spanMs).toBeLessThanOrEqual(DAY);
+    }
+    const hasTail = summaryCalls.slice(1).some((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return p.get("from") === new Date(ALIGNED_END).toISOString()
+        && p.get("to") === new Date(MID_HOUR_END).toISOString();
+    });
+    expect(hasTail).toBe(true);
+  });
+
   it("falls back cleanly to null when the uncovered residual tail raw listing is truncated", async () => {
     const END = Date.UTC(2025, 0, 9, 3, 0, 0);
     const { src } = makeMultiDayServer({
@@ -2479,6 +2627,66 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const single = coalesceUncoveredIntervals([{ startMs: base, endMs: base + 8 * DAY }]);
     expect(single).toHaveLength(1);
     expect(single[0].endMs - single[0].startMs).toBe(8 * DAY);
+
+    // Adjacent uncovered spans crossing 24h with a 1h gap coalesce into 1 group, while a 3h gap stays split.
+    const bridged = coalesceUncoveredIntervals(
+      [
+        { startMs: base, endMs: base + 23 * HOUR },
+        { startMs: base + 24 * HOUR, endMs: base + 28 * HOUR },
+      ],
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+    );
+    expect(bridged).toHaveLength(1);
+    expect(bridged[0].startMs).toBe(base);
+    expect(bridged[0].endMs).toBe(base + 28 * HOUR);
+
+    const widerGap = coalesceUncoveredIntervals(
+      [
+        { startMs: base, endMs: base + 21 * HOUR },
+        { startMs: base + 24 * HOUR, endMs: base + 28 * HOUR },
+      ],
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+    );
+    expect(widerGap).toHaveLength(2);
+  });
+
+  it("coalesces near-adjacent uncovered raw intervals across a 24h boundary into one listing", async () => {
+    const END = Date.UTC(2025, 0, 5, 0, 0, 0);
+    const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
+    const day3 = Date.UTC(2025, 0, 3, 0, 0, 0);
+    const missingHourStartsMs = [
+      ...Array.from({ length: 23 }, (_, h) => day2 + h * HOUR),
+      ...Array.from({ length: 4 }, (_, h) => day3 + h * HOUR),
+    ];
+    const { src, rawCalls, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      dayCount: 4,
+      missingHourStartsMs,
+      omitInlineSummaries: true,
+      rawTruncatedOverMs: 48 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 72,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    expect(summaryCalls).toHaveLength(1);
+    expect(rawCalls).toHaveLength(1);
+    const p = new URL(rawCalls[0], "http://x").searchParams;
+    expect(p.get("from")).toBe(new Date(day2).toISOString());
+    expect(p.get("to")).toBe(new Date(day3 + 4 * HOUR).toISOString());
   });
 
   it("coalesces nearby uncovered gaps without bridging across >12h of covered bundles", async () => {

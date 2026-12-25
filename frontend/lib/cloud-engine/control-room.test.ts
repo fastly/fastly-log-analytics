@@ -147,6 +147,13 @@ describe("Cloud Control Room handlers", () => {
     expect(executeSql.mock.calls[0][0]).toContain(
       `epoch_ms("timestamp") < ${Date.parse("2026-12-01T00:10:01.000Z")}`,
     );
+    expect(ensureCloudRange).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: ["timestamp", "ts_ms", "status", "url", "pop", "ip"],
+      maxBytes: CONTROL_ROOM_SCAN_BYTES,
+      maxFiles: 256,
+      preferRanges: true,
+    });
     expect(release).toHaveBeenCalledTimes(1);
   });
 

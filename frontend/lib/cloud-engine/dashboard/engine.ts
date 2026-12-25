@@ -70,6 +70,8 @@ import {
 
 export type Scalar = string | number | boolean;
 
+const DASHBOARD_WHOLE_BELOW_BYTES = 3 * 1024 * 1024;
+
 /** The summary groups and columns `readDashboardSummaryViaRollup` reads. */
 export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "time_series", "field_totals", "all_fields", "dim_totals", "ins_source"],
@@ -86,6 +88,7 @@ export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
     cache_total: ["time_series"],
     resp_bytes_sum: ["time_series"],
   },
+  wholeBelowBytes: DASHBOARD_WHOLE_BELOW_BYTES,
 });
 
 /** `DASHBOARD_SUMMARY_SPEC` plus the pivot slices that answer filtered runs. */
@@ -112,7 +115,8 @@ const UNBUNDLED_SUMMARY_PROJECTION_BYTES = 512 * 1024;
 const isUnbundledSummaryFile = (key: string) =>
   !key.includes("/day_bundle=") && !(key.includes("/hour_bundle=") && !key.includes("/open_bundle="));
 const summarySpecForCount = (spec: SummarySpec, unbundledCount: number): SummarySpec =>
-  spec.wholeBelowBytes === undefined && unbundledCount > 8
+  unbundledCount > 8 &&
+  (spec.wholeBelowBytes === undefined || spec.wholeBelowBytes > UNBUNDLED_SUMMARY_PROJECTION_BYTES)
     ? { ...spec, wholeBelowBytes: UNBUNDLED_SUMMARY_PROJECTION_BYTES }
     : spec;
 

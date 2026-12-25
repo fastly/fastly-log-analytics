@@ -201,6 +201,7 @@ export async function cloudControlRoomRecentErrors(
           columns: ["timestamp", "ts_ms", "status", "url", "pop", "ip"],
           maxBytes: CONTROL_ROOM_SCAN_BYTES,
           maxFiles: CONTROL_ROOM_SCAN_FILES,
+          preferRanges: true,
         },
       },
       async (read) => {

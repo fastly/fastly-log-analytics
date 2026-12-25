@@ -5,7 +5,7 @@ import { parseEpochMs } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import { ASSETS_ROLLUP_SECTIONS, assetsRollupFilter, hasFilterValues } from "./rollup-sections";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
-import { ASSETS_RESIDUAL } from "./assets-residual";
+import { ASSETS_RESIDUAL, ASSETS_STATUS_RESIDUAL } from "./assets-residual";
 
 export type AssetsRollupBody = {
   start_time?: string | number | null;
@@ -243,12 +243,13 @@ export async function assetsFromRollup(
   };
   const describeFirstPassRejection = (part: RollupResult["rollup"]) =>
     currentAssetRecipe(part) ? null : ("asset_recipe" as const);
+  const residual = isStatusFilter ? ASSETS_STATUS_RESIDUAL : ASSETS_RESIDUAL;
   let result = await queryRollup(source, {
     fromMs,
     toMs,
     signal,
     spec: spec ?? undefined,
-    residual: ASSETS_RESIDUAL,
+    residual,
     acceptPartId,
     acceptPart: strictFirstPass ? acceptCapturedSource : acceptFirstPass,
     describeRejection: strictFirstPass ? describeCapturedSourceRejection : describeFirstPassRejection,
@@ -269,7 +270,7 @@ export async function assetsFromRollup(
       toMs,
       signal,
       spec: spec ?? undefined,
-      residual: ASSETS_RESIDUAL,
+      residual,
       acceptPartId: "assets-v3:strict-src",
       acceptPart: acceptCapturedSource,
       describeRejection: describeCapturedSourceRejection,
