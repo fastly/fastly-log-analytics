@@ -257,11 +257,33 @@ def _hs_estimated_window_rows(
             return None
         earliest_dt = datetime.fromisoformat(str(earliest_raw).replace("Z", "+00:00"))
         latest_dt = datetime.fromisoformat(str(latest_raw).replace("Z", "+00:00"))
-        total_span_s = max(86400.0, (latest_dt - earliest_dt).total_seconds())
+        total_span_s = max(1.0, (latest_dt - earliest_dt).total_seconds())
         win_span_s = max(1.0, (end - start).total_seconds())
         return total_rows * min(1.0, win_span_s / total_span_s)
     except Exception:
         return None
+
+
+def _hs_effective_network_stride(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    respect_pytest: bool = False,
+) -> int:
+    span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
+    stride = _network_sample_stride(span_s) if (not respect_pytest or not os.getenv("PYTEST_CURRENT_TEST")) else 1
+    est_rows = _hs_estimated_window_rows(client, service_id, start, end)
+    if est_rows is not None:
+        row_stride = _network_row_count_stride(est_rows)
+        if row_stride > 1:
+            stride = max(stride, row_stride)
+        elif stride > 1 and span_s <= 86400.0:
+            stride = 1
+    if start is not None and end is not None and span_s <= stride:
+        return 1
+    return stride
 
 
 def _hs_window_small_enough_for_exact(
@@ -391,6 +413,33 @@ def _pad_and_merge_windows(
         else:
             merged.append((p_lo, p_hi))
     return merged
+
+
+def _scatter_time_slices(
+    start: datetime | None, end: datetime | None, *, max_slices: int = 16
+) -> list[tuple[int, int]]:
+    """Return disjoint PK-ordered ``[lo, hi)`` slices spread deterministically across ``[start, end)``."""
+    if start is None or end is None:
+        return []
+    start_ts, end_ts = _to_utc_epoch_s(start), _to_utc_epoch_s(end)
+    span_s = end_ts - start_ts
+    if span_s < 2:
+        return []
+    n_slices = min(max_slices, max(1, span_s // 60))
+    if n_slices <= 1:
+        return []
+    scatter_stride = 16 if span_s <= 86400 else 64
+    step_s = span_s // n_slices
+    windows: list[tuple[int, int]] = []
+    for i in range(n_slices):
+        slot_lo = start_ts + i * step_s
+        slot_hi = end_ts if i == n_slices - 1 else start_ts + (i + 1) * step_s
+        slot_dur = slot_hi - slot_lo
+        w_dur = max(1, min(slot_dur, slot_dur // scatter_stride))
+        slack = slot_dur - w_dur
+        offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
+        windows.append((slot_lo + offset, slot_lo + offset + w_dur))
+    return windows
 
 
 def _network_time_sample_clause(
@@ -905,11 +954,12 @@ def network_health(
         err_pct_expr = f"countIf({_STATUS} >= 500) * 100.0 / count() AS error_pct"
         map_only = sections is not None and len(sections) > 0 and set(sections) <= {"buckets", "cities", "map_buckets"}
         if is_real_ch:
-            nh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
-            sample_stride = _network_sample_stride(nh_span_s) if not os.getenv("PYTEST_CURRENT_TEST") else 1
-            if sample_stride > 1 and _hs_window_small_enough_for_exact(service.client, service.service_id, start, end):
-                sample_stride = 1
+            sample_stride = _hs_effective_network_stride(
+                service.client, service.service_id, start, end, respect_pytest=True
+            )
             stride_sql = _network_time_sample_clause(sample_stride, bucket_seconds=bs, start=start, end=end)
+            if not stride_sql:
+                sample_stride = 1
             rtt_prewhere = f"{_BASE_WHERE}{filter_sql}{stride_sql} AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0'"
             separate_metro = not map_only and map_asn != "all"
             combine_metro_in_map = not map_only and not separate_metro
@@ -1661,13 +1711,12 @@ def network_quality(
             rtt_where = f"{_RTT_FILTER}{filter_sql}"
 
             def _bar(group_expr: str, extra_where: str = "") -> list[dict]:
-                q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
-                scale_factor = _network_sample_stride(q_span_s) if is_real_ch else 1
-                if scale_factor > 1 and _hs_window_small_enough_for_exact(
-                    service.client, service.service_id, start, end
-                ):
-                    scale_factor = 1
+                scale_factor = (
+                    _hs_effective_network_stride(service.client, service.service_id, start, end) if is_real_ch else 1
+                )
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
+                if not hash_clause:
+                    scale_factor = 1
                 if is_real_ch and group_expr != _ASN:
                     sql = (
                         f"SELECT {group_expr} AS label, avg({_RTT} / 1000.0) AS rtt_ms, count() AS reqs "
@@ -1707,17 +1756,27 @@ def network_quality(
                     if r["label"] is not None and r["label"] != ""
                 ]
 
-            def _bars_from_rollup_and_region() -> dict[str, list[dict]]:
+            q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
+            region_scale = (
+                _hs_effective_network_stride(service.client, service.service_id, start, end) if is_real_ch else 1
+            )
+            region_hash = _network_time_sample_clause(region_scale, start=start, end=end)
+            if not region_hash:
+                region_scale = 1
+
+            def _build_region_sql(r_hash: str, r_scale: int) -> str:
+                return (
+                    f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({_RTT} / 1000.0) AS rtt_ms, "
+                    f"toUInt64(count() * {r_scale}) AS reqs "
+                    f"FROM request_facts PREWHERE {_BASE_WHERE}{r_hash} AND country = {{region_country:String}} "
+                    "AND custom_fields['region'] != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
+                    f"WHERE {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
+                )
+
+            def _rollup_bars_only() -> tuple[dict[str, list[dict]], dict[str, tuple[int, int, Any, Any]]]:
                 fence = visible_publication_fence_sql(
                     "network_dimensions", client=service.client, service_id=service.service_id
                 )
-                q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
-                region_scale = _network_sample_stride(q_span_s)
-                if region_scale > 1 and _hs_window_small_enough_for_exact(
-                    service.client, service.service_id, start, end
-                ):
-                    region_scale = 1
-                region_hash = _network_time_sample_clause(region_scale, start=start, end=end)
                 want_pop_rollup = pop_rollup_sink is not None or (
                     pop_rollup_cache_key is not None and _pop_rollup_cache.get(pop_rollup_cache_key) is None
                 )
@@ -1730,13 +1789,6 @@ def network_quality(
                     if want_pop_rollup
                     else "dimension, label, rtt_ms, reqs"
                 )
-                pop_zero = (
-                    ", toUInt64(0) AS pop_reqs, toUInt64(0) AS pop_errors, "
-                    "CAST(NULL, 'Nullable(Float64)') AS p50_rtt_us, "
-                    "CAST(NULL, 'Nullable(Float64)') AS p95_ttfb_ms"
-                    if want_pop_rollup
-                    else ""
-                )
                 dim_where = (
                     f"(dimension = 'pop' OR tcp_rtt_count > 0) AND {fence}"
                     if want_pop_rollup
@@ -1745,16 +1797,7 @@ def network_quality(
                 dim_having = "(reqs > 0 OR dimension = 'pop')" if want_pop_rollup else "reqs > 0"
                 dim_limit = 200 if want_pop_rollup else (30 if top_asn_sink is not None else 25)
 
-                def _build_region_sql(r_hash: str, r_scale: int) -> str:
-                    return (
-                        f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({_RTT} / 1000.0) AS rtt_ms, "
-                        f"toUInt64(count() * {r_scale}) AS reqs{pop_zero} "
-                        f"FROM request_facts PREWHERE {_BASE_WHERE}{r_hash} AND country = {{region_country:String}} "
-                        "AND custom_fields['region'] != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                        f"WHERE {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
-                    )
-
-                def _build_bars_sql(d_sample: str, d_scale: int | float) -> str:
+                def _build_dim_bars_sql(d_sample: str, d_scale: int | float) -> str:
                     scale_mul = f" * {d_scale}" if d_scale != 1 else ""
                     reqs_expr = (
                         f"toUInt64(round(sum(tcp_rtt_count){scale_mul})) AS reqs"
@@ -1785,69 +1828,60 @@ def network_quality(
                         "AND (dimension != 'asn' OR toInt32OrNull(value) > 0) "
                         f"WHERE {dim_where} "
                         f"GROUP BY dimension, label HAVING {dim_having} "
-                        f"ORDER BY dimension ASC, reqs DESC LIMIT {dim_limit} BY dimension) "
-                        "UNION ALL "
-                        f"SELECT {outer_cols} FROM ({_build_region_sql(region_hash, region_scale)})"
+                        f"ORDER BY dimension ASC, reqs DESC LIMIT {dim_limit} BY dimension)"
                     )
 
-                out: dict[str, list[dict]] = {"country": [], "asn": [], "pop": [], "region": []}
+                out: dict[str, list[dict]] = {"country": [], "asn": [], "pop": []}
                 pop_rollup: dict[str, tuple[int, int, Any, Any]] = {}
-                bar_rows = service.client.execute(_build_bars_sql(dim_sample, dim_scale), params)
-                if dim_sample and not any(str(r.get("dimension") or "") in ("country", "asn", "pop") for r in bar_rows):
-                    bar_rows = service.client.execute(_build_bars_sql("", 1), params)
-                if (
-                    region_hash
-                    and not any(str(r.get("dimension") or "") == "region" for r in bar_rows)
-                    and any(
-                        str(r.get("dimension") or "") == "country" and str(r.get("label") or "") == region_country
-                        for r in bar_rows
-                    )
-                ):
-                    fb_stride = _burst_ordinal_fallback_stride(q_span_s, region_scale)
-                    if fb_stride > 1:
-                        region_rows = service.client.execute(
-                            _build_region_sql(f" AND line_ordinal % {fb_stride} = 0", fb_stride),
-                            params,
-                        )
-                        if not region_rows:
-                            region_rows = service.client.execute(_build_region_sql("", 1), params)
-                        bar_rows = [*bar_rows, *region_rows]
-                for r in bar_rows:
-                    dim = str(r.get("dimension") or "")
-                    lbl = str(r.get("label") or "")
-                    if not lbl or (dim == "asn" and (not lbl.isdecimal() or int(lbl) <= 0)):
-                        continue
-                    reqs_val = int(r.get("reqs") or 0)
-                    if dim == "pop" and want_pop_rollup:
-                        pop_reqs = int(r.get("pop_reqs") or reqs_val)
-                        pop_rollup[lbl] = (
-                            pop_reqs,
-                            int(r.get("pop_errors") or 0),
-                            r.get("p50_rtt_us"),
-                            r.get("p95_ttfb_ms"),
-                        )
-                    if dim in out and reqs_val > 0:
-                        out[dim].append(
-                            {
-                                "value": lbl,
-                                "label": lbl,
-                                "rtt_ms": _flt(r["rtt_ms"], 2) or 0.0,
-                                "reqs": reqs_val,
-                            }
-                        )
-                for dim, dim_rows in out.items():
-                    dim_rows.sort(key=lambda row: row["reqs"], reverse=True)
-                if top_asn_sink is not None:
-                    shared_asn_ints = [int(row["value"]) for row in out["asn"]]
-                    _finish_top_asn(shared_asn_ints or None)
-                for dim, dim_rows in out.items():
-                    if len(dim_rows) > 25:
-                        out[dim] = dim_rows[:25]
-                if want_pop_rollup:
-                    if pop_rollup_cache_key is not None and pop_rollup:
-                        _pop_rollup_cache[pop_rollup_cache_key] = pop_rollup
-                    _finish_pop_rollup(pop_rollup)
-                return out
+                try:
+                    bar_rows = service.client.execute(_build_dim_bars_sql(dim_sample, dim_scale), params)
+                    if dim_sample and not any(
+                        str(r.get("dimension") or "") in ("country", "asn", "pop") for r in bar_rows
+                    ):
+                        bar_rows = service.client.execute(_build_dim_bars_sql("", 1), params)
+                    for r in bar_rows:
+                        dim = str(r.get("dimension") or "")
+                        lbl = str(r.get("label") or "")
+                        if not lbl or (dim == "asn" and (not lbl.isdecimal() or int(lbl) <= 0)):
+                            continue
+                        reqs_val = int(r.get("reqs") or 0)
+                        if dim == "pop" and want_pop_rollup:
+                            pop_reqs = int(r.get("pop_reqs") or reqs_val)
+                            pop_rollup[lbl] = (
+                                pop_reqs,
+                                int(r.get("pop_errors") or 0),
+                                r.get("p50_rtt_us"),
+                                r.get("p95_ttfb_ms"),
+                            )
+                        if dim in out and reqs_val > 0:
+                            out[dim].append(
+                                {
+                                    "value": lbl,
+                                    "label": lbl,
+                                    "rtt_ms": _flt(r["rtt_ms"], 2) or 0.0,
+                                    "reqs": reqs_val,
+                                }
+                            )
+                    for dim_rows in out.values():
+                        dim_rows.sort(key=lambda row: row["reqs"], reverse=True)
+                    if top_asn_sink is not None:
+                        shared_asn_ints = [int(row["value"]) for row in out["asn"]]
+                        _finish_top_asn(shared_asn_ints or None)
+                    for dim, dim_rows in out.items():
+                        if len(dim_rows) > 25:
+                            out[dim] = dim_rows[:25]
+                    if want_pop_rollup:
+                        if pop_rollup_cache_key is not None and pop_rollup:
+                            _pop_rollup_cache[pop_rollup_cache_key] = pop_rollup
+                        _finish_pop_rollup(pop_rollup)
+                    return out, pop_rollup
+                finally:
+                    _finish_top_asn(None)
+                    if want_pop_rollup:
+                        _finish_pop_rollup(None)
+
+            def _region_bars_only() -> list[dict[str, Any]]:
+                return service.client.execute(_build_region_sql(region_hash, region_scale), params)
 
             scatter_sql = _ch_fact_query(
                 f"{_RTT} / 1000.0 AS rtt_ms, {_TTFB} * 1000.0 AS ttfb_ms, "
@@ -1860,21 +1894,29 @@ def network_quality(
             def _run_scatter() -> list[dict[str, Any]]:
                 if is_real_ch:
 
-                    def _scatter_query(sample_clause: str) -> str:
+                    def _scatter_query(sample_clause: str, *, limit: int = _SCATTER_SAMPLE) -> str:
                         return (
                             f"SELECT {_RTT} / 1000.0 AS rtt_ms, {_TTFB} * 1000.0 AS ttfb_ms, "
                             "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state "
-                            f"FROM request_facts PREWHERE {_BASE_WHERE}{filter_sql} "
+                            f"FROM request_facts PREWHERE {_BASE_WHERE}{filter_sql}{sample_clause} "
                             f"AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                            f"AND custom_fields['ttfb'] != '' AND custom_fields['ttfb'] != '0'{sample_clause} "
-                            f"WHERE {_RTT} > 0 AND {_TTFB} > 0 LIMIT {_SCATTER_SAMPLE}"
+                            f"AND custom_fields['ttfb'] != '' AND custom_fields['ttfb'] != '0' "
+                            f"WHERE {_RTT} > 0 AND {_TTFB} > 0 LIMIT {limit}"
                         )
 
-                    q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
-                    ord_stride = 16 if q_span_s <= 86400 else 64
-                    fast_rows = service.client.execute(_scatter_query(f" AND line_ordinal % {ord_stride} = 0"), params)
-                    if len(fast_rows) >= 50:
-                        return fast_rows
+                    slices = _scatter_time_slices(start, end)
+                    if slices:
+                        per_slice = max(1, (_SCATTER_SAMPLE + len(slices) - 1) // len(slices))
+                        branches = [
+                            f"({_scatter_query(_pk_range_or_clause([window]), limit=per_slice)})" for window in slices
+                        ]
+                        sliced_sql = (
+                            f"SELECT rtt_ms, ttfb_ms, cache_state FROM ({' UNION ALL '.join(branches)}) "
+                            f"LIMIT {_SCATTER_SAMPLE}"
+                        )
+                        fast_rows = service.client.execute(sliced_sql, params)
+                        if len(fast_rows) >= 50:
+                            return fast_rows
                     return service.client.execute(_scatter_query(""), params)
                 return service.client.execute(scatter_sql, params)
 
@@ -1882,18 +1924,48 @@ def network_quality(
             if is_real_ch and not filter_sql:
                 q_res_mixed: dict[str, Any] = trace.run_parallel(
                     [
-                        ("rollup_bars", _bars_from_rollup_and_region),
+                        ("rollup_bars", _rollup_bars_only),
+                        ("region_bars", _region_bars_only),
                         ("scatter", _run_scatter),
                     ],
                     source="projection",
-                    max_workers=2,
+                    max_workers=3,
                     thread_name_prefix="hs-net-quality",
                 )
-                rollup_bars = q_res_mixed["rollup_bars"]
+                rollup_bars, _ = q_res_mixed["rollup_bars"]
+                region_rows = q_res_mixed["region_bars"]
                 by_country = rollup_bars.get("country", [])
                 by_asn = rollup_bars.get("asn") or _bar(_ASN, "")
                 by_pop = rollup_bars.get("pop", [])
-                by_region = rollup_bars.get("region", [])
+                if region_hash and not region_rows and any(row["value"] == region_country for row in by_country):
+                    fb_stride = _burst_ordinal_fallback_stride(q_span_s, region_scale)
+                    if fb_stride > 1:
+                        region_rows = trace.run(
+                            "region_bars_fallback",
+                            lambda: service.client.execute(
+                                _build_region_sql(f" AND line_ordinal % {fb_stride} = 0", fb_stride),
+                                params,
+                            ),
+                            source="fact",
+                        )
+                        if not region_rows:
+                            region_rows = trace.run(
+                                "region_bars_fallback",
+                                lambda: service.client.execute(_build_region_sql("", 1), params),
+                                source="fact",
+                            )
+                by_region: list[dict[str, Any]] = [
+                    {
+                        "value": str(r["label"]),
+                        "label": str(r["label"]),
+                        "rtt_ms": _flt(r["rtt_ms"], 2) or 0.0,
+                        "reqs": int(r["reqs"] or 0),
+                    }
+                    for r in region_rows
+                    if r.get("label")
+                ]
+                by_region.sort(key=lambda row: row["reqs"], reverse=True)
+                by_region = by_region[:25]
                 scatter_rows = q_res_mixed["scatter"]
             else:
                 q_tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = [
@@ -2438,15 +2510,10 @@ def get_transport_metrics(
             scale_factor = 1
             if is_real_ch:
                 tr_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
-                scale_factor = _network_sample_stride(tr_span_s)
-                est_rows = _hs_estimated_window_rows(service.client, service.service_id, start, end)
-                if est_rows is not None:
-                    row_stride = _network_row_count_stride(est_rows)
-                    if row_stride > 1:
-                        scale_factor = max(scale_factor, row_stride)
-                    elif scale_factor > 1 and tr_span_s <= 86400.0:
-                        scale_factor = 1
+                scale_factor = _hs_effective_network_stride(service.client, service.service_id, start, end)
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
+                if not hash_clause:
+                    scale_factor = 1
                 pop_fact_cache_key = _pop_fact_key(service, start, end, filters) if not filter_sql else None
                 want_pop_fact = not filter_sql and (
                     pop_fact_sink is not None

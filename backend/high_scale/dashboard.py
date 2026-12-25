@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -921,6 +922,137 @@ def _exact_card_sql(
     )
 
 
+_CF_KEY_RE = re.compile(r"custom_fields\['([^']+)'\]")
+_MIN_SAMPLE_PROB_EXPR = (
+    f"minIf({_SAMPLE_PROB}, isNotNull({_SAMPLE_PROB}) AND isFinite({_SAMPLE_PROB}) "
+    f"AND {_SAMPLE_PROB} > 0 AND {_SAMPLE_PROB} < 1)"
+)
+
+
+def _client_ready_cf_keys(client: Any) -> frozenset[str]:
+    if not is_real_clickhouse_client(client):
+        return frozenset()
+    from backend.core.clickhouse.client import ClickHouseClient
+    from backend.core.clickhouse.constants import _MATERIALIZED_CF_KEYS
+
+    if isinstance(client, ClickHouseClient):
+        overridden = type(client)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns
+        if overridden:
+            return _MATERIALIZED_CF_KEYS if client._has_materialized_cf_columns() else frozenset()
+        return client._ready_materialized_cf_keys()
+    getter = getattr(client, "_ready_materialized_cf_keys", None)
+    if callable(getter):
+        return frozenset(getter())
+    return frozenset()
+
+
+def _all_fields_materialized(fields: Sequence[str], ready_keys: frozenset[str], *, include_bots: bool) -> bool:
+    if not ready_keys:
+        return False
+    if include_bots and not ({"ngwaf_bot", "ngwaf_bot_category"} <= ready_keys):
+        return False
+    for field in fields:
+        if field in _VIRTUAL_CSV_COLUMNS:
+            continue
+        col_sql = _field_sql_column(field)
+        keys = _CF_KEY_RE.findall(col_sql)
+        if any(key not in ready_keys for key in keys):
+            return False
+    return True
+
+
+def _ceil_minute_utc(dt: datetime) -> datetime:
+    utc = ensure_utc(dt)
+    floored = utc.replace(second=0, microsecond=0)
+    return floored if floored == utc else floored + timedelta(minutes=1)
+
+
+def _floor_minute_utc(dt: datetime) -> datetime:
+    return ensure_utc(dt).replace(second=0, microsecond=0)
+
+
+def _partial_minute_slices(
+    start: datetime, end: datetime
+) -> tuple[datetime, datetime, list[tuple[datetime, datetime]]]:
+    start_utc = ensure_utc(start)
+    end_utc = ensure_utc(end)
+    int_start = _ceil_minute_utc(start_utc)
+    int_end = _floor_minute_utc(end_utc)
+    edges = [(lo, hi) for lo, hi in ((start_utc, int_start), (int_end, end_utc)) if lo < hi]
+    return int_start, int_end, edges
+
+
+def _edge_time_clause(edge_slices: Sequence[tuple[datetime, datetime]], params: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for idx, (lo, hi) in enumerate(edge_slices):
+        lo_k, hi_k = f"edge_{idx}_s", f"edge_{idx}_e"
+        params[lo_k] = lo
+        params[hi_k] = hi
+        parts.append(f"(event_timestamp >= {{{lo_k}:DateTime64(3)}} AND event_timestamp < {{{hi_k}:DateTime64(3)}})")
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+
+
+def _interval_sql_expr(norm_interval: str) -> str | None:
+    if norm_interval == "1 minute":
+        return "toStartOfMinute(event_timestamp)"
+    if norm_interval == "5 minutes":
+        return "toStartOfFiveMinutes(event_timestamp)"
+    if norm_interval == "1 hour":
+        return "toStartOfInterval(event_timestamp, INTERVAL 1 hour)"
+    if norm_interval == "1 day":
+        return "toStartOfDay(event_timestamp)"
+    return None
+
+
+def _merge_count_entries(left: Iterable[tuple[Any, Any]], right: Iterable[tuple[Any, Any]]) -> list[tuple[Any, int]]:
+    merged: dict[str, int] = {}
+    for val, cnt in left:
+        key = str(val)
+        merged[key] = merged.get(key, 0) + int(cnt or 0)
+    for val, cnt in right:
+        key = str(val)
+        merged[key] = merged.get(key, 0) + int(cnt or 0)
+    return sorted(merged.items(), key=lambda item: (-item[1], item[0]))
+
+
+def _merge_time_series(
+    interior_ts: Sequence[TimeSeriesPoint], edge_ts: Sequence[TimeSeriesPoint]
+) -> list[TimeSeriesPoint]:
+    if not edge_ts:
+        return list(interior_ts)
+    if not interior_ts:
+        return list(edge_ts)
+    merged: dict[str, float] = {}
+    canonical: dict[str, str] = {}
+    for pt in (*interior_ts, *edge_ts):
+        parsed = parse_iso_utc(pt.time)
+        key = parsed.isoformat() if parsed is not None else pt.time
+        merged[key] = merged.get(key, 0.0) + float(pt.value)
+        canonical.setdefault(key, pt.time)
+    return [TimeSeriesPoint(time=canonical[k], value=merged[k]) for k in sorted(merged)]
+
+
+def _will_run_filtered_aggregates(
+    req: AggregatesRequest,
+    start: datetime | None,
+    end: datetime | None,
+    norm_interval: str,
+    *,
+    is_real_ch: bool,
+) -> bool:
+    if req.filters or norm_interval == "1 second":
+        return True
+    if start is None or end is None:
+        return False
+    partial = any(bound.second != 0 or bound.microsecond != 0 for bound in (start, end))
+    if not partial:
+        return False
+    if not is_real_ch:
+        return True
+    int_start, int_end, edges = _partial_minute_slices(start, end)
+    return not (int_start < int_end and edges)
+
+
 def _filtered_aggregates(
     service: HighScaleService,
     req: AggregatesRequest,
@@ -929,64 +1061,108 @@ def _filtered_aggregates(
     *,
     trace: HighScaleSections | None = None,
     request_watermark: Any = None,
+    ua_rows_sink: concurrent.futures.Future[list[tuple[str, int]] | None] | None = None,
+    known_weighted: bool = False,
 ):
-    start = _range_value(start_time)
-    end = _range_value(end_time)
-    if trace is None:
-        trace = HighScaleSections(service.service_id, "dashboard")
-    if request_watermark is None:
-        request_watermark = trace.run("watermark", lambda: service.watermark_for("request"), activity="overhead")
-    want_time_series, want_map, want_top_n = _panels(req)
+    def _finish_ua_sink(val: list[tuple[str, int]] | None) -> None:
+        if ua_rows_sink is not None and not ua_rows_sink.done():
+            ua_rows_sink.set_result(val)
 
-    if not req.filters:
-        filter_dict = {}
-    elif hasattr(req.filters, "model_dump"):
-        filter_dict = req.filters.model_dump()
-    else:
-        filter_dict = req.filters
-    filter_clauses, filter_params = request_filter_clauses(filter_dict, service_id=service.service_id)
+    try:
+        start = _range_value(start_time)
+        end = _range_value(end_time)
+        if trace is None:
+            trace = HighScaleSections(service.service_id, "dashboard")
+        if request_watermark is None:
+            request_watermark = trace.run("watermark", lambda: service.watermark_for("request"), activity="overhead")
+        want_time_series, want_map, want_top_n = _panels(req)
 
-    clauses = [*visible_fact_clauses("request", client=service.client, service_id=service.service_id), *filter_clauses]
-    params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
+        if not req.filters:
+            filter_dict = {}
+        elif hasattr(req.filters, "model_dump"):
+            filter_dict = req.filters.model_dump()
+        else:
+            filter_dict = req.filters
+        filter_clauses, filter_params = request_filter_clauses(filter_dict, service_id=service.service_id)
 
-    if start is not None and end is not None:
-        end_upper = end
-        clauses.append("event_timestamp >= {start:DateTime64(3)}")
-        clauses.append("event_timestamp < {end_upper:DateTime64(3)}")
-        params.update({"start": start, "end_upper": end_upper})
+        clauses = [
+            *visible_fact_clauses("request", client=service.client, service_id=service.service_id),
+            *filter_clauses,
+        ]
+        params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
 
-    where_clause = " AND ".join(clauses)
-    sample_rows = trace.run(
-        "sampling",
-        lambda: service.client.execute(
-            f"SELECT minIf({_SAMPLE_PROB}, isNotNull({_SAMPLE_PROB}) AND isFinite({_SAMPLE_PROB}) "
-            f"AND {_SAMPLE_PROB} > 0 AND {_SAMPLE_PROB} < 1) AS min_sample_prob "
-            f"FROM request_facts WHERE {where_clause}",
-            params,
-        ),
-        source="fact",
-        activity="overhead",
-    )
-    min_sample_prob = (
-        float(sample_rows[0]["min_sample_prob"]) if sample_rows and sample_rows[0].get("min_sample_prob") else 1.0
-    )
-    weighted = min_sample_prob < 1.0
-    count_sql = _weighted_count() if weighted else "count()"
+        if start is not None and end is not None:
+            end_upper = end
+            clauses.append("event_timestamp >= {start:DateTime64(3)}")
+            clauses.append("event_timestamp < {end_upper:DateTime64(3)}")
+            params.update({"start": start, "end_upper": end_upper})
 
-    top_fields, fields_to_query = _fields_to_fetch(req, want_map, want_top_n)
-    ua_bot_rows: list[tuple[str, int]] = []
-    ngwaf_bot_rows: list[tuple[str, int]] = []
-    field_totals: dict[str, int] = {}
+        where_clause = " AND ".join(clauses)
+        top_fields, fields_to_query = _fields_to_fetch(req, want_map, want_top_n)
+        is_real_ch = is_real_clickhouse_client(service.client)
+        norm_interval = _coarsen_1s_interval(_normalize_chart_interval(req.chart_interval), start, end)
+        eff_where = (
+            service.client.rewrite_publication_fence(where_clause, params)
+            if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
+            else where_clause
+        )
+        use_prewhere = is_real_ch and not has_non_publication_subquery(eff_where)
+        can_fold_sample_prob = (
+            not known_weighted
+            and use_prewhere
+            and len(fields_to_query) > 2
+            and any(f not in _VIRTUAL_CSV_COLUMNS for f in fields_to_query)
+        )
+        if known_weighted:
+            weighted = True
+        elif can_fold_sample_prob:
+            weighted = False
+        else:
+            sample_source = f"PREWHERE {eff_where}" if use_prewhere else f"WHERE {where_clause}"
+            sample_rows = trace.run(
+                "sampling",
+                lambda: service.client.execute(
+                    f"SELECT {_MIN_SAMPLE_PROB_EXPR} AS min_sample_prob FROM request_facts {sample_source}",
+                    params,
+                ),
+                source="fact",
+                activity="overhead",
+            )
+            min_sample_prob = (
+                float(sample_rows[0]["min_sample_prob"])
+                if sample_rows and sample_rows[0].get("min_sample_prob")
+                else 1.0
+            )
+            weighted = min_sample_prob < 1.0
+        count_sql = _weighted_count() if weighted else "count()"
 
-    def fetch_field(field: str):
-        if field in _VIRTUAL_CSV_COLUMNS:
-            backing_key = _VIRTUAL_CSV_COLUMNS[field]
+        ua_bot_rows: list[tuple[str, int]] = []
+        ngwaf_bot_rows: list[tuple[str, int]] = []
+        field_totals: dict[str, int] = {}
+
+        def fetch_field(field: str):
+            if field in _VIRTUAL_CSV_COLUMNS:
+                backing_key = _VIRTUAL_CSV_COLUMNS[field]
+                grouped_count = _weighted_count() if weighted else "count()"
+                rows = service.client.execute(
+                    f"SELECT trimBoth(sig) AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
+                    f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{backing_key}']) AS sig "
+                    f"WHERE {where_clause} AND custom_fields['{backing_key}'] != '' AND trimBoth(sig) != '' "
+                    f"GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
+                    params,
+                )
+                if rows and "nn_total" in rows[0] and rows[0]["nn_total"] is not None:
+                    field_totals[field] = int(rows[0]["nn_total"])
+                elif not rows:
+                    field_totals[field] = 0
+                return field, [(str(r["v"]), int(r["c"])) for r in rows]
+            sql_col = _field_sql_column(field)
+            field_limit = 250 if (field == "country" and want_map) or field in _MERGE_CARD_FIELDS else 10
             grouped_count = _weighted_count() if weighted else "count()"
             rows = service.client.execute(
-                f"SELECT trimBoth(sig) AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
-                f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{backing_key}']) AS sig "
-                f"WHERE {where_clause} AND custom_fields['{backing_key}'] != '' AND trimBoth(sig) != '' "
-                f"GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
+                f"SELECT {sql_col} AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
+                f"FROM request_facts WHERE {where_clause} AND {sql_col} != '' "
+                f"GROUP BY v ORDER BY c DESC LIMIT {field_limit}",
                 params,
             )
             if rows and "nn_total" in rows[0] and rows[0]["nn_total"] is not None:
@@ -994,187 +1170,280 @@ def _filtered_aggregates(
             elif not rows:
                 field_totals[field] = 0
             return field, [(str(r["v"]), int(r["c"])) for r in rows]
-        sql_col = _field_sql_column(field)
-        field_limit = 250 if (field == "country" and want_map) or field in _MERGE_CARD_FIELDS else 10
-        grouped_count = _weighted_count() if weighted else "count()"
-        rows = service.client.execute(
-            f"SELECT {sql_col} AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
-            f"FROM request_facts WHERE {where_clause} AND {sql_col} != '' "
-            f"GROUP BY v ORDER BY c DESC LIMIT {field_limit}",
-            params,
-        )
-        if rows and "nn_total" in rows[0] and rows[0]["nn_total"] is not None:
-            field_totals[field] = int(rows[0]["nn_total"])
-        elif not rows:
-            field_totals[field] = 0
-        return field, [(str(r["v"]), int(r["c"])) for r in rows]
 
-    is_real_ch = is_real_clickhouse_client(service.client)
-    norm_interval = _coarsen_1s_interval(_normalize_chart_interval(req.chart_interval), start, end)
-    eff_where = (
-        service.client.rewrite_publication_fence(where_clause, params)
-        if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
-        else where_clause
-    )
-    use_approx_top_k = is_real_ch and not weighted and not has_non_publication_subquery(eff_where)
-    inline_ts_buckets: list[TimeSeriesPoint] = []
-    chunk_total_counts: list[int] = []
+        use_approx_top_k = is_real_ch and not weighted and not has_non_publication_subquery(eff_where)
+        inline_ts_buckets: list[TimeSeriesPoint] = []
+        chunk_total_counts: list[int] = []
+        folded_sample_probs: list[float] = []
 
-    def fetch_field_chunk(
-        chunk: list[str], *, include_bots: bool = False, include_ts: bool = False
-    ) -> dict[str, list[tuple[str, int]]]:
-        direct_out: dict[str, list[tuple[str, int]]] = {}
-        remaining: list[str] = []
-        for fname in chunk:
-            if fname in _VIRTUAL_CSV_COLUMNS:
-                _, direct_out[fname] = fetch_field(fname)
-            else:
-                remaining.append(fname)
-        chunk = remaining
-        if not chunk and not include_bots and not include_ts:
-            return direct_out
-        if use_approx_top_k:
-            exprs: list[str] = ["count() AS __total_count__"]
-            for f in chunk:
-                col = _field_sql_column(f)
-                exprs.append(f"countIf({col} != '') AS `_nn_{f}`")
-                if include_bots and f == "ua":
-                    exprs.append(f"approx_top_kIf(1000, 3000)({col}, {col} != '') AS `_f_{f}`")
-                elif want_map and f == "country":
-                    exprs.append(f"approx_top_kIf(250, 500)({col}, {col} != '') AS `_f_{f}`")
-                elif f in _MERGE_CARD_FIELDS:
-                    exprs.append(f"approx_top_kIf(250, 500)({col}, {col} != '') AS `_f_{f}`")
+        def fetch_field_chunk(
+            chunk: list[str],
+            *,
+            include_bots: bool = False,
+            include_ts: bool = False,
+            include_sample_prob: bool = False,
+        ) -> dict[str, list[tuple[str, int]]]:
+            direct_out: dict[str, list[tuple[str, int]]] = {}
+            remaining: list[str] = []
+            for fname in chunk:
+                if fname in _VIRTUAL_CSV_COLUMNS:
+                    _, direct_out[fname] = fetch_field(fname)
                 else:
-                    exprs.append(f"approx_top_kIf(15, 250)({col}, {col} != '') AS `_f_{f}`")
-            if include_bots:
-                exprs.append(
-                    "approx_top_kIf(200, 1000)("
-                    "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), "
-                    "custom_fields['ngwaf_bot'] != '') AS `__ngwaf_bot__`"
-                )
-            if include_ts:
-                interval_sql = "toStartOfMinute(event_timestamp)"
-                if norm_interval == "5 minutes":
-                    interval_sql = "toStartOfFiveMinutes(event_timestamp)"
-                elif norm_interval == "1 hour":
-                    interval_sql = "toStartOfInterval(event_timestamp, INTERVAL 1 hour)"
-                elif norm_interval == "1 day":
-                    interval_sql = "toStartOfDay(event_timestamp)"
-                exprs.append(f"approx_top_k(1500, 3000)({interval_sql}) AS `__ts_buckets__`")
-            sql = f"SELECT {', '.join(exprs)} FROM request_facts PREWHERE {eff_where}"
+                    remaining.append(fname)
+            chunk = remaining
+            if not chunk and not include_bots and not include_ts:
+                return direct_out
+            if use_approx_top_k:
+                exprs: list[str] = ["count() AS __total_count__"]
+                if include_sample_prob:
+                    exprs.append(f"{_MIN_SAMPLE_PROB_EXPR} AS __min_sample_prob__")
+                for f in chunk:
+                    col = _field_sql_column(f)
+                    exprs.append(f"countIf({col} != '') AS `_nn_{f}`")
+                    if include_bots and f == "ua":
+                        exprs.append(f"approx_top_kIf(1000, 3000)({col}, {col} != '') AS `_f_{f}`")
+                    elif want_map and f == "country":
+                        exprs.append(f"approx_top_kIf(250, 500)({col}, {col} != '') AS `_f_{f}`")
+                    elif f in _MERGE_CARD_FIELDS:
+                        exprs.append(f"approx_top_kIf(250, 500)({col}, {col} != '') AS `_f_{f}`")
+                    else:
+                        exprs.append(f"approx_top_kIf(15, 250)({col}, {col} != '') AS `_f_{f}`")
+                if include_bots:
+                    exprs.append(
+                        "approx_top_kIf(200, 1000)("
+                        "concat(custom_fields['ngwaf_bot'], '\x1f', custom_fields['ngwaf_bot_category']), "
+                        "custom_fields['ngwaf_bot'] != '') AS `__ngwaf_bot__`"
+                    )
+                if include_ts and (interval_sql := _interval_sql_expr(norm_interval)) is not None:
+                    exprs.append(f"approx_top_k(1500, 3000)({interval_sql}) AS `__ts_buckets__`")
+                sql = f"SELECT {', '.join(exprs)} FROM request_facts PREWHERE {eff_where}"
+                rows = service.client.execute(sql, params)
+                row = rows[0] if rows else {}
+                if include_sample_prob and row.get("__min_sample_prob__"):
+                    folded_sample_probs.append(float(row["__min_sample_prob__"]))
+                if "__total_count__" in row:
+                    chunk_total_counts.append(int(row["__total_count__"] or 0))
+                out: dict[str, list[tuple[str, int]]] = dict(direct_out)
+                for f in chunk:
+                    field_totals[f] = int(row.get(f"_nn_{f}") or 0)
+                    items = row.get(f"_f_{f}") or []
+                    sorted_items = sorted(items, key=lambda x: (-int(x["count"]), str(x["item"])))
+                    keep_n = 250 if (want_map and f == "country") or f in _MERGE_CARD_FIELDS else 10
+                    out[f] = [(str(x["item"]), int(x["count"])) for x in sorted_items[:keep_n]]
+                    if include_bots and f == "ua":
+                        for x in sorted_items:
+                            ua_bot_rows.append((str(x["item"]), int(x["count"])))
+                if include_bots:
+                    for x in row.get("__ngwaf_bot__") or []:
+                        ngwaf_bot_rows.append((str(x["item"]), int(x["count"])))
+                if include_ts:
+                    ts_items = row.get("__ts_buckets__") or []
+                    sorted_ts = sorted(ts_items, key=lambda x: str(x["item"]))
+                    for x in sorted_ts:
+                        b_str = safe_iso(x["item"]) or str(x["item"])
+                        inline_ts_buckets.append(TimeSeriesPoint(time=b_str, value=float(x["count"])))
+                return out
+
+            has_merge = any(f in _MERGE_CARD_FIELDS for f in chunk)
+            limit_by = 1000 if include_bots else (250 if (want_map and "country" in chunk) or has_merge else 10)
+            sql = _exact_card_sql(
+                chunk,
+                eff_where,
+                limit=limit_by,
+                prewhere=not has_non_publication_subquery(eff_where),
+                weighted=weighted,
+                include_bots=include_bots,
+            )
             rows = service.client.execute(sql, params)
-            row = rows[0] if rows else {}
-            if "__total_count__" in row:
-                chunk_total_counts.append(int(row["__total_count__"] or 0))
-            out: dict[str, list[tuple[str, int]]] = dict(direct_out)
-            for f in chunk:
-                field_totals[f] = int(row.get(f"_nn_{f}") or 0)
-                items = row.get(f"_f_{f}") or []
-                sorted_items = sorted(items, key=lambda x: (-int(x["count"]), str(x["item"])))
-                keep_n = 250 if (want_map and f == "country") or f in _MERGE_CARD_FIELDS else 10
-                out[f] = [(str(x["item"]), int(x["count"])) for x in sorted_items[:keep_n]]
-                if include_bots and f == "ua":
-                    for x in sorted_items:
-                        ua_bot_rows.append((str(x["item"]), int(x["count"])))
-            if include_bots:
-                for x in row.get("__ngwaf_bot__") or []:
-                    ngwaf_bot_rows.append((str(x["item"]), int(x["count"])))
-            if include_ts:
-                ts_items = row.get("__ts_buckets__") or []
-                sorted_ts = sorted(ts_items, key=lambda x: str(x["item"]))
-                for x in sorted_ts:
-                    b_str = safe_iso(x["item"]) or str(x["item"])
-                    inline_ts_buckets.append(TimeSeriesPoint(time=b_str, value=float(x["count"])))
+            out = {f: [] for f in chunk}
+            out.update(direct_out)
+            for r in rows:
+                fn = str(r.get("field_name") or "")
+                val_str = str(r["v"])
+                cnt_int = int(r["c"])
+                keep_n = 250 if (want_map and fn == "country") or fn in _MERGE_CARD_FIELDS else 10
+                if fn in out and len(out[fn]) < keep_n:
+                    out[fn].append((val_str, cnt_int))
+                if include_bots:
+                    if fn == "ua":
+                        ua_bot_rows.append((val_str, cnt_int))
+                    elif fn == "__ngwaf_bot__":
+                        ngwaf_bot_rows.append((val_str, cnt_int))
+            if chunk:
+                nn_exprs_list: list[str] = []
+                for f in chunk:
+                    condition = f"{_field_sql_column(f)} != ''"
+                    expression = _weighted_count(condition) if weighted else f"countIf({condition})"
+                    nn_exprs_list.append(f"{expression} AS `_nn_{f}`")
+                nn_exprs = ", ".join(nn_exprs_list)
+                nn_rows = service.client.execute(f"SELECT {nn_exprs} FROM request_facts WHERE {eff_where}", params)
+                if nn_rows:
+                    for f in chunk:
+                        field_totals[f] = int(nn_rows[0].get(f"_nn_{f}") or 0)
             return out
 
-        has_merge = any(f in _MERGE_CARD_FIELDS for f in chunk)
-        limit_by = 1000 if include_bots else (250 if (want_map and "country" in chunk) or has_merge else 10)
-        sql = _exact_card_sql(
-            chunk,
-            eff_where,
-            limit=limit_by,
-            prewhere=not has_non_publication_subquery(eff_where),
-            weighted=weighted,
-            include_bots=include_bots,
-        )
-        rows = service.client.execute(sql, params)
-        out = {f: [] for f in chunk}
-        out.update(direct_out)
-        for r in rows:
-            fn = str(r.get("field_name") or "")
-            val_str = str(r["v"])
-            cnt_int = int(r["c"])
-            keep_n = 250 if (want_map and fn == "country") or fn in _MERGE_CARD_FIELDS else 10
-            if fn in out and len(out[fn]) < keep_n:
-                out[fn].append((val_str, cnt_int))
-            if include_bots:
-                if fn == "ua":
-                    ua_bot_rows.append((val_str, cnt_int))
-                elif fn == "__ngwaf_bot__":
-                    ngwaf_bot_rows.append((val_str, cnt_int))
-        if chunk:
-            nn_exprs_list: list[str] = []
-            for f in chunk:
-                condition = f"{_field_sql_column(f)} != ''"
-                expression = _weighted_count(condition) if weighted else f"countIf({condition})"
-                nn_exprs_list.append(f"{expression} AS `_nn_{f}`")
-            nn_exprs = ", ".join(nn_exprs_list)
-            nn_rows = service.client.execute(f"SELECT {nn_exprs} FROM request_facts WHERE {eff_where}", params)
-            if nn_rows:
-                for f in chunk:
-                    field_totals[f] = int(nn_rows[0].get(f"_nn_{f}") or 0)
-        return out
+        def _run_chunked_queries() -> tuple[dict[str, list[tuple[str, int]]], list[TimeSeriesPoint], int]:
+            ready_keys = _client_ready_cf_keys(service.client)
+            if _all_fields_materialized(fields_to_query, ready_keys, include_bots=("ua" in fields_to_query)):
+                chunks = [list(fields_to_query)]
+            else:
+                # Group custom_fields that share the same ClickHouse Map bucket (cityHash64(key) % 64)
+                # into the same chunk so no Map bucket is decompressed across multiple chunks.
+                bucket_groups = _DASHBOARD_BUCKET_GROUPS
+                req_set = set(fields_to_query)
+                chunks = [[f for f in grp if f in req_set] for grp in bucket_groups]
+                assigned = {f for c in chunks for f in c}
+                leftover = [f for f in fields_to_query if f not in assigned]
+                for idx_l, f in enumerate(leftover):
+                    chunks[idx_l % len(chunks)].append(f)
+                chunks = [c for c in chunks if c]
 
-    if is_real_ch and len(fields_to_query) > 2:
-        # Group custom_fields that share the same ClickHouse Map bucket (cityHash64(key) % 64)
-        # into the same chunk so no Map bucket is decompressed across multiple chunks.
-        bucket_groups = _DASHBOARD_BUCKET_GROUPS
-        req_set = set(fields_to_query)
-        chunks = [[f for f in grp if f in req_set] for grp in bucket_groups]
-        assigned = {f for c in chunks for f in c}
-        leftover = [f for f in fields_to_query if f not in assigned]
-        for idx_l, f in enumerate(leftover):
-            chunks[idx_l % len(chunks)].append(f)
-        chunks = [c for c in chunks if c]
-
-        can_inline_ts = (
-            use_approx_top_k
-            and want_time_series
-            and (req.chart_metric or "requests") == "requests"
-            and norm_interval in {"1 minute", "5 minutes", "1 hour", "1 day"}
-        )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            chunk_futs = [
-                trace.submit(
-                    ex,
-                    f"top_n_chunk.{idx}",
-                    partial(
-                        fetch_field_chunk,
-                        c,
-                        include_bots=("ua" in c),
-                        include_ts=(can_inline_ts and idx == len(chunks) - 1),
-                    ),
-                    source="fact",
+            sample_chunk_idx = (
+                next(
+                    (i for i, c in enumerate(chunks) if any(f not in _VIRTUAL_CSV_COLUMNS for f in c)),
+                    None,
                 )
-                for idx, c in enumerate(chunks)
-            ]
-            cnt_fut = (
-                None
-                if (want_time_series or use_approx_top_k)
-                else trace.submit(
-                    ex,
-                    "count",
-                    lambda: service.client.execute(
-                        f"SELECT {count_sql} AS c FROM request_facts WHERE {where_clause}", params
-                    ),
-                    source="fact",
-                )
+                if (can_fold_sample_prob and use_approx_top_k)
+                else None
             )
-            ts_fut = (
-                trace.submit(
-                    ex,
+            can_inline_ts = (
+                use_approx_top_k
+                and want_time_series
+                and (req.chart_metric or "requests") == "requests"
+                and _interval_sql_expr(norm_interval) is not None
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                chunk_futs = [
+                    trace.submit(
+                        ex,
+                        f"top_n_chunk.{idx}",
+                        partial(
+                            fetch_field_chunk,
+                            c,
+                            include_bots=("ua" in c),
+                            include_ts=(can_inline_ts and idx == len(chunks) - 1),
+                            include_sample_prob=(sample_chunk_idx == idx),
+                        ),
+                        source="fact",
+                    )
+                    for idx, c in enumerate(chunks)
+                ]
+                cnt_fut = (
+                    None
+                    if (want_time_series or use_approx_top_k)
+                    else trace.submit(
+                        ex,
+                        "count",
+                        lambda: service.client.execute(
+                            f"SELECT {count_sql} AS c FROM request_facts WHERE {where_clause}", params
+                        ),
+                        source="fact",
+                    )
+                )
+                ts_fut = (
+                    trace.submit(
+                        ex,
+                        "time_series",
+                        lambda: _facts_time_series_with_count(
+                            service,
+                            start_time,
+                            end_time,
+                            norm_interval,
+                            req.chart_metric or "requests",
+                            where_clause,
+                            params,
+                            weighted=weighted,
+                        ),
+                        source="fact",
+                    )
+                    if (want_time_series and not can_inline_ts)
+                    else None
+                )
+                local_field_results: dict[str, list[tuple[str, int]]] = {}
+                for cf in chunk_futs:
+                    local_field_results.update(cf.result())
+                if ts_fut is not None:
+                    local_ts, local_total = ts_fut.result()
+                elif can_inline_ts:
+                    local_ts = list(inline_ts_buckets)
+                    local_total = chunk_total_counts[0] if chunk_total_counts else int(sum(p.value for p in local_ts))
+                elif use_approx_top_k and chunk_total_counts:
+                    local_ts = []
+                    local_total = chunk_total_counts[0]
+                else:
+                    local_ts = []
+                    total_rows_result = cnt_fut.result() if cnt_fut is not None else []
+                    local_total = int(total_rows_result[0]["c"]) if total_rows_result else 0
+                return local_field_results, local_ts, local_total
+
+        if is_real_ch and len(fields_to_query) > 2:
+            field_results, time_series, total_count = _run_chunked_queries()
+            if can_fold_sample_prob and any(p < 1.0 for p in folded_sample_probs):
+                weighted = True
+                count_sql = _weighted_count()
+                use_approx_top_k = False
+                can_fold_sample_prob = False
+                field_totals.clear()
+                ua_bot_rows.clear()
+                ngwaf_bot_rows.clear()
+                inline_ts_buckets.clear()
+                chunk_total_counts.clear()
+                folded_sample_probs.clear()
+                field_results, time_series, total_count = _run_chunked_queries()
+            if "ua" in fields_to_query and start_time is not None and end_time is not None:
+                from backend.high_scale import security as hs_security
+
+                sec_scope = hs_security._scope(service, req, start_time, end_time)
+                bot_memo_key = service_digest_key(
+                    service.service_id,
+                    {
+                        "ep": "hs_sec_top_bots_inner",
+                        "cid": client_cache_token(service.client),
+                        "s": normalize_cache_bound(sec_scope.start),
+                        "e": normalize_cache_bound(sec_scope.end),
+                        "n": 10,
+                        "w": sec_scope.where,
+                        "p": sorted((k, str(v)) for k, v in sec_scope.params.items() if k not in ("start", "end")),
+                        "t": request_aggregates_read_table(),
+                    },
+                )
+                ngwaf_counts: dict[str, int] = {}
+                ngwaf_cats: dict[str, str] = {}
+                for raw_v, cnt in ngwaf_bot_rows:
+                    bot_name, _, bot_cat = raw_v.partition("\x1f")
+                    if not bot_name:
+                        continue
+                    ngwaf_counts[bot_name] = ngwaf_counts.get(bot_name, 0) + cnt
+                    if bot_cat and not ngwaf_cats.get(bot_name):
+                        ngwaf_cats[bot_name] = bot_cat
+                sorted_ngwaf = sorted(ngwaf_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+                hs_security._security_memo.put(
+                    bot_memo_key,
+                    {
+                        "bots": hs_security.classify_ua_counts(ua_bot_rows, 10),
+                        "ngwaf_bots": [
+                            hs_security.shape_security_ngwaf_top_bot_row(b_name, ngwaf_cats.get(b_name, ""), b_cnt)
+                            for b_name, b_cnt in sorted_ngwaf
+                        ],
+                    },
+                )
+                _finish_ua_sink(list(ua_bot_rows) if ua_bot_rows else None)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [trace.submit(ex, f"top_n.{f}", partial(fetch_field, f), source="fact") for f in fields_to_query]
+                field_results = dict(f.result() for f in futs)
+
+            total_rows_result = trace.run(
+                "count",
+                lambda: service.client.execute(
+                    f"SELECT {count_sql} AS c FROM request_facts WHERE {where_clause}", params
+                ),
+                source="fact",
+            )
+            time_series = (
+                trace.run(
                     "time_series",
-                    lambda: _facts_time_series_with_count(
+                    lambda: _facts_time_series(
                         service,
                         start_time,
                         end_time,
@@ -1182,123 +1451,51 @@ def _filtered_aggregates(
                         req.chart_metric or "requests",
                         where_clause,
                         params,
-                        weighted=weighted,
                     ),
                     source="fact",
                 )
-                if (want_time_series and not can_inline_ts)
-                else None
+                if want_time_series
+                else []
             )
-            field_results: dict[str, list[tuple[str, int]]] = {}
-            for cf in chunk_futs:
-                field_results.update(cf.result())
-            if ts_fut is not None:
-                time_series, total_count = ts_fut.result()
-            elif can_inline_ts:
-                time_series = inline_ts_buckets
-                total_count = chunk_total_counts[0] if chunk_total_counts else int(sum(p.value for p in time_series))
-            elif use_approx_top_k and chunk_total_counts:
-                time_series = []
-                total_count = chunk_total_counts[0]
-            else:
-                time_series = []
-                total_rows_result = cnt_fut.result() if cnt_fut is not None else []
-                total_count = int(total_rows_result[0]["c"]) if total_rows_result else 0
-        if "ua" in fields_to_query and start_time is not None and end_time is not None:
-            from backend.high_scale import security as hs_security
 
-            sec_scope = hs_security._scope(service, req, start_time, end_time)
-            bot_memo_key = service_digest_key(
-                service.service_id,
-                {
-                    "ep": "hs_sec_top_bots_inner",
-                    "cid": client_cache_token(service.client),
-                    "s": normalize_cache_bound(sec_scope.start),
-                    "e": normalize_cache_bound(sec_scope.end),
-                    "n": 10,
-                    "w": sec_scope.where,
-                    "p": sorted((k, str(v)) for k, v in sec_scope.params.items() if k not in ("start", "end")),
-                    "t": request_aggregates_read_table(),
-                },
+            total_count = int(total_rows_result[0]["c"]) if total_rows_result else 0
+
+        data: dict[str, FieldAggregate] = {}
+        for field in top_fields:
+            raw_total = field_totals.get(field, total_count)
+            shaped_rows, card_total = _shape_card_aggregate(
+                field,
+                field_results.get(field, ()),
+                raw_total,
+                limit=10,
+                subtract_sentinels_from_total=field not in field_totals,
             )
-            ngwaf_counts: dict[str, int] = {}
-            ngwaf_cats: dict[str, str] = {}
-            for raw_v, cnt in ngwaf_bot_rows:
-                bot_name, _, bot_cat = raw_v.partition("\x1f")
-                if not bot_name:
-                    continue
-                ngwaf_counts[bot_name] = ngwaf_counts.get(bot_name, 0) + cnt
-                if bot_cat and not ngwaf_cats.get(bot_name):
-                    ngwaf_cats[bot_name] = bot_cat
-            sorted_ngwaf = sorted(ngwaf_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
-            hs_security._security_memo.put(
-                bot_memo_key,
-                {
-                    "bots": hs_security.classify_ua_counts(ua_bot_rows, 10),
-                    "ngwaf_bots": [
-                        hs_security.shape_security_ngwaf_top_bot_row(b_name, ngwaf_cats.get(b_name, ""), b_cnt)
-                        for b_name, b_cnt in sorted_ngwaf
-                    ],
-                },
+            if field == "asn":
+                _enrich_asn_card_entries(shaped_rows, service.service_id)
+            data[field] = FieldAggregate(
+                top=[FieldTopEntry(**row) for row in shaped_rows],
+                total=card_total,
             )
-    else:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            futs = [trace.submit(ex, f"top_n.{f}", partial(fetch_field, f), source="fact") for f in fields_to_query]
-            field_results = dict(f.result() for f in futs)
 
-        total_rows_result = trace.run(
-            "count",
-            lambda: service.client.execute(f"SELECT {count_sql} AS c FROM request_facts WHERE {where_clause}", params),
-            source="fact",
+        map_data = [MapPoint(country=v, count=c) for v, c in field_results.get("country", [])] if want_map else []
+
+        return AggregatesResponse.with_telemetry(
+            data=data,
+            time_series=time_series,
+            map_data=map_data,
+            where_clause="high-scale ClickHouse (filtered)",
+            section_timings=trace.timings(),
+            interval=norm_interval,
+            metric=req.chart_metric,
+            total_rows=total_count,
+            total_rows_total=total_count,
+            approx=True if weighted else None,
+            approx_note=_IPW_APPROX_NOTE if weighted else None,
+            earliest_log_at=_watermark_extent(request_watermark.coverage_start),
+            latest_log_at=_watermark_extent(request_watermark.coverage_end),
         )
-        time_series = (
-            trace.run(
-                "time_series",
-                lambda: _facts_time_series(
-                    service, start_time, end_time, norm_interval, req.chart_metric or "requests", where_clause, params
-                ),
-                source="fact",
-            )
-            if want_time_series
-            else []
-        )
-
-        total_count = int(total_rows_result[0]["c"]) if total_rows_result else 0
-
-    data: dict[str, FieldAggregate] = {}
-    for field in top_fields:
-        raw_total = field_totals.get(field, total_count)
-        shaped_rows, card_total = _shape_card_aggregate(
-            field,
-            field_results.get(field, ()),
-            raw_total,
-            limit=10,
-            subtract_sentinels_from_total=field not in field_totals,
-        )
-        if field == "asn":
-            _enrich_asn_card_entries(shaped_rows, service.service_id)
-        data[field] = FieldAggregate(
-            top=[FieldTopEntry(**row) for row in shaped_rows],
-            total=card_total,
-        )
-
-    map_data = [MapPoint(country=v, count=c) for v, c in field_results.get("country", [])] if want_map else []
-
-    return AggregatesResponse.with_telemetry(
-        data=data,
-        time_series=time_series,
-        map_data=map_data,
-        where_clause="high-scale ClickHouse (filtered)",
-        section_timings=trace.timings(),
-        interval=norm_interval,
-        metric=req.chart_metric,
-        total_rows=total_count,
-        total_rows_total=total_count,
-        approx=True if weighted else None,
-        approx_note=_IPW_APPROX_NOTE if weighted else None,
-        earliest_log_at=_watermark_extent(request_watermark.coverage_start),
-        latest_log_at=_watermark_extent(request_watermark.coverage_end),
-    )
+    finally:
+        _finish_ua_sink(None)
 
 
 def _aggregates_batch(
@@ -1434,10 +1631,32 @@ def _dashboard_aggregates(
                 and end is not None
                 and any(bound.second != 0 or bound.microsecond != 0 for bound in (start, end))
             )
-            if req.filters or norm_interval == "1 second" or partial_minutes:
-                _finish_ua_sink(None)
+            split_partial = False
+            edge_slices: list[tuple[datetime, datetime]] = []
+            agg_start_time = start_time
+            agg_end_time = end_time
+            if (
+                partial_minutes
+                and is_real_ch
+                and not req.filters
+                and norm_interval != "1 second"
+                and start is not None
+                and end is not None
+            ):
+                int_start, int_end, edge_slices = _partial_minute_slices(start, end)
+                if int_start < int_end and edge_slices:
+                    split_partial = True
+                    agg_start_time = int_start.isoformat()
+                    agg_end_time = int_end.isoformat()
+            if req.filters or norm_interval == "1 second" or (partial_minutes and not split_partial):
                 resp = _filtered_aggregates(
-                    service, req, start_time, end_time, trace=trace, request_watermark=request_watermark
+                    service,
+                    req,
+                    start_time,
+                    end_time,
+                    trace=trace,
+                    request_watermark=request_watermark,
+                    ua_rows_sink=ua_rows_sink,
                 )
                 return _cache_agg_resp(cache_key, resp)
 
@@ -1452,6 +1671,9 @@ def _dashboard_aggregates(
                     dim_fields_to_query.append(backing_key)
 
             agg_limits = {f: _EXPANDED_AGG_LIMITS[f] for f in dim_fields_to_query if f in _EXPANDED_AGG_LIMITS}
+            if split_partial:
+                for f in dim_fields_to_query:
+                    agg_limits[f] = max(agg_limits.get(f, 10), 50)
             if want_map and "country" in dim_fields_to_query:
                 agg_limits["country"] = 250
             ua_bot_limit: int | None = None
@@ -1467,8 +1689,8 @@ def _dashboard_aggregates(
                 try:
                     batch_res = _aggregates_batch(
                         service,
-                        start_time=start_time,
-                        end_time=end_time,
+                        start_time=agg_start_time,
+                        end_time=agg_end_time,
                         fields=dim_fields_to_query,
                         watermark=request_watermark,
                         limits=agg_limits or None,
@@ -1476,7 +1698,7 @@ def _dashboard_aggregates(
                 except Exception:
                     _finish_ua_sink(None)
                     raise
-                if ua_bot_limit is not None:
+                if ua_bot_limit is not None and not split_partial:
                     ua_resp = batch_res.get("ua")
                     _finish_ua_sink(
                         [(str(u), int(c)) for u, c in ua_resp.top_values if u][:ua_bot_limit]
@@ -1486,13 +1708,162 @@ def _dashboard_aggregates(
                 return batch_res
 
             parallel_projection_ts = want_time_series and not (req.chart_metric and req.chart_metric != "requests")
-            if parallel_projection_ts and not hasattr(service.client, "responses"):
+
+            def _fetch_edge_facts() -> dict[str, Any]:
+                edge_params: dict[str, Any] = {"service_id": service.service_id}
+                edge_time_sql = _edge_time_clause(edge_slices, edge_params)
+                edge_fence = visible_publication_fence_sql(
+                    "request", client=service.client, service_id=service.service_id
+                )
+                edge_where_raw = f"service_id={{service_id:String}} AND {edge_fence} AND {edge_time_sql}"
+                edge_where = (
+                    service.client.rewrite_publication_fence(edge_where_raw, edge_params)
+                    if hasattr(service.client, "rewrite_publication_fence")
+                    else edge_where_raw
+                )
+                edge_prewhere = not has_non_publication_subquery(edge_where)
+                non_virtual_edge_fields = [f for f in dim_fields_to_query if f not in _VIRTUAL_CSV_COLUMNS]
+                virtual_edge_fields = [
+                    (f, _VIRTUAL_CSV_COLUMNS[f])
+                    for f in dim_fields_to_query
+                    if f in _VIRTUAL_CSV_COLUMNS and f in top_fields
+                ]
+                edge_interval_sql = _interval_sql_expr(norm_interval) if parallel_projection_ts else None
+                edge_cards: dict[str, tuple[list[tuple[str, int]], int]] = {}
+                edge_ts: list[TimeSeriesPoint] = []
+                edge_total = 0
+                if edge_prewhere:
+                    exprs = ["count() AS __total_count__", f"{_MIN_SAMPLE_PROB_EXPR} AS __min_sample_prob__"]
+                    for f in non_virtual_edge_fields:
+                        col = _field_sql_column(f)
+                        exprs.append(f"countIf({col} != '') AS `_nn_{f}`")
+                        if ua_bot_limit is not None and f == "ua":
+                            k_lim = max(250, ua_bot_limit + 1)
+                            exprs.append(
+                                f"approx_top_kIf({k_lim}, {max(1000, k_lim * 2)})({col}, {col} != '') AS `_f_{f}`"
+                            )
+                        elif (want_map and f == "country") or f in _MERGE_CARD_FIELDS:
+                            exprs.append(f"approx_top_kIf(250, 500)({col}, {col} != '') AS `_f_{f}`")
+                        else:
+                            exprs.append(f"approx_top_kIf(50, 500)({col}, {col} != '') AS `_f_{f}`")
+                    if edge_interval_sql is not None:
+                        exprs.append(f"approx_top_k(10, 50)({edge_interval_sql}) AS `__ts_buckets__`")
+                    rows = service.client.execute(
+                        f"SELECT {', '.join(exprs)} FROM request_facts PREWHERE {edge_where}",
+                        edge_params,
+                    )
+                    row = rows[0] if rows else {}
+                    edge_total = int(row.get("__total_count__") or 0)
+                    raw_sp = row.get("__min_sample_prob__")
+                    if raw_sp is not None and float(raw_sp) < 1.0:
+                        return {"weighted": True}
+                    for f in non_virtual_edge_fields:
+                        items = row.get(f"_f_{f}") or []
+                        entries = [(str(x["item"]), int(x["count"])) for x in items]
+                        edge_cards[f] = (entries, int(row.get(f"_nn_{f}") or 0))
+                    if edge_interval_sql is not None:
+                        for x in sorted(row.get("__ts_buckets__") or [], key=lambda x: str(x["item"])):
+                            edge_ts.append(
+                                TimeSeriesPoint(time=safe_iso(x["item"]) or str(x["item"]), value=float(x["count"]))
+                            )
+                else:
+                    meta_rows = service.client.execute(
+                        f"SELECT count() AS __total_count__, {_MIN_SAMPLE_PROB_EXPR} AS __min_sample_prob__ "
+                        f"FROM request_facts WHERE {edge_where}",
+                        edge_params,
+                    )
+                    meta_row = meta_rows[0] if meta_rows else {}
+                    edge_total = int(meta_row.get("__total_count__") or 0)
+                    raw_sp = meta_row.get("__min_sample_prob__")
+                    if raw_sp is not None and float(raw_sp) < 1.0:
+                        return {"weighted": True}
+                    if non_virtual_edge_fields:
+                        edge_lim = max(250, (ua_bot_limit + 1) if ua_bot_limit is not None else 0)
+                        card_rows = service.client.execute(
+                            _exact_card_sql(
+                                non_virtual_edge_fields,
+                                edge_where,
+                                limit=edge_lim,
+                                prewhere=False,
+                                include_totals=True,
+                            ),
+                            edge_params,
+                        )
+                        for cr in card_rows:
+                            fn = str(cr["field_name"])
+                            entries, _ = edge_cards.setdefault(fn, ([], int(cr["nn_total"])))
+                            entries.append((str(cr["v"]), int(cr["c"])))
+                    if edge_interval_sql is not None:
+                        ts_rows = service.client.execute(
+                            f"SELECT {edge_interval_sql} AS bucket_start, count() AS value "
+                            f"FROM request_facts WHERE {edge_where} GROUP BY bucket_start ORDER BY bucket_start",
+                            edge_params,
+                        )
+                        edge_ts = [
+                            TimeSeriesPoint(
+                                time=safe_iso(r["bucket_start"]) or str(r["bucket_start"]),
+                                value=float(r["value"]),
+                            )
+                            for r in ts_rows
+                            if r.get("value") is not None
+                        ]
+                if parallel_projection_ts and edge_interval_sql is None:
+                    edge_ts = _facts_time_series(
+                        service, None, None, norm_interval, "requests", edge_where, edge_params
+                    )
+                for vf, bkey in virtual_edge_fields:
+                    vf_rows = service.client.execute(
+                        f"SELECT trimBoth(sig) AS v, count() AS c, sum(count()) OVER () AS nn_total "
+                        f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
+                        f"WHERE {edge_where} AND custom_fields['{bkey}'] != '' AND trimBoth(sig) != '' "
+                        "GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
+                        edge_params,
+                    )
+                    vf_entries = [(str(r["v"]), int(r["c"])) for r in vf_rows]
+                    vf_total = int(vf_rows[0]["nn_total"]) if vf_rows and vf_rows[0].get("nn_total") is not None else 0
+                    edge_cards[vf] = (vf_entries, vf_total)
+                return {"weighted": False, "total_count": edge_total, "cards": edge_cards, "ts": edge_ts}
+
+            edge_res: dict[str, Any] | None = None
+            if split_partial:
+                workers = 3 if parallel_projection_ts else 2
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    batch_fut = trace.submit(pool, "aggregates_batch", _run_agg_batch, source="projection")
+                    edge_fut = trace.submit(pool, "partial_minute_edges", _fetch_edge_facts, source="fact")
+                    ts_fut = (
+                        trace.submit(
+                            pool,
+                            "time_series",
+                            partial(_time_series, service, agg_start_time, agg_end_time, norm_interval),
+                            source="projection",
+                        )
+                        if parallel_projection_ts
+                        else None
+                    )
+                    responses = batch_fut.result()
+                    edge_res = edge_fut.result()
+                    raw_projection_ts = ts_fut.result() if ts_fut is not None else None
+                if edge_res["weighted"]:
+                    resp = _filtered_aggregates(
+                        service,
+                        req,
+                        start_time,
+                        end_time,
+                        trace=trace,
+                        request_watermark=request_watermark,
+                        ua_rows_sink=ua_rows_sink,
+                        known_weighted=True,
+                    )
+                    return _cache_agg_resp(cache_key, resp)
+                if raw_projection_ts is not None:
+                    raw_projection_ts = _merge_time_series(raw_projection_ts, edge_res["ts"])
+            elif parallel_projection_ts and not hasattr(service.client, "responses"):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     batch_fut = trace.submit(pool, "aggregates_batch", _run_agg_batch, source="projection")
                     ts_fut = trace.submit(
                         pool,
                         "time_series",
-                        partial(_time_series, service, start_time, end_time, norm_interval),
+                        partial(_time_series, service, agg_start_time, agg_end_time, norm_interval),
                         source="projection",
                     )
                     responses = batch_fut.result()
@@ -1501,7 +1872,30 @@ def _dashboard_aggregates(
                 responses = trace.run("aggregates_batch", _run_agg_batch, source="projection")
                 raw_projection_ts = None
 
-            total_request_count = responses[_REQUEST_COUNT_DIMENSION].request_count
+            merged_dim_data: dict[str, tuple[list[tuple[Any, int]], int]] = {}
+            if edge_res is not None:
+                edge_cards = edge_res["cards"]
+                for field in dim_fields_to_query:
+                    int_resp = responses[field]
+                    int_entries = int_resp.top_values
+                    int_total = int(int_resp.request_count)
+                    if (
+                        field in _VIRTUAL_CSV_COLUMNS
+                        and not int_entries
+                        and (bkey := _VIRTUAL_CSV_COLUMNS[field]) in responses
+                    ):
+                        int_entries, int_total = _waf_sig_ind_from_raw_rows(responses[bkey].top_values, field_key=field)  # type: ignore[assignment]
+                    e_entries, e_total = edge_cards.get(field, ([], 0))
+                    merged_dim_data[field] = (
+                        _merge_count_entries(int_entries, e_entries),
+                        int_total + int(e_total),
+                    )
+                if ua_bot_limit is not None:
+                    ua_entries = merged_dim_data["ua"][0] if "ua" in merged_dim_data else []
+                    _finish_ua_sink([(str(u), int(c)) for u, c in ua_entries if u][:ua_bot_limit] or None)
+                total_request_count = responses[_REQUEST_COUNT_DIMENSION].request_count + int(edge_res["total_count"])
+            else:
+                total_request_count = responses[_REQUEST_COUNT_DIMENSION].request_count
 
             extra_responses: dict[str, tuple[list[tuple[Any, int]], int]] = {}
             if extra_fact_fields and is_real_ch:
@@ -1603,6 +1997,8 @@ def _dashboard_aggregates(
             for field in top_fields:
                 if field in extra_responses:
                     raw_entries, raw_total = extra_responses[field]
+                elif field in merged_dim_data:
+                    raw_entries, raw_total = merged_dim_data[field]
                 elif field in responses:
                     raw_entries = responses[field].top_values
                     raw_total = responses[field].request_count
@@ -1657,13 +2053,21 @@ def _dashboard_aggregates(
                     top=[FieldTopEntry(**row) for row in shaped_rows],
                     total=card_total,
                 )
-            map_response = responses.get("country")
-            map_top_values = map_response.top_values if map_response is not None else ()
-            map_data = (
-                [MapPoint(country=value, count=count) for value, count in map_top_values if value != ""]
-                if want_map and map_response is not None
-                else []
-            )
+            if "country" in merged_dim_data:
+                map_top_values: Iterable[tuple[Any, int]] = merged_dim_data["country"][0]
+                map_data = (
+                    [MapPoint(country=str(value), count=count) for value, count in map_top_values if value != ""]
+                    if want_map
+                    else []
+                )
+            else:
+                map_response = responses.get("country")
+                map_top_values = map_response.top_values if map_response is not None else ()
+                map_data = (
+                    [MapPoint(country=value, count=count) for value, count in map_top_values if value != ""]
+                    if want_map and map_response is not None
+                    else []
+                )
             if not want_time_series:
                 time_series = []
             elif req.chart_metric and req.chart_metric != "requests":
@@ -1736,11 +2140,26 @@ def bundle(
     want_aggregates = sections is None or bool(sections & {"core", "topten"})
     want_bots = sections is None or "bots" in sections
     is_real_ch = is_real_clickhouse_client(service.client)
+    start_dt = _range_value(start_time)
+    end_dt = _range_value(end_time)
+    bundle_interval = _normalize_chart_interval(req.chart_interval)
+    if (
+        (req.chart_interval is None or "chart_interval" not in getattr(req, "model_fields_set", set()))
+        and is_real_ch
+        and start_dt is not None
+        and end_dt is not None
+        and (end_dt - start_dt) >= timedelta(hours=24)
+    ):
+        bundle_interval = "1 hour"
+    bundle_interval = _coarsen_1s_interval(bundle_interval, start_dt, end_dt)
+    will_filter = is_real_ch and _will_run_filtered_aggregates(
+        req, start_dt, end_dt, bundle_interval, is_real_ch=is_real_ch
+    )
     res_aggregates: AggregatesResponse | None
     res_top_bots: Any
-    if want_aggregates and want_bots and not hasattr(service.client, "responses") and not (is_real_ch and req.filters):
+    if want_aggregates and want_bots and not hasattr(service.client, "responses") and not will_filter:
         ua_rows_fut: concurrent.futures.Future[list[tuple[str, int]] | None] | None = (
-            concurrent.futures.Future() if is_real_ch and not req.filters else None
+            concurrent.futures.Future() if is_real_ch else None
         )
         get_queries()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

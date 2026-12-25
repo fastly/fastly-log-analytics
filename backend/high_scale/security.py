@@ -1884,6 +1884,8 @@ def _top_bots(
             )
             shared_ua = prefetched_ua_rows.result()
             if shared_ua is None:
+                if memo_key is not None and (cached_after := _security_memo.get(memo_key)) is not None:
+                    return cached_after
                 ua_rows = _run(
                     service, scope, "top_bots_ua", ua_sql, ua_limit=_BOT_UA_CLASSIFY_LIMIT, **ua_extra_params
                 )
