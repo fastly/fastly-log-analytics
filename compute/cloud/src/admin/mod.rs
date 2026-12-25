@@ -3661,7 +3661,7 @@ pub(crate) fn purge_front_surrogates_best_effort(
     service_token_ref: Option<&str>,
     surrogates: &[&str],
 ) {
-    if surrogates.is_empty() || runtime.admin_remaining_calls() < 1 {
+    if surrogates.is_empty() || runtime.admin_remaining_calls() < 4 {
         return;
     }
     let Some(front) = runtime
@@ -3688,7 +3688,7 @@ pub(crate) fn purge_front_surrogates_best_effort(
         return;
     };
     for surrogate in surrogates {
-        if surrogate.is_empty() || runtime.admin_remaining_calls() < 1 {
+        if surrogate.is_empty() || runtime.admin_remaining_calls() < 4 {
             break;
         }
         let path = format!(
@@ -6676,6 +6676,83 @@ mod audit_outbox_tests {
                 "/service/frontSvc123/purge/fla-bootstrap-svc",
             ]
         );
+    }
+
+    #[test]
+    fn purge_front_surrogates_preserves_confirmation_read_budget() {
+        use std::cell::Cell;
+
+        struct BudgetRt {
+            remaining: Cell<u32>,
+            purged: RefCell<Vec<String>>,
+        }
+        impl crate::setup::SetupStores for BudgetRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for BudgetRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "front_service_id").then(|| "frontSvc123".into()))
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "t").then(|| "tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                0
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_api(&self, req: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                self.purged.borrow_mut().push(req.path.to_owned());
+                Ok(ApiResponse {
+                    status: 200,
+                    body: json!({}),
+                    retry_after: None,
+                })
+            }
+        }
+
+        let low = BudgetRt {
+            remaining: Cell::new(3),
+            purged: RefCell::new(Vec::new()),
+        };
+        purge_front_config_and_bootstrap(&low, &service());
+        assert!(low.purged.borrow().is_empty());
+
+        let exact = BudgetRt {
+            remaining: Cell::new(4),
+            purged: RefCell::new(Vec::new()),
+        };
+        purge_front_config_and_bootstrap(&exact, &service());
+        assert_eq!(
+            exact.purged.borrow().as_slice(),
+            ["/service/frontSvc123/purge/fla-config-svc"]
+        );
+        assert_eq!(exact.remaining.get(), 3);
     }
 
     #[test]
