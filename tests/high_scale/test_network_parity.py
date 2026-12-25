@@ -837,7 +837,11 @@ def test_get_pop_health_parity_errors_hits_quantiles_and_no_minute_stride(monkey
     client = _RecordingClient(responder)
     svc = HighScaleService(service_id="svc-pop-parity", client=client, cursor_secret=b"secret", request_watermark=None)
     resp = get_pop_health(svc, start, end)
-    ((combined_sql, _),) = [(s, p) for s, p in client.matching("UNION ALL") if "/* hs_network:window_rows */" not in s]
+    ((combined_sql, _),) = [
+        (s, p)
+        for s, p in client.matching("UNION ALL")
+        if "/* hs_network:window_rows */" not in s and "/* network:v2_coverage */" not in s
+    ]
     assert "toMinute" not in combined_sql
     _, cacheable_pred = ch_ratio_predicates("hit_ratio", "custom_fields['cache']")
     assert f"toUInt64(countIf({cacheable_pred})) AS cache_cacheable" in combined_sql
@@ -915,7 +919,9 @@ def test_network_quality_mean_rtt_country_labels_and_hash_scatter(monkeypatch: p
     shared: Future[list[int] | None] = Future()
     resp = network_quality(svc, NetworkQualityRequest(), start_s, end_s, top_asn_sink=shared)
 
-    ((rollup_sql, _),) = client.matching("FROM network_minute_dimensions")
+    ((rollup_sql, _),) = [
+        (s, p) for s, p in client.matching("FROM network_minute_dimensions") if "/* network:v2_coverage */" not in s
+    ]
     assert "dimension != 'asn' OR toInt32OrNull(value) > 0" in rollup_sql
     assert [row.value for row in resp.by_asn] == ["7922"]
     assert shared.result(timeout=1) == [7922]
@@ -929,7 +935,7 @@ def test_network_quality_mean_rtt_country_labels_and_hash_scatter(monkeypatch: p
     assert "line_ordinal" not in sc_sql and "toUnixTimestamp64Milli" not in sc_sql
     assert "UNION ALL" in sc_sql and "event_timestamp >= toDateTime(" in sc_sql
     assert resp.by_country[0].label == "United States" and resp.by_country[0].value == "US"
-    assert len(client.calls) == 4
+    assert len(client.calls) == 5
 
 
 @pytest.mark.no_postgres
@@ -974,7 +980,7 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     resp = network_health(
         svc, NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=30), start_s, end_s
     )
-    assert len(health_client.calls) == 7
+    assert len(health_client.calls) == 8
     lat_calls = [sql for sql, _ in health_client.matching("AS lat")]
     assert len(lat_calls) == 3
     assert "line_ordinal % 10 = 0" in lat_calls[1]
@@ -1015,8 +1021,9 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
         service_id="svc-pop-7d", client=pop_client, cursor_secret=b"secret", request_watermark=None
     )
     pop_resp = get_pop_health(pop_svc, datetime(2026, 9, 8, 0, 0, tzinfo=UTC), datetime(2026, 9, 15, 0, 0, tzinfo=UTC))
-    assert len(pop_client.calls) == 1
-    pop_sql = pop_client.calls[0][0]
+    pop_data_calls = [s for s, _ in pop_client.calls if "/* network:v2_coverage */" not in s]
+    assert len(pop_data_calls) == 1
+    pop_sql = pop_data_calls[0]
     assert "toUInt64(sum(requests)) AS req_count" in pop_sql
     assert "sum(requests)) AS requests" not in pop_sql
     assert pop_resp.data[0].requests == 5000
@@ -1045,7 +1052,9 @@ def test_network_quality_avoids_star_subquery_and_scatter_full_sort(monkeypatch:
     svc = HighScaleService(service_id="svc-nq-ch", client=client, cursor_secret=b"secret", request_watermark=None)
     network_quality(svc, NetworkQualityRequest(), start_s, end_s)
 
-    ((bars_sql, _),) = client.matching("FROM network_minute_dimensions")
+    ((bars_sql, _),) = [
+        (s, p) for s, p in client.matching("FROM network_minute_dimensions") if "/* network:v2_coverage */" not in s
+    ]
     assert "SELECT * FROM (" not in bars_sql
     assert "SELECT dimension, label, rtt_ms, reqs, pop_reqs, pop_errors, p50_rtt_us, p95_ttfb_ms FROM (" in bars_sql
 
@@ -1109,7 +1118,7 @@ def test_network_health_map_only_uses_fast_prewhere_path(monkeypatch: pytest.Mon
         sections=["buckets", "cities", "map_buckets"],
     )
     resp = network_health(svc, req, start_s, end_s)
-    assert len(client.calls) == 2
+    assert len(client.calls) == 3
     ((map_sql, _),) = client.matching("AS lat")
     assert "PREWHERE" in map_sql
     assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql
@@ -1148,7 +1157,16 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     )
     resp_ord = network_quality(svc_ord, NetworkQualityRequest(), start_s, end_s)
 
-    assert len(client_ord.matching("FROM network_minute_dimensions")) == 1
+    assert (
+        len(
+            [
+                s
+                for s, _ in client_ord.matching("FROM network_minute_dimensions")
+                if "/* network:v2_coverage */" not in s
+            ]
+        )
+        == 1
+    )
     ord_queries = [sql for sql, _ in client_ord.matching("'region' AS dimension")]
     assert len(ord_queries) == 2
     ord_followups = ord_queries[1:]

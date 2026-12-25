@@ -1,0 +1,310 @@
+"""Minute rollup reader and histogram quantile helpers for ``value_minute_summary``."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+from backend.core.clickhouse.constants import VALUE_SUMMARY_TABLE, request_aggregates_read_table
+from backend.high_scale._common import visible_publication_fence_sql
+from backend.utils.date_utils import ensure_utc
+
+if TYPE_CHECKING:
+    from backend.core.request_telemetry import HighScaleSections
+    from backend.high_scale.ingest_controller import HighScaleService
+
+VALUE_SUMMARY_SEMANTIC_VERSION = 1
+_HIST_BUCKETS = 672
+_HIST_OFFSET = 256
+_HIST_MAX_SLOT = 2047
+_LN_600K = math.log(600_000.0)
+
+
+@dataclass(frozen=True)
+class ValueRollupResult:
+    buckets: list[dict[str, Any]]
+    p50_ms: float | None
+    p95_ms: float | None
+    p99_ms: float | None
+
+
+def log_hist_slot_u16(val: float) -> int | None:
+    """Map latency in microseconds to the shared UInt16 log-histogram slot."""
+    if not math.isfinite(val):
+        return None
+    if val <= 0.0:
+        return 0
+    raw_slot = math.floor((math.log(val / 100.0) / _LN_600K) * _HIST_BUCKETS)
+    return max(1, min(_HIST_MAX_SLOT, raw_slot + _HIST_OFFSET))
+
+
+def hist_slot_midpoint_us(slot: int) -> float:
+    """Return the inverse geometric midpoint in microseconds for a log-histogram slot."""
+    if slot <= 0:
+        return 0.0
+    return 100.0 * (600_000.0 ** ((slot - _HIST_OFFSET + 0.5) / _HIST_BUCKETS))
+
+
+def merge_elapsed_hist(rows: Sequence[Mapping[str, Any]]) -> dict[int, int]:
+    """Merge ``elapsed_hist`` maps returned from ClickHouse across rows."""
+    merged: dict[int, int] = {}
+    for row in rows:
+        raw = row.get("elapsed_hist")
+        if not isinstance(raw, Mapping):
+            continue
+        for raw_key, raw_cnt in raw.items():
+            cnt = int(raw_cnt or 0)
+            if cnt <= 0:
+                continue
+            slot = int(raw_key)
+            merged[slot] = merged.get(slot, 0) + cnt
+    return merged
+
+
+def hist_percentiles_ms(hist: Mapping[int, int], quantiles: Sequence[float]) -> tuple[float | None, ...]:
+    """Compute linear-interpolated percentiles in milliseconds from a slot-count map."""
+    bins = sorted((int(slot), int(cnt)) for slot, cnt in hist.items() if int(cnt) > 0)
+    if not bins:
+        return tuple(None for _ in quantiles)
+    total = sum(cnt for _, cnt in bins)
+    cum_counts: list[int] = []
+    running = 0
+    for _, cnt in bins:
+        running += cnt
+        cum_counts.append(running)
+
+    def _val_at(index: int) -> float:
+        for (slot, _), cum in zip(bins, cum_counts, strict=True):
+            if cum > index:
+                return hist_slot_midpoint_us(slot) / 1000.0
+        return hist_slot_midpoint_us(bins[-1][0]) / 1000.0
+
+    out: list[float | None] = []
+    for q in quantiles:
+        pos = (total - 1) * q
+        lo, hi = math.floor(pos), math.ceil(pos)
+        if lo == hi:
+            out.append(_val_at(lo))
+        else:
+            lo_val = _val_at(lo)
+            hi_val = _val_at(hi)
+            out.append(lo_val + (hi_val - lo_val) * (pos - lo))
+    return tuple(out)
+
+
+def _rollup_select_cols(query_bucket_sec: int, wanted: set[str]) -> list[str]:
+    cols = [
+        f"toDateTime(intDiv(toUInt32(bucket_start), {query_bucket_sec}) * {query_bucket_sec}, 'UTC') AS bucket",
+        "sum(requests) AS total",
+    ]
+    if {"overview", "caching", "performance"} & wanted:
+        cols.extend(
+            [
+                "sum(hit_cnt) AS hit_cnt",
+                "sum(miss_cnt) AS miss_cnt",
+                "sum(pass_cnt) AS pass_cnt",
+                "sum(synth_cnt) AS synth_cnt",
+            ]
+        )
+    if {"overview", "caching"} & wanted:
+        cols.extend(
+            [
+                "sum(bandwidth_saved) AS bandwidth_saved",
+                "sum(total_bytes) AS total_bytes",
+                "sum(origin_cnt) AS origin_cnt",
+            ]
+        )
+    if "caching" in wanted:
+        cols.extend(
+            [
+                "sum(shield_hit) AS shield_hit",
+                "sum(shield_cacheable) AS shield_cacheable",
+            ]
+        )
+    if {"overview", "security", "bots"} & wanted:
+        cols.append("sum(waf_sample_cnt) AS waf_sample_cnt")
+    if "overview" in wanted or "security" in wanted:
+        cols.append("sum(waf_blocked) AS waf_blocked")
+    if {"overview", "performance"} & wanted:
+        cols.extend(
+            [
+                "sum(sum_hit_elapsed) AS sum_hit_elapsed",
+                "sum(cnt_hit_elapsed) AS cnt_hit_elapsed",
+                "sum(sum_miss_elapsed) AS sum_miss_elapsed",
+                "sum(cnt_miss_elapsed) AS cnt_miss_elapsed",
+            ]
+        )
+    if "performance" in wanted:
+        cols.append("sumMap(elapsed_hist) AS elapsed_hist")
+    if "security" in wanted:
+        cols.extend(
+            [
+                "sum(waf_inspected) AS waf_inspected",
+                "sum(waf_logged) AS waf_logged",
+                "sum(waf_passed) AS waf_passed",
+            ]
+        )
+    if {"security", "bots"} & wanted:
+        cols.append("sum(waf_sig_cnt) AS waf_sig_cnt")
+    if "network" in wanted:
+        cols.extend(
+            [
+                "sum(proto_sample_cnt) AS proto_sample_cnt",
+                "sum(http3_cnt) AS http3_cnt",
+                "sum(h2_cnt) AS h2_cnt",
+                "sum(h11_cnt) AS h11_cnt",
+                "sum(tls_sample_cnt) AS tls_sample_cnt",
+                "sum(tls_cnt) AS tls_cnt",
+                "sum(ipv6_cnt) AS ipv6_cnt",
+                "sum(ipv6_sample_cnt) AS ipv6_sample_cnt",
+            ]
+        )
+    if "bots" in wanted:
+        cols.extend(
+            [
+                "sum(bot_requests) AS bot_requests",
+                "sum(verified_bots) AS verified_bots",
+                "sum(ua_cnt) AS ua_cnt",
+            ]
+        )
+    return cols
+
+
+def query_value_rollup_buckets(
+    service: HighScaleService,
+    start_dt: datetime | None,
+    end_dt: datetime | None,
+    query_bucket_sec: int,
+    wanted: set[str],
+    *,
+    trace: HighScaleSections | None = None,
+) -> ValueRollupResult | None:
+    """Return bucket rows and histogram percentiles from ``value_minute_summary``, or ``None`` to fall back."""
+    if start_dt is None or end_dt is None:
+        return None
+    start_utc = ensure_utc(start_dt)
+    end_utc = ensure_utc(end_dt)
+    if start_utc >= end_utc:
+        return None
+    if start_utc.second or start_utc.microsecond or end_utc.second or end_utc.microsecond:
+        return None
+    if query_bucket_sec < 60 or query_bucket_sec % 60 != 0:
+        return None
+
+    val_where = (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('value_summary')} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
+    )
+    # Only fail closed on recent pending batches so stale failed/reaped batches cannot disable reads forever.
+    val_pending_where = (
+        "service_id={service_id:String} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+        "AND batch_id IN ("
+        "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='value_summary' "
+        "AND updated_at >= now() - INTERVAL 300 SECOND "
+        "GROUP BY generation, batch_id "
+        "HAVING argMax(publication_state, manifest_version) != 'visible'"
+        ")"
+    )
+    agg_table = request_aggregates_read_table()
+    agg_where = (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
+    )
+    params: dict[str, Any] = {
+        "service_id": service.service_id,
+        "start": start_utc,
+        "end": end_utc,
+        "sem_ver": VALUE_SUMMARY_SEMANTIC_VERSION,
+    }
+    cov_sql = (
+        "/* value:rollup_coverage */ "
+        "SELECT "
+        "sum(val_rows) AS val_rows, "
+        "sum(bad_sem_ver) AS bad_sem_ver, "
+        "countIf(has_agg = 1 AND has_val = 0) AS uncovered_minutes, "
+        "countIf(has_agg = 1 AND val_reqs < agg_reqs) AS short_minutes, "
+        f"(SELECT count() FROM (SELECT 1 FROM {VALUE_SUMMARY_TABLE} WHERE {val_pending_where} LIMIT 1)) AS pending_value "
+        "FROM ("
+        "SELECT bucket_start, max(has_val) AS has_val, max(has_agg) AS has_agg, "
+        "sum(val_rows) AS val_rows, sum(bad_sem_ver) AS bad_sem_ver, "
+        "sum(val_reqs) AS val_reqs, sum(agg_reqs) AS agg_reqs "
+        "FROM ("
+        "SELECT bucket_start, toUInt8(1) AS has_val, toUInt8(0) AS has_agg, "
+        "count() AS val_rows, countIf(semantic_version != {sem_ver:UInt8}) AS bad_sem_ver, "
+        "sum(requests) AS val_reqs, toUInt64(0) AS agg_reqs "
+        f"FROM {VALUE_SUMMARY_TABLE} WHERE {val_where} GROUP BY bucket_start "
+        "UNION ALL "
+        "SELECT bucket_start, toUInt8(0) AS has_val, toUInt8(1) AS has_agg, "
+        "toUInt64(0) AS val_rows, toUInt64(0) AS bad_sem_ver, "
+        "toUInt64(0) AS val_reqs, sum(request_count) AS agg_reqs "
+        f"FROM {agg_table} WHERE {agg_where} AND dimension = 'status' GROUP BY bucket_start"
+        ") GROUP BY bucket_start)"
+    )
+    cov_rows = (
+        trace.run(
+            "value_rollup_coverage",
+            lambda: service.client.execute(cov_sql, params),
+            source="projection",
+            activity="overhead",
+        )
+        if trace is not None
+        else service.client.execute(cov_sql, params)
+    )
+    if not cov_rows:
+        return None
+    cov = cov_rows[0]
+    if (
+        int(cov.get("val_rows") or 0) <= 0
+        or int(cov.get("bad_sem_ver") or 0) != 0
+        or int(cov.get("uncovered_minutes") or 0) != 0
+        or int(cov.get("short_minutes") or 0) != 0
+        or int(cov.get("pending_value") or 0) != 0
+    ):
+        return None
+
+    select_cols = _rollup_select_cols(query_bucket_sec, wanted)
+    bucket_sql = (
+        f"/* value:rollup_buckets */ SELECT {', '.join(select_cols)} "
+        f"FROM {VALUE_SUMMARY_TABLE} WHERE {val_where} "
+        "GROUP BY bucket ORDER BY bucket"
+    )
+    rows = (
+        trace.run(
+            "combined_buckets",
+            lambda: service.client.execute(bucket_sql, params),
+            source="projection",
+        )
+        if trace is not None
+        else service.client.execute(bucket_sql, params)
+    )
+    if not rows:
+        return None
+
+    p50_ms: float | None = None
+    p95_ms: float | None = None
+    p99_ms: float | None = None
+    if "performance" in wanted:
+        merged_hist = merge_elapsed_hist(rows)
+        p50_ms, p95_ms, p99_ms = hist_percentiles_ms(merged_hist, (0.50, 0.95, 0.99))
+
+    clean_rows: list[dict[str, Any]] = []
+    for row in rows:
+        item = {k: v for k, v in row.items() if k != "elapsed_hist"} if "performance" in wanted else dict(row)
+        if "overview" in wanted:
+            item["threats_cnt"] = int(item.get("waf_blocked") or 0)
+            if "security" not in wanted:
+                item.pop("waf_blocked", None)
+        if "network" in wanted:
+            item["other_proto_cnt"] = (
+                int(item.get("total") or 0)
+                - int(item.get("http3_cnt") or 0)
+                - int(item.get("h2_cnt") or 0)
+                - int(item.get("h11_cnt") or 0)
+            )
+        clean_rows.append(item)
+    return ValueRollupResult(buckets=clean_rows, p50_ms=p50_ms, p95_ms=p95_ms, p99_ms=p99_ms)

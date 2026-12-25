@@ -1,0 +1,847 @@
+"""Unit and chDB parity tests for ``value_minute_summary`` rollup reads."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import zstandard as zstd
+
+from backend.core.cache_state import classify as classify_cache_state
+from backend.core.clickhouse.constants import VALUE_SUMMARY_TABLE, value_rollup_read_enabled
+from backend.core.clickhouse.params import _date_value
+from backend.high_scale import _common
+from backend.high_scale import performance as hs_perf
+from backend.high_scale._native import (
+    FINALIZE_FLAG_EMIT_DERIVED_RB,
+    FINALIZE_FLAG_EMIT_PROJECTIONS,
+    FINALIZE_FLAG_EMIT_VALUE_ROLLUP,
+    finalize_request_batch,
+    native_abi_version,
+    native_available,
+    prepare_request_batch,
+)
+from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields, prepare_schema_sql
+from backend.high_scale.performance import value_summary
+from backend.high_scale.value_rollup import (
+    VALUE_SUMMARY_SEMANTIC_VERSION,
+    hist_percentiles_ms,
+    hist_slot_midpoint_us,
+    log_hist_slot_u16,
+    merge_elapsed_hist,
+    query_value_rollup_buckets,
+)
+from backend.models.analytics import ValueSummaryRequest
+
+pytestmark = pytest.mark.no_postgres
+
+SQL_ROOT = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+_PARAM_RE = re.compile(r"\{([a-zA-Z0-9_]+):[^}]+\}")
+_SVC = "svc-value-rollup"
+_ALL_VALUE_NO_IO = {"overview", "caching", "security", "bots", "performance", "network"}
+_INFO_WAF_EXACT = frozenset(
+    {
+        "bot-analysis",
+        "datacenter",
+        "site-flagged-ip",
+        "tor-exit",
+        "corporate-proxy",
+        "residential-proxy",
+        "public-proxy",
+        "vpn",
+        "verified-bot",
+        "suspected-bot",
+        "suspected-bad-bot",
+    }
+)
+_INFO_WAF_PREFIX_RE = re.compile(r"^(verified-bot|suspected-(bad-)?bot|site)\.[a-z0-9_.-]+$")
+
+
+def _clear_perf_memo() -> None:
+    hs_perf._perf_memo.cache.clear()
+    hs_perf._perf_memo._telemetry_cache.clear()
+
+
+def _sql_lit(val: Any) -> str:
+    if isinstance(val, datetime):
+        return f"toDateTime64('{_date_value(val)}', 3, 'UTC')"
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, int):
+        return str(val)
+    escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _bind_sql(sql: str, params: dict[str, Any]) -> str:
+    return _PARAM_RE.sub(lambda m: _sql_lit(params[m.group(1)]), sql)
+
+
+class _ChdbRealClient:
+    def __init__(self, sess: Any) -> None:
+        self.sess = sess
+        self.calls: list[str] = []
+        self._http = SimpleNamespace(_transport=object())
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.calls.append(sql)
+        bound = _bind_sql(sql, dict(params or {}))
+        raw = str(self.sess.query(bound, "JSONEachRow")).splitlines()
+        return [json.loads(line) for line in raw if line.strip()]
+
+
+@contextmanager
+def _isolated_chdb() -> Iterator[Any]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"r45_val_rd_{uuid4().hex[:12]}"
+    with chdb_session.Session() as sess:
+        sess.query("SET session_timezone='UTC'")
+        sess.query(f"CREATE DATABASE {db_name}")
+        sess.query(f"USE {db_name}")
+        for fname in ("publication_schema.sql", "request_schema.sql", "value_schema.sql"):
+            ddl = prepare_schema_sql((SQL_ROOT / fname).read_text("utf-8"), replicated=False)
+            for raw_stmt in ddl.split(";"):
+                lines = [line for line in raw_stmt.splitlines() if not line.lstrip().startswith("--")]
+                stmt = "\n".join(lines).strip()
+                if stmt:
+                    sess.query(stmt)
+        try:
+            yield sess
+        finally:
+            sess.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def _make_service(client: Any, service_id: str = _SVC) -> SimpleNamespace:
+    empty_wm = SimpleNamespace(coverage_start=None, coverage_end=None, last_visible_event_id=None)
+    return SimpleNamespace(
+        service_id=service_id,
+        client=client,
+        watermark=lambda: empty_wm,
+        watermark_for=lambda domain="request": empty_wm,
+    )
+
+
+def _insert_publication(
+    sess: Any,
+    batch_id: str,
+    domain: str,
+    *,
+    state: str = "visible",
+    version: int = 1,
+    updated_at: str | None = None,
+) -> None:
+    ts_sql = f"toDateTime64('{updated_at}', 3, 'UTC')" if updated_at else "now64(3)"
+    sess.query(
+        "INSERT INTO high_scale_batch_publications VALUES "
+        f"('{batch_id}', '{_SVC}', '{domain}', '1', 'dg', 1, 1, 1, '{state}', {version}, {ts_sql})"
+    )
+
+
+def _ch_str(val: Any) -> str:
+    return "'" + str(val).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _insert_request_facts(sess: Any, batch_id: str, events: list[dict[str, Any]], *, state: str = "visible") -> None:
+    lines: list[str] = []
+    for idx, ev in enumerate(events):
+        ts = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00")).astimezone(UTC)
+        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        cf = _extract_custom_fields(ev)
+        if ev.get("_bot_name"):
+            cf["_bot_name"] = str(ev["_bot_name"])
+        lines.append(
+            json.dumps(
+                {
+                    "service_id": _SVC,
+                    "event_id": str(uuid4()),
+                    "event_timestamp": ts_str,
+                    "ingest_timestamp": ts_str,
+                    "source_object_key": "src.log",
+                    "source_object_version": "v1",
+                    "line_ordinal": idx,
+                    "transform_version": "v1",
+                    "capture_v1": 0,
+                    "country": str(ev.get("country") or ""),
+                    "client_ip": str(ev.get("client_ip") or ""),
+                    "url": str(ev.get("url") or ""),
+                    "batch_id": batch_id,
+                    "publication_state": state,
+                    "custom_fields": {str(k): str(v) for k, v in sorted(cf.items())},
+                }
+            )
+        )
+    sess.query("INSERT INTO request_facts FORMAT JSONEachRow\n" + "\n".join(lines))
+
+
+def _insert_status_aggregates(
+    sess: Any, batch_id: str, events: list[dict[str, Any]], *, state: str = "visible"
+) -> None:
+    counts: dict[tuple[str, str], int] = {}
+    for ev in events:
+        status = str(ev.get("status") or "").strip()
+        if not status:
+            continue
+        ts = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00")).astimezone(UTC)
+        bkt = ts.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+        counts[(bkt, status)] = counts.get((bkt, status), 0) + 1
+    if not counts:
+        return
+    vals = [
+        f"('{_SVC}', toDateTime('{bkt}', 'UTC'), 'status', {_ch_str(status)}, {cnt}, '{batch_id}', '{state}')"
+        for (bkt, status), cnt in sorted(counts.items())
+    ]
+    sess.query(
+        "INSERT INTO request_aggregates "
+        "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) "
+        "VALUES " + ", ".join(vals)
+    )
+
+
+def _has_attack_waf_sig(waf_sig: str) -> bool:
+    for raw in waf_sig.split(","):
+        tok = raw.strip(" \t\n\x0b\x0c\r").lower()
+        if tok and tok not in _INFO_WAF_EXACT and not _INFO_WAF_PREFIX_RE.fullmatch(tok):
+            return True
+    return False
+
+
+def _flag_lower(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val).lower()
+
+
+def _build_value_summary_rows(
+    batch_id: str,
+    events: list[dict[str, Any]],
+    *,
+    state: str = "visible",
+    semantic_version: int = VALUE_SUMMARY_SEMANTIC_VERSION,
+) -> list[dict[str, Any]]:
+    """Mirror ``compute/hs-fast/src/value_rollup.rs`` so chDB parity runs even without a native build."""
+    buckets: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        ts = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00")).astimezone(UTC)
+        bkt = ts.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+        acc = buckets.setdefault(
+            bkt,
+            {
+                "service_id": _SVC,
+                "bucket_start": bkt,
+                "semantic_version": semantic_version,
+                "batch_id": batch_id,
+                "publication_state": state,
+                "requests": 0,
+                "hit_cnt": 0,
+                "miss_cnt": 0,
+                "pass_cnt": 0,
+                "synth_cnt": 0,
+                "origin_cnt": 0,
+                "shield_hit": 0,
+                "shield_cacheable": 0,
+                "bandwidth_saved": 0,
+                "total_bytes": 0,
+                "sum_hit_elapsed": 0.0,
+                "cnt_hit_elapsed": 0,
+                "sum_miss_elapsed": 0.0,
+                "cnt_miss_elapsed": 0,
+                "elapsed_hist": {},
+                "waf_sample_cnt": 0,
+                "waf_inspected": 0,
+                "waf_blocked": 0,
+                "waf_logged": 0,
+                "waf_passed": 0,
+                "waf_sig_cnt": 0,
+                "proto_sample_cnt": 0,
+                "http3_cnt": 0,
+                "h2_cnt": 0,
+                "h11_cnt": 0,
+                "tls_sample_cnt": 0,
+                "tls_cnt": 0,
+                "ipv6_sample_cnt": 0,
+                "ipv6_cnt": 0,
+                "bot_requests": 0,
+                "verified_bots": 0,
+                "ua_cnt": 0,
+            },
+        )
+        acc["requests"] += 1
+        outcome = classify_cache_state(str(ev.get("cache") or "")).outcome
+        is_hit = outcome == "hit"
+        is_miss = outcome == "miss"
+        is_pass = outcome == "pass"
+        is_synth = outcome == "synthetic"
+        is_err = outcome == "error"
+        acc["hit_cnt"] += int(is_hit)
+        acc["miss_cnt"] += int(is_miss)
+        acc["pass_cnt"] += int(is_pass)
+        acc["synth_cnt"] += int(is_synth)
+        acc["origin_cnt"] += int(is_miss or is_pass or is_err)
+
+        raw_bytes = ev.get("resp_bytes")
+        if raw_bytes in (None, ""):
+            raw_bytes = ev.get("bytes")
+        bval = int(raw_bytes) if raw_bytes not in (None, "") else 0
+        acc["total_bytes"] += bval
+        if is_hit:
+            acc["bandwidth_saved"] += bval
+
+        if _flag_lower(ev.get("is_shield")) in ("1", "true") or _flag_lower(ev.get("edge")) in ("0", "false"):
+            acc["shield_hit"] += int(is_hit)
+            acc["shield_cacheable"] += int(is_hit or is_miss)
+
+        if ev.get("elapsed") not in (None, ""):
+            el_us = float(ev["elapsed"])
+            if math.isfinite(el_us):
+                if is_hit:
+                    acc["sum_hit_elapsed"] += el_us
+                    acc["cnt_hit_elapsed"] += 1
+                elif is_miss:
+                    acc["sum_miss_elapsed"] += el_us
+                    acc["cnt_miss_elapsed"] += 1
+                slot = log_hist_slot_u16(el_us)
+                if slot is not None:
+                    sk = str(slot)
+                    acc["elapsed_hist"][sk] = acc["elapsed_hist"].get(sk, 0) + 1
+
+        waf_low = _flag_lower(ev.get("waf"))
+        if waf_low not in ("", "-"):
+            acc["waf_sample_cnt"] += 1
+        waf_sig = str(ev.get("waf_sig") or "")
+        if waf_sig:
+            acc["waf_sig_cnt"] += 1
+            if "verified-bot." in waf_sig.lower():
+                acc["verified_bots"] += 1
+        if waf_low in ("1", "true"):
+            acc["waf_inspected"] += 1
+            waf_resp = str(ev.get("waf_resp") or "")
+            if waf_resp == "406":
+                acc["waf_blocked"] += 1
+            elif waf_sig and _has_attack_waf_sig(waf_sig):
+                acc["waf_logged"] += 1
+            elif waf_resp == "200":
+                acc["waf_passed"] += 1
+
+        proto = str(ev.get("proto") or ev.get("protocol") or "").strip().upper()
+        if proto not in ("", "-", "NULL"):
+            acc["proto_sample_cnt"] += 1
+        if proto in ("3.0", "3", "HTTP/3", "HTTP/3.0", "H3"):
+            acc["http3_cnt"] += 1
+        elif proto in ("2.0", "2", "HTTP/2", "HTTP/2.0", "H2"):
+            acc["h2_cnt"] += 1
+        elif proto in ("1.1", "HTTP/1.1"):
+            acc["h11_cnt"] += 1
+
+        ssl = _flag_lower(ev.get("is_ssl"))
+        tls = str(ev.get("tls_version") or ev.get("tls") or "").strip().lower()
+        has_tls = tls not in ("", "-", "null")
+        if ssl in ("1", "true", "0", "false") or has_tls:
+            acc["tls_sample_cnt"] += 1
+        if ssl in ("1", "true") or (ssl not in ("0", "false") and has_tls):
+            acc["tls_cnt"] += 1
+
+        ipv6 = _flag_lower(ev.get("is_ipv6")) or _flag_lower(ev.get("ipv6"))
+        if ipv6 in ("1", "true", "0", "false"):
+            acc["ipv6_sample_cnt"] += 1
+            if ipv6 in ("1", "true"):
+                acc["ipv6_cnt"] += 1
+
+        if ev.get("_bot_name"):
+            acc["bot_requests"] += 1
+        if ev.get("ua"):
+            acc["ua_cnt"] += 1
+    return [buckets[k] for k in sorted(buckets)]
+
+
+def _insert_value_rollup(
+    sess: Any,
+    batch_id: str,
+    events: list[dict[str, Any]],
+    *,
+    state: str = "visible",
+    semantic_version: int = VALUE_SUMMARY_SEMANTIC_VERSION,
+) -> None:
+    rows = _build_value_summary_rows(batch_id, events, state=state, semantic_version=semantic_version)
+    if native_available() and native_abi_version() >= 8 and state == "visible" and semantic_version == 1:
+        raw_lines = [json.dumps({**ev, "event_id": str(uuid4())}).encode("utf-8") for ev in events]
+        prepared = prepare_request_batch(
+            _SVC, [{"source_object_key": "src.log", "source_object_version": "v1", "raw_lines": raw_lines}], {}
+        )
+        fin = finalize_request_batch(
+            prepared,
+            list(range(len(raw_lines))),
+            batch_id,
+            flags=(FINALIZE_FLAG_EMIT_PROJECTIONS | FINALIZE_FLAG_EMIT_DERIVED_RB | FINALIZE_FLAG_EMIT_VALUE_ROLLUP),
+            derived_batch_uuids={"value_summary": batch_id},
+            omit_projections_json=True,
+        )
+        assert fin is not None and "value_summary" in fin.derived_rb
+        val_out = fin.derived_rb["value_summary"]
+        raw_rb = zstd.ZstdDecompressor().decompress(val_out.rb_zstd, max_output_size=val_out.uncomp_bytes)
+        sess.query(f"INSERT INTO {VALUE_SUMMARY_TABLE} FORMAT RowBinary", data=raw_rb)
+        return
+    payload = "\n".join(json.dumps(r) for r in rows)
+    sess.query(f"INSERT INTO {VALUE_SUMMARY_TABLE} FORMAT JSONEachRow\n{payload}")
+
+
+def _sample_batch_a() -> list[dict[str, Any]]:
+    return [
+        {
+            "timestamp": "2026-12-20T10:00:10Z",
+            "url": "/hit-shield",
+            "cache": "HIT",
+            "status": "200",
+            "resp_bytes": "1200",
+            "elapsed": "12000",
+            "is_shield": "true",
+            "waf": "1",
+            "waf_resp": "200",
+            "waf_sig": "bot-analysis, verified-bot.googlebot",
+            "proto": "HTTP/3",
+            "is_ssl": "true",
+            "is_ipv6": "true",
+            "_bot_name": "Googlebot",
+            "ua": "Googlebot/2.1",
+        },
+        {
+            "timestamp": "2026-12-20T10:00:25Z",
+            "url": "/miss-edge",
+            "cache": "MISS-CLUSTER",
+            "status": "200",
+            "bytes": "800",
+            "elapsed": "80000",
+            "edge": "false",
+            "waf": "true",
+            "waf_resp": "406",
+            "waf_sig": "SQLI",
+            "protocol": "2.0",
+            "tls_version": "TLSv1.3",
+            "ipv6": "0",
+        },
+        {
+            "timestamp": "2026-12-20T10:00:40Z",
+            "url": "/pass-zero",
+            "cache": "PASS",
+            "status": "502",
+            "resp_bytes": "500",
+            "elapsed": "0",
+            "waf": "1",
+            "waf_resp": "200",
+            "waf_sig": "bot-analysis, xss",
+            "proto": "1.1",
+            "is_ssl": "false",
+            "is_ipv6": "false",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:05Z",
+            "url": "/synth-other",
+            "cache": "SYNTH",
+            "status": "200",
+            "resp_bytes": "300",
+            "elapsed": "500",
+            "waf": "0",
+            "proto": "QUIC",
+            "tls": "TLSv1.2",
+            "is_ipv6": "1",
+            "ua": "curl/8.0",
+        },
+    ]
+
+
+def _sample_batch_b() -> list[dict[str, Any]]:
+    return [
+        {
+            "timestamp": "2026-12-20T10:00:50Z",
+            "url": "/hit-b",
+            "cache": "HIT",
+            "status": "200",
+            "resp_bytes": "400",
+            "elapsed": "4500",
+            "is_shield": "0",
+            "waf": "false",
+            "proto": "2.0",
+            "is_ssl": "1",
+            "is_ipv6": "0",
+        },
+        {
+            "timestamp": "2026-12-20T10:01:30Z",
+            "url": "/err-b",
+            "cache": "ERROR",
+            "status": "503",
+            "resp_bytes": "100",
+            "elapsed": "250000",
+            "waf": "1",
+            "waf_resp": "200",
+            "waf_sig": "site.custom_rule",
+            "proto": "3.0",
+            "is_ssl": "true",
+            "is_ipv6": "1",
+        },
+    ]
+
+
+def test_log_hist_slot_midpoint_and_percentiles() -> None:
+    assert log_hist_slot_u16(float("nan")) is None
+    assert log_hist_slot_u16(float("inf")) is None
+    assert log_hist_slot_u16(0.0) == 0
+    assert log_hist_slot_u16(-12.5) == 0
+    assert log_hist_slot_u16(1e-9) == 1
+    assert log_hist_slot_u16(100.0) == 256
+    assert log_hist_slot_u16(1e18) == 2047
+
+    assert hist_slot_midpoint_us(0) == 0.0
+    assert hist_slot_midpoint_us(256) == pytest.approx(100.0 * (600_000.0 ** (0.5 / 672.0)))
+
+    for val in (100.0, 500.0, 12_000.0, 80_000.0, 5_000_000.0):
+        slot = log_hist_slot_u16(val)
+        assert slot is not None
+        mid = hist_slot_midpoint_us(slot)
+        assert abs(mid - val) / val < 0.02
+
+    assert hist_percentiles_ms({}, (0.5, 0.95, 0.99)) == (None, None, None)
+
+    merged = merge_elapsed_hist(
+        [
+            {"elapsed_hist": {"0": 1, "256": 2}},
+            {"elapsed_hist": {256: 1, "500": 2}},
+            {"elapsed_hist": None},
+        ]
+    )
+    assert merged == {0: 1, 256: 3, 500: 2}
+    expanded = [hist_slot_midpoint_us(k) / 1000.0 for k, cnt in sorted(merged.items()) for _ in range(cnt)]
+    expected = tuple(_common.percentiles(expanded, (0.5, 0.95, 0.99)))
+    got = hist_percentiles_ms(merged, (0.5, 0.95, 0.99))
+    assert got == pytest.approx(expected)
+
+
+def test_query_value_rollup_rejects_bad_bucket_granularity() -> None:
+    class _NeverClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            raise AssertionError("should fail closed before querying ClickHouse")
+
+    svc = _make_service(_NeverClient())
+    s = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    e = datetime(2026, 12, 20, 10, 2, tzinfo=UTC)
+    assert query_value_rollup_buckets(svc, s, e, 30, {"overview"}) is None
+    assert query_value_rollup_buckets(svc, s, e, 90, {"overview"}) is None
+    assert query_value_rollup_buckets(svc, e, s, 60, {"overview"}) is None
+
+
+def test_value_rollup_default_off_keeps_raw_sql(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_perf_memo()
+    monkeypatch.delenv("HIGH_SCALE_VALUE_ROLLUP_READ", raising=False)
+    assert value_rollup_read_enabled() is False
+
+    class _FakeRealClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            return []
+
+    client = _FakeRealClient()
+    req = ValueSummaryRequest(filters={}, chart_interval="1 minute")
+    value_summary(
+        _make_service(client),
+        req,
+        "2026-12-20T10:00:00Z",
+        "2026-12-20T10:05:00Z",
+        sections=_ALL_VALUE_NO_IO,
+    )
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in client.calls)
+    assert not any(VALUE_SUMMARY_TABLE in sql for sql in client.calls)
+
+
+def test_value_rollup_chdb_parity_and_merge_across_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    batch_a = str(uuid4())
+    batch_b = str(uuid4())
+    batch_pending_val = str(uuid4())
+    events_a = _sample_batch_a()
+    events_b = _sample_batch_b()
+    pending_events = [
+        {
+            "timestamp": "2026-12-20T10:00:30Z",
+            "url": "/pending",
+            "cache": "HIT",
+            "status": "200",
+            "resp_bytes": "999999",
+            "elapsed": "999999",
+        }
+    ]
+
+    with _isolated_chdb() as sess:
+        _insert_publication(sess, batch_a, "request", state="visible")
+        _insert_publication(sess, batch_a, "request_aggregate", state="visible")
+        _insert_publication(sess, batch_a, "value_summary", state="visible")
+        _insert_request_facts(sess, batch_a, events_a, state="visible")
+        _insert_status_aggregates(sess, batch_a, events_a, state="visible")
+        _insert_value_rollup(sess, batch_a, events_a, state="visible")
+
+        _insert_publication(sess, batch_b, "request", state="visible")
+        _insert_publication(sess, batch_b, "request_aggregate", state="visible")
+        _insert_publication(sess, batch_b, "value_summary", state="visible")
+        _insert_request_facts(sess, batch_b, events_b, state="visible")
+        _insert_status_aggregates(sess, batch_b, events_b, state="visible")
+        _insert_value_rollup(sess, batch_b, events_b, state="visible")
+
+        # Stale pending row in value_minute_summary (updated_at in the past) must be fenced out without blocking reads.
+        _insert_publication(
+            sess,
+            batch_pending_val,
+            "value_summary",
+            state="pending",
+            updated_at="2026-12-20 09:00:00.000",
+        )
+        _insert_value_rollup(sess, batch_pending_val, pending_events, state="pending")
+
+        monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+        raw_client = _ChdbRealClient(sess)
+        rollup_client = _ChdbRealClient(sess)
+
+        for interval in ("1 minute", "1 day"):
+            req = ValueSummaryRequest(filters={}, chart_interval=interval)
+            monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "0")
+            raw_res = value_summary(
+                _make_service(raw_client),
+                req,
+                "2026-12-20T10:00:00Z",
+                "2026-12-20T10:02:00Z",
+                sections=_ALL_VALUE_NO_IO,
+            )
+            monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+            rollup_res = value_summary(
+                _make_service(rollup_client),
+                req,
+                "2026-12-20T10:00:00Z",
+                "2026-12-20T10:02:00Z",
+                sections=_ALL_VALUE_NO_IO,
+            )
+
+            assert rollup_res.overview == raw_res.overview
+            assert rollup_res.caching == raw_res.caching
+            assert rollup_res.security == raw_res.security
+            assert rollup_res.bots == raw_res.bots
+            assert rollup_res.network == raw_res.network
+            assert rollup_res.performance is not None and raw_res.performance is not None
+            assert rollup_res.performance.avg_hit_latency_ms == raw_res.performance.avg_hit_latency_ms
+            assert rollup_res.performance.avg_miss_latency_ms == raw_res.performance.avg_miss_latency_ms
+            assert rollup_res.performance.cache_accel_factor == raw_res.performance.cache_accel_factor
+            assert rollup_res.performance.total_requests == raw_res.performance.total_requests
+            assert rollup_res.performance.latency_time_series == raw_res.performance.latency_time_series
+            assert rollup_res.performance.p99_latency_ms is not None
+            assert raw_res.performance.p99_latency_ms is not None
+            rel_err = abs(rollup_res.performance.p99_latency_ms - raw_res.performance.p99_latency_ms) / max(
+                1.0, raw_res.performance.p99_latency_ms
+            )
+            assert rel_err < 0.03
+
+        assert any(VALUE_SUMMARY_TABLE in sql and "value:rollup_buckets" in sql for sql in rollup_client.calls)
+        assert not any("FROM request_facts" in sql and "combined_buckets" in sql for sql in rollup_client.calls)
+        assert not any("value:p99" in sql for sql in rollup_client.calls)
+        assert not any("value:bots" in sql for sql in rollup_client.calls)
+
+        # io alongside other sections still scans request_facts only for io_*.
+        mixed_client = _ChdbRealClient(sess)
+        mixed_res = value_summary(
+            _make_service(mixed_client),
+            ValueSummaryRequest(filters={}, chart_interval="1 minute"),
+            "2026-12-20T10:00:00Z",
+            "2026-12-20T10:02:00Z",
+            sections={*_ALL_VALUE_NO_IO, "io"},
+        )
+        assert mixed_res.io is not None
+        assert any("value:rollup_buckets" in sql for sql in mixed_client.calls)
+        assert any("value:io_series" in sql for sql in mixed_client.calls)
+        assert not any("FROM request_facts" in sql and "combined_buckets" in sql for sql in mixed_client.calls)
+
+        # io alone skips rollup coverage and rollup buckets completely.
+        io_only_client = _ChdbRealClient(sess)
+        value_summary(
+            _make_service(io_only_client),
+            ValueSummaryRequest(filters={}, chart_interval="1 minute"),
+            "2026-12-20T10:00:00Z",
+            "2026-12-20T10:02:00Z",
+            sections={"io"},
+        )
+        assert not any(VALUE_SUMMARY_TABLE in sql for sql in io_only_client.calls)
+
+
+def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+    monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+
+    def _run_case(
+        setup_fn: Any,
+        *,
+        start: str | None = "2026-12-20T10:00:00Z",
+        end: str | None = "2026-12-20T10:02:00Z",
+        filters: dict[str, Any] | None = None,
+    ) -> tuple[Any, list[str]]:
+        with _isolated_chdb() as sess:
+            setup_fn(sess)
+            client = _ChdbRealClient(sess)
+            res = value_summary(
+                _make_service(client),
+                ValueSummaryRequest(filters=filters or {}, chart_interval="1 minute"),
+                start,
+                end,
+                sections=_ALL_VALUE_NO_IO,
+            )
+            return res, client.calls
+
+    def _seed_full(sess: Any) -> None:
+        bid = str(uuid4())
+        events = _sample_batch_a()
+        _insert_publication(sess, bid, "request")
+        _insert_publication(sess, bid, "request_aggregate")
+        _insert_publication(sess, bid, "value_summary")
+        _insert_request_facts(sess, bid, events)
+        _insert_status_aggregates(sess, bid, events)
+        _insert_value_rollup(sess, bid, events)
+
+    # 1. Filtered query skips value_minute_summary completely.
+    _, calls = _run_case(_seed_full, filters={"country": ["US"]})
+    assert not any(VALUE_SUMMARY_TABLE in sql for sql in calls)
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+
+    # 2. Partial-minute windows and unbounded windows fail closed to raw.
+    for s, e in (
+        ("2026-12-20T10:00:15Z", "2026-12-20T10:02:00Z"),
+        ("2026-12-20T10:00:00Z", "2026-12-20T10:01:30Z"),
+        (None, "2026-12-20T10:02:00Z"),
+        ("2026-12-20T10:00:00Z", None),
+    ):
+        _, calls = _run_case(_seed_full, start=s, end=e)
+        assert not any(VALUE_SUMMARY_TABLE in sql for sql in calls)
+        assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+
+    # 3. Missing minute in value_minute_summary falls back to raw.
+    def _seed_missing_minute(sess: Any) -> None:
+        bid = str(uuid4())
+        events = _sample_batch_a()
+        only_min_0 = [ev for ev in events if str(ev["timestamp"]).startswith("2026-12-20T10:00:")]
+        _insert_publication(sess, bid, "request")
+        _insert_publication(sess, bid, "request_aggregate")
+        _insert_publication(sess, bid, "value_summary")
+        _insert_request_facts(sess, bid, events)
+        _insert_status_aggregates(sess, bid, events)
+        _insert_value_rollup(sess, bid, only_min_0)
+
+    res, calls = _run_case(_seed_missing_minute)
+    assert any("value:rollup_coverage" in sql for sql in calls)
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert res.overview is not None and res.overview.total_requests == 4
+
+    # 4. Partial batch missing in the same minute (val_reqs < agg_reqs) falls back to raw.
+    def _seed_short_minute(sess: Any) -> None:
+        b1, b2 = str(uuid4()), str(uuid4())
+        ev1, ev2 = _sample_batch_a(), _sample_batch_b()
+        for bid, evs in ((b1, ev1), (b2, ev2)):
+            _insert_publication(sess, bid, "request")
+            _insert_publication(sess, bid, "request_aggregate")
+            _insert_request_facts(sess, bid, evs)
+            _insert_status_aggregates(sess, bid, evs)
+        _insert_publication(sess, b1, "value_summary")
+        _insert_value_rollup(sess, b1, ev1)
+
+    res, calls = _run_case(_seed_short_minute)
+    assert any("value:rollup_coverage" in sql for sql in calls)
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert res.overview is not None and res.overview.total_requests == 6
+
+    # 5. Legacy/unknown semantic_version (0 and 2) falls back to raw.
+    for bad_ver in (0, 2):
+
+        def _seed_bad_semver(sess: Any, ver: int = bad_ver) -> None:
+            bid = str(uuid4())
+            events = _sample_batch_a()
+            _insert_publication(sess, bid, "request")
+            _insert_publication(sess, bid, "request_aggregate")
+            _insert_publication(sess, bid, "value_summary")
+            _insert_request_facts(sess, bid, events)
+            _insert_status_aggregates(sess, bid, events)
+            _insert_value_rollup(sess, bid, events, semantic_version=ver)
+
+        res, calls = _run_case(_seed_bad_semver)
+        assert any("value:rollup_coverage" in sql for sql in calls)
+        assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+        assert res.overview is not None and res.overview.total_requests == 4
+
+    # 6. Recent pending batch in value_minute_summary falls back to raw.
+    def _seed_recent_pending(sess: Any) -> None:
+        _seed_full(sess)
+        pbid = str(uuid4())
+        _insert_publication(sess, pbid, "value_summary", state="pending")
+        _insert_value_rollup(sess, pbid, _sample_batch_b(), state="pending")
+
+    res, calls = _run_case(_seed_recent_pending)
+    assert any("value:rollup_coverage" in sql for sql in calls)
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert res.overview is not None and res.overview.total_requests == 4
+
+    # 7. Empty rollup tables while raw facts exist fall back to raw.
+    def _seed_raw_only(sess: Any) -> None:
+        bid = str(uuid4())
+        events = _sample_batch_a()
+        _insert_publication(sess, bid, "request")
+        _insert_request_facts(sess, bid, events)
+
+    res, calls = _run_case(_seed_raw_only)
+    assert any("value:rollup_coverage" in sql for sql in calls)
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert res.overview is not None and res.overview.total_requests == 4
+
+    # 8. Rows lacking status (val_reqs > agg_reqs) still serve from value_minute_summary.
+    def _seed_missing_status_field(sess: Any) -> None:
+        bid = str(uuid4())
+        events = [{**_sample_batch_a()[0], "status": ""}]
+        _insert_publication(sess, bid, "request")
+        _insert_publication(sess, bid, "request_aggregate")
+        _insert_publication(sess, bid, "value_summary")
+        _insert_request_facts(sess, bid, events)
+        _insert_status_aggregates(sess, bid, events)
+        _insert_value_rollup(sess, bid, events)
+
+    res, calls = _run_case(_seed_missing_status_field)
+    assert any("value:rollup_buckets" in sql for sql in calls)
+    assert not any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert res.overview is not None and res.overview.total_requests == 1
+
+
+def test_value_rollup_cache_key_isolates_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_perf_memo()
+    monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 60.0)
+
+    class _CountingRealClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            return []
+
+    req = ValueSummaryRequest(filters={}, chart_interval="1 minute")
+    client = _CountingRealClient()
+
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "0")
+    value_summary(_make_service(client), req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z", sections={"overview"})
+    calls_after_off = len(client.calls)
+
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+    value_summary(_make_service(client), req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z", sections={"overview"})
+    assert len(client.calls) > calls_after_off
+    assert any("value:rollup_coverage" in sql for sql in client.calls[calls_after_off:])

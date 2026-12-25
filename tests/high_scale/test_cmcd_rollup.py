@@ -1,0 +1,1349 @@
+"""Parity, publication-fence, and fail-closed fallback tests for CMCD minute rollup reads."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import zstandard as zstd
+
+from backend.core.clickhouse.constants import (
+    CMCD_DIMS_TABLE,
+    CMCD_SESSION_MINUTE_TABLE,
+    CMCD_SUMMARY_TABLE,
+    cmcd_rollup_read_enabled,
+)
+from backend.core.clickhouse.rowbinary import encode_rowbinary
+from backend.high_scale import cmcd as hs_cmcd
+from backend.high_scale._native import finalize_request_batch, native_available, prepare_request_batch
+from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql, publication_batch_uuid
+from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id, build_cmcd_projection_key
+from backend.high_scale.ingest_controller.service import _ORIGIN_COLUMNS
+from backend.models.analytics import CmcdAggregatesResponse, CmcdRequest
+from tests.high_scale._ch_test_helpers import ALL_FIELDS, make_ch_test_service
+
+pytestmark = pytest.mark.no_postgres
+
+SQL_ROOT = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+_SERVICE_ID = "svc-cmcd-rollup"
+_ALL_SECTIONS = {
+    "overview",
+    "sessions_ts",
+    "buffer_health_ts",
+    "bitrate_ts",
+    "throughput_ts",
+    "startup_ts",
+    "session_duration_dist",
+    "top_content",
+    "rebuffer_by_country",
+    "rebuffer_by_asn",
+    "object_type_dist",
+    "streaming_format_dist",
+    "bitrate_ladder",
+    "stream_type_dist",
+}
+_CMCD_DOMAINS = ("cmcd", "cmcd_summary", "cmcd_dims", "cmcd_session_minute")
+_DOMAIN_TABLES = {
+    "cmcd": "cmcd_projection_facts",
+    "cmcd_summary": CMCD_SUMMARY_TABLE,
+    "cmcd_dims": CMCD_DIMS_TABLE,
+    "cmcd_session_minute": CMCD_SESSION_MINUTE_TABLE,
+}
+
+
+@contextmanager
+def _isolated_chdb() -> Iterator[tuple[Any, str]]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"r45_cmcd_r_{uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            for filename in ("publication_schema.sql", "cmcd_schema.sql", "cmcd_rollup_schema.sql"):
+                ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
+                cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
+                for stmt in cleaned.split(";"):
+                    if stmt.strip():
+                        db.query(stmt.strip())
+            yield db, db_name
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def _ch_type(val: Any) -> str:
+    if isinstance(val, bool):
+        return "UInt8"
+    if isinstance(val, int):
+        return "Int64"
+    if isinstance(val, float):
+        return "Float64"
+    if isinstance(val, datetime):
+        return "DateTime64(3, 'UTC')"
+    return "String"
+
+
+def _ch_literal(val: Any, ch_type: str) -> str:
+    if val is None:
+        return "NULL"
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, datetime):
+        utc_dt = val.astimezone(UTC) if val.tzinfo is not None else val.replace(tzinfo=UTC)
+        return f"toDateTime64('{utc_dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+    if ch_type.startswith("DateTime64"):
+        return f"toDateTime64('{val}', 3, 'UTC')"
+    if ch_type.startswith("UInt") or ch_type.startswith("Int") or ch_type == "Float64":
+        return str(val)
+    escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+_PARAM_TOKEN_RE = re.compile(r"\{([a-zA-Z0-9_]+):([^}]+)\}")
+
+
+def _substitute_params(sql: str, params: dict[str, Any]) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        name, ch_type = match.group(1), match.group(2)
+        if name not in params:
+            return match.group(0)
+        return _ch_literal(params[name], ch_type)
+
+    return _PARAM_TOKEN_RE.sub(_repl, sql)
+
+
+class _ChdbClient:
+    def __init__(self, db: Any) -> None:
+        self._db = db
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        bound = dict(params or {})
+        self.calls.append((sql, bound))
+        rendered = _substitute_params(sql, bound)
+        raw = str(self._db.query(rendered, "JSON")).strip()
+        if not raw:
+            return []
+        return json.loads(raw).get("data", [])
+
+
+def _domain_uuids(service_id: str, manifest_id: str) -> dict[str, str]:
+    return {
+        dom: publication_batch_uuid(service_id, dom, "1", build_batch_id_from_manifest_id(f"{manifest_id}:{dom}"))
+        for dom in _CMCD_DOMAINS
+    }
+
+
+def _insert_publication(
+    db: Any,
+    service_id: str,
+    domain: str,
+    batch_id: str,
+    *,
+    state: str = "visible",
+    manifest_version: int = 1,
+    rows: int = 1,
+    updated_at: datetime | None = None,
+) -> None:
+    ts = updated_at or datetime.now(UTC)
+    ts_sql = f"toDateTime64('{ts.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+    db.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+        "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+        f"('{batch_id}', '{service_id}', '{domain}', '1', 'sha256:00', {rows}, {rows}, 1, "
+        f"'{state}', {manifest_version}, {ts_sql})"
+    )
+
+
+def _blake2b_64_be(text: str) -> int:
+    return int.from_bytes(hashlib.blake2b(text.encode("utf-8"), digest_size=8).digest(), "big")
+
+
+def _log_hist_slot_u16(val: float) -> int | None:
+    if not math.isfinite(val):
+        return None
+    if val <= 0.0:
+        return 0
+    raw_slot = math.floor((math.log(val / 100.0) / math.log(600_000.0)) * 672.0)
+    return max(1, min(2047, raw_slot + 256))
+
+
+def _cmcd_bool(cm: dict[str, Any], key: str) -> bool | None:
+    val = cm.get(key)
+    if val is None or val == "":
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val in ("true", "1", "True", "TRUE")
+    return False
+
+
+def _cmcd_float(cm: dict[str, Any], key: str) -> float | None:
+    val = cm.get(key)
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _ladder_tier(br: float) -> int:
+    if br < 1000.0:
+        return 1
+    if br < 2500.0:
+        return 2
+    if br < 5000.0:
+        return 3
+    if br < 10000.0:
+        return 4
+    return 5
+
+
+def _py_build_cmcd_tables(
+    service_id: str,
+    wires: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Mirror compute/hs-fast/src/cmcd_rollup.rs and cmcd_projection_facts for chdb parity tests."""
+    raw_rows: list[dict[str, Any]] = []
+    summaries: dict[tuple[datetime, str], dict[str, Any]] = {}
+    dims: dict[tuple[datetime, str, str], dict[str, Any]] = {}
+    sessions: dict[tuple[datetime, int, str, str, int, str, str], dict[str, Any]] = {}
+
+    for wire in wires:
+        cm = wire.get("cmcd")
+        if not isinstance(cm, dict) or not any(v not in (None, "") for v in cm.values()):
+            continue
+        ts = datetime.fromisoformat(str(wire["timestamp"]).replace("Z", "+00:00")).astimezone(UTC)
+        event_ms = int(ts.timestamp() * 1000)
+        bkt = ts.replace(second=0, microsecond=0)
+        eid = str(uuid4())
+        proj_key = build_cmcd_projection_key({"request_event_id": eid})
+        country = str(wire.get("country") or "").strip()
+        raw_asn = wire.get("asn")
+        asn_opt = int(raw_asn) if isinstance(raw_asn, int) and not isinstance(raw_asn, bool) and raw_asn > 0 else None
+        raw_rows.append(
+            {
+                "service_id": service_id,
+                "projection_key": proj_key,
+                "request_event_id": eid,
+                "event_timestamp": ts,
+                "cmcd": {str(k): str(v) for k, v in cm.items() if v is not None},
+                "country": country,
+                "asn": asn_opt,
+            }
+        )
+
+        sid = str(cm.get("sid") or cm.get("cmcd_sid") or "")
+        if not (sid or "br" in cm or "bl" in cm or "ot" in cm):
+            continue
+        cid = str(cm.get("cid") or "")
+        ot = str(cm.get("ot") or "")
+        sf = str(cm.get("sf") or "")
+        st = str(cm.get("st") or "")
+        is_video = ot == "v"
+        bl = _cmcd_float(cm, "bl")
+        br = _cmcd_float(cm, "br")
+        mtp = _cmcd_float(cm, "mtp")
+        tb = _cmcd_float(cm, "tb")
+        bs = _cmcd_bool(cm, "bs")
+        su = _cmcd_bool(cm, "su")
+        asn = asn_opt or 0
+
+        pres = 0
+        for cond, bit in (
+            (bl is not None, 0),
+            (br is not None, 1),
+            (bs is not None, 2),
+            (mtp is not None, 3),
+            (bool(ot), 4),
+            (bool(sf), 5),
+            (bool(st), 6),
+            (su is not None, 7),
+            (tb is not None, 8),
+            (bool(cid), 9),
+            (bool(country), 10),
+            (asn > 0, 11),
+            (not sid, 12),
+        ):
+            if cond:
+                pres |= 1 << bit
+        bs_true = 1 if bs is True else 0
+        su_true = 1 if su is True else 0
+
+        s_acc = summaries.setdefault(
+            (bkt, ot),
+            {
+                "bucket_start": bkt,
+                "ot": ot,
+                "semantic_version": 1,
+                "events": 0,
+                "presence_bits": 0,
+                "bs_true_cnt": 0,
+                "su_true_cnt": 0,
+                "br_sum": 0.0,
+                "br_cnt": 0,
+                "bl_sum": 0.0,
+                "bl_cnt": 0,
+                "util_sum": 0.0,
+                "util_cnt": 0,
+                "bl_hist": {},
+                "mtp_hist": {},
+            },
+        )
+        s_acc["events"] += 1
+        s_acc["presence_bits"] |= pres
+        s_acc["bs_true_cnt"] += bs_true
+        s_acc["su_true_cnt"] += su_true
+        if br is not None:
+            s_acc["br_sum"] += br
+            s_acc["br_cnt"] += 1
+            if tb is not None and tb > 0.0:
+                s_acc["util_sum"] += br / tb
+                s_acc["util_cnt"] += 1
+        if bl is not None:
+            s_acc["bl_sum"] += bl
+            s_acc["bl_cnt"] += 1
+            slot = _log_hist_slot_u16(bl)
+            if slot is not None:
+                s_acc["bl_hist"][slot] = s_acc["bl_hist"].get(slot, 0) + 1
+        mtp_slot = _log_hist_slot_u16(mtp) if mtp is not None else None
+        if mtp_slot is not None:
+            s_acc["mtp_hist"][mtp_slot] = s_acc["mtp_hist"].get(mtp_slot, 0) + 1
+
+        for dim_name, dim_val in (("ot", ot), ("sf", sf), ("st", st)):
+            if dim_val:
+                d_acc = dims.setdefault(
+                    (bkt, dim_name, dim_val),
+                    {
+                        "bucket_start": bkt,
+                        "dimension": dim_name,
+                        "value": dim_val,
+                        "semantic_version": 1,
+                        "request_count": 0,
+                        "bs_true_cnt": 0,
+                        "br_sum": 0.0,
+                        "br_cnt": 0,
+                    },
+                )
+                d_acc["request_count"] += 1
+        ladder_bit = 0
+        if br is not None and br > 0.0 and (is_video or not ot):
+            tier = _ladder_tier(br)
+            if is_video:
+                ladder_bit = 1 << (tier - 1)
+                val = str(tier)
+            else:
+                ladder_bit = 1 << (tier + 4)
+                val = f"all:{tier}"
+            d_acc = dims.setdefault(
+                (bkt, "ladder", val),
+                {
+                    "bucket_start": bkt,
+                    "dimension": "ladder",
+                    "value": val,
+                    "semantic_version": 1,
+                    "request_count": 0,
+                    "bs_true_cnt": 0,
+                    "br_sum": 0.0,
+                    "br_cnt": 0,
+                },
+            )
+            d_acc["request_count"] += 1
+            d_acc["bs_true_cnt"] += bs_true
+            d_acc["br_sum"] += br
+            d_acc["br_cnt"] += 1
+
+        if sid:
+            sid_h = _blake2b_64_be(sid)
+            skey = (bkt, sid_h, cid, country, asn, sf, st)
+            m_acc = sessions.setdefault(
+                skey,
+                {
+                    "bucket_start": bkt,
+                    "sid_h": sid_h,
+                    "cid": cid,
+                    "country": country,
+                    "asn": asn,
+                    "sf": sf,
+                    "st": st,
+                    "semantic_version": 1,
+                    "first_ts_ms": event_ms,
+                    "last_ts_ms": event_ms,
+                    "events": 0,
+                    "bs_true_cnt": 0,
+                    "ladder_mask": 0,
+                    "br_sum_v": 0.0,
+                    "br_cnt_v": 0,
+                    "br_sum_all": 0.0,
+                    "br_cnt_all": 0,
+                    "bl_sum_v": 0.0,
+                    "bl_cnt_v": 0,
+                    "bl_sum_all": 0.0,
+                    "bl_cnt_all": 0,
+                    "mtp_hist_v": {},
+                    "mtp_hist_all": {},
+                },
+            )
+            m_acc["first_ts_ms"] = min(m_acc["first_ts_ms"], event_ms)
+            m_acc["last_ts_ms"] = max(m_acc["last_ts_ms"], event_ms)
+            m_acc["events"] += 1
+            m_acc["bs_true_cnt"] += bs_true
+            m_acc["ladder_mask"] |= ladder_bit
+            if br is not None:
+                m_acc["br_sum_all"] += br
+                m_acc["br_cnt_all"] += 1
+                if is_video:
+                    m_acc["br_sum_v"] += br
+                    m_acc["br_cnt_v"] += 1
+            if bl is not None:
+                m_acc["bl_sum_all"] += bl
+                m_acc["bl_cnt_all"] += 1
+                if is_video:
+                    m_acc["bl_sum_v"] += bl
+                    m_acc["bl_cnt_v"] += 1
+            if mtp_slot is not None:
+                m_acc["mtp_hist_all"][mtp_slot] = m_acc["mtp_hist_all"].get(mtp_slot, 0) + 1
+                if is_video:
+                    m_acc["mtp_hist_v"][mtp_slot] = m_acc["mtp_hist_v"].get(mtp_slot, 0) + 1
+    return raw_rows, list(summaries.values()), list(dims.values()), list(sessions.values())
+
+
+def _insert_domain_rows(
+    db: Any,
+    tmp_path: Path,
+    service_id: str,
+    dom: str,
+    rows: list[dict[str, Any]],
+    batch_uuid: str,
+    *,
+    row_state: str = "visible",
+    pub_state: str = "visible",
+) -> None:
+    if not rows:
+        return
+    if dom == "cmcd":
+        table = "cmcd_projection_facts"
+        cols = [
+            "service_id",
+            "projection_key",
+            "request_event_id",
+            "event_timestamp",
+            "batch_id",
+            "publication_state",
+            "cmcd",
+            "country",
+            "asn",
+        ]
+        mapped = [
+            (
+                service_id,
+                r["projection_key"],
+                r["request_event_id"],
+                r["event_timestamp"],
+                batch_uuid,
+                row_state,
+                r["cmcd"],
+                r["country"],
+                r["asn"],
+            )
+            for r in rows
+        ]
+    else:
+        table, metric_cols = _ORIGIN_COLUMNS[dom]
+        cols = ["service_id", "bucket_start", *metric_cols, "batch_id", "publication_state"]
+        mapped = [(service_id, r["bucket_start"], *(r[c] for c in metric_cols), batch_uuid, row_state) for r in rows]
+    raw_rb = encode_rowbinary(table, cols, mapped)
+    rb_file = tmp_path / f"{dom}_{uuid4().hex[:8]}.rb"
+    rb_file.write_bytes(raw_rb)
+    db.query(f"INSERT INTO {table} ({', '.join(cols)}) FROM INFILE '{rb_file}' FORMAT RowBinary")
+    _insert_publication(db, service_id, dom, batch_uuid, state=pub_state, rows=len(rows))
+
+
+def _ingest_batch(
+    db: Any,
+    tmp_path: Path,
+    service_id: str,
+    manifest_id: str,
+    wires: list[dict[str, Any]],
+    *,
+    emit_domains: tuple[str, ...] = _CMCD_DOMAINS,
+    pub_states: dict[str, str] | None = None,
+    row_states: dict[str, str] | None = None,
+) -> dict[str, str]:
+    uuids = _domain_uuids(service_id, manifest_id)
+    if native_available():
+        req_uuid = str(uuid4())
+        raw = "\n".join(json.dumps(w) for w in wires).encode("utf-8")
+        dctx = zstd.ZstdDecompressor()
+        with prepare_request_batch(
+            [(f"raw/{manifest_id}.log", "v1", raw)], service_id=service_id, transform_version="t1"
+        ) as prep:
+            assert prep is not None
+            fin = finalize_request_batch(
+                prep,
+                tuple(range(len(prep.sources))),
+                req_uuid,
+                emit_projections=True,
+                derived_batch_uuids=uuids,
+                omit_projections_json=True,
+                emit_cmcd_rollup=True,
+            )
+            assert fin is not None
+            for dom in emit_domains:
+                got = fin.derived_rb.get(dom)
+                if got is None or got.row_count == 0:
+                    continue
+                raw_rb = dctx.decompress(got.rb_zstd, max_output_size=got.uncomp_bytes)
+                if dom == "cmcd":
+                    table = "cmcd_projection_facts"
+                    cols = [
+                        "service_id",
+                        "projection_key",
+                        "request_event_id",
+                        "event_timestamp",
+                        "batch_id",
+                        "publication_state",
+                        "cmcd",
+                        "country",
+                        "asn",
+                    ]
+                else:
+                    table, metric_cols = _ORIGIN_COLUMNS[dom]
+                    cols = ["service_id", "bucket_start", *metric_cols, "batch_id", "publication_state"]
+                rb_file = tmp_path / f"{dom}_{uuid4().hex[:8]}.rb"
+                rb_file.write_bytes(raw_rb)
+                db.query(f"INSERT INTO {table} ({', '.join(cols)}) FROM INFILE '{rb_file}' FORMAT RowBinary")
+                if row_states and row_states.get(dom) == "pending":
+                    db.query(
+                        f"ALTER TABLE {table} UPDATE publication_state = 'pending' "
+                        f"WHERE batch_id = '{uuids[dom]}' SETTINGS mutations_sync = 2"
+                    )
+                p_state = (pub_states or {}).get(dom, "visible")
+                _insert_publication(db, service_id, dom, uuids[dom], state=p_state, rows=got.row_count)
+        return uuids
+
+    raw_rows, s_rows, d_rows, m_rows = _py_build_cmcd_tables(service_id, wires)
+    by_dom = {
+        "cmcd": raw_rows,
+        "cmcd_summary": s_rows,
+        "cmcd_dims": d_rows,
+        "cmcd_session_minute": m_rows,
+    }
+    for dom in emit_domains:
+        _insert_domain_rows(
+            db,
+            tmp_path,
+            service_id,
+            dom,
+            by_dom[dom],
+            uuids[dom],
+            row_state=(row_states or {}).get(dom, "visible"),
+            pub_state=(pub_states or {}).get(dom, "visible"),
+        )
+    return uuids
+
+
+def _multi_minute_wires(base: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    batch1 = [
+        # Minute 0: s1 video US/13335 rebuffer=true, s2 video GB/20940 bl=0, s3 audio DE/no-asn
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "url": "/seg/1.ts",
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "sid": "s1",
+                "cid": "vid1",
+                "ot": "v",
+                "sf": "h",
+                "st": "v",
+                "bl": "4000",
+                "br": "800",
+                "mtp": "2000",
+                "tb": "1600",
+                "bs": "true",
+                "su": "1",
+            },
+        },
+        {
+            "timestamp": (base + timedelta(seconds=20)).isoformat(),
+            "url": "/seg/2.ts",
+            "country": "GB",
+            "asn": 20940,
+            "cmcd": {
+                "sid": "s2",
+                "cid": "vid2",
+                "ot": "v",
+                "sf": "d",
+                "st": "l",
+                "bl": "0",
+                "br": "2000",
+                "mtp": "5000",
+                "tb": "4000",
+                "bs": "false",
+                "su": "0",
+            },
+        },
+        {
+            "timestamp": (base + timedelta(seconds=35)).isoformat(),
+            "url": "/seg/a1.m4a",
+            "country": "DE",
+            "cmcd": {
+                "sid": "s3",
+                "cid": "aud1",
+                "ot": "a",
+                "sf": "h",
+                "st": "v",
+                "bl": "9000",
+                "br": "128",
+                "mtp": "3000",
+                "tb": "256",
+            },
+        },
+        # Minute 1: s1 continues (no rebuffer, switches tier to 3 and switches country to CA/7922),
+        # s4 single-event session (duration == 0!) with no mtp in FR.
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=10)).isoformat(),
+            "url": "/seg/3.ts",
+            "country": "CA",
+            "asn": 7922,
+            "cmcd": {
+                "sid": "s1",
+                "cid": "vid1",
+                "ot": "v",
+                "sf": "h",
+                "st": "v",
+                "bl": "8000",
+                "br": "3500",
+                "mtp": "9000",
+                "tb": "7000",
+                "bs": "false",
+                "su": "0",
+            },
+        },
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=40)).isoformat(),
+            "url": "/seg/4.ts",
+            "country": "FR",
+            "asn": 12322,
+            "cmcd": {
+                "sid": "s4",
+                "cid": "vid2",
+                "ot": "v",
+                "sf": "h",
+                "st": "v",
+                "bl": "3000",
+                "br": "7000",
+                "tb": "14000",
+                "bs": "false",
+            },
+        },
+    ]
+    batch2 = [
+        # Minute 1 overlap batch (same minute as batch1 to test multi-batch unmerged aggregation)
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=50)).isoformat(),
+            "url": "/seg/5.ts",
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "sid": "s1",
+                "cid": "vid1",
+                "ot": "v",
+                "sf": "h",
+                "st": "v",
+                "bl": "6000",
+                "br": "12000",
+                "mtp": "15000",
+                "tb": "24000",
+                "bs": "false",
+                "su": "0",
+            },
+        },
+        # Minute 2: s2 ends after 2m10s, s5 starts with tier 2 & rebuffer=true
+        {
+            "timestamp": (base + timedelta(minutes=2, seconds=30)).isoformat(),
+            "url": "/seg/6.ts",
+            "country": "GB",
+            "asn": 20940,
+            "cmcd": {
+                "sid": "s2",
+                "cid": "vid2",
+                "ot": "v",
+                "sf": "d",
+                "st": "l",
+                "bl": "5000",
+                "br": "4000",
+                "mtp": "8000",
+                "tb": "8000",
+                "bs": "false",
+                "su": "0",
+            },
+        },
+        {
+            "timestamp": (base + timedelta(minutes=2, seconds=45)).isoformat(),
+            "url": "/seg/7.ts",
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "sid": "s5",
+                "cid": "vid1",
+                "ot": "v",
+                "sf": "h",
+                "st": "v",
+                "bl": "1500",
+                "br": "1500",
+                "mtp": "4000",
+                "tb": "3000",
+                "bs": "true",
+                "su": "1",
+            },
+        },
+    ]
+    return batch1, batch2
+
+
+@pytest.fixture(autouse=True)
+def _stub_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    monkeypatch.setattr("backend.config.is_cmcd_enabled", lambda _cfg: True)
+    monkeypatch.setattr(
+        hs_cmcd,
+        "_asn_names",
+        lambda _sid, _asns: {13335: "Cloudflare", 20940: "Akamai", 7922: "Comcast", 12322: "Free"},
+    )
+    hs_cmcd._memo.cache.clear()
+
+
+def _assert_close_or_eq(got: float | None, expected: float | None, rel_tol: float = 0.03) -> None:
+    if expected is None:
+        assert got is None
+        return
+    assert got is not None
+    if expected == 0.0:
+        assert got == 0.0
+        return
+    assert math.isclose(got, expected, rel_tol=rel_tol, abs_tol=0.05), f"got={got} expected={expected}"
+
+
+def _rollup_tables_touched(calls: list[tuple[str, dict[str, Any]]]) -> set[str]:
+    found: set[str] = set()
+    for sql, _ in calls:
+        for tbl in (CMCD_SUMMARY_TABLE, CMCD_DIMS_TABLE, CMCD_SESSION_MINUTE_TABLE):
+            if tbl in sql:
+                found.add(tbl)
+    return found
+
+
+def test_default_flag_off_keeps_raw_path_untouched(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("HIGH_SCALE_CMCD_ROLLUP_READ", raising=False)
+    assert cmcd_rollup_read_enabled() is False
+    base = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=3)
+    batch1, batch2 = _multi_minute_wires(base)
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m1", batch1)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m2", batch2)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60, top_n=10), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert res["has_data"] is True
+        assert _rollup_tables_touched(client.calls) == set()
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        res0 = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60, top_n=10), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert res0["has_data"] is True
+        assert _rollup_tables_touched(client.calls) == set()
+
+
+@pytest.mark.parametrize("bucket_seconds", [60, 300])
+def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bucket_seconds: int
+) -> None:
+    base = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=3)
+    batch1, batch2 = _multi_minute_wires(base)
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m1", batch1)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m2", batch2)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=bucket_seconds, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        assert raw_res["_response_cache"]["state"] == "miss"
+
+        # Flipping HIGH_SCALE_CMCD_ROLLUP_READ must not return the raw memoized response.
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        assert roll_res["_response_cache"]["state"] == "miss"
+        assert _rollup_tables_touched(client.calls) == {
+            CMCD_SUMMARY_TABLE,
+            CMCD_DIMS_TABLE,
+            CMCD_SESSION_MINUTE_TABLE,
+        }
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        for sql, _ in client.calls:
+            assert "publication_state='visible'" in sql
+            assert "high_scale_batch_publications" in sql
+            assert "cityHash64" not in sql
+
+        CmcdAggregatesResponse.model_validate(roll_res)
+        assert roll_res["has_data"] is True
+        assert roll_res["available"] == raw_res["available"]
+        assert roll_res["_approx"] is True
+        assert roll_res["_approx_note"] == "Throughput percentiles use approximate quantiles."
+
+        # Exact overview fields + approximate median_throughput.
+        for key in (
+            "active_sessions",
+            "rebuffer_rate",
+            "avg_bitrate",
+            "avg_buffer_length",
+            "peak_viewers",
+            "avg_session_duration",
+        ):
+            assert roll_res["overview"][key] == raw_res["overview"][key], f"overview.{key}"
+        _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
+
+        # Exact timeseries fields + histogram quantile parity.
+        assert roll_res["sessions_ts"] == raw_res["sessions_ts"]
+        assert roll_res["bitrate_ts"] == raw_res["bitrate_ts"]
+        assert roll_res["startup_ts"] == raw_res["startup_ts"]
+        assert len(roll_res["buffer_health_ts"]) == len(raw_res["buffer_health_ts"])
+        for got, exp in zip(roll_res["buffer_health_ts"], raw_res["buffer_health_ts"], strict=True):
+            assert got["bucket"] == exp["bucket"]
+            assert got["starvation_rate"] == exp["starvation_rate"]
+            _assert_close_or_eq(got["p50_buffer"], exp["p50_buffer"])
+            _assert_close_or_eq(got["p95_buffer"], exp["p95_buffer"])
+        assert len(roll_res["throughput_ts"]) == len(raw_res["throughput_ts"])
+        for got, exp in zip(roll_res["throughput_ts"], raw_res["throughput_ts"], strict=True):
+            assert got["bucket"] == exp["bucket"]
+            for p_key in ("p50", "p95", "p99"):
+                _assert_close_or_eq(got[p_key], exp[p_key])
+
+        # Exact distributions and breakdowns.
+        assert roll_res["session_duration_dist"] == raw_res["session_duration_dist"]
+        assert roll_res["top_content"] == raw_res["top_content"]
+        assert roll_res["rebuffer_by_asn"] == raw_res["rebuffer_by_asn"]
+        assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+        assert roll_res["streaming_format_dist"] == raw_res["streaming_format_dist"]
+        assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+        assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
+
+        assert len(roll_res["rebuffer_by_country"]) == len(raw_res["rebuffer_by_country"])
+        for got, exp in zip(roll_res["rebuffer_by_country"], raw_res["rebuffer_by_country"], strict=True):
+            assert got["country"] == exp["country"]
+            assert got["rebuffer_rate"] == exp["rebuffer_rate"]
+            assert got["session_count"] == exp["session_count"]
+            _assert_close_or_eq(got["median_throughput"], exp["median_throughput"])
+        fr_row = next(r for r in roll_res["rebuffer_by_country"] if r["country"] == "FR")
+        assert fr_row["median_throughput"] is None
+
+        # overview-only branch must match raw HAVING duration > 0 parity (excluding s4 duration == 0).
+        hs_cmcd._memo.cache.clear()
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_ov = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        client.calls.clear()
+        roll_ov = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
+        assert _rollup_tables_touched(client.calls)
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        for key in (
+            "active_sessions",
+            "rebuffer_rate",
+            "avg_bitrate",
+            "avg_buffer_length",
+            "peak_viewers",
+            "avg_session_duration",
+        ):
+            assert roll_ov["overview"][key] == raw_ov["overview"][key], f"overview_only.{key}"
+        _assert_close_or_eq(roll_ov["overview"]["median_throughput"], raw_ov["overview"]["median_throughput"])
+
+
+def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    wires = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "sid": "a1",
+                "cid": "c1",
+                "sf": "h",
+                "st": "v",
+                "bl": "3000",
+                "br": "900",
+                "mtp": "2500",
+                "tb": "1800",
+            },
+        },
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "sid": "a1",
+                "cid": "c1",
+                "sf": "h",
+                "st": "v",
+                "bl": "6000",
+                "br": "11000",
+                "mtp": "14000",
+                "tb": "22000",
+            },
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-noot", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert roll_res["overview"]["rebuffer_rate"] == 0.0
+        assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
+        assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
+        assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+        assert roll_res["top_content"] == raw_res["top_content"]
+        assert roll_res["rebuffer_by_asn"] == raw_res["rebuffer_by_asn"]
+        assert roll_res["streaming_format_dist"] == raw_res["streaming_format_dist"]
+        assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
+        assert "object_type_dist" not in roll_res
+
+
+def test_cmcd_rollup_chdb_missing_sid_and_only_sid_minutes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    base = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    # Minute 0 & 1 have empty sid + cid: overview/bitrate/ladder/st can use rollup; top_content must fall back to raw.
+    wires_missing_sid = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "country": "US",
+            "cmcd": {"cid": "c1", "br": "1500", "bl": "2000", "st": "v"},
+        },
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=5)).isoformat(),
+            "country": "US",
+            "cmcd": {"cid": "c1", "br": "3500", "bl": "4000", "st": "v"},
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-nosid", wires_missing_sid)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+        no_content_secs = {"overview", "bitrate_ts", "bitrate_ladder", "stream_type_dist"}
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_nc = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), no_content_secs, False)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        client.calls.clear()
+        roll_nc = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), no_content_secs, False)
+        assert roll_nc["_response_cache"]["state"] == "miss"
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert roll_nc["overview"] == raw_nc["overview"]
+        assert roll_nc["overview"]["active_sessions"] is None
+        assert roll_nc["bitrate_ladder"] == raw_nc["bitrate_ladder"]
+        assert roll_nc["stream_type_dist"] == raw_nc["stream_type_dist"]
+
+        # With top_content requested and PRES_MISSING_SID + PRES_CID set, must fall back to raw.
+        client.calls.clear()
+        roll_tc = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"top_content"}, False)
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert roll_tc["top_content"][0]["content_id"] == "c1"
+        assert roll_tc["top_content"][0]["session_count"] is None
+        assert roll_tc["top_content"][0]["avg_bitrate"] == 2500.0
+
+    # Minutes with ONLY sid (legitimately zero cmcd_minute_dims rows) must serve from rollup.
+    with _isolated_chdb() as (db, _):
+        wires_sid_only = [
+            {"timestamp": (base + timedelta(seconds=5)).isoformat(), "cmcd": {"sid": "only1"}},
+            {"timestamp": (base + timedelta(minutes=1, seconds=5)).isoformat(), "cmcd": {"sid": "only1"}},
+        ]
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-sidonly", wires_sid_only)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 1
+        assert res["overview"]["avg_session_duration"] == 60
+
+    # Minutes with ot='' and br=0 (legitimately zero cmcd_minute_dims rows) must serve from rollup.
+    with _isolated_chdb() as (db, _):
+        wires_br_zero = [
+            {"timestamp": (base + timedelta(seconds=5)).isoformat(), "cmcd": {"sid": "z1", "br": "0", "bl": "0"}},
+            {
+                "timestamp": (base + timedelta(minutes=1, seconds=5)).isoformat(),
+                "cmcd": {"sid": "z1", "br": "0", "bl": "0"},
+            },
+        ]
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-brzero", wires_br_zero)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["avg_bitrate"] == 0.0
+        assert res["overview"]["avg_buffer_length"] == 0.0
+        assert res["buffer_health_ts"][0]["p50_buffer"] == 0.0
+        assert res["bitrate_ladder"] == []
+
+
+def test_cmcd_rollup_filtered_and_non_aligned_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    base = datetime(2026, 12, 25, 13, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=3)
+    batch1, batch2 = _multi_minute_wires(base)
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-flt", batch1)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-flt2", batch2)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+
+        # country filter -> raw cmcd_projection_facts
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=60, filters={"country": {"mode": "include", "values": ["US"]}}),
+            base.isoformat(),
+            end.isoformat(),
+            {"overview"},
+            False,
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert _rollup_tables_touched(client.calls) == set()
+
+        # asn filter -> raw cmcd_projection_facts
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=60, filters={"asn": {"mode": "include", "values": ["13335"]}}),
+            base.isoformat(),
+            end.isoformat(),
+            {"overview"},
+            False,
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert _rollup_tables_touched(client.calls) == set()
+
+        # invalid asn filter -> ValueError
+        with pytest.raises(ValueError, match="asn"):
+            hs_cmcd.cmcd_aggregates(
+                svc,
+                CmcdRequest(bucket_seconds=60, filters={"asn": {"mode": "include", "values": ["bad"]}}),
+                base.isoformat(),
+                end.isoformat(),
+                {"overview"},
+                False,
+            )
+
+        # url filter -> request_facts (not rollup)
+        client.calls.clear()
+        with pytest.raises(Exception):
+            hs_cmcd.cmcd_aggregates(
+                svc,
+                CmcdRequest(bucket_seconds=60, filters={"url": {"mode": "include", "values": ["/seg/1.ts"]}}),
+                base.isoformat(),
+                end.isoformat(),
+                {"overview"},
+                False,
+            )
+        assert any("request_facts" in sql for sql, _ in client.calls)
+        assert _rollup_tables_touched(client.calls) == set()
+
+        # Empty filter values -> still eligible for rollup!
+        client.calls.clear()
+        res_empty_flt = hs_cmcd.cmcd_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=60, filters={"country": {"mode": "include", "values": []}}),
+            base.isoformat(),
+            end.isoformat(),
+            {"overview"},
+            False,
+        )
+        assert _rollup_tables_touched(client.calls)
+        assert res_empty_flt["overview"]["active_sessions"] == 5
+
+        # Non-minute-aligned bounds -> raw cmcd_projection_facts
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=60),
+            (base + timedelta(seconds=15)).isoformat(),
+            end.isoformat(),
+            {"overview"},
+            False,
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert _rollup_tables_touched(client.calls) == set()
+
+        # Sub-minute bucket_seconds -> raw cmcd_projection_facts
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=30),
+            base.isoformat(),
+            end.isoformat(),
+            {"overview"},
+            False,
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert _rollup_tables_touched(client.calls) == set()
+
+
+def test_cmcd_rollup_incomplete_window_pending_and_bad_semver_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    m0 = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {"sid": "x1", "cid": "c1", "ot": "v", "br": "1500", "bl": "3000"},
+        }
+    ]
+    m1 = [
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {"sid": "x2", "cid": "c2", "ot": "v", "br": "2500", "bl": "5000"},
+        }
+    ]
+    monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+
+    # 1. Minute 1 missing from cmcd_minute_summary -> fallback to raw (sees both sessions x1, x2).
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inc-m0", m0)
+        _ingest_batch(
+            db, tmp_path, _SERVICE_ID, "inc-m1", m1, emit_domains=("cmcd", "cmcd_dims", "cmcd_session_minute")
+        )
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 2
+
+    # 2. Minute 1 missing from cmcd_minute_dims -> fallback to raw.
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "dim-m0", m0)
+        _ingest_batch(
+            db, tmp_path, _SERVICE_ID, "dim-m1", m1, emit_domains=("cmcd", "cmcd_summary", "cmcd_session_minute")
+        )
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 2
+
+    # 3. Minute 1 missing from cmcd_session_minute -> fallback to raw.
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "sm-m0", m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "sm-m1", m1, emit_domains=("cmcd", "cmcd_summary", "cmcd_dims"))
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 2
+
+    # 4. Pending publication_state in table -> fallback to raw (only visible x1 counted).
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "pend-m0", m0)
+        _ingest_batch(
+            db,
+            tmp_path,
+            _SERVICE_ID,
+            "pend-m1",
+            m1,
+            pub_states={"cmcd": "pending", "cmcd_summary": "pending"},
+            row_states={"cmcd": "pending", "cmcd_summary": "pending"},
+        )
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 1
+
+    # 5. Row marked visible in cmcd_minute_summary, but receipt in high_scale_batch_publications is pending -> fallback.
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "rcpt-m0", m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "rcpt-m1", m1, pub_states={"cmcd_summary": "pending"})
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 2
+
+    # 6. Recent pending receipt in high_scale_batch_publications (even without rollup rows) -> fallback.
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-m0", m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-m1", m1)
+        _insert_publication(db, _SERVICE_ID, "cmcd_dims", str(uuid4()), state="pending", updated_at=datetime.now(UTC))
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 2
+
+    # 7. Incompatible semantic_version != 1 -> fallback to raw.
+    for bad_dom, bad_tbl, extra_cols, extra_vals in (
+        ("cmcd_summary", CMCD_SUMMARY_TABLE, "ot, events", "'v', 1"),
+        ("cmcd_dims", CMCD_DIMS_TABLE, "dimension, value, request_count", "'ot', 'v', 1"),
+        (
+            "cmcd_session_minute",
+            CMCD_SESSION_MINUTE_TABLE,
+            "sid_h, cid, country, asn, sf, st, events",
+            "1, '', 'US', 0, '', '', 1",
+        ),
+    ):
+        with _isolated_chdb() as (db, _):
+            _ingest_batch(db, tmp_path, _SERVICE_ID, f"sv-m0-{bad_dom}", m0)
+            _ingest_batch(db, tmp_path, _SERVICE_ID, f"sv-m1-{bad_dom}", m1)
+            bad_bid = str(uuid4())
+            bkt_sql = f"toDateTime('{base:%Y-%m-%d %H:%M:%S}', 'UTC')"
+            db.query(
+                f"INSERT INTO {bad_tbl} (service_id, bucket_start, {extra_cols}, semantic_version, batch_id, publication_state) "
+                f"VALUES ('{_SERVICE_ID}', {bkt_sql}, {extra_vals}, 2, '{bad_bid}', 'visible')"
+            )
+            _insert_publication(db, _SERVICE_ID, bad_dom, bad_bid, state="visible", rows=1)
+            client = _ChdbClient(db)
+            svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+            hs_cmcd._memo.cache.clear()
+            res = hs_cmcd.cmcd_aggregates(
+                svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+            )
+            assert any("cmcd_projection_facts" in sql for sql, _ in client.calls), bad_dom
+            assert res["overview"]["active_sessions"] == 2
+
+    # 8. Empty window -> fallback to raw and return empty_cmcd_aggregates.
+    with _isolated_chdb() as (db, _):
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["has_data"] is False
+
+
+def test_cmcd_rollup_verifies_blake2b_sid_h_and_weighted_country_median(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 15, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=1)
+    wires = [
+        {
+            "timestamp": (base + timedelta(seconds=1)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "sid-alpha", "ot": "v", "mtp": "2000", "bl": "1000", "bs": "true"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=2)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "sid-alpha", "ot": "v", "mtp": "2000", "bl": "1000", "bs": "false"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=3)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "sid-alpha", "ot": "v", "mtp": "2000", "bl": "1000", "bs": "false"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=4)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "sid-beta", "ot": "v", "mtp": "10000", "bl": "1000", "bs": "false"},
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-b2b", wires)
+        hashes = {
+            int(r["sid_h"])
+            for r in json.loads(str(db.query(f"SELECT DISTINCT sid_h FROM {CMCD_SESSION_MINUTE_TABLE}", "JSON")))[
+                "data"
+            ]
+        }
+        expected_hashes = {
+            int.from_bytes(hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest(), "big")
+            for s in ("sid-alpha", "sid-beta")
+        }
+        assert hashes == expected_hashes
+
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"rebuffer_by_country"}, False
+        )
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        roll_res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"rebuffer_by_country"}, False
+        )
+        assert roll_res["rebuffer_by_country"][0]["session_count"] == 2
+        assert roll_res["rebuffer_by_country"][0]["rebuffer_rate"] == 50.0
+        _assert_close_or_eq(
+            roll_res["rebuffer_by_country"][0]["median_throughput"],
+            raw_res["rebuffer_by_country"][0]["median_throughput"],
+        )

@@ -1,0 +1,965 @@
+"""Real chdb parity and fallback tests for `network_minute_dimensions` semantic_version = 2 reads."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import threading
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from backend.core.cache_state import classify as classify_cache_state
+from backend.high_scale._common import sketch
+from backend.high_scale.capture import capture_mask
+from backend.high_scale.ingest_controller import HighScaleService
+from backend.high_scale.network import (
+    _invalidate_network_caches,
+    _network_memo,
+    get_pop_health,
+    get_transport_metrics,
+    network_bundle,
+    network_health,
+    network_quality,
+)
+from backend.models.analytics import (
+    NetworkBundleRequest,
+    NetworkHealthRequest,
+    NetworkQualityRequest,
+)
+
+_SCHEMA_DIR = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+_SVC = "svc-net-v2"
+_BID_1 = "00000000-0000-4000-8000-000000000001"
+_BID_2 = "00000000-0000-4000-8000-000000000002"
+_START = "2026-12-25T10:00:00Z"
+_END = "2026-12-25T10:03:00Z"
+
+
+def _clear_caches() -> None:
+    _network_memo.cache.clear()
+    _invalidate_network_caches(_SVC)
+
+
+def _clean_proto(raw: str) -> str:
+    return {
+        "3.0": "HTTP/3",
+        "3": "HTTP/3",
+        "2.0": "HTTP/2",
+        "2": "HTTP/2",
+        "1.1": "HTTP/1.1",
+        "1.0": "HTTP/1.0",
+        "": "Other",
+    }.get(raw, raw)
+
+
+def _pcts(values: list[float], qs: tuple[float, ...]) -> tuple[float | None, ...]:
+    if not values:
+        return tuple(None for _ in qs)
+    ordered = sorted(values)
+    last = len(ordered) - 1
+    out: list[float | None] = []
+    for q in qs:
+        pos = last * q
+        lo = math.floor(pos)
+        hi = math.ceil(pos)
+        out.append(ordered[lo] if lo == hi else ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo))
+    return tuple(out)
+
+
+def _standalone_network_ddl() -> str:
+    sql = (_SCHEMA_DIR / "network_schema.sql").read_text()
+    sql = re.sub(
+        r"ReplicatedMergeTree\([^)]+\)",
+        "MergeTree()",
+        sql,
+    )
+    return sql
+
+
+def _build_v2_dim_rows(events: list[dict[str, Any]], *, batch_id: str, sem_ver: int = 2) -> list[dict[str, Any]]:
+    """Mirror `compute/hs-fast/src/projections.rs` network_v2 aggregation for deterministic chdb seeding."""
+    groups: dict[tuple[str, str, str, str], dict[str, Any]] = defaultdict(
+        lambda: {
+            "requests": 0,
+            "errors": 0,
+            "tcp_rtts": [],
+            "ttfbs": [],
+            "ploss_sum": 0.0,
+            "ploss_count": 0,
+            "bytes": 0,
+            "cache_hits": 0,
+            "cache_cacheable": 0,
+            "delivery_rate_sum": 0.0,
+            "delivery_rate_count": 0,
+            "non_tq_count": 0,
+            "retrans_pos_count": 0,
+            "retrans_unverified_count": 0,
+            "tcp_count": 0,
+            "lat": None,
+            "lon": None,
+            "rtt_mins": [],
+            "rtt_congs": [],
+            "rtt_vars": [],
+            "throughputs": [],
+        }
+    )
+    for ev in events:
+        dt = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00")).astimezone(UTC)
+        bkt = dt.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+        status = ev.get("status")
+        is_error = status is not None and int(status) >= 500
+        tcp_rtt = float(ev["tcp_rtt"]) if ev.get("tcp_rtt") not in (None, "") else None
+        ttfb = float(ev["ttfb"]) if ev.get("ttfb") not in (None, "") else None
+        ploss = float(ev["ploss"]) if ev.get("ploss") not in (None, "") else None
+        c_speed = str(ev.get("c_speed") or "").strip()
+        resp_bytes = max(0, int(ev.get("resp_bytes") or 0))
+        cache_state = classify_cache_state(str(ev.get("cache") or ""))
+        is_hit = cache_state.outcome == "hit"
+        is_cacheable = is_hit or cache_state.outcome == "miss"
+        delivery_rate = float(ev["delivery_rate"]) if ev.get("delivery_rate") not in (None, "") else None
+        transport = str(ev.get("transport") or "").strip()
+        is_tcp = transport == "tcp"
+        is_non_tq = transport not in ("tcp", "quic")
+        retrans = float(ev["retrans"]) if ev.get("retrans") not in (None, "") else None
+        retrans_pos = is_tcp and retrans is not None and retrans > 0.0
+        retrans_unverified = is_tcp and not bool(ev.get("retrans_verified", True))
+        rtt_min = float(ev["rtt_min"]) if ev.get("rtt_min") not in (None, "") else None
+        rtt_var = float(ev["rtt_var"]) if ev.get("rtt_var") not in (None, "") else None
+        lat = float(ev["lat"]) if ev.get("lat") not in (None, "") else None
+        lon = float(ev["lon"]) if ev.get("lon") not in (None, "") else None
+        elapsed = float(ev["elapsed"]) if ev.get("elapsed") not in (None, "") else None
+        throughput_bps = (
+            resp_bytes * 1_000_000.0 / elapsed if (is_hit and elapsed is not None and elapsed > 0) else None
+        )
+
+        def _upd(dim: str, val: str, cs: str) -> None:
+            acc = groups[(bkt, dim, val, cs)]
+            acc["requests"] += 1
+            acc["errors"] += int(is_error)
+            if tcp_rtt is not None and tcp_rtt > 0:
+                acc["tcp_rtts"].append(tcp_rtt)
+                if dim == "asn":
+                    if rtt_min is not None:
+                        acc["rtt_mins"].append(rtt_min)
+                        acc["rtt_congs"].append(tcp_rtt - rtt_min)
+                    if rtt_var is not None:
+                        acc["rtt_vars"].append(rtt_var)
+            if ttfb is not None and ttfb > 0:
+                acc["ttfbs"].append(ttfb)
+            if ploss is not None:
+                acc["ploss_sum"] += ploss
+                acc["ploss_count"] += 1
+            acc["bytes"] += resp_bytes
+            acc["cache_hits"] += int(is_hit)
+            acc["cache_cacheable"] += int(is_cacheable)
+            if delivery_rate is not None:
+                acc["delivery_rate_sum"] += delivery_rate
+                acc["delivery_rate_count"] += 1
+            acc["non_tq_count"] += int(is_non_tq)
+            acc["retrans_pos_count"] += int(retrans_pos)
+            acc["retrans_unverified_count"] += int(retrans_unverified)
+            acc["tcp_count"] += int(is_tcp)
+            if dim == "geo":
+                if acc["lat"] is None and lat is not None and math.isfinite(lat):
+                    acc["lat"] = lat
+                if acc["lon"] is None and lon is not None and math.isfinite(lon):
+                    acc["lon"] = lon
+            if dim == "asn" and throughput_bps is not None:
+                acc["throughputs"].append(throughput_bps)
+
+        country = str(ev.get("country") or "").strip()
+        region = str(ev.get("region") or "").strip()
+        city = str(ev.get("city") or "").strip()
+        metro = "" if ev.get("metro") in (None, "") else str(ev["metro"])
+        pop = str(ev.get("pop") or "").strip()
+        asn_val = "" if ev.get("asn") in (None, "") else str(ev["asn"]).strip()
+        if country:
+            _upd("country", country, "")
+        if asn_val:
+            _upd("asn", asn_val, c_speed)
+        if pop:
+            _upd("pop", pop, "")
+        if region:
+            _upd("region", region, "")
+        if sem_ver >= 2:
+            _upd("summary", "", "")
+            _upd("proto", _clean_proto(str(ev.get("proto") or "").strip()), "")
+            if country and tcp_rtt is not None and tcp_rtt > 0:
+                _upd("geo", f"{country}\t{city}\t{region}\t{metro}", "")
+
+    out: list[dict[str, Any]] = []
+    for (bkt, dim, val, cs), acc in sorted(groups.items()):
+        rtt_p50, rtt_p95, rtt_p99 = _pcts(acc["tcp_rtts"], (0.50, 0.95, 0.99))
+        ttfb_p50, ttfb_p95 = _pcts(acc["ttfbs"], (0.50, 0.95))
+        rtt_sk = sketch(acc["tcp_rtts"]) if sem_ver >= 2 else ([], [])
+        ttfb_sk = sketch(acc["ttfbs"]) if sem_ver >= 2 else ([], [])
+        rmin_sk = sketch(acc["rtt_mins"]) if (sem_ver >= 2 and dim == "asn") else ([], [])
+        rcong_sk = sketch(acc["rtt_congs"]) if (sem_ver >= 2 and dim == "asn") else ([], [])
+        rvar_sk = sketch(acc["rtt_vars"]) if (sem_ver >= 2 and dim == "asn") else ([], [])
+        tp_sk = sketch(acc["throughputs"]) if (sem_ver >= 2 and dim == "asn") else ([], [])
+        out.append(
+            {
+                "service_id": _SVC,
+                "bucket_start": bkt,
+                "dimension": dim,
+                "value": val,
+                "c_speed": cs,
+                "requests": acc["requests"],
+                "errors": acc["errors"],
+                "tcp_rtt_count": len(acc["tcp_rtts"]),
+                "tcp_rtt_sum": sum(acc["tcp_rtts"]) if acc["tcp_rtts"] else None,
+                "tcp_rtt_p50_us": rtt_p50,
+                "tcp_rtt_p95_us": rtt_p95,
+                "tcp_rtt_p99_us": rtt_p99,
+                "ploss_sum": acc["ploss_sum"] if acc["ploss_count"] > 0 else None,
+                "ploss_count": acc["ploss_count"],
+                "ttfb_p50_us": ttfb_p50,
+                "ttfb_p95_us": ttfb_p95,
+                "batch_id": batch_id,
+                "publication_state": "visible",
+                "bytes": acc["bytes"] if sem_ver >= 2 else 0,
+                "cache_hits": acc["cache_hits"] if sem_ver >= 2 else 0,
+                "cache_cacheable": acc["cache_cacheable"] if sem_ver >= 2 else 0,
+                "delivery_rate_sum": acc["delivery_rate_sum"] if sem_ver >= 2 else 0.0,
+                "delivery_rate_count": acc["delivery_rate_count"] if sem_ver >= 2 else 0,
+                "non_tq_count": acc["non_tq_count"] if sem_ver >= 2 else 0,
+                "retrans_pos_count": acc["retrans_pos_count"] if sem_ver >= 2 else 0,
+                "retrans_unverified_count": acc["retrans_unverified_count"] if sem_ver >= 2 else 0,
+                "tcp_count": acc["tcp_count"] if sem_ver >= 2 else 0,
+                "lat": acc["lat"] if sem_ver >= 2 else None,
+                "lon": acc["lon"] if sem_ver >= 2 else None,
+                "ttfb_count": len(acc["ttfbs"]) if sem_ver >= 2 else 0,
+                "tcp_rtt_sk_v": rtt_sk[0],
+                "tcp_rtt_sk_w": rtt_sk[1],
+                "ttfb_sk_v": ttfb_sk[0],
+                "ttfb_sk_w": ttfb_sk[1],
+                "rtt_min_sk_v": rmin_sk[0],
+                "rtt_min_sk_w": rmin_sk[1],
+                "rtt_cong_sk_v": rcong_sk[0],
+                "rtt_cong_sk_w": rcong_sk[1],
+                "rtt_var_sk_v": rvar_sk[0],
+                "rtt_var_sk_w": rvar_sk[1],
+                "throughput_sk_v": tp_sk[0],
+                "throughput_sk_w": tp_sk[1],
+                "semantic_version": sem_ver,
+            }
+        )
+    return out
+
+
+def _sample_events() -> list[dict[str, Any]]:
+    base = datetime(2026, 12, 25, 10, 0, 0, tzinfo=UTC)
+    rows: list[dict[str, Any]] = []
+    # Minute 0 (10:00): skewed low RTT cluster (10000-20000us) across US/CA/807/SJC/13335
+    for i in range(6):
+        rows.append(
+            {
+                "event_id": f"m0-{i}",
+                "timestamp": (base + timedelta(seconds=i * 5)).isoformat(),
+                "country": "US",
+                "region": "CA",
+                "city": "San Jose",
+                "metro": "807",
+                "lat": 37.3382 if i >= 1 else "",  # First row missing lat/lon to test first-finite lookup.
+                "lon": -121.8863 if i >= 1 else "",
+                "pop": "SJC",
+                "asn": "13335",
+                "c_speed": "B" if i < 4 else "M",
+                "status": "200" if i < 5 else "503",
+                "cache": "HIT" if i < 4 else "MISS",
+                "edge": "true",
+                "resp_bytes": str(1000 + i * 200),
+                "elapsed": str(10000 + i * 2000),
+                "ttfb": str(0.02 + i * 0.005),
+                "tcp_rtt": str(10000 + i * 2000),
+                "rtt_min": "8000",
+                "rtt_var": str(1000 + i * 200),
+                "ploss": "0.01",
+                "delivery_rate": str(500000 + i * 10000),
+                "transport": "tcp",
+                "retrans": "2" if i == 0 else "0",
+                "retrans_verified": True,
+                "proto": "3" if i < 3 else "2.0",
+            }
+        )
+    # Minute 1 (10:01): higher RTT tail on US/NY/JFK/13335 + GB/London/LHR/20940 + invalid ASNs
+    for i in range(4):
+        rows.append(
+            {
+                "event_id": f"m1-us-{i}",
+                "timestamp": (base + timedelta(minutes=1, seconds=i * 10)).isoformat(),
+                "country": "US",
+                "region": "NY",
+                "city": "New York",
+                "metro": "501",
+                "lat": 40.7128,
+                "lon": -74.0060,
+                "pop": "JFK",
+                "asn": "13335",
+                "c_speed": "S",
+                "status": "200",
+                "cache": "HIT" if i < 2 else "PASS",
+                "edge": "true",
+                "resp_bytes": "2000",
+                "elapsed": "40000",
+                "ttfb": str(0.08 + i * 0.02),
+                "tcp_rtt": str(40000 + i * 15000),
+                "rtt_min": "20000",
+                "rtt_var": "4000",
+                "ploss": "0.03",
+                "delivery_rate": "250000",
+                "transport": "tcp",
+                "retrans": "1" if i == 1 else "0",
+                "retrans_verified": True,
+                "proto": "1.1" if i < 2 else "",
+            }
+        )
+    rows.extend(
+        [
+            {
+                "event_id": "m1-gb-0",
+                "timestamp": (base + timedelta(minutes=1, seconds=45)).isoformat(),
+                "country": "GB",
+                "region": "ENG",
+                "city": "London",
+                "metro": "",
+                "lat": 51.5074,
+                "lon": -0.1278,
+                "pop": "LHR",
+                "asn": "20940",
+                "c_speed": "",
+                "status": "200",
+                "cache": "HIT",
+                "edge": "true",
+                "resp_bytes": "3000",
+                "elapsed": "20000",
+                "ttfb": "0.03",
+                "tcp_rtt": "25000",
+                "rtt_min": "18000",
+                "rtt_var": "2000",
+                "ploss": "0.0",
+                "delivery_rate": "800000",
+                "transport": "quic",
+                "retrans": "0",
+                "retrans_verified": True,
+                "proto": "3.0",
+            },
+            {
+                "event_id": "m2-gb-0",
+                "timestamp": (base + timedelta(minutes=2, seconds=5)).isoformat(),
+                "country": "GB",
+                "region": "ENG",
+                "city": "London",
+                "metro": "",
+                "lat": 51.5074,
+                "lon": -0.1278,
+                "pop": "LHR",
+                "asn": "20940",
+                "c_speed": "B",
+                "status": "502",
+                "cache": "MISS",
+                "edge": "true",
+                "resp_bytes": "500",
+                "elapsed": "50000",
+                "ttfb": "0.09",
+                "tcp_rtt": "90000",
+                "rtt_min": "22000",
+                "rtt_var": "6000",
+                "ploss": "0.04",
+                "delivery_rate": "100000",
+                "transport": "quic",
+                "retrans": "0",
+                "retrans_verified": True,
+                "proto": "2",
+            },
+            # Invalid ASN (-1) and missing tcp_rtt row in minute 2.
+            {
+                "event_id": "m2-bad-asn",
+                "timestamp": (base + timedelta(minutes=2, seconds=15)).isoformat(),
+                "country": "US",
+                "region": "CA",
+                "city": "San Jose",
+                "metro": "807",
+                "lat": 37.3382,
+                "lon": -121.8863,
+                "pop": "SJC",
+                "asn": "-1",
+                "c_speed": "B",
+                "status": "200",
+                "cache": "HIT",
+                "edge": "true",
+                "resp_bytes": "400",
+                "elapsed": "15000",
+                "ttfb": "0.01",
+                "tcp_rtt": "15000",
+                "rtt_min": "10000",
+                "rtt_var": "500",
+                "ploss": "0.0",
+                "delivery_rate": "400000",
+                "transport": "quic",
+                "retrans": "0",
+                "retrans_verified": True,
+                "proto": "2.0",
+            },
+            {
+                "event_id": "m2-nortt",
+                "timestamp": (base + timedelta(minutes=2, seconds=30)).isoformat(),
+                "country": "US",
+                "region": "CA",
+                "city": "San Jose",
+                "metro": "807",
+                "lat": 37.3382,
+                "lon": -121.8863,
+                "pop": "SJC",
+                "asn": "13335",
+                "c_speed": "B",
+                "status": "200",
+                "cache": "HIT",
+                "edge": "true",
+                "resp_bytes": "100",
+                "elapsed": "5000",
+                "ttfb": "0.01",
+                "tcp_rtt": "",
+                "rtt_min": "",
+                "rtt_var": "",
+                "ploss": "",
+                "delivery_rate": "",
+                "transport": "quic",
+                "retrans": "0",
+                "retrans_verified": True,
+                "proto": "1.0",
+            },
+        ]
+    )
+    return rows
+
+
+class _ChdbClient:
+    def __init__(self, db: Any) -> None:
+        self._db = db
+        self._lock = threading.Lock()
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._http = SimpleNamespace(_transport=SimpleNamespace())
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.calls.append((sql, dict(params or {})))
+        bound = {
+            k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
+            for k, v in (params or {}).items()
+        }
+        with self._lock:
+            raw = str(self._db.query(sql, "JSON", params=bound)).strip()
+        return json.loads(raw)["data"] if raw else []
+
+    def matching(self, needle: str) -> list[str]:
+        return [sql for sql, _ in self.calls if needle in sql]
+
+
+def _seed_db(
+    db: Any,
+    events: list[dict[str, Any]],
+    *,
+    dim_rows: list[dict[str, Any]] | None = None,
+    include_agg_rows: bool = True,
+    extra_agg_rows: list[dict[str, Any]] | None = None,
+    batch_ids: tuple[str, ...] = (_BID_1,),
+) -> None:
+    db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+    for tbl in (
+        "high_scale_batch_publications",
+        "request_facts",
+        "request_aggregates",
+        "network_minute_dimensions",
+    ):
+        db.query(f"DROP TABLE IF EXISTS {tbl} SYNC")
+    db.query("""
+        CREATE TABLE high_scale_batch_publications (
+            service_id String, domain String, generation String, batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64
+        ) ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+        CREATE TABLE request_facts (
+            service_id String, event_id String, event_timestamp DateTime64(3, 'UTC'),
+            batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2), line_ordinal UInt64,
+            country String, custom_fields Map(String, String), capture_v1 UInt32
+        ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp);
+        CREATE TABLE request_aggregates (
+            service_id LowCardinality(String), bucket_start DateTime('UTC'),
+            dimension LowCardinality(String), value String, request_count UInt64,
+            batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)
+        ) ENGINE = MergeTree() ORDER BY (service_id, bucket_start, dimension, value, batch_id);
+    """)
+    db.query(_standalone_network_ddl())
+
+    pub_lines = []
+    for bid in batch_ids:
+        for domain in ("request", "request_aggregate", "network_dimensions"):
+            pub_lines.append(f"('{_SVC}', '{domain}', '1', '{bid}', 'visible', 1)")
+    db.query("INSERT INTO high_scale_batch_publications VALUES " + ", ".join(pub_lines))
+
+    retrans_bit = capture_mask("retrans_verified")
+    fact_rows = []
+    agg_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+    for idx, ev in enumerate(events):
+        ts = datetime.fromisoformat(ev["timestamp"].replace("Z", "+00:00")).astimezone(UTC)
+        bkt = ts.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+        cf = {
+            k: "" if ev.get(k) is None else str(ev[k])
+            for k in (
+                "region",
+                "city",
+                "metro",
+                "lat",
+                "lon",
+                "pop",
+                "asn",
+                "c_speed",
+                "status",
+                "cache",
+                "edge",
+                "resp_bytes",
+                "elapsed",
+                "ttfb",
+                "tcp_rtt",
+                "rtt_min",
+                "rtt_var",
+                "ploss",
+                "delivery_rate",
+                "transport",
+                "retrans",
+                "proto",
+            )
+        }
+        # Raw network_health in legacy/chdb reads `custom_fields['tcp_rtt_min']`? No, it reads `rtt_min` and `rtt_var` and `ploss`.
+        fact_rows.append(
+            {
+                "service_id": _SVC,
+                "event_id": ev["event_id"],
+                "event_timestamp": ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                "batch_id": _BID_1,
+                "publication_state": "visible",
+                "line_ordinal": idx + 1,
+                "country": str(ev.get("country") or ""),
+                "custom_fields": cf,
+                "capture_v1": retrans_bit if ev.get("retrans_verified", True) else 0,
+            }
+        )
+        if include_agg_rows:
+            if cf["status"]:
+                agg_counts[(bkt, "status", cf["status"])] += 1
+            if cf["cache"]:
+                agg_counts[(bkt, "cache", cf["cache"])] += 1
+            if cf["asn"]:
+                agg_counts[(bkt, "asn", cf["asn"])] += 1
+            if cf["proto"]:
+                agg_counts[(bkt, "proto", cf["proto"])] += 1
+            if cf["edge"]:
+                agg_counts[(bkt, "edge", cf["edge"])] += 1
+
+    db.query("INSERT INTO request_facts FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in fact_rows))
+    agg_rows = [
+        {
+            "service_id": _SVC,
+            "bucket_start": bkt,
+            "dimension": dim,
+            "value": val,
+            "request_count": cnt,
+            "batch_id": _BID_1,
+            "publication_state": "visible",
+        }
+        for (bkt, dim, val), cnt in sorted(agg_counts.items())
+    ]
+    if extra_agg_rows:
+        agg_rows.extend(extra_agg_rows)
+    if agg_rows:
+        db.query("INSERT INTO request_aggregates FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in agg_rows))
+    if dim_rows:
+        db.query(
+            "INSERT INTO network_minute_dimensions FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in dim_rows)
+        )
+
+
+def _svc(client: _ChdbClient) -> HighScaleService:
+    return HighScaleService(service_id=_SVC, client=client, cursor_secret=b"secret", request_watermark=None)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_network_v2_rollup_matches_raw_chdb_across_all_endpoints(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
+    s_dt, e_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+    q_req = NetworkQualityRequest(region_country="US", start_time=_START, end_time=_END)
+    nh_req = NetworkHealthRequest(start_time=_START, end_time=_END, bucket_seconds=60, top_n=10)
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=[])
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        raw_client = _ChdbClient(db)
+        raw_tr = get_transport_metrics(_svc(raw_client), _START, _END)
+        _clear_caches()
+        raw_pop = get_pop_health(_svc(raw_client), s_dt, e_dt)
+        _clear_caches()
+        raw_q = network_quality(_svc(raw_client), q_req, _START, _END)
+        _clear_caches()
+        raw_nh = network_health(_svc(raw_client), nh_req, _START, _END)
+
+        _clear_caches()
+        _seed_db(db, events, dim_rows=v2_rows)
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        v2_client = _ChdbClient(db)
+        v2_tr = get_transport_metrics(_svc(v2_client), _START, _END)
+        assert not v2_client.matching("FROM request_facts"), "transport v2 must not scan request_facts"
+        _clear_caches()
+        v2_client.calls.clear()
+        v2_pop = get_pop_health(_svc(v2_client), s_dt, e_dt)
+        assert not v2_client.matching("FROM request_facts"), "pop_health v2 must not scan request_facts"
+        _clear_caches()
+        v2_client.calls.clear()
+        v2_q = network_quality(_svc(v2_client), q_req, _START, _END)
+        for sql in v2_client.matching("FROM request_facts"):
+            assert "cache_state" in sql, f"Unexpected raw request_facts scan in network_quality: {sql}"
+        _clear_caches()
+        v2_client.calls.clear()
+        v2_nh = network_health(_svc(v2_client), nh_req, _START, _END)
+        # Only shielding_analysis probe may touch request_facts on covered v2 windows.
+        for sql in v2_client.matching("FROM request_facts"):
+            assert "custom_fields['prid']" in sql, f"Unexpected raw request_facts scan in network_health: {sql}"
+        assert v2_client.matching("/* hs_network:heatmap_v2 */")
+        assert v2_client.matching("/* hs_network:map_v2 */")
+        assert v2_client.matching("/* hs_network:metro_v2 */")
+
+    assert v2_tr.total_requests == raw_tr.total_requests == len(events)
+    assert v2_tr.bandwidth_bytes == raw_tr.bandwidth_bytes
+    assert v2_tr.retrans_rate_pct == pytest.approx(raw_tr.retrans_rate_pct, rel=1e-6)
+    assert v2_tr.packet_loss_pct == pytest.approx(raw_tr.packet_loss_pct, abs=0.01)
+    assert v2_tr.delivery_rate_mbps == pytest.approx(raw_tr.delivery_rate_mbps, abs=0.01)
+    assert sorted((p.protocol, p.requests) for p in v2_tr.protocol_distribution) == sorted(
+        (p.protocol, p.requests) for p in raw_tr.protocol_distribution
+    )
+    assert v2_tr.tcp_rtt_p50_ms == pytest.approx(raw_tr.tcp_rtt_p50_ms, rel=0.08)
+    assert v2_tr.tcp_rtt_p95_ms == pytest.approx(raw_tr.tcp_rtt_p95_ms, rel=0.08)
+    assert v2_tr.tcp_rtt_p99_ms == pytest.approx(raw_tr.tcp_rtt_p99_ms, rel=0.08)
+
+    raw_pop_map = {p.pop: p for p in raw_pop.data}
+    v2_pop_map = {p.pop: p for p in v2_pop.data}
+    assert set(v2_pop_map) == set(raw_pop_map) == {"SJC", "JFK", "LHR"}
+    for code, rp in raw_pop_map.items():
+        vp = v2_pop_map[code]
+        assert vp.requests == rp.requests
+        assert vp.errors == rp.errors
+        assert vp.error_rate == rp.error_rate
+        assert vp.cache_hits == rp.cache_hits
+        assert vp.cache_cacheable == rp.cache_cacheable
+        assert vp.cache_hit_rate == rp.cache_hit_rate
+        assert vp.bandwidth_bytes == rp.bandwidth_bytes
+        assert vp.p50_rtt_us == pytest.approx(rp.p50_rtt_us, rel=0.08)
+        assert vp.p95_ttfb_ms == pytest.approx(rp.p95_ttfb_ms, rel=0.08)
+
+    assert [(r["value"], r["reqs"]) for r in v2_q.by_country] == [(r["value"], r["reqs"]) for r in raw_q.by_country]
+    assert [(r["value"], r["reqs"]) for r in v2_q.by_asn] == [(r["value"], r["reqs"]) for r in raw_q.by_asn]
+    assert [(r["value"], r["reqs"]) for r in v2_q.by_pop] == [(r["value"], r["reqs"]) for r in raw_q.by_pop]
+    assert [(r["value"], r["reqs"]) for r in v2_q.by_region] == [(r["value"], r["reqs"]) for r in raw_q.by_region]
+    for attr in ("by_country", "by_asn", "by_pop", "by_region"):
+        for vr, rr in zip(getattr(v2_q, attr), getattr(raw_q, attr), strict=True):
+            assert vr["rtt_ms"] == pytest.approx(rr["rtt_ms"], abs=0.02)
+
+    assert v2_nh.has_data is True
+    assert v2_nh.summary.total_reqs == raw_nh.summary.total_reqs
+    assert v2_nh.countries == raw_nh.countries
+    assert v2_nh.has_metro == raw_nh.has_metro
+    assert [(c.name, c.lat, c.lon) for c in v2_nh.cities] == [(c.name, c.lat, c.lon) for c in raw_nh.cities]
+    assert [(m.city, m.total_reqs) for m in v2_nh.metro_leaderboard] == [
+        (m.city, m.total_reqs) for m in raw_nh.metro_leaderboard
+    ]
+    raw_lb = {r.asn: r for r in raw_nh.leaderboard}
+    v2_lb = {r.asn: r for r in v2_nh.leaderboard}
+    assert set(v2_lb) == set(raw_lb) == {13335, 20940}
+    for asn, rl in raw_lb.items():
+        vl = v2_lb[asn]
+        assert vl.total_reqs == rl.total_reqs
+        assert vl.c_speed_mix == rl.c_speed_mix
+        assert vl.p95_rtt_us == pytest.approx(rl.p95_rtt_us, rel=0.08)
+        assert vl.p99_rtt_us == pytest.approx(rl.p99_rtt_us, rel=0.08)
+    raw_hm = {h["asn"]: {b["bucket"]: b for b in h["buckets"]} for h in raw_nh.heatmap}
+    v2_hm = {h["asn"]: {b["bucket"]: b for b in h["buckets"]} for h in v2_nh.heatmap}
+    assert set(v2_hm) == set(raw_hm)
+    for asn, rbkts in raw_hm.items():
+        assert set(v2_hm[asn]) == set(rbkts)
+        for bkt, rb in rbkts.items():
+            vb = v2_hm[asn][bkt]
+            assert vb["reqs"] == rb["reqs"]
+            assert vb["rtt_med_us"] == pytest.approx(rb["rtt_med_us"], rel=0.08)
+            assert vb["rtt_baseline_us"] == pytest.approx(rb["rtt_baseline_us"], rel=0.08)
+            assert vb["rtt_congestion_us"] == pytest.approx(rb["rtt_congestion_us"], rel=0.08)
+            assert vb["rtt_jitter_us"] == pytest.approx(rb["rtt_jitter_us"], rel=0.08)
+            assert vb["throughput_bps"] == pytest.approx(rb["throughput_bps"], rel=0.08)
+
+
+@pytest.mark.no_postgres
+def test_network_v2_bundle_checks_coverage_once_and_skips_raw_facts(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=v2_rows)
+        client = _ChdbClient(db)
+        req = NetworkBundleRequest(start_time=_START, end_time=_END, bucket_seconds=60, top_n=10)
+        resp = network_bundle(_svc(client), req, _START, _END)
+
+    assert resp.health is not None and resp.health.has_data is True
+    assert resp.quality is not None
+    assert resp.pop_health is not None
+    assert resp.transport is not None and resp.transport.total_requests == len(events)
+    assert len(client.matching("/* network:v2_coverage */")) == 1
+    non_raw_exempt_facts = [
+        sql
+        for sql in client.matching("FROM request_facts")
+        if "cache_state" not in sql and "custom_fields['prid']" not in sql
+    ]
+    assert non_raw_exempt_facts == []
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("reason", ["retrans_unverified", "non_tq"])
+def test_network_v2_retrans_returns_null_when_unverified_or_non_tq(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = [
+        {
+            "event_id": "e1",
+            "timestamp": "2026-12-25T10:00:10Z",
+            "country": "US",
+            "region": "CA",
+            "city": "San Jose",
+            "metro": "807",
+            "lat": 37.3382,
+            "lon": -121.8863,
+            "pop": "SJC",
+            "asn": "13335",
+            "c_speed": "B",
+            "status": "200",
+            "cache": "HIT",
+            "edge": "true",
+            "resp_bytes": "1000",
+            "elapsed": "10000",
+            "ttfb": "0.02",
+            "tcp_rtt": "20000",
+            "rtt_min": "15000",
+            "rtt_var": "1000",
+            "ploss": "0.01",
+            "delivery_rate": "500000",
+            "transport": "tcp" if reason == "retrans_unverified" else "udp",
+            "retrans": "2",
+            "retrans_verified": reason != "retrans_unverified",
+            "proto": "2.0",
+        }
+    ]
+    with Session() as db:
+        _seed_db(db, events, dim_rows=_build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2))
+        client = _ChdbClient(db)
+        tr = get_transport_metrics(_svc(client), "2026-12-25T10:00:00Z", "2026-12-25T10:01:00Z")
+
+    assert not client.matching("FROM request_facts")
+    assert tr.retrans_rate_pct is None
+
+
+@pytest.mark.no_postgres
+def test_network_v2_weighted_sketch_merges_skewed_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    base = datetime(2026, 12, 25, 10, 0, 0, tzinfo=UTC)
+    events = [
+        {
+            "event_id": f"f-{i}",
+            "timestamp": (base + timedelta(seconds=i % 55)).isoformat(),
+            "country": "US",
+            "region": "CA",
+            "city": "San Jose",
+            "metro": "807",
+            "lat": 37.3382,
+            "lon": -121.8863,
+            "pop": "SJC",
+            "asn": "13335",
+            "c_speed": "B",
+            "status": "200",
+            "cache": "HIT",
+            "edge": "true",
+            "resp_bytes": "1000",
+            "elapsed": "10000",
+            "ttfb": "0.01",
+            "tcp_rtt": "10000",
+            "rtt_min": "8000",
+            "rtt_var": "500",
+            "ploss": "0.0",
+            "delivery_rate": "500000",
+            "transport": "tcp",
+            "retrans": "0",
+            "retrans_verified": True,
+            "proto": "2.0",
+        }
+        for i in range(90)
+    ] + [
+        {
+            "event_id": f"s-{i}",
+            "timestamp": (base + timedelta(minutes=1, seconds=i * 3)).isoformat(),
+            "country": "US",
+            "region": "CA",
+            "city": "San Jose",
+            "metro": "807",
+            "lat": 37.3382,
+            "lon": -121.8863,
+            "pop": "SJC",
+            "asn": "13335",
+            "c_speed": "B",
+            "status": "200",
+            "cache": "HIT",
+            "edge": "true",
+            "resp_bytes": "1000",
+            "elapsed": "10000",
+            "ttfb": "0.20",
+            "tcp_rtt": "200000",
+            "rtt_min": "150000",
+            "rtt_var": "10000",
+            "ploss": "0.0",
+            "delivery_rate": "100000",
+            "transport": "tcp",
+            "retrans": "0",
+            "retrans_verified": True,
+            "proto": "2.0",
+        }
+        for i in range(10)
+    ]
+    with Session() as db:
+        _seed_db(db, events, dim_rows=_build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2))
+        client = _ChdbClient(db)
+        tr = get_transport_metrics(_svc(client), "2026-12-25T10:00:00Z", "2026-12-25T10:02:00Z")
+
+    assert not client.matching("FROM request_facts")
+    assert tr.tcp_rtt_p50_ms == pytest.approx(10.0, rel=0.05)
+    assert tr.tcp_rtt_p95_ms == pytest.approx(200.0, rel=0.05)
+    assert tr.tcp_rtt_p99_ms == pytest.approx(200.0, rel=0.05)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("gap_mode", ["legacy_sem_ver", "missing_minute", "partial_batch"])
+def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.MonkeyPatch, gap_mode: str) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
+    extra_agg: list[dict[str, Any]] = []
+    if gap_mode == "legacy_sem_ver":
+        m0_rows = _build_v2_dim_rows([e for e in events if "10:00:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+        m1_legacy = _build_v2_dim_rows([e for e in events if "10:01:" in e["timestamp"]], batch_id=_BID_2, sem_ver=1)
+        m2_rows = _build_v2_dim_rows([e for e in events if "10:02:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+        dim_rows = m0_rows + m1_legacy + m2_rows
+        batch_ids: tuple[str, ...] = (_BID_1, _BID_2)
+    elif gap_mode == "missing_minute":
+        dim_rows = [r for r in v2_rows if not r["bucket_start"].startswith("2026-12-25 10:02:")]
+        batch_ids = (_BID_1,)
+    else:
+        dim_rows = v2_rows
+        extra_agg.append(
+            {
+                "service_id": _SVC,
+                "bucket_start": "2026-12-25 10:00:00",
+                "dimension": "status",
+                "value": "200",
+                "request_count": 100,
+                "batch_id": _BID_2,
+                "publication_state": "visible",
+            }
+        )
+        batch_ids = (_BID_1, _BID_2)
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=dim_rows, extra_agg_rows=extra_agg, batch_ids=batch_ids)
+        client = _ChdbClient(db)
+        tr = get_transport_metrics(_svc(client), _START, _END)
+        pop = get_pop_health(
+            _svc(client), datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+        )
+        nh = network_health(
+            _svc(client), NetworkHealthRequest(start_time=_START, end_time=_END, bucket_seconds=60), _START, _END
+        )
+        nq = network_quality(_svc(client), NetworkQualityRequest(region_country="US"), _START, _END)
+
+    assert tr.total_requests == len(events)
+    assert sum(p.requests for p in pop.data) == len(events)
+    assert nh.has_data is True
+    assert sum(r["reqs"] for r in nq.by_country) == sum(1 for e in events if e.get("tcp_rtt"))
+    assert client.matching("/* network:v2_coverage */")
+    assert client.matching("FROM request_facts"), f"{gap_mode} must fall back to request_facts"
+    assert not client.matching("/* hs_network:transport_v2 */")
+    assert not client.matching("/* hs_network:pop_v2 */")
+    assert not client.matching("/* hs_network:quality_v2 */")
+    assert not client.matching("/* hs_network:heatmap_v2 */")
+
+
+@pytest.mark.no_postgres
+def test_network_v2_filters_map_asn_partial_minute_and_sub_minute_bucket_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=v2_rows)
+        client = _ChdbClient(db)
+
+        get_transport_metrics(_svc(client), _START, _END, filters={"country": {"mode": "include", "values": ["US"]}})
+        assert not client.matching("/* hs_network:transport_v2 */")
+        assert client.matching("FROM request_facts")
+
+        client.calls.clear()
+        get_transport_metrics(_svc(client), "2026-12-25T10:00:30Z", _END)
+        assert not client.matching("/* hs_network:transport_v2 */")
+        assert client.matching("FROM request_facts")
+
+        client.calls.clear()
+        network_health(
+            _svc(client),
+            NetworkHealthRequest(start_time=_START, end_time=_END, bucket_seconds=60, map_asn="13335"),
+            _START,
+            _END,
+        )
+        assert not client.matching("/* hs_network:heatmap_v2 */")
+        assert client.matching("FROM request_facts")
+
+        client.calls.clear()
+        network_health(
+            _svc(client),
+            NetworkHealthRequest(start_time=_START, end_time=_END, bucket_seconds=30),
+            _START,
+            _END,
+        )
+        assert not client.matching("/* hs_network:heatmap_v2 */")
+        assert client.matching("FROM request_facts")
