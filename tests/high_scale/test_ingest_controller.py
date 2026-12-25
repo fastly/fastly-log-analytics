@@ -5672,16 +5672,16 @@ def test_deferred_request_native_phase_b_matches_python_and_skips_decoded_cache(
 
     from backend.high_scale import request_projections as rp_mod
 
-    orig_publish = rs_cmcd_serving.publish
+    orig_publish_many = rs_cmcd_serving.publish_many
     rs_cmcd_batches: list[HighScaleBatch] = []
 
-    def _capture_publish(batch: HighScaleBatch, **kwargs: object) -> PublicationResult:
-        if batch.domain == "cmcd":
-            rs_cmcd_batches.append(batch)
-            return PublicationResult(batch.batch_id, PublicationStatus.VISIBLE, len(batch.rows), False)
-        return orig_publish(batch, **kwargs)  # type: ignore[arg-type]
+    def _capture_publish_many(batches: Sequence[HighScaleBatch], **kwargs: object) -> list[PublicationResult]:
+        for batch in batches:
+            if batch.domain == "cmcd":
+                rs_cmcd_batches.append(batch)
+        return orig_publish_many(batches, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(rs_cmcd_serving, "publish", _capture_publish)
+    monkeypatch.setattr(rs_cmcd_serving, "publish_many", _capture_publish_many)
     monkeypatch.setattr(bc_mod, "prepare_request_batch", _wrapped_prepare)
     monkeypatch.setattr(bc_mod, "_lookup_high_scale_ngwaf_bots_by_ids", _wrapped_lookup)
     monkeypatch.setattr(bc_mod, "finalize_request_batch", _wrapped_finalize)
@@ -5705,8 +5705,14 @@ def test_deferred_request_native_phase_b_matches_python_and_skips_decoded_cache(
     assert rs_counts == py_counts
     rs_rb = b"".join(zstd.ZstdDecompressor().decompress(blob, max_output_size=1_000_000) for blob, _ in inserted_chunks)
     assert rs_rb == expected_rb
-    assert [row[4] for row in pub_rows] == [py_fact_batch.digest, py_fact_batch.digest]
-    assert [row[8] for row in pub_rows] == ["pending", "visible"]
+    assert [row[2] for row in pub_rows] == ["request", "cmcd", "request", "cmcd"]
+    assert [row[4] for row in pub_rows] == [
+        py_fact_batch.digest,
+        rs_cmcd_batches[0].digest,
+        py_fact_batch.digest,
+        rs_cmcd_batches[0].digest,
+    ]
+    assert [row[8] for row in pub_rows] == ["pending", "pending", "visible", "visible"]
     manifest = rs_manifests.get(rs_res.publication.batch_id)
     assert manifest is not None and manifest.digest == py_fact_batch.digest
     assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_aggs.batches] == [
