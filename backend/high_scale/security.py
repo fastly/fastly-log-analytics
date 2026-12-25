@@ -14,10 +14,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from backend.core.clickhouse.constants import request_aggregates_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_TABLE,
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.request_telemetry import HighScaleSections, clickhouse_source
 from backend.high_scale._common import (
     _VCL_ENUM_DECODE_MAP,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     _bucket_case,
     is_real_clickhouse_client,
     normalize_cache_bound,
@@ -123,6 +129,50 @@ _IMPOSSIBLE_DISTANCE = (
 _TUNNEL = "ifNull(rtt_min > 0 AND tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.1, 0)"
 
 
+def _is_v2_table(table: str | None) -> bool:
+    return (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
+
+
+def _is_ipv6_expr(table: str | None = None) -> str:
+    return "`_cf_is_ipv6` = 1" if _is_v2_table(table) else _IS_IPV6
+
+
+def _ipv6_observed_expr(table: str | None = None) -> str:
+    return "isNotNull(`_cf_is_ipv6`)" if _is_v2_table(table) else _IPV6_OBSERVED
+
+
+def _is_bot_expr(table: str | None = None) -> str:
+    return "`_cf_is_bot` = 1" if _is_v2_table(table) else _IS_BOT
+
+
+def _bot_observed_expr(table: str | None = None) -> str:
+    return "isNotNull(`_cf_is_bot`)" if _is_v2_table(table) else _BOT_OBSERVED
+
+
+def _req_header_bytes_expr(table: str | None = None) -> str:
+    return (
+        "toUInt64(`_cf_req_header_bytes`)"
+        if _is_v2_table(table)
+        else "toUInt64OrNull(custom_fields['req_header_bytes'])"
+    )
+
+
+def _conn_requests_expr(table: str | None = None) -> str:
+    return "toUInt64(`_cf_conn_requests`)" if _is_v2_table(table) else "toUInt64OrNull(custom_fields['conn_requests'])"
+
+
+def _proxy_source(table: str | None = None) -> str:
+    if not _is_v2_table(table):
+        return _PROXY_SOURCE
+    return (
+        f"FROM (SELECT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, custom_fields['pop'] AS pop, country, custom_fields['city'] AS city, "
+        "toFloat64(`_cf_rtt_min`) AS rtt_min, toFloat64(`_cf_tcp_rtt`) AS tcp_rtt, "
+        "`_cf_lat` AS lat, `_cf_lon` AS lon, "
+        f"toInt64(`_cf_asn`) AS asn, {_POP_LAT} AS pop_lat, {_POP_LON} AS pop_lon "
+        f"FROM {REQUEST_FACTS_V2_TABLE} WHERE __WHERE__ AND `_cf_rtt_min` > 0)"
+    )
+
+
 @dataclass(frozen=True)
 class _Scope:
     service_id: str
@@ -131,14 +181,18 @@ class _Scope:
     where: str
     params: dict[str, Any]
     filtered: bool
+    table: str = REQUEST_FACTS_TABLE
 
 
 def _scope(service: HighScaleService, req: Any, start_time: str | None, end_time: str | None) -> _Scope:
+    table = request_facts_read_table()
     start, end = parse_time_window(start_time, end_time)
     filter_sql, filter_params = _build_clickhouse_filters(
-        getattr(req, "filters", None) or {}, service_id=service.service_id
+        getattr(req, "filters", None) or {}, service_id=service.service_id, table=table
     )
-    fence_sql = visible_publication_fence_sql("request", client=service.client, service_id=service.service_id)
+    fence_sql = visible_publication_fence_sql(
+        "request", client=service.client, service_id=service.service_id, table=table
+    )
     where = (
         f"service_id={{service_id:String}} AND {fence_sql} "
         "AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp < {end:DateTime64(3)} "
@@ -151,6 +205,7 @@ def _scope(service: HighScaleService, req: Any, start_time: str | None, end_time
         where=where,
         params={"service_id": service.service_id, "start": start, "end": end, **filter_params},
         filtered=filter_sql != "1=1",
+        table=table,
     )
 
 
@@ -169,7 +224,7 @@ def _run(
     is_real_ch = is_real_clickhouse_client(service.client)
     rendered = sql.replace(_WHERE, scope.where)
     if is_real_ch and eff_source == "fact" and "PREWHERE" not in rendered and "ARRAY JOIN" not in rendered:
-        rendered = rendered.replace("FROM request_facts WHERE ", "FROM request_facts PREWHERE ")
+        rendered = rendered.replace(f"FROM {scope.table} WHERE ", f"FROM {scope.table} PREWHERE ")
     with clickhouse_source(eff_source):
         return service.client.execute(f"/* hs_security:{tag} */ {rendered}", {**scope.params, **extra})
 
@@ -235,7 +290,7 @@ def _run_breakdown(
     stride: int = 1,
 ) -> list[dict[str, Any]]:
     is_real_ch = is_real_clickhouse_client(service.client)
-    sql = build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch)
+    sql = build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch, table=scope.table)
     pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
     eff_stride = stride if pk_sample else 1
     if pk_sample:
@@ -243,7 +298,7 @@ def _run_breakdown(
             sql.replace("WHERE __WHERE__", f"WHERE __WHERE__{pk_sample}", 1)
             if "ARRAY JOIN" in sql
             else sql.replace(
-                "FROM request_facts WHERE __WHERE__", f"FROM request_facts PREWHERE __WHERE__{pk_sample}", 1
+                f"FROM {scope.table} WHERE __WHERE__", f"FROM {scope.table} PREWHERE __WHERE__{pk_sample}", 1
             )
         )
         rows = _run(service, scope, spec.section, sampled_sql)
@@ -455,7 +510,7 @@ def _fingerprint_coverage(service: HighScaleService, scope: _Scope) -> dict[str,
         scope,
         "fingerprint_coverage",
         "SELECT count() AS total_rows, countIf(custom_fields['tls_ciphers_sha'] != '') AS populated "
-        "FROM request_facts WHERE __WHERE__",
+        f"FROM {scope.table} WHERE __WHERE__",
     )
     total = int(rows[0]["total_rows"]) if rows else 0
     return {"tls_ciphers_sha": (int(rows[0]["populated"]) / total) if rows and total > 0 else 0.0}
@@ -469,22 +524,28 @@ def _req_size_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, A
             scope,
             "req_size_dist",
             f"SELECT {case} AS bucket, count() AS count, min(h) AS min_val FROM "
-            "(SELECT toUInt64OrNull(custom_fields['req_header_bytes']) AS h FROM request_facts WHERE __WHERE__) "
+            f"(SELECT {_req_header_bytes_expr(scope.table)} AS h FROM {scope.table} WHERE __WHERE__) "
             "WHERE h IS NOT NULL GROUP BY bucket ORDER BY min_val",
         )
     )
 
 
 def _top_ips_header(service: HighScaleService, scope: _Scope, mask_ips: bool) -> list[dict[str, Any]]:
-    rows = _run(
-        service,
-        scope,
-        "top_ips_header",
-        "SELECT client_ip AS ip, max(h) AS max_header FROM "
-        "(SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h FROM request_facts "
-        "WHERE __WHERE__ AND client_ip != '' AND custom_fields['req_header_bytes'] != '') "
-        "WHERE h IS NOT NULL GROUP BY ip ORDER BY max_header DESC LIMIT 10",
-    )
+    if _is_v2_table(scope.table):
+        sql = (
+            "SELECT ip, max(h) AS max_header FROM "
+            f"(SELECT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, toUInt64(`_cf_req_header_bytes`) AS h "
+            f"FROM {scope.table} WHERE __WHERE__ AND isNotNull(client_ip) AND isNotNull(`_cf_req_header_bytes`)) "
+            "WHERE h IS NOT NULL GROUP BY ip ORDER BY max_header DESC LIMIT 10"
+        )
+    else:
+        sql = (
+            "SELECT client_ip AS ip, max(h) AS max_header FROM "
+            f"(SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h FROM {scope.table} "
+            "WHERE __WHERE__ AND client_ip != '' AND custom_fields['req_header_bytes'] != '') "
+            "WHERE h IS NOT NULL GROUP BY ip ORDER BY max_header DESC LIMIT 10"
+        )
+    rows = _run(service, scope, "top_ips_header", sql)
     return [shape_security_top_ip_header_row(r["ip"], r["max_header"], mask_ips=mask_ips) for r in rows]
 
 
@@ -496,7 +557,7 @@ def _conn_reuse_dist(service: HighScaleService, scope: _Scope) -> list[dict[str,
             scope,
             "conn_reuse_dist",
             f"SELECT {case} AS bucket, count() AS count, min(c) AS min_val FROM "
-            "(SELECT toUInt64OrNull(custom_fields['conn_requests']) AS c FROM request_facts WHERE __WHERE__) "
+            f"(SELECT {_conn_requests_expr(scope.table)} AS c FROM {scope.table} WHERE __WHERE__) "
             "WHERE c IS NOT NULL AND c > 0 GROUP BY bucket ORDER BY min_val",
         )
     )
@@ -510,8 +571,8 @@ def _ipv6_adoption(service: HighScaleService, scope: _Scope) -> list[dict[str, A
         scope,
         "ipv6_adoption",
         "SELECT toUnixTimestamp(toStartOfHour(event_timestamp)) AS bucket_ts, "
-        f"countIf({_IS_IPV6}) * 100.0 / nullIf(countIf({_IPV6_OBSERVED}), 0) AS pct "
-        "FROM request_facts WHERE __WHERE__ GROUP BY bucket_ts ORDER BY bucket_ts",
+        f"countIf({_is_ipv6_expr(scope.table)}) * 100.0 / nullIf(countIf({_ipv6_observed_expr(scope.table)}), 0) AS pct "
+        f"FROM {scope.table} WHERE __WHERE__ GROUP BY bucket_ts ORDER BY bucket_ts",
     )
     return [{"time": _sec_iso(r["bucket_ts"]), "pct": float(r["pct"])} for r in rows if r["pct"] is not None]
 
@@ -523,7 +584,7 @@ def _proxy_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]
         service,
         scope,
         "proxy_dist",
-        "SELECT custom_fields['p_type'] AS type, count() AS count FROM request_facts "
+        f"SELECT custom_fields['p_type'] AS type, count() AS count FROM {scope.table} "
         "WHERE __WHERE__ AND custom_fields['p_type'] != '' GROUP BY type ORDER BY count DESC",
     )
     merged: dict[str, int] = defaultdict(int)
@@ -549,7 +610,7 @@ def _verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: 
         "verified_bots_ts",
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
         "substring(tag, length('VERIFIED-BOT.') + 1) AS bot_type, count() AS count "
-        "FROM request_facts ARRAY JOIN arrayMap(x -> trim(x), splitByChar(',', custom_fields['waf_sig'])) AS tag "
+        f"FROM {scope.table} ARRAY JOIN arrayMap(x -> trim(x), splitByChar(',', custom_fields['waf_sig'])) AS tag "
         "WHERE __WHERE__ AND positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0 "
         "AND startsWith(lower(tag), 'verified-bot.') AND length(tag) > length('VERIFIED-BOT.') "
         "GROUP BY bucket_ts, bot_type ORDER BY bucket_ts, bot_type",
@@ -601,7 +662,7 @@ def _resolve_unenriched_ngwaf_bots(
         "custom_fields['waf_req_id'] AS waf_req_id, count() AS cnt, "
         "min(toUnixTimestamp(event_timestamp)) AS min_epoch, "
         "max(toUnixTimestamp(event_timestamp)) AS max_epoch "
-        "FROM request_facts WHERE __WHERE__ AND custom_fields['ngwaf_bot'] = '' "
+        f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] = '' "
         "AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 "
         "GROUP BY bucket_ts, waf_req_id"
     )
@@ -719,7 +780,7 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
         "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
         "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
         "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-        "count() AS request_count FROM request_facts WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+        f"count() AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
         f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
         if scope.filtered
         else "SELECT value AS bot_name, anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
@@ -757,7 +818,7 @@ def _ngwaf_verified_bots(service: HighScaleService, scope: _Scope) -> list[dict[
 def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> list[dict[str, Any]]:
     sql = (
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-        "custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM request_facts "
+        f"custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM {scope.table} "
         "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
         if scope.filtered
         else f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
@@ -842,11 +903,15 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
             ua_params = {f"wkb_ua_{idx}": ua for idx, ua in enumerate(capped_uas)}
             in_list = ", ".join(f"{{{key}:String}}" for key in ua_params)
 
+            is_v2 = _is_v2_table(scope.table)
+            ip_sel = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip" if is_v2 else "client_ip AS ip"
+            ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+
             def _wkb_rollup_sql(sample_clause: str) -> str:
                 return (
-                    f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
+                    f"SELECT custom_fields['ua'] AS ua, {ip_sel}, count() AS cnt FROM {scope.table} "
                     f"PREWHERE __WHERE__{sample_clause} AND custom_fields['ua'] IN ({in_list}) "
-                    "WHERE client_ip != '' "
+                    f"WHERE {ip_non_empty} "
                     "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
                 )
 
@@ -858,18 +923,21 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
             return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"]) * eff_stride) for r in rows])
     pattern = get_bot_regex_pattern(500)
     prefilter = " AND match(custom_fields['ua'], {bot_pattern:String})" if pattern else ""
+    is_v2 = _is_v2_table(scope.table)
+    ip_sel = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip" if is_v2 else "client_ip AS ip"
+    ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
 
     def _wkb_fallback_sql(sample_clause: str) -> str:
         if is_real_ch:
             return (
-                f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
+                f"SELECT custom_fields['ua'] AS ua, {ip_sel}, count() AS cnt FROM {scope.table} "
                 f"PREWHERE __WHERE__{sample_clause} AND custom_fields['ua'] != '' "
-                f"WHERE client_ip != ''{prefilter} "
+                f"WHERE {ip_non_empty}{prefilter} "
                 "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
             )
         return (
-            f"SELECT custom_fields['ua'] AS ua, client_ip AS ip, count() AS cnt FROM request_facts "
-            f"WHERE __WHERE__ AND custom_fields['ua'] != '' AND client_ip != ''{prefilter} "
+            f"SELECT custom_fields['ua'] AS ua, {ip_sel}, count() AS cnt FROM {scope.table} "
+            f"WHERE __WHERE__ AND custom_fields['ua'] != '' AND {ip_non_empty}{prefilter} "
             "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
         )
 
@@ -890,6 +958,11 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
     uniq_fn = "uniqCombined64" if is_real_ch else "uniqExact"
     pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
 
+    is_v2 = _is_v2_table(scope.table)
+    ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+    ip_sel = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip" if is_v2 else "client_ip AS ip"
+    rb_expr = "ifNull(toInt64(`_cf_resp_bytes`), 0)" if is_v2 else "toInt64OrZero(custom_fields['resp_bytes'])"
+
     def _build_bot_eff_sql(sample_clause: str) -> str:
         has_ref_ua = (
             "positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
@@ -897,7 +970,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
         )
         if is_real_ch:
             ref_cond = (
-                f"client_ip != '' AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+                f"{ip_non_empty} AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
                 f"OR {has_ref_ua}) AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], "
                 "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
             )
@@ -908,7 +981,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
             )
         else:
             ref_cond = (
-                f"client_ip != '' AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+                f"{ip_non_empty} AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
                 f"OR {has_ref_ua}) AND NOT match(lower(custom_fields['ua']), "
                 "'(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
             )
@@ -937,10 +1010,10 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
             FROM (
                 SELECT
                     custom_fields['ua'] AS ua,
-                    toInt64OrZero(custom_fields['resp_bytes']) AS rb,
-                    client_ip AS ip,
+                    {rb_expr} AS rb,
+                    {ip_sel},
                     if({ref_cond}, {ref_stem}, '') AS ref_stem
-                FROM request_facts {where_kw} __WHERE__{sample_clause}
+                FROM {scope.table} {where_kw} __WHERE__{sample_clause}
             )
             ARRAY JOIN if(ref_stem != '', [toUInt8(0), toUInt8(1)], [toUInt8(0)]) AS is_ref
             GROUP BY pkey
@@ -1112,7 +1185,7 @@ def _sec_combined_ngwaf(
         "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
         "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
         "count() AS count "
-        "FROM request_facts WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+        f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
         "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
         if scope.filtered
         else f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
@@ -1217,8 +1290,8 @@ def _sec_combined_overview(
         ", sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map" if include_agg_metrics else ""
     )
     agg_inner = (
-        f"custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_IS_IPV6} AS is_v6, "
-        f"{_IPV6_OBSERVED} AS has_ip_version, custom_fields['p_type'] AS p_t, "
+        f"custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_is_ipv6_expr(scope.table)} AS is_v6, "
+        f"{_ipv6_observed_expr(scope.table)} AS has_ip_version, custom_fields['p_type'] AS p_t, "
         if include_agg_metrics
         else ""
     )
@@ -1251,9 +1324,9 @@ def _sec_combined_overview(
         f"FROM (SELECT event_timestamp, "
         f"{agg_inner}"
         f"{unenriched_inner}"
-        "toUInt64OrNull(custom_fields['req_header_bytes']) AS h, "
-        f"toUInt64OrNull(custom_fields['conn_requests']) AS c{vb_inner} "
-        f"FROM request_facts PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
+        f"{_req_header_bytes_expr(scope.table)} AS h, "
+        f"{_conn_requests_expr(scope.table)} AS c{vb_inner} "
+        f"FROM {scope.table} PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
     )
     rows = _run(service, scope, "overview_5in1", overview_sql)
     total_rows = 0
@@ -1336,16 +1409,27 @@ def _sec_combined_tls_ips(
         specs = [SECURITY_BREAKDOWN_SPECS["tls_fingerprints"]]
     include_v3_col = any(spec.include_share_pct for spec in specs)
     parts = [
-        build_coalesced_breakdown_branch(spec, pk_sample=pk_sample, include_v3_col=include_v3_col) for spec in specs
+        build_coalesced_breakdown_branch(spec, pk_sample=pk_sample, include_v3_col=include_v3_col, table=scope.table)
+        for spec in specs
     ]
-    ip_sql = (
-        f"SELECT kind, k, v1, v2{', v3' if include_v3_col else ''} FROM ("
-        f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
-        f"{', toUInt64(0) AS v3' if include_v3_col else ''} FROM ("
-        "SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h "
-        f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND client_ip != '' AND custom_fields['req_header_bytes'] != ''"
-        ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
-    )
+    if _is_v2_table(scope.table):
+        ip_sql = (
+            f"SELECT kind, k, v1, v2{', v3' if include_v3_col else ''} FROM ("
+            f"SELECT 'ip' AS kind, ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
+            f"{', toUInt64(0) AS v3' if include_v3_col else ''} FROM ("
+            f"SELECT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, toUInt64(`_cf_req_header_bytes`) AS h "
+            f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND isNotNull(client_ip) AND isNotNull(`_cf_req_header_bytes`)"
+            ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
+        )
+    else:
+        ip_sql = (
+            f"SELECT kind, k, v1, v2{', v3' if include_v3_col else ''} FROM ("
+            f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
+            f"{', toUInt64(0) AS v3' if include_v3_col else ''} FROM ("
+            "SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h "
+            f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND client_ip != '' AND custom_fields['req_header_bytes'] != ''"
+            ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
+        )
     parts.insert(1, ip_sql)
     sql = " UNION ALL ".join(parts)
     rows = _run(service, scope, "tls_and_ips", sql)
@@ -1364,6 +1448,12 @@ def _sec_combined_tls_ips(
     return bundle
 
 
+def _memo_key(service_id: str, payload: dict[str, Any], *, table: str) -> str:
+    if table == REQUEST_FACTS_V2_TABLE:
+        payload = {**payload, "rt": table}
+    return service_digest_key(service_id, payload)
+
+
 def security_aggregates(
     service: HighScaleService,
     req: Any,
@@ -1375,7 +1465,8 @@ def security_aggregates(
 ) -> SecurityAggregatesResponse:
     start_dt, end_dt = parse_time_window(start_time, end_time)
     bucket_seconds = clamp_bucket_seconds(_bucket_seconds(req), start_dt, end_dt, max_buckets=8640)
-    memo_key = service_digest_key(
+    read_table = request_facts_read_table()
+    memo_key = _memo_key(
         service.service_id,
         {
             "ep": "hs_security_aggregates",
@@ -1388,6 +1479,7 @@ def security_aggregates(
             "m": bool(mask_ips),
             "t": request_aggregates_read_table(),
         },
+        table=read_table,
     )
     if (cached := _security_memo.get_with_telemetry(memo_key)) is not None:
         return SecurityAggregatesResponse.with_telemetry(**cached)
@@ -1398,7 +1490,7 @@ def security_aggregates(
         scope = _scope(service, req, start_time, end_time)
         is_real_ch = is_real_clickhouse_client(service.client)
         sec_base_key = (
-            service_digest_key(
+            _memo_key(
                 service.service_id,
                 {
                     "ep": "hs_sec_sec_base",
@@ -1410,6 +1502,7 @@ def security_aggregates(
                     "m": bool(mask_ips),
                     "t": request_aggregates_read_table(),
                 },
+                table=scope.table,
             )
             if is_real_ch
             else None
@@ -1812,7 +1905,7 @@ def _top_bots(
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
     if is_real_ch and scope.start is not None and scope.end is not None:
-        memo_key = service_digest_key(
+        memo_key = _memo_key(
             service.service_id,
             {
                 "ep": "hs_sec_top_bots_inner",
@@ -1824,6 +1917,7 @@ def _top_bots(
                 "p": sorted((k, str(v)) for k, v in scope.params.items() if k not in ("start", "end")),
                 "t": request_aggregates_read_table(),
             },
+            table=scope.table,
         )
         if (cached := _security_memo.get(memo_key)) is not None:
             return cached
@@ -1841,7 +1935,7 @@ def _top_bots(
     )
     if scope.filtered:
         ua_sql = (
-            "SELECT custom_fields['ua'] AS ua, count() AS cnt FROM request_facts "
+            f"SELECT custom_fields['ua'] AS ua, count() AS cnt FROM {scope.table} "
             "WHERE __WHERE__ AND custom_fields['ua'] != '' "
             "GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {ua_limit:UInt32}"
         )
@@ -1943,7 +2037,7 @@ def top_bots(
         )
     scope = _scope(service, req, start_time, end_time)
     is_real_ch = is_real_clickhouse_client(service.client)
-    memo_key = service_digest_key(
+    memo_key = _memo_key(
         service.service_id,
         {
             "ep": "hs_security_top_bots",
@@ -1953,6 +2047,7 @@ def top_bots(
             "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
             "t": request_aggregates_read_table(),
         },
+        table=scope.table,
     )
     if (cached := _security_memo.get_with_telemetry(memo_key)) is not None:
         return SecurityTopBotsResponse.with_telemetry(**cached)
@@ -1986,9 +2081,10 @@ _PROXY_SOURCE = (
 
 def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride: int = 1) -> dict[str, Any]:
     is_real_ch = is_real_clickhouse_client(service.client)
+    is_v2 = _is_v2_table(scope.table)
     memo_key: str | None = None
     if is_real_ch and scope.start is not None and scope.end is not None:
-        memo_key = service_digest_key(
+        memo_key = _memo_key(
             service.service_id,
             {
                 "ep": "hs_sec_proxies_inner",
@@ -1999,6 +2095,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 "p": sorted((k, str(v)) for k, v in scope.params.items() if k not in ("start", "end")),
                 "m": bool(mask_ips),
             },
+            table=scope.table,
         )
         if (cached := _security_memo.cache.get(memo_key)) is not None:
             return cached
@@ -2006,6 +2103,32 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
     if is_real_ch:
         pk_sample = _security_pk_sample_clause(scope, stride)
         need_geo = "rtt_min IS NOT NULL AND (rtt_min < 200000 OR (tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2))"
+        if is_v2:
+            inner_select = (
+                f"SELECT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, custom_fields['pop'] AS pop, country, custom_fields['city'] AS city, "
+                "toFloat64(`_cf_rtt_min`) AS rtt_min, "
+                "toFloat64(`_cf_tcp_rtt`) AS tcp_rtt, "
+                f"if({need_geo}, `_cf_lat`, NULL) AS lat, "
+                f"if({need_geo}, `_cf_lon`, NULL) AS lon, "
+                f"if({need_geo}, toInt64(`_cf_asn`), NULL) AS asn, "
+                f"if({need_geo}, {_POP_LAT_FAST}, NULL) AS pop_lat, "
+                f"if({need_geo}, {_POP_LON_FAST}, NULL) AS pop_lon "
+                f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND `_cf_rtt_min` > 0"
+            )
+            mid_select = "SELECT ip, pop, country, city, "
+        else:
+            inner_select = (
+                "SELECT client_ip, custom_fields['pop'], country, custom_fields['city'], "
+                "toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, "
+                "if(custom_fields['tcp_rtt'] != '', toFloat64OrNull(custom_fields['tcp_rtt']), NULL) AS tcp_rtt, "
+                f"if({need_geo}, toFloat64OrNull(custom_fields['lat']), NULL) AS lat, "
+                f"if({need_geo}, toFloat64OrNull(custom_fields['lon']), NULL) AS lon, "
+                f"if({need_geo}, toInt64OrNull(custom_fields['asn']), NULL) AS asn, "
+                f"if({need_geo}, {_POP_LAT_FAST}, NULL) AS pop_lat, "
+                f"if({need_geo}, {_POP_LON_FAST}, NULL) AS pop_lon "
+                f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND custom_fields['rtt_min'] != ''"
+            )
+            mid_select = "SELECT client_ip AS ip, custom_fields['pop'] AS pop, country, custom_fields['city'] AS city, "
         proxies_sql = (
             "SELECT "
             "uniqCombined64If(ip, is_tunnel OR is_imp) AS active_proxies_count, "
@@ -2028,21 +2151,13 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
             "distance_km, is_tunnel, is_med, "
             "ifNull(rtt_min < 200000 AND lat IS NOT NULL AND lon IS NOT NULL AND distance_km > (rtt_min / 1000.0 * 100.0 + 150.0), 0) AS is_imp "
             "FROM ("
-            "SELECT client_ip AS ip, custom_fields['pop'] AS pop, country, custom_fields['city'] AS city, "
+            f"{mid_select}"
             "rtt_min, tcp_rtt, lat, lon, asn, pop_lat, pop_lon, "
             f"if({need_geo} AND lat IS NOT NULL AND lon IS NOT NULL, {_DISTANCE_KM_FAST}, NULL) AS distance_km, "
             f"{_TUNNEL} AS is_tunnel, "
             "ifNull(tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2, 0) AS is_med "
             "FROM ("
-            "SELECT client_ip, custom_fields['pop'], country, custom_fields['city'], "
-            "toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, "
-            "if(custom_fields['tcp_rtt'] != '', toFloat64OrNull(custom_fields['tcp_rtt']), NULL) AS tcp_rtt, "
-            f"if({need_geo}, toFloat64OrNull(custom_fields['lat']), NULL) AS lat, "
-            f"if({need_geo}, toFloat64OrNull(custom_fields['lon']), NULL) AS lon, "
-            f"if({need_geo}, toInt64OrNull(custom_fields['asn']), NULL) AS asn, "
-            f"if({need_geo}, {_POP_LAT_FAST}, NULL) AS pop_lat, "
-            f"if({need_geo}, {_POP_LON_FAST}, NULL) AS pop_lon "
-            f"FROM request_facts PREWHERE __WHERE__{pk_sample} AND custom_fields['rtt_min'] != ''"
+            f"{inner_select}"
             ") WHERE rtt_min > 0))"
         )
         comb_rows = _run(service, scope, "proxies_combined", proxies_sql)
@@ -2094,6 +2209,11 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                     }
                 )
     else:
+        proxy_source = _proxy_source(scope.table)
+        rtt_min_col = "toFloat64(`_cf_rtt_min`)" if is_v2 else "toFloat64OrNull(custom_fields['rtt_min'])"
+        tcp_rtt_col = "toFloat64(`_cf_tcp_rtt`)" if is_v2 else "toFloat64OrNull(custom_fields['tcp_rtt'])"
+        asn_col = "toInt64(`_cf_asn`)" if is_v2 else "toInt64OrNull(custom_fields['asn'])"
+        rtt_min_non_empty = "isNotNull(`_cf_rtt_min`)" if is_v2 else "custom_fields['rtt_min'] != ''"
 
         def _q_stats():
             return _run(
@@ -2102,7 +2222,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 "proxy_stats",
                 f"SELECT uniqExactIf(ip, {_TUNNEL} OR {_IMPOSSIBLE_DISTANCE}) AS active_proxies_count, "
                 f"countIf({_TUNNEL} OR {_IMPOSSIBLE_DISTANCE}) AS total_requests_count, "
-                f"uniqExactIf(ip, {_IMPOSSIBLE_DISTANCE}) AS distance_mismatches_count {_PROXY_SOURCE}",
+                f"uniqExactIf(ip, {_IMPOSSIBLE_DISTANCE}) AS distance_mismatches_count {proxy_source}",
             )
 
         def _q_quality():
@@ -2112,8 +2232,8 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 "traffic_quality",
                 "SELECT multiIf(rtt_min / tcp_rtt < 0.1, 'Active Tunnel / Proxy', "
                 "rtt_min / tcp_rtt < 0.7, 'WiFi / Mobile', 'Direct Connection') AS type, count() AS count "
-                "FROM (SELECT toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, "
-                "toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt FROM request_facts WHERE __WHERE__) "
+                f"FROM (SELECT {rtt_min_col} AS rtt_min, "
+                f"{tcp_rtt_col} AS tcp_rtt FROM {scope.table} WHERE __WHERE__) "
                 "WHERE rtt_min > 0 AND tcp_rtt > 0 GROUP BY type ORDER BY count DESC",
             )
 
@@ -2123,10 +2243,10 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 scope,
                 "suspicious_isps",
                 "SELECT asn, count() AS count FROM ("
-                "SELECT toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, "
-                "toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt, "
-                "toInt64OrNull(custom_fields['asn']) AS asn "
-                "FROM request_facts WHERE __WHERE__ AND custom_fields['rtt_min'] != ''"
+                f"SELECT {rtt_min_col} AS rtt_min, "
+                f"{tcp_rtt_col} AS tcp_rtt, "
+                f"{asn_col} AS asn "
+                f"FROM {scope.table} WHERE __WHERE__ AND {rtt_min_non_empty}"
                 f") WHERE {_TUNNEL} GROUP BY asn ORDER BY count DESC LIMIT 10",
             )
 
@@ -2139,7 +2259,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 f"pop, lat AS client_lat, lon AS client_lon, pop_lat, pop_lon, {_IMPOSSIBLE_DISTANCE} AS impossible_distance, "
                 f"multiIf({_IMPOSSIBLE_DISTANCE}, 'High', {_TUNNEL}, 'High', "
                 "ifNull(tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2, 0), 'Medium', 'Low') AS risk_level, country, city "
-                f"{_PROXY_SOURCE} WHERE rtt_min IS NOT NULL AND ({_IMPOSSIBLE_DISTANCE} OR ifNull(tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2, 0)) "
+                f"{proxy_source} WHERE rtt_min IS NOT NULL AND ({_IMPOSSIBLE_DISTANCE} OR ifNull(tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2, 0)) "
                 "ORDER BY multiIf(risk_level = 'High', 0, risk_level = 'Medium', 1, 2), distance_km DESC LIMIT 100",
             )
 
@@ -2203,7 +2323,7 @@ def get_security_threat_intel(
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
     if is_real_ch and scope.start is not None and scope.end is not None:
-        memo_key = service_digest_key(
+        memo_key = _memo_key(
             service.service_id,
             {
                 "ep": "hs_security_threat_intel",
@@ -2212,6 +2332,7 @@ def get_security_threat_intel(
                 "e": normalize_cache_bound(scope.end.isoformat()),
                 "f": _json.dumps(dict(filters), sort_keys=True, default=str) if filters else "",
             },
+            table=scope.table,
         )
         if (cached := _security_memo.get_with_telemetry(memo_key)) is not None:
             return ThreatIntelListResponse.with_telemetry(**cached)
@@ -2219,6 +2340,11 @@ def get_security_threat_intel(
     def _compute_ti() -> dict[str, Any]:
         if memo_key is not None and (cached_inner := _security_memo.get_with_telemetry(memo_key)) is not None:
             return cached_inner
+        insight_mask_expr = (
+            "groupBitAnd(`_cf__fla_insight_capture_v1`) AS insight_mask, "
+            if _is_v2_table(scope.table)
+            else "groupBitAnd(toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))) AS insight_mask, "
+        )
         rows = _run(
             service,
             scope,
@@ -2228,10 +2354,10 @@ def get_security_threat_intel(
             "groupBitAnd(capture_v1) AS captured, "
             "countIf(custom_fields['waf_logged_rules'] != '' OR custom_fields['waf_blocked_rules'] != '') "
             "AS matched_waf_rules_count, "
-            f"if(countIf({_BOT_OBSERVED}) = count(), round(countIf({_IS_BOT}) * 100.0 / count(), 2), NULL) "
+            f"if(countIf({_bot_observed_expr(scope.table)}) = count(), round(countIf({_is_bot_expr(scope.table)}) * 100.0 / count(), 2), NULL) "
             "AS bot_percentage, "
-            "groupBitAnd(toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))) AS insight_mask, "
-            "max(custom_fields['p_type'] != '') AS is_anonymized_proxy FROM request_facts "
+            f"{insight_mask_expr}"
+            f"max(custom_fields['p_type'] != '') AS is_anonymized_proxy FROM {scope.table} "
             "WHERE __WHERE__ AND tls_fingerprint != '' GROUP BY tls_fingerprint ORDER BY requests DESC LIMIT 50",
         )
         out = {

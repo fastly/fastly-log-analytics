@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 
 from backend.core.catalog import VALID_NAME_RE, get_ip_pii_fields, get_session_pii_fields, get_virtual_csv_columns
+from backend.core.clickhouse.constants import request_facts_read_table
 from backend.core.request_context import RequestContext
 from backend.core.share_db import (
     CMCD_SESSION_ALIAS_KEYS,
@@ -167,9 +168,10 @@ def bubbleup(
     if not dims:
         return BubbleUpResponse(dimensions=[])
 
-    clauses, params = request_filter_clauses(req.filters, service_id=service.service_id)
+    table = request_facts_read_table()
+    clauses, params = request_filter_clauses(req.filters, service_id=service.service_id, table=table)
     params["service_id"] = service.service_id
-    vis_clauses = visible_fact_clauses("request", service_id=service.service_id)
+    vis_clauses = visible_fact_clauses("request", service_id=service.service_id, table=table)
     eff_where = " AND ".join(vis_clauses + clauses) if clauses else " AND ".join(vis_clauses)
 
     now = datetime.now(UTC)
@@ -191,7 +193,7 @@ def bubbleup(
     SELECT
         sum(is_sel) AS sel_total,
         sum(is_base) AS base_total
-    FROM request_facts
+    FROM {table}
     WHERE {eff_where} AND (is_sel OR is_base)
     """
     tot_rows = service.client.execute(tot_query, params)
@@ -216,13 +218,13 @@ def bubbleup(
                     f"arrayFilter(x -> trimBoth(x) != '', splitByChar(',', custom_fields[{{{cparam}:String}}])))"
                 )
             else:
-                col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}")
+                col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}", table=table)
                 pair_arrays.append(f"[('{d}', toString({col_expr}))]")
         pairs_expr = f"arrayConcat({', '.join(pair_arrays)})"
     else:
         pairs = []
         for d in dims:
-            col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}")
+            col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}", table=table)
             pairs.append(f"('{d}', toString({col_expr}))")
         pairs_expr = f"[{', '.join(pairs)}]"
 
@@ -235,7 +237,7 @@ def bubbleup(
         pair.2 AS val,
         sum(is_sel) AS c_sel,
         sum(is_base) AS c_base
-    FROM request_facts ARRAY JOIN {pairs_expr} AS pair
+    FROM {table} ARRAY JOIN {pairs_expr} AS pair
     WHERE {eff_where} AND (is_sel OR is_base) AND pair.2 != ''
     GROUP BY dim, val
     HAVING c_sel >= 5 OR c_base >= 5
