@@ -19,19 +19,22 @@ import {
 
 const SERIES_STEP_MS = 300_000;
 
-const KEYS = new Set<string>([
+const BASE_KEYS = new Set<string>([
   ...rangeSources(ASSET_SOURCES).keys(),
   "overview",
   "assets/asset",
-  "assets/asset_status",
   "all_fields/cache",
   "all_fields/cache_status",
 ]);
 
-const COLUMNS = [
+const STATUS_KEYS = new Set<string>([
+  ...BASE_KEYS,
+  "assets/asset_status",
+]);
+
+const BASE_COLUMNS = [
   "_fla_source_fields_v1",
   "timestamp",
-  "status",
   "url",
   "path",
   "cache_status",
@@ -48,6 +51,8 @@ const COLUMNS = [
   "origin_Whole_ms",
   "origin_time_ms",
 ] as const;
+
+const STATUS_COLUMNS = [...BASE_COLUMNS, "status"] as const;
 
 const PARQUET_KIND_POLICY = { boolean: false, int32: true, float32: true } as const;
 const ALLOW_EMPTY_STRING = { empty: "allow" } as const;
@@ -100,140 +105,157 @@ function encodingCompressed(encoding: string | null): number {
 
 /**
  * Rolls up unsummarized raw Parquet tail/edge files into the `/assets-shield`
- * summary groups (`overview`, `assets/asset`, `all_fields/cache`) so fresh
- * minutes stay on the summary path instead of falling back to raw DuckDB.
+ * summary groups (`overview`, `assets/asset`, `all_fields/cache`, and
+ * `assets/asset_status` when requested) so fresh minutes stay on the summary
+ * path instead of falling back to raw DuckDB.
  */
-export const ASSETS_RESIDUAL: RollupResidual = {
-  id: `assets-residual-v${ASSET_KEY_VERSION}-status`,
-  columns: COLUMNS,
-  maxBytes: 64 * 1024 * 1024,
-  keys: KEYS,
-  accumulate(fromMs, toMs) {
-    const coverage = rangeSources(ASSET_SOURCES);
-    const assets = new Map<string, RollupAsset>();
-    const assetsByStatus = new Map<string, RollupAsset>();
-    const fields = new Map<string, Map<string, number>>();
-    const overview: RollupOverview = {
-      requests: 0,
-      totalBandwidth: 0,
-      threatsBlocked: 0,
-      hitElapsedSum: 0,
-      hitElapsedCount: 0,
-      missElapsedSum: 0,
-      missElapsedCount: 0,
-      cacheV2Requests: 0,
-    };
-    return {
-      async add(file) {
-        const kinds = new Map<string, ParquetKind>(
-          parquetMetadata(file).schema.slice(1).map((element) => [
-            element.name,
-            parquetKind(element, PARQUET_KIND_POLICY),
-          ]),
-        );
-        if (kinds.get("timestamp") !== "ts") return;
-        const { rows, columns } = await readColumns(file, COLUMNS.filter((name) => kinds.get(name)));
-        const empty: ArrayLike<unknown> = { length: rows };
-        const ts = columns.get("timestamp") ?? empty;
-        const statusCol = columns.get("status") ?? empty;
-        const markers = columns.get("_fla_source_fields_v1") ?? empty;
-        const urlCol = columns.get("url") ?? empty;
-        const pathCol = columns.get("path") ?? empty;
-        const cacheStatusCol = columns.get("cache_status") ?? empty;
-        const cacheCol = columns.get("cache") ?? empty;
-        const encCol = columns.get("content_encoding") ?? empty;
-        const respEncCol = columns.get("resp_header_content_encoding") ?? empty;
-        const bodySizeCol = columns.get("resp_body_size") ?? empty;
-        const respBytesCol = columns.get("resp_bytes") ?? empty;
-        const ttfbMsCol = columns.get("ttfb_ms") ?? empty;
-        const ttfbCol = columns.get("ttfb") ?? empty;
-        const ttfbNsCol = columns.get("time_to_first_byte_ns") ?? empty;
-        const elapsedUsecCol = columns.get("time_elapsed_usec") ?? empty;
-        const elapsedCol = columns.get("elapsed") ?? empty;
-        const originWholeCol = columns.get("origin_Whole_ms") ?? empty;
-        const originTimeCol = columns.get("origin_time_ms") ?? empty;
+function makeAssetsResidual(includeStatus: boolean): RollupResidual {
+  const columns = includeStatus ? STATUS_COLUMNS : BASE_COLUMNS;
+  const keys = includeStatus ? STATUS_KEYS : BASE_KEYS;
+  return {
+    id: includeStatus
+      ? `assets-residual-v${ASSET_KEY_VERSION}-status`
+      : `assets-residual-v${ASSET_KEY_VERSION}`,
+    columns,
+    maxBytes: 64 * 1024 * 1024,
+    keys,
+    accumulate(fromMs, toMs) {
+      const coverage = rangeSources(ASSET_SOURCES);
+      const assets = new Map<string, RollupAsset>();
+      const assetsByStatus = includeStatus ? new Map<string, RollupAsset>() : null;
+      const fields = new Map<string, Map<string, number>>();
+      const overview: RollupOverview = {
+        requests: 0,
+        totalBandwidth: 0,
+        threatsBlocked: 0,
+        hitElapsedSum: 0,
+        hitElapsedCount: 0,
+        missElapsedSum: 0,
+        missElapsedCount: 0,
+        cacheV2Requests: 0,
+      };
+      return {
+        async add(file) {
+          const kinds = new Map<string, ParquetKind>(
+            parquetMetadata(file).schema.slice(1).map((element) => [
+              element.name,
+              parquetKind(element, PARQUET_KIND_POLICY),
+            ]),
+          );
+          if (kinds.get("timestamp") !== "ts") return;
+          const { rows, columns: colMap } = await readColumns(file, columns.filter((name) => kinds.get(name)));
+          const empty: ArrayLike<unknown> = { length: rows };
+          const ts = colMap.get("timestamp") ?? empty;
+          const statusCol = includeStatus ? (colMap.get("status") ?? empty) : empty;
+          const markers = colMap.get("_fla_source_fields_v1") ?? empty;
+          const urlCol = colMap.get("url") ?? empty;
+          const pathCol = colMap.get("path") ?? empty;
+          const cacheStatusCol = colMap.get("cache_status") ?? empty;
+          const cacheCol = colMap.get("cache") ?? empty;
+          const encCol = colMap.get("content_encoding") ?? empty;
+          const respEncCol = colMap.get("resp_header_content_encoding") ?? empty;
+          const bodySizeCol = colMap.get("resp_body_size") ?? empty;
+          const respBytesCol = colMap.get("resp_bytes") ?? empty;
+          const ttfbMsCol = colMap.get("ttfb_ms") ?? empty;
+          const ttfbCol = colMap.get("ttfb") ?? empty;
+          const ttfbNsCol = colMap.get("time_to_first_byte_ns") ?? empty;
+          const elapsedUsecCol = colMap.get("time_elapsed_usec") ?? empty;
+          const elapsedCol = colMap.get("elapsed") ?? empty;
+          const originWholeCol = colMap.get("origin_Whole_ms") ?? empty;
+          const originTimeCol = colMap.get("origin_time_ms") ?? empty;
 
-        for (let i = 0; i < rows; i++) {
-          const tsMs = toFiniteNumber(ts[i]);
-          if (tsMs === null || tsMs < fromMs || tsMs >= toMs) continue;
-          coverage.observe(markers[i]);
+          for (let i = 0; i < rows; i++) {
+            const tsMs = toFiniteNumber(ts[i]);
+            if (tsMs === null || tsMs < fromMs || tsMs >= toMs) continue;
+            coverage.observe(markers[i]);
 
-          overview.requests += 1;
+            overview.requests += 1;
 
-          const rawCacheStatus = strOrNull(cacheStatusCol[i]);
-          if (rawCacheStatus !== null) incrementFieldCount(fields, "cache_status", rawCacheStatus);
-          const rawCache = strOrNull(cacheCol[i]);
-          if (rawCache !== null) incrementFieldCount(fields, "cache", rawCache);
+            const rawCacheStatus = strOrNull(cacheStatusCol[i]);
+            if (rawCacheStatus !== null) incrementFieldCount(fields, "cache_status", rawCacheStatus);
+            const rawCache = strOrNull(cacheCol[i]);
+            if (rawCache !== null) incrementFieldCount(fields, "cache", rawCache);
 
-          const url = strOrNull(urlCol[i]) ?? strOrNull(pathCol[i]) ?? "";
-          const path = url.split(/[?#]/, 1)[0].toLowerCase();
-          const cacheEff = strOrNull(cacheStatusCol[i], true) ?? strOrNull(cacheCol[i], true) ?? "UNKNOWN";
-          const enc = strOrNull(encCol[i], true) ?? strOrNull(respEncCol[i], true);
+            const url = strOrNull(urlCol[i]) ?? strOrNull(pathCol[i]) ?? "";
+            const path = url.split(/[?#]/, 1)[0].toLowerCase();
+            const cacheEff = strOrNull(cacheStatusCol[i], true) ?? strOrNull(cacheCol[i], true) ?? "UNKNOWN";
+            const enc = strOrNull(encCol[i], true) ?? strOrNull(respEncCol[i], true);
 
-          const assetType = urlAssetType(path);
-          const upperCache = asciiUpper(cacheEff);
-          const encNorm = encodingNorm(enc);
-          const isComp = encodingCompressed(enc);
-          const isCmpr = Number(endsWithAny(path, COMPRESSIBLE_EXTS));
-          const key = JSON.stringify([assetType, upperCache, encNorm, isComp, isCmpr, ASSET_KEY_VERSION]);
-          let agg = assets.get(key);
-          if (!agg) {
-            agg = { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
-            assets.set(key, agg);
+            const assetType = urlAssetType(path);
+            const upperCache = asciiUpper(cacheEff);
+            const encNorm = encodingNorm(enc);
+            const isComp = encodingCompressed(enc);
+            const isCmpr = Number(endsWithAny(path, COMPRESSIBLE_EXTS));
+            const key = JSON.stringify([assetType, upperCache, encNorm, isComp, isCmpr, ASSET_KEY_VERSION]);
+            let agg = assets.get(key);
+            if (!agg) {
+              agg = { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
+              assets.set(key, agg);
+            }
+
+            const body = toFiniteNumber(bodySizeCol[i]) ?? toFiniteNumber(respBytesCol[i]) ?? 0;
+            const ttfbMs =
+              toFiniteNumber(ttfbMsCol[i]) ??
+              (() => {
+                const s = toFiniteNumber(ttfbCol[i]);
+                return s !== null ? s * 1000 : null;
+              })() ??
+              (() => {
+                const ns = toFiniteNumber(ttfbNsCol[i]);
+                return ns !== null ? ns * 1e-6 : null;
+              })() ??
+              (() => {
+                const us = toFiniteNumber(elapsedUsecCol[i]) ?? toFiniteNumber(elapsedCol[i]);
+                return us !== null ? us * 1e-3 : null;
+              })() ??
+              0;
+            const originMs = toFiniteNumber(originWholeCol[i]) ?? toFiniteNumber(originTimeCol[i]) ?? 0;
+
+            agg.requests += 1;
+            agg.respBytes += Math.trunc(body);
+            agg.ttfbSum += ttfbMs;
+            agg.originWaitSum += originMs;
+            if (originMs > 0) agg.originRequests += 1;
+
+            if (assetsByStatus) {
+              const rawStatus = toFiniteNumber(statusCol[i]);
+              const statusKey = rawStatus !== null ? Math.trunc(rawStatus) : null;
+              const sKey = JSON.stringify([statusKey, assetType, upperCache, encNorm, isComp, isCmpr, ASSET_KEY_VERSION]);
+              let sAgg = assetsByStatus.get(sKey);
+              if (!sAgg) {
+                sAgg = { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
+                assetsByStatus.set(sKey, sAgg);
+              }
+              sAgg.requests += 1;
+              sAgg.respBytes += Math.trunc(body);
+              sAgg.ttfbSum += ttfbMs;
+              sAgg.originWaitSum += originMs;
+              if (originMs > 0) sAgg.originRequests += 1;
+            }
           }
-          const rawStatus = toFiniteNumber(statusCol[i]);
-          const statusKey = rawStatus !== null ? Math.trunc(rawStatus) : null;
-          const sKey = JSON.stringify([statusKey, assetType, upperCache, encNorm, isComp, isCmpr, ASSET_KEY_VERSION]);
-          let sAgg = assetsByStatus.get(sKey);
-          if (!sAgg) {
-            sAgg = { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
-            assetsByStatus.set(sKey, sAgg);
-          }
+        },
+        finish(): Rollup {
+          return {
+            dims: new Map(),
+            series: new Map(),
+            seriesStepMs: SERIES_STEP_MS,
+            fields,
+            truncated: new Set(),
+            groups: new Map(),
+            present: new Set(
+              includeStatus
+                ? ["assets/asset", "assets/asset_status", ...coverage.keys()]
+                : ["assets/asset", ...coverage.keys()],
+            ),
+            overview,
+            assets,
+            ...(assetsByStatus ? { assetsByStatus } : {}),
+          };
+        },
+      };
+    },
+  };
+}
 
-          const body = toFiniteNumber(bodySizeCol[i]) ?? toFiniteNumber(respBytesCol[i]) ?? 0;
-          const ttfbMs =
-            toFiniteNumber(ttfbMsCol[i]) ??
-            (() => {
-              const s = toFiniteNumber(ttfbCol[i]);
-              return s !== null ? s * 1000 : null;
-            })() ??
-            (() => {
-              const ns = toFiniteNumber(ttfbNsCol[i]);
-              return ns !== null ? ns * 1e-6 : null;
-            })() ??
-            (() => {
-              const us = toFiniteNumber(elapsedUsecCol[i]) ?? toFiniteNumber(elapsedCol[i]);
-              return us !== null ? us * 1e-3 : null;
-            })() ??
-            0;
-          const originMs = toFiniteNumber(originWholeCol[i]) ?? toFiniteNumber(originTimeCol[i]) ?? 0;
-
-          agg.requests += 1;
-          agg.respBytes += Math.trunc(body);
-          agg.ttfbSum += ttfbMs;
-          agg.originWaitSum += originMs;
-          if (originMs > 0) agg.originRequests += 1;
-          sAgg.requests += 1;
-          sAgg.respBytes += Math.trunc(body);
-          sAgg.ttfbSum += ttfbMs;
-          sAgg.originWaitSum += originMs;
-          if (originMs > 0) sAgg.originRequests += 1;
-        }
-      },
-      finish(): Rollup {
-        return {
-          dims: new Map(),
-          series: new Map(),
-          seriesStepMs: SERIES_STEP_MS,
-          fields,
-          truncated: new Set(),
-          groups: new Map(),
-          present: new Set(["assets/asset", "assets/asset_status", ...coverage.keys()]),
-          overview,
-          assets,
-          assetsByStatus,
-        };
-      },
-    };
-  },
-};
+export const ASSETS_RESIDUAL: RollupResidual = makeAssetsResidual(false);
+export const ASSETS_STATUS_RESIDUAL: RollupResidual = makeAssetsResidual(true);

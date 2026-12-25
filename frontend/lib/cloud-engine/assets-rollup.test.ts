@@ -4,10 +4,13 @@ vi.mock("./active-log-fields", () => ({
   cloudActiveLogFieldIds: async () => new Set(["ttl", "resp_header_content_encoding"]),
 }));
 import { queryAssetsAggregates } from "./assets";
+import { parquetMetadata } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { ASSETS_RESIDUAL } from "./assets-residual";
+import { ASSETS_RESIDUAL, ASSETS_STATUS_RESIDUAL } from "./assets-residual";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { ASSETS_SUMMARY_SPEC, assetsAggregatesFromRollup, assetsFromRollup, assetsRollupEligible } from "./assets-rollup";
+import { wholeReadLimits } from "./dashboard/parquet-projection";
+import { effectiveProjectedColumnCount, WIDE_PROJECTION_MIN_COLUMNS } from "./dashboard/projected-read";
 import { readSummaryProjection } from "./dashboard/summary-projection";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
@@ -167,6 +170,122 @@ describe("assetsAggregatesFromRollup", () => {
       expect.objectContaining({ asset_type: "API/Dynamic", requests: 1 }),
     ]));
     expect(out?.compression_performance).toContainEqual(expect.objectContaining({ content_encoding: "zstd" }));
+  });
+
+  it("excludes status from ASSETS_RESIDUAL (below wide-projection threshold) and keeps it on ASSETS_STATUS_RESIDUAL", async () => {
+    expect(ASSETS_RESIDUAL.id).not.toBe(ASSETS_STATUS_RESIDUAL.id);
+    expect(ASSETS_RESIDUAL.columns).not.toContain("status");
+    expect(ASSETS_RESIDUAL.keys.has("assets/asset_status")).toBe(false);
+    expect(effectiveProjectedColumnCount(ASSETS_RESIDUAL.columns)).toBeLessThan(WIDE_PROJECTION_MIN_COLUMNS);
+
+    expect(ASSETS_STATUS_RESIDUAL.columns).toContain("status");
+    expect(ASSETS_STATUS_RESIDUAL.keys.has("assets/asset_status")).toBe(true);
+
+    const legacyFile = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(T0), new Date(T0 + 1)] },
+      { name: "status", type: "INT32", data: [200, 404] },
+      { name: "path", type: "STRING", data: ["/bundle.js?v=1", "/missing.png"] },
+      { name: "cache_status", type: "STRING", data: ["hit", "miss"] },
+      { name: "content_encoding", type: "STRING", data: ["gzip", null] },
+      { name: "resp_body_size", type: "INT64", data: [BigInt(1200), BigInt(300)] },
+      { name: "ttfb_ms", type: "DOUBLE", data: [20, 40] },
+      { name: "origin_time_ms", type: "DOUBLE", data: [0, 35] },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(2).fill(fixtureSourceMarker(captured)) },
+    ] });
+
+    const baseAcc = ASSETS_RESIDUAL.accumulate(T0, T1);
+    await baseAcc.add(legacyFile);
+    const baseOut = baseAcc.finish();
+    expect(baseOut.assetsByStatus).toBeUndefined();
+    expect(baseOut.present?.has("assets/asset_status")).toBe(false);
+    const baseAgg = assetsAggregatesFromRollup(result(baseOut), body())!;
+    expect(baseAgg.summary).toMatchObject({ total_requests: 2, total_bytes: 1500, avg_ttfb_ms: 30, avg_origin_ms: 35 });
+    expect(baseAgg.asset_type_breakdown).toEqual(expect.arrayContaining([
+      expect.objectContaining({ asset_type: "JavaScript/CSS", requests: 1 }),
+      expect.objectContaining({ asset_type: "Images", requests: 1 }),
+    ]));
+    expect(baseAgg.compression_performance).toContainEqual(expect.objectContaining({ content_encoding: "gzip" }));
+
+    const statusAcc = ASSETS_STATUS_RESIDUAL.accumulate(T0, T1);
+    await statusAcc.add(legacyFile);
+    const statusOut = statusAcc.finish();
+    expect(statusOut.present?.has("assets/asset_status")).toBe(true);
+    const statusAgg = assetsAggregatesFromRollup(
+      result(statusOut),
+      body({ filters: { status: { mode: "include", values: ["404"] } } }),
+    )!;
+    expect(statusAgg.summary).toMatchObject({ total_requests: 1, total_bytes: 300, avg_ttfb_ms: 40, avg_origin_ms: 35 });
+    expect(statusAgg.asset_type_breakdown).toEqual([expect.objectContaining({ asset_type: "Images", requests: 1 })]);
+  });
+
+  it("skips reading the status column chunk on unfiltered and cache-filtered residual range reads", async () => {
+    const rowCount = 512;
+    let seed = 0x12345678;
+    const nextNoise = (len: number) => {
+      let s = "";
+      for (let j = 0; j < len; j++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        s += String.fromCharCode(33 + (seed % 90));
+      }
+      return s;
+    };
+    const rawBuf = parquetWriteBuffer({ columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(T0 + i)) },
+      { name: "url", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => (i % 2 === 0 ? "/a.js" : "/b.png")) },
+      { name: "cache", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => (i % 2 === 0 ? "HIT" : "MISS")) },
+      { name: "resp_header_content_encoding", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => (i % 2 === 0 ? "br" : null)) },
+      { name: "resp_bytes", type: "INT64", data: Array.from({ length: rowCount }, (_, i) => BigInt(i % 2 === 0 ? 100 : 200)) },
+      { name: "ttfb", type: "DOUBLE", data: Array.from({ length: rowCount }, (_, i) => (i % 2 === 0 ? 0.01 : 0.02)) },
+      { name: "_fla_source_fields_v1", type: "STRING", data: Array(rowCount).fill(fixtureSourceMarker(captured)) },
+      // Keep status past the range coalesce gap and ahead of the footer tail probe.
+      { name: "unused_wide_before", type: "STRING", data: Array.from({ length: rowCount }, () => nextNoise(160)) },
+      { name: "status", type: "INT32", data: Array.from({ length: rowCount }, (_, i) => (i % 2 === 0 ? 200 : 404)) },
+      { name: "unused_wide_after", type: "STRING", data: Array.from({ length: rowCount }, () => nextNoise(720)) },
+    ] });
+    const meta = parquetMetadata(rawBuf);
+    const statusCol = meta.row_groups[0].columns.find((c) => c.meta_data?.path_in_schema[0] === "status")!;
+    const sStart = Number(statusCol.meta_data!.dictionary_page_offset ?? statusCol.meta_data!.data_page_offset);
+    const sEnd = sStart + Number(statusCol.meta_data!.total_compressed_size);
+    const rawFile: ManifestFile = {
+      key: "processed/request/year=2026/month=01/day=01/hour=00/window=0-3600-r1-n400.parquet",
+      kind: "window",
+      start: new Date(T0).toISOString(),
+      end: new Date(T1).toISOString(),
+      size: rawBuf.byteLength,
+      rows: rowCount,
+      etag: '"etag-assets-status-skip"',
+    };
+    const savedLimits = { ...wholeReadLimits };
+    try {
+      Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+      const runWithFilter = async (cacheScope: string, filters?: unknown) => {
+        const fetchedRanges: [number, number][] = [];
+        const base = fixtureSource([fixturePage([rawFile])], { [rawFile.key]: rawBuf }, { json: [], files: [] }, [fixturePage([])]);
+        const res = await assetsFromRollup("/api/assets/aggregates", body(filters ? { filters } : {}), {
+          ...base,
+          cacheScope,
+          fetchRange: async (_file, start, end) => {
+            fetchedRanges.push([start, end]);
+            return rawBuf.slice(start, end);
+          },
+        });
+        expect(res).not.toBeNull();
+        return { res, overlapsStatus: fetchedRanges.some(([start, end]) => start < sEnd && end > sStart) };
+      };
+      const unfiltered = await runWithFilter("assets-skip-status-unfiltered");
+      expect(unfiltered.res!.summary.total_requests).toBe(rowCount);
+      expect(unfiltered.overlapsStatus).toBe(false);
+
+      const cacheFiltered = await runWithFilter("assets-skip-status-cache", { cache: { mode: "include", values: ["HIT"] } });
+      expect(cacheFiltered.res!.summary.total_requests).toBe(rowCount / 2);
+      expect(cacheFiltered.overlapsStatus).toBe(false);
+
+      const statusFiltered = await runWithFilter("assets-skip-status-exact", { status: { mode: "include", values: ["200"] } });
+      expect(statusFiltered.res!.summary.total_requests).toBe(rowCount / 2);
+      expect(statusFiltered.overlapsStatus).toBe(true);
+    } finally {
+      Object.assign(wholeReadLimits, savedLimits);
+    }
   });
 
   it("rejects a mixed range containing an old five-part key even if the request total matches", async () => {
