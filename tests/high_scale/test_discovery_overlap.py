@@ -114,13 +114,39 @@ class _Service:
             page_size=self.page_size,
             min_discovery_interval_seconds=interval,
         )
-        return coordinator.run_page(
-            service_id=self.sid,
-            domain=self.domain,
-            partition_id=self.shard or "default",
-            partition_prefix=self.shard,
-            now=now,
-        )
+
+        def drain_queued() -> None:
+            for _ in range(50):
+                with self.control.transaction(read_only=True) as conn:
+                    queued = conn.execute(
+                        "SELECT 1 FROM high_scale_source_objects "
+                        "WHERE service_id=%s AND domain=%s AND status='discovered' AND lease_until IS NULL LIMIT 1",
+                        (self.sid, self.domain),
+                    ).fetchone()
+                if queued is None:
+                    return
+                drained = coordinator.run_page(
+                    service_id=self.sid,
+                    domain=self.domain,
+                    partition_id=self.shard or "default",
+                    partition_prefix=self.shard,
+                    now=now,
+                    skip_discovery=True,
+                )
+                if drained.processed == 0 and drained.missing == 0 and drained.duplicates == 0:
+                    return
+
+        try:
+            result = coordinator.run_page(
+                service_id=self.sid,
+                domain=self.domain,
+                partition_id=self.shard or "default",
+                partition_prefix=self.shard,
+                now=now,
+            )
+        finally:
+            drain_queued()
+        return result
 
 
 @pytest.mark.parametrize("domain", ["request", "rum_vitals", "rum_errors"])

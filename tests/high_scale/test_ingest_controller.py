@@ -1018,17 +1018,14 @@ def test_coordinator_batch_page_chunks_large_pages_into_bounded_sub_batches(
     run = coordinator.run_page(service_id="svc-test", domain="request")
 
     assert run.discovered == 50
-    assert run.processed == 50
+    assert run.processed == 20
     assert run.failed == 0
-    assert control.claim_sources_batch.call_count == 3
-    assert [len(call.args[1]) for call in control.claim_sources_batch.call_args_list] == [20, 20, 10]
-    assert controller.ingest_batch.call_count == 3
-    assert [len(call.kwargs["sources_payloads"]) for call in controller.ingest_batch.call_args_list] == [20, 20, 10]
-    assert [call.kwargs["next_cursor"] for call in controller.ingest_batch.call_args_list] == [
-        None,
-        None,
-        "cursor-50",
-    ]
+    assert control.claim_sources_batch.call_count == 1
+    assert [len(call.args[1]) for call in control.claim_sources_batch.call_args_list] == [20]
+    assert controller.ingest_batch.call_count == 1
+    assert [len(call.kwargs["sources_payloads"]) for call in controller.ingest_batch.call_args_list] == [20]
+    assert [call.kwargs["next_cursor"] for call in controller.ingest_batch.call_args_list] == [None]
+    assert control.advance_source_cursor.call_count == 0
 
 
 def test_coordinator_batch_page_partial_failure_holds_cursor() -> None:
@@ -5267,3 +5264,126 @@ def test_ingest_batch_aborts_before_flip_visible_when_lease_stolen_mid_insert() 
     assert control.appended_calls == []
     assert control.failed_calls == []
     assert control.events.count("renew") == 2
+
+
+@pytest.mark.no_postgres
+def test_coordinator_skips_fully_claimed_chunk_and_processes_one_available_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_OBJECTS", "2")
+    page_items = [_make_source_payload(i) for i in range(6)]
+    descriptors = tuple(desc for desc, _ in page_items)
+    payload_map = {desc.object_key: data for desc, data in page_items}
+    claimed_by_sibling = {descriptors[0].object_key, descriptors[1].object_key}
+
+    lister = MagicMock()
+    lister.list_source_objects.return_value = SourceObjectPage(descriptors, next_cursor="cursor-6")
+    reader = MagicMock()
+    reader.read_source_object.side_effect = lambda svc, domain, key: payload_map[key]
+    control = MagicMock()
+    control.owner.return_value = MagicMock(current_owner="high_scale", owner_epoch=1, source_cursor="cursor-0")
+    control.source_cursor_for.return_value = "cursor-0"
+    control.claim_sources_batch = MagicMock(
+        side_effect=lambda svc, keys, *args, **kwargs: tuple(
+            MagicMock(object_key=k, checksum=f"sha256:{k}", claimed=True) for k in keys if k not in claimed_by_sibling
+        )
+    )
+    controller = MagicMock()
+    controller.batch_capable = True
+    controller.ingest_batch.side_effect = lambda **kwargs: BatchIngestResult(
+        manifest=MagicMock(manifest_id="m"),
+        publication=PublicationResult("b", PublicationStatus.VISIBLE, len(kwargs["sources_payloads"]), False),
+        total_events=len(kwargs["sources_payloads"]),
+        quarantined_events=0,
+        sources_count=len(kwargs["sources_payloads"]),
+    )
+    coordinator = HighScaleWorkerCoordinator(
+        lister=lister,
+        reader=reader,
+        controller=controller,
+        ownership=OwnershipStore(),
+        ledger=HighScaleLedger(),
+        worker_id="worker-sibling",
+        control_plane=control,
+        page_size=10,
+    )
+
+    run = coordinator.run_page(service_id="svc-test", domain="request")
+
+    assert run.processed == 2
+    assert run.duplicates == 2
+    assert control.claim_sources_batch.call_count == 2
+    assert controller.ingest_batch.call_count == 1
+    assert [d.object_key for d, _ in controller.ingest_batch.call_args.kwargs["sources_payloads"]] == [
+        descriptors[2].object_key,
+        descriptors[3].object_key,
+    ]
+    assert controller.ingest_batch.call_args.kwargs["next_cursor"] is None
+
+
+@pytest.mark.no_postgres
+def test_deferred_archive_ingest_defers_record_kind_tagging_and_preserves_ngwaf_digest_parity() -> None:
+    from unittest.mock import patch
+
+    p1 = (
+        b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200,"waf_req_id":"w-1"}\n'
+        b'{"timestamp":"2026-12-20T19:17:31Z","url":"/b","status":200}\n'
+    )
+    k1 = "raw/request/deferred-tag.log"
+    seen_rows: list[dict[str, object]] = []
+
+    class _RecordingServing:
+        def publish(self, batch: HighScaleBatch) -> PublicationResult:
+            if batch.domain == "request":
+                seen_rows.extend(dict(r) for r in batch.rows)
+            return PublicationResult(batch.batch_id, PublicationStatus.VISIBLE, len(batch.rows), False)
+
+    control = MagicMock()
+    control.owner.return_value = MagicMock(current_owner="high_scale", owner_epoch=1)
+    control.record_source_counts = MagicMock()
+    control.mark_sources_appended_batch = MagicMock()
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=_RecordingServing(),  # type: ignore[arg-type]
+        worker_id="worker-defer",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=1024 * 1024,
+    )
+
+    with patch(
+        "backend.high_scale.ingest_controller.batch_coordinator._lookup_high_scale_ngwaf_bots",
+        return_value={"w-1": ("BotName", "Scraper", "WellKnownBot")},
+    ):
+        controller.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(SourceObjectDescriptor(k1, "sha256:k1", len(p1), "v1"), p1)],
+        )
+
+    assert len(seen_rows) == 2
+    assert all("_record_kind" not in r for r in seen_rows)
+    assert seen_rows[0]["ngwaf_bot"] == "BotName"
+    cached_rows, _, enriched = controller._pending_decoded_cache[("svc-1", "request", k1)]
+    assert enriched is True
+    assert [r["_record_kind"] for r in cached_rows] == ["event", "event"]
+    assert "_ngwaf_enrichment" in cached_rows[0]
+    assert "ngwaf_bot" not in cached_rows[0]
+    assert "_ngwaf_bot_name" not in cached_rows[0]
+    assert "ngwaf_bot_verification_state" not in cached_rows[0]
+
+    # When payload exceeds cache limit, decoded cache stays empty.
+    small_controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=_RecordingServing(),  # type: ignore[arg-type]
+        worker_id="worker-defer-small",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=10,
+    )
+    small_controller.ingest_batch(
+        service_id="svc-1",
+        domain="request",
+        sources_payloads=[(SourceObjectDescriptor("raw/request/big.log", "sha256:b", len(p1), "v1"), p1)],
+    )
+    assert small_controller._pending_decoded_cache == {}

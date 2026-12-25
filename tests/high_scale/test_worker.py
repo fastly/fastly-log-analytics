@@ -907,3 +907,86 @@ def test_build_worker_from_environment_falls_back_when_no_services_bound(
 
     built = worker.build_worker_from_environment()
     assert built._interval_seconds == 2.0
+
+
+@pytest.mark.no_postgres
+def test_build_worker_from_environment_defaults_snapshot_bytes_to_32_mib(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HIGH_SCALE_SERVICE_IDS", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_SNAPSHOT_MAX_BYTES", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES", raising=False)
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "list_configs", lambda: [])
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: MagicMock())
+
+    worker.build_worker_from_environment()
+    assert os.environ["HIGH_SCALE_SNAPSHOT_MAX_BYTES"] == str(32 * 1024 * 1024)
+    assert os.environ["HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES"] == str(32 * 1024 * 1024)
+
+    monkeypatch.setenv("HIGH_SCALE_SNAPSHOT_MAX_BYTES", str(4 * 1024 * 1024))
+    monkeypatch.setenv("HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES", str(6 * 1024 * 1024))
+    worker.build_worker_from_environment()
+    assert os.environ["HIGH_SCALE_SNAPSHOT_MAX_BYTES"] == str(4 * 1024 * 1024)
+    assert os.environ["HIGH_SCALE_SNAPSHOT_CACHE_MAX_BYTES"] == str(6 * 1024 * 1024)
+
+
+@pytest.mark.no_postgres
+def test_has_full_page_skips_sleep_when_processed_reaches_max_batch_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_OBJECTS", "10")
+    coord = _Coordinator([])
+    coord._page_size = 500  # type: ignore[attr-defined]
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc", coord),),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=2.0,
+    )
+    full_batch = (worker.WorkerPageResult("svc", "request", PageRun(None, None, 10, 10, 0, 0)),)
+    partial_batch = (worker.WorkerPageResult("svc", "request", PageRun(None, None, 9, 9, 0, 0)),)
+    assert loop._has_full_page(full_batch) is True
+    assert loop._has_full_page(partial_batch) is False
+
+
+def test_has_full_page_skips_sleep_when_pg_has_queued_discovered_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import uuid4
+
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_OBJECTS", "50")
+    sid = f"svc-{uuid4().hex[:8]}"
+    control = PostgresControlPlane()
+    control.create_schema()
+    owner = control.initialize_owner(sid, owner="high_scale", source_cursor="__initial__")
+    coord = _Coordinator([])
+    coord._page_size = 500  # type: ignore[attr-defined]
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc-other", coord), (sid, coord)),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=2.0,
+        control_plane=control,
+    )
+    res = (worker.WorkerPageResult(sid, "request", PageRun(None, None, 0, 4, 0, 0)),)
+    assert loop._has_full_page(res) is False
+
+    control.discover_source(
+        sid,
+        "request",
+        f"raw/request/{uuid4().hex}.log",
+        "sha256:abc",
+        size_bytes=123,
+        version="v1",
+        expected_owner="high_scale",
+        expected_owner_epoch=owner.owner_epoch,
+    )
+    assert loop._has_full_page(res) is True
+    errored = (worker.WorkerPageResult(sid, "request", None, RuntimeError("boom")),)
+    assert loop._has_full_page(errored) is False

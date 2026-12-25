@@ -41,3 +41,56 @@ def test_source_decoder_matches_orjson_values_and_dead_letters():
     assert event_digest(list(result.events)) == (
         "sha256:1c7b5fb04f9c15e72932725b82e31eb20ce8b2978f1579b5f453bf07eb94497f"
     )
+
+
+def test_batch_digest_fast_path_matches_json_compat_without_wide_int_scan(monkeypatch):
+    import hashlib
+    import json
+
+    from backend.core import json_compat
+
+    fast_rows = (
+        {
+            "event_id": "e1",
+            "raw_json": '{"url":"/a","msg":"é\u2028\x01"}',
+            "status": 200,
+            "bytes": 2**64 - 1,
+            "min_i64": -(2**63),
+            "f": 7.062615472551387e-05,
+            "neg_zero": -0.0,
+            "nan": float("nan"),
+            "custom_fields": {"z": "1", "a": 42, "b": None, "c": True},
+        },
+    )
+    h = hashlib.sha256()
+    h.update(json_compat.dumps(fast_rows[0], sort_keys=True))
+    expected_fast = f"sha256:{h.hexdigest()}"
+
+    calls = 0
+    orig_dumps = json_compat.dumps
+
+    def _spy(value, *, sort_keys=False):
+        nonlocal calls
+        calls += 1
+        return orig_dumps(value, sort_keys=sort_keys)
+
+    monkeypatch.setattr(json_compat, "dumps", _spy)
+    assert HighScaleBatch("b-fast", "svc", "request", "1", fast_rows).digest == expected_fast
+    assert calls == 0
+
+    fallback_rows = (
+        {"big_pos": 2**64, "a": 1},
+        {"big_neg": -(2**63) - 1, "a": 2},
+        {"nested_list": [1, 2], "a": 3},
+        {"deep": {"inner": {"x": 1}}, "a": 4},
+        {1: "non-str-key", 2: "b"},
+    )
+    hf = hashlib.sha256()
+    for i, row in enumerate(fallback_rows):
+        if i > 0:
+            hf.update(b"\n")
+        try:
+            hf.update(orig_dumps(row, sort_keys=True))
+        except (TypeError, ValueError):
+            hf.update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    assert HighScaleBatch("b-fb", "svc", "request", "1", fallback_rows).digest == f"sha256:{hf.hexdigest()}"

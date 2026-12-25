@@ -5046,6 +5046,66 @@ def test_clickhouse_adapter_splits_mapped_and_fallback_chunks_on_code_241(monkey
     assert fallback_client.fact_calls == [4, 2, 2, 2]
 
 
+@pytest.mark.no_postgres
+def test_clickhouse_adapter_estimates_request_facts_chunks_from_raw_json_and_splits_by_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zstandard as zstd
+
+    max_chunk_bytes = 6 * 1024 * 1024
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "50000")
+    monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(max_chunk_bytes))
+    base_row = _request_batch().rows[0]
+    raw_json = '{"url":"/api/items","payload":"' + ("x" * 3000) + '"}'
+    rows = tuple({**base_row, "event_id": f"evt-r-{i}", "line_ordinal": i, "raw_json": raw_json} for i in range(6000))
+    batch = HighScaleBatch("svc:request:raw-est", "svc", "request", "4", rows)
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    encoded_sizes: list[int] = []
+
+    def _realistic_encoder(chunk):
+        encoded_sizes.append(len(chunk))
+        return compressor.compress(b"x" * (len(chunk) * 3500)), ts, ts
+
+    client = _RowBinaryFakeClickHouse()
+    adapter = ClickHouseBatchAdapter(client)
+    cols = ["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"]
+    receipt = adapter._publish_table_rows(
+        table="request_facts",
+        columns=cols,
+        mapped_rows=None,
+        batch=batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(batch),
+        native_rb_encoder=_realistic_encoder,
+    )
+    assert receipt.rows_inserted == 6000
+    assert encoded_sizes == client.rb_calls
+
+    # If an encoder still overflows by >2x max_chunk_bytes, split directly to est_rows instead of halving blindly.
+    over_encoded: list[int] = []
+    over_client = _RowBinaryFakeClickHouse()
+    over_adapter = ClickHouseBatchAdapter(over_client)
+    over_rows = tuple({**base_row, "event_id": f"evt-o-{i}", "line_ordinal": i} for i in range(6000))
+    over_batch = HighScaleBatch("svc:request:over-split", "svc", "request", "4", over_rows)
+
+    def _huge_encoder(chunk):
+        over_encoded.append(len(chunk))
+        return compressor.compress(b"x" * (len(chunk) * 4096)), ts, ts
+
+    over_receipt = over_adapter._publish_table_rows(
+        table="request_facts",
+        columns=cols,
+        mapped_rows=None,
+        batch=over_batch,
+        batch_uuid=clickhouse_batch_module._batch_uuid(over_batch),
+        native_rb_encoder=_huge_encoder,
+    )
+    assert over_receipt.rows_inserted == 6000
+    assert over_encoded[0] == 6000
+    assert over_encoded[1] <= max_chunk_bytes // 4096
+    assert len(over_encoded) == len(over_client.rb_calls) + 1
+
+
 def test_request_lister_backscans_current_minute_when_forward_terminal_cursor_is_empty() -> None:
     terminal_cursor = (
         f"{TERMINAL_SOURCE_CURSOR_PREFIX}"
