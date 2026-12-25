@@ -15,6 +15,23 @@ def _env_flag_enabled(variable: str) -> bool:
     return os.environ.get(variable, "").strip().lower() in _TRUTHY_ENV_VALUES
 
 
+def _env_flag_enabled_default_true(variable: str) -> bool:
+    raw = os.environ.get(variable)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def agg_v1_write_enabled() -> bool:
+    """True unless ``HIGH_SCALE_AGG_V1_WRITE`` is explicitly disabled."""
+    return _env_flag_enabled_default_true("HIGH_SCALE_AGG_V1_WRITE")
+
+
+def perf_dims_v1_write_enabled() -> bool:
+    """True unless ``HIGH_SCALE_PERF_DIMS_V1_WRITE`` is explicitly disabled."""
+    return _env_flag_enabled_default_true("HIGH_SCALE_PERF_DIMS_V1_WRITE")
+
+
 def mock_mode_enabled(variable: str) -> bool:
     enabled = _env_flag_enabled(variable)
     if enabled and _env_flag_enabled("FLA_PRODUCTION"):

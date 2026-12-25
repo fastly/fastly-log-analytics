@@ -77,7 +77,7 @@ def _run_metadata_cleanup(service_id: str) -> None:
 
 @cron_task("hourly_rollup_seal", job_name="hourly_rollup_seal")
 def _run_hourly_rollup_seal(service_id: str) -> None:
-    """Seal settled and dirty hours into ``request_aggregates_1h_v2`` for High-Scale services."""
+    """Seal settled and dirty hours into ``request_aggregates_1h_v2`` and Insights v2 rollups."""
     from backend.core.clickhouse import get_clickhouse_client
     from backend.cron.scheduler import dev_mode_no_crons
     from backend.high_scale.hourly_rollup import backfill_service
@@ -97,6 +97,36 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
             len(report.open_or_unpublished),
             len(report.aborted),
         )
+    _seal_insight_hourly_rollup(client, service_id)
+
+
+def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
+    try:
+        from backend.high_scale.insights.rollup_backfill import seal_recent_hours
+        from backend.high_scale.insights.rollup_migration import PostgresMigrationStore
+        from backend.high_scale.postgres_control import PostgresControlPlane
+
+        control = PostgresControlPlane()
+        control.create_schema()
+        repair_generation_factory = PostgresMigrationStore(control).next_repair_generation
+        insight_report = seal_recent_hours(
+            client,  # type: ignore[arg-type]
+            service_id,
+            days=2,
+            skip_recent_hours=2,
+            max_hours=24,
+            repair_generation_factory=repair_generation_factory,
+        )
+        if insight_report.rewritten:
+            logger.info(
+                "[hourly_rollup_seal] %s: insights scanned=%d rewritten=%d clean=%d",
+                service_id,
+                insight_report.scanned,
+                insight_report.rewritten,
+                insight_report.skipped_clean,
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: insight rollup seal failed: %s", service_id, exc)
 
 
 __all__ = [

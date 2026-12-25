@@ -276,7 +276,7 @@ def test_network_prewhere_filtered_pop_sampling_and_bundle_concurrency(monkeypat
     )
     svc = HighScaleService("svc-pop-flt", client, b"s", None)
     get_pop_health(svc, start, end, filters={"country": {"mode": "include", "values": ["US"]}})
-    pop_flt_sql = client.calls[0][0]
+    pop_flt_sql = next(s for s, _, _ in client.calls if "FROM request_facts" in s)
     assert "event_timestamp >= toDateTime(" in pop_flt_sql
 
     _network_memo.cache.clear()

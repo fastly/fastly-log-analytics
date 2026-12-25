@@ -11,12 +11,14 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
 from uuid import UUID, uuid5
 
 import structlog
@@ -263,6 +265,8 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     except Exception as exc:
         active_log.warning("Failed to inspect materialized views for _cf_* upgrade: %s", exc)
         return
+    if not mv_rows:
+        return
     for row in mv_rows:
         if not isinstance(row, Mapping):
             continue
@@ -311,9 +315,11 @@ _PUBLICATION_COLUMNS = (
 _DEFAULT_TABLE_TTL_DAYS = 30
 _TABLE_TTL_DAYS: dict[str, int] = {"request_aggregates_1h_v2": 90}
 _TTL_BOUNDARY_GRACE = timedelta(minutes=10)
-# ClickHouse switches MergeTree parts from Compact to Wide at 10 MiB uncompressed; on wide request_facts
-# (113 columns) a Wide insert allocates ~460–500 MiB of per-file I/O buffers and trips the 512 MiB limit.
-_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 6 * 1024 * 1024
+# ClickHouse switches MergeTree parts from Compact to Wide near 10 MiB uncompressed; on 113-column
+# request_facts a Wide insert allocates ~460–500 MiB of per-file I/O buffers and trips the 512 MiB limit.
+# 8.5 MiB (target ~7.65 MiB with 0.90 safety factor) plus the 15,000-row cap stays Compact under 512 MiB
+# for realistic 450 B–2.3 KiB rows while keeping Code: 241 binary-split fallback for adversarial maps.
+_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 17 * 512 * 1024
 _ESTIMATED_REQUEST_FACTS_ROW_BYTES = 1024
 _MIN_REQUEST_FACTS_ROW_BYTES = 256
 _MAX_REQUEST_FACTS_ROW_BYTES = 65536
@@ -456,6 +462,20 @@ def _count_ttl_expired_rows(
     return expired
 
 
+def _written_rows_match(written: Any, expected: int) -> TypeGuard[int]:
+    return type(written) is int and written == expected
+
+
+@dataclass(frozen=True)
+class _PreparedTableInsert:
+    table: str
+    columns: list[str]
+    mapped_rows: Sequence[tuple[Any, ...]] | None
+    batch: HighScaleBatch
+    batch_uuid: str
+    secondary_tables: tuple[str, ...] = ()
+
+
 class BaseClickHouseBatchAdapter:
     """Shared idempotent insert-behind-a-publication-row mechanics."""
 
@@ -523,6 +543,36 @@ class BaseClickHouseBatchAdapter:
             self._insert_publication(batch, batch_uuid, version=1, state="pending", visible_rows=0)
             version = 1
 
+        version, visible_rows, ttl_expired_rows = self._execute_table_insert(
+            table=table,
+            columns=columns,
+            mapped_rows=mapped_rows,
+            batch=batch,
+            batch_uuid=batch_uuid,
+            existing=existing,
+            version=version,
+            last_publication_at=last_publication_at,
+            native_rb_encoder=native_rb_encoder,
+            secondary_tables=secondary_tables,
+        )
+        self._run_before_visible(batch, table, batch_uuid)
+        self._insert_publication(batch, batch_uuid, version=version + 1, state="visible", visible_rows=visible_rows)
+        return InsertReceipt(batch.batch_id, visible_rows, batch.digest, ttl_expired_rows=ttl_expired_rows)
+
+    def _execute_table_insert(
+        self,
+        *,
+        table: str,
+        columns: list[str],
+        mapped_rows: Sequence[tuple[Any, ...]] | None,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        existing: dict[str, Any] | None,
+        version: int,
+        last_publication_at: float | None,
+        native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
+        secondary_tables: Sequence[str] = (),
+    ) -> tuple[int, int, int]:
         def _ensure_mapped() -> Sequence[tuple[Any, ...]]:
             nonlocal mapped_rows
             if mapped_rows is None:
@@ -560,11 +610,7 @@ class BaseClickHouseBatchAdapter:
                             version=version,
                             last_publication_at=last_publication_at,
                         )
-                    self._run_before_visible(batch, table, batch_uuid)
-                    self._insert_publication(
-                        batch, batch_uuid, version=version + 1, state="visible", visible_rows=existing_rows
-                    )
-                    return InsertReceipt(batch.batch_id, existing_rows, batch.digest, ttl_expired_rows=ttl_expired)
+                    return version, existing_rows, ttl_expired
             self._client.delete_batch_rows(table, batch_uuid)
             raise PartialInsert(existing_rows)
         if existing_rows == 0:
@@ -583,6 +629,8 @@ class BaseClickHouseBatchAdapter:
                 batch_row_bytes_estimate=batch_row_bytes_estimate,
             )
             inserted_any = False
+            can_verify_by_summary = existing is None
+            verified_written_rows = 0
             ts_min: datetime | None = None
             ts_max: datetime | None = None
 
@@ -631,7 +679,7 @@ class BaseClickHouseBatchAdapter:
                                         continue
                             _maybe_heartbeat()
                             try:
-                                insert_rb(
+                                written = insert_rb(
                                     table,
                                     columns,
                                     rb_zstd,
@@ -640,6 +688,7 @@ class BaseClickHouseBatchAdapter:
                                     compressed=True,
                                 )
                             except Exception as exc:
+                                can_verify_by_summary = False
                                 if _is_memory_limit_error(exc) and len(row_chunk) > 1:
                                     mid = len(row_chunk) // 2
                                     effective_rows = min(effective_rows, mid)
@@ -654,6 +703,10 @@ class BaseClickHouseBatchAdapter:
                                     pending_rows.append(row_chunk[:mid])
                                     continue
                                 raise
+                            if _written_rows_match(written, len(row_chunk)):
+                                verified_written_rows += written
+                            else:
+                                can_verify_by_summary = False
                             if ts_min is None or chunk_min < ts_min:
                                 ts_min = chunk_min
                             if ts_max is None or chunk_max > ts_max:
@@ -669,8 +722,9 @@ class BaseClickHouseBatchAdapter:
                             )
                             _maybe_heartbeat()
                             try:
-                                self._client.insert_rows(table, columns, fallback_rows)
+                                written = self._client.insert_rows(table, columns, fallback_rows)
                             except Exception as exc:
+                                can_verify_by_summary = False
                                 if _is_memory_limit_error(exc) and len(row_chunk) > 1:
                                     mid = len(row_chunk) // 2
                                     effective_rows = min(effective_rows, mid)
@@ -685,6 +739,10 @@ class BaseClickHouseBatchAdapter:
                                     pending_rows.append(row_chunk[:mid])
                                     continue
                                 raise
+                            if _written_rows_match(written, len(fallback_rows)):
+                                verified_written_rows += written
+                            else:
+                                can_verify_by_summary = False
                             if fallback_rows and "event_timestamp" in columns:
                                 ti = columns.index("event_timestamp")
                                 for r in fallback_rows:
@@ -696,7 +754,7 @@ class BaseClickHouseBatchAdapter:
                             inserted_any = True
                 else:
                     all_mapped = _ensure_mapped()
-                    version, last_publication_at = self._insert_mapped_chunks(
+                    version, last_publication_at, summary_verified = self._insert_mapped_chunks(
                         target_table=table,
                         cleanup_table=table,
                         columns=columns,
@@ -707,6 +765,10 @@ class BaseClickHouseBatchAdapter:
                         version=version,
                         last_publication_at=last_publication_at,
                     )
+                    if summary_verified:
+                        verified_written_rows = expected
+                    else:
+                        can_verify_by_summary = False
                     inserted_any = True
             except Exception:
                 if inserted_any:
@@ -715,15 +777,18 @@ class BaseClickHouseBatchAdapter:
                     except Exception:
                         logger.debug("cleanup after chunked insert failure failed", exc_info=True)
                 raise
-            ts_bounds = (ts_min, ts_max) if ts_min is not None and ts_max is not None else None
-            existing_rows = self._count_rows(
-                table,
-                batch,
-                batch_uuid,
-                columns=columns,
-                mapped_rows=mapped_rows if mapped_rows is not None else (),
-                ts_bounds=ts_bounds,
-            )
+            if can_verify_by_summary and verified_written_rows == expected:
+                existing_rows = expected
+            else:
+                ts_bounds = (ts_min, ts_max) if ts_min is not None and ts_max is not None else None
+                existing_rows = self._count_rows(
+                    table,
+                    batch,
+                    batch_uuid,
+                    columns=columns,
+                    mapped_rows=mapped_rows if mapped_rows is not None else (),
+                    ts_bounds=ts_bounds,
+                )
         if existing_rows != expected:
             expired_candidates = _count_ttl_expired_rows(table, columns, _ensure_mapped())
             if expired_candidates > 0 and (expected - expired_candidates) <= existing_rows < expected:
@@ -748,11 +813,7 @@ class BaseClickHouseBatchAdapter:
                         version=version,
                         last_publication_at=last_publication_at,
                     )
-                self._run_before_visible(batch, table, batch_uuid)
-                self._insert_publication(
-                    batch, batch_uuid, version=version + 1, state="visible", visible_rows=existing_rows
-                )
-                return InsertReceipt(batch.batch_id, existing_rows, batch.digest, ttl_expired_rows=ttl_expired)
+                return version, existing_rows, ttl_expired
             self._client.delete_batch_rows(table, batch_uuid)
             raise PartialInsert(existing_rows)
 
@@ -768,9 +829,138 @@ class BaseClickHouseBatchAdapter:
                 version=version,
                 last_publication_at=last_publication_at,
             )
-        self._run_before_visible(batch, table, batch_uuid)
-        self._insert_publication(batch, batch_uuid, version=version + 1, state="visible", visible_rows=expected)
-        return InsertReceipt(batch.batch_id, expected, batch.digest)
+        return version, expected, 0
+
+    def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+        raise NotImplementedError
+
+    def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
+        raise NotImplementedError
+
+    def _prepare_batch_insert(self, batch: HighScaleBatch, batch_uuid: str) -> _PreparedTableInsert:
+        raise NotImplementedError
+
+    def insert_many(
+        self,
+        batches: Sequence[HighScaleBatch],
+        *,
+        max_workers: int = 1,
+        on_visible: Callable[[InsertReceipt], None] | None = None,
+    ) -> list[InsertReceipt]:
+        if len(batches) <= 1:
+            single_receipts = [self.insert(b) for b in batches]
+            if on_visible is not None:
+                for receipt in single_receipts:
+                    on_visible(receipt)
+            return single_receipts
+        with ExitStack() as stack:
+            batch_uuids = [_batch_uuid(b) for b in batches]
+            for uid in sorted(set(batch_uuids)):
+                stack.enter_context(self._batch_lock(uid))
+            prepared = [self._prepare_batch_insert(b, uid) for b, uid in zip(batches, batch_uuids, strict=True)]
+            scope = {(p.batch.service_id, p.batch.generation) for p in prepared}
+            if len(scope) != 1:
+                receipts: list[InsertReceipt] = []
+                for p in prepared:
+                    r = self._publish_table_rows(
+                        table=p.table,
+                        columns=p.columns,
+                        mapped_rows=p.mapped_rows,
+                        batch=p.batch,
+                        batch_uuid=p.batch_uuid,
+                        secondary_tables=p.secondary_tables,
+                    )
+                    if on_visible is not None:
+                        on_visible(r)
+                    receipts.append(r)
+                return receipts
+            service_id, generation = next(iter(scope))
+            existing_map = self._existing_publications(
+                service_id, generation, [(p.batch.domain, p.batch_uuid) for p in prepared]
+            )
+            receipts_by_idx: dict[int, InsertReceipt] = {}
+            pending_to_insert: list[tuple[HighScaleBatch, str, int, str, int]] = []
+            work_items: list[tuple[int, _PreparedTableInsert, dict[str, Any] | None, int]] = []
+            for idx, p in enumerate(prepared):
+                existing = existing_map.get((p.batch.domain, p.batch_uuid))
+                if existing is not None:
+                    self._validate_publication(existing, p.batch)
+                    if existing["publication_state"] == "visible":
+                        vis = int(existing.get("visible_rows", len(p.batch.rows)))
+                        receipt = InsertReceipt(
+                            p.batch.batch_id, vis, p.batch.digest, ttl_expired_rows=max(0, len(p.batch.rows) - vis)
+                        )
+                        receipts_by_idx[idx] = receipt
+                        if on_visible is not None:
+                            on_visible(receipt)
+                        continue
+                    work_items.append((idx, p, existing, int(existing["manifest_version"])))
+                else:
+                    pending_to_insert.append((p.batch, p.batch_uuid, 1, "pending", 0))
+                    work_items.append((idx, p, None, 1))
+            batch_pending_at: float | None = None
+            if pending_to_insert:
+                batch_pending_at = _monotonic()
+                self._insert_publications(pending_to_insert)
+
+            def _run_one(
+                entry: tuple[int, _PreparedTableInsert, dict[str, Any] | None, int],
+            ) -> tuple[int, _PreparedTableInsert, int, int, int]:
+                idx, p, existing, version = entry
+                final_version, vis_rows, ttl_expired = self._execute_table_insert(
+                    table=p.table,
+                    columns=p.columns,
+                    mapped_rows=p.mapped_rows,
+                    batch=p.batch,
+                    batch_uuid=p.batch_uuid,
+                    existing=existing,
+                    version=version,
+                    last_publication_at=batch_pending_at if existing is None else None,
+                    secondary_tables=p.secondary_tables,
+                )
+                return idx, p, final_version, vis_rows, ttl_expired
+
+            succeeded: list[tuple[int, _PreparedTableInsert, int, int, int]] = []
+            first_error: BaseException | None = None
+            if max_workers > 1 and len(work_items) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(work_items))) as pool:
+                    futs = [pool.submit(_run_one, entry) for entry in work_items]
+                    for fut in futs:
+                        try:
+                            succeeded.append(fut.result())
+                        except BaseException as exc:
+                            if first_error is None:
+                                first_error = exc
+            else:
+                for entry in work_items:
+                    try:
+                        succeeded.append(_run_one(entry))
+                    except BaseException as exc:
+                        first_error = exc
+                        break
+
+            visible_rows_to_insert: list[tuple[HighScaleBatch, str, int, str, int]] = []
+            committed_receipts: list[tuple[int, InsertReceipt]] = []
+            for idx, p, final_version, vis_rows, ttl_expired in sorted(succeeded, key=lambda item: item[0]):
+                try:
+                    self._run_before_visible(p.batch, p.table, p.batch_uuid)
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                    continue
+                visible_rows_to_insert.append((p.batch, p.batch_uuid, final_version + 1, "visible", vis_rows))
+                committed_receipts.append(
+                    (idx, InsertReceipt(p.batch.batch_id, vis_rows, p.batch.digest, ttl_expired_rows=ttl_expired))
+                )
+            if visible_rows_to_insert:
+                self._insert_publications(visible_rows_to_insert)
+                for idx, receipt in committed_receipts:
+                    receipts_by_idx[idx] = receipt
+                    if on_visible is not None:
+                        on_visible(receipt)
+            if first_error is not None:
+                raise first_error
+            return [receipts_by_idx[i] for i in range(len(batches))]
 
     def _accept_secondary_ttl_eviction(
         self,
@@ -806,8 +996,10 @@ class BaseClickHouseBatchAdapter:
         effective_rows: int,
         version: int,
         last_publication_at: float | None,
-    ) -> tuple[int, float | None]:
+    ) -> tuple[int, float | None, bool]:
         inserted_any = False
+        can_verify_by_summary = True
+        verified_written_rows = 0
         pending: list[Sequence[tuple[Any, ...]]] = [()] if not mapped_rows else []
         offset = 0
         total_rows = len(mapped_rows)
@@ -825,8 +1017,9 @@ class BaseClickHouseBatchAdapter:
                     last_publication_at = _monotonic()
                     self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
                 try:
-                    self._client.insert_rows(target_table, columns, list(chunk))
+                    written = self._client.insert_rows(target_table, columns, list(chunk))
                 except Exception as exc:
+                    can_verify_by_summary = False
                     if _is_memory_limit_error(exc) and len(chunk) > 1:
                         mid = len(chunk) // 2
                         effective_rows = min(effective_rows, mid)
@@ -841,6 +1034,10 @@ class BaseClickHouseBatchAdapter:
                         pending.append(chunk[:mid])
                         continue
                     raise
+                if _written_rows_match(written, len(chunk)):
+                    verified_written_rows += written
+                else:
+                    can_verify_by_summary = False
                 inserted_any = True
         except Exception:
             if inserted_any:
@@ -849,7 +1046,7 @@ class BaseClickHouseBatchAdapter:
                 except Exception:
                     logger.debug("cleanup after chunked insert failure failed", exc_info=True)
             raise
-        return version, last_publication_at
+        return version, last_publication_at, can_verify_by_summary and verified_written_rows == total_rows
 
     def _sync_secondary_tables(
         self,
@@ -879,7 +1076,7 @@ class BaseClickHouseBatchAdapter:
                 self._client.delete_batch_rows(table, batch_uuid)
                 raise PartialInsert(sec_existing)
             effective_rows, _ = _insert_chunk_limits(sec_table)
-            version, last_publication_at = self._insert_mapped_chunks(
+            version, last_publication_at, sec_summary_verified = self._insert_mapped_chunks(
                 target_table=sec_table,
                 cleanup_table=table,
                 columns=columns,
@@ -890,7 +1087,11 @@ class BaseClickHouseBatchAdapter:
                 version=version,
                 last_publication_at=last_publication_at,
             )
-            sec_existing = self._count_rows(sec_table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+            sec_existing = (
+                expected
+                if existing is None and sec_summary_verified
+                else self._count_rows(sec_table, batch, batch_uuid, columns=columns, mapped_rows=mapped_rows)
+            )
             if sec_existing != expected and not self._accept_secondary_ttl_eviction(
                 sec_table, columns, mapped_rows, batch, sec_existing
             ):
@@ -980,23 +1181,62 @@ class BaseClickHouseBatchAdapter:
             raise ValueError("ClickHouse insert receipt is invalid")
         return rows[0]["row_count"]
 
+    def _existing_publications(
+        self, service_id: str, generation: str, keys: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        if not keys:
+            return {}
+        unique_ids = sorted({uid for _, uid in keys})
+        params: dict[str, Any] = {"service_id": service_id, "generation": generation}
+        placeholders: list[str] = []
+        for idx, uid in enumerate(unique_ids):
+            pname = f"bid_{idx}"
+            params[pname] = uid
+            placeholders.append(f"{{{pname}:String}}")
+        rows = (
+            self._client.execute(
+                "SELECT batch_id, service_id, domain, generation, "
+                "argMax(batch_digest, manifest_version) AS batch_digest, "
+                "argMax(expected_rows, manifest_version) AS expected_rows, "
+                "argMax(visible_rows, manifest_version) AS visible_rows, "
+                "argMax(publication_state, manifest_version) AS publication_state, "
+                "max(manifest_version) AS manifest_version "
+                "FROM high_scale_batch_publications "
+                f"PREWHERE service_id={{service_id:String}} AND generation={{generation:String}} "
+                f"AND batch_id IN ({', '.join(placeholders)}) "
+                "GROUP BY service_id, domain, generation, batch_id",
+                params,
+            )
+            or []
+        )
+        return {(str(row.get("domain") or ""), str(row.get("batch_id") or "")): row for row in rows}
+
+    def _insert_publications(self, entries: Sequence[tuple[HighScaleBatch, str, int, str, int]]) -> None:
+        if not entries:
+            return
+        now = datetime.now(UTC)
+        rows = [
+            (
+                batch_uuid,
+                batch.service_id,
+                batch.domain,
+                batch.generation,
+                batch.digest,
+                len(batch.rows),
+                visible_rows,
+                1 if state == "visible" else 0,
+                state,
+                version,
+                now,
+            )
+            for batch, batch_uuid, version, state, visible_rows in entries
+        ]
+        self._client.insert_rows(_PUBLICATION_TABLE, list(_PUBLICATION_COLUMNS), rows)
+
     def _insert_publication(
         self, batch: HighScaleBatch, batch_uuid: str, *, version: int, state: str, visible_rows: int
     ) -> None:
-        row = (
-            batch_uuid,
-            batch.service_id,
-            batch.domain,
-            batch.generation,
-            batch.digest,
-            len(batch.rows),
-            visible_rows,
-            1 if state == "visible" else 0,
-            state,
-            version,
-            datetime.now(UTC),
-        )
-        self._client.insert_rows(_PUBLICATION_TABLE, list(_PUBLICATION_COLUMNS), [row])
+        self._insert_publications([(batch, batch_uuid, version, state, visible_rows)])
 
     @staticmethod
     def _validate_publication(existing: dict[str, Any], batch: HighScaleBatch) -> None:
@@ -1635,6 +1875,70 @@ class ClickHousePublication:
             )
         )
         return PublicationResult(batch.batch_id, PublicationStatus.VISIBLE, receipt.rows_inserted, False)
+
+    def publish_many(self, batches: Sequence[HighScaleBatch], *, max_workers: int = 1) -> list[PublicationResult]:
+        """Publish derived batches together, coalescing publication lookups and rows when supported."""
+        if len(batches) <= 1 or not isinstance(self._client, BaseClickHouseBatchAdapter):
+            return [self.publish(batch) for batch in batches]
+        results_by_idx: dict[int, PublicationResult] = {}
+        pending_entries: list[tuple[int, HighScaleBatch, BatchManifest]] = []
+        for idx, batch in enumerate(batches):
+            manifest = self._manifests.get(batch.batch_id)
+            if manifest is None:
+                manifest = BatchManifest(
+                    batch.batch_id,
+                    batch.service_id,
+                    batch.domain,
+                    batch.generation,
+                    batch.digest,
+                    len(batch.rows),
+                    PublicationStatus.PENDING,
+                    source_keys=batch.source_keys,
+                )
+                self._manifests.put(manifest)
+            else:
+                self._validate_existing(manifest, batch)
+                if manifest.status in (PublicationStatus.SUPERSEDED, PublicationStatus.ABANDONED):
+                    raise SupersededPublication(batch.batch_id)
+                if manifest.status is PublicationStatus.VISIBLE:
+                    results_by_idx[idx] = PublicationResult(
+                        batch.batch_id, manifest.status, manifest.visible_rows, True
+                    )
+                    continue
+            pending_entries.append((idx, batch, manifest))
+        if not pending_entries:
+            return [results_by_idx[i] for i in range(len(batches))]
+        by_batch_id = {batch.batch_id: (idx, batch, manifest) for idx, batch, manifest in pending_entries}
+
+        def _mark_visible(receipt: InsertReceipt) -> None:
+            idx, batch, manifest = by_batch_id[receipt.batch_id]
+            if receipt.digest != batch.digest:
+                raise ValueError("ClickHouse receipt digest mismatch")
+            if receipt.ttl_expired_rows < 0 or (receipt.rows_inserted + receipt.ttl_expired_rows) != len(batch.rows):
+                raise PartialInsert(receipt.rows_inserted)
+            self._manifests.put(
+                BatchManifest(
+                    manifest.batch_id,
+                    manifest.service_id,
+                    manifest.domain,
+                    manifest.generation,
+                    manifest.digest,
+                    manifest.expected_rows,
+                    PublicationStatus.VISIBLE,
+                    receipt.rows_inserted,
+                    source_keys=manifest.source_keys or batch.source_keys,
+                )
+            )
+            results_by_idx[idx] = PublicationResult(
+                batch.batch_id, PublicationStatus.VISIBLE, receipt.rows_inserted, False
+            )
+
+        self._client.insert_many(
+            [batch for _, batch, _ in pending_entries],
+            max_workers=max_workers,
+            on_visible=_mark_visible,
+        )
+        return [results_by_idx[i] for i in range(len(batches))]
 
     @staticmethod
     def _validate_existing(manifest: BatchManifest, batch: HighScaleBatch) -> None:

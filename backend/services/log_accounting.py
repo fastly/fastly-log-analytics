@@ -151,6 +151,16 @@ LOG_ACCOUNTING_LOSS_THRESHOLD = 0.05
 LOG_ACCOUNTING_MIN_RUN = 2
 
 
+def _contiguous_hour_spans(hours: list[int]) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for hour in hours:
+        if spans and hour == spans[-1][1]:
+            spans[-1] = (spans[-1][0], hour + 3600)
+        else:
+            spans.append((hour, hour + 3600))
+    return spans
+
+
 def _clickhouse_row_counts_per_bucket(
     source: dict[str, Any], start: datetime, end: datetime, by: str
 ) -> dict[str, int]:
@@ -166,7 +176,7 @@ def _clickhouse_row_counts_per_bucket(
     def _load() -> dict[str, int] | None:
         try:
             from backend.core.clickhouse import get_clickhouse_client
-            from backend.high_scale._common import visible_publication_fence_sql
+            from backend.high_scale._common import pk_range_or_expr, visible_publication_fence_sql
 
             client = get_clickhouse_client()
             if client is None:
@@ -176,6 +186,8 @@ def _clickhouse_row_counts_per_bucket(
             fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
             start_utc = start.astimezone(UTC)
             end_utc = end.astimezone(UTC)
+            if start_utc >= end_utc:
+                return {}
             whole_hours = (
                 start_utc.minute == 0
                 and start_utc.second == 0
@@ -186,67 +198,96 @@ def _clickhouse_row_counts_per_bucket(
             )
             within_rollup_ttl = (datetime.now(UTC) - start_utc) <= timedelta(days=29)
             query_fn = getattr(client, "query", None)
+            ts_col = "req_start_time" if callable(query_fn) else "event_timestamp"
 
-            if by in ("hour", "day") and whole_hours and within_rollup_ttl:
-                rollup_sql = (
-                    f"SELECT formatDateTime({trunc_fn}(bucket_start, 'UTC'), '{fmt}') AS bucket, "
-                    "toUInt64(sum(row_count)) AS n "
-                    "FROM request_insight_hourly_v2_effective "
+            def _run_bucket_query(query_sql: str, params: dict[str, Any]) -> dict[str, int]:
+                if callable(query_fn):
+                    res = query_fn(query_sql, parameters=params)
+                    rows = getattr(res, "result_rows", None) or []
+                    return {str(b): int(n) for b, n in rows}
+                dict_rows = client.execute(query_sql, params)
+                return {
+                    str(r["bucket"]): int(r["n"])
+                    for r in (dict_rows or [])
+                    if isinstance(r, dict) and "bucket" in r and "n" in r
+                }
+
+            def _read_marked_hours(params: dict[str, Any]) -> set[int]:
+                marker_sql = (
+                    "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour "
+                    "FROM request_insight_hourly_v2_repair_marker "
                     "WHERE service_id = {service_id:String} "
-                    "  AND shape = 'misc' "
-                    f"  AND {fence} "
                     "  AND bucket_start >= {start:DateTime64(6, 'UTC')} "
-                    "  AND bucket_start < {end:DateTime64(6, 'UTC')} "
+                    "  AND bucket_start < {end:DateTime64(6, 'UTC')}"
+                )
+                if callable(query_fn):
+                    res = query_fn(marker_sql, parameters=params)
+                    rows = getattr(res, "result_rows", None) or []
+                    return {int(str(row[0])) for row in rows if row and row[0] is not None}
+                dict_rows = client.execute(marker_sql, params)
+                return {
+                    int(str(r["hour"])) for r in (dict_rows or []) if isinstance(r, dict) and r.get("hour") is not None
+                }
+
+            def _facts_sql(extra_where: str = "") -> str:
+                return (
+                    f"SELECT formatDateTime({trunc_fn}({ts_col}, 'UTC'), '{fmt}') AS bucket, "
+                    "count() AS n "
+                    "FROM request_facts "
+                    "PREWHERE service_id = {service_id:String} "
+                    f"  AND {fence} "
+                    f"  AND {ts_col} >= {{start:DateTime64(3, 'UTC')}} "
+                    f"  AND {ts_col} < {{end:DateTime64(3, 'UTC')}}"
+                    f"{extra_where} "
                     "GROUP BY bucket"
                 )
+
+            base_params = {"service_id": service_id, "start": start_utc, "end": end_utc}
+
+            if by in ("hour", "day") and whole_hours and within_rollup_ttl:
+                expected_hours = list(range(int(start_utc.timestamp()), int(end_utc.timestamp()), 3600))
+                rollup_counts: dict[str, int] | None = None
+                missing_hours = expected_hours
                 try:
-                    rollup_params = {"service_id": service_id, "start": start_utc, "end": end_utc}
-                    if callable(query_fn):
-                        r_res = query_fn(rollup_sql, parameters=rollup_params)
-                        r_rows = getattr(r_res, "result_rows", None) or []
-                        if r_rows:
-                            return {str(b): int(n) for b, n in r_rows}
-                    else:
-                        r_dicts = client.execute(rollup_sql, rollup_params)
-                        if r_dicts:
-                            return {
-                                str(r["bucket"]): int(r["n"])
-                                for r in r_dicts
-                                if isinstance(r, dict) and "bucket" in r and "n" in r
-                            }
+                    marked_hours = _read_marked_hours(base_params)
+                    sealed_hours = [hour for hour in expected_hours if hour in marked_hours]
+                    if sealed_hours:
+                        gap_hours = [hour for hour in expected_hours if hour not in marked_hours]
+                        sealed_filter = (
+                            f" AND {pk_range_or_expr(_contiguous_hour_spans(sealed_hours), column='bucket_start')}"
+                            if gap_hours
+                            else ""
+                        )
+                        rollup_sql = (
+                            f"SELECT formatDateTime({trunc_fn}(bucket_start, 'UTC'), '{fmt}') AS bucket, "
+                            "toUInt64(sum(row_count)) AS n "
+                            "FROM request_insight_hourly_v2_effective "
+                            "WHERE service_id = {service_id:String} "
+                            "  AND shape = 'misc' "
+                            f"  AND {fence} "
+                            "  AND bucket_start >= {start:DateTime64(6, 'UTC')} "
+                            "  AND bucket_start < {end:DateTime64(6, 'UTC')}"
+                            f"{sealed_filter} "
+                            "GROUP BY bucket"
+                        )
+                        rollup_counts = _run_bucket_query(rollup_sql, base_params)
+                        missing_hours = gap_hours
                 except Exception as exc:
                     logger.debug("[log-accounting] hourly rollup unavailable, falling back to request_facts: %s", exc)
+                    rollup_counts = None
+                    missing_hours = expected_hours
 
-            sql = (
-                f"SELECT formatDateTime({trunc_fn}(req_start_time, 'UTC'), '{fmt}') AS bucket, "
-                "count() AS n "
-                "FROM request_facts "
-                "PREWHERE service_id = {service_id:String} "
-                f"  AND {fence} "
-                "  AND req_start_time >= {start:DateTime64(3, 'UTC')} "
-                "  AND req_start_time < {end:DateTime64(3, 'UTC')} "
-                "GROUP BY bucket"
-            )
-            if callable(query_fn):
-                res = query_fn(
-                    sql,
-                    parameters={
-                        "service_id": service_id,
-                        "start": start_utc,
-                        "end": end_utc,
-                    },
-                )
-                rows = getattr(res, "result_rows", None) or []
-                return {str(b): int(n) for b, n in rows}
-            dict_rows = client.execute(
-                sql.replace("req_start_time", "event_timestamp"),
-                {
-                    "service_id": service_id,
-                    "start": start_utc,
-                    "end": end_utc,
-                },
-            )
-            return {str(r["bucket"]): int(r["n"]) for r in (dict_rows or []) if "bucket" in r and "n" in r}
+                if rollup_counts is not None:
+                    if not missing_hours:
+                        return rollup_counts
+                    gap_filter = f" WHERE {pk_range_or_expr(_contiguous_hour_spans(missing_hours), column=ts_col)}"
+                    gap_counts = _run_bucket_query(_facts_sql(gap_filter), base_params)
+                    merged = dict(rollup_counts)
+                    for bucket, count in gap_counts.items():
+                        merged[bucket] = merged.get(bucket, 0) + count
+                    return merged
+
+            return _run_bucket_query(_facts_sql(), base_params)
         except Exception as e:
             logger.debug("[log-accounting] ClickHouse counts unavailable, falling back to metadata: %s", e)
             return None

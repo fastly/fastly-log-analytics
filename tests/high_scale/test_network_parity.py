@@ -462,7 +462,9 @@ def test_network_health_filters_invalid_asns_before_top_n(source: str) -> None:
     ((heatmap_sql, _),) = client.matching("AS throughput_bps")
     assert "custom_fields['asn'] IN ('64500')" in heatmap_sql
     if source == "aggregate":
-        ((aggregate_sql, _),) = client.matching("FROM request_aggregates")
+        ((aggregate_sql, _),) = [
+            (s, p) for s, p in client.matching("FROM request_aggregates") if "dimension='asn'" in s
+        ]
         assert "HAVING asn > 0" in aggregate_sql
     if source == "speed":
         ((speed_sql, _),) = client.matching("GROUP BY asn, c_speed")
@@ -925,7 +927,7 @@ def test_network_quality_mean_rtt_country_labels_and_hash_scatter(monkeypatch: p
     assert "line_ordinal" not in sc_sql and "toUnixTimestamp64Milli" not in sc_sql
     assert "UNION ALL" in sc_sql and "event_timestamp >= toDateTime(" in sc_sql
     assert resp.by_country[0].label == "United States" and resp.by_country[0].value == "US"
-    assert len(client.calls) == 3
+    assert len(client.calls) == 4
 
 
 @pytest.mark.no_postgres
@@ -970,7 +972,7 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     resp = network_health(
         svc, NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=30), start_s, end_s
     )
-    assert len(health_client.calls) == 4
+    assert len(health_client.calls) == 5
     assert resp.leaderboard[0].p95_rtt_us == 90000.0
     assert resp.leaderboard[0].p99_rtt_us == 120000.0
     assert resp.leaderboard[0].c_speed_mix == {"broadband": 0.8, "cable": 0.2}
@@ -1102,7 +1104,7 @@ def test_network_health_map_only_uses_fast_prewhere_path(monkeypatch: pytest.Mon
         sections=["buckets", "cities", "map_buckets"],
     )
     resp = network_health(svc, req, start_s, end_s)
-    assert len(client.calls) == 1
+    assert len(client.calls) == 2
     ((map_sql, _),) = client.matching("AS lat")
     assert "PREWHERE" in map_sql
     assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql

@@ -579,3 +579,309 @@ def test_aggregate_batch_adapter_dual_write_accepts_ttl_evicted_v2_rows(monkeypa
         hr.HOURLY_V2_DIRTY_TABLE,
         "pub:visible:v2",
     ]
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_skips_v1_only_when_flag_false_and_v2_read_write_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "true")
+    client = _DualWriteAdapterClient(counts={"request_aggregates_v2": [3]})
+    batch = _make_dual_write_batch(before_visible=lambda: client.events.append("orig_fence"))
+
+    receipt = AggregateBatchAdapter(client).insert(batch)
+
+    assert receipt.rows_inserted == 3
+    assert "request_aggregates" not in client.table_inserts
+    assert "request_aggregates_v2" in client.table_inserts
+    assert all("`request_aggregates`" not in sql for sql, _ in client.executed)
+    assert client.events == [
+        "pub:pending:v1",
+        "request_aggregates_v2",
+        "count:request_aggregates_v2",
+        hr.HOURLY_V2_DIRTY_TABLE,
+        "orig_fence",
+        "pub:visible:v2",
+    ]
+
+    # hourly_rollup reads request_aggregates_v2 when HIGH_SCALE_AGG_V2_READ=true
+    seen_hr: list[str] = []
+    hr_client = _FakeClient(lambda sql, _p: (seen_hr.append(sql), [])[1])
+    hr.list_candidate_hours(hr_client, "svc-1", now=datetime(2026, 12, 23, 12, 0, tzinfo=UTC))
+    hr.compute_hour_digest(hr_client, "svc-1", datetime(2026, 12, 23, 10, 0, tzinfo=UTC))
+    assert seen_hr and all("request_aggregates_v2" in sql for sql in seen_hr)
+    assert all("FROM request_aggregates " not in sql for sql in seen_hr)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("v2_dual_write", "v2_read"),
+    [("false", "true"), ("true", "false"), ("false", "false")],
+)
+def test_aggregate_batch_adapter_keeps_v1_write_if_v2_not_both_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_dual_write: str,
+    v2_read: str,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", v2_dual_write)
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", v2_read)
+    counts = {"request_aggregates": [3]}
+    if v2_dual_write == "true":
+        counts["request_aggregates_v2"] = [3]
+    client = _DualWriteAdapterClient(counts=counts)
+
+    receipt = AggregateBatchAdapter(client).insert(_make_dual_write_batch())
+
+    assert receipt.rows_inserted == 3
+    assert "request_aggregates" in client.table_inserts
+
+
+class _SummaryAwareAdapterClient(_DualWriteAdapterClient):
+    def __init__(self, *, written_by_table: dict[str, int | None], counts: dict[str, list[int]] | None = None) -> None:
+        super().__init__(counts=counts)
+        self.written_by_table = written_by_table
+        self.pub_batches: list[int] = []
+
+    def insert_rows(self, table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> int | None:
+        if table == "high_scale_batch_publications":
+            self.pub_batches.append(len(rows))
+            states = sorted({str(r[8]) for r in rows})
+            self.events.append(f"pub:{','.join(states)}:{len(rows)}")
+            return len(rows)
+        self.events.append(table)
+        return self.written_by_table.get(table)
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_skips_count_when_written_rows_matches_and_falls_back_on_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "true")
+    clean = _SummaryAwareAdapterClient(written_by_table={"request_aggregates_v2": 3})
+    receipt = AggregateBatchAdapter(clean).insert(_make_dual_write_batch())
+    assert receipt.rows_inserted == 3
+    assert not any(ev.startswith("count:") for ev in clean.events)
+
+    mismatch = _SummaryAwareAdapterClient(
+        written_by_table={"request_aggregates_v2": 2},
+        counts={"request_aggregates_v2": [3]},
+    )
+    assert AggregateBatchAdapter(mismatch).insert(_make_dual_write_batch()).rows_inserted == 3
+    assert "count:request_aggregates_v2" in mismatch.events
+
+    missing = _SummaryAwareAdapterClient(
+        written_by_table={"request_aggregates_v2": None},
+        counts={"request_aggregates_v2": [3]},
+    )
+    assert AggregateBatchAdapter(missing).insert(_make_dual_write_batch()).rows_inserted == 3
+    assert "count:request_aggregates_v2" in missing.events
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_insert_many_and_publish_many_coalesce_publications(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.archive import ClickHousePublication, InMemoryBatchManifestStore, PublicationStatus
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "true")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", "true")
+
+    bucket = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    b_agg = HighScaleBatch(
+        batch_id="m-agg",
+        service_id="svc-1",
+        domain="request_aggregate",
+        generation="1",
+        rows=(
+            {"bucket_start": bucket, "dimension": "cache", "value": "HIT", "count": 2},
+            {"bucket_start": bucket, "dimension": "status", "value": "200", "count": 2},
+        ),
+    )
+    b_perf = HighScaleBatch(
+        batch_id="m-perf",
+        service_id="svc-1",
+        domain="performance_dimensions",
+        generation="1",
+        rows=(
+            {
+                "bucket_start": bucket,
+                "dimension": "url",
+                "value": "/a",
+                "requests": 2,
+                "latency_count": 2,
+                "latency_sum_ms": 100.0,
+                "latency_p50_ms": 50.0,
+                "latency_p95_ms": 50.0,
+                "latency_p99_ms": 50.0,
+                "latency_sk_v": [50.0],
+                "latency_sk_w": [2],
+            },
+        ),
+    )
+    b_sec = HighScaleBatch(
+        batch_id="m-sec",
+        service_id="svc-1",
+        domain="security_dimensions",
+        generation="1",
+        rows=(
+            {
+                "bucket_start": bucket,
+                "dimension": "bot",
+                "value": "b",
+                "requests": 1,
+                "wellknown_bot_name": "",
+                "bot_category": "",
+                "verified_count": 0,
+                "impersonator_count": 0,
+                "unverified_count": 1,
+            },
+        ),
+    )
+
+    client = _SummaryAwareAdapterClient(
+        written_by_table={
+            "request_aggregates_v2": 2,
+            "performance_minute_dimensions_v2": 1,
+            "security_minute_dimensions": 1,
+        }
+    )
+    store = InMemoryBatchManifestStore()
+    pub = ClickHousePublication(store, AggregateBatchAdapter(client))
+
+    results = pub.publish_many([b_agg, b_perf, b_sec], max_workers=2)
+
+    assert [(r.batch_id, r.status, r.rows_visible) for r in results] == [
+        ("m-agg", PublicationStatus.VISIBLE, 2),
+        ("m-perf", PublicationStatus.VISIBLE, 1),
+        ("m-sec", PublicationStatus.VISIBLE, 1),
+    ]
+    pub_selects = [sql for sql, _ in client.executed if "FROM high_scale_batch_publications" in sql]
+    assert len(pub_selects) == 1
+    assert client.pub_batches == [3, 3]
+    assert not any(ev.startswith("count:") for ev in client.events)
+    assert client.events.index(hr.HOURLY_V2_DIRTY_TABLE) < client.events.index("pub:visible:3")
+    assert all(store.get(b.batch_id).status is PublicationStatus.VISIBLE for b in (b_agg, b_perf, b_sec))
+    assert all(sql for sql, _ in client.executed if "FROM high_scale_batch_publications" in sql)
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_insert_many_partial_failure_commits_succeeded_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.archive import ClickHousePublication, InMemoryBatchManifestStore, PublicationStatus
+
+    bucket = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    b1 = HighScaleBatch(
+        batch_id="pf-1",
+        service_id="svc-1",
+        domain="request_aggregate",
+        generation="1",
+        rows=({"bucket_start": bucket, "dimension": "status", "value": "200", "count": 2},),
+    )
+    b2 = HighScaleBatch(
+        batch_id="pf-2",
+        service_id="svc-1",
+        domain="security_dimensions",
+        generation="1",
+        rows=(
+            {
+                "bucket_start": bucket,
+                "dimension": "bot",
+                "value": "b",
+                "requests": 1,
+                "wellknown_bot_name": "",
+                "bot_category": "",
+                "verified_count": 0,
+                "impersonator_count": 0,
+                "unverified_count": 1,
+            },
+        ),
+    )
+
+    class _PartialFailClient(_SummaryAwareAdapterClient):
+        def insert_rows(self, table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> int | None:
+            if table == "security_minute_dimensions":
+                raise RuntimeError("boom on security")
+            return super().insert_rows(table, columns, rows)
+
+    client = _PartialFailClient(written_by_table={"request_aggregates": 1})
+    store = InMemoryBatchManifestStore()
+    pub = ClickHousePublication(store, AggregateBatchAdapter(client))
+
+    with pytest.raises(RuntimeError, match="boom on security"):
+        pub.publish_many([b1, b2], max_workers=1)
+
+    assert client.pub_batches == [2, 1]
+    assert store.get("pf-1").status is PublicationStatus.VISIBLE
+    assert store.get("pf-2").status is PublicationStatus.PENDING
+    assert hr.HOURLY_V2_DIRTY_TABLE in client.events
+
+
+@pytest.mark.no_postgres
+def test_controller_publish_aggregates_batch_uses_publish_many(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.archive import (
+        ArchivePublication,
+        ClickHousePublication,
+        InMemoryBatchManifestStore,
+        InMemoryObjectStore,
+    )
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "true")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", "true")
+
+    class _AnySummaryClient(_SummaryAwareAdapterClient):
+        def insert_rows(self, table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> int | None:
+            if table == "high_scale_batch_publications":
+                return super().insert_rows(table, columns, rows)
+            self.events.append(table)
+            return len(rows)
+
+    client = _AnySummaryClient(written_by_table={})
+    store = InMemoryBatchManifestStore()
+    ctrl = HighScaleIngestController(
+        ownership=object(),
+        ledger=object(),
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(InMemoryBatchManifestStore(), AggregateBatchAdapter(client)),
+        aggregates=ClickHousePublication(store, AggregateBatchAdapter(client)),
+        worker_id="w-1",
+    )
+    events = [
+        {
+            "event_id": "e-1",
+            "timestamp": datetime.now(UTC).replace(second=0, microsecond=0).isoformat(),
+            "url": "/home",
+            "status": 200,
+            "cache": "HIT",
+            "country": "US",
+            "resp_bytes": 100,
+            "ttfb": 10,
+            "elapsed": 15,
+            "asn": "15169",
+        }
+    ]
+    ok, err = ctrl._publish_aggregates_batch("svc-1", "request", "manifest-1", 1, events)
+
+    assert (ok, err) == (True, None)
+    assert "request_aggregates" not in client.events
+    assert "performance_minute_dimensions" not in client.events
+    assert "request_aggregates_v2" in client.events
+    pub_selects = [sql for sql, _ in client.executed if "FROM high_scale_batch_publications" in sql]
+    assert len(pub_selects) == 1
+    assert len(client.pub_batches) == 2
+    assert client.pub_batches[0] == client.pub_batches[1] > 1
+    assert not any(ev.startswith("count:") for ev in client.events)

@@ -1118,7 +1118,11 @@ class HighScaleIngestController:
                 and len(event_tuple) >= 2000
                 and "InMemory" not in type(getattr(self._aggregates, "_manifests", None)).__name__
             )
-            if can_parallel_publish:
+            publish_many = getattr(self._aggregates, "publish_many", None)
+            if len(batches_to_publish) > 1 and callable(publish_many):
+                max_workers = min(4, len(batches_to_publish)) if can_parallel_publish else 1
+                publish_many(batches_to_publish, max_workers=max_workers)
+            elif can_parallel_publish:
                 with ThreadPoolExecutor(max_workers=min(4, len(batches_to_publish))) as pub_pool:
                     futs = [pub_pool.submit(self._aggregates.publish, b) for b in batches_to_publish]
                     for fut in futs:

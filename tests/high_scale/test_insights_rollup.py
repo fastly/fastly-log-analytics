@@ -53,22 +53,61 @@ def _squash(sql: str) -> str:
     return re.sub(r"\s*\)", ")", re.sub(r"\(\s*", "(", re.sub(r"\s+", " ", sql))).strip()
 
 
-def test_schema_creates_rollup_table_and_view_idempotently_from_the_shared_select() -> None:
+def test_schema_creates_rollup_tables_and_effective_view_without_sync_mv() -> None:
     text = SCHEMA.read_text()
     table = re.search(r"CREATE TABLE IF NOT EXISTS request_insight_hourly_v2\s*\((.*?)\)\s*ENGINE", text, re.S)
     assert table, "rollup table must be created with IF NOT EXISTS"
     columns = [line.strip().split()[0] for line in table.group(1).strip().splitlines()]
     assert ", ".join(columns) == ROLLUP_INSERT_COLUMNS
-    view = re.search(
-        r"CREATE MATERIALIZED VIEW IF NOT EXISTS request_insight_hourly_v2_mv\s+TO request_insight_hourly_v2\s+AS (.*?);",
-        text,
-        re.S,
-    )
-    assert view, "rollup view must be created with IF NOT EXISTS and write TO the table"
-    assert _squash(view.group(1)) == _squash(rollup_select_sql())
+    assert "request_insight_hourly_v2_mv" not in text
+    assert "CREATE MATERIALIZED VIEW" not in text
+    assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair" in text
+    assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker" in text
+    assert "CREATE VIEW IF NOT EXISTS request_insight_hourly_v2_effective" in text
     # Concurrent pod start-ups run this file at once: nothing may drop, rewrite or populate existing data.
     assert "POPULATE" not in text and not re.search(r"(DROP|ALTER) TABLE\s+request_insight_hourly", text)
-    assert text.index(f"CREATE TABLE IF NOT EXISTS {ROLLUP_BASE_TABLE}") < text.index(f"{ROLLUP_BASE_TABLE}_mv")
+
+
+def test_seal_recent_hours_batches_reads_and_respects_open_hour_fallback() -> None:
+    client = _backfill_client()
+    now = _HOUR + timedelta(hours=2, minutes=40)
+    open_hour = _HOUR + timedelta(hours=1)
+    client.raw[open_hour] = {_A: 9}
+    # Open/unsealed hours fall back to request_facts when covered_span sees no matching rollup totals.
+    assert covered_span(open_hour, open_hour + timedelta(hours=1), {int(open_hour.timestamp()): (9, 123)}, {}) is None
+
+    gens = itertools.count(1)
+    report = rollup_backfill.seal_recent_hours(
+        client,
+        "svc-1",
+        days=1,
+        skip_recent_hours=2,
+        max_hours=24,
+        now=now,
+        repair_generation_factory=gens.__next__,
+    )
+    assert report.rewritten == 1
+    assert report.scanned == 22
+    assert report.skipped_clean == 21
+    # Batched planning uses two aggregate reads across the whole window rather than two per hour.
+    range_reads = [sql for sql in client.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
+    assert len(range_reads) == 2
+    assert open_hour not in {p.hour for p in report.plans}
+    assert any("request_insight_hourly_v2_repair_marker" in sql for sql, _ in client.writes)
+
+    # Second run is a clean no-op with zero writes.
+    client.writes.clear()
+    second = rollup_backfill.seal_recent_hours(
+        client,
+        "svc-1",
+        days=1,
+        skip_recent_hours=2,
+        max_hours=24,
+        now=now,
+        repair_generation_factory=gens.__next__,
+    )
+    assert second.rewritten == 0
+    assert client.writes == []
 
 
 @pytest.mark.parametrize("insight_id", sorted(ROLLUP_DETECTIONS))
@@ -231,9 +270,11 @@ class _BackfillClient:
             return []
         hour = params["hour_start"]
         if "FROM request_facts" in sql:
+            target_batch = params.get("batch_id")
             return [
                 {"batch_id": b, "row_count": str(n), "source_checksum": f"rows:{n}"}
                 for b, n in self.raw.get(hour, {}).items()
+                if target_batch is None or b == str(target_batch)
             ]
         assert "FROM request_insight_hourly" in sql
         return [
@@ -711,20 +752,15 @@ def server() -> Iterator[_Server]:
         wait_for_clickhouse_ready(srv.base)
         httpx.post(srv.base, content=f"CREATE DATABASE {DB}", auth=("admin", "adminpw")).raise_for_status()
         statements = clickhouse_single_node_ddl()
-        view = [
-            s for s in statements if s.startswith("CREATE MATERIALIZED VIEW IF NOT EXISTS request_insight_hourly_v2_mv")
-        ]
-        assert len(view) == 1
-        for statement in statements:
-            if statement not in view:
-                srv.sql(statement)
-        batches = _batches()
-        srv.insert("request_facts", batches.pop(LEGACY))
         for statement in statements:
             srv.sql(statement)
+        batches = _batches()
+        srv.insert("request_facts", batches.pop(LEGACY))
         for batch, rows in batches.items():
             for start in range(0, len(rows), 500):
                 srv.insert("request_facts", rows[start : start + 500])
+        legacy_exclude = f"batch_id != toUUID('{LEGACY}')"
+        srv.sql(f"INSERT INTO {ROLLUP_BASE_TABLE} ({ROLLUP_INSERT_COLUMNS}) {rollup_select_sql(legacy_exclude)}")
         for version, batch in enumerate([LEGACY, *(b for b in batches if b not in (PENDING, UNPUBLISHED))]):
             srv.publish(batch, "visible", version + 1)
         srv.publish(PENDING, "pending", 1)
@@ -886,24 +922,29 @@ def test_real_clickhouse_slo_burn_counts_only_published_batches_and_follows_batc
     service_id = f"slo-fence-{uuid.uuid4()}"
     visible, pending = str(uuid.uuid4()), str(uuid.uuid4())
     now = datetime.now(UTC) - timedelta(minutes=1)
-    rng = random.Random(77)
-
-    def _rows(batch: str, status: str) -> list[dict[str, Any]]:
-        rows = []
-        for i in range(200):
-            row = _request(rng, now, batch, service=service_id)
-            when = (now - timedelta(seconds=i)).isoformat()
-            rows.append({**row, "event_timestamp": when, "custom_fields": {**row["custom_fields"], "status": status}})
-        return rows
-
-    server.insert("request_facts", _rows(visible, "200") + _rows(pending, "500"))
+    bkt = now.replace(second=0, microsecond=0).isoformat()
+    server.insert(
+        "request_aggregates",
+        [
+            {
+                "service_id": service_id,
+                "bucket_start": bkt,
+                "dimension": "status",
+                "value": status,
+                "request_count": 200,
+                "batch_id": batch,
+                "publication_state": state,
+            }
+            for batch, state, status in ((visible, "visible", "200"), (pending, "pending", "500"))
+        ],
+    )
     server.insert(
         "high_scale_batch_publications",
         [
             {
                 "batch_id": batch,
                 "service_id": service_id,
-                "domain": "request",
+                "domain": "request_aggregate",
                 "generation": "1",
                 "batch_digest": f"slo-{state}",
                 "expected_rows": 200,
@@ -922,14 +963,15 @@ def test_real_clickhouse_slo_burn_counts_only_published_batches_and_follows_batc
     fired, *_ = evaluate_slo_burn_alert(service_id, alert, client, "src")
     assert fired is False
 
-    def _slo_rows(table: str) -> int:
-        out = server.sql(f"SELECT sum(total_requests) AS n FROM {table} WHERE service_id = '{service_id}' FORMAT JSON")
+    def _agg_rows() -> int:
+        out = server.sql(
+            f"SELECT sum(request_count) AS n FROM request_aggregates WHERE service_id = '{service_id}' FORMAT JSON"
+        )
         return int(json.loads(out)["data"][0]["n"])
 
-    assert _slo_rows("slo_burn_5m") == 400
-    client.delete_batch_rows("request_facts", pending)
-    assert _slo_rows("slo_burn_5m") == 200
-    assert _slo_rows("slo_burn_hourly") == 200
+    assert _agg_rows() == 400
+    client.delete_batch_rows("request_aggregates", pending)
+    assert _agg_rows() == 200
 
 
 def _explained(client: ClickHouseClient, containing: str = "") -> list[str]:
