@@ -269,7 +269,7 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
     _assert_parity(rows)
 
 
-@pytest.mark.parametrize("abi_version", [1, 2, 3, 4, 6])
+@pytest.mark.parametrize("abi_version", [1, 2, 3, 4, 5, 7])
 def test_load_library_rejects_mismatched_abi_version(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, abi_version: int
 ) -> None:
@@ -290,7 +290,7 @@ def test_load_library_falls_back_when_handle_create_fails(monkeypatch: pytest.Mo
     fake_so = tmp_path / "libhs_fast.so"
     fake_so.write_bytes(b"")
     fake_lib = MagicMock()
-    fake_lib.hs_fast_version.return_value = 5
+    fake_lib.hs_fast_version.return_value = 6
     fake_lib.hs_fast_handle_create.return_value = 2
     monkeypatch.delenv("FLA_DISABLE_NATIVE_INGEST", raising=False)
     monkeypatch.setenv("FLA_HS_FAST_LIB", str(fake_so))
@@ -1317,3 +1317,410 @@ def test_clickhouse_adapter_v2_dual_write_fail_closed_and_retry(monkeypatch: pyt
     )
     with pytest.raises(ValueError, match="request_facts_v2 payload is missing"):
         ClickHouseBatchAdapter(retry_client).insert_pre_encoded(batch, pre_missing_v2)
+
+
+def test_phase_c_projections_full_parity_small_and_large_assets_capture_and_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+    import ctypes
+    import struct
+
+    from backend.high_scale._common import HIST_BOUNDS
+    from backend.high_scale.capture import _BITS
+
+    base = datetime(2026, 12, 25, 14, 0, 0, tzinfo=UTC)
+    batch_uuid = "00000000-0000-4000-8000-000000000666"
+    ngwaf_bots = {
+        "w-override": ("GoodBot", "search", "Googlebot"),
+        "w-empty-cat": ("PlainBot", "", None),
+    }
+
+    # Diverse rows exercising all special normalizers, capture_v1 edge cases, assets,
+    # NGWAF precedence, histogram boundaries, cache states, and CMCD filtering.
+    small_wires: list[dict] = [
+        {
+            "timestamp": base.isoformat(),
+            "url": "/assets/app.js?v=1#top",
+            "country": "US",
+            "client_ip": "198.51.100.1",
+            "status": 200,
+            "cache": "  miss-cluster ",
+            "ttfb": 0.12,
+            "ottfb": 40_000,
+            "ottlb": 90_000,
+            "elapsed": 150_000,
+            "ost": 200,
+            "obytes": 4096,
+            "oip": "203.0.113.10",
+            "resp_bytes": "8192",
+            "ttl": " 12.5 ",
+            "age": 2.5,
+            "conn_requests": 1.5,
+            "asn": 13335,
+            "tcp_rtt": 25.0,
+            "ploss": 0.5,
+            "pop": "JFK",
+            "region": "US-NY",
+            "edge": True,
+            "is_ipv6": "YES",
+            "waf": "0",
+            "ddos_detected": "f",
+            "req_is_range": "1",
+            "c_speed": "B",
+            "p_type": "A",
+            "p_desc": "v",
+            "content_type": "application/problem+json; charset=utf-8",
+            "cc_flags": "stale-while-revalidate=60, public, no-cache=Set-Cookie, immutable",
+            "resp_vary": "Origin ,  Accept-Encoding, " + "é-" * 40,
+            "waf_sig": " sig-a , , none , sig-b ",
+            "edge_score_reason": "r1, r2, NULL",
+            "retrans": 1,
+            "waf_logged_rules": None,
+            "waf_blocked_rules": "",
+            "waf_req_id": "w-override",
+            "_ngwaf_bot_name": "StaleBot",
+            "ngwaf_bot_category": "stale-cat",
+            "ngwaf_wellknown_bot": "StaleWK",
+            "ngwaf_bot_verification_state": "impersonator",
+            "cmcd_br": "1500",
+            "cmcd_sid": "sess-c1",
+            "custom_fields": {
+                "waf_logged_rules": "nested-rule",
+                "p_type": "C",
+            },
+        },
+        {
+            "timestamp": base.isoformat(),
+            "url": "/assets/style.css",
+            "country": "GB",
+            "client_ip": "198.51.100.2",
+            "status": 304,
+            "cache": "HIT-REFRESH",
+            "ttfb": 0.05,
+            "ottfb": -1,
+            "ottlb": 100.0,
+            "elapsed": 100.0,
+            "ost": 600,
+            "obytes": -5,
+            "oip": "203.0.113.11",
+            "resp_bytes": "not-an-int",
+            "ttl": "1_000",
+            "age": True,
+            "conn_requests": "2-5",
+            "asn": 64500.0,
+            "tcp_rtt": 0.0,
+            "ploss": 0.0,
+            "pop": "LHR",
+            "edge": False,
+            "is_ipv6": "custom-bool",
+            "c_speed": "Z",
+            "p_type": None,
+            "p_desc": "z",
+            "content_encoding": "deflate",
+            "content_type": "text/html; charset=utf-8",
+            "cc_flags": "private, must-revalidate, swr",
+            "resp_vary": "User-Agent ,  Host",
+            "waf_req_id": "w-empty-cat",
+            "ngwaf_bot_category": "keep-cat",
+            "ngwaf_wellknown_bot": "keep-wk",
+            "cmcd": {"sid": ""},
+        },
+        {
+            "timestamp": base.isoformat(),
+            "url": "/assets/logo.png",
+            "country": "DE",
+            "client_ip": "198.51.100.3",
+            "status": 200,
+            "cache": "HIT-CLUSTER",
+            "ttfb": 0.01,
+            "elapsed": 60_000_000.0,
+            "resp_bytes": 1024,
+            "conn_requests": "6\u201320",
+            "asn": 1.5,
+            "resp_header_content_encoding": "gzip",
+            "content_type": "image/png",
+            "waf_logged_rules": "",
+            "_ngwaf_bot_name": "ImpBot",
+            "ngwaf_bot_verification_state": "impersonator",
+            "_ngwaf_bot_category": "crawler",
+            "_ngwaf_wellknown_bot_name": "ImpWK",
+            "host": "  null  ",
+            "method": "none",
+            "custom_fields": {"p_type": "H", "ttl": "nan"},
+        },
+        {
+            "timestamp": base.isoformat(),
+            "url": "/assets/data.json",
+            "country": "JP",
+            "status": 204,
+            "cache": "MISS",
+            "ttfb": 0.001,
+            "ottfb": 0.0,
+            "elapsed": 0.0,
+            "ttl": 86400,
+            "conn_requests": "21+",
+            "resp_header_content_encoding": "custom-enc",
+            "content_type": "application/xml",
+            "_ngwaf_bot_name": "ImpBot",
+            "ngwaf_bot_verification_state": "unknown-state",
+            "_record_kind": "event",
+        },
+        {
+            "timestamp": base.isoformat(),
+            "url": "/api/hit-neg",
+            "country": "CA",
+            "cache": "HIT",
+            "ttfb": 0.2,
+            "elapsed": -100.0,
+            "ottfb": 100.0001,
+            "ottlb": HIST_BOUNDS[10],
+            "conn_requests": 0.5,
+            "ttl": 3600,
+            "content_encoding": "br;q=1.0",
+        },
+        {
+            "timestamp": base.isoformat(),
+            "url": "/assets/movie.webm",
+            "country": "FR",
+            "cache": "ERROR-LOSTHDR",
+            "elapsed": 90_000_000.0,
+            "ttl": 59.9,
+            "conn_requests": 21,
+            "content_encoding": "zstd",
+        },
+        # Minute +1: empty URLs ONLY -> assets coverage sentinel when emit_assets_rollup=True.
+        {
+            "timestamp": (base + timedelta(minutes=1)).isoformat(),
+            "url": "",
+            "country": "AU",
+            "status": 500,
+            "cache": "PASS",
+            "elapsed": 100.0,
+            "ottfb": 59_999_999.0,
+            "ottlb": -0.0,
+            "conn_requests": True,
+            "ttl": 0,
+        },
+    ]
+    raw_small = "\n".join(json.dumps(w) for w in small_wires).encode("utf-8")
+
+    # 1. Small batch (<500 rows): assets off, assets on, v2 off, v2 on.
+    with prepare_request_batch([("raw/s.log", "v1", raw_small)], service_id="svc-c", transform_version="t1") as prep:
+        assert prep is not None
+        fin_slim = finalize_request_batch(prep, (0,), batch_uuid, ngwaf_bots=ngwaf_bots, emit_v2=False)
+        assert fin_slim is not None
+        assert fin_slim.projections is None
+        assert fin_slim.cmcd_events == []
+
+        for emit_v2 in (False, True):
+            for emit_assets in (False, True):
+                monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "1" if emit_assets else "0")
+                py_proj = build_request_projections(tuple(fin_slim.slim_rows))
+                fin_proj = finalize_request_batch(
+                    prep,
+                    (0,),
+                    batch_uuid,
+                    ngwaf_bots=ngwaf_bots,
+                    emit_v2=emit_v2,
+                    emit_projections=True,
+                    emit_assets_rollup=emit_assets,
+                )
+                assert fin_proj is not None
+                assert fin_proj.slim_rows == []
+                assert fin_proj.digest == fin_slim.digest
+                assert fin_proj.row_count == fin_slim.row_count
+                assert fin_proj.rb_zstd_chunks == fin_slim.rb_zstd_chunks
+                assert bool(fin_proj.rb_zstd_chunks_v2) == emit_v2
+                assert fin_proj.projections == py_proj
+                assert fin_proj.cmcd_events == [r for r in fin_slim.slim_rows if r.get("cmcd")]
+                assert [project_cmcd(r) for r in fin_proj.cmcd_events] == [
+                    project_cmcd(r) for r in fin_slim.slim_rows if r.get("cmcd")
+                ]
+
+                if emit_assets:
+                    # Verify empty-URL minute sentinel and retrans_verified cleared in projection capture_v1.
+                    sentinels = [r for r in fin_proj.projections.assets.dimension_rows if r["asset_type"] == ""]
+                    assert len(sentinels) == 1
+                    assert sentinels[0]["bucket_start"] == (base + timedelta(minutes=1)).isoformat()
+                    assert sentinels[0]["requests"] == 0
+                    assert all(
+                        (r["capture_v1"] & _BITS["retrans_verified"]) == 0
+                        for r in fin_proj.projections.assets.dimension_rows
+                        if r["requests"] > 0
+                    )
+                else:
+                    assert fin_proj.projections.assets.dimension_rows == ()
+                    assert fin_proj.projections.assets.hotspot_rows == ()
+
+                assert all(
+                    (r["capture_v1"] & _BITS["retrans_verified"]) == 0 for r in fin_proj.projections.origin.summary_rows
+                )
+                assert all(
+                    (r["capture_v1"] & _BITS["retrans_verified"]) == 0
+                    for r in fin_proj.projections.origin.dimension_rows
+                )
+
+        # Verify raw v6 envelope literally omits "slim_rows" when emit_projections bit is set,
+        # unknown flags return 1, and v5 wrapper still emits slim_rows.
+        indices_arr = (ctypes.c_size_t * 1)(0)
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        assert (
+            prep._lib.hs_fast_finalize_request_batch_v6(
+                prep._handle,
+                prep._ptr,
+                indices_arr,
+                1,
+                bytes(16),
+                None,
+                0,
+                0,
+                1 << 7,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+            == 1
+        )
+        assert (
+            prep._lib.hs_fast_finalize_request_batch_v6(
+                prep._handle,
+                prep._ptr,
+                indices_arr,
+                1,
+                bytes(16),
+                None,
+                0,
+                0,
+                _native.FINALIZE_FLAG_EMIT_PROJECTIONS | _native.FINALIZE_FLAG_EMIT_ASSETS_ROLLUP,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+            == 0
+        )
+        env = _native._take_native_bytes(prep._lib, out_ptr, out_len)
+        (meta_len,) = struct.unpack_from("<I", env, 0)
+        meta_json = json.loads(env[4 : 4 + meta_len])
+        assert "slim_rows" not in meta_json
+        assert "projections" in meta_json
+        assert "cmcd_events" in meta_json
+
+        assert (
+            prep._lib.hs_fast_finalize_request_batch_v5(
+                prep._handle,
+                prep._ptr,
+                indices_arr,
+                1,
+                bytes(16),
+                None,
+                0,
+                0,
+                0,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+            == 0
+        )
+        env_v5 = _native._take_native_bytes(prep._lib, out_ptr, out_len)
+        (meta_len_v5,) = struct.unpack_from("<I", env_v5, 0)
+        meta_v5 = json.loads(env_v5[4 : 4 + meta_len_v5])
+        assert "slim_rows" in meta_v5
+        assert "projections" not in meta_v5
+
+    # Verify request_facts RowBinary still carries retrans_verified=1 for row 0.
+    rs_rb = zstd.ZstdDecompressor().decompress(fin_slim.rb_zstd_chunks[0][0], max_output_size=1_000_000)
+    row0, _ = _decode_request_row(rs_rb, 0)
+    assert (row0["capture_v1"] & _BITS["retrans_verified"]) != 0
+
+    # 2. Large batch (>=500 rows): tests dimension_counts >=500 grouping path and scatter_rows 300-row cap + ordering.
+    large_lines = [
+        json.dumps(
+            {
+                "timestamp": (base + timedelta(minutes=i % 2, seconds=i % 60)).isoformat(),
+                "url": f"/assets/file_{i % 20}.js" if i % 3 else f"/api/{i % 10}",
+                "country": ("US", "GB", "DE", "JP")[i % 4],
+                "status": 200 if i % 10 else 503,
+                "cache": ("MISS", "HIT", "PASS")[i % 3],
+                "ttfb": 0.05 + (i % 50) * 0.002,
+                "ottfb": 1000.0 + i * 50.0,
+                "ottlb": 5000.0 + i * 80.0,
+                "elapsed": 20_000.0 + i * 100.0,
+                "resp_bytes": 500 + i,
+                "ttl": 30 if i % 4 == 0 else 7200,
+                "conn_requests": (1, 3, 10, 25)[i % 4],
+                "content_type": ("text/html", "application/json", "text/css")[i % 3],
+                "waf_sig": "a, b" if i % 2 else "b, c",
+                "c_speed": ("B", "M", "W")[i % 3],
+                "pop": ("JFK", "LAX", "LHR")[i % 3],
+                "asn": 13335 + (i % 5),
+                "retrans": i % 2,
+                "cmcd_br": "1200" if i % 25 == 0 else "",
+            }
+        ).encode("utf-8")
+        for i in range(520)
+    ]
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "1")
+    with prepare_request_batch(
+        [("raw/large.log", "v1", b"\n".join(large_lines))],
+        service_id="svc-large",
+        transform_version="t1",
+    ) as prep_l:
+        assert prep_l is not None
+        fin_l_slim = finalize_request_batch(prep_l, (0,), batch_uuid, emit_projections=False)
+        fin_l_proj = finalize_request_batch(prep_l, (0,), batch_uuid, emit_projections=True, emit_assets_rollup=True)
+        assert fin_l_slim is not None and fin_l_proj is not None
+        assert fin_l_proj.projections == build_request_projections(tuple(fin_l_slim.slim_rows))
+        assert len(fin_l_proj.projections.performance.scatter_rows) == 300
+        assert len(fin_l_proj.cmcd_events) == len([r for r in fin_l_slim.slim_rows if r.get("cmcd")])
+
+    # 3. Missing projection_config triggers clean rc=2 (None fallback).
+    minimal_cfg = json.dumps(
+        {
+            "event_ns_hex": "6ba7b8109dad11d180b400c04fd430c8",
+            "promoted_keys": ["status"],
+            "presence_bits": [["url", 1]],
+            "insight_bits": [],
+            "core_keys": ["url", "custom_fields", "raw_json"],
+            "waf_rule_fields": [],
+            "encoding_bit": 8,
+            "retrans_bit": 16,
+            "map_verified_bit": 32,
+            "ip_bit": 64,
+            "proxy_type_bit": 128,
+            "zstd_level": 1,
+        }
+    ).encode("utf-8")
+    loaded = _native._load_library()
+    assert loaded is not None
+    lib, _ = loaded
+    min_handle = ctypes.c_void_p()
+    assert lib.hs_fast_handle_create(minimal_cfg, len(minimal_cfg), ctypes.byref(min_handle)) == 0
+    try:
+        with prepare_request_batch(
+            [("raw/s.log", "v1", raw_small)],
+            service_id="svc-c",
+            transform_version="t1",
+        ) as prep_min:
+            assert prep_min is not None
+            indices_arr = (ctypes.c_size_t * 1)(0)
+            out_ptr = ctypes.c_void_p()
+            out_len = ctypes.c_size_t()
+            assert (
+                lib.hs_fast_finalize_request_batch_v6(
+                    min_handle,
+                    prep_min._ptr,
+                    indices_arr,
+                    1,
+                    bytes(16),
+                    None,
+                    0,
+                    0,
+                    _native.FINALIZE_FLAG_EMIT_PROJECTIONS,
+                    ctypes.byref(out_ptr),
+                    ctypes.byref(out_len),
+                )
+                == 2
+            )
+    finally:
+        lib.hs_fast_handle_free(min_handle)

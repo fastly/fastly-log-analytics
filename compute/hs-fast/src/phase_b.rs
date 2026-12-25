@@ -1,10 +1,12 @@
 //! Phase B single-pass request-object decode, normalize, identity, enrichment,
 //! digest, pre-split RowBinary+zstd encoding, and slim projection emission.
 
+use crate::projections::ProjectionAccumulator;
 use crate::sha1;
 use crate::{
     format_i64_stack, format_u64_stack, is_cmcd_key, parse_raw_retrans_with_depth, write_str,
-    write_varuint, HsFastHandle, FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP,
+    write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_PROJECTIONS,
+    FINALIZE_FLAG_EMIT_V2, FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP,
     FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF, NO_PROMOTED,
 };
 use ahash::{AHashMap, AHashSet};
@@ -49,7 +51,7 @@ impl JsonValue {
     }
 
     #[inline]
-    fn is_py_truthy(&self) -> bool {
+    pub(crate) fn is_py_truthy(&self) -> bool {
         match self {
             Self::Null => false,
             Self::Bool(b) => *b,
@@ -102,13 +104,13 @@ impl JsonValue {
 }
 
 pub(crate) struct PreparedRow {
-    event: AHashMap<String, JsonValue>,
-    event_id: String,
+    pub(crate) event: AHashMap<String, JsonValue>,
+    pub(crate) event_id: String,
     event_ms: Option<i64>,
     ingest_ms: Option<i64>,
     ingest_invalid: bool,
     line_ordinal: u64,
-    mask: u32,
+    pub(crate) mask: u32,
     insight_mask: u32,
     waf_req_id: Option<String>,
 }
@@ -869,7 +871,7 @@ pub(crate) fn write_pydantic_float(out: &mut Vec<u8>, f: f64) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn write_json_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_json_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
     let bytes = s.as_bytes();
     let mut seg_start = 0;
@@ -951,7 +953,7 @@ fn write_canonical_json_value(out: &mut Vec<u8>, val: &JsonValue) {
     }
 }
 
-fn json_scalar_to_py_str(val: &JsonValue) -> Result<String, PrepareError> {
+pub(crate) fn json_scalar_to_py_str(val: &JsonValue) -> Result<String, PrepareError> {
     match val {
         JsonValue::Str(s) => Ok(s.clone()),
         JsonValue::Bool(true) => Ok("True".to_owned()),
@@ -1044,7 +1046,7 @@ fn try_py_int(val: &JsonValue) -> Result<Option<JsonValue>, PrepareError> {
     }
 }
 
-fn try_py_float(val: &JsonValue) -> Result<Option<JsonValue>, PrepareError> {
+pub(crate) fn try_py_float(val: &JsonValue) -> Result<Option<JsonValue>, PrepareError> {
     match val {
         JsonValue::Int(i) => Ok(Some(JsonValue::Float(*i as f64))),
         JsonValue::Uint(u) => Ok(Some(JsonValue::Float(*u as f64))),
@@ -2113,10 +2115,10 @@ pub(crate) fn prepare_request_object(
 // Finalization: NGWAF overlay, digest, pre-split RowBinary+zstd, slim JSON
 // ---------------------------------------------------------------------------
 
-struct NgwafEntry {
-    name: JsonValue,
-    cat: JsonValue,
-    wk: JsonValue,
+pub(crate) struct NgwafEntry {
+    pub(crate) name: JsonValue,
+    pub(crate) cat: JsonValue,
+    pub(crate) wk: JsonValue,
 }
 
 fn serde_to_json_value(v: &serde_json::Value) -> Result<JsonValue, &'static str> {
@@ -2891,8 +2893,11 @@ pub(crate) fn finalize_request_batch(
     batch_uuid_raw: &[u8; 16],
     ngwaf_bytes: &[u8],
     max_chunk_bytes: usize,
-    emit_v2: bool,
+    flags: u32,
 ) -> Result<Vec<u8>, &'static str> {
+    let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
+    let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
+    let emit_assets_rollup = emit_projections && (flags & FINALIZE_FLAG_EMIT_ASSETS_ROLLUP) != 0;
     if emit_v2 && handle.promoted_v2_types.len() != handle.n_promoted {
         return Err("missing_v2_types");
     }
@@ -2920,8 +2925,28 @@ pub(crate) fn finalize_request_batch(
 
     let mut digest_hasher = Sha256::new();
     let mut digest_buf = Vec::with_capacity(2048);
-    let mut slim_json = Vec::with_capacity(total_rows * 256 + 2);
-    slim_json.push(b'[');
+    let mut slim_json = if emit_projections {
+        Vec::new()
+    } else {
+        let mut v = Vec::with_capacity(total_rows * 256 + 2);
+        v.push(b'[');
+        v
+    };
+    let mut cmcd_json = if emit_projections {
+        vec![b'[']
+    } else {
+        Vec::new()
+    };
+    let mut cmcd_count: usize = 0;
+    let mut proj_acc = if emit_projections {
+        Some(ProjectionAccumulator::new(
+            handle,
+            total_rows,
+            emit_assets_rollup,
+        )?)
+    } else {
+        None
+    };
 
     let mut chunk_rb = Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024));
     let mut chunk_row_count: usize = 0;
@@ -2979,13 +3004,29 @@ pub(crate) fn finalize_request_batch(
 
             let ngwaf = row.waf_req_id.as_deref().and_then(|wid| ngwaf_map.get(wid));
 
-            if global_row_idx > 0 {
+            let row_idx = global_row_idx;
+            if row_idx > 0 {
                 digest_hasher.update(b"\n");
-                slim_json.push(b',');
+                if !emit_projections {
+                    slim_json.push(b',');
+                }
             }
             global_row_idx += 1;
             write_digest_row(&mut digest_hasher, &mut digest_buf, row, ngwaf);
-            write_slim_row(&mut slim_json, handle, row, ngwaf);
+            if let Some(ref mut acc) = proj_acc {
+                acc.accumulate(row, event_ms, row_idx, ngwaf)?;
+                let has_cmcd =
+                    matches!(row.event.get("cmcd"), Some(JsonValue::Obj(m)) if !m.is_empty());
+                if has_cmcd {
+                    if cmcd_count > 0 {
+                        cmcd_json.push(b',');
+                    }
+                    cmcd_count += 1;
+                    write_slim_row(&mut cmcd_json, handle, row, ngwaf);
+                }
+            } else {
+                write_slim_row(&mut slim_json, handle, row, ngwaf);
+            }
 
             let row_start = chunk_rb.len();
             let row_start_v2 = chunk_rb_v2.len();
@@ -3056,7 +3097,11 @@ pub(crate) fn finalize_request_batch(
         )?;
     }
     drop(compressor);
-    slim_json.push(b']');
+    if emit_projections {
+        cmcd_json.push(b']');
+    } else {
+        slim_json.push(b']');
+    }
 
     let digest_bytes = digest_hasher.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -3066,8 +3111,9 @@ pub(crate) fn finalize_request_batch(
         digest_hex[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
 
-    let mut meta =
-        Vec::with_capacity(slim_json.len() + (chunk_meta.len() + chunk_meta_v2.len()) * 64 + 224);
+    let mut meta = Vec::with_capacity(
+        slim_json.len() + cmcd_json.len() + (chunk_meta.len() + chunk_meta_v2.len()) * 64 + 512,
+    );
     meta.extend_from_slice(b"{\"digest\":\"sha256:");
     meta.extend_from_slice(&digest_hex);
     meta.extend_from_slice(b"\",\"row_count\":");
@@ -3089,8 +3135,15 @@ pub(crate) fn finalize_request_batch(
         meta.extend_from_slice(b",\"chunks_v2\":");
         write_chunks_meta(&mut meta, &chunk_meta_v2, &mut nbuf);
     }
-    meta.extend_from_slice(b",\"slim_rows\":");
-    meta.extend_from_slice(&slim_json);
+    if let Some(acc) = proj_acc {
+        meta.extend_from_slice(b",\"projections\":");
+        acc.write_json(&mut meta);
+        meta.extend_from_slice(b",\"cmcd_events\":");
+        meta.extend_from_slice(&cmcd_json);
+    } else {
+        meta.extend_from_slice(b",\"slim_rows\":");
+        meta.extend_from_slice(&slim_json);
+    }
     meta.push(b'}');
 
     let meta_len = u32::try_from(meta.len()).map_err(|_| "meta_too_large")?;
@@ -3116,6 +3169,6 @@ pub(crate) fn finalize_request_object(
         batch_uuid_raw,
         ngwaf_bytes,
         max_chunk_bytes,
-        false,
+        0,
     )
 }

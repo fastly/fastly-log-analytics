@@ -5666,7 +5666,11 @@ def test_deferred_request_native_phase_b_matches_python_and_skips_decoded_cache(
         return real_finalize(*args, **kwargs)  # type: ignore[arg-type]
 
     def _forbid(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("native Phase B path must not call Python decode or v3 encoder")
+        raise AssertionError(
+            "native Phase B/C path must not call Python decode, v3 encoder, or build_request_projections"
+        )
+
+    from backend.high_scale import request_projections as rp_mod
 
     orig_publish = rs_cmcd_serving.publish
     rs_cmcd_batches: list[HighScaleBatch] = []
@@ -5683,6 +5687,7 @@ def test_deferred_request_native_phase_b_matches_python_and_skips_decoded_cache(
     monkeypatch.setattr(bc_mod, "finalize_request_batch", _wrapped_finalize)
     monkeypatch.setattr(bc_mod, "_decode_with_budget", _forbid)
     monkeypatch.setattr(_native, "encode_request_facts_rb_zstd", _forbid)
+    monkeypatch.setattr(rp_mod, "build_request_projections", _forbid)
 
     rs_res = rs_controller.ingest_batch(
         service_id="svc-1",
