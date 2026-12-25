@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -12,9 +13,10 @@ import zstandard as zstd
 
 from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
 from backend.core.clickhouse.rowbinary import encode_rowbinary
-from backend.high_scale import _native
+from backend.high_scale import _native, capture
 from backend.high_scale._native import encode_request_facts_rb_zstd, native_available
 from backend.high_scale.archive.clickhouse_batch import _DOMAIN_COLUMNS, HighScaleBatch, _rows_for_domain
+from backend.high_scale.capture import _WIRE_COUNTERS, _retrans_counter, covers
 from backend.high_scale.ingest_controller.ngwaf_enrichment import _apply_high_scale_ngwaf_bots
 from backend.high_scale.query import _normalize_serving_fields
 
@@ -245,17 +247,159 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
     _assert_parity(rows)
 
 
-def test_load_library_rejects_old_abi_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("abi_version", [1, 2, 4])
+def test_load_library_rejects_mismatched_abi_version(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, abi_version: int
+) -> None:
     fake_so = tmp_path / "libhs_fast.so"
     fake_so.write_bytes(b"")
     fake_lib = MagicMock()
-    fake_lib.hs_fast_version.return_value = 1
+    fake_lib.hs_fast_version.return_value = abi_version
     monkeypatch.delenv("FLA_DISABLE_NATIVE_INGEST", raising=False)
     monkeypatch.setenv("FLA_HS_FAST_LIB", str(fake_so))
     monkeypatch.setattr(_native, "_LIB", None)
+    monkeypatch.setattr(_native, "_HANDLE", None)
     monkeypatch.setattr(_native, "_LIB_CHECKED", False)
     monkeypatch.setattr(_native.ctypes, "CDLL", lambda _path: fake_lib)
     assert _native._load_library() is None
+
+
+def test_load_library_falls_back_when_handle_create_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    fake_so = tmp_path / "libhs_fast.so"
+    fake_so.write_bytes(b"")
+    fake_lib = MagicMock()
+    fake_lib.hs_fast_version.return_value = 3
+    fake_lib.hs_fast_handle_create.return_value = 2
+    monkeypatch.delenv("FLA_DISABLE_NATIVE_INGEST", raising=False)
+    monkeypatch.setenv("FLA_HS_FAST_LIB", str(fake_so))
+    monkeypatch.setattr(_native, "_LIB", None)
+    monkeypatch.setattr(_native, "_HANDLE", None)
+    monkeypatch.setattr(_native, "_LIB_CHECKED", False)
+    monkeypatch.setattr(_native.ctypes, "CDLL", lambda _path: fake_lib)
+    assert _native._load_library() is None
+
+
+def test_native_retrans_verification_parity_and_no_python_wire_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+
+    def _forbid_decode(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Python _WIRE_COUNTERS.decode must not run when hs_fast is active")
+
+    monkeypatch.setattr(capture, "_WIRE_COUNTERS", MagicMock(decode=_forbid_decode))
+
+    ts = "2026-12-22T12:00:00+00:00"
+    cases: list[tuple[dict, str, bool]] = [
+        ({"retrans": 0}, '{"retrans":0}', True),
+        ({"retrans": 1}, '{"retrans":1.0}', True),
+        ({"retrans": 1}, '{"retrans":1.5}', False),
+        ({"retrans": 1.5}, '{"retrans":1.5}', False),
+        ({"retrans": "001.00"}, '{"retrans":"001.00"}', True),
+        ({"retrans": 1}, '{"retrans":"001.00"}', True),
+        ({"retrans": 1}, '{"retrans":true}', False),
+        ({"retrans": True}, '{"retrans":1}', False),
+        ({"retrans": False}, '{"retrans":0}', False),
+        ({"retrans": 1}, '{"retrans":false}', False),
+        ({"retrans": 2}, '{"retrans":0,"retrans":2}', True),
+        ({"retrans": 1}, '{"retrans":1,"retrans":0}', False),
+        ({"retrans": 1}, '{"retrans":1,"retrans":1.5}', False),
+        ({"retrans": 1}, '{"retrans":1,"retrans":null}', False),
+        ({"retrans": 3}, '{"re\\u0074rans":3}', True),
+        ({"retrans": 2**63 - 1}, f'{{"retrans":{2**63 - 1}}}', True),
+        ({"retrans": 2**63}, f'{{"retrans":{2**63}}}', False),
+        ({"retrans": 1}, '{"retrans":1,"bad":', False),
+        ({"retrans": 1}, '{"retrans":1} trailing', False),
+        ({"retrans": 1}, '{"retrans":01}', False),
+        # Strict JSON rejects decoy nested keys even though capture.py's substring fast path does not.
+        ({"retrans": 1}, '{"foo":{"retrans":1}}', False),
+        ({"retrans": 1}, '{"custom_fields":{"sub":{"retrans":1}}}', False),
+        ({"custom_fields": {"retrans": 4}}, '{"custom_fields":{"retrans":4}}', True),
+        ({"retrans": None, "custom_fields": {"retrans": 4}}, '{"retrans":null,"custom_fields":{"retrans":4}}', False),
+        ({"retrans": 1}, '{"url":"/\\"retrans\\":1"}', False),
+        ({}, '{"url":"/"}', False),
+    ]
+    batch_uuid = "00000000-0000-4000-8000-000000000001"
+    rows = []
+    for idx, (fields, raw_json, expected) in enumerate(cases):
+        row = {
+            "event_id": f"rt-{idx}",
+            "timestamp": ts,
+            "url": "/",
+            "country": "US",
+            "client_ip": "198.51.100.1",
+            "source_object_key": "raw/rt.gz",
+            "source_object_version": "v1",
+            "line_ordinal": idx,
+            "transform_version": "t1",
+            "raw_json": raw_json,
+            **fields,
+        }
+        rows.append(row)
+        # Confirm each case's expectation matches the real wire JSON decoder semantics.
+        wire = _WIRE_COUNTERS.decode(raw_json) if idx not in {17, 18, 19} else None
+        row_counter = _retrans_counter(row)
+        wire_ok = isinstance(wire, dict) and row_counter is not None and _retrans_counter(wire) == row_counter
+        assert wire_ok is expected, f"case {idx} expectation mismatch: {raw_json}"
+
+    batch = HighScaleBatch("b-rt", "svc", "request", "1", tuple(rows))
+    digest_before = batch.digest
+    encoded = encode_request_facts_rb_zstd("svc", batch_uuid, rows)
+    assert encoded is not None
+    assert batch.digest == digest_before
+    raw_rb = zstd.ZstdDecompressor().decompress(encoded[0], max_output_size=1_000_000)
+    pos = 0
+    for idx, ((_, raw_json, expected), row) in enumerate(zip(cases, rows, strict=True)):
+        decoded, pos = _decode_request_row(raw_rb, pos)
+        assert covers(decoded["capture_v1"], "retrans_verified") is expected, f"case {idx}: {raw_json}"
+        assert "_capture_masks" not in row
+    assert pos == len(raw_rb)
+
+
+def test_native_encoder_handle_is_thread_safe_across_concurrent_encodes() -> None:
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+    base = datetime(2026, 12, 22, 12, 0, 0, tzinfo=UTC)
+    cols = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+
+    def _run(worker_id: int) -> None:
+        svc = f"svc-{worker_id}"
+        batch_uuid = f"00000000-0000-4000-8000-{worker_id:012x}"
+        rows = []
+        for i in range(8):
+            wire = {
+                "timestamp": (base + timedelta(milliseconds=worker_id * 100 + i)).isoformat(),
+                "url": f"/w/{worker_id}/{i}",
+                "country": "US",
+                "client_ip": f"198.51.100.{worker_id}",
+                "status": 200,
+                "retrans": i % 2,
+                "custom_fields": {"k": f"v-{worker_id}-{i}"},
+            }
+            rows.append(
+                {
+                    **wire,
+                    "event_id": f"w{worker_id}-e{i}",
+                    "source_object_key": f"raw/{worker_id}.gz",
+                    "source_object_version": "v1",
+                    "line_ordinal": i,
+                    "transform_version": "t1",
+                    "raw_json": json.dumps(wire),
+                }
+            )
+        mapped = _rows_for_domain(HighScaleBatch("b", svc, "request", "1", tuple(rows)), batch_uuid, direct_cf=True)
+        py_rb = encode_rowbinary("request_facts", cols, mapped)
+        rs_encoded = encode_request_facts_rb_zstd(svc, batch_uuid, rows)
+        assert rs_encoded is not None
+        rs_rb = zstd.ZstdDecompressor().decompress(rs_encoded[0], max_output_size=1_000_000)
+        pp = rp = 0
+        for _ in range(len(rows)):
+            pd, pp = _decode_request_row(py_rb, pp)
+            rd, rp = _decode_request_row(rs_rb, rp)
+            assert pd == rd
+        assert pp == len(py_rb) and rp == len(rs_rb)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(_run, range(12)))
 
 
 def test_native_encoder_returns_none_for_fallback_cases() -> None:

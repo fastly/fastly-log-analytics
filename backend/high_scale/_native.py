@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import logging
 import os
 import sys
+import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -20,11 +22,8 @@ from backend.high_scale.capture import (
     _BITS,
     _INSIGHT_BITS,
     _PRESENCE_BITS,
-    _RAW_RETRANS_VAL,
-    _WIRE_COUNTERS,
     PROXY_TYPE_OBSERVED,
     WAF_RULE_FIELDS,
-    _retrans_counter,
 )
 
 logger = logging.getLogger("backend.high_scale.native")
@@ -82,7 +81,19 @@ _BASE_CONFIG_DICT: dict[str, Any] = {
 }
 
 _LIB: ctypes.CDLL | None = None
+_HANDLE: ctypes.c_void_p | None = None
 _LIB_CHECKED = False
+_LOAD_LOCK = threading.Lock()
+
+
+def _close_handle() -> None:
+    global _HANDLE
+    if _LIB is not None and _HANDLE is not None and _HANDLE.value:
+        _LIB.hs_fast_handle_free(_HANDLE)
+    _HANDLE = None
+
+
+atexit.register(_close_handle)
 
 
 def _find_library() -> Path | None:
@@ -101,40 +112,72 @@ def _find_library() -> Path | None:
     return None
 
 
-def _load_library() -> ctypes.CDLL | None:
-    global _LIB, _LIB_CHECKED
+def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
+    global _LIB, _HANDLE, _LIB_CHECKED, _EVENT_NAMESPACE
     if _LIB_CHECKED:
-        return _LIB
-    _LIB_CHECKED = True
-    if os.getenv("FLA_DISABLE_NATIVE_INGEST", "").strip().lower() in {"1", "true", "yes"}:
-        return None
-    path = _find_library()
-    if path is None:
-        return None
-    try:
-        lib = ctypes.CDLL(str(path))
-        lib.hs_fast_version.argtypes = []
-        lib.hs_fast_version.restype = ctypes.c_uint32
-        if lib.hs_fast_version() != 2:
-            logger.warning("hs_fast library %s has unsupported ABI version", path)
-            return None
-        lib.hs_fast_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.hs_fast_free.restype = None
-        lib.hs_fast_encode_request_facts_rb_zstd.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        lib.hs_fast_encode_request_facts_rb_zstd.restype = ctypes.c_int32
-        _LIB = lib
-        logger.info("Loaded native hs_fast encoder from %s", path)
-    except OSError as exc:
-        logger.debug("hs_fast library unavailable (%s); using Python encoder", exc)
+        return (_LIB, _HANDLE) if _LIB is not None and _HANDLE is not None else None
+    with _LOAD_LOCK:
+        if _LIB_CHECKED:
+            return (_LIB, _HANDLE) if _LIB is not None and _HANDLE is not None else None
+        _LIB_CHECKED = True
         _LIB = None
-    return _LIB
+        _HANDLE = None
+        if os.getenv("FLA_DISABLE_NATIVE_INGEST", "").strip().lower() in {"1", "true", "yes"}:
+            return None
+        path = _find_library()
+        if path is None:
+            return None
+        try:
+            lib = ctypes.CDLL(str(path))
+            lib.hs_fast_version.argtypes = []
+            lib.hs_fast_version.restype = ctypes.c_uint32
+            if lib.hs_fast_version() != 3:
+                logger.warning("hs_fast library %s has unsupported ABI version", path)
+                return None
+            lib.hs_fast_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.hs_fast_free.restype = None
+            lib.hs_fast_handle_create.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            lib.hs_fast_handle_create.restype = ctypes.c_int32
+            lib.hs_fast_handle_free.argtypes = [ctypes.c_void_p]
+            lib.hs_fast_handle_free.restype = None
+            lib.hs_fast_encode_request_facts_v3.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            lib.hs_fast_encode_request_facts_v3.restype = ctypes.c_int32
+            if _EVENT_NAMESPACE is None:
+                from backend.high_scale.archive.clickhouse_batch import _EVENT_NAMESPACE as cb_ns
+
+                _EVENT_NAMESPACE = cb_ns
+            cfg_bytes = _fast_to_json(
+                {
+                    **_BASE_CONFIG_DICT,
+                    "event_ns_hex": _EVENT_NAMESPACE.hex,
+                }
+            )
+            handle = ctypes.c_void_p()
+            rc = lib.hs_fast_handle_create(cfg_bytes, len(cfg_bytes), ctypes.byref(handle))
+            if rc != 0 or not handle.value:
+                logger.warning("hs_fast handle initialization failed for %s (rc=%s)", path, rc)
+                return None
+            _LIB = lib
+            _HANDLE = handle
+            logger.info("Loaded native hs_fast encoder from %s", path)
+        except OSError as exc:
+            logger.debug("hs_fast library unavailable (%s); using Python encoder", exc)
+            _LIB = None
+            _HANDLE = None
+        return (_LIB, _HANDLE) if _LIB is not None and _HANDLE is not None else None
 
 
 def native_available() -> bool:
@@ -165,20 +208,6 @@ def _ts_dt_to_ms(dt: datetime) -> int:
     return (delta.days * 86400 + delta.seconds) * 1000 + delta.microseconds // 1000
 
 
-def _verify_retrans_against_raw(raw_json: str, counter: int) -> bool:
-    if raw_json.count("retrans") == 1:
-        idx = raw_json.find('"retrans"')
-        if idx > 0 and raw_json[idx - 1] != "\\" and (match := _RAW_RETRANS_VAL.match(raw_json, idx + 9)):
-            val = int(match[1])
-            if val < 2**63 and val == counter:
-                return True
-    try:
-        source = _WIRE_COUNTERS.decode(raw_json)
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(source, dict) and _retrans_counter(source) == counter
-
-
 def encode_request_facts_rb_zstd(
     service_id: str,
     batch_uuid: str,
@@ -189,9 +218,10 @@ def encode_request_facts_rb_zstd(
     Returns ``(compressed_bytes, min_event_ts, max_event_ts)``, or ``None`` whenever the native
     library is unavailable or any row requires the Python fallback path.
     """
-    lib = _load_library()
-    if lib is None or not rows:
+    loaded = _load_library()
+    if loaded is None or not rows:
         return None
+    lib, handle = loaded
     drop_keys = _DROP_SAFE_CORE_KEYS
     meta: list[Any] = []
     min_dt: datetime | None = None
@@ -271,8 +301,13 @@ def encode_request_facts_rb_zstd(
                 if not isinstance(k, str) or not isinstance(v, str):
                     return None
                 cmcd_pairs.append((k, v))
-        counter = _retrans_counter(row)
-        retrans_verified = counter is not None and _verify_retrans_against_raw(raw_json, counter)
+        if "retrans" in row:
+            raw_for_retrans: str | None = raw_json if row["retrans"] is not None else None
+        else:
+            cf = row.get("custom_fields")
+            raw_for_retrans = (
+                raw_json if (type(cf) is dict or isinstance(cf, Mapping)) and cf.get("retrans") is not None else None
+            )
         payload_row = row.copy()
         for dk in drop_keys:
             payload_row.pop(dk, None)
@@ -290,23 +325,12 @@ def encode_request_facts_rb_zstd(
                 url,
                 payload_row,
                 cmcd_pairs,
-                retrans_verified,
+                raw_for_retrans,
             ]
         )
 
-    global _EVENT_NAMESPACE
-    if _EVENT_NAMESPACE is None:
-        from backend.high_scale.archive.clickhouse_batch import _EVENT_NAMESPACE as cb_ns
-
-        _EVENT_NAMESPACE = cb_ns
-    cfg_bytes = _fast_to_json(
-        {
-            **_BASE_CONFIG_DICT,
-            "event_ns_hex": _EVENT_NAMESPACE.hex,
-            "service_id": service_id,
-            "batch_uuid_hex": uuid.UUID(batch_uuid).hex,
-        }
-    )
+    service_bytes = service_id.encode("utf-8")
+    batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
     try:
         meta_bytes = _fast_to_json(meta)
     except (TypeError, ValueError):
@@ -314,9 +338,11 @@ def encode_request_facts_rb_zstd(
 
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
-    rc = lib.hs_fast_encode_request_facts_rb_zstd(
-        cfg_bytes,
-        len(cfg_bytes),
+    rc = lib.hs_fast_encode_request_facts_v3(
+        handle,
+        service_bytes,
+        len(service_bytes),
+        batch_uuid_bytes,
         meta_bytes,
         len(meta_bytes),
         ctypes.byref(out_ptr),
