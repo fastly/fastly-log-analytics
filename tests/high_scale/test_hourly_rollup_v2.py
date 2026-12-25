@@ -916,3 +916,55 @@ def test_aggregate_batch_adapter_skips_dirty_mark_for_open_hours(monkeypatch: py
     dirty_inserts = [rows for tbl, _cols, rows in mixed_client.inserted if tbl == hr.HOURLY_V2_DIRTY_TABLE]
     assert len(dirty_inserts) == 1
     assert [row[1] for row in dirty_inserts[0]] == [just_closed_dt]
+
+
+@pytest.mark.no_postgres
+def test_existing_publications_avoids_code_184_on_chdb() -> None:
+    import json as _json
+    import re as _re
+    import uuid as _uuid
+    from pathlib import Path as _Path
+
+    from chdb.session import Session as _ChdbSession
+
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter, prepare_schema_sql
+
+    db_name = f"test_pub_lookup_{_uuid.uuid4().hex[:12]}"
+    ddl = _Path("backend/high_scale/sql/publication_schema.sql").read_text(encoding="utf-8")
+    ddl = prepare_schema_sql(ddl, replicated=False)
+
+    with _ChdbSession() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            for stmt in ddl.split(";"):
+                if stmt.strip():
+                    db.query(stmt)
+            db.query(
+                "INSERT INTO high_scale_batch_publications "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, "
+                "visible_rows, quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+                "('b1', 'svc-1', 'request', 'gen-1', 'dig-1', 42, 0, 0, 'pending', 1, '2026-12-25 18:00:00.000'), "
+                "('b1', 'svc-1', 'request', 'gen-1', 'dig-1', 42, 42, 1, 'visible', 2, '2026-12-25 18:00:01.000')"
+            )
+
+            class _ChdbClient:
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    rendered = sql
+                    for key, val in (params or {}).items():
+                        escaped = str(val).replace("'", "\\'")
+                        rendered = _re.sub(rf"\{{{key}:[^}}]+\}}", f"'{escaped}'", rendered)
+                    return list(_json.loads(str(db.query(rendered, "JSON")))["data"])
+
+            adapter = ClickHouseBatchAdapter(_ChdbClient())
+            found = adapter._existing_publications("svc-1", "gen-1", [("request", "b1")])
+            assert ("request", "b1") in found
+            row = found[("request", "b1")]
+            assert row["publication_state"] == "visible"
+            assert row["batch_digest"] == "dig-1"
+            assert int(row["expected_rows"]) == 42
+            assert int(row["visible_rows"]) == 42
+            assert int(row["manifest_version"]) == 2
+        finally:
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")

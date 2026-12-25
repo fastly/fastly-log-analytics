@@ -1196,11 +1196,11 @@ class BaseClickHouseBatchAdapter:
         rows = (
             self._client.execute(
                 "SELECT batch_id, service_id, domain, generation, "
-                "argMax(batch_digest, manifest_version) AS batch_digest, "
-                "argMax(expected_rows, manifest_version) AS expected_rows, "
-                "argMax(visible_rows, manifest_version) AS visible_rows, "
-                "argMax(publication_state, manifest_version) AS publication_state, "
-                "max(manifest_version) AS manifest_version "
+                "argMax(batch_digest, manifest_version) AS latest_batch_digest, "
+                "argMax(expected_rows, manifest_version) AS latest_expected_rows, "
+                "argMax(visible_rows, manifest_version) AS latest_visible_rows, "
+                "argMax(publication_state, manifest_version) AS latest_publication_state, "
+                "max(manifest_version) AS latest_manifest_version "
                 "FROM high_scale_batch_publications "
                 f"PREWHERE service_id={{service_id:String}} AND generation={{generation:String}} "
                 f"AND batch_id IN ({', '.join(placeholders)}) "
@@ -1209,7 +1209,20 @@ class BaseClickHouseBatchAdapter:
             )
             or []
         )
-        return {(str(row.get("domain") or ""), str(row.get("batch_id") or "")): row for row in rows}
+        return {
+            (str(row.get("domain") or ""), str(row.get("batch_id") or "")): {
+                "batch_id": row.get("batch_id"),
+                "service_id": row.get("service_id"),
+                "domain": row.get("domain"),
+                "generation": row.get("generation"),
+                "batch_digest": row.get("latest_batch_digest"),
+                "expected_rows": row.get("latest_expected_rows"),
+                "visible_rows": row.get("latest_visible_rows"),
+                "publication_state": row.get("latest_publication_state"),
+                "manifest_version": row.get("latest_manifest_version"),
+            }
+            for row in rows
+        }
 
     def _insert_publications(self, entries: Sequence[tuple[HighScaleBatch, str, int, str, int]]) -> None:
         if not entries:
