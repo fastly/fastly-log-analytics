@@ -96,6 +96,10 @@ def test_capture_masks_retrans_fast_path_matches_wire_decoder() -> None:
         ({"retrans": 1, "raw_json": '{"url":"/","retrans":2}'}, False),
         ({"retrans": 1, "raw_json": '{"retrans":0,"custom_fields":{"retrans":1}}'}, False),
         ({"retrans": 1, "raw_json": '{"url":"/\\"retrans\\":1"}'}, False),
+        ({"retrans": 1, "raw_json": '{"foo":{"retrans":1}}'}, False),
+        ({"retrans": 1, "raw_json": '{"url":"/x","foo":{"retrans":1}}'}, False),
+        ({"retrans": 1, "raw_json": '{"retrans":1, "bad":}'}, False),
+        ({"retrans": 1, "raw_json": '{"retrans":1} trailing'}, False),
     ]:
         mask, _ = capture_masks(row, verify_retrans=True)
         assert covers(mask, "retrans_verified") is expected, row

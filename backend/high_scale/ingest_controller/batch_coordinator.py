@@ -109,8 +109,8 @@ def _build_ingest_publication_id(
 ) -> str:
     hasher = hashlib.sha256()
     hasher.update(f"{service_id}\x00{domain}\x00{schema_version}\x00{transform_version}\x00".encode())
-    for desc, _ in sources_payloads:
-        hasher.update(f"{desc.object_key}\x00{desc.checksum}\x00".encode())
+    for object_key, checksum in sorted((desc.object_key, desc.checksum) for desc, _ in sources_payloads):
+        hasher.update(f"{object_key}\x00{checksum}\x00".encode())
     return f"ingest-{hasher.hexdigest()[:40]}"
 
 
@@ -323,6 +323,8 @@ class HighScaleIngestController:
         if not sources_payloads:
             pub = PublicationResult(f"{service_id}:{domain}:empty", PublicationStatus.VISIBLE, 0, False)
             return BatchIngestResult(None, pub, 0, 0, 0)  # type: ignore[arg-type]
+        if len(sources_payloads) > 1:
+            sources_payloads = sorted(sources_payloads, key=lambda item: (item[0].object_key, item[0].checksum))
         total_bytes = sum(len(payload) for _, payload in sources_payloads)
         if total_bytes > HIGH_SCALE_PAGE_MAX_BYTES:
             raise ValueError(f"high-scale page size {total_bytes} exceeds maximum {HIGH_SCALE_PAGE_MAX_BYTES}")
@@ -661,12 +663,23 @@ class HighScaleIngestController:
             all_events.clear()
             sibling_events.clear()
             if not derived_ok:
-                per_source_decoded.clear()
-                self._fail_deferred_sources(
-                    service_id, object_keys, owner.owner_epoch, derived_err, tokens_by_key, released=released
+                manifest = self._pin_deferred_sources_on_publication(
+                    service_id=service_id,
+                    domain=domain,
+                    publication_id=publication_id,
+                    sources_payloads=sources_payloads,
+                    per_source_decoded=per_source_decoded,
+                    ngwaf_bots=ngwaf_bots,
+                    object_keys=object_keys,
+                    owner_epoch=owner.owner_epoch,
+                    observed=observed,
+                    derived_err=derived_err,
+                    tokens_by_key=tokens_by_key,
+                    released=released,
                 )
+                per_source_decoded.clear()
                 return BatchIngestResult(
-                    None,
+                    manifest,
                     publication,
                     total_accepted,
                     total_quarantined,
@@ -836,6 +849,117 @@ class HighScaleIngestController:
             len(sources_payloads),
             derived_publication_complete=derived_ok,
         )
+
+    def _pin_deferred_sources_on_publication(
+        self,
+        *,
+        service_id: str,
+        domain: str,
+        publication_id: str,
+        sources_payloads: Sequence[tuple[SourceObjectDescriptor, bytes]],
+        per_source_decoded: Sequence[tuple[Any, ...]],
+        ngwaf_bots: dict[str, tuple[Any, Any, Any]],
+        object_keys: Sequence[str],
+        owner_epoch: int,
+        observed: datetime,
+        derived_err: str,
+        tokens_by_key: Mapping[str, Any],
+        released: set[str],
+    ) -> ArchiveManifest | None:
+        if (
+            self._control is None
+            or not hasattr(self._control, "bind_sources_to_archive_manifest")
+            or not hasattr(self._control, "register_archive_manifest")
+        ):
+            self._fail_deferred_sources(
+                service_id, object_keys, owner_epoch, derived_err, tokens_by_key, released=released
+            )
+            return None
+
+        def _to_archive_rows(decoded: Any) -> list[dict[str, Any]]:
+            rows = [dict(event, _record_kind="event") for event in decoded.events]
+            rows.extend(
+                {
+                    "_record_kind": "dead_letter",
+                    "source_object_key": item.source_object_key,
+                    "line_ordinal": item.line_ordinal,
+                    "raw_line_base64": item.raw_line_base64,
+                    "reason": item.reason,
+                }
+                for item in decoded.dead_letters
+            )
+            if domain == "request":
+                _mark_ngwaf_enrichment(rows, ngwaf_bots)
+            return rows
+
+        pin_batches: list[tuple[ArchiveSourceObject, list[dict[str, Any]]]] = []
+        if per_source_decoded:
+            for _, _, archive_source, decoded, _, _, _ in per_source_decoded:
+                pin_batches.append((archive_source, _to_archive_rows(decoded)))
+        else:
+            decoded_bytes_used = 0
+            for descriptor, payload in sources_payloads:
+                archive_source = ArchiveSourceObject(
+                    service_id=service_id,
+                    domain=domain,
+                    object_key=descriptor.object_key,
+                    checksum=descriptor.checksum,
+                    size_bytes=len(payload),
+                    version=descriptor.version,
+                )
+                decoded, decoded_bytes = _decode_with_budget(
+                    archive_source,
+                    payload,
+                    transform_version=self._transform_version,
+                    domain=domain,
+                    remaining_bytes=HIGH_SCALE_BATCH_DECODED_MAX_BYTES - decoded_bytes_used,
+                )
+                decoded_bytes_used += decoded_bytes
+                pin_batches.append((archive_source, _to_archive_rows(decoded)))
+        if not pin_batches or sum(len(rows) for _, rows in pin_batches) == 0:
+            self._fail_deferred_sources(
+                service_id, object_keys, owner_epoch, derived_err, tokens_by_key, released=released
+            )
+            return None
+        pin_batches.sort(key=lambda item: (item[0].object_key, item[0].checksum))
+        with tempfile.TemporaryDirectory(prefix="high-scale-archive-") as root:
+            local_manifest = write_batch_archive_checkpoint(
+                Path(root),
+                service_id=service_id,
+                domain=domain,
+                source_batches=pin_batches,
+                archive_epoch=self._archive_epoch,
+                schema_version=self._schema_version,
+                transform_version=self._transform_version,
+                coverage_start=observed,
+                coverage_end=observed,
+                retention_seconds=self._retention_seconds,
+                deletion_grace_seconds=self._deletion_grace_seconds,
+                manifest_id=publication_id,
+            )
+            pin_batches.clear()
+            artifact = Path(local_manifest.artifact.uri.removeprefix("file://")).read_bytes()
+            manifest = replace(
+                local_manifest,
+                artifact=replace(local_manifest.artifact, uri=f"s3://archive/{local_manifest.manifest_id}.parquet"),
+            )
+            found_in_control = False
+            try:
+                manifest = self._control.archive_manifest(manifest.manifest_id).manifest
+                found_in_control = True
+            except KeyError:
+                pass
+            if isinstance(self._archive, ArchivePublication):
+                self._archive.publish(manifest, artifact, skip_precheck=not found_in_control)
+            else:
+                self._archive.publish(manifest, artifact)
+            del artifact
+        self._publish_control_manifest(manifest, owner_epoch)
+        self._hold_sources_on_archive(
+            service_id, object_keys, manifest.manifest_id, owner_epoch, derived_err, tokens_by_key
+        )
+        released.update(object_keys)
+        return manifest
 
     def _fail_deferred_sources(
         self,
@@ -1915,6 +2039,7 @@ class HighScaleWorkerCoordinator:
             rows = connection.execute(
                 "SELECT object_key, checksum, size_bytes, version FROM high_scale_source_objects "
                 "WHERE service_id=%s AND domain=%s AND status='discovered' AND lease_until IS NULL "
+                "AND (last_error IS NULL OR updated_at <= clock_timestamp() - interval '30 seconds') "
                 "ORDER BY discovered_at, object_key LIMIT %s",
                 (service_id, domain, self._page_size),
             ).fetchall()

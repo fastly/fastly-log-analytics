@@ -5387,3 +5387,104 @@ def test_deferred_archive_ingest_defers_record_kind_tagging_and_preserves_ngwaf_
         sources_payloads=[(SourceObjectDescriptor("raw/request/big.log", "sha256:b", len(p1), "v1"), p1)],
     )
     assert small_controller._pending_decoded_cache == {}
+
+
+@pytest.mark.no_postgres
+def test_build_ingest_publication_id_is_order_independent() -> None:
+    from backend.high_scale.ingest_controller.batch_coordinator import _build_ingest_publication_id
+
+    d1 = SourceObjectDescriptor("raw/request/b.log", "sha256:b", 10, "v1")
+    d2 = SourceObjectDescriptor("raw/request/a.log", "sha256:a", 12, "v1")
+    d3 = SourceObjectDescriptor("raw/request/a.log", "sha256:0", 12, "v1")
+
+    id_forward = _build_ingest_publication_id("svc-1", "request", [(d1, b"x"), (d2, b"y"), (d3, b"z")], "v1", "t1")
+    id_reverse = _build_ingest_publication_id("svc-1", "request", [(d3, b"z"), (d1, b"x"), (d2, b"y")], "v1", "t1")
+    assert id_forward == id_reverse
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("cache_bytes", [1024 * 1024, 0])
+def test_deferred_ingest_derived_failure_pins_sources_and_retry_reuses_visible_facts(cache_bytes: int) -> None:
+    from unittest.mock import patch
+
+    from backend.high_scale.ingest_controller.batch_coordinator import _build_ingest_publication_id
+
+    control = _LeaseFencedFakeControl()
+    manifests = InMemoryBatchManifestStore()
+    facts_ch = _ClickHouse()
+    agg_attempts = 0
+    fail_agg = True
+
+    class _FlakyAggClickHouse(_ClickHouse):
+        def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+            nonlocal agg_attempts
+            agg_attempts += 1
+            if fail_agg:
+                raise RuntimeError("aggregates temporarily unavailable")
+            return super().insert(batch)
+
+    agg_ch = _FlakyAggClickHouse()
+    archive = ArchivePublication(InMemoryObjectStore())
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=archive,
+        serving=ClickHousePublication(manifests, facts_ch),  # type: ignore[arg-type]
+        aggregates=ClickHousePublication(manifests, agg_ch),  # type: ignore[arg-type]
+        worker_id="worker-a",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=cache_bytes,
+    )
+    p1 = b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200,"waf_req_id":"w-1"}\n'
+    p2 = b'{"timestamp":"2026-12-20T19:17:31Z","url":"/b","status":200}\n'
+    k1, k2 = "raw/request/k1.log.zst", "raw/request/k2.log.zst"
+    s1 = SourceObjectDescriptor(k1, "sha256:k1", len(p1), "v1")
+    s2 = SourceObjectDescriptor(k2, "sha256:k2", len(p2), "v1")
+    tokens = (control.seed_claim(k1, generation=1), control.seed_claim(k2, generation=1))
+    expected_pub_id = _build_ingest_publication_id(
+        "svc-1", "request", [(s2, p2), (s1, p1)], "archive.v1", "normalize.v1"
+    )
+    expected_batch_id = build_batch_id_from_manifest_id(expected_pub_id)
+    released: set[str] = set()
+
+    with patch(
+        "backend.high_scale.ingest_controller.batch_coordinator._lookup_high_scale_ngwaf_bots",
+        return_value={"w-1": ("BotName", "Scraper", "WellKnownBot")},
+    ):
+        res = controller.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(s1, p1), (s2, p2)],
+            claim_tokens=tokens,
+            released_source_keys=released,
+        )
+
+    assert res.derived_publication_complete is False
+    assert res.publication.status is PublicationStatus.VISIBLE
+    assert res.publication.batch_id == expected_batch_id
+    assert res.manifest is not None and res.manifest.manifest_id == expected_pub_id
+    assert control.failed_calls == []
+    assert control.appended_calls == []
+    assert control.bound_calls == [(k1, k2)]
+    assert released == {k1, k2}
+    assert [b.batch_id for b in facts_ch.batches] == [expected_batch_id]
+    assert agg_attempts == 1
+
+    fail_agg = False
+    control.claim_archived_publication_retries = lambda *_a, **_kw: (  # type: ignore[attr-defined]
+        SimpleNamespace(
+            manifest_id=expected_pub_id,
+            object_keys=(k1, k2),
+            publication_epoch=control.owner_epoch,
+            claim_tokens=tokens,
+        ),
+    )
+    with patch(
+        "backend.high_scale.ingest_controller.ngwaf_enrichment._lookup_high_scale_ngwaf_bots",
+        return_value={},
+    ):
+        retry_res = controller.retry_archived_publications("svc-1", limit=4, min_idle_seconds=0)
+
+    assert (retry_res.acknowledged, retry_res.failed, retry_res.released_to_raw) == (1, 0, 0)
+    assert control.acknowledged_calls == [(k1, k2)]
+    assert [b.batch_id for b in facts_ch.batches] == [expected_batch_id]
+    assert agg_attempts > 1

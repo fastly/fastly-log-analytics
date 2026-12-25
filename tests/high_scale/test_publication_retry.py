@@ -92,7 +92,14 @@ class _FailingArchive(ArchivePublication):
 
 
 class _Harness:
-    def __init__(self, control: PostgresControlPlane, sid: str, *, archive: ArchivePublication | None = None) -> None:
+    def __init__(
+        self,
+        control: PostgresControlPlane,
+        sid: str,
+        *,
+        archive: ArchivePublication | None = None,
+        defer_archive_flush: bool = False,
+    ) -> None:
         self.control, self.sid = control, sid
         self.objects = InMemoryObjectStore()
         self.facts, self.derived = _ClickHouse(), _ClickHouse()
@@ -110,6 +117,7 @@ class _Harness:
             worker_id="worker-1",
             lease_seconds=60,
             deletion_grace_seconds=0,
+            defer_archive_flush=defer_archive_flush,
         )
         self.coordinator = HighScaleWorkerCoordinator(
             lister=self.lister,
@@ -340,6 +348,42 @@ def test_retry_after_a_derived_failure_reuses_the_visible_fact_batch(harness) ->
 
     assert result.acknowledged == 1 and h.source(source.object_key).status == "acknowledged"
     assert [b.batch_id for b in h.facts.batches].count(facts_id) == 1
+    aggregate_id = build_batch_id_from_manifest_id(f"{manifest_id}:request_aggregate")
+    assert h.publication_status(aggregate_id) is PublicationStatus.VISIBLE
+
+
+def test_deferred_derived_failure_pins_publication_id_and_retry_reuses_visible_facts(harness) -> None:
+    h = harness(defer_archive_flush=True)
+    first = h.add_source("raw/request/b.log.gz", _request_body("b", 5, bot=True))
+    second = h.add_source("raw/request/a.log.gz", _request_body("a", 5))
+    h.derived.failing.add("request_aggregate")
+
+    with patch(_PG_TARGET, return_value=_Pg([_BOT_ROW])):
+        page = h.run_page()
+
+    assert page.failed == 2
+    bound = [h.source(first.object_key), h.source(second.object_key)]
+    assert {s.status for s in bound} == {"archived"}
+    manifest_id = bound[0].archive_manifest_id
+    assert manifest_id and manifest_id.startswith("ingest-") and bound[1].archive_manifest_id == manifest_id
+    facts_id = build_batch_id_from_manifest_id(manifest_id)
+    cmcd_id = build_batch_id_from_manifest_id(f"{manifest_id}:cmcd")
+    assert h.publication_status(facts_id) is PublicationStatus.VISIBLE
+    assert [b.batch_id for b in h.facts.batches] == [facts_id, cmcd_id]
+
+    # Retry enforces the 30s default idle backoff before reclaiming.
+    assert h.controller.retry_archived_publications(h.sid, limit=5).acknowledged == 0
+
+    h.reader.payloads.clear()
+    h.derived.failing.clear()
+    with patch(_PG_TARGET, return_value=_Pg([])):
+        result = h.retry(limit=5)
+
+    assert (result.acknowledged, result.failed, result.released_to_raw) == (1, 0, 0)
+    for key in (first.object_key, second.object_key):
+        source = h.source(key)
+        assert (source.status, source.archive_manifest_id, source.last_error) == ("acknowledged", manifest_id, None)
+    assert [b.batch_id for b in h.facts.batches] == [facts_id, cmcd_id]
     aggregate_id = build_batch_id_from_manifest_id(f"{manifest_id}:request_aggregate")
     assert h.publication_status(aggregate_id) is PublicationStatus.VISIBLE
 

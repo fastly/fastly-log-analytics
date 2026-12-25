@@ -5271,6 +5271,13 @@ def test_postgres_batch_discovery_source_counts_and_retryable_discovered_claims(
             error="Memory limit exceeded",
             claim_tokens=(claimed[0].claim_token,),
         )
+        assert control.expired_claims(sid, "request", limit=10) == ()
+        with control.transaction() as connection:
+            connection.execute(
+                "UPDATE high_scale_source_objects SET updated_at=clock_timestamp() - interval '31 seconds' "
+                "WHERE service_id=%s AND object_key=%s",
+                (sid, descriptors[0].object_key),
+            )
         retryable = control.expired_claims(sid, "request", limit=10)
         assert [r.object_key for r in retryable] == [descriptors[0].object_key]
 

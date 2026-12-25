@@ -1220,7 +1220,7 @@ class PostgresControlPlane:
                 "AND ("
                 "(status='claimed' AND lease_until IS NOT NULL AND lease_until <= clock_timestamp()) "
                 "OR (status='discovered' AND lease_until IS NULL AND "
-                "(last_error IS NOT NULL OR updated_at <= clock_timestamp() - interval '30 seconds'))"
+                "updated_at <= clock_timestamp() - interval '30 seconds')"
                 ") "
                 "ORDER BY COALESCE(lease_until, updated_at), object_key LIMIT %s",
                 (service_id, domain, limit),

@@ -761,6 +761,7 @@ def write_batch_archive_checkpoint(
     coverage_end: datetime,
     retention_seconds: int = 0,
     deletion_grace_seconds: int = 900,
+    manifest_id: str | None = None,
 ) -> ArchiveManifest:
     if not source_batches or sum(len(events) for _, events in source_batches) == 0:
         raise ValueError("archive checkpoint cannot be empty")
@@ -874,21 +875,26 @@ def write_batch_archive_checkpoint(
         transform_version,
     )
 
-    manifest_identity = (
-        (service_id, domain, source_batches[0][0].object_key, source_batches[0][0].checksum, artifact_checksum)
-        if len(source_batches) == 1
-        else (
-            service_id,
-            domain,
-            [s.object_key for s, _ in source_batches],
-            [s.checksum for s, _ in source_batches],
-            artifact_checksum,
+    if manifest_id is not None:
+        if not isinstance(manifest_id, str) or not manifest_id:
+            raise ValueError("manifest_id must be a non-empty string")
+        resolved_manifest_id = manifest_id
+    else:
+        manifest_identity = (
+            (service_id, domain, source_batches[0][0].object_key, source_batches[0][0].checksum, artifact_checksum)
+            if len(source_batches) == 1
+            else (
+                service_id,
+                domain,
+                [s.object_key for s, _ in source_batches],
+                [s.checksum for s, _ in source_batches],
+                artifact_checksum,
+            )
         )
-    )
-    manifest_id = hashlib.sha256(json.dumps(manifest_identity, separators=(",", ":")).encode()).hexdigest()
+        resolved_manifest_id = hashlib.sha256(json.dumps(manifest_identity, separators=(",", ":")).encode()).hexdigest()
 
     manifest = ArchiveManifest(
-        manifest_id=manifest_id,
+        manifest_id=resolved_manifest_id,
         service_id=service_id,
         domain=domain,
         sources=tuple(source_entries),
@@ -901,7 +907,11 @@ def write_batch_archive_checkpoint(
     )
     manifest.validate()
     atomic_write_json(
-        output_root / f"{manifest_id}.manifest.json", asdict(manifest), default=_json_default, sort_keys=True, indent=2
+        output_root / f"{resolved_manifest_id}.manifest.json",
+        asdict(manifest),
+        default=_json_default,
+        sort_keys=True,
+        indent=2,
     )
     return manifest
 
