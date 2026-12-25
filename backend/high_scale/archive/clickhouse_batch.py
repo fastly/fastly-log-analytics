@@ -476,6 +476,63 @@ class _PreparedTableInsert:
     secondary_tables: tuple[str, ...] = ()
 
 
+def _skip_rb_varuint(buf: bytes, pos: int) -> tuple[int, int]:
+    v = s = 0
+    while True:
+        x = buf[pos]
+        pos += 1
+        v |= (x & 0x7F) << s
+        if x < 0x80:
+            return v, pos
+        s += 7
+
+
+def _skip_rb_str(buf: bytes, pos: int) -> int:
+    n, pos = _skip_rb_varuint(buf, pos)
+    return pos + n
+
+
+def _skip_rb_map(buf: bytes, pos: int) -> int:
+    n, pos = _skip_rb_varuint(buf, pos)
+    for _ in range(n):
+        pos = _skip_rb_str(buf, pos)
+        pos = _skip_rb_str(buf, pos)
+    return pos
+
+
+def _split_request_facts_rowbinary(
+    raw_rb: bytes, row_count: int, n_promoted: int
+) -> tuple[tuple[bytes, int], tuple[bytes, int]]:
+    """Split an uncompressed ``request_facts`` RowBinary buffer cleanly at ``row_count // 2``."""
+    mid = row_count // 2
+    pos = 0
+    for _ in range(mid):
+        pos = _skip_rb_str(raw_rb, pos)  # service_id
+        pos += 16 + 8 + 8  # event_id, event_timestamp, ingest_timestamp
+        pos = _skip_rb_str(raw_rb, pos)  # source_object_key
+        pos = _skip_rb_str(raw_rb, pos)  # source_object_version
+        pos += 8  # line_ordinal
+        pos = _skip_rb_str(raw_rb, pos)  # transform_version
+        pos += 16 + 1 + 4  # batch_id, publication_state, capture_v1
+        pos = _skip_rb_str(raw_rb, pos)  # country
+        pos = _skip_rb_str(raw_rb, pos)  # client_ip
+        pos = _skip_rb_str(raw_rb, pos)  # url
+        pos = _skip_rb_map(raw_rb, pos)  # custom_fields
+        pos = _skip_rb_map(raw_rb, pos)  # cmcd
+        for _ in range(n_promoted):
+            pos = _skip_rb_str(raw_rb, pos)
+    return (raw_rb[:pos], mid), (raw_rb[pos:], row_count - mid)
+
+
+def _decompress_zstd_chunk(payload: bytes) -> bytes:
+    content_size = _zstd_content_size(payload)
+    dctx = zstd.ZstdDecompressor()
+    if content_size is not None:
+        return dctx.decompress(payload, max_output_size=content_size)
+    with dctx.stream_reader(payload) as reader:
+        return reader.read()
+
+
 class BaseClickHouseBatchAdapter:
     """Shared idempotent insert-behind-a-publication-row mechanics."""
 
@@ -528,19 +585,30 @@ class BaseClickHouseBatchAdapter:
         batch: HighScaleBatch,
         batch_uuid: str,
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
+        pre_encoded: PreEncodedRequestFacts | None = None,
         secondary_tables: Sequence[str] = (),
     ) -> InsertReceipt:
+        expected = pre_encoded.row_count if pre_encoded is not None else len(batch.rows)
+        batch_digest = pre_encoded.digest if pre_encoded is not None else batch.digest
         existing = self._existing_publication(batch, batch_uuid)
         last_publication_at: float | None = None
         if existing is not None:
-            self._validate_publication(existing, batch)
+            self._validate_publication(existing, batch, batch_digest=batch_digest, expected_rows=expected)
             if existing["publication_state"] == "visible":
-                vis = int(existing.get("visible_rows", len(batch.rows)))
-                return InsertReceipt(batch.batch_id, vis, batch.digest, ttl_expired_rows=max(0, len(batch.rows) - vis))
+                vis = int(existing.get("visible_rows", expected))
+                return InsertReceipt(batch.batch_id, vis, batch_digest, ttl_expired_rows=max(0, expected - vis))
             version = int(existing["manifest_version"])
         else:
             last_publication_at = _monotonic()
-            self._insert_publication(batch, batch_uuid, version=1, state="pending", visible_rows=0)
+            self._insert_publication(
+                batch,
+                batch_uuid,
+                version=1,
+                state="pending",
+                visible_rows=0,
+                batch_digest=batch_digest,
+                expected_rows=expected,
+            )
             version = 1
 
         version, visible_rows, ttl_expired_rows = self._execute_table_insert(
@@ -553,11 +621,20 @@ class BaseClickHouseBatchAdapter:
             version=version,
             last_publication_at=last_publication_at,
             native_rb_encoder=native_rb_encoder,
+            pre_encoded=pre_encoded,
             secondary_tables=secondary_tables,
         )
         self._run_before_visible(batch, table, batch_uuid)
-        self._insert_publication(batch, batch_uuid, version=version + 1, state="visible", visible_rows=visible_rows)
-        return InsertReceipt(batch.batch_id, visible_rows, batch.digest, ttl_expired_rows=ttl_expired_rows)
+        self._insert_publication(
+            batch,
+            batch_uuid,
+            version=version + 1,
+            state="visible",
+            visible_rows=visible_rows,
+            batch_digest=batch_digest,
+            expected_rows=expected,
+        )
+        return InsertReceipt(batch.batch_id, visible_rows, batch_digest, ttl_expired_rows=ttl_expired_rows)
 
     def _execute_table_insert(
         self,
@@ -571,6 +648,7 @@ class BaseClickHouseBatchAdapter:
         version: int,
         last_publication_at: float | None,
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
+        pre_encoded: PreEncodedRequestFacts | None = None,
         secondary_tables: Sequence[str] = (),
     ) -> tuple[int, int, int]:
         def _ensure_mapped() -> Sequence[tuple[Any, ...]]:
@@ -579,14 +657,25 @@ class BaseClickHouseBatchAdapter:
                 mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=True)
             return mapped_rows
 
-        expected = len(batch.rows)
+        expected = pre_encoded.row_count if pre_encoded is not None else len(batch.rows)
+        batch_digest = pre_encoded.digest if pre_encoded is not None else None
         existing_rows = (
             0
             if existing is None
-            else self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=_ensure_mapped())
+            else (
+                self._count_rows(
+                    table,
+                    batch,
+                    batch_uuid,
+                    columns=columns,
+                    ts_bounds=(pre_encoded.min_ts, pre_encoded.max_ts),
+                )
+                if pre_encoded is not None
+                else self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=_ensure_mapped())
+            )
         )
         if existing_rows not in (0, expected):
-            if existing is not None:
+            if existing is not None and pre_encoded is None:
                 expired_candidates = _count_ttl_expired_rows(table, columns, _ensure_mapped())
                 if expired_candidates > 0 and (expected - expired_candidates) <= existing_rows < expected:
                     ttl_expired = expected - existing_rows
@@ -617,11 +706,21 @@ class BaseClickHouseBatchAdapter:
             if existing is not None:
                 version += 1
                 last_publication_at = _monotonic()
-                self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
+                self._insert_publication(
+                    batch,
+                    batch_uuid,
+                    version=version,
+                    state="pending",
+                    visible_rows=0,
+                    batch_digest=batch_digest,
+                    expected_rows=expected,
+                )
                 self._client.delete_derived_batch_rows(table, batch_uuid, service_id=batch.service_id)
             row_bytes_ema = self._get_request_facts_row_bytes_ema() if table == "request_facts" else None
             batch_row_bytes_estimate = (
-                _estimate_request_facts_row_bytes(batch.rows) if table == "request_facts" else None
+                _estimate_request_facts_row_bytes(batch.rows)
+                if table == "request_facts" and pre_encoded is None
+                else None
             )
             effective_rows, max_chunk_bytes = _insert_chunk_limits(
                 table,
@@ -631,8 +730,8 @@ class BaseClickHouseBatchAdapter:
             inserted_any = False
             can_verify_by_summary = existing is None
             verified_written_rows = 0
-            ts_min: datetime | None = None
-            ts_max: datetime | None = None
+            ts_min: datetime | None = pre_encoded.min_ts if pre_encoded is not None else None
+            ts_max: datetime | None = pre_encoded.max_ts if pre_encoded is not None else None
 
             def _maybe_heartbeat() -> None:
                 nonlocal version, last_publication_at
@@ -641,10 +740,63 @@ class BaseClickHouseBatchAdapter:
                 if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
                     version += 1
                     last_publication_at = _monotonic()
-                    self._insert_publication(batch, batch_uuid, version=version, state="pending", visible_rows=0)
+                    self._insert_publication(
+                        batch,
+                        batch_uuid,
+                        version=version,
+                        state="pending",
+                        visible_rows=0,
+                        batch_digest=batch_digest,
+                        expected_rows=expected,
+                    )
 
             try:
-                if native_rb_encoder is not None and mapped_rows is None:
+                if pre_encoded is not None:
+                    insert_rb = getattr(self._client, "insert_rowbinary", None)
+                    if not callable(insert_rb):
+                        raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+                    pending_pre: list[tuple[bytes, int]] = list(reversed(pre_encoded.rb_zstd_chunks))
+                    compressor = zstd.ZstdCompressor(level=1)
+                    n_promoted = len(PROMOTED_CF_COLUMNS)
+                    while pending_pre:
+                        rb_zstd, chunk_rows = pending_pre.pop()
+                        uncomp_bytes = _zstd_content_size(rb_zstd)
+                        if uncomp_bytes is not None:
+                            self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
+                        _maybe_heartbeat()
+                        try:
+                            written = insert_rb(
+                                table,
+                                columns,
+                                rb_zstd,
+                                chunk_rows,
+                                batch_ids={batch_uuid},
+                                compressed=True,
+                            )
+                        except Exception as exc:
+                            can_verify_by_summary = False
+                            if _is_memory_limit_error(exc) and chunk_rows > 1:
+                                raw_rb = _decompress_zstd_chunk(rb_zstd)
+                                (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
+                                    raw_rb, chunk_rows, n_promoted
+                                )
+                                logger.warning(
+                                    "clickhouse.insert_chunk_split_oom",
+                                    table=table,
+                                    batch_id=batch.batch_id,
+                                    rows=chunk_rows,
+                                    split_to=left_n,
+                                )
+                                pending_pre.append((compressor.compress(right_rb), right_n))
+                                pending_pre.append((compressor.compress(left_rb), left_n))
+                                continue
+                            raise
+                        if _written_rows_match(written, chunk_rows):
+                            verified_written_rows += written
+                        else:
+                            can_verify_by_summary = False
+                        inserted_any = True
+                elif native_rb_encoder is not None and mapped_rows is None:
                     insert_rb = getattr(self._client, "insert_rowbinary", None)
                     pending_rows: list[Sequence[dict[str, Any]]] = [()] if not batch.rows else []
                     offset = 0
@@ -790,30 +942,31 @@ class BaseClickHouseBatchAdapter:
                     ts_bounds=ts_bounds,
                 )
         if existing_rows != expected:
-            expired_candidates = _count_ttl_expired_rows(table, columns, _ensure_mapped())
-            if expired_candidates > 0 and (expected - expired_candidates) <= existing_rows < expected:
-                ttl_expired = expected - existing_rows
-                logger.warning(
-                    "clickhouse.ttl_evicted_rows",
-                    table=table,
-                    batch_id=batch.batch_id,
-                    expected_rows=expected,
-                    visible_rows=existing_rows,
-                    ttl_expired_rows=ttl_expired,
-                )
-                if secondary_tables:
-                    version, last_publication_at = self._sync_secondary_tables(
+            if pre_encoded is None:
+                expired_candidates = _count_ttl_expired_rows(table, columns, _ensure_mapped())
+                if expired_candidates > 0 and (expected - expired_candidates) <= existing_rows < expected:
+                    ttl_expired = expected - existing_rows
+                    logger.warning(
+                        "clickhouse.ttl_evicted_rows",
                         table=table,
-                        secondary_tables=secondary_tables,
-                        columns=columns,
-                        mapped_rows=_ensure_mapped(),
-                        batch=batch,
-                        batch_uuid=batch_uuid,
-                        existing=existing,
-                        version=version,
-                        last_publication_at=last_publication_at,
+                        batch_id=batch.batch_id,
+                        expected_rows=expected,
+                        visible_rows=existing_rows,
+                        ttl_expired_rows=ttl_expired,
                     )
-                return version, existing_rows, ttl_expired
+                    if secondary_tables:
+                        version, last_publication_at = self._sync_secondary_tables(
+                            table=table,
+                            secondary_tables=secondary_tables,
+                            columns=columns,
+                            mapped_rows=_ensure_mapped(),
+                            batch=batch,
+                            batch_uuid=batch_uuid,
+                            existing=existing,
+                            version=version,
+                            last_publication_at=last_publication_at,
+                        )
+                    return version, existing_rows, ttl_expired
             self._client.delete_batch_rows(table, batch_uuid)
             raise PartialInsert(existing_rows)
 
@@ -1224,41 +1377,67 @@ class BaseClickHouseBatchAdapter:
             for row in rows
         }
 
-    def _insert_publications(self, entries: Sequence[tuple[HighScaleBatch, str, int, str, int]]) -> None:
+    def _insert_publications(self, entries: Sequence[tuple[Any, ...]]) -> None:
         if not entries:
             return
         now = datetime.now(UTC)
-        rows = [
-            (
-                batch_uuid,
-                batch.service_id,
-                batch.domain,
-                batch.generation,
-                batch.digest,
-                len(batch.rows),
-                visible_rows,
-                1 if state == "visible" else 0,
-                state,
-                version,
-                now,
+        rows = []
+        for entry in entries:
+            if len(entry) == 7:
+                batch, batch_uuid, version, state, visible_rows, batch_digest, expected_rows = entry
+            else:
+                batch, batch_uuid, version, state, visible_rows = entry
+                batch_digest = batch.digest
+                expected_rows = len(batch.rows)
+            rows.append(
+                (
+                    batch_uuid,
+                    batch.service_id,
+                    batch.domain,
+                    batch.generation,
+                    batch_digest,
+                    expected_rows,
+                    visible_rows,
+                    1 if state == "visible" else 0,
+                    state,
+                    version,
+                    now,
+                )
             )
-            for batch, batch_uuid, version, state, visible_rows in entries
-        ]
         self._client.insert_rows(_PUBLICATION_TABLE, list(_PUBLICATION_COLUMNS), rows)
 
     def _insert_publication(
-        self, batch: HighScaleBatch, batch_uuid: str, *, version: int, state: str, visible_rows: int
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        version: int,
+        state: str,
+        visible_rows: int,
+        batch_digest: str | None = None,
+        expected_rows: int | None = None,
     ) -> None:
-        self._insert_publications([(batch, batch_uuid, version, state, visible_rows)])
+        if batch_digest is not None and expected_rows is not None:
+            self._insert_publications([(batch, batch_uuid, version, state, visible_rows, batch_digest, expected_rows)])
+        else:
+            self._insert_publications([(batch, batch_uuid, version, state, visible_rows)])
 
     @staticmethod
-    def _validate_publication(existing: dict[str, Any], batch: HighScaleBatch) -> None:
+    def _validate_publication(
+        existing: dict[str, Any],
+        batch: HighScaleBatch,
+        *,
+        batch_digest: str | None = None,
+        expected_rows: int | None = None,
+    ) -> None:
+        digest = batch.digest if batch_digest is None else batch_digest
+        expected = len(batch.rows) if expected_rows is None else expected_rows
         if (
             existing.get("service_id") != batch.service_id
             or existing.get("domain") != batch.domain
             or existing.get("generation") != batch.generation
-            or existing.get("batch_digest") != batch.digest
-            or existing.get("expected_rows") != len(batch.rows)
+            or existing.get("batch_digest") != digest
+            or existing.get("expected_rows") != expected
         ):
             raise ValueError("ClickHouse publication identity or digest mismatch")
         if existing.get("publication_state") not in {"pending", "visible"}:
@@ -1441,6 +1620,17 @@ class HighScaleBatch:
 
 
 @dataclass(frozen=True)
+class PreEncodedRequestFacts:
+    """Pre-encoded zstd RowBinary chunks and canonical digest for a ``request_facts`` batch."""
+
+    rb_zstd_chunks: tuple[tuple[bytes, int], ...]
+    digest: str
+    row_count: int
+    min_ts: datetime
+    max_ts: datetime
+
+
+@dataclass(frozen=True)
 class BatchManifest:
     batch_id: str
     service_id: str
@@ -1511,15 +1701,53 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             self._direct_cf_state = (_monotonic(), ready)
         return ready
 
-    def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+    def insert(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | None = None,
+    ) -> InsertReceipt:
         batch_uuid = _batch_uuid(batch)
         with self._batch_lock(batch_uuid):
-            return self._insert_locked(batch, batch_uuid)
+            return self._insert_locked(batch, batch_uuid, pre_encoded=pre_encoded)
 
-    def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
+    def insert_pre_encoded(self, batch: HighScaleBatch, pre_encoded: PreEncodedRequestFacts) -> InsertReceipt:
+        """Insert a pre-encoded ``request_facts`` batch without computing ``batch.digest`` or re-encoding."""
+        return self.insert(batch, pre_encoded=pre_encoded)
+
+    def _insert_locked(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        pre_encoded: PreEncodedRequestFacts | None = None,
+    ) -> InsertReceipt:
         table = _DOMAIN_TABLES.get(batch.domain)
         if table is None or table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError(f"unsupported high-scale domain: {batch.domain}")
+        if pre_encoded is not None:
+            if batch.domain != "request":
+                raise ValueError("pre-encoded RowBinary inserts only support the request domain")
+            if (
+                pre_encoded.row_count <= 0
+                or not pre_encoded.digest.startswith("sha256:")
+                or any(n <= 0 for _, n in pre_encoded.rb_zstd_chunks)
+                or sum(n for _, n in pre_encoded.rb_zstd_chunks) != pre_encoded.row_count
+            ):
+                raise ValueError("pre-encoded request_facts payload is invalid")
+            if not self._direct_cf_columns_ready():
+                raise ValueError("direct _cf_* columns must be ready for pre-encoded request_facts inserts")
+            if not callable(getattr(self._client, "insert_rowbinary", None)):
+                raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+            columns = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+            return self._publish_table_rows(
+                table=table,
+                columns=columns,
+                mapped_rows=None,
+                batch=batch,
+                batch_uuid=batch_uuid,
+                pre_encoded=pre_encoded,
+            )
         if not batch.rows:
             raise ValueError("high-scale batch must contain at least one row")
         direct_cf = batch.domain == "request" and self._direct_cf_columns_ready()

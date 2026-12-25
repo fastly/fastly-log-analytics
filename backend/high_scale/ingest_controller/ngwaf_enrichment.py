@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 logger = logging.getLogger("backend.high_scale.ingest_controller")
@@ -12,19 +12,19 @@ logger = logging.getLogger("backend.high_scale.ingest_controller")
 _NGWAF_ENRICHMENT_KEY = "_ngwaf_enrichment"
 
 
-def _lookup_high_scale_ngwaf_bots(events: Sequence[dict[str, Any]]) -> dict[str, tuple[Any, Any, Any]]:
-    waf_req_ids = {str(e.get("waf_req_id")) for e in events if e.get("waf_req_id")}
-    if not waf_req_ids:
+def _lookup_high_scale_ngwaf_bots_by_ids(waf_req_ids: Iterable[str]) -> dict[str, tuple[Any, Any, Any]]:
+    ids = {str(w) for w in waf_req_ids if w}
+    if not ids:
         return {}
     try:
         from backend.core.metadata import base as pg_connection
 
         pconn = pg_connection.get_pg_readonly_connection()
         try:
-            placeholders = ",".join("%s" for _ in waf_req_ids)
+            placeholders = ",".join("%s" for _ in ids)
             cur = pconn.execute(
                 f"SELECT waf_req_id, bot_name, category, wellknown_bot_name FROM ngwaf_bots WHERE waf_req_id IN ({placeholders})",
-                list(waf_req_ids),
+                list(ids),
             )
             rows = cur.fetchall()
         finally:
@@ -40,6 +40,10 @@ def _lookup_high_scale_ngwaf_bots(events: Sequence[dict[str, Any]]) -> dict[str,
     except Exception:
         logger.warning("high-scale NGWAF bot enrichment failed", exc_info=True)
         return {}
+
+
+def _lookup_high_scale_ngwaf_bots(events: Sequence[dict[str, Any]]) -> dict[str, tuple[Any, Any, Any]]:
+    return _lookup_high_scale_ngwaf_bots_by_ids(str(e.get("waf_req_id")) for e in events if e.get("waf_req_id"))
 
 
 def _apply_ngwaf_bot(event: dict[str, Any], name: Any, cat: Any, wk: Any) -> None:

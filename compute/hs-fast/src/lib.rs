@@ -1,11 +1,14 @@
 //! Native high-scale ClickHouse RowBinary + zstd encoder for request_facts batches.
 
+mod phase_b;
 mod sha1;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
+use phase_b::HsFastPrepared;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::slice;
 use std::sync::Mutex;
 
@@ -25,6 +28,12 @@ struct Config {
     ip_bit: u32,
     proxy_type_bit: u32,
     zstd_level: i32,
+    #[serde(default)]
+    request_key_actions: HashMap<String, u8>,
+    #[serde(default)]
+    vcl_enum_decode: Vec<(String, HashMap<String, String>)>,
+    #[serde(default)]
+    projection_keys: Vec<String>,
 }
 
 struct InsightSlot {
@@ -50,6 +59,9 @@ pub struct HsFastHandle {
     map_verified_bit: u32,
     ip_bit: u32,
     proxy_type_bit: u32,
+    request_key_actions: AHashMap<String, u8>,
+    vcl_enum_decode: Vec<(String, AHashMap<String, String>)>,
+    projection_keys: AHashSet<String>,
     compressor: Mutex<zstd::bulk::Compressor<'static>>,
 }
 
@@ -523,47 +535,120 @@ impl<'a> RawJsonScanner<'a> {
         std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())
     }
 
-    fn skip_value(&mut self, depth: usize) -> Result<(), ()> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(());
+    fn skip_value(&mut self, start_depth: usize, max_depth: usize) -> Result<(), ()> {
+        enum SkipFrame {
+            Obj { expect_key: bool },
+            Arr { expect_val: bool },
         }
-        self.skip_ws();
-        match self.bytes.get(self.pos).copied() {
-            Some(b'{') => self.parse_object_members(depth, |sc, _| sc.skip_value(depth + 1)),
-            Some(b'[') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.bytes.get(self.pos) == Some(&b']') {
-                    self.pos += 1;
-                    return Ok(());
+        let mut stack: Vec<SkipFrame> = Vec::new();
+        let mut expecting_value = true;
+        loop {
+            self.skip_ws();
+            if expecting_value {
+                if start_depth + stack.len() > max_depth {
+                    return Err(());
                 }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws();
-                    match self.bytes.get(self.pos) {
-                        Some(&b',') => self.pos += 1,
-                        Some(&b']') => {
+                match self.bytes.get(self.pos).copied() {
+                    Some(b'{') => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) == Some(&b'}') {
                             self.pos += 1;
-                            return Ok(());
+                            expecting_value = false;
+                        } else {
+                            stack.push(SkipFrame::Obj { expect_key: true });
+                            self.parse_string(false)?;
+                            self.skip_ws();
+                            if self.bytes.get(self.pos) != Some(&b':') {
+                                return Err(());
+                            }
+                            self.pos += 1;
+                            if let Some(SkipFrame::Obj { expect_key }) = stack.last_mut() {
+                                *expect_key = false;
+                            }
+                        }
+                    }
+                    Some(b'[') => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) == Some(&b']') {
+                            self.pos += 1;
+                            expecting_value = false;
+                        } else {
+                            stack.push(SkipFrame::Arr { expect_val: true });
+                        }
+                    }
+                    Some(b'"') => {
+                        self.parse_string(false)?;
+                        expecting_value = false;
+                    }
+                    Some(b't') => {
+                        self.parse_literal(b"true")?;
+                        expecting_value = false;
+                    }
+                    Some(b'f') => {
+                        self.parse_literal(b"false")?;
+                        expecting_value = false;
+                    }
+                    Some(b'n') => {
+                        self.parse_literal(b"null")?;
+                        expecting_value = false;
+                    }
+                    Some(b'-' | b'0'..=b'9') => {
+                        self.read_number_slice()?;
+                        expecting_value = false;
+                    }
+                    _ => return Err(()),
+                }
+            } else {
+                match stack.last_mut() {
+                    None => return Ok(()),
+                    Some(SkipFrame::Obj { expect_key }) => match self.bytes.get(self.pos) {
+                        Some(&b',') => {
+                            self.pos += 1;
+                            self.skip_ws();
+                            self.parse_string(false)?;
+                            self.skip_ws();
+                            if self.bytes.get(self.pos) != Some(&b':') {
+                                return Err(());
+                            }
+                            self.pos += 1;
+                            *expect_key = false;
+                            expecting_value = true;
+                        }
+                        Some(&b'}') => {
+                            self.pos += 1;
+                            stack.pop();
                         }
                         _ => return Err(()),
-                    }
+                    },
+                    Some(SkipFrame::Arr { expect_val }) => match self.bytes.get(self.pos) {
+                        Some(&b',') => {
+                            self.pos += 1;
+                            *expect_val = true;
+                            expecting_value = true;
+                        }
+                        Some(&b']') => {
+                            self.pos += 1;
+                            stack.pop();
+                        }
+                        _ => return Err(()),
+                    },
                 }
             }
-            Some(b'"') => self.parse_string(false).map(|_| ()),
-            Some(b't') => self.parse_literal(b"true"),
-            Some(b'f') => self.parse_literal(b"false"),
-            Some(b'n') => self.parse_literal(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.read_number_slice().map(|_| ()),
-            _ => Err(()),
         }
     }
 
-    fn parse_object_members<F>(&mut self, depth: usize, mut on_entry: F) -> Result<(), ()>
+    fn parse_object_members<F>(
+        &mut self,
+        depth: usize,
+        max_depth: usize,
+        mut on_entry: F,
+    ) -> Result<(), ()>
     where
         F: FnMut(&mut Self, &str) -> Result<(), ()>,
     {
-        if depth > MAX_JSON_DEPTH {
+        if depth > max_depth {
             return Err(());
         }
         if self.bytes.get(self.pos) != Some(&b'{') {
@@ -597,7 +682,11 @@ impl<'a> RawJsonScanner<'a> {
         }
     }
 
-    fn parse_retrans_value(&mut self, depth: usize) -> Result<(Option<u64>, bool), ()> {
+    fn parse_retrans_value(
+        &mut self,
+        depth: usize,
+        max_depth: usize,
+    ) -> Result<(Option<u64>, bool), ()> {
         self.skip_ws();
         match self.bytes.get(self.pos).copied() {
             Some(b'n') => {
@@ -621,24 +710,24 @@ impl<'a> RawJsonScanner<'a> {
                 Ok((parse_counter_str(s), false))
             }
             Some(b'{' | b'[') => {
-                self.skip_value(depth)?;
+                self.skip_value(depth, max_depth)?;
                 Ok((None, false))
             }
             _ => Err(()),
         }
     }
 
-    fn parse_top_object(&mut self) -> Result<Option<u64>, ()> {
+    fn parse_top_object(&mut self, max_depth: usize) -> Result<Option<u64>, ()> {
         let mut has_top_retrans = false;
         let mut top_retrans: Option<u64> = None;
         let mut top_retrans_is_null = false;
         let mut raw_is_event_record = false;
         let mut cf_retrans: Option<u64> = None;
 
-        self.parse_object_members(0, |sc, key| match key {
+        self.parse_object_members(0, max_depth, |sc, key| match key {
             "retrans" => {
                 has_top_retrans = true;
-                let (val, is_null) = sc.parse_retrans_value(1)?;
+                let (val, is_null) = sc.parse_retrans_value(1, max_depth)?;
                 top_retrans = val;
                 top_retrans_is_null = is_null;
                 Ok(())
@@ -649,27 +738,27 @@ impl<'a> RawJsonScanner<'a> {
                     raw_is_event_record = s == "event";
                 } else {
                     raw_is_event_record = false;
-                    sc.skip_value(1)?;
+                    sc.skip_value(1, max_depth)?;
                 }
                 Ok(())
             }
             "custom_fields" => {
                 cf_retrans = None;
                 if sc.bytes.get(sc.pos) == Some(&b'{') {
-                    sc.parse_object_members(1, |inner, nested_key| {
+                    sc.parse_object_members(1, max_depth, |inner, nested_key| {
                         if nested_key == "retrans" {
-                            let (val, _) = inner.parse_retrans_value(2)?;
+                            let (val, _) = inner.parse_retrans_value(2, max_depth)?;
                             cf_retrans = val;
                             Ok(())
                         } else {
-                            inner.skip_value(2)
+                            inner.skip_value(2, max_depth)
                         }
                     })
                 } else {
-                    sc.skip_value(1)
+                    sc.skip_value(1, max_depth)
                 }
             }
-            _ => sc.skip_value(1),
+            _ => sc.skip_value(1, max_depth),
         })?;
 
         if !has_top_retrans || (top_retrans_is_null && raw_is_event_record) {
@@ -680,12 +769,16 @@ impl<'a> RawJsonScanner<'a> {
     }
 }
 
-fn parse_raw_retrans(raw: &str) -> Option<u64> {
+pub(crate) fn parse_raw_retrans_with_depth(raw: &str, max_depth: usize) -> Option<u64> {
     let mut sc = RawJsonScanner::new(raw);
     sc.skip_ws();
-    let result = sc.parse_top_object().ok()?;
+    let result = sc.parse_top_object(max_depth).ok()?;
     sc.skip_ws();
     (sc.pos == sc.bytes.len()).then_some(result).flatten()
+}
+
+fn parse_raw_retrans(raw: &str) -> Option<u64> {
+    parse_raw_retrans_with_depth(raw, MAX_JSON_DEPTH)
 }
 
 fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
@@ -731,6 +824,13 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
         map_verified_bit: cfg.map_verified_bit,
         ip_bit: cfg.ip_bit,
         proxy_type_bit: cfg.proxy_type_bit,
+        request_key_actions: cfg.request_key_actions.into_iter().collect(),
+        vcl_enum_decode: cfg
+            .vcl_enum_decode
+            .into_iter()
+            .map(|(k, m)| (k, m.into_iter().collect()))
+            .collect(),
+        projection_keys: cfg.projection_keys.into_iter().collect(),
         compressor: Mutex::new(compressor),
     })
 }
@@ -1033,7 +1133,7 @@ fn encode_with_handle(
 
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    3
+    4
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
@@ -1132,6 +1232,179 @@ pub unsafe extern "C" fn hs_fast_encode_request_facts_v3(
     }
 }
 
+unsafe fn write_owned_buf(data: Vec<u8>, out_ptr: *mut *mut u8, out_len: *mut usize) {
+    let mut boxed = data.into_boxed_slice();
+    *out_len = boxed.len();
+    *out_ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+}
+
+/// Phase B step 1: bounded decompress, single-pass NDJSON parse, normalize, event_id,
+/// capture masks (with strict raw retrans check), and unique waf_req_id / dead-letter collection.
+///
+/// Returns 0 on success, 1 on bad arguments, 2 to fall back to Python, 3 on invalid/oversized payload
+/// (with `{"error": ...}` written to `out_stats_ptr`/`out_stats_len`).
+///
+/// # Safety
+/// All non-optional input pointers must be valid for their lengths, and all `out_*` pointers must
+/// be valid writable pointers. Outputs are freed with `hs_fast_free` / `hs_fast_prepared_free`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_prepare_request_object_v4(
+    handle: *const HsFastHandle,
+    raw_ptr: *const u8,
+    raw_len: usize,
+    max_decompressed_bytes: usize,
+    service_ptr: *const u8,
+    service_len: usize,
+    obj_key_ptr: *const u8,
+    obj_key_len: usize,
+    obj_ver_ptr: *const u8,
+    obj_ver_len: usize,
+    xform_ver_ptr: *const u8,
+    xform_ver_len: usize,
+    out_prepared: *mut *mut HsFastPrepared,
+    out_waf_ids_ptr: *mut *mut u8,
+    out_waf_ids_len: *mut usize,
+    out_dead_ptr: *mut *mut u8,
+    out_dead_len: *mut usize,
+    out_stats_ptr: *mut *mut u8,
+    out_stats_len: *mut usize,
+) -> i32 {
+    if handle.is_null()
+        || (raw_ptr.is_null() && raw_len > 0)
+        || service_ptr.is_null()
+        || obj_key_ptr.is_null()
+        || obj_ver_ptr.is_null()
+        || xform_ver_ptr.is_null()
+        || out_prepared.is_null()
+        || out_waf_ids_ptr.is_null()
+        || out_waf_ids_len.is_null()
+        || out_dead_ptr.is_null()
+        || out_dead_len.is_null()
+        || out_stats_ptr.is_null()
+        || out_stats_len.is_null()
+    {
+        return 1;
+    }
+    *out_prepared = std::ptr::null_mut();
+    *out_waf_ids_ptr = std::ptr::null_mut();
+    *out_waf_ids_len = 0;
+    *out_dead_ptr = std::ptr::null_mut();
+    *out_dead_len = 0;
+    *out_stats_ptr = std::ptr::null_mut();
+    *out_stats_len = 0;
+
+    let raw_bytes = if raw_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(raw_ptr, raw_len)
+    };
+    let Ok(service_id) = std::str::from_utf8(slice::from_raw_parts(service_ptr, service_len))
+    else {
+        return 2;
+    };
+    let Ok(obj_key) = std::str::from_utf8(slice::from_raw_parts(obj_key_ptr, obj_key_len)) else {
+        return 2;
+    };
+    let Ok(obj_ver) = std::str::from_utf8(slice::from_raw_parts(obj_ver_ptr, obj_ver_len)) else {
+        return 2;
+    };
+    let Ok(xform_ver) = std::str::from_utf8(slice::from_raw_parts(xform_ver_ptr, xform_ver_len))
+    else {
+        return 2;
+    };
+
+    match phase_b::prepare_request_object(
+        &*handle,
+        raw_bytes,
+        max_decompressed_bytes,
+        service_id,
+        obj_key,
+        obj_ver,
+        xform_ver,
+    ) {
+        Ok(prepared) => {
+            write_owned_buf(prepared.waf_ids_json(), out_waf_ids_ptr, out_waf_ids_len);
+            write_owned_buf(prepared.dead_letters_json(), out_dead_ptr, out_dead_len);
+            write_owned_buf(prepared.stats_json(), out_stats_ptr, out_stats_len);
+            *out_prepared = Box::into_raw(Box::new(prepared));
+            0
+        }
+        Err(phase_b::PrepareError::Fallback) => 2,
+        Err(phase_b::PrepareError::PayloadError(msg)) => {
+            let err_json =
+                serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
+            if !err_json.is_empty() {
+                write_owned_buf(err_json, out_stats_ptr, out_stats_len);
+            }
+            3
+        }
+    }
+}
+
+/// Frees a prepared object previously returned by `hs_fast_prepare_request_object_v4`.
+///
+/// # Safety
+/// `prepared` must be null or a live pointer returned by `hs_fast_prepare_request_object_v4`.
+#[no_mangle]
+pub unsafe extern "C" fn hs_fast_prepared_free(prepared: *mut HsFastPrepared) {
+    if !prepared.is_null() {
+        let _ = Box::from_raw(prepared);
+    }
+}
+
+/// Phase B step 2: applies optional NGWAF bot map, emits pre-split RowBinary+zstd chunks,
+/// canonical SHA-256 `batch.digest`, and compact slim JSON projection rows in one envelope.
+///
+/// # Safety
+/// `handle` and `prepared` must be live pointers, `batch_uuid_16` must point to 16 bytes,
+/// `ngwaf_map_ptr` may be null if `ngwaf_map_len == 0`, and `out_ptr`/`out_len` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn hs_fast_finalize_request_object_v4(
+    handle: *const HsFastHandle,
+    prepared: *const HsFastPrepared,
+    batch_uuid_16: *const u8,
+    ngwaf_map_ptr: *const u8,
+    ngwaf_map_len: usize,
+    max_chunk_bytes: usize,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    if handle.is_null()
+        || prepared.is_null()
+        || batch_uuid_16.is_null()
+        || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
+        || out_ptr.is_null()
+        || out_len.is_null()
+    {
+        return 1;
+    }
+    *out_ptr = std::ptr::null_mut();
+    *out_len = 0;
+
+    let uuid_slice = slice::from_raw_parts(batch_uuid_16, 16);
+    let batch_uuid_raw: [u8; 16] = uuid_slice.try_into().unwrap();
+    let ngwaf_bytes = if ngwaf_map_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ngwaf_map_ptr, ngwaf_map_len)
+    };
+    match phase_b::finalize_request_object(
+        &*handle,
+        &*prepared,
+        &batch_uuid_raw,
+        ngwaf_bytes,
+        max_chunk_bytes,
+    ) {
+        Ok(envelope) => {
+            write_owned_buf(envelope, out_ptr, out_len);
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,8 +1468,8 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_3() {
-        assert_eq!(hs_fast_version(), 3);
+    fn hs_fast_abi_version_is_4() {
+        assert_eq!(hs_fast_version(), 4);
     }
 
     #[test]
