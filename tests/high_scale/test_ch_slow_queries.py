@@ -82,8 +82,11 @@ def test_pop_health_uses_rollup_even_for_short_spans(monkeypatch: pytest.MonkeyP
     service = HighScaleService(service_id="svc-1", client=client, cursor_secret=b"s", request_watermark=None)
     result = get_pop_health(service, start, end, filters=None)
 
-    assert len(client.calls) == 1
-    sql = client.calls[0][0]
+    cov_calls = [sql for sql, _ in client.calls if "/* network:v2_coverage */" in sql]
+    data_calls = [sql for sql, _ in client.calls if "/* network:v2_coverage */" not in sql]
+    assert len(cov_calls) == 1
+    assert len(data_calls) == 1
+    sql = data_calls[0]
     assert "FROM network_minute_dimensions" in sql
     assert "quantileTDigest" not in sql
     assert len(result.data) == 1

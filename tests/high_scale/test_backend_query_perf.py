@@ -564,6 +564,8 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     start_30d = end - timedelta(days=30)
 
     def _pop_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* network:v2_coverage */" in sql:
+            return []
         if "UNION ALL" in sql:
             return [
                 {
@@ -587,14 +589,17 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     pop_client = FakeRealCHClient(_pop_handler)
     pop_svc = SimpleNamespace(service_id="svc-burst-pop", client=pop_client)
     pop_res = hs_network.get_pop_health(pop_svc, start_30d, end)  # type: ignore[arg-type]
-    assert len(pop_client.calls) == 2
-    assert "AND line_ordinal % 10 = 0" in pop_client.calls[1][0]
+    pop_cov = [s for s, _, _ in pop_client.calls if "/* network:v2_coverage */" in s]
+    pop_data = [s for s, _, _ in pop_client.calls if "/* network:v2_coverage */" not in s]
+    assert len(pop_cov) == 1
+    assert len(pop_data) == 2
+    assert "AND line_ordinal % 10 = 0" in pop_data[1]
     assert pop_res.data[0].pop == "SJC"
     assert pop_res.data[0].requests == 5000
     assert any(v[1] == 10 for v in hs_network._pop_fact_cache.values())
 
     def _tr_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "FROM network_minute_dimensions" in sql:
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql:
             return []
         if "toDateTime(" in sql:
             return [{"total_reqs": 0}]
@@ -619,8 +624,11 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     tr_client = FakeRealCHClient(_tr_handler)
     tr_svc = SimpleNamespace(service_id="svc-burst-tr", client=tr_client)
     tr_res = hs_network.get_transport_metrics(tr_svc, start_30d.isoformat(), end.isoformat())  # type: ignore[arg-type]
-    assert len(tr_client.calls) == 2
-    assert "AND line_ordinal % 10 = 0" in tr_client.calls[1][0]
+    tr_cov = [s for s, _, _ in tr_client.calls if "/* network:v2_coverage */" in s]
+    tr_data = [s for s, _, _ in tr_client.calls if "/* network:v2_coverage */" not in s]
+    assert len(tr_cov) == 1
+    assert len(tr_data) == 2
+    assert "AND line_ordinal % 10 = 0" in tr_data[1]
     assert hs_network._pop_fact_cache
     assert tr_res.total_requests == 3000
     assert tr_res.bandwidth_bytes == 300000

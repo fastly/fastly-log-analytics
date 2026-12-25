@@ -286,11 +286,13 @@ def test_network_prewhere_filtered_pop_sampling_and_bundle_concurrency(monkeypat
             {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 100},
             {"dimension": "asn", "label": "13335", "rtt_ms": 20.0, "reqs": 100},
         ]
-        if "FROM network_minute_dimensions" in sql
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql
         else [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 200
     )
     network_quality(svc, NetworkQualityRequest(), start.isoformat(), end.isoformat())
-    dims_sql = next(s for s, _, _ in client.calls if "FROM network_minute_dimensions" in s)
+    dims_sql = next(
+        s for s, _, _ in client.calls if "FROM network_minute_dimensions" in s and "/* network:v2_coverage */" not in s
+    )
     assert "FROM network_minute_dimensions PREWHERE " in dims_sql
     assert "request_facts" not in dims_sql
     assert "tcp_rtt_count > 0" in dims_sql

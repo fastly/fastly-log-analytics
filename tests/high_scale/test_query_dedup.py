@@ -145,7 +145,7 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
     start = end - timedelta(hours=6)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "FROM network_minute_dimensions" in sql:
+        if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql:
             return [
                 {
                     "dimension": "asn",
@@ -184,7 +184,10 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
         end.isoformat(),
     )
     assert not any(
-        "FROM request_aggregates" in sql and "/* hs_network:window_rows */" not in sql for sql, _ in client.calls
+        "FROM request_aggregates" in sql
+        and "/* hs_network:window_rows */" not in sql
+        and "/* network:v2_coverage */" not in sql
+        for sql, _ in client.calls
     )
     heatmap_sql = next(sql for sql, _ in client.calls if "AS throughput_bps" in sql)
     assert "'7922'" in heatmap_sql
