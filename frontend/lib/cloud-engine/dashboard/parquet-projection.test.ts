@@ -1543,6 +1543,30 @@ describe("query schemas from footers", () => {
     expect(readsWholeFirst(closedCompact4MiB, nowMs, ["timestamp", "status"])).toBe(true);
   });
 
+  it("skips closedHourUpToBytes whole-file reads when preferRanges is true while keeping default and tiny-file behavior", () => {
+    const nowMs = Date.parse("2026-11-25T10:30:00Z");
+    const controlRoomCols = ["timestamp", "ts_ms", "status", "url", "pop", "ip"];
+    const closedCompact = {
+      size: 5_498_414,
+      end: "2026-11-25T09:00:00Z",
+      key: "processed/request/year=2026/month=11/day=25/hour=08/compact=c4-n1.parquet",
+    };
+    const openCompact = {
+      ...closedCompact,
+      end: "2026-11-25T10:24:00Z",
+    };
+    const tiny200KiB = {
+      ...closedCompact,
+      size: 200 * 1024,
+    };
+    expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols)).toBe(true);
+    expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols, false)).toBe(true);
+    expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols, true)).toBe(false);
+    expect(readsWholeFirst(openCompact, nowMs, controlRoomCols)).toBe(true);
+    expect(readsWholeFirst(openCompact, nowMs, controlRoomCols, true)).toBe(false);
+    expect(readsWholeFirst(tiny200KiB, nowMs, controlRoomCols, true)).toBe(true);
+  });
+
   it("shares parquetFooterIdentity across empty service suffixes and isolates revisions/services", () => {
     const file = { key: "processed/request/a.parquet", etag: '"e1"', size: 1024, schema_version: "1" };
     const bare = parquetFooterIdentity('["s","id"]', file);

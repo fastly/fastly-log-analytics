@@ -492,6 +492,8 @@ export async function ensureCloudRange(
       filters?: readonly RowGroupFilterPredicate[];
       /** Fetch files up to this size whole-first when total candidates fit `byteLimit`, avoiding footer probes and range fan-out across multi-pass scans (e.g. /sessions). */
       preferWholeUpToBytes?: number;
+      /** Skip the `closedHourUpToBytes` whole-file override so narrow projections read footer + column ranges instead. */
+      preferRanges?: boolean;
       maxBytes?: number;
       maxFiles?: number;
       /** Called once a load is within budget, with the bytes it was budgeted on, so a caller can share one budget across loads. */
@@ -798,7 +800,7 @@ export async function ensureCloudRange(
       const effectiveColumnCount = projectedColumns !== null ? effectiveProjectedColumnCount(projectedColumns) : 0;
       const projectionNow = Date.now();
       const shouldReadWholeFirst = (file: typeof files[number], nowMs: number) =>
-        readsWholeFirst(file, nowMs, projection?.columns ?? null)
+        readsWholeFirst(file, nowMs, projection?.columns ?? null, projection?.preferRanges)
         || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
       const shouldFallbackToWholeForFile = (
@@ -815,7 +817,7 @@ export async function ensureCloudRange(
         // Keep ranged Pass 2 reads when cached Pass 1 bytes already cover at least as much as the uncovered delta.
         if (cachedSavedBytes > 0 && cachedSavedBytes >= plannedBytes) return false;
         return targetPlan.ranges.length > MAX_PASS1_FALLBACK_RANGES
-          && readsWholeFirst(file, projectionNow, projection?.columns ?? null);
+          && readsWholeFirst(file, projectionNow, projection?.columns ?? null, projection?.preferRanges);
       };
       const planWholeFallback = (file: typeof files[number], plan: ParquetProjection) => {
         const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);

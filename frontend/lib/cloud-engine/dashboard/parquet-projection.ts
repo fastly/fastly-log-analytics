@@ -79,10 +79,11 @@ export function readsWholeFirst(
   file: { size: number; end: string; key?: string },
   nowMs = Date.now(),
   projectedColumns?: readonly string[] | null,
+  preferRanges?: boolean,
 ): boolean {
   if (!(Number.isSafeInteger(file.size) && file.size > 0)) return false;
   if (file.size <= wholeReadLimits.anyUpToBytes) return true;
-  if (projectedColumns?.some((col) => col === "rid" || col === "prid")) return false;
+  if (preferRanges || projectedColumns?.some((col) => col === "rid" || col === "prid")) return false;
   if (file.size <= wholeReadLimits.closedHourUpToBytes) {
     if (Date.parse(file.end) <= Math.floor(nowMs / HOUR_MS) * HOUR_MS) return true;
     if (file.key && /(?:^|\/)compact=/.test(file.key)) return true;

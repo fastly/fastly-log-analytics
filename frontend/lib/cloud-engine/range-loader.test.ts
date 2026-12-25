@@ -4580,4 +4580,131 @@ describe("Cloud first-page analytical range loading", () => {
     expect(await read.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: sampleRows * 4 }]);
     read.release?.();
   });
+
+  it("projects 6 control-room columns via range reads on a ~5.5 MiB compact= file when preferRanges is true", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const rgRows = 170;
+    const rowGroups = 18;
+    const totalRows = rgRows * rowGroups;
+    const startMs = Date.parse("2026-11-25T08:00:00Z");
+    const endMs = startMs + totalRows * 1000;
+    let seed = 101;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "ts_ms", type: "INT64", data: Array.from({ length: totalRows }, (_, i) => BigInt(startMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => (i % 10 === 0 ? 503 : 200)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `/api/${i % 7}`) },
+        { name: "pop", type: "STRING", data: Array.from({ length: totalRows }, () => "SJC") },
+        { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, () => "198.51.100.7") },
+        { name: "wide_payload", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(1750)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(5 * 1024 * 1024);
+    expect(bytes.byteLength).toBeLessThanOrEqual(DEFAULT_WHOLE_READ_LIMITS.closedHourUpToBytes);
+    const cols = ["timestamp", "ts_ms", "status", "url", "pop", "ip"];
+    const footer = await readWholeParquetFooter(bytes);
+    const plan = planParquetProjection(footer, new Set(cols));
+    expect(plan.ranges.length).toBeGreaterThan(15);
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plannedBytes).toBeLessThan(bytes.byteLength * 0.25);
+
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=11/day=25/hour=08/compact=control-room-5m.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-cr-5m"',
+    };
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    let rangeBytes = 0;
+    let footerTailCalls = 0;
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      if (end === bytes.byteLength) footerTailCalls++;
+      rangeBytes += end - start;
+      return bytes.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+
+    const read = await ensureCloudRange(
+      new Date(startMs).toISOString(),
+      new Date(endMs).toISOString(),
+      signal,
+      ["request"],
+      {
+        serviceId: "fixture-service",
+        projection: {
+          columns: cols,
+          maxBytes: 8 * 1024 * 1024,
+          maxFiles: 256,
+          preferRanges: true,
+        },
+      },
+    );
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(footerTailCalls).toBe(1);
+    expect(rangeBytes).toBeGreaterThan(0);
+    expect(rangeBytes).toBeLessThan(bytes.byteLength * 0.35);
+    expect(rangeBytes).toBeLessThan(8 * 1024 * 1024);
+    expect(await read.executeSql("SELECT count(*)::INT AS n, count(*) FILTER (WHERE status = 503)::INT AS errs FROM requests"))
+      .toEqual([{ n: totalRows, errs: totalRows / 10 }]);
+    read.release?.();
+
+    // Verify footer caching: clearing DuckDB and running a narrower projection reuses the cached footer tail.
+    await getDuckDBEngine().reset();
+    footerTailCalls = 0;
+    const secondRead = await ensureCloudRange(
+      new Date(startMs).toISOString(),
+      new Date(endMs).toISOString(),
+      signal,
+      ["request"],
+      {
+        serviceId: "fixture-service",
+        projection: {
+          columns: ["timestamp", "status"],
+          maxBytes: 8 * 1024 * 1024,
+          maxFiles: 256,
+          preferRanges: true,
+        },
+      },
+    );
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(footerTailCalls).toBe(0);
+    expect(await secondRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+    secondRead.release?.();
+
+    // Without preferRanges, the same 5.5 MiB compact= file still downloads whole-first.
+    await getDuckDBEngine().reset();
+    vi.mocked(fetchManifest).mockResolvedValue({
+      files: [{ ...entry, key: "processed/request/year=2026/month=11/day=25/hour=08/compact=control-room-5m-default.parquet", etag: '"etag-cr-5m-default"' }],
+      complete: true,
+    });
+    source.fetchRange.mockClear();
+    source.fetchFile.mockClear();
+    const defaultRead = await ensureCloudRange(
+      new Date(startMs).toISOString(),
+      new Date(endMs).toISOString(),
+      signal,
+      ["request"],
+      {
+        serviceId: "fixture-service",
+        projection: {
+          columns: cols,
+          maxBytes: 8 * 1024 * 1024,
+          maxFiles: 256,
+        },
+      },
+    );
+    expect(source.fetchFile).toHaveBeenCalledTimes(1);
+    expect(source.fetchRange).not.toHaveBeenCalled();
+    defaultRead.release?.();
+  });
 });
