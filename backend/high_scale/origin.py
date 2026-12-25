@@ -30,6 +30,7 @@ from dataclasses import field as _dc_field
 
 from backend.core import cache_state as _cache_state
 from backend.core.cache_state import classify as classify_cache_state
+from backend.core.clickhouse.constants import REQUEST_FACTS_TABLE, REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.request_telemetry import HighScaleSections
 from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (
@@ -82,7 +83,7 @@ _legacy_precheck_cache: BoundedTTLCache[str, tuple[tuple[datetime, datetime], ..
 CacheRegistry.register("high_scale.origin.legacy_windows", _legacy_precheck_cache)
 _LEGACY_REQUESTS_HOUR_TTL = 3600.0
 _LEGACY_REQUESTS_MAX_SPAN = timedelta(days=35)
-_legacy_requests_hour_cache: BoundedTTLCache[tuple[str, int, Any, int], bool] = BoundedTTLCache(
+_legacy_requests_hour_cache: BoundedTTLCache[tuple[str, int, Any, int, str], bool] = BoundedTTLCache(
     maxsize=4096, ttl_seconds=_LEGACY_REQUESTS_HOUR_TTL, name="high_scale.origin.legacy_requests_hours"
 )
 CacheRegistry.register("high_scale.origin.legacy_requests_hours", _legacy_requests_hour_cache)
@@ -166,33 +167,68 @@ _CACHE_ORIGIN_NONE_EXPR = (
 )
 _CACHE_MISS_EXPR = _ch_base_in_expr("_cache_base", lambda outcome, _: outcome == "miss")
 _CACHE_PASS_EXPR = _ch_base_in_expr("_cache_base", lambda outcome, _: outcome == "pass")
-_LATENCY_US_EXPR = (
-    "multiIf(_ottfb_us IS NOT NULL, _ottfb_us, "
-    f"NOT {_CACHE_ORIGIN_NONE_EXPR}, "
-    "toFloat64OrNull(_ttfb_s) * 1000000.0, CAST(NULL, 'Nullable(Float64)')) "
-    "AS latency_us"
-)
-_SUMMARY_INNER_COLUMNS = (
-    "event_timestamp, capture_v1, "
-    "toFloat64OrNull(custom_fields['ottfb']) AS _ottfb_us, "
-    "custom_fields['ttfb'] AS _ttfb_s, "
-    "toInt32OrNull(custom_fields['ost']) AS status, "
-    f"{_CACHE_NORM_EXPR}, {_CACHE_BASE_EXPR}, "
-    "toFloat64OrNull(custom_fields['ottlb']) AS ottlb_us, "
-    "toFloat64OrNull(custom_fields['elapsed']) AS elapsed_us, "
-    "toInt64OrNull(custom_fields['obytes']) AS obytes"
-)
-_BASE_INNER_COLUMNS = (
-    f"{_SUMMARY_INNER_COLUMNS}, url, "
-    "custom_fields['pop'] AS pop, "
-    "multiIf(lower(custom_fields['edge']) IN ('true', '1'), 'true', "
-    "lower(custom_fields['edge']) IN ('false', '0'), 'false', '') AS edge_s, "
-    "custom_fields['oip'] AS oip"
-)
-_SUMMARY_BASE_COLUMNS = (
-    f"event_timestamp, capture_v1, {_LATENCY_US_EXPR}, status, _cache_base, ottlb_us, elapsed_us, obytes"
-)
-_BASE_COLUMNS = f"{_SUMMARY_BASE_COLUMNS}, url, pop, edge_s, oip"
+
+
+def _latency_us_expr(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    ttfb_expr = "_ttfb_s * 1000000.0" if target == REQUEST_FACTS_V2_TABLE else "toFloat64OrNull(_ttfb_s) * 1000000.0"
+    return (
+        "multiIf(_ottfb_us IS NOT NULL, _ottfb_us, "
+        f"NOT {_CACHE_ORIGIN_NONE_EXPR}, "
+        f"{ttfb_expr}, CAST(NULL, 'Nullable(Float64)')) "
+        "AS latency_us"
+    )
+
+
+def _summary_inner_columns(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    if target == REQUEST_FACTS_V2_TABLE:
+        return (
+            "event_timestamp, capture_v1, "
+            "toFloat64(`_cf_ottfb`) AS _ottfb_us, "
+            "`_cf_ttfb` AS _ttfb_s, "
+            "toInt32(`_cf_ost`) AS status, "
+            f"{_CACHE_NORM_EXPR}, {_CACHE_BASE_EXPR}, "
+            "toFloat64(`_cf_ottlb`) AS ottlb_us, "
+            "toFloat64(`_cf_elapsed`) AS elapsed_us, "
+            "toInt64(`_cf_obytes`) AS obytes"
+        )
+    return (
+        "event_timestamp, capture_v1, "
+        "toFloat64OrNull(custom_fields['ottfb']) AS _ottfb_us, "
+        "custom_fields['ttfb'] AS _ttfb_s, "
+        "toInt32OrNull(custom_fields['ost']) AS status, "
+        f"{_CACHE_NORM_EXPR}, {_CACHE_BASE_EXPR}, "
+        "toFloat64OrNull(custom_fields['ottlb']) AS ottlb_us, "
+        "toFloat64OrNull(custom_fields['elapsed']) AS elapsed_us, "
+        "toInt64OrNull(custom_fields['obytes']) AS obytes"
+    )
+
+
+def _base_inner_columns(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    edge_expr = (
+        "multiIf(`_cf_edge` = 1, 'true', `_cf_edge` = 0, 'false', '') AS edge_s, "
+        if target == REQUEST_FACTS_V2_TABLE
+        else "multiIf(lower(custom_fields['edge']) IN ('true', '1'), 'true', "
+        "lower(custom_fields['edge']) IN ('false', '0'), 'false', '') AS edge_s, "
+    )
+    return f"{_summary_inner_columns(target)}, url, custom_fields['pop'] AS pop, {edge_expr}custom_fields['oip'] AS oip"
+
+
+def _summary_base_columns(table: str | None = None) -> str:
+    return f"event_timestamp, capture_v1, {_latency_us_expr(table)}, status, _cache_base, ottlb_us, elapsed_us, obytes"
+
+
+def _base_columns(table: str | None = None) -> str:
+    return f"{_summary_base_columns(table)}, url, pop, edge_s, oip"
+
+
+_LATENCY_US_EXPR = _latency_us_expr(REQUEST_FACTS_TABLE)
+_SUMMARY_INNER_COLUMNS = _summary_inner_columns(REQUEST_FACTS_TABLE)
+_BASE_INNER_COLUMNS = _base_inner_columns(REQUEST_FACTS_TABLE)
+_SUMMARY_BASE_COLUMNS = _summary_base_columns(REQUEST_FACTS_TABLE)
+_BASE_COLUMNS = _base_columns(REQUEST_FACTS_TABLE)
 _ORDER_BY_P95 = "ifNotFinite(latency_q[2], -1.0) DESC"
 _ORDER_BY_P50 = "ifNotFinite(latency_q[1], -1.0) DESC, requests DESC, value ASC"
 _RANGE_CAPTURE = "groupBitAnd(groupBitAnd(capture_v1)) OVER () AS captured"
@@ -271,13 +307,14 @@ def _check_legacy_requests(
     *,
     is_real_ch: bool,
 ) -> list[dict[str, Any]]:
+    table = request_facts_read_table()
     bounds = _valid_utc_range(start_time, end_time) if is_real_ch else None
     if bounds is None or (bounds[1] - bounds[0]) > _LEGACY_REQUESTS_MAX_SPAN:
         leg_where, leg_params = build_published_facts_where(
-            service.service_id, start_time, end_time, end_inclusive=False
+            service.service_id, start_time, end_time, end_inclusive=False, table=table
         )
         return service.client.execute(
-            "/* origin:legacy_requests */ SELECT 1 AS legacy FROM request_facts "
+            f"/* origin:legacy_requests */ SELECT 1 AS legacy FROM {table} "
             f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
             leg_params,
         )
@@ -292,14 +329,14 @@ def _check_legacy_requests(
     cid = client_cache_token(service.client)
     wm_ep = _watermark_epoch(service)
     uncached_spans: list[tuple[datetime, datetime]] = []
-    uncached_hours: list[tuple[datetime, tuple[str, int, Any, int]]] = []
+    uncached_hours: list[tuple[datetime, tuple[str, int, Any, int, str]]] = []
     if first_full < last_full_end:
         if range_start < first_full:
             uncached_spans.append((range_start, first_full))
         hr = first_full
         while hr < last_full_end:
             hr_end = hr + timedelta(hours=1)
-            cache_key = (service.service_id, cid, wm_ep, int(hr.timestamp()))
+            cache_key = (service.service_id, cid, wm_ep, int(hr.timestamp()), table)
             cached = _legacy_requests_hour_cache.get(cache_key)
             if cached is True:
                 return [{"legacy": 1}]
@@ -316,10 +353,12 @@ def _check_legacy_requests(
     collapsed = _collapse_legacy_windows(uncached_spans)
     if len(collapsed) == 1 and collapsed[0] == (range_start, range_end):
         leg_where, leg_params = build_published_facts_where(
-            service.service_id, start_time, end_time, end_inclusive=False
+            service.service_id, start_time, end_time, end_inclusive=False, table=table
         )
     else:
-        base_where, leg_params = build_published_facts_where(service.service_id, None, None, end_inclusive=False)
+        base_where, leg_params = build_published_facts_where(
+            service.service_id, None, None, end_inclusive=False, table=table
+        )
         range_parts: list[str] = []
         for idx, (lo, hi) in enumerate(collapsed):
             lo_k, hi_k = f"lr_{idx}_s", f"lr_{idx}_e"
@@ -331,7 +370,7 @@ def _check_legacy_requests(
         time_sql = range_parts[0] if len(range_parts) == 1 else f"({' OR '.join(range_parts)})"
         leg_where = f"{base_where} AND {time_sql}"
     rows = service.client.execute(
-        "/* origin:legacy_requests */ SELECT toStartOfHour(event_timestamp) AS hr FROM request_facts "
+        f"/* origin:legacy_requests */ SELECT toStartOfHour(event_timestamp) AS hr FROM {table} "
         f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
         leg_params,
     )
@@ -357,8 +396,9 @@ def _facts_scope_sql(
     extra_prewhere: tuple[str, ...] = (),
     summary_only: bool = False,
 ) -> FactsScope:
-    filter_sql, filter_params = build_clickhouse_filters(filters, service_id=service.service_id)
-    prewhere_clauses = ["service_id={service_id:String}", visible_publication_fence_sql("request")]
+    table = request_facts_read_table()
+    filter_sql, filter_params = build_clickhouse_filters(filters, service_id=service.service_id, table=table)
+    prewhere_clauses = ["service_id={service_id:String}", visible_publication_fence_sql("request", table=table)]
     params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
     start, end = range_value(start_time), range_value(end_time)
     if start is not None:
@@ -369,10 +409,10 @@ def _facts_scope_sql(
         params["end"] = end
     prewhere_clauses.extend(extra_prewhere)
     where_clause = f" WHERE {filter_sql}" if filter_sql != "1=1" else ""
-    inner_cols = _SUMMARY_INNER_COLUMNS if summary_only else _BASE_INNER_COLUMNS
-    outer_cols = _SUMMARY_BASE_COLUMNS if summary_only else _BASE_COLUMNS
+    inner_cols = _summary_inner_columns(table) if summary_only else _base_inner_columns(table)
+    outer_cols = _summary_base_columns(table) if summary_only else _base_columns(table)
     return FactsScope(
-        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM request_facts "
+        f"(SELECT {outer_cols} FROM (SELECT {inner_cols} FROM {table} "
         f"PREWHERE {' AND '.join(prewhere_clauses)}{where_clause}))",
         params,
     )
@@ -1893,12 +1933,13 @@ def origin_aggregates(
                 "tp": getattr(req, "timeseries_percentile", None) or getattr(req, "percentile", None),
                 "sl": getattr(req, "slow_urls_limit", None) or getattr(req, "limit", None),
                 "sm": getattr(req, "slow_urls_min_requests", None) or getattr(req, "min_requests", None),
+                "rt": request_facts_read_table(),
             },
         )
 
     def _compute() -> dict[str, Any]:
         trace = HighScaleSections(service.service_id, "origin")
-        filter_sql, _ = build_clickhouse_filters(req.filters)
+        filter_sql, _ = build_clickhouse_filters(req.filters, table=request_facts_read_table())
         edges: _MinuteEdges | None = None
         if filter_sql != "1=1":
             facts: FactsScope | None = _facts_scope(
