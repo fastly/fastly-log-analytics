@@ -5488,3 +5488,442 @@ def test_deferred_ingest_derived_failure_pins_sources_and_retry_reuses_visible_f
     assert control.acknowledged_calls == [(k1, k2)]
     assert [b.batch_id for b in facts_ch.batches] == [expected_batch_id]
     assert agg_attempts > 1
+
+
+def _make_direct_cf_http_client(
+    *,
+    inserted_chunks: list[tuple[bytes, int]],
+    pub_rows: list[tuple[object, ...]],
+) -> MagicMock:
+    from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+
+    client = MagicMock()
+
+    def _execute(sql: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+        if "system.columns" in sql:
+            return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
+        if "high_scale_batch_publications" in sql:
+            return []
+        raise AssertionError(f"unexpected execute SQL: {sql}")
+
+    def _insert_rb(_table: str, _cols: list[str], data: bytes, n: int, **_kw: object) -> int:
+        inserted_chunks.append((data, n))
+        return n
+
+    def _insert_rows(tbl: str, _cols: list[str], rows: list[tuple[object, ...]]) -> int:
+        if tbl == "high_scale_batch_publications":
+            pub_rows.extend(rows)
+        return len(rows)
+
+    client.execute.side_effect = _execute
+    client.insert_rowbinary.side_effect = _insert_rb
+    client.insert_rows.side_effect = _insert_rows
+    return client
+
+
+@pytest.mark.no_postgres
+def test_deferred_request_native_phase_b_matches_python_and_skips_decoded_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import zstandard as zstd
+
+    from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+    from backend.core.clickhouse.rowbinary import encode_rowbinary
+    from backend.high_scale import _native
+    from backend.high_scale.archive.clickhouse_batch import (
+        _DOMAIN_COLUMNS,
+        ClickHouseBatchAdapter,
+        HighScaleBatch,
+        _rows_for_domain,
+        publication_batch_uuid,
+    )
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+
+    if not _native.native_available():
+        pytest.skip("libhs_fast not built")
+
+    monkeypatch.delenv("CLICKHOUSE_INSERT_FORMAT", raising=False)
+    lines = [
+        json.dumps(
+            {
+                "timestamp": "2026-12-20T19:17:30+00:00",
+                "ts_ms": 1797794250345,
+                "url": "/video/seg.ts",
+                "country": "US",
+                "client_ip": "198.51.100.10",
+                "status": 200,
+                "cache": "MISS",
+                "pop": "JFK",
+                "asn": "13335",
+                "resp_bytes": 4096,
+                "ttfb": 18,
+                "elapsed": 25000,
+                "ottfb": 8000,
+                "ottlb": 14000,
+                "ttl": 60,
+                "waf_req_id": "w-1",
+                "retrans": 2,
+                "cmcd_br": "1500",
+                "cmcd_sid": "sess-native",
+                "extra_tag": "keep-me",
+            }
+        ).encode("utf-8"),
+        json.dumps(
+            {
+                "timestamp": "2026-12-20T19:17:31+00:00",
+                "url": "/api/ok",
+                "country": "DE",
+                "client_ip": "198.51.100.11",
+                "status": 204,
+                "cache": "HIT",
+                "pop": "FRA",
+                "resp_bytes": 0,
+                "ttfb": 4,
+            }
+        ).encode("utf-8"),
+    ]
+    payload = gzip.compress(b"\n".join(lines) + b"\n")
+    desc = SourceObjectDescriptor("raw/request/single.log.gz", "sha256:single", len(payload), None)
+    bot_map = {"w-1": ("BotName", "Scraper", "WellKnownBot")}
+
+    # Baseline Python run.
+    py_control = _LeaseFencedFakeControl()
+    py_counts: list[tuple[object, ...]] = []
+    py_control.record_source_counts = lambda *_a, **kw: py_counts.append(  # type: ignore[assignment]
+        (kw["accepted_rows"], kw["malformed_rows"], kw["decoded_bytes"], kw["log_lines"])
+    )
+    py_facts = _ClickHouse()
+    py_aggs = _ClickHouse()
+    py_manifests = InMemoryBatchManifestStore()
+    py_controller = HighScaleIngestController(
+        control_plane=py_control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(py_manifests, py_facts),  # type: ignore[arg-type]
+        aggregates=ClickHousePublication(py_manifests, py_aggs),  # type: ignore[arg-type]
+        worker_id="worker-a",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=1024 * 1024,
+    )
+    py_tok = py_control.seed_claim(desc.object_key, generation=1)
+    with patch.object(bc_mod, "_lookup_high_scale_ngwaf_bots", return_value=bot_map):
+        py_res = py_controller.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(desc, payload)],
+            claim_tokens=(py_tok,),
+        )
+    py_fact_batch = next(b for b in py_facts.batches if b.domain == "request")
+    py_cmcd_batches = [b for b in py_facts.batches if b.domain == "cmcd"]
+    batch_uuid = publication_batch_uuid("svc-1", "request", str(py_control.owner_epoch), py_fact_batch.batch_id)
+    cols = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+    expected_rb = encode_rowbinary(
+        "request_facts",
+        cols,
+        _rows_for_domain(
+            HighScaleBatch(py_fact_batch.batch_id, "svc-1", "request", "1", py_fact_batch.rows),
+            batch_uuid,
+            direct_cf=True,
+        ),
+    )
+
+    # Native Phase B run.
+    rs_control = _LeaseFencedFakeControl()
+    rs_counts: list[tuple[object, ...]] = []
+    rs_control.record_source_counts = lambda *_a, **kw: rs_counts.append(  # type: ignore[assignment]
+        (kw["accepted_rows"], kw["malformed_rows"], kw["decoded_bytes"], kw["log_lines"])
+    )
+    inserted_chunks: list[tuple[bytes, int]] = []
+    pub_rows: list[tuple[object, ...]] = []
+    http_client = _make_direct_cf_http_client(inserted_chunks=inserted_chunks, pub_rows=pub_rows)
+    rs_manifests = InMemoryBatchManifestStore()
+    rs_cmcd_serving = ClickHousePublication(rs_manifests, ClickHouseBatchAdapter(http_client))
+    rs_aggs = _ClickHouse()
+    rs_controller = HighScaleIngestController(
+        control_plane=rs_control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=rs_cmcd_serving,
+        aggregates=ClickHousePublication(rs_manifests, rs_aggs),  # type: ignore[arg-type]
+        worker_id="worker-a",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=1024 * 1024,
+    )
+    rs_tok = rs_control.seed_claim(desc.object_key, generation=1)
+    call_order: list[str] = []
+    real_prepare = bc_mod.prepare_request_object
+    real_finalize = bc_mod.finalize_request_object
+
+    def _wrapped_prepare(*args: object, **kwargs: object) -> object:
+        call_order.append("prepare")
+        return real_prepare(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _wrapped_lookup(ids: object) -> dict[str, tuple[object, object, object]]:
+        call_order.append("ngwaf_lookup")
+        assert set(ids) == {"w-1"}  # type: ignore[arg-type]
+        return bot_map
+
+    def _wrapped_finalize(*args: object, **kwargs: object) -> object:
+        call_order.append("finalize")
+        return real_finalize(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _forbid(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("native Phase B path must not call Python decode or v3 encoder")
+
+    orig_publish = rs_cmcd_serving.publish
+    rs_cmcd_batches: list[HighScaleBatch] = []
+
+    def _capture_publish(batch: HighScaleBatch, **kwargs: object) -> PublicationResult:
+        if batch.domain == "cmcd":
+            rs_cmcd_batches.append(batch)
+            return PublicationResult(batch.batch_id, PublicationStatus.VISIBLE, len(batch.rows), False)
+        return orig_publish(batch, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rs_cmcd_serving, "publish", _capture_publish)
+    monkeypatch.setattr(bc_mod, "prepare_request_object", _wrapped_prepare)
+    monkeypatch.setattr(bc_mod, "_lookup_high_scale_ngwaf_bots_by_ids", _wrapped_lookup)
+    monkeypatch.setattr(bc_mod, "finalize_request_object", _wrapped_finalize)
+    monkeypatch.setattr(bc_mod, "_decode_with_budget", _forbid)
+    monkeypatch.setattr(_native, "encode_request_facts_rb_zstd", _forbid)
+
+    rs_res = rs_controller.ingest_batch(
+        service_id="svc-1",
+        domain="request",
+        sources_payloads=[(desc, payload)],
+        claim_tokens=(rs_tok,),
+    )
+
+    assert call_order == ["prepare", "ngwaf_lookup", "finalize"]
+    assert rs_res.derived_publication_complete is True
+    assert rs_res.publication.batch_id == py_res.publication.batch_id
+    assert rs_res.publication.rows_visible == py_res.publication.rows_visible == 2
+    assert rs_res.total_events == py_res.total_events == 2
+    assert rs_res.quarantined_events == py_res.quarantined_events == 0
+    assert rs_counts == py_counts
+    rs_rb = b"".join(zstd.ZstdDecompressor().decompress(blob, max_output_size=1_000_000) for blob, _ in inserted_chunks)
+    assert rs_rb == expected_rb
+    assert [row[4] for row in pub_rows] == [py_fact_batch.digest, py_fact_batch.digest]
+    assert [row[8] for row in pub_rows] == ["pending", "visible"]
+    manifest = rs_manifests.get(rs_res.publication.batch_id)
+    assert manifest is not None and manifest.digest == py_fact_batch.digest
+    assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_aggs.batches] == [
+        (b.batch_id, b.domain, b.digest, b.rows) for b in py_aggs.batches
+    ]
+    assert [(b.batch_id, b.domain, b.digest, b.rows) for b in rs_cmcd_batches] == [
+        (b.batch_id, b.domain, b.digest, b.rows) for b in py_cmcd_batches
+    ]
+    assert rs_controller._pending_payload_cache[("svc-1", "request", desc.object_key)] == payload
+    assert rs_controller._pending_decoded_cache == {}
+    assert rs_controller._pending_decoded_cache_bytes == 0
+    assert rs_control.appended_calls == [(desc.object_key,)]
+
+
+@pytest.mark.no_postgres
+def test_deferred_request_native_phase_b_fallbacks_and_multi_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import _native
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+    from backend.high_scale.ingest_controller.deferred_archive import _BatchDecodedLimitExceeded
+
+    if not _native.native_available():
+        pytest.skip("libhs_fast not built")
+
+    monkeypatch.delenv("CLICKHOUSE_INSERT_FORMAT", raising=False)
+
+    def _controller(inserted_chunks: list[tuple[bytes, int]], pub_rows: list[tuple[object, ...]]):
+        control = _LeaseFencedFakeControl()
+        manifests = InMemoryBatchManifestStore()
+        http_client = _make_direct_cf_http_client(inserted_chunks=inserted_chunks, pub_rows=pub_rows)
+        ctrl = HighScaleIngestController(
+            control_plane=control,  # type: ignore[arg-type]
+            archive=ArchivePublication(InMemoryObjectStore()),
+            serving=ClickHousePublication(manifests, ClickHouseBatchAdapter(http_client)),
+            worker_id="worker-a",
+            defer_archive_flush=True,
+            snapshot_cache_max_bytes=1024 * 1024,
+        )
+        return control, manifests, ctrl
+
+    # 1. prepare_request_object -> None (non-scalar value in known field) falls back cleanly to Python.
+    chunks_1: list[tuple[bytes, int]] = []
+    pubs_1: list[tuple[object, ...]] = []
+    ctrl_1, manifests_1, c1 = _controller(chunks_1, pubs_1)
+    p_fallback = b'{"timestamp":"2026-12-20T19:17:30Z","url":["not-a-str"],"status":200}\n'
+    d_fallback = SourceObjectDescriptor("raw/request/fb.log", "sha256:fb", len(p_fallback), "v1")
+    tok_1 = ctrl_1.seed_claim(d_fallback.object_key, generation=1)
+    decode_calls = 0
+    real_decode = bc_mod._decode_with_budget
+
+    def _count_decode(*args: object, **kwargs: object) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_decode(*args, **kwargs)  # type: ignore[arg-type]
+
+    with patch.object(bc_mod, "_decode_with_budget", side_effect=_count_decode):
+        res_1 = c1.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(d_fallback, p_fallback)],
+            claim_tokens=(tok_1,),
+        )
+    assert decode_calls == 1
+    assert res_1.total_events == 1
+    assert manifests_1.get(res_1.publication.batch_id) is not None
+    assert ("svc-1", "request", d_fallback.object_key) in c1._pending_decoded_cache
+
+    # 2. prepare_request_object -> ValueError falls back cleanly, preserving _BatchDecodedLimitExceeded.
+    chunks_2: list[tuple[bytes, int]] = []
+    pubs_2: list[tuple[object, ...]] = []
+    ctrl_2, _, c2 = _controller(chunks_2, pubs_2)
+    p_corrupt = b"\x1f\x8bnot-valid-gzip"
+    d_corrupt = SourceObjectDescriptor("raw/request/bad.log.gz", "sha256:bad", len(p_corrupt), "v1")
+    tok_2 = ctrl_2.seed_claim(d_corrupt.object_key, generation=1)
+    with pytest.raises(ValueError, match="gzip|corrupt|CRC|header|stream|Not a"):
+        c2.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(d_corrupt, p_corrupt)],
+            claim_tokens=(tok_2,),
+        )
+    with (
+        patch.object(bc_mod, "prepare_request_object", side_effect=ValueError("oversized")),
+        patch.object(bc_mod, "_decode_with_budget", side_effect=_BatchDecodedLimitExceeded("budget exceeded")),
+        pytest.raises(_BatchDecodedLimitExceeded),
+    ):
+        c2.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(d_fallback, p_fallback)],
+            claim_tokens=(ctrl_2.seed_claim(d_fallback.object_key, generation=1),),
+        )
+
+    # 3. Multi-source batch bypasses Phase B so HighScaleBatch.digest stays exact across sorted sources.
+    chunks_3: list[tuple[bytes, int]] = []
+    pubs_3: list[tuple[object, ...]] = []
+    ctrl_3, manifests_3, c3 = _controller(chunks_3, pubs_3)
+    p_a = b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200}\n'
+    p_b = b'{"timestamp":"2026-12-20T19:17:31Z","url":"/b","status":200}\n'
+    d_a = SourceObjectDescriptor("raw/request/a.log", "sha256:a", len(p_a), "v1")
+    d_b = SourceObjectDescriptor("raw/request/b.log", "sha256:b", len(p_b), "v1")
+    toks_3 = (ctrl_3.seed_claim(d_a.object_key, generation=1), ctrl_3.seed_claim(d_b.object_key, generation=1))
+
+    with patch.object(
+        bc_mod, "prepare_request_object", side_effect=AssertionError("must skip Phase B on multi-source")
+    ):
+        res_3 = c3.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(d_b, p_b), (d_a, p_a)],
+            claim_tokens=toks_3,
+        )
+    assert res_3.total_events == 2
+    assert manifests_3.get(res_3.publication.batch_id) is not None
+
+    # 4. CLICKHOUSE_INSERT_FORMAT=json disables native Phase B.
+    monkeypatch.setenv("CLICKHOUSE_INSERT_FORMAT", "json")
+    chunks_4: list[tuple[bytes, int]] = []
+    pubs_4: list[tuple[object, ...]] = []
+    ctrl_4, _, c4 = _controller(chunks_4, pubs_4)
+    tok_4 = ctrl_4.seed_claim(d_a.object_key, generation=1)
+    with patch.object(bc_mod, "prepare_request_object", side_effect=AssertionError("must skip Phase B in json mode")):
+        res_4 = c4.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(d_a, p_a)],
+            claim_tokens=(tok_4,),
+        )
+    assert res_4.total_events == 1
+    assert chunks_4 == []
+
+
+@pytest.mark.no_postgres
+def test_deferred_request_native_phase_b_derived_failure_pins_and_retry_reuses_visible_facts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale import _native
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+    from backend.high_scale.ingest_controller.batch_coordinator import _build_ingest_publication_id
+
+    if not _native.native_available():
+        pytest.skip("libhs_fast not built")
+
+    monkeypatch.delenv("CLICKHOUSE_INSERT_FORMAT", raising=False)
+    control = _LeaseFencedFakeControl()
+    manifests = InMemoryBatchManifestStore()
+    inserted_chunks: list[tuple[bytes, int]] = []
+    pub_rows: list[tuple[object, ...]] = []
+    http_client = _make_direct_cf_http_client(inserted_chunks=inserted_chunks, pub_rows=pub_rows)
+    agg_attempts = 0
+    fail_agg = True
+
+    class _FlakyAggClickHouse(_ClickHouse):
+        def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+            nonlocal agg_attempts
+            agg_attempts += 1
+            if fail_agg:
+                raise RuntimeError("aggregates temporarily unavailable")
+            return super().insert(batch)
+
+    agg_ch = _FlakyAggClickHouse()
+    archive = ArchivePublication(InMemoryObjectStore())
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=archive,
+        serving=ClickHousePublication(manifests, ClickHouseBatchAdapter(http_client)),
+        aggregates=ClickHousePublication(manifests, agg_ch),  # type: ignore[arg-type]
+        worker_id="worker-a",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=1024 * 1024,
+    )
+    payload = b'{"timestamp":"2026-12-20T19:17:30Z","url":"/a","status":200,"waf_req_id":"w-1"}\n'
+    key = "raw/request/native-pin.log"
+    desc = SourceObjectDescriptor(key, "sha256:native-pin", len(payload), "v1")
+    token = control.seed_claim(key, generation=1)
+    expected_pub_id = _build_ingest_publication_id("svc-1", "request", [(desc, payload)], "archive.v1", "normalize.v1")
+    expected_batch_id = build_batch_id_from_manifest_id(expected_pub_id)
+    released: set[str] = set()
+
+    with patch.object(
+        bc_mod,
+        "_lookup_high_scale_ngwaf_bots_by_ids",
+        return_value={"w-1": ("BotName", "Scraper", "WellKnownBot")},
+    ):
+        res = controller.ingest_batch(
+            service_id="svc-1",
+            domain="request",
+            sources_payloads=[(desc, payload)],
+            claim_tokens=(token,),
+            released_source_keys=released,
+        )
+
+    assert len(inserted_chunks) == 1
+    assert controller._pending_decoded_cache == {}
+    assert res.derived_publication_complete is False
+    assert res.publication.status is PublicationStatus.VISIBLE
+    assert res.publication.batch_id == expected_batch_id
+    assert res.manifest is not None and res.manifest.manifest_id == expected_pub_id
+    assert control.failed_calls == []
+    assert control.appended_calls == []
+    assert control.bound_calls == [(key,)]
+    assert released == {key}
+    assert agg_attempts == 1
+
+    fail_agg = False
+    control.claim_archived_publication_retries = lambda *_a, **_kw: (  # type: ignore[attr-defined]
+        SimpleNamespace(
+            manifest_id=expected_pub_id,
+            object_keys=(key,),
+            publication_epoch=control.owner_epoch,
+            claim_tokens=(token,),
+        ),
+    )
+    with patch(
+        "backend.high_scale.ingest_controller.ngwaf_enrichment._lookup_high_scale_ngwaf_bots",
+        return_value={},
+    ):
+        retry_res = controller.retry_archived_publications("svc-1", limit=4, min_idle_seconds=0)
+
+    assert (retry_res.acknowledged, retry_res.failed, retry_res.released_to_raw) == (1, 0, 0)
+    assert control.acknowledged_calls == [(key,)]
+    # Visible facts must be reused without a second RowBinary insert.
+    assert len(inserted_chunks) == 1
+    assert agg_attempts > 1

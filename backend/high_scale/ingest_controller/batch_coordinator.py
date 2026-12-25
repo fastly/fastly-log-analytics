@@ -21,6 +21,11 @@ if TYPE_CHECKING:
     from backend.high_scale.request_projections import build_request_projections
 
 from backend.core.clickhouse.constants import assets_rollup_write_enabled
+from backend.high_scale._native import (
+    finalize_request_object,
+    native_available,
+    prepare_request_object,
+)
 from backend.high_scale.archive import (
     ArchiveManifest,
     ArchivePublication,
@@ -34,11 +39,17 @@ from backend.high_scale.archive import (
     row_matches_serving_domain,
     write_batch_archive_checkpoint,
 )
+from backend.high_scale.archive.clickhouse_batch import (
+    _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES,
+    PreEncodedRequestFacts,
+    publication_batch_uuid,
+)
 from backend.high_scale.ingest_controller.deferred_archive import (
     _RUM_SIBLING_DOMAIN,
     HIGH_SCALE_BATCH_DECODED_MAX_BYTES,
     HIGH_SCALE_PAGE_MAX_BYTES,
     HIGH_SCALE_SNAPSHOT_CACHE_DEFAULT_MAX_BYTES,
+    MAX_DECOMPRESSED_OBJECT_BYTES,
     ArchiveRetryResult,
     SnapshotFlushResult,
     _BatchDecodedLimitExceeded,
@@ -71,6 +82,7 @@ from backend.high_scale.ingest_controller.fos_lister import (
 from backend.high_scale.ingest_controller.ngwaf_enrichment import (
     _apply_high_scale_ngwaf_bots,
     _lookup_high_scale_ngwaf_bots,
+    _lookup_high_scale_ngwaf_bots_by_ids,
     _mark_ngwaf_enrichment,
 )
 from backend.high_scale.ingest_controller.service import compute_dimension_counts
@@ -346,6 +358,85 @@ class HighScaleIngestController:
             getattr(type(self._control), "record_source_counts_batch", None) is not None
             or "record_source_counts_batch" in vars(self._control)
         )
+        observed = (now or datetime.now(UTC)).astimezone(UTC)
+        use_claim_fence = _has_control_method(self._control, "renew_and_verify_source_claims")
+
+        def _make_claim_fence(keys: tuple[str, ...]) -> Callable[[], None] | None:
+            if not use_claim_fence or self._control is None:
+                return None
+
+            def _verify_and_renew_claims() -> None:
+                assert self._control is not None
+                batch_tokens = tuple(tokens_by_key[key] for key in keys if key in tokens_by_key)
+                if len(batch_tokens) != len(keys):
+                    raise _StaleSourceClaimError(
+                        f"missing source claim tokens for {service_id}/{domain}: have {len(batch_tokens)} of {len(keys)}"
+                    )
+                ok = getattr(self._control, "renew_and_verify_source_claims")(
+                    service_id,
+                    domain,
+                    batch_tokens,
+                    worker_id=self._worker_id,
+                    expected_owner_epoch=owner.owner_epoch,
+                    lease_seconds=self._lease_seconds,
+                    now=now,
+                )
+                if not ok:
+                    raise _StaleSourceClaimError(
+                        f"stale or lost source claim for {service_id}/{domain}; aborting publish"
+                    )
+
+            return _verify_and_renew_claims
+
+        # hs_fast Phase B hashes per object and cannot combine multi-source HighScaleBatch.digest values.
+        ledger_pre_claimed = False
+        if (
+            self._defer_archive_flush
+            and domain == "request"
+            and len(sources_payloads) == 1
+            and native_available()
+            and isinstance(self._serving, ClickHousePublication)
+            and self._serving.supports_pre_encoded_request_facts()
+        ):
+            descriptor, payload = sources_payloads[0]
+            if self._control is None:
+                src_obj = self._ledger.discover(
+                    service_id,
+                    domain,
+                    descriptor.object_key,
+                    descriptor.checksum,
+                    size_bytes=len(payload),
+                    version=descriptor.version,
+                )
+                domain = src_obj.domain
+                if src_obj.status == "discovered":
+                    claim = self._ledger.claim(
+                        service_id,
+                        descriptor.object_key,
+                        self._worker_id,
+                        lease_seconds=int(self._lease_seconds),
+                        now=now,
+                    )
+                    if not claim.claimed:
+                        raise RuntimeError(f"source object {descriptor.object_key} is already claimed")
+                ledger_pre_claimed = True
+            if domain == "request":
+                native_result = self._try_ingest_request_native(
+                    service_id=service_id,
+                    domain=domain,
+                    sources_payloads=sources_payloads,
+                    owner_epoch=owner.owner_epoch,
+                    use_batch_counts=use_batch_counts,
+                    tokens_by_key=tokens_by_key,
+                    next_cursor=next_cursor,
+                    partition_id=partition_id,
+                    observed=observed,
+                    max_dead_letter_ratio=max_dead_letter_ratio,
+                    released=released,
+                    claim_fence=_make_claim_fence((descriptor.object_key,)),
+                )
+                if native_result is not None:
+                    return native_result
         batch_counts: list[tuple[str, int, int, int, int]] = []
         per_source_decoded: list[
             tuple[
@@ -360,7 +451,7 @@ class HighScaleIngestController:
         ] = []
         budget_deferred: list[SourceObjectDescriptor] = []
         for source_index, (descriptor, payload) in enumerate(sources_payloads):
-            if self._control is None:
+            if self._control is None and not ledger_pre_claimed:
                 src_obj = self._ledger.discover(
                     service_id,
                     domain,
@@ -586,32 +677,8 @@ class HighScaleIngestController:
         if domain == "request" and not self._defer_archive_flush:
             for _, rows in source_batches:
                 _mark_ngwaf_enrichment(rows, ngwaf_bots)
-        observed = (now or datetime.now(UTC)).astimezone(UTC)
         object_keys = tuple(desc.object_key for desc, _ in sources_payloads)
-        use_claim_fence = _has_control_method(self._control, "renew_and_verify_source_claims")
-
-        def _verify_and_renew_claims() -> None:
-            if not use_claim_fence or self._control is None:
-                return
-            batch_tokens = tuple(tokens_by_key[key] for key in object_keys if key in tokens_by_key)
-            if len(batch_tokens) != len(object_keys):
-                raise _StaleSourceClaimError(
-                    f"missing source claim tokens for {service_id}/{domain}: "
-                    f"have {len(batch_tokens)} of {len(object_keys)}"
-                )
-            ok = getattr(self._control, "renew_and_verify_source_claims")(
-                service_id,
-                domain,
-                batch_tokens,
-                worker_id=self._worker_id,
-                expected_owner_epoch=owner.owner_epoch,
-                lease_seconds=self._lease_seconds,
-                now=now,
-            )
-            if not ok:
-                raise _StaleSourceClaimError(f"stale or lost source claim for {service_id}/{domain}; aborting publish")
-
-        claim_fence: Callable[[], None] | None = _verify_and_renew_claims if use_claim_fence else None
+        claim_fence = _make_claim_fence(object_keys)
 
         if self._defer_archive_flush:
             source_batches.clear()
@@ -848,6 +915,294 @@ class HighScaleIngestController:
             total_quarantined,
             len(sources_payloads),
             derived_publication_complete=derived_ok,
+        )
+
+    def _record_single_source_counts(
+        self,
+        service_id: str,
+        object_key: str,
+        *,
+        accepted_rows: int,
+        malformed_rows: int,
+        decoded_bytes: int,
+        log_lines: int,
+        owner_epoch: int,
+        use_batch_counts: bool,
+    ) -> None:
+        if use_batch_counts and self._control is not None:
+            getattr(self._control, "record_source_counts_batch")(
+                service_id,
+                [(object_key, accepted_rows, malformed_rows, decoded_bytes, log_lines)],
+                expected_owner_epoch=owner_epoch,
+            )
+        elif self._control is not None:
+            self._control.record_source_counts(
+                service_id,
+                object_key,
+                accepted_rows=accepted_rows,
+                malformed_rows=malformed_rows,
+                expected_owner_epoch=owner_epoch,
+                decoded_bytes=decoded_bytes,
+                log_lines=log_lines,
+            )
+        else:
+            self._ledger.record_counts(
+                service_id,
+                object_key,
+                accepted_rows=accepted_rows,
+                malformed_rows=malformed_rows,
+            )
+
+    def _mark_deferred_sources_appended(
+        self,
+        service_id: str,
+        domain: str,
+        sources_payloads: Sequence[tuple[SourceObjectDescriptor, bytes]],
+        object_keys: Sequence[str],
+        owner_epoch: int,
+        tokens_by_key: Mapping[str, Any],
+        next_cursor: str | None,
+        partition_id: str,
+    ) -> None:
+        if self._control is not None:
+            self._control.mark_sources_appended_batch(
+                service_id,
+                object_keys,
+                expected_owner_epoch=owner_epoch,
+                claim_tokens=tuple(tokens_by_key[key] for key in object_keys if key in tokens_by_key),
+                next_cursor=next_cursor,
+                domain=domain,
+                partition_id=partition_id,
+            )
+            return
+        for desc, _ in sources_payloads:
+            cur_src = self._ledger.source(service_id, desc.object_key)
+            gen = cur_src.lease_generation if cur_src is not None else 1
+            if cur_src is None or cur_src.status not in {"appended", "acknowledged"}:
+                self._ledger.mark_appended(service_id, desc.object_key, gen)
+
+    def _try_ingest_request_native(
+        self,
+        *,
+        service_id: str,
+        domain: str,
+        sources_payloads: Sequence[tuple[SourceObjectDescriptor, bytes]],
+        owner_epoch: int,
+        use_batch_counts: bool,
+        tokens_by_key: Mapping[str, Any],
+        next_cursor: str | None,
+        partition_id: str,
+        observed: datetime,
+        max_dead_letter_ratio: float,
+        released: set[str],
+        claim_fence: Callable[[], None] | None,
+    ) -> BatchIngestResult | None:
+        descriptor, payload = sources_payloads[0]
+        object_keys = (descriptor.object_key,)
+        try:
+            prepared = prepare_request_object(
+                payload,
+                service_id=service_id,
+                source_object_key=descriptor.object_key,
+                source_object_version=descriptor.version or descriptor.checksum,
+                transform_version=self._transform_version,
+                max_decompressed_bytes=min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES),
+            )
+        except ValueError:
+            return None
+        if prepared is None:
+            return None
+
+        publication_id = _build_ingest_publication_id(
+            service_id, domain, sources_payloads, self._schema_version, self._transform_version
+        )
+        batch_id = build_batch_id_from_manifest_id(publication_id)
+        batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
+        max_chunk_bytes = max(
+            1,
+            int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
+        )
+        with prepared:
+            accepted_rows = prepared.accepted_rows
+            quarantined_rows = prepared.quarantined_rows
+            decoded_bytes = prepared.decoded_bytes
+            log_lines = prepared.log_lines
+            if decoded_bytes > HIGH_SCALE_BATCH_DECODED_MAX_BYTES:
+                return None
+            total_rows = accepted_rows + quarantined_rows
+            if total_rows > 0 and (quarantined_rows / total_rows) > max_dead_letter_ratio:
+                self._record_single_source_counts(
+                    service_id,
+                    descriptor.object_key,
+                    accepted_rows=accepted_rows,
+                    malformed_rows=quarantined_rows,
+                    decoded_bytes=decoded_bytes,
+                    log_lines=log_lines,
+                    owner_epoch=owner_epoch,
+                    use_batch_counts=use_batch_counts,
+                )
+                raise ValueError(
+                    f"high-scale dead letter ratio {quarantined_rows}/{total_rows} exceeds maximum {max_dead_letter_ratio}"
+                )
+            if accepted_rows == 0:
+                ngwaf_bots: dict[str, tuple[Any, Any, Any]] = {}
+                finalized = None
+            else:
+                ngwaf_bots = _lookup_high_scale_ngwaf_bots_by_ids(prepared.waf_req_ids)
+                finalized = finalize_request_object(
+                    prepared,
+                    batch_uuid,
+                    ngwaf_bots=ngwaf_bots,
+                    max_chunk_bytes=max_chunk_bytes,
+                )
+                if (
+                    finalized is None
+                    or finalized.min_ts is None
+                    or finalized.max_ts is None
+                    or finalized.row_count != accepted_rows
+                ):
+                    return None
+
+        current_owner = (
+            self._control.owner(service_id) if self._control is not None else self._ownership.get(service_id)
+        )
+        if current_owner.current_owner != "high_scale" or current_owner.owner_epoch != owner_epoch:
+            raise RuntimeError(f"high-scale owner epoch changed during ingest for {service_id}")
+        self._record_single_source_counts(
+            service_id,
+            descriptor.object_key,
+            accepted_rows=accepted_rows,
+            malformed_rows=quarantined_rows,
+            decoded_bytes=decoded_bytes,
+            log_lines=log_lines,
+            owner_epoch=owner_epoch,
+            use_batch_counts=use_batch_counts,
+        )
+
+        if finalized is None:
+            try:
+                if claim_fence is not None:
+                    claim_fence()
+            except _StaleSourceClaimError:
+                released.update(object_keys)
+                raise
+            publication = PublicationResult(batch_id, PublicationStatus.VISIBLE, 0, False)
+            self._mark_deferred_sources_appended(
+                service_id,
+                domain,
+                sources_payloads,
+                object_keys,
+                owner_epoch,
+                tokens_by_key,
+                next_cursor,
+                partition_id,
+            )
+            self._cache_pending_payloads(service_id, domain, sources_payloads)
+            return BatchIngestResult(
+                None,
+                publication,
+                0,
+                quarantined_rows,
+                len(sources_payloads),
+                derived_publication_complete=True,
+            )
+
+        assert finalized.min_ts is not None and finalized.max_ts is not None
+        pre_encoded = PreEncodedRequestFacts(
+            rb_zstd_chunks=finalized.rb_zstd_chunks,
+            digest=finalized.digest,
+            row_count=finalized.row_count,
+            min_ts=finalized.min_ts,
+            max_ts=finalized.max_ts,
+        )
+        slim_rows = finalized.slim_rows
+        try:
+            if claim_fence is not None:
+                claim_fence()
+            assert isinstance(self._serving, ClickHousePublication)
+            publication = self._serving.publish(
+                HighScaleBatch(
+                    batch_id,
+                    service_id,
+                    domain,
+                    str(owner_epoch),
+                    (),
+                    source_keys=object_keys,
+                    before_visible=claim_fence,
+                ),
+                pre_encoded=pre_encoded,
+            )
+            agg_ok, agg_err = self._publish_aggregates_batch(
+                service_id,
+                domain,
+                publication_id,
+                owner_epoch,
+                slim_rows,
+                source_keys=object_keys,
+            )
+            cmcd_ok, cmcd_err = self._publish_cmcd_projection(
+                service_id,
+                build_batch_id_from_manifest_id(f"{publication_id}:cmcd"),
+                owner_epoch,
+                slim_rows,
+                source_keys=object_keys,
+                before_visible=claim_fence,
+            )
+            derived_ok = agg_ok and cmcd_ok
+            derived_err = agg_err or cmcd_err or "derived publication failed"
+        except _StaleSourceClaimError:
+            slim_rows.clear()
+            released.update(object_keys)
+            raise
+        except Exception as exc:
+            slim_rows.clear()
+            self._fail_deferred_sources(
+                service_id, object_keys, owner_epoch, str(exc), tokens_by_key, released=released
+            )
+            raise
+        slim_rows.clear()
+        if not derived_ok:
+            manifest = self._pin_deferred_sources_on_publication(
+                service_id=service_id,
+                domain=domain,
+                publication_id=publication_id,
+                sources_payloads=sources_payloads,
+                per_source_decoded=(),
+                ngwaf_bots=ngwaf_bots,
+                object_keys=object_keys,
+                owner_epoch=owner_epoch,
+                observed=observed,
+                derived_err=derived_err,
+                tokens_by_key=tokens_by_key,
+                released=released,
+            )
+            return BatchIngestResult(
+                manifest,
+                publication,
+                accepted_rows,
+                quarantined_rows,
+                len(sources_payloads),
+                derived_publication_complete=False,
+            )
+        self._mark_deferred_sources_appended(
+            service_id,
+            domain,
+            sources_payloads,
+            object_keys,
+            owner_epoch,
+            tokens_by_key,
+            next_cursor,
+            partition_id,
+        )
+        # Keep only compressed payloads on the native path so decoded archive_rows/raw_json stay off the heap.
+        self._cache_pending_payloads(service_id, domain, sources_payloads)
+        return BatchIngestResult(
+            None,
+            publication,
+            accepted_rows,
+            quarantined_rows,
+            len(sources_payloads),
+            derived_publication_complete=True,
         )
 
     def _pin_deferred_sources_on_publication(

@@ -1701,6 +1701,15 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             self._direct_cf_state = (_monotonic(), ready)
         return ready
 
+    def supports_pre_encoded_request_facts(self) -> bool:
+        if not callable(getattr(self._client, "insert_rowbinary", None)):
+            return False
+        if os.getenv("CLICKHOUSE_INSERT_FORMAT", "auto").strip().lower() == "json":
+            return False
+        if "MockTransport" in type(getattr(getattr(self._client, "_http", None), "_transport", None)).__name__:
+            return False
+        return self._direct_cf_columns_ready()
+
     def insert(
         self,
         batch: HighScaleBatch,
@@ -2071,7 +2080,17 @@ class ClickHousePublication:
     def __init__(self, manifests: BatchManifestStore, client: ClickHouseClient) -> None:
         self._manifests, self._client = manifests, client
 
-    def publish(self, batch: HighScaleBatch) -> PublicationResult:
+    def supports_pre_encoded_request_facts(self) -> bool:
+        return isinstance(self._client, ClickHouseBatchAdapter) and self._client.supports_pre_encoded_request_facts()
+
+    def publish(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | None = None,
+    ) -> PublicationResult:
+        expected_rows = pre_encoded.row_count if pre_encoded is not None else len(batch.rows)
+        batch_digest = pre_encoded.digest if pre_encoded is not None else batch.digest
         manifest = self._manifests.get(batch.batch_id)
         if manifest is None:
             manifest = BatchManifest(
@@ -2079,25 +2098,30 @@ class ClickHousePublication:
                 batch.service_id,
                 batch.domain,
                 batch.generation,
-                batch.digest,
-                len(batch.rows),
+                batch_digest,
+                expected_rows,
                 PublicationStatus.PENDING,
                 source_keys=batch.source_keys,
             )
             self._manifests.put(manifest)
         else:
-            self._validate_existing(manifest, batch)
+            self._validate_existing(manifest, batch, batch_digest=batch_digest)
             if manifest.status in (PublicationStatus.SUPERSEDED, PublicationStatus.ABANDONED):
                 raise SupersededPublication(batch.batch_id)
             if manifest.status is PublicationStatus.VISIBLE:
                 return PublicationResult(batch.batch_id, manifest.status, manifest.visible_rows, True)
 
-        receipt = self._client.insert(batch)
+        if pre_encoded is not None:
+            if not isinstance(self._client, ClickHouseBatchAdapter):
+                raise ValueError("ClickHouse client does not support insert_pre_encoded")
+            receipt = self._client.insert_pre_encoded(batch, pre_encoded)
+        else:
+            receipt = self._client.insert(batch)
         if receipt.batch_id != batch.batch_id:
             raise ValueError("ClickHouse receipt batch id mismatch")
-        if receipt.digest != batch.digest:
+        if receipt.digest != batch_digest:
             raise ValueError("ClickHouse receipt digest mismatch")
-        if receipt.ttl_expired_rows < 0 or (receipt.rows_inserted + receipt.ttl_expired_rows) != len(batch.rows):
+        if receipt.ttl_expired_rows < 0 or (receipt.rows_inserted + receipt.ttl_expired_rows) != expected_rows:
             raise PartialInsert(receipt.rows_inserted)
         if batch.before_visible is not None and not isinstance(self._client, BaseClickHouseBatchAdapter):
             batch.before_visible()
@@ -2182,12 +2206,18 @@ class ClickHousePublication:
         return [results_by_idx[i] for i in range(len(batches))]
 
     @staticmethod
-    def _validate_existing(manifest: BatchManifest, batch: HighScaleBatch) -> None:
+    def _validate_existing(
+        manifest: BatchManifest,
+        batch: HighScaleBatch,
+        *,
+        batch_digest: str | None = None,
+    ) -> None:
+        digest = batch.digest if batch_digest is None else batch_digest
         if (
             manifest.service_id != batch.service_id
             or manifest.domain != batch.domain
             or manifest.generation != batch.generation
         ):
             raise ValueError("batch identity does not match existing manifest")
-        if manifest.digest != batch.digest:
+        if manifest.digest != digest:
             raise ValueError("batch digest does not match existing manifest")
