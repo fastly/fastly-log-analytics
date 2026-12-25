@@ -223,6 +223,111 @@ def _ch_metric_expr(metric: str, status_codes: list[int] | None = None) -> str:
     return "count()"
 
 
+_ROLLUP_ALERT_METRICS = frozenset(
+    {"requests", "5xx", "5xx_rate", "4xx", "4xx_rate", "specific_status", "specific_status_rate"}
+)
+
+
+def _can_use_request_aggregates(metric: str, eval_scope: str, *, window_min: float = 1.0) -> bool:
+    return eval_scope == "all" and metric in _ROLLUP_ALERT_METRICS and window_min >= 1.0
+
+
+def _ch_agg_metric_expr(metric: str, status_codes: list[int] | None = None) -> str:
+    codes = [int(c) for c in (status_codes or []) if isinstance(c, int)]
+    codes_sql = f"({', '.join(str(c) for c in codes)})" if codes else "(0)"
+    status_col = "toInt32OrZero(value)"
+    if metric == "requests":
+        return "sum(request_count)"
+    if metric == "5xx":
+        return f"sumIf(request_count, {status_col} >= 500)"
+    if metric == "5xx_rate":
+        return (
+            f"if(sum(request_count) = 0, 0.0, sumIf(request_count, {status_col} >= 500) * 100.0 / sum(request_count))"
+        )
+    if metric == "4xx":
+        return f"sumIf(request_count, {status_col} >= 400 AND {status_col} <= 499)"
+    if metric == "4xx_rate":
+        return (
+            f"if(sum(request_count) = 0, 0.0, "
+            f"sumIf(request_count, {status_col} >= 400 AND {status_col} <= 499) * 100.0 / sum(request_count))"
+        )
+    if metric == "specific_status":
+        return f"sumIf(request_count, {status_col} IN {codes_sql})" if codes else "0"
+    if metric == "specific_status_rate":
+        return (
+            f"if(sum(request_count) = 0, 0.0, "
+            f"sumIf(request_count, {status_col} IN {codes_sql}) * 100.0 / sum(request_count))"
+            if codes
+            else "0.0"
+        )
+    raise ValueError(f"Metric {metric!r} is not supported on request_aggregates")
+
+
+def _agg_hourly_source_sql(
+    client: Any,
+    service_id: str,
+    agg_table: str,
+    agg_fence: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    *,
+    strict_start: bool = False,
+    inclusive_end: bool = True,
+    extra_where: str = "",
+) -> tuple[str, dict[str, Any]] | None:
+    from backend.high_scale.aggregate_query import (
+        can_use_hourly_rollup,
+        hourly_rollup_params,
+        hourly_rollup_sql,
+    )
+    from backend.utils.date_utils import ensure_utc, floor_utc_hour
+
+    start_utc = ensure_utc(start_dt)
+    end_utc = ensure_utc(end_dt)
+    start_floor = start_utc.replace(second=0, microsecond=0)
+    start_min = start_floor + timedelta(minutes=1) if strict_start else start_floor
+    end_floor = end_utc.replace(second=0, microsecond=0)
+    end_excl = (
+        end_floor + timedelta(minutes=1)
+        if inclusive_end
+        else (end_floor if end_floor == end_utc else end_floor + timedelta(minutes=1))
+    )
+    if start_min >= end_excl:
+        return None
+    raw_bounds = can_use_hourly_rollup(client, "request", start_min, end_excl)
+    if raw_bounds is None:
+        return None
+    h_start = raw_bounds[0]
+    h_end = min(raw_bounds[1], floor_utc_hour(end_excl))
+    if h_start >= h_end:
+        return None
+    where_clause = f"dimension='status'{extra_where}"
+    union_sql = hourly_rollup_sql(
+        client,
+        service_id,
+        select="toStartOfHour(bucket_start) AS bucket_start, value, sum(request_count) AS request_count",
+        where=where_clause,
+        group_by="bucket_start, value",
+    )
+    edge_parts: list[str] = []
+    edge_params: dict[str, Any] = {}
+    if start_min < h_start:
+        edge_parts.append("(bucket_start >= {agg_start:DateTime64(3)} AND bucket_start < {h_start:DateTime64(3)})")
+        edge_params["agg_start"] = start_min
+    if h_end < end_excl:
+        edge_parts.append("(bucket_start >= {h_end:DateTime64(3)} AND bucket_start < {agg_end:DateTime64(3)})")
+        edge_params["agg_end"] = end_excl
+    if edge_parts:
+        union_sql += (
+            f" UNION ALL SELECT toStartOfHour(bucket_start) AS bucket_start, value, "
+            f"sum(request_count) AS request_count FROM {agg_table} "
+            f"WHERE service_id={{service_id:String}} AND {where_clause} "
+            f"AND ({' OR '.join(edge_parts)}) AND {agg_fence} "
+            "GROUP BY bucket_start, value"
+        )
+    return union_sql, {**hourly_rollup_params(h_start, h_end), **edge_params}
+
+
 def _ch_scope_clause(eval_scope: str) -> str:
     if eval_scope == "edge":
         return " AND lower(custom_fields['edge']) IN ('true', '1')"
@@ -305,18 +410,36 @@ def _evaluate_alert(
             )
             return False, None, None, None
         client = _resolve_ch_client(service_id)
-        fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+        use_agg = _can_use_request_aggregates(metric, eval_scope, window_min=window)
+        agg_table = ""
+        agg_fence = ""
+        fence = ""
+        if use_agg:
+            from backend.core.clickhouse.constants import request_aggregates_read_table
+
+            agg_table = request_aggregates_read_table()
+            agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+        else:
+            fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
         now_utc = datetime.now(UTC)
         max_ts_dt: datetime | None = _tick_state.get("max_ts") if _tick_state is not None else None
         if max_ts_dt is None:
             if _tick_state is not None and _tick_state.get("no_data"):
                 return False, None, None, None
-            max_rows = client.execute(
-                f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
-                f"WHERE service_id={{service_id:String}} AND {fence} "
-                f"AND event_timestamp >= {{recent_floor:DateTime64(3)}}",
-                {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
-            )
+            if use_agg:
+                max_rows = client.execute(
+                    f"SELECT max(bucket_start) AS max_ts, sum(request_count) AS cnt FROM {agg_table} "
+                    f"WHERE service_id={{service_id:String}} AND dimension='status' AND {agg_fence} "
+                    "AND bucket_start >= toStartOfMinute({recent_floor:DateTime64(3)})",
+                    {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
+                )
+            else:
+                max_rows = client.execute(
+                    f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
+                    f"WHERE service_id={{service_id:String}} AND {fence} "
+                    f"AND event_timestamp >= {{recent_floor:DateTime64(3)}}",
+                    {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
+                )
             if not max_rows or not int(max_rows[0].get("cnt") or 0):
                 if _tick_state is not None:
                     _tick_state["no_data"] = True
@@ -334,17 +457,42 @@ def _evaluate_alert(
             if _tick_state is not None:
                 _tick_state["max_ts"] = max_ts_dt
 
-        agg_expr = _ch_metric_expr(metric, status_codes)
+        agg_expr = _ch_agg_metric_expr(metric, status_codes) if use_agg else _ch_metric_expr(metric, status_codes)
         scope_clause = _ch_scope_clause(eval_scope)
 
         def _query_window(start_dt: datetime, end_dt: datetime) -> tuple[float, int]:
-            rows = client.execute(
-                f"SELECT {agg_expr} AS val, count() AS req_count FROM request_facts "
-                f"WHERE service_id={{service_id:String}} AND {fence} "
-                f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
-                f"{scope_clause}",
-                {"service_id": service_id, "start": start_dt, "end": end_dt},
-            )
+            if use_agg:
+                hourly = _agg_hourly_source_sql(
+                    client,
+                    service_id,
+                    agg_table,
+                    agg_fence,
+                    start_dt,
+                    end_dt,
+                    strict_start=True,
+                    inclusive_end=True,
+                )
+                if hourly is not None:
+                    union_sql, h_params = hourly
+                    rows = client.execute(
+                        f"SELECT {agg_expr} AS val, sum(request_count) AS req_count FROM ({union_sql})",
+                        {"service_id": service_id, "start": start_dt, "end": end_dt, **h_params},
+                    )
+                else:
+                    rows = client.execute(
+                        f"SELECT {agg_expr} AS val, sum(request_count) AS req_count FROM {agg_table} "
+                        f"WHERE service_id={{service_id:String}} AND dimension='status' AND {agg_fence} "
+                        "AND bucket_start > {start:DateTime64(3)} AND bucket_start <= {end:DateTime64(3)}",
+                        {"service_id": service_id, "start": start_dt, "end": end_dt},
+                    )
+            else:
+                rows = client.execute(
+                    f"SELECT {agg_expr} AS val, count() AS req_count FROM request_facts "
+                    f"WHERE service_id={{service_id:String}} AND {fence} "
+                    f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
+                    f"{scope_clause}",
+                    {"service_id": service_id, "start": start_dt, "end": end_dt},
+                )
             row = rows[0] if rows else {}
             return float(row.get("val") or 0.0), int(row.get("req_count") or 0)
 
@@ -386,19 +534,51 @@ def _evaluate_alert(
             if cached_z is not None:
                 mean_float, stddev_val = cached_z
             else:
-                base_rows = client.execute(
-                    f"SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
-                    f"SELECT toStartOfHour(event_timestamp) AS hr, {agg_expr} AS val FROM request_facts "
-                    f"WHERE service_id={{service_id:String}} AND {fence} "
-                    f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}} "
-                    f"AND toHour(event_timestamp) = {{target_hour:UInt8}}{scope_clause} GROUP BY hr)",
-                    {
-                        "service_id": service_id,
-                        "start": max_ts_dt - timedelta(days=days),
-                        "end": max_ts_dt - timedelta(hours=1),
-                        "target_hour": max_ts_dt.hour,
-                    },
-                )
+                base_start = max_ts_dt - timedelta(days=days)
+                base_end = max_ts_dt - timedelta(hours=1)
+                base_params: dict[str, Any] = {
+                    "service_id": service_id,
+                    "start": base_start,
+                    "end": base_end,
+                    "target_hour": max_ts_dt.hour,
+                }
+                if use_agg:
+                    hourly_base = _agg_hourly_source_sql(
+                        client,
+                        service_id,
+                        agg_table,
+                        agg_fence,
+                        base_start,
+                        base_end,
+                        extra_where=" AND toHour(bucket_start) = {target_hour:UInt8}",
+                    )
+                    if hourly_base is not None:
+                        union_sql, h_params = hourly_base
+                        base_rows = client.execute(
+                            "SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                            f"SELECT toStartOfHour(bucket_start) AS hr, {agg_expr} AS val FROM ({union_sql}) "
+                            "GROUP BY hr)",
+                            {**base_params, **h_params},
+                        )
+                    else:
+                        base_rows = client.execute(
+                            "SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                            f"SELECT toStartOfHour(bucket_start) AS hr, {agg_expr} AS val FROM {agg_table} "
+                            f"WHERE service_id={{service_id:String}} AND dimension='status' AND {agg_fence} "
+                            "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
+                            "AND bucket_start <= {end:DateTime64(3)} "
+                            "AND toHour(bucket_start) = {target_hour:UInt8} GROUP BY hr)",
+                            base_params,
+                        )
+                else:
+                    base_rows = client.execute(
+                        f"SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                        f"SELECT toStartOfHour(event_timestamp) AS hr, {agg_expr} AS val FROM request_facts "
+                        f"WHERE service_id={{service_id:String}} AND {fence} "
+                        f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}} "
+                        f"AND toHour(event_timestamp) = {{target_hour:UInt8}}{scope_clause} GROUP BY hr)",
+                        base_params,
+                    )
                 base_row = base_rows[0] if base_rows else {}
                 mean_val = base_row.get("mean_val")
                 if mean_val is None:
@@ -618,18 +798,29 @@ def _preview_alert_series(
         lookback_mins = max(lookback_mins, int(comp_period + window + 60))
     lookback_mins = min(lookback_mins, 720 * 60)
 
+    use_agg = _can_use_request_aggregates(metric, eval_scope)
+    ts_col = "bucket_start" if use_agg else "event_timestamp"
     if lookback_mins <= 180:
-        bucket_expr = "toStartOfMinute(event_timestamp)"
+        bucket_expr = f"toStartOfMinute({ts_col})"
     elif lookback_mins <= 1440:
-        bucket_expr = "toStartOfFifteenMinutes(event_timestamp)"
+        bucket_expr = f"toStartOfFifteenMinutes({ts_col})"
     else:
-        bucket_expr = "toStartOfHour(event_timestamp)"
+        bucket_expr = f"toStartOfHour({ts_col})"
 
-    agg_expr = _ch_metric_expr(metric, status_codes)
+    agg_expr = _ch_agg_metric_expr(metric, status_codes) if use_agg else _ch_metric_expr(metric, status_codes)
     scope_clause = _ch_scope_clause(eval_scope)
 
     client = _resolve_ch_client(service_id)
-    fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+    agg_table = ""
+    agg_fence = ""
+    fence = ""
+    if use_agg:
+        from backend.core.clickhouse.constants import request_aggregates_read_table
+
+        agg_table = request_aggregates_read_table()
+        agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+    else:
+        fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
 
     latest_iso: str | None = None
     anchor_dt: datetime | None = None
@@ -641,14 +832,25 @@ def _preview_alert_series(
         anchor_dt = None
 
     if anchor_dt is None:
-        max_rows = client.execute(
-            f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
-            f"WHERE service_id={{service_id:String}} AND {fence}",
-            {"service_id": service_id},
-        )
-        if max_rows and int(max_rows[0].get("cnt") or 0) > 0 and max_rows[0].get("max_ts"):
-            raw_max = max_rows[0]["max_ts"]
-            anchor_dt = parse_iso_utc(str(raw_max)) if isinstance(raw_max, str) else ensure_utc(raw_max)
+        if use_agg:
+            max_rows = client.execute(
+                f"SELECT bucket_start AS max_ts FROM {agg_table} "
+                f"WHERE service_id={{service_id:String}} AND dimension='status' AND {agg_fence} "
+                "ORDER BY bucket_start DESC LIMIT 1",
+                {"service_id": service_id},
+            )
+            if max_rows and max_rows[0].get("max_ts"):
+                raw_max = max_rows[0]["max_ts"]
+                anchor_dt = parse_iso_utc(str(raw_max)) if isinstance(raw_max, str) else ensure_utc(raw_max)
+        else:
+            max_rows = client.execute(
+                f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
+                f"WHERE service_id={{service_id:String}} AND {fence}",
+                {"service_id": service_id},
+            )
+            if max_rows and int(max_rows[0].get("cnt") or 0) > 0 and max_rows[0].get("max_ts"):
+                raw_max = max_rows[0]["max_ts"]
+                anchor_dt = parse_iso_utc(str(raw_max)) if isinstance(raw_max, str) else ensure_utc(raw_max)
 
     if anchor_dt is None:
         return {
@@ -663,17 +865,43 @@ def _preview_alert_series(
     if clamp_start_dt is not None:
         series_start_dt = max(series_start_dt, clamp_start_dt)
 
-    series_rows = client.execute(
-        f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM request_facts "
-        f"WHERE service_id={{service_id:String}} AND {fence} "
-        f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
-        f"{scope_clause} GROUP BY ts ORDER BY ts ASC",
-        {
-            "service_id": service_id,
-            "start": series_start_dt,
-            "end": anchor_dt,
-        },
-    )
+    def _query_preview_series(start_dt: datetime, end_dt: datetime) -> list[dict[str, Any]]:
+        base_params = {"service_id": service_id, "start": start_dt, "end": end_dt}
+        if use_agg:
+            if lookback_mins > 1440:
+                hourly = _agg_hourly_source_sql(client, service_id, agg_table, agg_fence, start_dt, end_dt)
+                if hourly is not None:
+                    union_sql, h_params = hourly
+                    return list(
+                        client.execute(
+                            f"SELECT toStartOfHour(bucket_start) AS ts, {agg_expr} AS val FROM ({union_sql}) "
+                            "GROUP BY ts ORDER BY ts ASC",
+                            {**base_params, **h_params},
+                        )
+                        or []
+                    )
+            return list(
+                client.execute(
+                    f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM {agg_table} "
+                    f"WHERE service_id={{service_id:String}} AND dimension='status' AND {agg_fence} "
+                    "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
+                    "AND bucket_start <= {end:DateTime64(3)} GROUP BY ts ORDER BY ts ASC",
+                    base_params,
+                )
+                or []
+            )
+        return list(
+            client.execute(
+                f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM request_facts "
+                f"WHERE service_id={{service_id:String}} AND {fence} "
+                f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
+                f"{scope_clause} GROUP BY ts ORDER BY ts ASC",
+                base_params,
+            )
+            or []
+        )
+
+    series_rows = _query_preview_series(series_start_dt, anchor_dt)
     times = [safe_iso(r.get("ts")) for r in series_rows]
     values = [float(r.get("val") or 0.0) for r in series_rows]
     res: dict[str, Any] = {
@@ -688,18 +916,36 @@ def _preview_alert_series(
         base_start_dt = anchor_dt - timedelta(days=days)
         if clamp_start_dt is not None:
             base_start_dt = max(base_start_dt, clamp_start_dt)
-        base_rows = client.execute(
-            f"SELECT toHour(ts) AS hr, avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
-            f"SELECT toStartOfHour(event_timestamp) AS ts, {agg_expr} AS val FROM request_facts "
-            f"WHERE service_id={{service_id:String}} AND {fence} "
-            f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
-            f"{scope_clause} GROUP BY ts) GROUP BY hr",
-            {
-                "service_id": service_id,
-                "start": base_start_dt,
-                "end": anchor_dt - timedelta(hours=1),
-            },
-        )
+        base_end_dt = anchor_dt - timedelta(hours=1)
+        base_params = {"service_id": service_id, "start": base_start_dt, "end": base_end_dt}
+        if use_agg:
+            hourly_base = _agg_hourly_source_sql(client, service_id, agg_table, agg_fence, base_start_dt, base_end_dt)
+            if hourly_base is not None:
+                union_sql, h_params = hourly_base
+                base_rows = client.execute(
+                    "SELECT toHour(ts) AS hr, avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                    f"SELECT toStartOfHour(bucket_start) AS ts, {agg_expr} AS val FROM ({union_sql}) "
+                    "GROUP BY ts) GROUP BY hr",
+                    {**base_params, **h_params},
+                )
+            else:
+                base_rows = client.execute(
+                    "SELECT toHour(ts) AS hr, avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                    f"SELECT toStartOfHour(bucket_start) AS ts, {agg_expr} AS val FROM {agg_table} "
+                    f"WHERE service_id={{service_id:String}} AND dimension='status' AND {agg_fence} "
+                    "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
+                    "AND bucket_start <= {end:DateTime64(3)} GROUP BY ts) GROUP BY hr",
+                    base_params,
+                )
+        else:
+            base_rows = client.execute(
+                f"SELECT toHour(ts) AS hr, avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
+                f"SELECT toStartOfHour(event_timestamp) AS ts, {agg_expr} AS val FROM request_facts "
+                f"WHERE service_id={{service_id:String}} AND {fence} "
+                f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
+                f"{scope_clause} GROUP BY ts) GROUP BY hr",
+                base_params,
+            )
         baseline_map = {
             int(r.get("hr") or 0): (float(r.get("mean_val") or 0.0), float(r.get("stddev_val") or 0.0))
             for r in (base_rows or [])
@@ -721,17 +967,7 @@ def _preview_alert_series(
         hist_start_dt = anchor_dt - timedelta(minutes=lookback_mins + float(comp_period))
         if clamp_start_dt is not None:
             hist_start_dt = max(hist_start_dt, clamp_start_dt)
-        hist_rows = client.execute(
-            f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM request_facts "
-            f"WHERE service_id={{service_id:String}} AND {fence} "
-            f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
-            f"{scope_clause} GROUP BY ts ORDER BY ts ASC",
-            {
-                "service_id": service_id,
-                "start": hist_start_dt,
-                "end": anchor_dt - timedelta(minutes=float(comp_period)),
-            },
-        )
+        hist_rows = _query_preview_series(hist_start_dt, anchor_dt - timedelta(minutes=float(comp_period)))
         hist_map: dict[str, float] = {}
         for r in hist_rows or []:
             ts_val = r.get("ts")

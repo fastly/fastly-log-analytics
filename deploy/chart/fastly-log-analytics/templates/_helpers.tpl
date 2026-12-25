@@ -116,6 +116,10 @@ plus ClickHouse analytical store settings.
 - name: CLICKHOUSE_SECURE
   value: {{ .Values.config.clickhouseSecure | quote }}
 {{- end }}
+{{- if not (kindIs "invalid" .Values.config.highScaleAggV1Write) }}
+- name: HIGH_SCALE_AGG_V1_WRITE
+  value: {{ .Values.config.highScaleAggV1Write | toString | quote }}
+{{- end }}
 {{- if .Values.config.highScaleAggV2DualWrite }}
 - name: HIGH_SCALE_AGG_V2_DUAL_WRITE
   value: "true"
@@ -123,6 +127,10 @@ plus ClickHouse analytical store settings.
 {{- if .Values.config.highScaleAggV2Read }}
 - name: HIGH_SCALE_AGG_V2_READ
   value: "true"
+{{- end }}
+{{- if not (kindIs "invalid" .Values.config.highScalePerfDimsV1Write) }}
+- name: HIGH_SCALE_PERF_DIMS_V1_WRITE
+  value: {{ .Values.config.highScalePerfDimsV1Write | toString | quote }}
 {{- end }}
 {{- if .Values.config.highScalePerfDimsV2DualWrite }}
 - name: HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE

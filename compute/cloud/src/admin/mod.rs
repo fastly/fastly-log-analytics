@@ -4168,8 +4168,16 @@ fn dispatch(
             .maint
             .last_run
             .is_some_and(|last| now < last + schedule::MAINT_BACKLOG_INTERVAL_S);
+    let rum_due_now = due.rum.is_some_and(|_| svc.rum.enabled);
+    let defer_bundle = cron_state.jobs.ingest.more_pending
+        && svc.data_reset.is_none()
+        && cron_state.jobs.maint.last_run.is_some_and(|last| {
+            now < last
+                .saturating_add(schedule::MAINT_INTERVAL_S)
+                .saturating_add(schedule::MAINT_BACKLOG_INTERVAL_S)
+        });
     let stage_body = (due.maint
-        && !(bundle_catchup && due.ingest.is_some() && svc.data_reset.is_none()))
+        && !(bundle_catchup && (due.ingest.is_some() || rum_due_now) && svc.data_reset.is_none()))
     .then(|| {
         serde_json::to_value(stage::StageRequest {
             service_id: svc.service_id.clone(),
@@ -4184,6 +4192,7 @@ fn dispatch(
                 || now < cron_state.delete_history_hold_until,
             allow_reconcile: now >= cron_state.reconcile_next_at
                 || now < cron_state.reconcile_hold_until,
+            defer_bundle,
         })
         .ok()
     })
@@ -4202,6 +4211,7 @@ fn dispatch(
                 compact_only: true,
                 allow_history: false,
                 allow_reconcile: false,
+                defer_bundle: false,
             })
             .ok()
         })
@@ -5240,6 +5250,114 @@ impl CronAuditSnapshot {
     }
 }
 
+pub struct HeaderBadgeSnapshot {
+    pub last_tick: Option<u64>,
+    pub last_ingest_at: Option<String>,
+    pub latest_run_finished_at: Option<String>,
+    pub last_rum_sync_at: Option<String>,
+    pub bundle_health_status: Option<String>,
+}
+
+fn rum_last_run(rum: &schedule::JobState, active_service_id: Option<&str>) -> Option<u64> {
+    rum.service_id
+        .as_deref()
+        .is_none_or(|sid| Some(sid) == active_service_id)
+        .then_some(rum.last_run)
+        .flatten()
+}
+
+fn compute_bundle_health(
+    runtime: &impl Runtime,
+    cron_state: &CronState,
+) -> crate::ingest::bundle::BundleHealth {
+    let state_val = runtime
+        .admin_get(crate::ingest::bundle::STATE_KEY)
+        .ok()
+        .flatten()
+        .map(|r| r.value);
+    let mut health = crate::ingest::bundle::state_health(
+        state_val.as_ref(),
+        runtime.now() as i64,
+        crate::ingest::bundle::BUNDLE_HEALTH_GRACE_S,
+    );
+    if let Some(sb) = cron_state.stage_health.get("summary_bundle") {
+        health.last_run_at = Some(sb.last_run);
+        health.last_outcome = Some(sb.outcome.clone());
+        health.last_error_code = sb.last_error_code.clone();
+        health.last_error_at = sb.last_error_at;
+    }
+    health.failing_stages = CRITICAL_HEALTH_STAGES
+        .iter()
+        .filter(|stage| {
+            cron_state
+                .stage_health
+                .get(**stage)
+                .is_some_and(|h| h.last_error_code.is_some())
+        })
+        .map(|s| (*s).to_owned())
+        .collect();
+    health.status = if health.stuck_partials > 0 || !health.failing_stages.is_empty() {
+        "error"
+    } else if health.behind_hours > 0 {
+        "delayed"
+    } else {
+        "ok"
+    }
+    .to_owned();
+    health
+}
+
+pub fn header_badge_snapshot(
+    runtime: &impl Runtime,
+    active_service: Option<&Service>,
+) -> HeaderBadgeSnapshot {
+    let cron_state: CronState = runtime
+        .admin_get("cron:state")
+        .ok()
+        .flatten()
+        .and_then(|r| serde_json::from_value(r.value).ok())
+        .unwrap_or_default();
+    let cached_sched = runtime
+        .on_log_shield()
+        .then(|| schedule::peek(runtime, schedule::SCHED_KEY))
+        .flatten();
+    let active_service_id = active_service.map(|svc| svc.service_id.as_str());
+    let rum_enabled = active_service.is_some_and(|svc| svc.rum.enabled);
+    let last_ingest_at = active_service_id.and_then(|sid| ingest_time(&cron_state, sid));
+    let latest_run_finished_at = active_service_id.and_then(|sid| {
+        cron_state
+            .runs
+            .iter()
+            .find(|r| r.service_id.as_deref() == Some(sid))
+            .map(|r| r.finished_at.clone())
+    });
+    let last_rum_sync_at = rum_enabled
+        .then(|| {
+            rum_last_run(&cron_state.jobs.rum, active_service_id)
+                .into_iter()
+                .chain(
+                    cached_sched
+                        .as_ref()
+                        .and_then(|sched| rum_last_run(&sched.mirror.jobs.rum, active_service_id)),
+                )
+                .max()
+                .map(rfc3339_from_secs)
+        })
+        .flatten();
+    let bundle_health_status =
+        active_service_id.map(|_| compute_bundle_health(runtime, &cron_state).status);
+    HeaderBadgeSnapshot {
+        last_tick: cached_sched
+            .as_ref()
+            .map(|sched| sched.last_seen)
+            .or(cron_state.last_tick),
+        last_ingest_at,
+        latest_run_finished_at,
+        last_rum_sync_at,
+        bundle_health_status,
+    }
+}
+
 pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
     let cron_state: CronState = runtime
         .admin_get("cron:state")
@@ -5268,71 +5386,20 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
     let last_ingest_at = active_service_id
         .as_deref()
         .and_then(|sid| ingest_time(&cron_state, sid));
-    let rum_last_run = |rum: &schedule::JobState| {
-        rum.service_id
-            .as_deref()
-            .is_none_or(|sid| Some(sid) == active_service_id.as_deref())
-            .then_some(rum.last_run)
-            .flatten()
-    };
     let last_rum_sync_at = rum_enabled
         .then(|| {
-            rum_last_run(&cron_state.jobs.rum)
+            rum_last_run(&cron_state.jobs.rum, active_service_id.as_deref())
                 .into_iter()
-                .chain(
-                    cached_sched
-                        .as_ref()
-                        .and_then(|sched| rum_last_run(&sched.mirror.jobs.rum)),
-                )
+                .chain(cached_sched.as_ref().and_then(|sched| {
+                    rum_last_run(&sched.mirror.jobs.rum, active_service_id.as_deref())
+                }))
                 .max()
                 .map(rfc3339_from_secs)
         })
         .flatten();
     let service_audit = project_service_audit(svc_rec);
-    let active_runs = if let Some(ref sid) = active_service_id {
-        cron_state
-            .runs
-            .into_iter()
-            .filter(|r| r.service_id.as_deref() == Some(sid.as_str()))
-            .collect()
-    } else {
-        Vec::new()
-    };
     let bundle_health = active_service_id.as_ref().map(|_| {
-        let state_val = runtime
-            .admin_get(crate::ingest::bundle::STATE_KEY)
-            .ok()
-            .flatten()
-            .map(|r| r.value);
-        let mut health = crate::ingest::bundle::state_health(
-            state_val.as_ref(),
-            runtime.now() as i64,
-            crate::ingest::bundle::BUNDLE_HEALTH_GRACE_S,
-        );
-        if let Some(sb) = cron_state.stage_health.get("summary_bundle") {
-            health.last_run_at = Some(sb.last_run);
-            health.last_outcome = Some(sb.outcome.clone());
-            health.last_error_code = sb.last_error_code.clone();
-            health.last_error_at = sb.last_error_at;
-        }
-        health.failing_stages = CRITICAL_HEALTH_STAGES
-            .iter()
-            .filter(|stage| {
-                cron_state
-                    .stage_health
-                    .get(**stage)
-                    .is_some_and(|h| h.last_error_code.is_some())
-            })
-            .map(|s| (*s).to_owned())
-            .collect();
-        health.status = if health.stuck_partials > 0 || !health.failing_stages.is_empty() {
-            "error"
-        } else if health.behind_hours > 0 {
-            "delayed"
-        } else {
-            "ok"
-        }
-        .to_owned();
+        let health = compute_bundle_health(runtime, &cron_state);
         for row in &mut schedules {
             if row["task"].as_str() == Some("summary_bundle") {
                 row["behind_hours"] = json!(health.behind_hours);
@@ -5344,6 +5411,15 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
         }
         health
     });
+    let active_runs = if let Some(ref sid) = active_service_id {
+        cron_state
+            .runs
+            .into_iter()
+            .filter(|r| r.service_id.as_deref() == Some(sid.as_str()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     CronAuditSnapshot {
         service_id: active_service_id,
         last_tick: cached_sched

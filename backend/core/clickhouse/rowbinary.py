@@ -246,6 +246,19 @@ _PERFORMANCE_MINUTE_DIMENSIONS_TYPES: dict[str, _Encoder] = {
 }
 
 _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
+    "high_scale_batch_publications": {
+        "batch_id": _enc_str,
+        "service_id": _enc_str,
+        "domain": _enc_str,
+        "generation": _enc_str,
+        "batch_digest": _enc_str,
+        "expected_rows": _enc_u64,
+        "visible_rows": _enc_u64,
+        "quorum_acked": _enc_u8,
+        "publication_state": _enc_pub_state,
+        "manifest_version": _enc_u64,
+        "updated_at": _enc_dt64_ms,
+    },
     "request_facts": _REQUEST_FACTS_TYPES,
     "request_aggregates": _REQUEST_AGGREGATES_TYPES,
     "request_aggregates_v2": _REQUEST_AGGREGATES_TYPES,

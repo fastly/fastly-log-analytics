@@ -792,6 +792,8 @@ def test_get_pop_health_parity_errors_hits_quantiles_and_no_minute_stride(monkey
     end = datetime(2026, 9, 14, 18, 0, tzinfo=UTC)
 
     def responder(sql: str, params: dict[str, Any]):
+        if "/* hs_network:window_rows */" in sql:
+            return []
         if "UNION ALL" in sql:
             return [
                 {
@@ -835,7 +837,7 @@ def test_get_pop_health_parity_errors_hits_quantiles_and_no_minute_stride(monkey
     client = _RecordingClient(responder)
     svc = HighScaleService(service_id="svc-pop-parity", client=client, cursor_secret=b"secret", request_watermark=None)
     resp = get_pop_health(svc, start, end)
-    ((combined_sql, _),) = client.matching("UNION ALL")
+    ((combined_sql, _),) = [(s, p) for s, p in client.matching("UNION ALL") if "/* hs_network:window_rows */" not in s]
     assert "toMinute" not in combined_sql
     _, cacheable_pred = ch_ratio_predicates("hit_ratio", "custom_fields['cache']")
     assert f"toUInt64(countIf({cacheable_pred})) AS cache_cacheable" in combined_sql

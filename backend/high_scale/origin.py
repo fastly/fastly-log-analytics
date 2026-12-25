@@ -80,18 +80,31 @@ _legacy_precheck_cache: BoundedTTLCache[str, tuple[tuple[datetime, datetime], ..
     maxsize=512, ttl_seconds=_LEGACY_PRECHECK_TTL, name="high_scale.origin.legacy_windows"
 )
 CacheRegistry.register("high_scale.origin.legacy_windows", _legacy_precheck_cache)
+_LEGACY_REQUESTS_HOUR_TTL = 3600.0
+_LEGACY_REQUESTS_MAX_SPAN = timedelta(days=35)
+_legacy_requests_hour_cache: BoundedTTLCache[tuple[str, int, Any, int], bool] = BoundedTTLCache(
+    maxsize=4096, ttl_seconds=_LEGACY_REQUESTS_HOUR_TTL, name="high_scale.origin.legacy_requests_hours"
+)
+CacheRegistry.register("high_scale.origin.legacy_requests_hours", _legacy_requests_hour_cache)
 
 
 def _invalidate_legacy_precheck_cache(service_id: str) -> int:
+    cleared = 0
     if not service_id:
-        cleared = len(_legacy_precheck_cache)
+        cleared = len(_legacy_precheck_cache) + len(_legacy_requests_hour_cache)
         _legacy_precheck_cache.clear()
+        _legacy_requests_hour_cache.clear()
         return cleared
     prefix = f"{service_id}:"
     keys = [k for k in _legacy_precheck_cache.keys() if k.startswith(prefix)]
     for k in keys:
         _legacy_precheck_cache.pop(k, None)
-    return len(keys)
+        cleared += 1
+    hour_keys = [k for k in _legacy_requests_hour_cache.keys() if k[0] == service_id]
+    for hk in hour_keys:
+        _legacy_requests_hour_cache.pop(hk, None)
+        cleared += 1
+    return cleared
 
 
 register_service_cache_invalidator(_invalidate_legacy_precheck_cache, on_ingest=False)
@@ -201,6 +214,138 @@ _LATENCY_DIMENSIONS = {
 class FactsScope:
     base: str
     params: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _MinuteEdges:
+    slices: tuple[tuple[datetime, datetime], ...]
+    proj_start: str | None
+    proj_end: str | None
+
+
+def _split_minute_edges(start_time: str | None, end_time: str | None) -> tuple[bool, _MinuteEdges | None]:
+    """Return ``(use_full_facts, edges)`` for an unfiltered query with optional sub-minute bounds."""
+    start, end = range_value(start_time), range_value(end_time)
+    start_utc = ensure_utc(start) if start is not None else None
+    end_utc = ensure_utc(end) if end is not None else None
+    slices: list[tuple[datetime, datetime]] = []
+    int_start = start_utc
+    int_end = end_utc
+    if start_utc is not None and (start_utc.second or start_utc.microsecond):
+        int_start = start_utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        slices.append((start_utc, int_start))
+    if end_utc is not None and (end_utc.second or end_utc.microsecond):
+        int_end = end_utc.replace(second=0, microsecond=0)
+        slices.append((int_end, end_utc))
+    if not slices:
+        return False, None
+    if int_start is not None and int_end is not None and int_start >= int_end:
+        return True, None
+    return False, _MinuteEdges(
+        slices=tuple(slices),
+        proj_start=int_start.isoformat() if int_start is not None else None,
+        proj_end=int_end.isoformat() if int_end is not None else None,
+    )
+
+
+def _edge_time_clause(slices: tuple[tuple[datetime, datetime], ...], params: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for idx, (lo, hi) in enumerate(slices):
+        lo_k, hi_k = f"edge_{idx}_s", f"edge_{idx}_e"
+        params[lo_k] = lo
+        params[hi_k] = hi
+        parts.append(f"(event_timestamp >= {{{lo_k}:DateTime64(3)}} AND event_timestamp < {{{hi_k}:DateTime64(3)}})")
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+
+
+def _hybrid_proj_where(proj_where: str, epoch_pairs: list[tuple[int, int]]) -> str:
+    if not epoch_pairs:
+        return proj_where
+    return f"{proj_where} AND NOT ({pk_range_or_expr(epoch_pairs, column='bucket_start')})"
+
+
+def _check_legacy_requests(
+    service: HighScaleService,
+    start_time: str | None,
+    end_time: str | None,
+    *,
+    is_real_ch: bool,
+) -> list[dict[str, Any]]:
+    bounds = _valid_utc_range(start_time, end_time) if is_real_ch else None
+    if bounds is None or (bounds[1] - bounds[0]) > _LEGACY_REQUESTS_MAX_SPAN:
+        leg_where, leg_params = build_published_facts_where(
+            service.service_id, start_time, end_time, end_inclusive=False
+        )
+        return service.client.execute(
+            "/* origin:legacy_requests */ SELECT 1 AS legacy FROM request_facts "
+            f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
+            leg_params,
+        )
+    range_start, range_end = bounds
+    cutoff = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    first_full = (
+        range_start
+        if range_start.minute == 0 and range_start.second == 0 and range_start.microsecond == 0
+        else range_start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    )
+    last_full_end = min(range_end.replace(minute=0, second=0, microsecond=0), cutoff)
+    cid = client_cache_token(service.client)
+    wm_ep = _watermark_epoch(service)
+    uncached_spans: list[tuple[datetime, datetime]] = []
+    uncached_hours: list[tuple[datetime, tuple[str, int, Any, int]]] = []
+    if first_full < last_full_end:
+        if range_start < first_full:
+            uncached_spans.append((range_start, first_full))
+        hr = first_full
+        while hr < last_full_end:
+            hr_end = hr + timedelta(hours=1)
+            cache_key = (service.service_id, cid, wm_ep, int(hr.timestamp()))
+            cached = _legacy_requests_hour_cache.get(cache_key)
+            if cached is True:
+                return [{"legacy": 1}]
+            if cached is None:
+                uncached_spans.append((hr, hr_end))
+                uncached_hours.append((hr, cache_key))
+            hr = hr_end
+        if last_full_end < range_end:
+            uncached_spans.append((last_full_end, range_end))
+    else:
+        uncached_spans.append((range_start, range_end))
+    if not uncached_spans:
+        return []
+    collapsed = _collapse_legacy_windows(uncached_spans)
+    if len(collapsed) == 1 and collapsed[0] == (range_start, range_end):
+        leg_where, leg_params = build_published_facts_where(
+            service.service_id, start_time, end_time, end_inclusive=False
+        )
+    else:
+        base_where, leg_params = build_published_facts_where(service.service_id, None, None, end_inclusive=False)
+        range_parts: list[str] = []
+        for idx, (lo, hi) in enumerate(collapsed):
+            lo_k, hi_k = f"lr_{idx}_s", f"lr_{idx}_e"
+            leg_params[lo_k] = lo
+            leg_params[hi_k] = hi
+            range_parts.append(
+                f"(event_timestamp >= {{{lo_k}:DateTime64(3)}} AND event_timestamp < {{{hi_k}:DateTime64(3)}})"
+            )
+        time_sql = range_parts[0] if len(range_parts) == 1 else f"({' OR '.join(range_parts)})"
+        leg_where = f"{base_where} AND {time_sql}"
+    rows = service.client.execute(
+        "/* origin:legacy_requests */ SELECT toStartOfHour(event_timestamp) AS hr FROM request_facts "
+        f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
+        leg_params,
+    )
+    if rows:
+        hr_dt = _utc_minute_bound(rows[0].get("hr"))
+        if hr_dt is not None:
+            hit_hr = hr_dt.replace(minute=0, second=0, microsecond=0)
+            hit_key = next((ck for h, ck in uncached_hours if h == hit_hr), None)
+            if hit_key is not None:
+                _legacy_requests_hour_cache.set(hit_key, True)
+        return [{"legacy": 1}]
+    for _, cache_key in uncached_hours:
+        _legacy_requests_hour_cache.set(cache_key, False)
+    return []
 
 
 def _facts_scope_sql(
@@ -495,7 +640,16 @@ def _legacy_facts_scope(
     epoch_pairs: list[tuple[int, int]],
     *,
     summary_only: bool = False,
+    edges: _MinuteEdges | None = None,
 ) -> FactsScope:
+    if edges is not None:
+        edge_params: dict[str, Any] = {}
+        edge_sql = _edge_time_clause(edges.slices, edge_params)
+        win_sql = (
+            f"({pk_range_or_expr(epoch_pairs, column='event_timestamp')} OR {edge_sql})" if epoch_pairs else edge_sql
+        )
+        scope = _facts_scope_sql(service, None, None, filters, extra_prewhere=(win_sql,), summary_only=summary_only)
+        return FactsScope(scope.base, {**scope.params, **edge_params})
     win_sql = pk_range_or_expr(epoch_pairs, column="event_timestamp")
     return _facts_scope_sql(
         service, start_time, end_time, filters, extra_prewhere=(win_sql,), summary_only=summary_only
@@ -739,7 +893,7 @@ def _hybrid_summary_and_timeseries(
             ttlb_levels = (*ttlb_levels, level)
             value_idx = len(ttlb_levels) - 1
     proj_where, proj_params = _where(service.service_id, "origin_summary", start_time, end_time)
-    proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
+    proj_where_eff = _hybrid_proj_where(proj_where, epoch_pairs)
     params = {**proj_params, **facts.params, "bucket_minutes": int(req.bucket_minutes)}
     proj_leg = (
         "SELECT capture_v1 AS captured, "
@@ -749,7 +903,7 @@ def _hybrid_summary_and_timeseries(
         "ttlb_sk_v, CAST(ttlb_sk_w, 'Array(UInt64)') AS ttlb_sk_w, "
         "overhead_sk_v, CAST(overhead_sk_w, 'Array(UInt64)') AS overhead_sk_w, "
         "origin_bytes_sk_v, CAST(origin_bytes_sk_w, 'Array(UInt64)') AS origin_bytes_sk_w "
-        f"FROM origin_minute_summary WHERE {proj_where} AND NOT ({proj_excl})"
+        f"FROM origin_minute_summary WHERE {proj_where_eff}"
     )
     facts_leg = (
         "SELECT capture_v1 AS captured, time, requests, misses, passes, origin_5xx, status_count, "
@@ -866,7 +1020,7 @@ def _hybrid_summary(
     epoch_pairs: list[tuple[int, int]],
 ) -> dict[str, Any]:
     proj_where, proj_params = _where(service.service_id, "origin_summary", start_time, end_time)
-    proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
+    proj_where_eff = _hybrid_proj_where(proj_where, epoch_pairs)
     params = {**proj_params, **facts.params}
     facts_leg = (
         "SELECT capture_v1 AS captured, requests, misses, passes, origin_5xx, status_count, "
@@ -915,7 +1069,7 @@ def _hybrid_summary(
         "ttlb_sk_v, CAST(ttlb_sk_w, 'Array(UInt64)') AS ttlb_sk_w, "
         "overhead_sk_v, CAST(overhead_sk_w, 'Array(UInt64)') AS overhead_sk_w, "
         "origin_bytes_sk_v, CAST(origin_bytes_sk_w, 'Array(UInt64)') AS origin_bytes_sk_w "
-        f"FROM origin_minute_summary WHERE {proj_where} AND NOT ({proj_excl})"
+        f"FROM origin_minute_summary WHERE {proj_where_eff}"
     )
     rows = service.client.execute(
         "/* origin:summary */ SELECT "
@@ -1002,7 +1156,7 @@ def _hybrid_timeseries(
 ) -> dict[str, Any]:
     fact_col, metric_column, level = _resolve_timeseries_metric(req)
     proj_where, proj_params = _where(service.service_id, "origin_summary", start_time, end_time)
-    proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
+    proj_where_eff = _hybrid_proj_where(proj_where, epoch_pairs)
     params = {**proj_params, **facts.params, "bucket_minutes": int(req.bucket_minutes)}
     proj_leg = (
         "SELECT capture_v1, "
@@ -1010,7 +1164,7 @@ def _hybrid_timeseries(
         "misses AS miss_count, "
         f"{metric_column}_sk_v AS value_sk_v, "
         f"CAST({metric_column}_sk_w, 'Array(UInt64)') AS value_sk_w "
-        f"FROM origin_minute_summary WHERE {proj_where} AND NOT ({proj_excl})"
+        f"FROM origin_minute_summary WHERE {proj_where_eff}"
     )
     facts_leg = (
         "SELECT capture_v1, time, miss_count, val_m.1 AS value_sk_v, val_m.2 AS value_sk_w "
@@ -1410,8 +1564,7 @@ def _hybrid_dim_source(
     epoch_pairs: list[tuple[int, int]],
     dimensions: list[str],
 ) -> str:
-    proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
-    proj_inner = _dimension_source(f"{proj_where} AND NOT ({proj_excl})", dim_placeholders)
+    proj_inner = _dimension_source(_hybrid_proj_where(proj_where, epoch_pairs), dim_placeholders)
     proj_leg = (
         "SELECT dimension, value, capture_v1, requests, origin_5xx, "
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w "
@@ -1746,15 +1899,30 @@ def origin_aggregates(
     def _compute() -> dict[str, Any]:
         trace = HighScaleSections(service.service_id, "origin")
         filter_sql, _ = build_clickhouse_filters(req.filters)
-        partial_minutes = any(
-            bound is not None and (bound.second or bound.microsecond)
-            for bound in (range_value(start_time), range_value(end_time))
-        )
-        facts = (
-            _facts_scope(service, start_time, end_time, req.filters, summary_only=sections <= _SUMMARY_SECTIONS)
-            if filter_sql != "1=1" or partial_minutes
-            else None
-        )
+        edges: _MinuteEdges | None = None
+        if filter_sql != "1=1":
+            facts: FactsScope | None = _facts_scope(
+                service, start_time, end_time, req.filters, summary_only=sections <= _SUMMARY_SECTIONS
+            )
+        elif is_real_ch:
+            use_full_facts_for_edges, edges = _split_minute_edges(start_time, end_time)
+            facts = (
+                _facts_scope(service, start_time, end_time, req.filters, summary_only=sections <= _SUMMARY_SECTIONS)
+                if use_full_facts_for_edges
+                else None
+            )
+        else:
+            partial_minutes = any(
+                bound is not None and (bound.second or bound.microsecond)
+                for bound in (range_value(start_time), range_value(end_time))
+            )
+            facts = (
+                _facts_scope(service, start_time, end_time, req.filters, summary_only=sections <= _SUMMARY_SECTIONS)
+                if partial_minutes
+                else None
+            )
+        proj_start_time = edges.proj_start if edges is not None else start_time
+        proj_end_time = edges.proj_end if edges is not None else end_time
 
         _DIM_SECTION_MAP = (
             ("slow_urls", "url"),
@@ -1789,8 +1957,8 @@ def origin_aggregates(
                     service,
                     marker=marker,
                     dimension=dimension,
-                    start_time=start_time,
-                    end_time=end_time,
+                    start_time=proj_start_time,
+                    end_time=proj_end_time,
                     limit=limit,
                     having=having,
                     legacy_event=dims_legacy_ev,
@@ -1860,7 +2028,7 @@ def origin_aggregates(
                         (
                             "summary_ts",
                             lambda: _hybrid_summary_and_timeseries(
-                                service, req, start_time, end_time, h_scope, h_pairs
+                                service, req, proj_start_time, proj_end_time, h_scope, h_pairs
                             ),
                         )
                     )
@@ -1869,7 +2037,7 @@ def origin_aggregates(
                         (
                             "summary_ts",
                             lambda: _summary_and_timeseries(
-                                service, req, start_time, end_time, legacy_event=summary_legacy_ev
+                                service, req, proj_start_time, proj_end_time, legacy_event=summary_legacy_ev
                             ),
                         )
                     )
@@ -1879,10 +2047,12 @@ def origin_aggregates(
                         (
                             "summary",
                             lambda: (
-                                _hybrid_summary(service, start_time, end_time, hybrid[0], hybrid[1])
+                                _hybrid_summary(service, proj_start_time, proj_end_time, hybrid[0], hybrid[1])
                                 if hybrid is not None
                                 else (
-                                    _origin_summary(service, start_time, end_time, legacy_event=summary_legacy_ev)
+                                    _origin_summary(
+                                        service, proj_start_time, proj_end_time, legacy_event=summary_legacy_ev
+                                    )
                                     if facts_scope is None
                                     else _facts_summary(service, facts_scope)
                                 )
@@ -1894,10 +2064,12 @@ def origin_aggregates(
                         (
                             "timeseries",
                             lambda: (
-                                _hybrid_timeseries(service, req, start_time, end_time, hybrid[0], hybrid[1])
+                                _hybrid_timeseries(service, req, proj_start_time, proj_end_time, hybrid[0], hybrid[1])
                                 if hybrid is not None
                                 else (
-                                    _timeseries(service, req, start_time, end_time, legacy_event=summary_legacy_ev)
+                                    _timeseries(
+                                        service, req, proj_start_time, proj_end_time, legacy_event=summary_legacy_ev
+                                    )
                                     if facts_scope is None
                                     else _facts_timeseries(service, facts_scope, req)
                                 )
@@ -1928,8 +2100,8 @@ def origin_aggregates(
                         lambda: _dimensions_batch_rows(
                             service,
                             dimensions=batched_dims,
-                            start_time=start_time,
-                            end_time=end_time,
+                            start_time=proj_start_time,
+                            end_time=proj_end_time,
                             min_requests=min_requests,
                             per_dim_limit=per_dim_limit,
                             legacy_event=dims_legacy_ev,
@@ -1944,7 +2116,12 @@ def origin_aggregates(
                             "slow_urls",
                             lambda: (
                                 _slow_urls(
-                                    service, req, start_time, end_time, legacy_event=dims_legacy_ev, hybrid=hybrid
+                                    service,
+                                    req,
+                                    proj_start_time,
+                                    proj_end_time,
+                                    legacy_event=dims_legacy_ev,
+                                    hybrid=hybrid,
                                 )
                                 if facts_scope is None
                                 else _facts_slow_urls(service, facts_scope, req)
@@ -1956,7 +2133,13 @@ def origin_aggregates(
                         (
                             "status_codes",
                             lambda: (
-                                _status_codes(service, start_time, end_time, legacy_event=dims_legacy_ev, hybrid=hybrid)
+                                _status_codes(
+                                    service,
+                                    proj_start_time,
+                                    proj_end_time,
+                                    legacy_event=dims_legacy_ev,
+                                    hybrid=hybrid,
+                                )
                                 if facts_scope is None
                                 else _facts_status_codes(service, facts_scope)
                             ),
@@ -2075,8 +2258,8 @@ def origin_aggregates(
         def _use_full_facts(group_windows: list[tuple[datetime, datetime]]) -> bool:
             return (
                 not group_windows
-                or _covers_full_window(group_windows, start_time, end_time)
-                or _is_majority_legacy(group_windows, start_time, end_time)
+                or _covers_full_window(group_windows, proj_start_time, proj_end_time)
+                or _is_majority_legacy(group_windows, proj_start_time, proj_end_time)
             )
 
         approx = _APPROX if facts is None else _NOT_APPROX
@@ -2091,14 +2274,14 @@ def origin_aggregates(
         if (
             facts is None
             and is_real_ch
-            and start_time is not None
-            and end_time is not None
-            and _valid_utc_range(start_time, end_time) is not None
+            and proj_start_time is not None
+            and proj_end_time is not None
+            and _valid_utc_range(proj_start_time, proj_end_time) is not None
         ):
             pre_sum_windows, pre_dims_windows = _legacy_windows_cached(
                 service,
-                start_time,
-                end_time,
+                proj_start_time,
+                proj_end_time,
                 include_summary=bool(sum_secs_all),
                 include_dimensions=bool(dim_secs_all),
                 trace=trace,
@@ -2124,10 +2307,16 @@ def origin_aggregates(
                         g_facts, _NOT_APPROX, None, None, include_sections=g_secs
                     )
                     g_src, g_fm = "fact", True
-                elif g_mode == "hybrid":
+                elif g_mode == "hybrid" or edges is not None:
                     g_pairs = [(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in g_wins]
                     g_hf = _legacy_facts_scope(
-                        service, start_time, end_time, req.filters, g_pairs, summary_only=g_summary_only
+                        service,
+                        proj_start_time,
+                        proj_end_time,
+                        req.filters,
+                        g_pairs,
+                        summary_only=g_summary_only,
+                        edges=edges,
                     )
                     g_tasks, g_db, g_fst, g_pst = _build_tasks(
                         None, _APPROX, None, None, hybrid=(g_hf, g_pairs), include_sections=g_secs
@@ -2153,17 +2342,10 @@ def origin_aggregates(
                 bool(dim_secs_all) and dim_mode != "full_facts"
             )
             if need_legacy_requests:
-                leg_where, leg_params = build_published_facts_where(
-                    service.service_id, start_time, end_time, end_inclusive=False
-                )
                 tasks.append(
                     (
                         "legacy_requests",
-                        lambda: service.client.execute(
-                            "/* origin:legacy_requests */ SELECT 1 AS legacy FROM request_facts "
-                            f"PREWHERE capture_v1 = 0 AND {leg_where} LIMIT 1",
-                            leg_params,
-                        ),
+                        lambda: _check_legacy_requests(service, start_time, end_time, is_real_ch=is_real_ch),
                     )
                 )
                 task_sources["legacy_requests"] = "fact"

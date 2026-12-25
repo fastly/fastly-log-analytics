@@ -1152,3 +1152,200 @@ def test_origin_legacy_precheck_skips_projection_and_caches_per_table(tmp_path: 
         assert r_san["summary"]["_approx"] is True
     finally:
         db.close()
+
+
+def test_origin_partial_minute_splits_projection_and_edge_facts(tmp_path: Path) -> None:
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+    p_start = base + timedelta(seconds=15, milliseconds=250)
+    p_end = base + timedelta(minutes=5, seconds=45, milliseconds=750)
+    rows = [
+        _event(base + timedelta(seconds=5), "/before", ottfb=99_000.0, ost=503, pop="EWR"),
+        _event(base + timedelta(seconds=20), "/lead", ottfb=12_000.0, ost=200, pop="IAD"),
+        _event(base + timedelta(minutes=1, seconds=10), "/mid", ottfb=20_000.0, ost=200, pop="SJC"),
+        _event(base + timedelta(minutes=2, seconds=10), "/mid", ottfb=30_000.0, ost=502, pop="SJC", edge=False),
+        _event(base + timedelta(minutes=3, seconds=10), "/mid", ottfb=40_000.0, ost=200, pop="IAD"),
+        _event(base + timedelta(minutes=5, seconds=20), "/trail", ottfb=50_000.0, ost=200, pop="DEN"),
+        _event(base + timedelta(minutes=5, seconds=50), "/after", ottfb=88_000.0, ost=500, pop="LAX"),
+    ]
+    req = OriginAggregatesRequest(
+        bucket_minutes=5,
+        slow_urls_min_requests=1,
+        slow_urls_limit=20,
+        pop_latency_limit=20,
+        ip_health_limit=20,
+        timeseries_metric="ttfb",
+        timeseries_percentile="p95",
+    )
+    db = _init_db(tmp_path / "partial-origin", "svc-partial-v2")
+    try:
+        _seed_dataset(db, "svc-partial-v2", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(
+            db,
+            "svc-partial-mixed",
+            rows,
+            legacy_summary_minutes={base + timedelta(minutes=2)},
+            legacy_dim_minutes={base + timedelta(minutes=2)},
+        )
+
+        # Pure v2 interior + clipped sub-minute edges avoids full-window facts queries.
+        c_split = _RecordingClient(db, real_ch=True)
+        r_split = origin_aggregates(
+            make_ch_test_service(c_split, "svc-partial-v2", b""),
+            req,
+            p_start.isoformat(),
+            p_end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        c_full = _RecordingClient(db, real_ch=False)
+        r_full = origin_aggregates(
+            make_ch_test_service(c_full, "svc-partial-v2", b""),
+            req,
+            p_start.isoformat(),
+            p_end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        assert not any("origin:facts_summary_ts" in s or "origin:facts_dimensions_batch" in s for s in c_split.calls)
+        assert any("origin:summary_ts" in s and "origin_minute_summary" in s for s in c_split.calls)
+        assert any("origin:dimensions_batch" in s and "origin_minute_dimensions" in s for s in c_split.calls)
+        assert r_split["summary"]["_approx"] is True
+        assert r_split["summary"]["total_misses"] == r_full["summary"]["total_misses"] == 5
+        assert r_split["summary"]["origin_error_rate"] == pytest.approx(r_full["summary"]["origin_error_rate"])
+        assert {(r["status"], r["count"]) for r in r_split["status_codes"]["rows"]} == {
+            (200, 4),
+            (502, 1),
+        }
+        assert {r["url"] for r in r_split["slow_urls"]["rows"]} == {"/lead", "/mid", "/trail"}
+        assert {r["pop"] for r in r_split["pop_latency"]["rows"]} == {"IAD", "SJC", "DEN"}
+        assert r_split["path_breakdown"]["shielding_detected"] is True
+        assert [(p["time"].replace(".000Z", "Z"), p["miss_count"]) for p in r_split["timeseries"]["series"]] == [
+            (p["time"].replace(".000Z", "Z"), p["miss_count"]) for p in r_full["timeseries"]["series"]
+        ]
+
+        # Mixed legacy interior minute + sub-minute edges combines disjointly without param collision.
+        _origin_memo.cache.clear()
+        c_mix = _RecordingClient(db, real_ch=True)
+        r_mix = origin_aggregates(
+            make_ch_test_service(c_mix, "svc-partial-mixed", b""),
+            req,
+            p_start.isoformat(),
+            p_end.isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        assert r_mix["summary"]["total_misses"] == 5
+        assert {(r["status"], r["count"]) for r in r_mix["status_codes"]["rows"]} == {(200, 4), (502, 1)}
+        assert {r["url"] for r in r_mix["slow_urls"]["rows"]} == {"/lead", "/mid", "/trail"}
+
+        # Window with no whole-minute interior still takes exact full-facts path.
+        _origin_memo.cache.clear()
+        c_narrow = _RecordingClient(db, real_ch=True)
+        origin_aggregates(
+            make_ch_test_service(c_narrow, "svc-partial-v2", b""),
+            req,
+            (base + timedelta(seconds=15)).isoformat(),
+            (base + timedelta(minutes=1, seconds=45)).isoformat(),
+            sections=_ALL_SECTIONS,
+        )
+        assert any("origin:facts_summary_ts" in s for s in c_narrow.calls)
+        assert any("origin:facts_dimensions_batch" in s for s in c_narrow.calls)
+    finally:
+        db.close()
+
+
+def test_origin_legacy_requests_caches_completed_hours_and_detects_gaps(tmp_path: Path) -> None:
+    from backend.high_scale.origin import _legacy_precheck_cache, _legacy_requests_hour_cache
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    _origin_memo.cache.clear()
+    _legacy_precheck_cache.clear()
+    _legacy_requests_hour_cache.clear()
+    # Completed hours strictly in the past relative to UTC now and within the 30-day TTL.
+    base = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    end = base + timedelta(hours=4)
+    rows = [_event(base + timedelta(hours=i, minutes=10), "/ok", ottfb=15_000.0) for i in range(4)]
+    req = OriginAggregatesRequest(bucket_minutes=60, slow_urls_min_requests=1)
+    db = _init_db(tmp_path / "legreq-origin", "svc-lr-clean")
+    try:
+        _seed_dataset(db, "svc-lr-clean", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(
+            db,
+            "svc-lr-gap",
+            rows,
+            legacy_summary_minutes=set(),
+            legacy_dim_minutes=set(),
+            poison_facts_rows=[
+                _event(
+                    base + timedelta(hours=2, minutes=5), "/unproj", ottfb=None, ost=None, cache="HIT", capture_mask=0
+                )
+            ],
+        )
+
+        c_clean = _RecordingClient(db, real_ch=True)
+        svc_clean = make_ch_test_service(c_clean, "svc-lr-clean", b"")
+        r1 = origin_aggregates(svc_clean, req, base.isoformat(), end.isoformat(), sections={"summary"})
+        assert r1["has_data"] is True
+        assert sum("origin:legacy_requests" in s for s in c_clean.calls) == 1
+
+        # Sub-window strictly within cached completed hours emits zero legacy_requests queries.
+        _origin_memo.cache.clear()
+        r2 = origin_aggregates(
+            svc_clean,
+            req,
+            (base + timedelta(hours=1)).isoformat(),
+            (base + timedelta(hours=3)).isoformat(),
+            sections={"summary"},
+        )
+        assert r2["has_data"] is True
+        assert sum("origin:legacy_requests" in s for s in c_clean.calls) == 1
+
+        # Ingest invalidation leaves completed-hour cache warm; scope="all" clears it.
+        _origin_memo.cache.clear()
+        invalidate_service_cache("svc-lr-clean", scope="ingest")
+        origin_aggregates(svc_clean, req, base.isoformat(), end.isoformat(), sections={"summary"})
+        assert sum("origin:legacy_requests" in s for s in c_clean.calls) == 1
+
+        # Partial-hour edges around cached completed hours on the same client only query the two partial edge spans.
+        _origin_memo.cache.clear()
+        calls_before_shift = len(c_clean.calls)
+        origin_aggregates(
+            svc_clean,
+            req,
+            (base + timedelta(minutes=30)).isoformat(),
+            (end + timedelta(minutes=30)).isoformat(),
+            sections={"summary"},
+        )
+        lr_calls = [s for s in c_clean.calls[calls_before_shift:] if "origin:legacy_requests" in s]
+        assert len(lr_calls) == 1
+        assert "lr_0_s" in lr_calls[0] and "lr_1_s" in lr_calls[0]
+
+        # Different client misses cache (client token isolation).
+        _origin_memo.cache.clear()
+        c_other = _RecordingClient(db, real_ch=True)
+        origin_aggregates(
+            make_ch_test_service(c_other, "svc-lr-clean", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections={"summary"},
+        )
+        assert sum("origin:legacy_requests" in s for s in c_other.calls) == 1
+
+        _origin_memo.cache.clear()
+        invalidate_service_cache("svc-lr-clean", scope="all")
+        origin_aggregates(svc_clean, req, base.isoformat(), end.isoformat(), sections={"summary"})
+        assert sum("origin:legacy_requests" in s for s in c_clean.calls) == 3
+
+        # Unprojected capture_v1=0 row in a completed hour is detected, suppresses window, and caches True.
+        _origin_memo.cache.clear()
+        c_gap = _RecordingClient(db, real_ch=True)
+        svc_gap = make_ch_test_service(c_gap, "svc-lr-gap", b"")
+        g1 = origin_aggregates(svc_gap, req, base.isoformat(), end.isoformat(), sections={"summary"})
+        assert g1["has_data"] is False
+        assert sum("origin:legacy_requests" in s for s in c_gap.calls) == 1
+
+        _origin_memo.cache.clear()
+        g2 = origin_aggregates(svc_gap, req, base.isoformat(), end.isoformat(), sections={"summary"})
+        assert g2["has_data"] is False
+        assert sum("origin:legacy_requests" in s for s in c_gap.calls) == 1
+    finally:
+        db.close()

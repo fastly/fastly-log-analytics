@@ -1161,6 +1161,7 @@ pub(super) fn maintenance_stage(
     start: usize,
     allow_history: bool,
     allow_reconcile: bool,
+    defer_bundle: bool,
 ) -> MaintOutcome {
     let buffer = LogBuffer::new(&tick.service.service_id, &format!("{}-maint", tick.run_id));
     let store = Store {
@@ -1234,6 +1235,7 @@ pub(super) fn maintenance_stage(
                 &store,
                 &mut outcome.worker_executions_metrics,
                 &mut outcome.usage_rows,
+                defer_bundle,
             ),
             6 => reset::reset_stage(&store),
             7 => ngwaf_bots_stage(&store),
@@ -2485,6 +2487,7 @@ fn bundle_stage<R: Runtime>(
     store: &Store<'_, R>,
     worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
     usage_rows: &mut Vec<Value>,
+    defer_bundle: bool,
 ) -> Option<StageRow> {
     let runtime = store.runtime;
     let reserve = bundle::STAGE_CALL_RESERVE.max(TAIL + 1);
@@ -2604,7 +2607,8 @@ fn bundle_stage<R: Runtime>(
             let mut passes = 1u32;
             let mut worker_vcpu = 0u64;
             let first_worker = worker_metrics.len();
-            while passes <= MAX_BUNDLE_WORKER_PASSES
+            while !defer_bundle
+                && passes <= MAX_BUNDLE_WORKER_PASSES
                 && any_pending(
                     &req_report,
                     cmcd_report.as_ref(),
@@ -3999,7 +4003,7 @@ mod tests {
         };
         let mut metrics = Vec::new();
         let mut usage_rows = Vec::new();
-        let row = bundle_stage(&store, &mut metrics, &mut usage_rows).unwrap();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows, false).unwrap();
         assert_eq!(
             row.details.as_ref().unwrap()["passes"],
             3,
@@ -4314,7 +4318,7 @@ mod tests {
         };
         let mut metrics = Vec::new();
         let mut usage_rows = Vec::new();
-        let row = bundle_stage(&store, &mut metrics, &mut usage_rows).unwrap();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows, false).unwrap();
         assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
         let bodies = rt.worker_bodies.borrow();
         assert_eq!(bodies.len(), 2);
@@ -4538,7 +4542,7 @@ mod tests {
         };
         let mut metrics = Vec::new();
         let mut usage_rows = Vec::new();
-        let row = bundle_stage(&store, &mut metrics, &mut usage_rows).unwrap();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows, false).unwrap();
         assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
         assert_eq!(row.details.as_ref().unwrap()["cas_conflicts"], 3);
         assert_eq!(row.details.as_ref().unwrap()["cmcd"]["cas_conflicts"], 3);

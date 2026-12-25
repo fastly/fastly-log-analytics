@@ -1551,7 +1551,9 @@ def security_aggregates(
         if need_stride and is_real_ch:
             from backend.high_scale.network import _hs_estimated_window_rows, _network_row_count_stride
 
-            est_rows = _hs_estimated_window_rows(service.client, service.service_id, scope.start, scope.end)
+            est_rows = _hs_estimated_window_rows(
+                service.client, service.service_id, scope.start, scope.end, query_aggregates=True
+            )
             if est_rows is not None:
                 row_stride = _network_row_count_stride(est_rows)
                 if row_stride > 1:
