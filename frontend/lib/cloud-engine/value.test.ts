@@ -444,6 +444,58 @@ describe("Feature F22 — Fastly Value cloud-engine", () => {
     }
   });
 
+  it("handles normalized content_type='image' with URL-extension fallback alongside legacy image/* in raw and chunked scans", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (
+          scoped_key, ts_ms, "timestamp", resp_bytes, content_type, url, io_output_format
+        ) VALUES
+          ('ct-norm', 1700000000000, epoch_ms(1700000000000), 60000, 'image', '/a.png', NULL),
+          ('ct-norm', 1700000001000, epoch_ms(1700000001000), 70000, 'image', '/b.webp', NULL),
+          ('ct-norm', 1700000002000, epoch_ms(1700000002000), 80000, 'image', '/c.jpg', NULL),
+          ('ct-norm', 1700000003000, epoch_ms(1700000003000), 55000, 'image', '/d.avif', NULL),
+          ('ct-norm', 1700000004000, epoch_ms(1700000004000), 65000, 'image', '/e.gif', NULL),
+          ('ct-norm', 1700000005000, epoch_ms(1700000005000), 10000, 'image', '/f.svg', NULL),
+          ('ct-norm', 1700000006000, epoch_ms(1700000006000), 90000, 'image', '/img-no-ext', NULL),
+          ('ct-norm', 1700000007000, epoch_ms(1700000007000), 20000, 'image/webp', '/legacy-no-ext', NULL),
+          ('ct-norm', 1700000008000, epoch_ms(1700000008000), 95000, 'html', '/trap.jpg', NULL)
+      `);
+      const params = {
+        start_time: "2023-11-14T22:00:00Z",
+        end_time: "2023-11-14T23:00:00Z",
+        sections: ["io"] as const,
+      };
+      const raw = await queryValueSummary({ engine, ...params, sections: [...params.sections] });
+      const chunked = await queryValueSummaryChunked({ ...params, sections: [...params.sections] }, async (onChunk) => {
+        await onChunk(engine.readContext());
+      });
+      for (const res of [raw, chunked]) {
+        expect(res.io?.image_request_count).toBe(8);
+        expect(res.io?.image_bandwidth_bytes).toBe(450000);
+        expect(res.io?.format_distribution).toHaveLength(6);
+        expect(res.io?.format_distribution).toEqual(
+          expect.arrayContaining([
+            { format: "webp", count: 2, pct: 28.57 },
+            { format: "png", count: 1, pct: 14.29 },
+            { format: "jpeg", count: 1, pct: 14.29 },
+            { format: "avif", count: 1, pct: 14.29 },
+            { format: "gif", count: 1, pct: 14.29 },
+            { format: "svg", count: 1, pct: 14.29 },
+          ]),
+        );
+        expect(res.io?.modern_format_pct).toBe(42.86);
+        expect(res.io?.optimization_opportunities?.map((o) => o.url).sort()).toEqual([
+          "/a.png",
+          "/c.jpg",
+          "/e.gif",
+        ]);
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
+
   it("matches Parquet rows whose schema omits service_id when service_id is passed", async () => {
     const { parquetWriteBuffer } = await import("hyparquet-writer");
     const engine = new DuckDBAnalyticalEngine();
