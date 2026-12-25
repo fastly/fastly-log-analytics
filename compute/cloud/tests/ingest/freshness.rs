@@ -397,18 +397,26 @@ fn source_index_peer_checkpoint_resumes_without_publishing_a_root() {
     ingest_available(&fake, &svc).unwrap();
     let request = pending_source_request(&fake, &svc);
     let mut finished = false;
+    let mut final_reply = Value::Null;
     for _ in 0..10 {
         let reply = helper_response(&fake, &request);
         assert!(reply["calls"].as_u64().unwrap() <= 32);
         assert!(!fake.kv.borrow().contains_key(ingest::WATERMARK_KEY));
         if reply["status"] == "ok" {
+            final_reply = reply;
             finished = true;
             break;
         }
         assert_eq!(reply["status"], "pending");
     }
     assert!(finished, "bounded peer work must make durable progress");
-    assert!(!fake.keys("processed/_sources/").is_empty());
+    let raw_sources = final_reply["raw_sources"].to_string();
+    for minute in 0..10 {
+        assert!(
+            raw_sources.contains(&raw_key(BASE + minute * 60, "a")),
+            "missing minute {minute} in {raw_sources}"
+        );
+    }
 }
 
 #[test]
@@ -416,7 +424,15 @@ fn lost_source_index_peer_reply_reuses_immutable_receipts_on_retry() {
     let fake = Fake::new(BASE + 10);
     let mut svc = service();
     svc.log_period = 10;
-    put_raw(&fake, BASE, "a", &[line(BASE + 1, "source-retry")]);
+    let pad = "p".repeat(880);
+    for i in 0..10 {
+        put_raw(
+            &fake,
+            BASE,
+            &format!("{pad}-{i}"),
+            &[line(BASE + 1, "source-retry")],
+        );
+    }
     fake.worker_faults
         .borrow_mut()
         .extend([WorkerFault::Ok, WorkerFault::LostReply]);
@@ -425,9 +441,9 @@ fn lost_source_index_peer_reply_reuses_immutable_receipts_on_retry() {
     assert_eq!(discover_ips(&fake), Vec::<String>::new());
     let receipts = fake.keys("processed/_sources/");
     assert!(!receipts.is_empty());
-    assert_eq!(ingest_available(&fake, &svc).unwrap().converted, 1);
+    assert_eq!(ingest_available(&fake, &svc).unwrap().converted, 10);
     assert_eq!(fake.keys("processed/_sources/"), receipts);
-    assert_eq!(discover_ips(&fake), ["source-retry"]);
+    assert_eq!(discover_ips(&fake), vec!["source-retry"; 10]);
 }
 
 #[test]
@@ -623,11 +639,16 @@ fn source_index_peer_succeeds_when_watermark_exceeds_request_limit() {
         ingest::WATERMARK_KEY.into(),
         (1, json!({ "run_id": "seed", "padding": oversized })),
     );
-    put_raw(&fake, BASE, "a", &[line(BASE, "private-ip")]);
+    let key = put_raw(&fake, BASE, "a", &[line(BASE, "private-ip")]);
     let report = ingest_available(&fake, &svc).unwrap();
     assert_eq!(report.failed, 0);
     assert_eq!(report.converted, 1);
-    assert!(!fake.keys("processed/_sources/").is_empty());
+    assert!(
+        fake.kv.borrow()[ingest::WATERMARK_KEY].1["raw_sources"]
+            .to_string()
+            .contains(&key),
+        "peer must record raw source in watermark raw_sources"
+    );
 }
 
 #[test]

@@ -1340,6 +1340,8 @@ fn log_extents_reports_first_and_last_windows_or_nulls() {
         fake.bucket.borrow_mut().insert(key.clone(), vec![0]);
         publish_files(&fake, &[key], &[], &[]);
     }
+    fake.new_request();
+    fastly_log_analytics::admin::purge_status_cache(&fake, SID).unwrap();
     let found = extents(&fake);
     assert_eq!(found["earliest"], ingest::rfc3339(BASE - 86_400 * 40));
     assert_eq!(found["latest"], ingest::rfc3339(BASE + 86_400 * 3 + 7260));

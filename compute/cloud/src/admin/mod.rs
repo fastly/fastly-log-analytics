@@ -3939,43 +3939,6 @@ fn job_state(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MaintPlacement {
-    Skip,
-    Standalone,
-    AfterManualIngest,
-}
-
-/// Decouples maintenance (including `summary_bundle`) from `request_ingest`/`rum_ingest` so a
-/// slow bundle run never shares an ingest fan-out or budget. Starved clock maintenance claims its
-/// own standalone tick after waiting `MAINT_BACKLOG_INTERVAL_S` past `MAINT_INTERVAL_S`.
-fn plan_maint_dispatch(
-    due_maint: bool,
-    manual: bool,
-    data_reset: bool,
-    ingest_or_rum_due: bool,
-    maint_last_run: Option<u64>,
-    now: u64,
-) -> MaintPlacement {
-    if !due_maint {
-        return MaintPlacement::Skip;
-    }
-    if data_reset || !ingest_or_rum_due {
-        return MaintPlacement::Standalone;
-    }
-    if manual {
-        return MaintPlacement::AfterManualIngest;
-    }
-    let starved = maint_last_run.is_some_and(|last| {
-        now >= last.saturating_add(schedule::MAINT_INTERVAL_S + schedule::MAINT_BACKLOG_INTERVAL_S)
-    });
-    if starved {
-        MaintPlacement::Standalone
-    } else {
-        MaintPlacement::Skip
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn update_ingest_schedule(
     jobs: &mut schedule::Jobs,
@@ -3991,11 +3954,10 @@ fn update_ingest_schedule(
     if outcome == "idle" && !more_pending {
         jobs.ingest.idle_streak = previous.idle_streak.saturating_add(1);
         let period_len = schedule::period_s(log_period_s);
-        let trailing_end = jobs.ingest.last_productive.map(|prod_at| {
-            prod_at
-                .saturating_add(period_len)
-                .saturating_add(schedule::ingest_grace_s(log_period_s))
-        });
+        let trailing_end = jobs
+            .ingest
+            .last_productive
+            .map(|prod_at| prod_at.saturating_add(period_len));
         let would_advance_period = jobs
             .ingest
             .last_success_period
@@ -4199,40 +4161,33 @@ fn dispatch(
     let maint_start = cron_state.maint_next % logs::MAINT_STAGES.len();
     let mut stage_rows = Vec::new();
     let mut maint_stage_health = Vec::new();
-    let rum_due = due.rum.filter(|_| svc.rum.enabled);
-    let maint_placement = plan_maint_dispatch(
-        due.maint,
-        manual,
-        svc.data_reset.is_some(),
-        due.ingest.is_some() || rum_due.is_some(),
-        cron_state.jobs.maint.last_run,
-        now,
-    );
-    let maint_standalone = maint_placement == MaintPlacement::Standalone;
-    let stage_body = (maint_placement != MaintPlacement::Skip)
-        .then(|| {
-            serde_json::to_value(stage::StageRequest {
-                service_id: svc.service_id.clone(),
-                run_id: run_id.to_owned(),
-                tick_id: String::new(),
-                trigger: trigger.into(),
-                actor: actor.into(),
-                bucket,
-                start: maint_start,
-                compact_only: false,
-                allow_history: cron_state.delete_history_active != Some(false)
-                    || now < cron_state.delete_history_hold_until,
-                allow_reconcile: now >= cron_state.reconcile_next_at
-                    || now < cron_state.reconcile_hold_until,
-            })
-            .ok()
+    let bundle_catchup = cron_state.jobs.maint.more_pending
+        && cron_state.jobs.maint.retry_after > 0
+        && cron_state
+            .jobs
+            .maint
+            .last_run
+            .is_some_and(|last| now < last + schedule::MAINT_BACKLOG_INTERVAL_S);
+    let stage_body = (due.maint
+        && !(bundle_catchup && due.ingest.is_some() && svc.data_reset.is_none()))
+    .then(|| {
+        serde_json::to_value(stage::StageRequest {
+            service_id: svc.service_id.clone(),
+            run_id: run_id.to_owned(),
+            tick_id: String::new(),
+            trigger: trigger.into(),
+            actor: actor.into(),
+            bucket,
+            start: maint_start,
+            compact_only: false,
+            allow_history: cron_state.delete_history_active != Some(false)
+                || now < cron_state.delete_history_hold_until,
+            allow_reconcile: now >= cron_state.reconcile_next_at
+                || now < cron_state.reconcile_hold_until,
         })
-        .flatten();
-    let (stage_extra, manual_maint_body) = match maint_placement {
-        MaintPlacement::AfterManualIngest => (None, stage_body),
-        MaintPlacement::Standalone => (stage_body, None),
-        MaintPlacement::Skip => (None, None),
-    };
+        .ok()
+    })
+    .flatten();
     let compact_body = due
         .compact
         .then(|| {
@@ -4251,18 +4206,21 @@ fn dispatch(
             .ok()
         })
         .flatten();
-    let maint_sent = stage_extra.is_some();
+    let maint_sent = stage_body.is_some();
     let compact_sent = compact_body.is_some();
-    // Standalone maintenance and compaction ride in `extras`, in this order, and `extra_results`
-    // answers in the same order. Maintenance never shares an ingest or RUM fan-out.
-    let extras: Vec<(String, Value)> = stage_extra
+    // The maintenance stage and the compaction job ride along the fan-out as extras, in this
+    // order, and `extra_results` answers in the same order.
+    let extras: Vec<(String, Value)> = stage_body
         .into_iter()
         .chain(compact_body)
         .map(|body| (stage::PATH.to_owned(), body))
         .collect();
     let compact_at = usize::from(maint_sent);
-    let answered_reply = |reply: Option<&Result<Value, String>>| {
-        let reply = reply.and_then(|r| r.as_ref().ok())?;
+    let answered = |replies: &[Result<Value, String>]| {
+        let reply = replies
+            .first()
+            .filter(|_| maint_sent)
+            .and_then(|r| r.as_ref().ok())?;
         Some((
             stage::reply_next(reply)?,
             stage::reply_rows(reply),
@@ -4274,8 +4232,6 @@ fn dispatch(
             stage::reply_maint_idle(reply),
         ))
     };
-    let answered =
-        |replies: &[Result<Value, String>]| answered_reply(replies.first().filter(|_| maint_sent));
     // `None`: not dispatched; `Some(None)`: unanswered; `Some(Some(pending))`: ran.
     let mut compact_reply: Option<Option<bool>> = None;
     let mut compact_idle = None;
@@ -4305,7 +4261,8 @@ fn dispatch(
     // The RUM stream runs when its own log period is due. It shares the ingest budget: it runs
     // after requests, or first on the tick after it was starved or left work pending, so
     // neither stream can hold the budget for long.
-    let rum_enabled = rum_due.is_some() && !maint_standalone;
+    let rum_due = due.rum.filter(|_| svc.rum.enabled);
+    let rum_enabled = rum_due.is_some();
     let rum_first = rum_enabled && cron_state.rum_first;
     let mut next_rum_first = None;
     let mut observed_backfill_active = None;
@@ -4459,10 +4416,7 @@ fn dispatch(
             rum_stage = Some((stage, reply));
             next_rum_first = Some(false);
         }
-        if let Some(period) = due
-            .ingest
-            .filter(|_| !maint_standalone && (!rum_first || second_fits()))
-        {
+        if let Some(period) = due.ingest.filter(|_| !rum_first || second_fits()) {
             let options = crate::ingest::coordinator::Options {
                 reserve: INGEST_RESERVE,
                 extra: extras.clone(),
@@ -4675,34 +4629,6 @@ fn dispatch(
             }
             // In run order: a RUM step that went first precedes the request row.
             stages.insert(if rum_first { ingest_at } else { stages.len() }, stage);
-        }
-        if let Some(body) = manual_maint_body.filter(|_| second_fits()) {
-            maint_reply = Some(None);
-            let remaining =
-                crate::ingest::coordinator::DRAIN_AT.saturating_sub(runtime.admin_elapsed(started));
-            let replies = runtime.worker_dispatch(&[(stage::PATH.to_owned(), body)], remaining);
-            observe_extra("maintenance", replies.first());
-            backend_requests_used += 1;
-            if let Some((
-                next,
-                rows,
-                health_rows,
-                pending,
-                bundle_pending,
-                history_active,
-                reconcile_next_at,
-                idle_flag,
-            )) = answered_reply(replies.first())
-            {
-                maint_reply = Some(Some(next));
-                maint_bundle_pending = bundle_pending;
-                observed_delete_history_active = history_active;
-                observed_reconcile_next_at = reconcile_next_at;
-                maint_idle = idle_flag;
-                stage_rows = rows;
-                maint_stage_health = health_rows;
-                delete_pending = pending;
-            }
         }
         let check_kv_delete = jobs.raw_delete.more_pending
             || due.raw_delete
@@ -6677,61 +6603,7 @@ mod audit_outbox_tests {
     }
 
     #[test]
-    fn plan_maint_dispatch_decouples_maintenance_from_ingest_and_rum() {
-        let last = 1_700_000_000u64;
-        // Normal collision: maintenance defers so ingest/RUM run unblocked.
-        assert_eq!(
-            plan_maint_dispatch(
-                true,
-                false,
-                false,
-                true,
-                Some(last),
-                last + schedule::MAINT_INTERVAL_S
-            ),
-            MaintPlacement::Skip
-        );
-        // Starved past MAINT_INTERVAL_S + MAINT_BACKLOG_INTERVAL_S: takes a standalone tick.
-        assert_eq!(
-            plan_maint_dispatch(
-                true,
-                false,
-                false,
-                true,
-                Some(last),
-                last + schedule::MAINT_INTERVAL_S + schedule::MAINT_BACKLOG_INTERVAL_S
-            ),
-            MaintPlacement::Standalone
-        );
-        // No ingest or RUM due: runs standalone.
-        assert_eq!(
-            plan_maint_dispatch(true, false, false, false, Some(last), last + 120),
-            MaintPlacement::Standalone
-        );
-        // Manual tick with ingest/RUM due: runs in a separate post-ingest call.
-        assert_eq!(
-            plan_maint_dispatch(true, true, false, true, Some(last), last + 120),
-            MaintPlacement::AfterManualIngest
-        );
-        // Data reset always runs standalone immediately.
-        assert_eq!(
-            plan_maint_dispatch(true, false, true, true, Some(last), last + 5),
-            MaintPlacement::Standalone
-        );
-        // Not due: always skipped.
-        assert_eq!(
-            plan_maint_dispatch(false, true, true, false, None, last),
-            MaintPlacement::Skip
-        );
-        // First tick with no prior maintenance run lets ingest go first.
-        assert_eq!(
-            plan_maint_dispatch(true, false, false, true, None, last),
-            MaintPlacement::Skip
-        );
-    }
-
-    #[test]
-    fn update_ingest_schedule_holds_period_advance_during_trailing_grace() {
+    fn update_ingest_schedule_holds_period_advance_during_active_tail() {
         let mut jobs = schedule::Jobs::default();
         let prev = schedule::JobState::default();
         let t0 = 1_700_000_100u64;
@@ -6741,8 +6613,8 @@ mod audit_outbox_tests {
         assert_eq!(jobs.ingest.last_success_period, Some(p0));
         assert_eq!(jobs.ingest.idle_streak, 0);
 
-        // First idle poll crossing into the next period while still inside period + grace
-        // holds the watermark and schedules a tail poll instead of skipping a full period.
+        // First idle poll crossing into the next period while still inside the active tail
+        // (`prod_at + period`) holds the watermark and schedules a tail poll.
         let t1 = t0 + 45;
         let p1 = schedule::ready_period(t1, 60);
         assert!(p1 > p0);
@@ -6771,190 +6643,12 @@ mod audit_outbox_tests {
             .ingest
             .is_some());
 
-        // Past period + grace, the idle poll advances the watermark and clears retry_after.
-        let t2 = t0 + 60 + schedule::ingest_grace_s(60);
+        // At `prod_at + period`, the scheduled idle poll advances the watermark and clears retry_after.
+        let t2 = t0 + 60;
         let p2 = schedule::ready_period(t2, 60);
         let prev = jobs.ingest.clone();
         update_ingest_schedule(&mut jobs, &prev, t2, p2, 60, "idle", false, 20);
         assert_eq!(jobs.ingest.last_success_period, Some(p2));
         assert_eq!(jobs.ingest.retry_after, 0);
-    }
-
-    #[test]
-    fn dispatch_decouples_maintenance_stage_from_ingest_and_runs_standalone_when_starved() {
-        struct DispatchRt {
-            kv: RefCell<BTreeMap<String, (String, Value)>>,
-            dispatched: RefCell<Vec<Vec<(String, Value)>>>,
-            fos_calls: Cell<u32>,
-            next_gen: Cell<u64>,
-            now: u64,
-        }
-        impl crate::setup::SetupStores for DispatchRt {
-            fn config_present(&self, _: &str) -> Result<bool, String> {
-                Ok(false)
-            }
-            fn secret_present(&self, _: &str) -> Result<bool, String> {
-                Ok(false)
-            }
-            fn state_linked(&self) -> Result<bool, String> {
-                Ok(true)
-            }
-        }
-        impl Runtime for DispatchRt {
-            fn config(&self, _: &str) -> Result<Option<String>, String> {
-                Ok(None)
-            }
-            fn secret(&self, _: &str) -> Result<Option<String>, String> {
-                Ok(Some("tok".into()))
-            }
-            fn random(&self) -> Result<[u8; 32], String> {
-                Ok([0x44; 32])
-            }
-            fn now(&self) -> u64 {
-                self.now
-            }
-            fn checks(&self, _: bool) -> Result<Value, String> {
-                Ok(json!({}))
-            }
-            fn versions(&self) -> Result<Value, String> {
-                Ok(json!({}))
-            }
-            fn compute_service_id(&self) -> Option<String> {
-                None
-            }
-            fn compute_service_version(&self) -> Option<String> {
-                None
-            }
-            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
-                Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
-                    generation: generation.clone(),
-                    value: value.clone(),
-                }))
-            }
-            fn admin_cas(
-                &self,
-                key: &str,
-                generation: Option<&str>,
-                value: &Value,
-            ) -> Result<bool, String> {
-                let mut kv = self.kv.borrow_mut();
-                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
-                    return Ok(false);
-                }
-                self.next_gen.set(self.next_gen.get() + 1);
-                kv.insert(key.into(), (self.next_gen.get().to_string(), value.clone()));
-                Ok(true)
-            }
-            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
-                Err("unused".into())
-            }
-            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
-                Err("unused".into())
-            }
-            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
-                self.fos_calls.set(self.fos_calls.get() + 1);
-                Ok(FosResponse {
-                    status: 200,
-                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
-                        .to_vec(),
-                    cdn_cache: None,
-                    retry_after: None,
-                })
-            }
-            fn worker_dispatch(
-                &self,
-                requests: &[(String, Value)],
-                _deadline: std::time::Duration,
-            ) -> Vec<Result<Value, String>> {
-                self.dispatched.borrow_mut().push(requests.to_vec());
-                requests
-                    .iter()
-                    .map(|_| {
-                        Ok(json!({
-                            "status": "ok",
-                            "next": 5,
-                            "idle": true,
-                            "delete_pending": false,
-                        }))
-                    })
-                    .collect()
-            }
-        }
-
-        let setup = |maint_last_run: u64, now: u64| {
-            let mut cron = CronState {
-                backfill_active: Some(false),
-                maint_next: 4,
-                ..Default::default()
-            };
-            cron.jobs.maint.last_run = Some(maint_last_run);
-            cron.jobs.raw_delete.last_run = Some(now);
-            let rt = DispatchRt {
-                kv: RefCell::new(BTreeMap::new()),
-                dispatched: RefCell::new(Vec::new()),
-                fos_calls: Cell::new(0),
-                next_gen: Cell::new(1),
-                now,
-            };
-            rt.kv.borrow_mut().insert(
-                "admin:install".into(),
-                ("1".into(), json!({"service_id": "svc", "fence": 0})),
-            );
-            rt.kv.borrow_mut().insert(
-                "svc:svc".into(),
-                ("1".into(), serde_json::to_value(service()).unwrap()),
-            );
-            rt.kv.borrow_mut().insert(
-                "cron:state".into(),
-                ("1".into(), serde_json::to_value(cron).unwrap()),
-            );
-            rt
-        };
-        let run = |rt: &DispatchRt, trigger: &str| {
-            let carried = std::cell::Cell::new(false);
-            dispatch(
-                rt,
-                trigger,
-                trigger,
-                "cron-maint",
-                true,
-                (0, 0),
-                &carried,
-                None,
-                std::time::Instant::now(),
-            )
-            .unwrap()
-        };
-
-        // Clock collision at MAINT_INTERVAL_S: ingest runs without dispatching maintenance.
-        let now = 1_700_000_200;
-        let rt = setup(now - schedule::MAINT_INTERVAL_S, now);
-        run(&rt, "clock");
-        assert!(rt.fos_calls.get() > 0);
-        assert!(rt.dispatched.borrow().is_empty());
-
-        // Starved clock maintenance claims a standalone tick without running ingest.
-        let rt = setup(
-            now - schedule::MAINT_INTERVAL_S - schedule::MAINT_BACKLOG_INTERVAL_S,
-            now,
-        );
-        run(&rt, "clock");
-        assert_eq!(rt.fos_calls.get(), 0);
-        let calls = rt.dispatched.borrow();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].len(), 1);
-        assert_eq!(calls[0][0].0, stage::PATH);
-        assert_eq!(calls[0][0].1["compact_only"], false);
-        assert_eq!(calls[0][0].1["start"], 4);
-
-        // Manual tick runs maintenance in its own worker_dispatch call after ingest.
-        let rt = setup(now - schedule::MAINT_INTERVAL_S, now);
-        run(&rt, "manual");
-        assert!(rt.fos_calls.get() > 0);
-        let calls = rt.dispatched.borrow();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].len(), 1);
-        assert_eq!(calls[0][0].0, stage::PATH);
-        assert_eq!(calls[0][0].1["compact_only"], false);
     }
 }
