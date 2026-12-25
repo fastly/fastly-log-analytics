@@ -1153,7 +1153,6 @@ impl Runtime for FastlyRuntime {
         self.admin_get_direct(key)
     }
     fn admin_get_direct(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
-        let cacheable = Self::is_cacheable_kv_key(key);
         let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
         for attempt in 0..2 {
             if attempt > 0 {
@@ -1161,72 +1160,9 @@ impl Runtime for FastlyRuntime {
             }
             self.charge_kv_class_b()?;
             match kv.lookup(key) {
-                Ok(mut response) => {
-                    let mut generation = response.current_generation().to_string();
-                    let mut value =
-                        bounded_json_with_limit(response.take_body(), KV_VALUE_MAX_BYTES)?;
-                    if Self::is_coordinated_kv_key(key) {
-                        if let Some(mut coord) = self.kv_coord_get(key) {
-                            let (eff_gen, eff_val, mutated, needs_fresh) =
-                                coord.reconcile_local_lookup(&generation, &value);
-                            if mutated {
-                                self.kv_coord_put(key, &coord);
-                            }
-                            let raw_gen = std::mem::replace(&mut generation, eff_gen);
-                            let raw_val = std::mem::replace(&mut value, eff_val);
-                            let cur_is_dead = coord.is_dead(&generation);
-                            if needs_fresh && self.budget.remaining() > 2 {
-                                if let Some(token) = self.kv_rest_token() {
-                                    let local = crate::admin::Record {
-                                        generation: raw_gen,
-                                        value: raw_val,
-                                    };
-                                    match self.admin_get_fresh_with_local(
-                                        key,
-                                        &token,
-                                        Some(Some(local)),
-                                    ) {
-                                        Ok(Some(fresh)) => {
-                                            if crate::admin::transport::should_adopt_fresh_record(
-                                                &generation,
-                                                cur_is_dead,
-                                                &value,
-                                                &fresh,
-                                                Some(&coord),
-                                            ) {
-                                                return Ok(Some(fresh));
-                                            }
-                                            if cur_is_dead {
-                                                return Err("admin_state_confirmation_stale".into());
-                                            }
-                                        }
-                                        Ok(None) if cur_is_dead => {
-                                            return Err("admin_state_confirmation_stale".into());
-                                        }
-                                        Err(err) if cur_is_dead => {
-                                            return Err(err);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let record = crate::admin::Record { generation, value };
-                    if cacheable {
-                        self.kv_cache
-                            .borrow_mut()
-                            .insert(key.into(), Some(record.clone()));
-                        self.kv_core_cache_put(key, Some(&record));
-                    }
-                    return Ok(Some(record));
-                }
+                Ok(response) => return self.finish_kv_lookup(key, response),
                 Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
-                    if cacheable {
-                        self.kv_cache.borrow_mut().insert(key.into(), None);
-                        self.kv_core_cache_put(key, None);
-                    }
-                    return Ok(None);
+                    return self.kv_lookup_miss(key);
                 }
                 Err(_) if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET => {
                     continue
@@ -1234,14 +1170,98 @@ impl Runtime for FastlyRuntime {
                 Err(_) => break,
             }
         }
-        if Self::is_coordinated_kv_key(key) && self.budget.remaining() > 1 {
-            if let Some(token) = self.kv_rest_token() {
-                if let Ok(record) = self.admin_get_fresh_with_local(key, &token, Some(None)) {
-                    return Ok(record);
+        self.kv_lookup_fallback(key)
+    }
+    fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<crate::admin::Record>, String>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut results: Vec<Option<Result<Option<crate::admin::Record>, String>>> =
+            vec![None; keys.len()];
+        let mut pending = Vec::with_capacity(keys.len());
+        for (idx, &key) in keys.iter().enumerate() {
+            if Self::is_cacheable_kv_key(key) {
+                if let Some(cached) = self.kv_cache.borrow().get(key) {
+                    results[idx] = Some(Ok(cached.clone()));
+                    continue;
+                }
+                if let Some(cached) = self.kv_core_cache_get(key) {
+                    self.kv_cache
+                        .borrow_mut()
+                        .insert(key.into(), cached.clone());
+                    results[idx] = Some(Ok(cached));
+                    continue;
                 }
             }
+            pending.push(idx);
         }
-        Err("admin_state_lookup_failed".into())
+        if !pending.is_empty() {
+            let Some(kv) = self.kv.as_ref() else {
+                return results
+                    .into_iter()
+                    .map(|slot| slot.unwrap_or_else(|| Err("kv_store_unavailable".into())))
+                    .collect();
+            };
+            enum Launch {
+                Handle(fastly::kv_store::PendingLookupHandle),
+                Done(Result<Option<crate::admin::Record>, String>),
+                Failed,
+            }
+            let mut fallbacks = Vec::new();
+            for attempt in 0..2 {
+                if pending.is_empty() {
+                    break;
+                }
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let mut launched = Vec::with_capacity(pending.len());
+                for idx in pending.drain(..) {
+                    let key = keys[idx];
+                    if let Err(err) = self.charge_kv_class_b() {
+                        launched.push((idx, Launch::Done(Err(err))));
+                        continue;
+                    }
+                    let launch = match kv.build_lookup().execute_async(key) {
+                        Ok(handle) => Launch::Handle(handle),
+                        Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
+                            Launch::Done(self.kv_lookup_miss(key))
+                        }
+                        Err(_) => Launch::Failed,
+                    };
+                    launched.push((idx, launch));
+                }
+                let mut failed = Vec::new();
+                for (idx, launch) in launched {
+                    let key = keys[idx];
+                    match launch {
+                        Launch::Done(res) => results[idx] = Some(res),
+                        Launch::Failed => failed.push(idx),
+                        Launch::Handle(handle) => match kv.pending_lookup_wait(handle) {
+                            Ok(response) => {
+                                results[idx] = Some(self.finish_kv_lookup(key, response));
+                            }
+                            Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
+                                results[idx] = Some(self.kv_lookup_miss(key));
+                            }
+                            Err(_) => failed.push(idx),
+                        },
+                    }
+                }
+                if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET {
+                    pending = failed;
+                } else {
+                    fallbacks = failed;
+                }
+            }
+            for idx in fallbacks {
+                results[idx] = Some(self.kv_lookup_fallback(keys[idx]));
+            }
+        }
+        results
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err("admin_state_lookup_failed".into())))
+            .collect()
     }
     fn admin_cas(
         &self,
@@ -2654,6 +2674,86 @@ fn cdn_response(
 }
 
 impl FastlyRuntime {
+    fn finish_kv_lookup(
+        &self,
+        key: &str,
+        mut response: fastly::kv_store::LookupResponse,
+    ) -> Result<Option<crate::admin::Record>, String> {
+        let cacheable = Self::is_cacheable_kv_key(key);
+        let mut generation = response.current_generation().to_string();
+        let mut value = bounded_json_with_limit(response.take_body(), KV_VALUE_MAX_BYTES)?;
+        if Self::is_coordinated_kv_key(key) {
+            if let Some(mut coord) = self.kv_coord_get(key) {
+                let (eff_gen, eff_val, mutated, needs_fresh) =
+                    coord.reconcile_local_lookup(&generation, &value);
+                if mutated {
+                    self.kv_coord_put(key, &coord);
+                }
+                let raw_gen = std::mem::replace(&mut generation, eff_gen);
+                let raw_val = std::mem::replace(&mut value, eff_val);
+                let cur_is_dead = coord.is_dead(&generation);
+                if needs_fresh && self.budget.remaining() > 2 {
+                    if let Some(token) = self.kv_rest_token() {
+                        let local = crate::admin::Record {
+                            generation: raw_gen,
+                            value: raw_val,
+                        };
+                        match self.admin_get_fresh_with_local(key, &token, Some(Some(local))) {
+                            Ok(Some(fresh)) => {
+                                if crate::admin::transport::should_adopt_fresh_record(
+                                    &generation,
+                                    cur_is_dead,
+                                    &value,
+                                    &fresh,
+                                    Some(&coord),
+                                ) {
+                                    return Ok(Some(fresh));
+                                }
+                                if cur_is_dead {
+                                    return Err("admin_state_confirmation_stale".into());
+                                }
+                            }
+                            Ok(None) if cur_is_dead => {
+                                return Err("admin_state_confirmation_stale".into());
+                            }
+                            Err(err) if cur_is_dead => {
+                                return Err(err);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        let record = crate::admin::Record { generation, value };
+        if cacheable {
+            self.kv_cache
+                .borrow_mut()
+                .insert(key.into(), Some(record.clone()));
+            self.kv_core_cache_put(key, Some(&record));
+        }
+        Ok(Some(record))
+    }
+
+    fn kv_lookup_miss(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+        if Self::is_cacheable_kv_key(key) {
+            self.kv_cache.borrow_mut().insert(key.into(), None);
+            self.kv_core_cache_put(key, None);
+        }
+        Ok(None)
+    }
+
+    fn kv_lookup_fallback(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+        if Self::is_coordinated_kv_key(key) && self.budget.remaining() > 1 {
+            if let Some(token) = self.kv_rest_token() {
+                if let Ok(record) = self.admin_get_fresh_with_local(key, &token, Some(None)) {
+                    return Ok(record);
+                }
+            }
+        }
+        Err("admin_state_lookup_failed".into())
+    }
+
     fn fos_call(
         &self,
         mut input: crate::admin::FosRequest<'_>,

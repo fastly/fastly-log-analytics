@@ -21,6 +21,15 @@ pub struct Object {
     pub last_modified: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ListRequest<'a> {
+    pub prefix: &'a str,
+    pub start_after: Option<&'a str>,
+    pub token: Option<&'a str>,
+    pub max_keys: usize,
+    pub delimiter: Option<&'a str>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Page {
     pub objects: Vec<Object>,
@@ -328,14 +337,13 @@ impl<R: Runtime> Store<'_, R> {
         request_timeout(ceiling, self.runtime.admin_elapsed(self.started))
     }
 
-    pub fn list(
-        &self,
+    fn list_query(
         prefix: &str,
         start_after: Option<&str>,
         token: Option<&str>,
         max_keys: usize,
         delimiter: Option<&str>,
-    ) -> Result<Page, String> {
+    ) -> String {
         let mut query = format!(
             "list-type=2&max-keys={}&prefix={}",
             max_keys.clamp(1, 1000),
@@ -349,7 +357,10 @@ impl<R: Runtime> Store<'_, R> {
         } else if let Some(after) = start_after {
             query.push_str(&format!("&start-after={}", encode(after)));
         }
-        let response = self.fos("GET", "", &query, Vec::new())?;
+        query
+    }
+
+    fn list_answer(&self, response: crate::admin::FosResponse) -> Result<Page, String> {
         if response.status != 200 {
             return Err(format!("list_http_{}", response.status));
         }
@@ -358,6 +369,46 @@ impl<R: Runtime> Store<'_, R> {
             usage.note_sizes(page.objects.iter().map(|o| (o.key.as_str(), o.size)));
         }
         Ok(page)
+    }
+
+    pub fn list(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+        token: Option<&str>,
+        max_keys: usize,
+        delimiter: Option<&str>,
+    ) -> Result<Page, String> {
+        let query = Self::list_query(prefix, start_after, token, max_keys, delimiter);
+        let response = self.fos("GET", "", &query, Vec::new())?;
+        self.list_answer(response)
+    }
+
+    /// Sends one round of ListObjectsV2 GETs concurrently where the runtime allows, keeping
+    /// request order and charging one backend call per entry.
+    pub fn list_many(&self, requests: &[ListRequest<'_>]) -> Vec<Result<Page, String>> {
+        if requests.is_empty() {
+            return Vec::new();
+        }
+        let queries: Vec<String> = requests
+            .iter()
+            .map(|r| Self::list_query(r.prefix, r.start_after, r.token, r.max_keys, r.delimiter))
+            .collect();
+        let timeout = request_timeout(FOS_TIMEOUT, self.runtime.admin_elapsed(self.started));
+        self.runtime
+            .admin_fos_many(
+                queries
+                    .iter()
+                    .map(|query| FosRequest {
+                        query: query.as_str(),
+                        timeout,
+                        ..self.request("GET", "")
+                    })
+                    .collect(),
+            )
+            .into_iter()
+            .map(|response| self.list_answer(response?))
+            .collect()
     }
 
     pub fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
@@ -1270,5 +1321,142 @@ mod tests {
         );
         assert_eq!(*rt_small.bodies.borrow(), vec![small.clone(), small]);
         assert_eq!(retry_small.used(), 1);
+    }
+
+    #[test]
+    fn list_many_dispatches_one_round_and_preserves_order_and_errors() {
+        use std::cell::RefCell;
+
+        struct ListManyRt {
+            batches: RefCell<Vec<Vec<String>>>,
+        }
+        impl crate::setup::SetupStores for ListManyRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        impl Runtime for ListManyRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_fos_concurrent(&self) -> bool {
+                true
+            }
+            fn admin_fos_many(
+                &self,
+                requests: Vec<FosRequest<'_>>,
+            ) -> Vec<Result<FosResponse, String>> {
+                let prefixes: Vec<String> = requests
+                    .iter()
+                    .map(|req| {
+                        url::form_urlencoded::parse(req.query.as_bytes())
+                            .find(|(k, _)| k == "prefix")
+                            .map(|(_, v)| v.into_owned())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let out = prefixes
+                    .iter()
+                    .map(|prefix| match prefix.as_str() {
+                        "d0/" => Ok(FosResponse {
+                            status: 200,
+                            body: br#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>d0/a</Key><Size>1</Size></Contents></ListBucketResult>"#.to_vec(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        "d1/" => Ok(FosResponse {
+                            status: 503,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                        _ => Ok(FosResponse {
+                            status: 200,
+                            body: br#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok</NextContinuationToken><Contents><Key>d2/b</Key><Size>2</Size></Contents></ListBucketResult>"#.to_vec(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        }),
+                    })
+                    .collect();
+                self.batches.borrow_mut().push(prefixes);
+                out
+            }
+        }
+
+        let rt = ListManyRt {
+            batches: RefCell::new(Vec::new()),
+        };
+        let svc = service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert!(store.list_many(&[]).is_empty());
+        assert!(rt.batches.borrow().is_empty());
+
+        let reqs = [
+            ListRequest {
+                prefix: "d0/",
+                start_after: None,
+                token: None,
+                max_keys: 1000,
+                delimiter: None,
+            },
+            ListRequest {
+                prefix: "d1/",
+                start_after: None,
+                token: None,
+                max_keys: 1000,
+                delimiter: None,
+            },
+            ListRequest {
+                prefix: "d2/",
+                start_after: None,
+                token: None,
+                max_keys: 1000,
+                delimiter: None,
+            },
+        ];
+        let results = store.list_many(&reqs);
+        assert_eq!(*rt.batches.borrow(), vec![vec!["d0/", "d1/", "d2/"]]);
+        let p0 = results[0].as_ref().unwrap();
+        assert_eq!(p0.objects.len(), 1);
+        assert_eq!(p0.objects[0].key, "d0/a");
+        assert_eq!(p0.next_token, None);
+        assert_eq!(results[1].as_ref().unwrap_err(), "list_http_503");
+        let p2 = results[2].as_ref().unwrap();
+        assert_eq!(p2.objects[0].key, "d2/b");
+        assert_eq!(p2.next_token.as_deref(), Some("tok"));
     }
 }
