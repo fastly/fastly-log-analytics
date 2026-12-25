@@ -823,7 +823,7 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
             if batch.domain == "request_aggregate":
                 from dataclasses import replace
 
-                from backend.high_scale.hourly_rollup import mark_hours_dirty
+                from backend.high_scale.hourly_rollup import _hour_settled, _hour_utc, mark_hours_dirty
 
                 v2_write = agg_v2_dual_write_enabled()
                 v2_read = agg_v2_read_enabled()
@@ -839,11 +839,14 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                             secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
                 elif v2_write:
                     secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
-                touched_hours = [_bucket_start(row["bucket_start"]) for row in ordered]
+                touched_hours = {_hour_utc(_bucket_start(row["bucket_start"])) for row in ordered}
                 orig_before_visible = batch.before_visible
 
                 def _mark_dirty_then_fence() -> None:
-                    mark_hours_dirty(self._client, batch.service_id, touched_hours)
+                    now = datetime.now(UTC)
+                    closed_hours = [hour for hour in touched_hours if _hour_settled(hour, now, 0)]
+                    if closed_hours:
+                        mark_hours_dirty(self._client, batch.service_id, closed_hours, now=now)
                     if orig_before_visible is not None:
                         orig_before_visible()
 

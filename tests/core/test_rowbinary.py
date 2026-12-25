@@ -317,3 +317,84 @@ def test_assets_rollup_tables_encode_rowbinary_and_validate() -> None:
         encode_rowbinary("assets_minute_hotspots", ["kind"], [("invalid",)])
     with pytest.raises(ValueError):
         encode_rowbinary("assets_minute_hotspots", ["ttl_sum"], [(float("nan"),)])
+
+
+def test_high_scale_batch_publications_rowbinary_validation_and_chdb_roundtrip(tmp_path) -> None:
+    import json
+    from pathlib import Path
+
+    from backend.high_scale.archive.clickhouse_batch import _PUBLICATION_COLUMNS, prepare_schema_sql
+
+    cols = list(_PUBLICATION_COLUMNS)
+    assert can_encode_rowbinary("high_scale_batch_publications", cols)
+    ts_pending = datetime(2026, 12, 22, 12, 0, 1, 234000, tzinfo=UTC)
+    ts_visible = datetime(2026, 12, 22, 12, 0, 2, 567000, tzinfo=UTC)
+    rows = [
+        ("b-1", "svc-1", "request", "1", "sha256:aaa", 100, 0, 0, "pending", 1, ts_pending),
+        ("b-2", "svc-1", "request", "1", "sha256:bbb", 100, 100, 1, "visible", 2, ts_visible),
+    ]
+    body = encode_rowbinary("high_scale_batch_publications", cols, rows)
+    assert len(body) > 0
+
+    with pytest.raises(ValueError):
+        encode_rowbinary("high_scale_batch_publications", ["publication_state"], [("invalid",)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("high_scale_batch_publications", ["expected_rows"], [(-1,)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("high_scale_batch_publications", ["quorum_acked"], [(256,)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("high_scale_batch_publications", ["manifest_version"], [(True,)])
+    with pytest.raises(ValueError):
+        encode_rowbinary("high_scale_batch_publications", ["updated_at"], [("not-a-ts",)])
+
+    chdb_session = pytest.importorskip("chdb.session")
+    ddl_path = Path(__file__).resolve().parents[2] / "backend/high_scale/sql/publication_schema.sql"
+    ddl = prepare_schema_sql(ddl_path.read_text("utf-8"), replicated=False)
+    rb_file = tmp_path / "pubs.rb"
+    rb_file.write_bytes(body)
+    db = chdb_session.Session(str(tmp_path / "chdb"))
+    try:
+        db.query("CREATE DATABASE IF NOT EXISTS test_pub")
+        db.query("USE test_pub")
+        db.query(ddl)
+        quoted = ", ".join(f"`{c}`" for c in cols)
+        db.query(f"INSERT INTO high_scale_batch_publications ({quoted}) FROM INFILE '{rb_file}' FORMAT RowBinary")
+        res = db.query(
+            "SELECT batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+            "quorum_acked, publication_state, manifest_version, "
+            "formatDateTime(updated_at, '%Y-%m-%dT%H:%i:%S.%fZ', 'UTC') AS updated_at "
+            "FROM high_scale_batch_publications ORDER BY manifest_version ASC",
+            "JSONEachRow",
+        )
+        got = [json.loads(line) for line in str(res).splitlines() if line.strip()]
+    finally:
+        db.close()
+
+    assert got == [
+        {
+            "batch_id": "b-1",
+            "service_id": "svc-1",
+            "domain": "request",
+            "generation": "1",
+            "batch_digest": "sha256:aaa",
+            "expected_rows": 100,
+            "visible_rows": 0,
+            "quorum_acked": 0,
+            "publication_state": "pending",
+            "manifest_version": 1,
+            "updated_at": "2026-12-22T12:00:01.234000Z",
+        },
+        {
+            "batch_id": "b-2",
+            "service_id": "svc-1",
+            "domain": "request",
+            "generation": "1",
+            "batch_digest": "sha256:bbb",
+            "expected_rows": 100,
+            "visible_rows": 100,
+            "quorum_acked": 1,
+            "publication_state": "visible",
+            "manifest_version": 2,
+            "updated_at": "2026-12-22T12:00:02.567000Z",
+        },
+    ]

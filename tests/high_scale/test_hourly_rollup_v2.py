@@ -322,6 +322,7 @@ def test_aggregate_batch_adapter_always_marks_hours_dirty_before_visible() -> No
                 return [{"row_count": 2}]
             return super().execute(sql, params)
 
+    closed_bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
     client = _AdapterClient()
     batch = HighScaleBatch(
         batch_id="b-1",
@@ -330,13 +331,13 @@ def test_aggregate_batch_adapter_always_marks_hours_dirty_before_visible() -> No
         generation="1",
         rows=(
             {
-                "bucket_start": datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat(),
+                "bucket_start": closed_bucket,
                 "dimension": "cache",
                 "value": "HIT",
                 "count": 3,
             },
             {
-                "bucket_start": datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat(),
+                "bucket_start": closed_bucket,
                 "dimension": "status",
                 "value": "200",
                 "count": 3,
@@ -372,7 +373,7 @@ def test_backfill_service_dry_run_performs_no_writes() -> None:
 
 
 def _make_dual_write_batch(*, rows: tuple[dict[str, Any], ...] | None = None, before_visible=None) -> HighScaleBatch:
-    bucket = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
     return HighScaleBatch(
         batch_id="b-dual-1",
         service_id="svc-1",
@@ -555,7 +556,7 @@ def test_aggregate_batch_adapter_dual_write_retry_syncs_missing_v2_and_skips_com
 @pytest.mark.no_postgres
 def test_aggregate_batch_adapter_dual_write_accepts_ttl_evicted_v2_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "on")
-    fresh = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    fresh = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
     expired = (datetime.now(UTC) - timedelta(days=31)).replace(minute=10, second=0, microsecond=0).isoformat()
     batch = _make_dual_write_batch(
         rows=(
@@ -695,7 +696,7 @@ def test_aggregate_batch_adapter_insert_many_and_publish_many_coalesce_publicati
     monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "true")
     monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", "true")
 
-    bucket = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
     b_agg = HighScaleBatch(
         batch_id="m-agg",
         service_id="svc-1",
@@ -779,7 +780,7 @@ def test_aggregate_batch_adapter_insert_many_partial_failure_commits_succeeded_o
 ) -> None:
     from backend.high_scale.archive import ClickHousePublication, InMemoryBatchManifestStore, PublicationStatus
 
-    bucket = datetime.now(UTC).replace(minute=10, second=0, microsecond=0).isoformat()
+    bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
     b1 = HighScaleBatch(
         batch_id="pf-1",
         service_id="svc-1",
@@ -885,3 +886,33 @@ def test_controller_publish_aggregates_batch_uses_publish_many(monkeypatch: pyte
     assert len(client.pub_batches) == 2
     assert client.pub_batches[0] == client.pub_batches[1] > 1
     assert not any(ev.startswith("count:") for ev in client.events)
+
+
+@pytest.mark.no_postgres
+def test_aggregate_batch_adapter_skips_dirty_mark_for_open_hours(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
+    now = datetime.now(UTC)
+    open_bucket = now.replace(minute=0, second=0, microsecond=0).isoformat()
+    just_closed_dt = (now - timedelta(minutes=62)).replace(minute=0, second=0, microsecond=0)
+    just_closed_bucket = just_closed_dt.isoformat()
+
+    open_client = _DualWriteAdapterClient(counts={"request_aggregates": [1]})
+    open_batch = _make_dual_write_batch(
+        rows=({"bucket_start": open_bucket, "dimension": "status", "value": "200", "count": 1},),
+        before_visible=lambda: open_client.events.append("orig_fence"),
+    )
+    assert AggregateBatchAdapter(open_client).insert(open_batch).rows_inserted == 1
+    assert hr.HOURLY_V2_DIRTY_TABLE not in open_client.events
+    assert "orig_fence" in open_client.events
+
+    mixed_client = _DualWriteAdapterClient(counts={"request_aggregates": [2]})
+    mixed_batch = _make_dual_write_batch(
+        rows=(
+            {"bucket_start": open_bucket, "dimension": "status", "value": "200", "count": 1},
+            {"bucket_start": just_closed_bucket, "dimension": "cache", "value": "HIT", "count": 1},
+        ),
+    )
+    assert AggregateBatchAdapter(mixed_client).insert(mixed_batch).rows_inserted == 2
+    dirty_inserts = [rows for tbl, _cols, rows in mixed_client.inserted if tbl == hr.HOURLY_V2_DIRTY_TABLE]
+    assert len(dirty_inserts) == 1
+    assert [row[1] for row in dirty_inserts[0]] == [just_closed_dt]

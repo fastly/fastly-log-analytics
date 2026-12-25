@@ -156,6 +156,35 @@ def test_perf_dims_v2_flags_default_off_and_wire_backend_and_worker() -> None:
 
 
 @pytest.mark.no_postgres
+def test_v1_write_flags_unset_by_default_and_wire_false_and_true() -> None:
+    default_docs = _render(*STANDARD)
+    for component in ("backend", "worker"):
+        env = _env(_deployment(default_docs, component))
+        assert "HIGH_SCALE_AGG_V1_WRITE" not in env
+        assert "HIGH_SCALE_PERF_DIMS_V1_WRITE" not in env
+
+    false_docs = _render(
+        *STANDARD,
+        "config.highScaleAggV1Write=false",
+        "config.highScalePerfDimsV1Write=false",
+    )
+    for component in ("backend", "worker"):
+        env = _env(_deployment(false_docs, component))
+        assert env["HIGH_SCALE_AGG_V1_WRITE"]["value"] == "false"
+        assert env["HIGH_SCALE_PERF_DIMS_V1_WRITE"]["value"] == "false"
+
+    true_docs = _render(
+        *STANDARD,
+        "config.highScaleAggV1Write=true",
+        "config.highScalePerfDimsV1Write=true",
+    )
+    for component in ("backend", "worker"):
+        env = _env(_deployment(true_docs, component))
+        assert env["HIGH_SCALE_AGG_V1_WRITE"]["value"] == "true"
+        assert env["HIGH_SCALE_PERF_DIMS_V1_WRITE"]["value"] == "true"
+
+
+@pytest.mark.no_postgres
 def test_assets_rollup_flags_default_off_and_wire_backend_and_worker() -> None:
     default_docs = _render(*STANDARD)
     for component in ("backend", "worker"):
