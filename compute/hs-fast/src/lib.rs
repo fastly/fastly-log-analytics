@@ -5,12 +5,14 @@ mod sha1;
 use ahash::AHashMap;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::slice;
+use std::sync::Mutex;
+
+const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Deserialize)]
 struct Config {
-    service_id: String,
-    batch_uuid_hex: String,
     event_ns_hex: String,
     promoted_keys: Vec<String>,
     presence_bits: Vec<(String, u32)>,
@@ -23,6 +25,32 @@ struct Config {
     ip_bit: u32,
     proxy_type_bit: u32,
     zstd_level: i32,
+}
+
+struct InsightSlot {
+    name: String,
+    slot_idx: Option<usize>,
+    bit: u32,
+}
+
+/// Persistent encoder state cached across chunks to avoid re-parsing config or reallocating zstd state.
+pub struct HsFastHandle {
+    event_ns: [u8; 16],
+    key_meta: AHashMap<String, KeyMeta>,
+    insight_slots: Vec<InsightSlot>,
+    waf_rule_bits: Vec<u32>,
+    enc_idx: Option<usize>,
+    ce_idx: Option<usize>,
+    enc_captured_idx: Option<usize>,
+    insight_captured_idx: Option<usize>,
+    ptype_idx: Option<usize>,
+    n_promoted: usize,
+    encoding_bit: u32,
+    retrans_bit: u32,
+    map_verified_bit: u32,
+    ip_bit: u32,
+    proxy_type_bit: u32,
+    compressor: Mutex<zstd::bulk::Compressor<'static>>,
 }
 
 #[derive(Deserialize)]
@@ -39,7 +67,7 @@ struct RowMeta(
     String,                        // 9: url
     Map<String, Value>,            // 10: normalized/enriched row (minus drop-safe core keys)
     Option<Vec<(String, String)>>, // 11: normalized cmcd map pairs
-    bool,                          // 12: retrans_verified
+    Option<String>,                // 12: raw_json when retrans verification is needed
 );
 
 #[inline]
@@ -197,8 +225,8 @@ fn is_cmcd_key(k: &str) -> bool {
     b.len() >= 5 && b[..4].eq_ignore_ascii_case(b"cmcd") && matches!(b[4], b'_' | b'.' | b'-')
 }
 
-fn build_key_meta_table(cfg: &Config) -> AHashMap<&str, KeyMeta> {
-    let mut table: AHashMap<&str, KeyMeta> = AHashMap::with_capacity(
+fn build_key_meta_table(cfg: &Config) -> AHashMap<String, KeyMeta> {
+    let mut table: AHashMap<String, KeyMeta> = AHashMap::with_capacity(
         cfg.promoted_keys.len()
             + cfg.presence_bits.len()
             + cfg.insight_bits.len()
@@ -206,19 +234,19 @@ fn build_key_meta_table(cfg: &Config) -> AHashMap<&str, KeyMeta> {
             + 8,
     );
     for (i, k) in cfg.promoted_keys.iter().enumerate() {
-        table.entry(k.as_str()).or_default().promoted_idx = i as u32;
+        table.entry(k.clone()).or_default().promoted_idx = i as u32;
     }
     for (k, bit) in &cfg.presence_bits {
-        table.entry(k.as_str()).or_default().presence_bit |= *bit;
+        table.entry(k.clone()).or_default().presence_bit |= *bit;
     }
     for (k, bit) in &cfg.insight_bits {
-        table.entry(k.as_str()).or_default().insight_bit |= *bit;
+        table.entry(k.clone()).or_default().insight_bit |= *bit;
     }
     for k in &cfg.core_keys {
-        table.entry(k.as_str()).or_default().flags |= FLAG_CORE;
+        table.entry(k.clone()).or_default().flags |= FLAG_CORE;
     }
     for (idx, (k, _)) in cfg.waf_rule_fields.iter().enumerate() {
-        let entry = table.entry(k.as_str()).or_default();
+        let entry = table.entry(k.clone()).or_default();
         entry.flags |= FLAG_WAF;
         entry.waf_idx = idx as u8;
     }
@@ -227,48 +255,514 @@ fn build_key_meta_table(cfg: &Config) -> AHashMap<&str, KeyMeta> {
         "_fla_encoding_captured_v1",
         "_fla_insight_capture_v1",
     ] {
-        table.entry(ignored).or_default().flags |= FLAG_IGNORE_NESTED;
+        table.entry(ignored.to_owned()).or_default().flags |= FLAG_IGNORE_NESTED;
     }
-    table.entry("p_type").or_default().flags |= FLAG_IS_PTYPE;
-    table.entry("client_ip").or_default().flags |= FLAG_IS_CLIENT_IP;
-    table.entry("content_encoding").or_default().flags |= FLAG_IS_CONTENT_ENCODING;
+    table.entry("p_type".to_owned()).or_default().flags |= FLAG_IS_PTYPE;
+    table.entry("client_ip".to_owned()).or_default().flags |= FLAG_IS_CLIENT_IP;
     table
+        .entry("content_encoding".to_owned())
+        .or_default()
+        .flags |= FLAG_IS_CONTENT_ENCODING;
+    table
+}
+
+fn parse_counter_str(s: &str) -> Option<u64> {
+    let mut b = s.as_bytes();
+    while let Some(&b' ') = b.first() {
+        b = &b[1..];
+    }
+    while let Some(&b' ') = b.last() {
+        b = &b[..b.len() - 1];
+    }
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let digits = &b[..i];
+    let rest = &b[i..];
+    if !rest.is_empty()
+        && (rest.len() < 2 || rest[0] != b'.' || !rest[1..].iter().all(|&c| c == b'0'))
+    {
+        return None;
+    }
+    let first_nonzero = digits
+        .iter()
+        .position(|&c| c != b'0')
+        .unwrap_or(digits.len() - 1);
+    let sig = &digits[first_nonzero..];
+    if sig.len() > 19 {
+        return None;
+    }
+    let mut val: u64 = 0;
+    for &c in sig {
+        val = val * 10 + (c - b'0') as u64;
+    }
+    (val < (1u64 << 63)).then_some(val)
+}
+
+fn retrans_counter_from_value(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                (i >= 0).then_some(i as u64)
+            } else if n.as_u64().is_some() {
+                // Larger than i64::MAX (2^63 - 1).
+                None
+            } else if let Some(f) = n.as_f64() {
+                // Python formats floats >= 1e16 in scientific notation and -0.0 with '-', neither of which matches _COUNTER.
+                if !f.is_finite()
+                    || f < 0.0
+                    || f.is_sign_negative()
+                    || f >= 1e16
+                    || f.fract() != 0.0
+                {
+                    None
+                } else {
+                    Some(f as u64)
+                }
+            } else {
+                None
+            }
+        }
+        Value::String(s) => parse_counter_str(s),
+        _ => None,
+    }
+}
+
+fn retrans_counter_from_row(
+    row_obj: &Map<String, Value>,
+    nested_obj: Option<&Map<String, Value>>,
+) -> Option<u64> {
+    let val = match row_obj.get("retrans") {
+        Some(v) => Some(v),
+        None => nested_obj.and_then(|no| no.get("retrans")),
+    }?;
+    retrans_counter_from_value(val)
+}
+
+struct RawJsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RawJsonScanner<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> Result<(), ()> {
+        if self.pos + lit.len() > self.bytes.len() {
+            return Err(());
+        }
+        if &self.bytes[self.pos..self.pos + lit.len()] != lit {
+            return Err(());
+        }
+        self.pos += lit.len();
+        Ok(())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ()> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(());
+        }
+        let mut val: u16 = 0;
+        for _ in 0..4 {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(()),
+            };
+            val = (val << 4) | d;
+        }
+        Ok(val)
+    }
+
+    fn decode_escape(&mut self) -> Result<char, ()> {
+        if self.pos >= self.bytes.len() {
+            return Err(());
+        }
+        let esc = self.bytes[self.pos];
+        self.pos += 1;
+        match esc {
+            b'"' => Ok('"'),
+            b'\\' => Ok('\\'),
+            b'/' => Ok('/'),
+            b'b' => Ok('\x08'),
+            b'f' => Ok('\x0c'),
+            b'n' => Ok('\n'),
+            b'r' => Ok('\r'),
+            b't' => Ok('\t'),
+            b'u' => {
+                let u1 = self.parse_hex4()?;
+                if (0xD800..=0xDBFF).contains(&u1) {
+                    if self.pos + 2 > self.bytes.len()
+                        || self.bytes[self.pos] != b'\\'
+                        || self.bytes[self.pos + 1] != b'u'
+                    {
+                        return Err(());
+                    }
+                    self.pos += 2;
+                    let u2 = self.parse_hex4()?;
+                    if !(0xDC00..=0xDFFF).contains(&u2) {
+                        return Err(());
+                    }
+                    let code = 0x10000 + (((u1 - 0xD800) as u32) << 10) + ((u2 - 0xDC00) as u32);
+                    char::from_u32(code).ok_or(())
+                } else if (0xDC00..=0xDFFF).contains(&u1) {
+                    Err(())
+                } else {
+                    char::from_u32(u1 as u32).ok_or(())
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn parse_string(&mut self, capture: bool) -> Result<Cow<'a, str>, ()> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let mut seg_start = start;
+        let mut out: Option<String> = None;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let end = self.pos;
+                self.pos += 1;
+                if let Some(mut s) = out {
+                    let tail = std::str::from_utf8(&self.bytes[seg_start..end]).map_err(|_| ())?;
+                    s.push_str(tail);
+                    return Ok(Cow::Owned(s));
+                }
+                if !capture {
+                    return Ok(Cow::Borrowed(""));
+                }
+                let raw = std::str::from_utf8(&self.bytes[start..end]).map_err(|_| ())?;
+                return Ok(Cow::Borrowed(raw));
+            }
+            if b < 0x20 {
+                return Err(());
+            }
+            if b == b'\\' {
+                let esc_pos = self.pos;
+                self.pos += 1;
+                let ch = self.decode_escape()?;
+                if capture {
+                    let buf = out.get_or_insert_with(String::new);
+                    let seg =
+                        std::str::from_utf8(&self.bytes[seg_start..esc_pos]).map_err(|_| ())?;
+                    buf.push_str(seg);
+                    buf.push(ch);
+                    seg_start = self.pos;
+                }
+            } else {
+                self.pos += 1;
+            }
+        }
+        Err(())
+    }
+
+    fn read_number_slice(&mut self) -> Result<&'a str, ()> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos).copied() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(()),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(());
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(&b'e' | &b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(&b'+' | &b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(());
+            }
+        }
+        std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| ())
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), ()> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(());
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'{') => self.parse_object_members(depth, |sc, _| sc.skip_value(depth + 1)),
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.bytes.get(self.pos) {
+                        Some(&b',') => self.pos += 1,
+                        Some(&b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(()),
+                    }
+                }
+            }
+            Some(b'"') => self.parse_string(false).map(|_| ()),
+            Some(b't') => self.parse_literal(b"true"),
+            Some(b'f') => self.parse_literal(b"false"),
+            Some(b'n') => self.parse_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => self.read_number_slice().map(|_| ()),
+            _ => Err(()),
+        }
+    }
+
+    fn parse_object_members<F>(&mut self, depth: usize, mut on_entry: F) -> Result<(), ()>
+    where
+        F: FnMut(&mut Self, &str) -> Result<(), ()>,
+    {
+        if depth > MAX_JSON_DEPTH {
+            return Err(());
+        }
+        if self.bytes.get(self.pos) != Some(&b'{') {
+            return Err(());
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string(true)?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            self.skip_ws();
+            on_entry(self, &key)?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+
+    fn parse_retrans_value(&mut self, depth: usize) -> Result<(Option<u64>, bool), ()> {
+        self.skip_ws();
+        match self.bytes.get(self.pos).copied() {
+            Some(b'n') => {
+                self.parse_literal(b"null")?;
+                Ok((None, true))
+            }
+            Some(b't') => {
+                self.parse_literal(b"true")?;
+                Ok((None, false))
+            }
+            Some(b'f') => {
+                self.parse_literal(b"false")?;
+                Ok((None, false))
+            }
+            Some(b'"') => {
+                let s = self.parse_string(true)?;
+                Ok((parse_counter_str(&s), false))
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let s = self.read_number_slice()?;
+                Ok((parse_counter_str(s), false))
+            }
+            Some(b'{' | b'[') => {
+                self.skip_value(depth)?;
+                Ok((None, false))
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn parse_top_object(&mut self) -> Result<Option<u64>, ()> {
+        let mut has_top_retrans = false;
+        let mut top_retrans: Option<u64> = None;
+        let mut top_retrans_is_null = false;
+        let mut raw_is_event_record = false;
+        let mut cf_retrans: Option<u64> = None;
+
+        self.parse_object_members(0, |sc, key| match key {
+            "retrans" => {
+                has_top_retrans = true;
+                let (val, is_null) = sc.parse_retrans_value(1)?;
+                top_retrans = val;
+                top_retrans_is_null = is_null;
+                Ok(())
+            }
+            "_record_kind" => {
+                if sc.bytes.get(sc.pos) == Some(&b'"') {
+                    let s = sc.parse_string(true)?;
+                    raw_is_event_record = s == "event";
+                } else {
+                    raw_is_event_record = false;
+                    sc.skip_value(1)?;
+                }
+                Ok(())
+            }
+            "custom_fields" => {
+                cf_retrans = None;
+                if sc.bytes.get(sc.pos) == Some(&b'{') {
+                    sc.parse_object_members(1, |inner, nested_key| {
+                        if nested_key == "retrans" {
+                            let (val, _) = inner.parse_retrans_value(2)?;
+                            cf_retrans = val;
+                            Ok(())
+                        } else {
+                            inner.skip_value(2)
+                        }
+                    })
+                } else {
+                    sc.skip_value(1)
+                }
+            }
+            _ => sc.skip_value(1),
+        })?;
+
+        if !has_top_retrans || (top_retrans_is_null && raw_is_event_record) {
+            Ok(cf_retrans)
+        } else {
+            Ok(top_retrans)
+        }
+    }
+}
+
+fn parse_raw_retrans(raw: &str) -> Option<u64> {
+    let mut sc = RawJsonScanner::new(raw);
+    sc.skip_ws();
+    let result = sc.parse_top_object().ok()?;
+    sc.skip_ws();
+    (sc.pos == sc.bytes.len()).then_some(result).flatten()
+}
+
+fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
+    let cfg: Config = serde_json::from_slice(cfg_bytes).map_err(|_| "bad_config")?;
+    if cfg.waf_rule_fields.len() > 32 {
+        return Err("too_many_waf_fields");
+    }
+    let event_ns = sha1::hex_to_16(&cfg.event_ns_hex).ok_or("bad_event_ns")?;
+    let key_meta = build_key_meta_table(&cfg);
+    let lookup_promoted = |k: &str| -> Option<usize> {
+        let idx = key_meta.get(k)?.promoted_idx;
+        (idx != NO_PROMOTED).then_some(idx as usize)
+    };
+    let enc_idx = lookup_promoted("resp_header_content_encoding");
+    let ce_idx = lookup_promoted("content_encoding");
+    let enc_captured_idx = lookup_promoted("_fla_encoding_captured_v1");
+    let insight_captured_idx = lookup_promoted("_fla_insight_capture_v1");
+    let ptype_idx = lookup_promoted("p_type");
+    let insight_slots = cfg
+        .insight_bits
+        .iter()
+        .map(|(name, bit)| InsightSlot {
+            name: name.clone(),
+            slot_idx: lookup_promoted(name.as_str()),
+            bit: *bit,
+        })
+        .collect();
+    let waf_rule_bits = cfg.waf_rule_fields.iter().map(|(_, bit)| *bit).collect();
+    let compressor = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
+    Ok(HsFastHandle {
+        event_ns,
+        key_meta,
+        insight_slots,
+        waf_rule_bits,
+        enc_idx,
+        ce_idx,
+        enc_captured_idx,
+        insight_captured_idx,
+        ptype_idx,
+        n_promoted: cfg.promoted_keys.len(),
+        encoding_bit: cfg.encoding_bit,
+        retrans_bit: cfg.retrans_bit,
+        map_verified_bit: cfg.map_verified_bit,
+        ip_bit: cfg.ip_bit,
+        proxy_type_bit: cfg.proxy_type_bit,
+        compressor: Mutex::new(compressor),
+    })
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn write_request_row<'a>(
     rb: &mut Vec<u8>,
-    cfg: &Config,
+    handle: &HsFastHandle,
+    service_id: &str,
     batch_uuid_rb: &[u8; 16],
-    event_ns: &[u8; 16],
     meta: &RowMeta,
     mask: u32,
     insight_mask: u32,
     promoted_vals: &mut [Option<FieldVal<'a>>],
     unknown_map: &mut AHashMap<&'a str, FieldVal<'a>>,
     keys_buf: &mut Vec<&'a str>,
-    insight_slots: &[(&str, Option<usize>, u32)],
-    enc_idx: Option<usize>,
-    ce_idx: Option<usize>,
-    enc_captured_idx: Option<usize>,
-    insight_captured_idx: Option<usize>,
-    ptype_idx: Option<usize>,
 ) {
-    let need_alias = match enc_idx {
+    let need_alias = match handle.enc_idx {
         Some(i) => promoted_vals[i].as_ref().is_none_or(|s| s.is_empty()),
         None => unknown_map
             .get("resp_header_content_encoding")
             .is_none_or(|s| s.is_empty()),
     };
     if need_alias {
-        let alias = match ce_idx {
+        let alias = match handle.ce_idx {
             Some(i) => promoted_vals[i].clone(),
             None => unknown_map.get("content_encoding").cloned(),
         };
         if let Some(a) = alias {
             if !a.is_empty() {
-                if let Some(i) = enc_idx {
+                if let Some(i) = handle.enc_idx {
                     promoted_vals[i] = Some(a);
                 } else {
                     unknown_map.insert("resp_header_content_encoding", a);
@@ -276,8 +770,8 @@ fn write_request_row<'a>(
             }
         }
     }
-    if (mask & cfg.encoding_bit) != 0 {
-        if let Some(i) = enc_captured_idx {
+    if (mask & handle.encoding_bit) != 0 {
+        if let Some(i) = handle.enc_captured_idx {
             promoted_vals[i] = Some(FieldVal::Borrowed("1"));
         } else {
             unknown_map.insert("_fla_encoding_captured_v1", FieldVal::Borrowed("1"));
@@ -285,26 +779,26 @@ fn write_request_row<'a>(
     }
     if insight_mask != 0 {
         let mut present_insight: u32 = 0;
-        for &(name, slot_idx, bit) in insight_slots {
-            let present = match slot_idx {
+        for slot in &handle.insight_slots {
+            let present = match slot.slot_idx {
                 Some(i) => promoted_vals[i].is_some(),
-                None => unknown_map.contains_key(name),
+                None => unknown_map.contains_key(slot.name.as_str()),
             };
             if present {
-                present_insight |= bit;
+                present_insight |= slot.bit;
             }
         }
-        let has_ptype = match ptype_idx {
+        let has_ptype = match handle.ptype_idx {
             Some(i) => promoted_vals[i].is_some(),
             None => unknown_map.contains_key("p_type"),
         };
         if has_ptype {
-            present_insight |= cfg.proxy_type_bit;
+            present_insight |= handle.proxy_type_bit;
         }
         let stored = insight_mask & present_insight;
         if stored != 0 {
             let s = FieldVal::Uint(stored as u64);
-            if let Some(i) = insight_captured_idx {
+            if let Some(i) = handle.insight_captured_idx {
                 promoted_vals[i] = Some(s);
             } else {
                 unknown_map.insert("_fla_insight_capture_v1", s);
@@ -312,8 +806,8 @@ fn write_request_row<'a>(
         }
     }
 
-    write_str(rb, &cfg.service_id);
-    let event_uuid = sha1::uuid5_rowbinary(event_ns, b"event_id:", meta.0.as_bytes());
+    write_str(rb, service_id);
+    let event_uuid = sha1::uuid5_rowbinary(&handle.event_ns, b"event_id:", meta.0.as_bytes());
     rb.extend_from_slice(&event_uuid);
     rb.extend_from_slice(&meta.1.to_le_bytes());
     rb.extend_from_slice(&meta.2.to_le_bytes());
@@ -363,37 +857,17 @@ fn write_request_row<'a>(
     }
 }
 
-fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let cfg: Config = serde_json::from_slice(cfg_bytes).map_err(|_| "bad_config")?;
+fn encode_with_handle(
+    handle: &HsFastHandle,
+    service_id: &str,
+    batch_uuid_raw: &[u8; 16],
+    meta_bytes: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     let metas: Vec<RowMeta> = serde_json::from_slice(meta_bytes).map_err(|_| "bad_meta")?;
-    let batch_uuid_raw = sha1::hex_to_16(&cfg.batch_uuid_hex).ok_or("bad_batch_uuid")?;
-    let batch_uuid_rb = sha1::uuid_bytes_to_rowbinary(&batch_uuid_raw);
-    let event_ns = sha1::hex_to_16(&cfg.event_ns_hex).ok_or("bad_event_ns")?;
-
-    let key_meta = build_key_meta_table(&cfg);
-    let lookup_promoted = |k: &str| -> Option<usize> {
-        let idx = key_meta.get(k)?.promoted_idx;
-        (idx != NO_PROMOTED).then_some(idx as usize)
-    };
-    let enc_idx = lookup_promoted("resp_header_content_encoding");
-    let ce_idx = lookup_promoted("content_encoding");
-    let enc_captured_idx = lookup_promoted("_fla_encoding_captured_v1");
-    let insight_captured_idx = lookup_promoted("_fla_insight_capture_v1");
-    let ptype_idx = lookup_promoted("p_type");
-    let insight_slots: Vec<(&str, Option<usize>, u32)> = cfg
-        .insight_bits
-        .iter()
-        .map(|(name, bit)| (name.as_str(), lookup_promoted(name.as_str()), *bit))
-        .collect();
-    let n_promoted = cfg.promoted_keys.len();
+    let batch_uuid_rb = sha1::uuid_bytes_to_rowbinary(batch_uuid_raw);
 
     let mut rb = Vec::with_capacity(metas.len() * 640);
-    let mut compressor =
-        zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
-    let mut zstd_out = Vec::with_capacity(metas.len() * 64 + 1024);
-
-    // Single-parse path: Python normalized/enriched the row, verified `retrans`, and sent it once in meta.10.
-    let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; n_promoted];
+    let mut promoted_vals: Vec<Option<FieldVal<'_>>> = vec![None; handle.n_promoted];
     let mut unknown_map: AHashMap<&str, FieldVal<'_>> = AHashMap::with_capacity(16);
     let mut keys_buf: Vec<&str> = Vec::with_capacity(16);
     for meta in &metas {
@@ -401,6 +875,9 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
             return Err("empty_event_id");
         }
         let row_obj = &meta.10;
+        if matches!(row_obj.get("_record_kind"), Some(Value::String(s)) if s == "event") {
+            return Err("replay_event");
+        }
         let nested_obj = match row_obj.get("custom_fields") {
             None | Some(Value::Null) => None,
             Some(Value::Object(m)) => Some(m),
@@ -421,7 +898,7 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
         if let Some(no) = nested_obj {
             for (k, v) in no {
                 let ks = k.as_str();
-                let km = key_meta.get(ks).copied().unwrap_or_default();
+                let km = handle.key_meta.get(ks).copied().unwrap_or_default();
                 mask |= km.presence_bit;
                 insight_mask |= km.insight_bit;
                 if km.flags & FLAG_IS_PTYPE != 0 && matches!(v, Value::String(_)) {
@@ -431,7 +908,7 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
                     waf_nested_nonnull |= 1u32 << km.waf_idx;
                 }
                 if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
-                    mask |= cfg.encoding_bit;
+                    mask |= handle.encoding_bit;
                 }
                 if km.flags & FLAG_IGNORE_NESTED != 0 {
                     continue;
@@ -460,7 +937,7 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
 
         for (k, v) in row_obj {
             let ks = k.as_str();
-            let km = key_meta.get(ks).copied().unwrap_or_default();
+            let km = handle.key_meta.get(ks).copied().unwrap_or_default();
             mask |= km.presence_bit;
             insight_mask |= km.insight_bit;
             if km.flags & FLAG_IS_PTYPE != 0 {
@@ -475,10 +952,10 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
                 }
             }
             if km.flags & FLAG_IS_CLIENT_IP != 0 {
-                mask |= cfg.ip_bit;
+                mask |= handle.ip_bit;
             }
             if km.flags & FLAG_IS_CONTENT_ENCODING != 0 {
-                mask |= cfg.encoding_bit;
+                mask |= handle.encoding_bit;
             }
             if km.flags & FLAG_CORE != 0 || ks.starts_with('_') {
                 continue;
@@ -508,12 +985,12 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
         } else {
             nested_ptype_str
         } {
-            insight_mask |= cfg.proxy_type_bit;
+            insight_mask |= handle.proxy_type_bit;
         }
         if insight_mask != 0 {
-            mask |= cfg.map_verified_bit;
+            mask |= handle.map_verified_bit;
         }
-        for (idx, &(_, bit)) in cfg.waf_rule_fields.iter().enumerate() {
+        for (idx, &bit) in handle.waf_rule_bits.iter().enumerate() {
             let wf = 1u32 << idx;
             let nonnull = if (waf_top_seen & wf) != 0 {
                 (waf_top_nonnull & wf) != 0
@@ -524,33 +1001,30 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
                 mask |= bit;
             }
         }
-        if meta.12 {
-            mask |= cfg.retrans_bit;
+        if let Some(ref raw_json) = meta.12 {
+            if let Some(expected) = retrans_counter_from_row(row_obj, nested_obj) {
+                if parse_raw_retrans(raw_json) == Some(expected) {
+                    mask |= handle.retrans_bit;
+                }
+            }
         }
 
         write_request_row(
             &mut rb,
-            &cfg,
+            handle,
+            service_id,
             &batch_uuid_rb,
-            &event_ns,
             meta,
             mask,
             insight_mask,
             &mut promoted_vals,
             &mut unknown_map,
             &mut keys_buf,
-            &insight_slots,
-            enc_idx,
-            ce_idx,
-            enc_captured_idx,
-            insight_captured_idx,
-            ptype_idx,
         );
     }
 
-    zstd_out.clear();
-    let max_bound = zstd::zstd_safe::compress_bound(rb.len());
-    zstd_out.reserve(max_bound);
+    let mut zstd_out = Vec::with_capacity(zstd::zstd_safe::compress_bound(rb.len()));
+    let mut compressor = handle.compressor.lock().map_err(|_| "zstd_lock_poisoned")?;
     compressor
         .compress_to_buffer(&rb, &mut zstd_out)
         .map_err(|_| "zstd_compress_failed")?;
@@ -559,10 +1033,10 @@ fn encode_impl(cfg_bytes: &[u8], meta_bytes: &[u8]) -> Result<Vec<u8>, &'static 
 
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    2
+    3
 }
 
-/// Frees a buffer previously returned by `hs_fast_encode_request_facts_rb_zstd`.
+/// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
 ///
 /// # Safety
 /// `ptr` and `len` must come from a successful call to an encoder function in this library.
@@ -573,27 +1047,80 @@ pub unsafe extern "C" fn hs_fast_free(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Encodes a batch of request_facts rows from normalized per-row metadata into
+/// Builds a persistent encoder handle holding parsed static configuration and a reusable zstd compressor.
+/// Returns 0 on success, non-zero on invalid config or initialization failure.
+///
+/// # Safety
+/// `cfg_ptr` must be valid for `cfg_len` bytes for the duration of the call, and `out_handle`
+/// must be a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn hs_fast_handle_create(
+    cfg_ptr: *const u8,
+    cfg_len: usize,
+    out_handle: *mut *mut HsFastHandle,
+) -> i32 {
+    if cfg_ptr.is_null() || out_handle.is_null() {
+        return 1;
+    }
+    *out_handle = std::ptr::null_mut();
+    let cfg = slice::from_raw_parts(cfg_ptr, cfg_len);
+    match build_handle(cfg) {
+        Ok(handle) => {
+            *out_handle = Box::into_raw(Box::new(handle));
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
+/// Frees a handle previously returned by `hs_fast_handle_create`.
+///
+/// # Safety
+/// `handle` must be null or a pointer returned by `hs_fast_handle_create` that has not yet been freed,
+/// and no other thread may be using it concurrently.
+#[no_mangle]
+pub unsafe extern "C" fn hs_fast_handle_free(handle: *mut HsFastHandle) {
+    if !handle.is_null() {
+        let _ = Box::from_raw(handle);
+    }
+}
+
+/// Encodes a batch of request_facts rows using a persistent `HsFastHandle` into
 /// zstd-compressed ClickHouse RowBinary. Returns 0 on success, non-zero to fall back to Python.
 ///
 /// # Safety
-/// All input pointers must be valid for their given lengths for the duration of the call,
-/// and `out_ptr`/`out_len` must be valid writable pointers.
+/// `handle` must be a live handle from `hs_fast_handle_create`, all input pointers must be valid
+/// for their given lengths (`batch_uuid_16` must point to 16 bytes), and `out_ptr`/`out_len` must
+/// be valid writable pointers.
 #[no_mangle]
-pub unsafe extern "C" fn hs_fast_encode_request_facts_rb_zstd(
-    cfg_ptr: *const u8,
-    cfg_len: usize,
+pub unsafe extern "C" fn hs_fast_encode_request_facts_v3(
+    handle: *const HsFastHandle,
+    service_ptr: *const u8,
+    service_len: usize,
+    batch_uuid_16: *const u8,
     meta_ptr: *const u8,
     meta_len: usize,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
-    if cfg_ptr.is_null() || meta_ptr.is_null() || out_ptr.is_null() || out_len.is_null() {
+    if handle.is_null()
+        || service_ptr.is_null()
+        || batch_uuid_16.is_null()
+        || meta_ptr.is_null()
+        || out_ptr.is_null()
+        || out_len.is_null()
+    {
         return 1;
     }
-    let cfg = slice::from_raw_parts(cfg_ptr, cfg_len);
+    let handle_ref = &*handle;
+    let service_bytes = slice::from_raw_parts(service_ptr, service_len);
+    let Ok(service_id) = std::str::from_utf8(service_bytes) else {
+        return 2;
+    };
+    let uuid_slice = slice::from_raw_parts(batch_uuid_16, 16);
+    let batch_uuid_raw: [u8; 16] = uuid_slice.try_into().unwrap();
     let meta = slice::from_raw_parts(meta_ptr, meta_len);
-    match encode_impl(cfg, meta) {
+    match encode_with_handle(handle_ref, service_id, &batch_uuid_raw, meta) {
         Ok(compressed) => {
             let mut boxed = compressed.into_boxed_slice();
             *out_len = boxed.len();
@@ -608,6 +1135,33 @@ pub unsafe extern "C" fn hs_fast_encode_request_facts_rb_zstd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    fn sample_config_json() -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "event_ns_hex": "6ba7b8109dad11d180b400c04fd430c8",
+            "promoted_keys": ["status", "resp_header_content_encoding", "content_encoding", "_fla_encoding_captured_v1", "_fla_insight_capture_v1", "p_type"],
+            "presence_bits": [["url", 1], ["retrans", 2]],
+            "insight_bits": [["p_type", 1]],
+            "core_keys": ["url", "custom_fields", "raw_json"],
+            "waf_rule_fields": [["waf_logged_rules", 4]],
+            "encoding_bit": 8,
+            "retrans_bit": 16,
+            "map_verified_bit": 32,
+            "ip_bit": 64,
+            "proxy_type_bit": 128,
+            "zstd_level": 1
+        }))
+        .unwrap()
+    }
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn handle_is_send_and_sync() {
+        assert_send_sync::<HsFastHandle>();
+    }
 
     #[test]
     fn sha1_matches_rfc_6234_abc() {
@@ -641,8 +1195,8 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_2() {
-        assert_eq!(hs_fast_version(), 2);
+    fn hs_fast_abi_version_is_3() {
+        assert_eq!(hs_fast_version(), 3);
     }
 
     #[test]
@@ -656,5 +1210,180 @@ mod tests {
         write_field_val(&mut out, &FieldVal::Uint(u64::MAX));
         assert_eq!(out[0], 20);
         assert_eq!(&out[1..], u64::MAX.to_string().as_bytes());
+    }
+
+    #[test]
+    fn parse_counter_str_matches_python_contract() {
+        assert_eq!(parse_counter_str("0"), Some(0));
+        assert_eq!(parse_counter_str("001.00"), Some(1));
+        assert_eq!(parse_counter_str(" 001.00 "), Some(1));
+        assert_eq!(parse_counter_str(&"0".repeat(21)), Some(0));
+        assert_eq!(
+            parse_counter_str("9223372036854775807"),
+            Some(9_223_372_036_854_775_807)
+        );
+        assert_eq!(parse_counter_str("9223372036854775808"), None);
+        assert_eq!(parse_counter_str("12345678901234567890"), None);
+        assert_eq!(parse_counter_str("1.5"), None);
+        assert_eq!(parse_counter_str("1e2"), None);
+        assert_eq!(parse_counter_str("1."), None);
+        assert_eq!(parse_counter_str("-1"), None);
+        assert_eq!(parse_counter_str("-0"), None);
+        assert_eq!(parse_counter_str("\t1"), None);
+        assert_eq!(parse_counter_str(""), None);
+    }
+
+    #[test]
+    fn retrans_counter_from_value_matches_python_float_and_int_rules() {
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(0)), Some(0));
+        assert_eq!(
+            retrans_counter_from_value(&serde_json::json!(9_223_372_036_854_775_807i64)),
+            Some(9_223_372_036_854_775_807)
+        );
+        assert_eq!(
+            retrans_counter_from_value(&serde_json::json!(9_223_372_036_854_775_808u64)),
+            None
+        );
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(1.0)), Some(1));
+        assert_eq!(
+            retrans_counter_from_value(&serde_json::json!(1e15)),
+            Some(1_000_000_000_000_000)
+        );
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(1e16)), None);
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(-0.0)), None);
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(1.5)), None);
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(true)), None);
+        assert_eq!(retrans_counter_from_value(&serde_json::json!(false)), None);
+        assert_eq!(
+            retrans_counter_from_value(&serde_json::json!("001.00")),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn parse_raw_retrans_handles_all_edge_cases() {
+        let cases = [
+            (r#"{"retrans":0}"#, Some(0)),
+            (r#"{"retrans":5.0}"#, Some(5)),
+            (r#"{"retrans":1.5}"#, None),
+            (r#"{"retrans":1e2}"#, None),
+            (r#"{"retrans":"001.00"}"#, Some(1)),
+            (r#"{"retrans":"\u0031"}"#, Some(1)),
+            (r#"{"retrans":true}"#, None),
+            (r#"{"retrans":false}"#, None),
+            (r#"{"retrans":null}"#, None),
+            (r#"{"retrans":0,"retrans":2}"#, Some(2)),
+            (r#"{"retrans":2,"retrans":1.5}"#, None),
+            (r#"{"retrans":2,"retrans":null}"#, None),
+            (r#"{"re\u0074rans":3}"#, Some(3)),
+            (r#"{"retrans":9223372036854775807}"#, Some(i64::MAX as u64)),
+            (r#"{"retrans":9223372036854775808}"#, None),
+            (r#"{"foo":{"retrans":1}}"#, None),
+            (r#"{"custom_fields":{"sub":{"retrans":1}}}"#, None),
+            (r#"{"custom_fields":{"retrans":4}}"#, Some(4)),
+            (
+                r#"{"custom_fields":{"retrans":4},"custom_fields":{}}"#,
+                None,
+            ),
+            (r#"{"retrans":0,"custom_fields":{"retrans":1}}"#, Some(0)),
+            (r#"{"retrans":null,"custom_fields":{"retrans":1}}"#, None),
+            (
+                r#"{"_record_kind":"event","retrans":null,"custom_fields":{"retrans":7}}"#,
+                Some(7),
+            ),
+            (
+                r#"{"_record_kind":"event","_record_kind":"other","retrans":null,"custom_fields":{"retrans":7}}"#,
+                None,
+            ),
+            (r#"{"url":"/\"retrans\":1"}"#, None),
+            (r#"{"url":"/"}"#, None),
+            (r#"{"retrans":01}"#, None),
+            (r#"{"retrans":1,"extra":}"#, None),
+            (r#"{"retrans":1} trailing"#, None),
+            (r#"{"retrans":1,}"#, None),
+            (r#"{"retrans":1,"bad":"\uD800"}"#, None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse_raw_retrans(raw), expected, "raw={raw}");
+        }
+        let deep = format!(
+            "{{\"retrans\":1,\"d\":{}{}{}",
+            "[".repeat(130),
+            "]".repeat(130),
+            "}"
+        );
+        assert_eq!(parse_raw_retrans(&deep), None);
+    }
+
+    #[test]
+    fn handle_ffi_lifecycle_and_concurrency() {
+        let cfg = sample_config_json();
+        let mut handle_ptr: *mut HsFastHandle = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                hs_fast_handle_create(std::ptr::null(), 0, &mut handle_ptr),
+                1
+            );
+            assert_eq!(
+                hs_fast_handle_create(b"{bad".as_ptr(), 4, &mut handle_ptr),
+                2
+            );
+            assert!(handle_ptr.is_null());
+            assert_eq!(
+                hs_fast_handle_create(cfg.as_ptr(), cfg.len(), &mut handle_ptr),
+                0
+            );
+            assert!(!handle_ptr.is_null());
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let uuid = [0u8; 16];
+            assert_eq!(
+                hs_fast_encode_request_facts_v3(
+                    handle_ptr,
+                    [0xffu8].as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    b"[]".as_ptr(),
+                    2,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                2
+            );
+            hs_fast_handle_free(handle_ptr);
+        }
+
+        let handle = Arc::new(build_handle(&cfg).unwrap());
+        let meta = serde_json::to_vec(&serde_json::json!([[
+            "evt-1",
+            1_700_000_000_000i64,
+            1_700_000_000_000i64,
+            "k",
+            "v",
+            0u64,
+            "t1",
+            "US",
+            "198.51.100.1",
+            "/",
+            {"url": "/", "retrans": 1},
+            null,
+            "{\"retrans\":1}"
+        ]]))
+        .unwrap();
+        let threads: Vec<_> = (0..4)
+            .map(|i| {
+                let h = Arc::clone(&handle);
+                let m = meta.clone();
+                thread::spawn(move || {
+                    let svc = format!("svc-{i}");
+                    let uuid = [i as u8; 16];
+                    let out = encode_with_handle(&h, &svc, &uuid, &m).unwrap();
+                    assert!(!out.is_empty());
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 }
