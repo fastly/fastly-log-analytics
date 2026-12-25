@@ -41,6 +41,24 @@ pub struct StreamState<'a> {
     pub plan_id: Option<&'a str>,
 }
 
+/// Owned variant of [`StreamState`] returned by [`Lister::finish_with_state`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedStreamState {
+    pub manifest_gen: u64,
+    pub run_id: Option<String>,
+    pub plan_id: Option<String>,
+}
+
+impl OwnedStreamState {
+    pub fn as_borrowed(&self) -> StreamState<'_> {
+        StreamState {
+            manifest_gen: self.manifest_gen,
+            run_id: self.run_id.as_deref(),
+            plan_id: self.plan_id.as_deref(),
+        }
+    }
+}
+
 struct Cache {
     generation: u64,
     run_id: Option<String>,
@@ -362,30 +380,59 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
     /// Caches the whole hours listed unless a plan is in flight. With `advertise`, returns what
     /// a browser may key its own closed-hour cache on (`Null` when it must not cache).
     pub fn finish(self, advertise: bool) -> Value {
+        self.finish_with_state(advertise).0
+    }
+
+    /// Like [`Self::finish`], also returning the resolved publication state when both
+    /// `watermark_key` and `plan_key` were read cleanly so another [`Lister`] in the same request
+    /// can skip those KV reads.
+    pub fn finish_with_state(self, advertise: bool) -> (Value, Option<OwnedStreamState>) {
         let Some(cache) = &self.cache else {
-            return Value::Null;
+            return (Value::Null, None);
         };
         if self.pending.is_empty() && !advertise {
-            return Value::Null;
+            return (Value::Null, None);
         }
         let runtime = self.store.runtime;
-        let in_flight = match &cache.prefetched_plan_id {
-            Some(plan_id) => plan_id
-                .as_deref()
-                .is_some_and(|id| Some(id) != cache.run_id.as_deref()),
+        let (in_flight, state) = match &cache.prefetched_plan_id {
+            Some(plan_id) => (
+                plan_id
+                    .as_deref()
+                    .is_some_and(|id| Some(id) != cache.run_id.as_deref()),
+                Some(OwnedStreamState {
+                    manifest_gen: cache.generation,
+                    run_id: cache.run_id.clone(),
+                    plan_id: plan_id.clone(),
+                }),
+            ),
             None => match runtime.admin_get(&cache.plan_key) {
-                Ok(None) => false,
+                Ok(None) => (
+                    false,
+                    Some(OwnedStreamState {
+                        manifest_gen: cache.generation,
+                        run_id: cache.run_id.clone(),
+                        plan_id: None,
+                    }),
+                ),
                 Ok(Some(record)) => {
                     let id = record.value["plan_id"]
                         .as_str()
-                        .or_else(|| record.value["run_id"].as_str());
-                    id != cache.run_id.as_deref()
+                        .or_else(|| record.value["run_id"].as_str())
+                        .map(str::to_owned);
+                    (
+                        id.as_deref() != cache.run_id.as_deref(),
+                        Some(OwnedStreamState {
+                            manifest_gen: cache.generation,
+                            run_id: cache.run_id.clone(),
+                            plan_id: id,
+                        }),
+                    )
                 }
-                Err(_) => true,
+                Err(_) => (true, None),
             },
         };
         if in_flight {
-            return Value::Null;
+            return (Value::Null, state);
         }
         for (key, body) in self.pending {
             if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
@@ -399,7 +446,7 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
                 Vec::new(),
             );
         }
-        if advertise {
+        let value = if advertise {
             json!({
                 "gen": cache.generation,
                 "from": rfc3339(cache.from),
@@ -407,7 +454,8 @@ impl<'a, 's, R: Runtime> Lister<'a, 's, R> {
             })
         } else {
             Value::Null
-        }
+        };
+        (value, state)
     }
 }
 
@@ -884,5 +932,152 @@ mod tests {
         lister.finish(false);
         assert!(rt.kv_gets.borrow().is_empty());
         assert!(rt.cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn finish_with_state_returns_resolved_state_and_omits_on_plan_error() {
+        let now = 1_800_000_000u64;
+        let mut svc = test_service();
+        svc.log_retention_days = 30;
+        let hour = hour_floor(now as i64 - 10 * 86_400);
+        let root = "processed/request/";
+
+        // Clean plan_key Ok(None) returns OwnedStreamState with plan_id: None.
+        let rt = MockRt::new(now);
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.into(),
+            (1, json!({"manifest_gen": 9, "run_id": "r1"})),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut calls = 10;
+        let lister = Lister::new(&store, &svc, root, true, (hour, hour), &mut calls);
+        let (adv, state) = lister.finish_with_state(true);
+        assert!(!adv.is_null());
+        assert_eq!(
+            state,
+            Some(OwnedStreamState {
+                manifest_gen: 9,
+                run_id: Some("r1".into()),
+                plan_id: None,
+            })
+        );
+
+        // In-flight plan_key Ok(Some) returns Null advertisement while preserving plan_id.
+        rt.kv
+            .borrow_mut()
+            .insert(PLAN_KEY.into(), (1, json!({"plan_id": "r2"})));
+        let mut calls = 10;
+        let lister = Lister::new(&store, &svc, root, true, (hour, hour), &mut calls);
+        let (adv, state) = lister.finish_with_state(true);
+        assert!(adv.is_null());
+        assert_eq!(
+            state,
+            Some(OwnedStreamState {
+                manifest_gen: 9,
+                run_id: Some("r1".into()),
+                plan_id: Some("r2".into()),
+            })
+        );
+
+        // Failing plan_key lookup must return None so a sibling Lister never assumes idle.
+        struct FailPlanRt(MockRt);
+        impl SetupStores for FailPlanRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.0.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.0.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.0.state_linked()
+            }
+        }
+        impl Runtime for FailPlanRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.0.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.0.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.0.random()
+            }
+            fn now(&self) -> u64 {
+                self.0.now()
+            }
+            fn checks(&self, c: bool) -> Result<Value, String> {
+                self.0.checks(c)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.0.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.0.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.0.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.0.admin_remaining_calls()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key == PLAN_KEY {
+                    Err("kv_down".into())
+                } else {
+                    self.0.admin_get(key)
+                }
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.0.admin_cas(k, g, v)
+            }
+            fn admin_api(&self, r: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                self.0.admin_api(r)
+            }
+            fn admin_fos(&self, r: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.0.admin_fos(r)
+            }
+            fn admin_fos_etag(
+                &self,
+                r: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.0.admin_fos_etag(r)
+            }
+            fn cache_ops(&self) -> u32 {
+                self.0.cache_ops()
+            }
+            fn core_cache_lookup(&self, k: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                self.0.core_cache_lookup(k)
+            }
+            fn core_cache_replace(
+                &self,
+                k: &str,
+                t: &[&str],
+                ttl: Duration,
+                u: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.0.core_cache_replace(k, t, ttl, u)
+            }
+        }
+        let fail_rt = FailPlanRt(rt);
+        let fail_store = Store {
+            runtime: &fail_rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut calls = 10;
+        let lister = Lister::new(&fail_store, &svc, root, true, (hour, hour), &mut calls);
+        let (adv, state) = lister.finish_with_state(true);
+        assert!(adv.is_null());
+        assert_eq!(state, None);
     }
 }

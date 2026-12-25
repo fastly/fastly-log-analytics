@@ -122,9 +122,10 @@ pub fn bundle_prefix(scope: &str, table: &str) -> String {
     format!("{scope}processed/summary_bundle/{table}/")
 }
 
-/// Core Cache surrogate tag for a dataset's cached `summary_bundle` day listings.
-pub fn bundle_list_surrogate(service_id: &str, dataset: &str) -> String {
-    format!("fla-bundle-{service_id}-{dataset}")
+/// Core Cache surrogate tag for a dataset's cached `summary_bundle` listing for one UTC day.
+pub fn bundle_list_surrogate(service_id: &str, dataset: &str, day: i64) -> String {
+    let day_start = day.div_euclid(DAY_S) * DAY_S;
+    format!("fla-bundle-{service_id}-{dataset}-{day_start}")
 }
 
 /// FNV-1a 64 over each file name followed by `\n`, in the order given (callers sort).
