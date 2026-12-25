@@ -339,7 +339,6 @@ from backend.high_scale.cmcd import (  # noqa: E402, F401
 )
 from backend.high_scale.dashboard import (  # noqa: E402, F401
     _FIELD_DIMENSIONS,
-    _HEADER_TABLES,
     _HS_DASHBOARD_CACHE_TTL,
     _aggregate,
     _aggregates_batch,
@@ -349,6 +348,7 @@ from backend.high_scale.dashboard import (  # noqa: E402, F401
     _field_sql_column,
     _fields_to_fetch,
     _filtered_aggregates,
+    _header_tables,
     _normalize_chart_interval,
     _panels,
     _query_source_extents,

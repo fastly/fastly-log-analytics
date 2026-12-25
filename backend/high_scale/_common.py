@@ -748,10 +748,69 @@ REQUEST_FACTS_V2_CLIENT_IP_SQL = (
     r"replaceRegexpOne(ifNull(IPv6NumToString(client_ip), ''), "
     r"'^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$', '\1')"
 )
+# Typed (non-String) promoted _cf_* columns in backend/high_scale/sql/request_facts_v2_schema.sql.
+_V2_BOOL_NON_NULL_KEYS: frozenset[str] = frozenset({"_fla_encoding_captured_v1"})
+_V2_BOOL_NULL_KEYS: frozenset[str] = frozenset(
+    {"ddos_detected", "edge", "ipv6", "is_bot", "is_ipv6", "is_shield", "is_ssl", "req_is_range", "waf"}
+)
+_V2_BOOL_CF_KEYS: frozenset[str] = _V2_BOOL_NON_NULL_KEYS | _V2_BOOL_NULL_KEYS
+_V2_INT_NON_NULL_KEYS: frozenset[str] = frozenset({"_fla_insight_capture_v1"})
+_V2_INT_NULL_KEYS: frozenset[str] = frozenset(
+    {
+        "asn",
+        "bytes",
+        "conn_requests",
+        "data_segs_out",
+        "delivery_rate",
+        "edge_score_exec_us",
+        "edge_score_rtt_us",
+        "elapsed",
+        "hits",
+        "metro",
+        "obytes",
+        "oconnect_ms",
+        "oretries",
+        "ost",
+        "ottfb",
+        "ottlb",
+        "req_bytes",
+        "req_header_bytes",
+        "resp_bytes",
+        "retrans",
+        "rtt_min",
+        "rtt_var",
+        "status",
+        "tcp_rtt",
+        "vcl_generation",
+        "waf_ms",
+        "waf_resp",
+    }
+)
+_V2_INT_CF_KEYS: frozenset[str] = _V2_INT_NON_NULL_KEYS | _V2_INT_NULL_KEYS
+_V2_FLOAT_NULL_KEYS: frozenset[str] = frozenset(
+    {"age", "edge_score", "edge_score_l1", "edge_score_l2", "lat", "lon", "ploss", "sample_prob", "ttfb", "ttl"}
+)
+_V2_NUMERIC_CF_KEYS: frozenset[str] = _V2_INT_CF_KEYS | _V2_FLOAT_NULL_KEYS
+_V2_TYPED_CF_KEYS: frozenset[str] = _V2_BOOL_CF_KEYS | _V2_NUMERIC_CF_KEYS
+_INT_LITERAL_RE = re.compile(r"-?[0-9]+")
 _ROUNDED = _ROUNDED_INT_DIMENSIONS
 _BOOLEAN = _BOOLEAN_DIMENSIONS
 _VIRTUAL_CSV_COLUMNS = get_virtual_csv_columns()
 _UNSUPPORTED = (frozenset(get_virtual_field_ids()) - frozenset(_VIRTUAL_CSV_COLUMNS)) | frozenset({"_tunnel_requests"})
+
+
+def v2_typed_cf_string_expr(key: str) -> str | None:
+    """Return a String ClickHouse expression for a typed ``request_facts_v2`` ``_cf_*`` column."""
+    if key not in _V2_TYPED_CF_KEYS:
+        return None
+    col = f"`_cf_{key}`"
+    if key in _V2_BOOL_NON_NULL_KEYS or key in _V2_INT_NON_NULL_KEYS:
+        return f"toString({col})"
+    if key in _V2_BOOL_NULL_KEYS:
+        return f"multiIf({col} = 1, 'true', {col} = 0, 'false', '')"
+    if key in _ROUNDED:
+        return f"if(isFinite({col}), toString(toInt64(round({col}))), '')"
+    return f"ifNull(toString({col}), '')"
 
 
 def _column(key: str, params: dict[str, Any], param: str, *, table: str | None = None) -> str:
@@ -760,6 +819,8 @@ def _column(key: str, params: dict[str, Any], param: str, *, table: str | None =
         if col == "client_ip" and table == REQUEST_FACTS_V2_TABLE:
             return REQUEST_FACTS_V2_CLIENT_IP_SQL
         return col
+    if table == REQUEST_FACTS_V2_TABLE and (typed_expr := v2_typed_cf_string_expr(key)) is not None:
+        return typed_expr
     params[param] = key
     lookup = f"custom_fields[{{{param}:String}}]"
     if key in _ROUNDED:
@@ -867,14 +928,20 @@ def request_filter_clauses(
             if custom_types is None:
                 custom_types = _custom_filter_types(service_id)
             custom_type = custom_types.get(key)
+        is_v2_typed = table == REQUEST_FACTS_V2_TABLE and key in _V2_TYPED_CF_KEYS
         if mode in (">", "<", ">=", "<="):
-            if key in _COLUMNS:
+            if is_v2_typed:
+                typed_col = f"`_cf_{key}`"
+                raw_num_col = ""
+            elif key in _COLUMNS:
+                typed_col = ""
                 raw_num_col = (
                     REQUEST_FACTS_V2_CLIENT_IP_SQL
                     if _COLUMNS[key] == "client_ip" and table == REQUEST_FACTS_V2_TABLE
                     else _COLUMNS[key]
                 )
             else:
+                typed_col = ""
                 key_param = f"{prefix}_k{i}"
                 params[key_param] = key
                 raw_num_col = f"custom_fields[{{{key_param}:String}}]"
@@ -893,13 +960,21 @@ def request_filter_clauses(
                     rounding = ROUND_FLOOR if mode in (">", "<=") else ROUND_CEILING
                     threshold = Decimal(str(value)).to_integral_value(rounding=rounding)
                     params[name] = int(max(Decimal(-(2**63) - 1), min(threshold, Decimal(2**63))))
-                    integer = f"toInt128OrNull(replaceRegexpOne({raw_num_col}, '[.]0+$', ''))"
+                    if is_v2_typed and key in _V2_INT_CF_KEYS:
+                        integer = f"toInt128({typed_col})"
+                    elif is_v2_typed:
+                        integer = f"toInt128OrNull(replaceRegexpOne(ifNull(toString({typed_col}), ''), '[.]0+$', ''))"
+                    else:
+                        integer = f"toInt128OrNull(replaceRegexpOne({raw_num_col}, '[.]0+$', ''))"
                     num_preds.append(f"{integer} {mode} {{{name}:Int128}}")
                     continue
                 params[name] = num_val
-                num_preds.append(f"toFloat64OrNull({raw_num_col}) {mode} {{{name}:Float64}}")
+                if is_v2_typed:
+                    num_preds.append(f"toFloat64({typed_col}) {mode} {{{name}:Float64}}")
+                else:
+                    num_preds.append(f"toFloat64OrNull({raw_num_col}) {mode} {{{name}:Float64}}")
             if len(concrete) != len(values):
-                num_preds.append(f"{raw_num_col} = ''")
+                num_preds.append(f"isNull({typed_col})" if is_v2_typed else f"{raw_num_col} = ''")
             if num_preds:
                 clauses.append(f"({' OR '.join(num_preds)})")
             continue
@@ -921,13 +996,14 @@ def request_filter_clauses(
             continue
         if key == "conn_requests":
             column = _column(key, params, f"{prefix}_k{i}", table=table)
+            range_col = "toInt64(`_cf_conn_requests`)" if is_v2_typed else f"toInt64OrNull({column})"
             bucket_preds: list[str] = []
             exact_names: list[str] = []
             for j, value in enumerate(concrete):
                 str_val = str(value).strip()
                 range_spec = _CONN_REQUESTS_RANGES.get(str_val)
                 if range_spec is not None:
-                    pred = f"toInt64OrNull({column}) {range_spec[1]}"
+                    pred = f"{range_col} {range_spec[1]}"
                     bucket_preds.append(pred if include else f"NOT coalesce({pred}, false)")
                 else:
                     name = f"{prefix}_{i}_{j}"
@@ -945,6 +1021,8 @@ def request_filter_clauses(
             clauses.append(f"({joiner.join(parts)})")
             continue
         names = []
+        typed_vals: list[str] = []
+        typed_col = f"`_cf_{key}`" if is_v2_typed else ""
         column = _column(key, params, f"{prefix}_k{i}", table=table)
         parts = []
         for j, value in enumerate(concrete):
@@ -963,18 +1041,39 @@ def request_filter_clauses(
                 continue
             if custom_type == "DOUBLE" and (numeric := finite_float(value)) is not None:
                 params[name] = numeric
-                predicate = f"ifNull(toFloat64OrNull(trimBoth({column})) = {{{name}:Float64}}, false)"
+                if is_v2_typed and key in _V2_NUMERIC_CF_KEYS:
+                    predicate = f"ifNull(toFloat64({typed_col}) = {{{name}:Float64}}, false)"
+                else:
+                    predicate = f"ifNull(toFloat64OrNull(trimBoth({column})) = {{{name}:Float64}}, false)"
                 parts.append(predicate if include else f"NOT {predicate}")
                 continue
             if custom_type in ("INTEGER", "BIGINT") and (number := _integral_decimal(value)) is not None:
                 limit = 2**63 if custom_type == "BIGINT" else 2**31
                 if -limit <= number < limit:
-                    # The Map retains the source spelling. Never round BIGINTs through Float64.
-                    digits = "-?0" if number == 0 else str(number)
-                    params[name] = f"^{digits}([.]0+)?$"
-                    predicate = f"match({column}, {{{name}:String}})"
+                    if is_v2_typed and key in _V2_INT_CF_KEYS:
+                        params[name] = number
+                        predicate = f"ifNull(toInt128({typed_col}) = {{{name}:Int128}}, false)"
+                    else:
+                        # The Map retains the source spelling. Never round BIGINTs through Float64.
+                        digits = "-?0" if number == 0 else str(number)
+                        params[name] = f"^{digits}([.]0+)?$"
+                        predicate = f"match({column}, {{{name}:String}})"
                     parts.append(predicate if include else f"NOT {predicate}")
                     continue
+            if is_v2_typed and key in _V2_BOOL_CF_KEYS:
+                lowered = str_val.strip().lower()
+                if lowered in ("true", "1"):
+                    typed_vals.append("1")
+                elif lowered in ("false", "0"):
+                    typed_vals.append("0")
+                continue
+            if is_v2_typed and key in _V2_INT_CF_KEYS:
+                if _INT_LITERAL_RE.fullmatch(str_val):
+                    int_val = int(str_val)
+                    if -(2**127) <= int_val < 2**127:
+                        params[name] = int_val
+                        typed_vals.append(f"{{{name}:Int128}}")
+                continue
             if key in _BOOLEAN:
                 lowered = str_val.strip().lower()
                 if lowered in ("true", "1"):
@@ -983,12 +1082,24 @@ def request_filter_clauses(
                     str_val = "false"
             params[name] = str_val
             names.append(f"{{{name}:String}}")
-        if names:
-            op = "IN" if include else "NOT IN"
-            parts.append(f"{column} {op} ({', '.join(names)})")
-        if len(concrete) != len(values):
-            eq_op = "=" if include else "!="
-            parts.append(f"{column} {eq_op} ''")
+        if is_v2_typed and (key in _V2_BOOL_CF_KEYS or key in _V2_INT_CF_KEYS):
+            if typed_vals:
+                target_expr = f"toInt128({typed_col})" if key in _V2_INT_CF_KEYS else typed_col
+                if include:
+                    parts.append(f"{target_expr} IN ({', '.join(typed_vals)})")
+                else:
+                    parts.append(f"ifNull({target_expr} NOT IN ({', '.join(typed_vals)}), true)")
+            if len(concrete) != len(values):
+                parts.append(f"isNull({typed_col})" if include else f"isNotNull({typed_col})")
+            elif not parts:
+                parts.append("0 = 1" if include else "1 = 1")
+        else:
+            if names:
+                op = "IN" if include else "NOT IN"
+                parts.append(f"{column} {op} ({', '.join(names)})")
+            if len(concrete) != len(values):
+                eq_op = "=" if include else "!="
+                parts.append(f"{column} {eq_op} ''")
         joiner = " OR " if include else " AND "
         clauses.append(f"({joiner.join(parts)})")
     return clauses, params

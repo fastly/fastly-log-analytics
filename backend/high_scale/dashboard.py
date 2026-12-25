@@ -15,7 +15,13 @@ from backend.core.cache_state import ch_outcome_in, ch_ratio
 from backend.core.catalog import VALID_NAME_RE, get_hs_dashboard_bucket_groups
 from backend.core.clickhouse import ClickHouseError
 from backend.core.clickhouse.client import has_non_publication_subquery
-from backend.core.clickhouse.constants import request_aggregates_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_TABLE,
+    REQUEST_FACTS_V2_STRING_CF_KEYS,
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.fos_client import search_matching_asn_ints
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
@@ -26,6 +32,7 @@ from backend.high_scale._common import (
     _UNSUPPORTED,
     _VCL_ENUM_DECODE_MAP,
     _VIRTUAL_CSV_COLUMNS,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     _column,
     coerce_dashboard_card_value,
     event_time_order,
@@ -34,6 +41,7 @@ from backend.high_scale._common import (
     normalize_request_dimension_values,
     request_filter_clauses,
     unpublished_batch_fence_sql,
+    v2_typed_cf_string_expr,
     visible_fact_clauses,
     visible_publication_fence_sql,
 )
@@ -115,7 +123,6 @@ _header_metrics_refreshing: set[tuple[str, int]] = set()
 _HEADER_METRICS_SWR_ENABLED = True
 _FORCE_SWR_IN_TESTS = False
 
-_HEADER_TABLES = {"request": "request_facts", "rum_vitals": "rum_vitals_facts", "rum_errors": "rum_error_facts"}
 _SAMPLE_PROB = "toFloat64OrNull(nullIf(custom_fields['sample_prob'], ''))"
 _REQUEST_WEIGHT = (
     f"if(isNotNull({_SAMPLE_PROB}) AND isFinite({_SAMPLE_PROB}) "
@@ -124,8 +131,32 @@ _REQUEST_WEIGHT = (
 _IPW_APPROX_NOTE = "Request counts are inverse-probability estimates from sample_prob."
 
 
-def _weighted_count(condition: str | None = None) -> str:
-    aggregate = f"sumIf({_REQUEST_WEIGHT}, {condition})" if condition else f"sum({_REQUEST_WEIGHT})"
+def _header_tables() -> dict[str, str]:
+    return {
+        "request": request_facts_read_table(),
+        "rum_vitals": "rum_vitals_facts",
+        "rum_errors": "rum_error_facts",
+    }
+
+
+def _sample_prob_expr(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    return "`_cf_sample_prob`" if target == REQUEST_FACTS_V2_TABLE else _SAMPLE_PROB
+
+
+def _request_weight_expr(table: str | None = None) -> str:
+    prob = _sample_prob_expr(table)
+    return f"if(isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} <= 1, 1.0 / {prob}, 1.0)"
+
+
+def _min_sample_prob_expr(table: str | None = None) -> str:
+    prob = _sample_prob_expr(table)
+    return f"minIf({prob}, isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} < 1)"
+
+
+def _weighted_count(condition: str | None = None, *, table: str | None = None) -> str:
+    weight = _request_weight_expr(table)
+    aggregate = f"sumIf({weight}, {condition})" if condition else f"sum({weight})"
     return f"toUInt64(round({aggregate}))"
 
 
@@ -206,12 +237,18 @@ def _source_extents(
             f"max({src.ts_col}) AS latest_log_at FROM {src.table} WHERE service_id={{service_id:String}}"
         )
         every_row = _every_row_extent(src) if src.count_expr == "count()" else cols
+        has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
         selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {every_row}")
-        selects.append(f"SELECT '{src.label}' AS domain, 'pending' AS part, {cols} AND publication_state != 'visible'")
-        selects.append(
-            f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} "
-            f"AND publication_state = 'visible' AND {unpublished_pred}"
-        )
+        if has_pub_state:
+            selects.append(
+                f"SELECT '{src.label}' AS domain, 'pending' AS part, {cols} AND publication_state != 'visible'"
+            )
+            selects.append(
+                f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} "
+                f"AND publication_state = 'visible' AND {unpublished_pred}"
+            )
+        else:
+            selects.append(f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} AND {unpublished_pred}")
     rows = client.execute(f"/* {tag} */ " + " UNION ALL ".join(selects), params)
     by_part = {
         (str(row.get("domain")), str(row.get("part"))): row
@@ -250,9 +287,10 @@ def _published_edge(
 ) -> str | None:
     unpublished_pred = _unpublished_predicate(client, str(params["service_id"]), src.domain, param)
     in_order = event_time_order(order) if src.ts_col == "event_timestamp" else f"{src.ts_col} {order}"
+    pub_filter = "AND publication_state = 'visible' " if src.table != REQUEST_FACTS_V2_TABLE else ""
     rows = client.execute(
         f"SELECT {src.ts_col} AS edge FROM {src.table} WHERE service_id={{service_id:String}} "
-        f"AND publication_state = 'visible' AND NOT ({unpublished_pred}) "
+        f"{pub_filter}AND NOT ({unpublished_pred}) "
         f"ORDER BY {in_order} LIMIT 1",
         params,
     )
@@ -260,7 +298,7 @@ def _published_edge(
 
 
 # The header refreshes every few seconds, and finding an end this far from the table's reads all the service's times.
-_far_edges: BoundedTTLCache[tuple[int, str, str, str], str] = BoundedTTLCache(maxsize=512, ttl_seconds=600.0)
+_far_edges: BoundedTTLCache[tuple[int, str, str, str, str], str] = BoundedTTLCache(maxsize=512, ttl_seconds=600.0)
 CacheRegistry.register("high_scale.dashboard._far_edges", _far_edges)
 
 
@@ -268,7 +306,7 @@ def _far_edge(
     client: Any, src: _ExtentSource, params: dict[str, Any], param: str, order: Literal["ASC", "DESC"]
 ) -> str | None:
     """An end of a service that started later than the table's first hour or has been quiet for its last one."""
-    key = (client_cache_token(client), str(params["service_id"]), src.label, order)
+    key = (client_cache_token(client), str(params["service_id"]), src.label, src.table, order)
     if (known := _far_edges.get(key)) is not None:
         return known
     edge = _published_edge(client, src, params, param, order)
@@ -296,7 +334,8 @@ def _query_all_source_extents(
     *,
     include_rum: bool = True,
 ) -> dict[str, tuple[int, str | None, str | None]]:
-    tables = _HEADER_TABLES if include_rum else {"request": _HEADER_TABLES["request"]}
+    header_tables = _header_tables()
+    tables = header_tables if include_rum else {"request": header_tables["request"]}
     sources = [_ExtentSource(domain, table, domain) for domain, table in tables.items()]
     return _source_extents(client, source_id, sources, tag="hs_dashboard:header_metrics:all")
 
@@ -309,7 +348,8 @@ def _compute_header_metrics(service: HighScaleService, *, use_pool: bool) -> dic
     except Exception:
         cfg = None
     rum_enabled = True if cfg is None else svcconfig.is_rum_enabled(cfg)
-    tables = _HEADER_TABLES if rum_enabled else {"request": _HEADER_TABLES["request"]}
+    header_tables = _header_tables()
+    tables = header_tables if rum_enabled else {"request": header_tables["request"]}
 
     totals: dict[str, int] = {"request": 0, "rum_vitals": 0, "rum_errors": 0}
     earliest: dict[str, str | None] = {"request": None, "rum_vitals": None, "rum_errors": None}
@@ -579,10 +619,13 @@ def _panels(req: AggregatesRequest) -> tuple[bool, bool, bool]:
     return req.include_time_series is not False, req.include_map_data is not False, True
 
 
-def _field_sql_column(field: str) -> str:
+def _field_sql_column(field: str, *, table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
     col_name = _FIELD_DIMENSIONS.get(field)
     if col_name is None:
         if VALID_NAME_RE.fullmatch(field) and field not in _UNSUPPORTED:
+            if target == REQUEST_FACTS_V2_TABLE and (typed_expr := v2_typed_cf_string_expr(field)) is not None:
+                return typed_expr
             if field in _ROUNDED_INT_DIMENSIONS:
                 return (
                     f"if(toFloat64OrNull(custom_fields['{field}']) IS NULL, '', "
@@ -591,7 +634,11 @@ def _field_sql_column(field: str) -> str:
             return f"custom_fields['{field}']"
         raise ValueError(f"unsupported dashboard card field for high-scale: {field}")
     if col_name in {"client_ip", "country", "url", "cmcd", "custom_fields"}:
+        if col_name == "client_ip" and target == REQUEST_FACTS_V2_TABLE:
+            return REQUEST_FACTS_V2_CLIENT_IP_SQL
         return col_name
+    if target == REQUEST_FACTS_V2_TABLE and (typed_expr := v2_typed_cf_string_expr(col_name)) is not None:
+        return typed_expr
     if col_name in _ROUNDED_INT_DIMENSIONS:
         return (
             f"if(toFloat64OrNull(custom_fields['{col_name}']) IS NULL, '', "
@@ -778,7 +825,40 @@ _STATIC_METRIC_SQL: dict[str, str] = {
 }
 
 
-def _facts_time_series_exprs(norm_interval: str, metric: str, *, is_real_ch: bool = False) -> tuple[str, str]:
+_STATIC_METRIC_SQL_V2: dict[str, str] = {
+    "5xx": "countIf(`_cf_status` >= 500 AND `_cf_status` <= 599)",
+    "4xx": "countIf(`_cf_status` >= 400 AND `_cf_status` <= 499)",
+    "hit_rate": f"round({ch_ratio('hit_ratio', _CACHE, scale=100.0)}, 2)",
+    "p50_latency": (
+        "round(ifNull(quantileExactOrNullIf(0.5)(toFloat64(`_cf_elapsed`), `_cf_elapsed` IS NOT NULL), 0.0) / 1000.0, 2)"
+    ),
+    "p95_latency": (
+        "round(ifNull(quantileExactOrNullIf(0.95)("
+        "toFloat64(`_cf_elapsed`), `_cf_elapsed` IS NOT NULL), 0.0) / 1000.0, 2)"
+    ),
+    "p99_latency": (
+        "round(ifNull(quantileExactOrNullIf(0.99)("
+        "toFloat64(`_cf_elapsed`), `_cf_elapsed` IS NOT NULL), 0.0) / 1000.0, 2)"
+    ),
+    "ttfb": (
+        "round(quantileExactOrNullIf(0.95)("
+        "coalesce(toFloat64(`_cf_ottfb`) / 1000.0, `_cf_ttfb` * 1000.0), "
+        "`_cf_ottfb` IS NOT NULL OR `_cf_ttfb` IS NOT NULL), 2)"
+    ),
+    "ttfb_ms": "round(quantileExactOrNullIf(0.5)(`_cf_ttfb` * 1000.0, `_cf_ttfb` IS NOT NULL), 2)",
+    "req_size": (
+        "round(quantileExactOrNullIf(0.5)("
+        "toFloat64(`_cf_req_bytes`) + toFloat64(`_cf_req_header_bytes`), "
+        "`_cf_req_bytes` IS NOT NULL AND `_cf_req_header_bytes` IS NOT NULL), 2)"
+    ),
+}
+
+
+def _facts_time_series_exprs(
+    norm_interval: str, metric: str, *, is_real_ch: bool = False, table: str | None = None
+) -> tuple[str, str]:
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
     interval_sql = "toStartOfMinute(event_timestamp)"
     if norm_interval == "1 second":
         interval_sql = "toStartOfSecond(event_timestamp)"
@@ -791,12 +871,15 @@ def _facts_time_series_exprs(norm_interval: str, metric: str, *, is_real_ch: boo
 
     if metric == "throughput":
         bucket_seconds = max(1, chart_interval_seconds(norm_interval, default=60))
-        metric_sql = (
-            "round(sumIf(coalesce(toFloat64OrZero(custom_fields['resp_bytes']), 0.0), "
-            f"{ch_outcome_in(_CACHE, 'hit')}) / {bucket_seconds}, 2)"
+        resp_bytes_expr = (
+            "ifNull(toFloat64(`_cf_resp_bytes`), 0.0)"
+            if is_v2
+            else "coalesce(toFloat64OrZero(custom_fields['resp_bytes']), 0.0)"
         )
+        metric_sql = f"round(sumIf({resp_bytes_expr}, {ch_outcome_in(_CACHE, 'hit')}) / {bucket_seconds}, 2)"
     else:
-        metric_sql = _STATIC_METRIC_SQL.get(metric, "count()")
+        metric_map = _STATIC_METRIC_SQL_V2 if is_v2 else _STATIC_METRIC_SQL
+        metric_sql = metric_map.get(metric, "count()")
         if is_real_ch:
             metric_sql = metric_sql.replace("quantileExactOrNullIf", "quantileTDigestOrNullIf")
     if metric in ("ttfb", "ttfb_ms", "req_size"):
@@ -813,12 +896,15 @@ def _facts_time_series(
     metric: str,
     where_clause: str,
     params: dict[str, Any],
+    *,
+    table: str | None = None,
 ) -> list[TimeSeriesPoint]:
+    target = request_facts_read_table() if table is None else table
     interval_sql, metric_sql = _facts_time_series_exprs(
-        norm_interval, metric, is_real_ch=is_real_clickhouse_client(service.client)
+        norm_interval, metric, is_real_ch=is_real_clickhouse_client(service.client), table=target
     )
     ts_rows = service.client.execute(
-        f"SELECT {interval_sql} AS bucket_start, {metric_sql} AS value FROM request_facts "
+        f"SELECT {interval_sql} AS bucket_start, {metric_sql} AS value FROM {target} "
         f"WHERE {where_clause} GROUP BY bucket_start ORDER BY bucket_start",
         params,
     )
@@ -842,15 +928,17 @@ def _facts_time_series_with_count(
     params: dict[str, Any],
     *,
     weighted: bool = False,
+    table: str | None = None,
 ) -> tuple[list[TimeSeriesPoint], int]:
+    target = request_facts_read_table() if table is None else table
     interval_sql, metric_sql = _facts_time_series_exprs(
-        norm_interval, metric, is_real_ch=is_real_clickhouse_client(service.client)
+        norm_interval, metric, is_real_ch=is_real_clickhouse_client(service.client), table=target
     )
     if weighted and metric == "requests":
-        metric_sql = _weighted_count()
-    bucket_count = _weighted_count() if weighted else "count()"
+        metric_sql = _weighted_count(table=target)
+    bucket_count = _weighted_count(table=target) if weighted else "count()"
     ts_rows = service.client.execute(
-        f"SELECT {interval_sql} AS bucket_start, {metric_sql} AS value, {bucket_count} AS _bucket_cnt FROM request_facts "
+        f"SELECT {interval_sql} AS bucket_start, {metric_sql} AS value, {bucket_count} AS _bucket_cnt FROM {target} "
         f"WHERE {where_clause} GROUP BY bucket_start ORDER BY bucket_start",
         params,
     )
@@ -881,9 +969,14 @@ def _exact_card_sql(
     include_bots: bool = False,
     include_totals: bool = False,
     virtual_fields: Sequence[tuple[str, str]] = (),
+    table: str | None = None,
 ) -> str:
+    target = request_facts_read_table() if table is None else table
+    carry_weight = (
+        (", `_cf_sample_prob`" if target == REQUEST_FACTS_V2_TABLE else ", custom_fields") if weighted else ""
+    )
     if virtual_fields and prewhere:
-        pair_exprs = [f"(CAST('{f}' AS String), toString({_field_sql_column(f)}))" for f in fields]
+        pair_exprs = [f"(CAST('{f}' AS String), toString({_field_sql_column(f, table=target)}))" for f in fields]
         if include_bots:
             pair_exprs.append(
                 "(CAST('__ngwaf_bot__' AS String), if(custom_fields['ngwaf_bot'] != '', "
@@ -896,10 +989,11 @@ def _exact_card_sql(
                 f"arrayFilter(s -> s != '', arrayMap(x -> trimBoth(x), splitByChar(',', custom_fields['{bkey}']))))"
             )
         pairs_expr = array_parts[0] if len(array_parts) == 1 else f"arrayConcat({', '.join(array_parts)})"
-        carry_weight = ", custom_fields" if weighted else ""
-        source = f"FROM (SELECT {pairs_expr} AS pairs{carry_weight} FROM request_facts PREWHERE {where}) ARRAY JOIN pairs AS pair"
+        source = (
+            f"FROM (SELECT {pairs_expr} AS pairs{carry_weight} FROM {target} PREWHERE {where}) ARRAY JOIN pairs AS pair"
+        )
     else:
-        pair_exprs = [f"('{f}', {_field_sql_column(f)})" for f in fields]
+        pair_exprs = [f"('{f}', {_field_sql_column(f, table=target)})" for f in fields]
         if include_bots:
             pair_exprs.append(
                 "('__ngwaf_bot__', if(custom_fields['ngwaf_bot'] != '', "
@@ -907,14 +1001,13 @@ def _exact_card_sql(
             )
         pairs_sql = ", ".join(pair_exprs)
         if prewhere:
-            carry_weight = ", custom_fields" if weighted else ""
             source = (
                 f"FROM (SELECT arrayFilter(p -> p.2 != '', [{pairs_sql}]) AS pairs{carry_weight} "
-                f"FROM request_facts PREWHERE {where}) ARRAY JOIN pairs AS pair"
+                f"FROM {target} PREWHERE {where}) ARRAY JOIN pairs AS pair"
             )
         else:
-            source = f"FROM request_facts ARRAY JOIN [{pairs_sql}] AS pair WHERE {where} AND v != ''"
-    count_sql = _weighted_count() if weighted else "count()"
+            source = f"FROM {target} ARRAY JOIN [{pairs_sql}] AS pair WHERE {where} AND v != ''"
+    count_sql = _weighted_count(table=target) if weighted else "count()"
     totals = f", sum({count_sql}) OVER (PARTITION BY field_name) AS nn_total" if include_totals else ""
     return (
         f"SELECT pair.1 AS field_name, pair.2 AS v, {count_sql} AS c{totals} {source} "
@@ -923,38 +1016,41 @@ def _exact_card_sql(
 
 
 _CF_KEY_RE = re.compile(r"custom_fields\['([^']+)'\]")
-_MIN_SAMPLE_PROB_EXPR = (
-    f"minIf({_SAMPLE_PROB}, isNotNull({_SAMPLE_PROB}) AND isFinite({_SAMPLE_PROB}) "
-    f"AND {_SAMPLE_PROB} > 0 AND {_SAMPLE_PROB} < 1)"
-)
+_MIN_SAMPLE_PROB_EXPR = _min_sample_prob_expr(REQUEST_FACTS_TABLE)
 
 
-def _client_ready_cf_keys(client: Any) -> frozenset[str]:
+def _client_ready_cf_keys(client: Any, *, table: str | None = None) -> frozenset[str]:
     if not is_real_clickhouse_client(client):
         return frozenset()
     from backend.core.clickhouse.client import ClickHouseClient
     from backend.core.clickhouse.constants import _MATERIALIZED_CF_KEYS
 
+    target = request_facts_read_table() if table is None else table
     if isinstance(client, ClickHouseClient):
         overridden = type(client)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns
         if overridden:
-            return _MATERIALIZED_CF_KEYS if client._has_materialized_cf_columns() else frozenset()
-        return client._ready_materialized_cf_keys()
+            if not client._has_materialized_cf_columns():
+                return frozenset()
+            return REQUEST_FACTS_V2_STRING_CF_KEYS if target == REQUEST_FACTS_V2_TABLE else _MATERIALIZED_CF_KEYS
+        return client._ready_materialized_cf_keys(table=target)
     getter = getattr(client, "_ready_materialized_cf_keys", None)
     if callable(getter):
-        return frozenset(getter())
+        return frozenset(getter(table=target))
     return frozenset()
 
 
-def _all_fields_materialized(fields: Sequence[str], ready_keys: frozenset[str], *, include_bots: bool) -> bool:
+def _all_fields_materialized(
+    fields: Sequence[str], ready_keys: frozenset[str], *, include_bots: bool, table: str | None = None
+) -> bool:
     if not ready_keys:
         return False
     if include_bots and not ({"ngwaf_bot", "ngwaf_bot_category"} <= ready_keys):
         return False
+    target = request_facts_read_table() if table is None else table
     for field in fields:
         if field in _VIRTUAL_CSV_COLUMNS:
             continue
-        col_sql = _field_sql_column(field)
+        col_sql = _field_sql_column(field, table=target)
         keys = _CF_KEY_RE.findall(col_sql)
         if any(key not in ready_keys for key in keys):
             return False
@@ -1083,10 +1179,11 @@ def _filtered_aggregates(
             filter_dict = req.filters.model_dump()
         else:
             filter_dict = req.filters
-        filter_clauses, filter_params = request_filter_clauses(filter_dict, service_id=service.service_id)
+        table = request_facts_read_table()
+        filter_clauses, filter_params = request_filter_clauses(filter_dict, service_id=service.service_id, table=table)
 
         clauses = [
-            *visible_fact_clauses("request", client=service.client, service_id=service.service_id),
+            *visible_fact_clauses("request", client=service.client, service_id=service.service_id, table=table),
             *filter_clauses,
         ]
         params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
@@ -1119,10 +1216,11 @@ def _filtered_aggregates(
             weighted = False
         else:
             sample_source = f"PREWHERE {eff_where}" if use_prewhere else f"WHERE {where_clause}"
+            min_sample_prob_expr = _min_sample_prob_expr(table)
             sample_rows = trace.run(
                 "sampling",
                 lambda: service.client.execute(
-                    f"SELECT {_MIN_SAMPLE_PROB_EXPR} AS min_sample_prob FROM request_facts {sample_source}",
+                    f"SELECT {min_sample_prob_expr} AS min_sample_prob FROM {table} {sample_source}",
                     params,
                 ),
                 source="fact",
@@ -1134,7 +1232,7 @@ def _filtered_aggregates(
                 else 1.0
             )
             weighted = min_sample_prob < 1.0
-        count_sql = _weighted_count() if weighted else "count()"
+        count_sql = _weighted_count(table=table) if weighted else "count()"
 
         ua_bot_rows: list[tuple[str, int]] = []
         ngwaf_bot_rows: list[tuple[str, int]] = []
@@ -1143,10 +1241,10 @@ def _filtered_aggregates(
         def fetch_field(field: str):
             if field in _VIRTUAL_CSV_COLUMNS:
                 backing_key = _VIRTUAL_CSV_COLUMNS[field]
-                grouped_count = _weighted_count() if weighted else "count()"
+                grouped_count = _weighted_count(table=table) if weighted else "count()"
                 rows = service.client.execute(
                     f"SELECT trimBoth(sig) AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
-                    f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{backing_key}']) AS sig "
+                    f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['{backing_key}']) AS sig "
                     f"WHERE {where_clause} AND custom_fields['{backing_key}'] != '' AND trimBoth(sig) != '' "
                     f"GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
                     params,
@@ -1156,12 +1254,12 @@ def _filtered_aggregates(
                 elif not rows:
                     field_totals[field] = 0
                 return field, [(str(r["v"]), int(r["c"])) for r in rows]
-            sql_col = _field_sql_column(field)
+            sql_col = _field_sql_column(field, table=table)
             field_limit = 250 if (field == "country" and want_map) or field in _MERGE_CARD_FIELDS else 10
-            grouped_count = _weighted_count() if weighted else "count()"
+            grouped_count = _weighted_count(table=table) if weighted else "count()"
             rows = service.client.execute(
                 f"SELECT {sql_col} AS v, {grouped_count} AS c, sum({grouped_count}) OVER () AS nn_total "
-                f"FROM request_facts WHERE {where_clause} AND {sql_col} != '' "
+                f"FROM {table} WHERE {where_clause} AND {sql_col} != '' "
                 f"GROUP BY v ORDER BY c DESC LIMIT {field_limit}",
                 params,
             )
@@ -1196,9 +1294,9 @@ def _filtered_aggregates(
             if use_approx_top_k:
                 exprs: list[str] = ["count() AS __total_count__"]
                 if include_sample_prob:
-                    exprs.append(f"{_MIN_SAMPLE_PROB_EXPR} AS __min_sample_prob__")
+                    exprs.append(f"{_min_sample_prob_expr(table)} AS __min_sample_prob__")
                 for f in chunk:
-                    col = _field_sql_column(f)
+                    col = _field_sql_column(f, table=table)
                     exprs.append(f"countIf({col} != '') AS `_nn_{f}`")
                     if include_bots and f == "ua":
                         exprs.append(f"approx_top_kIf(1000, 3000)({col}, {col} != '') AS `_f_{f}`")
@@ -1216,7 +1314,7 @@ def _filtered_aggregates(
                     )
                 if include_ts and (interval_sql := _interval_sql_expr(norm_interval)) is not None:
                     exprs.append(f"approx_top_k(1500, 3000)({interval_sql}) AS `__ts_buckets__`")
-                sql = f"SELECT {', '.join(exprs)} FROM request_facts PREWHERE {eff_where}"
+                sql = f"SELECT {', '.join(exprs)} FROM {table} PREWHERE {eff_where}"
                 rows = service.client.execute(sql, params)
                 row = rows[0] if rows else {}
                 if include_sample_prob and row.get("__min_sample_prob__"):
@@ -1253,6 +1351,7 @@ def _filtered_aggregates(
                 prewhere=not has_non_publication_subquery(eff_where),
                 weighted=weighted,
                 include_bots=include_bots,
+                table=table,
             )
             rows = service.client.execute(sql, params)
             out = {f: [] for f in chunk}
@@ -1272,19 +1371,21 @@ def _filtered_aggregates(
             if chunk:
                 nn_exprs_list: list[str] = []
                 for f in chunk:
-                    condition = f"{_field_sql_column(f)} != ''"
-                    expression = _weighted_count(condition) if weighted else f"countIf({condition})"
+                    condition = f"{_field_sql_column(f, table=table)} != ''"
+                    expression = _weighted_count(condition, table=table) if weighted else f"countIf({condition})"
                     nn_exprs_list.append(f"{expression} AS `_nn_{f}`")
                 nn_exprs = ", ".join(nn_exprs_list)
-                nn_rows = service.client.execute(f"SELECT {nn_exprs} FROM request_facts WHERE {eff_where}", params)
+                nn_rows = service.client.execute(f"SELECT {nn_exprs} FROM {table} WHERE {eff_where}", params)
                 if nn_rows:
                     for f in chunk:
                         field_totals[f] = int(nn_rows[0].get(f"_nn_{f}") or 0)
             return out
 
         def _run_chunked_queries() -> tuple[dict[str, list[tuple[str, int]]], list[TimeSeriesPoint], int]:
-            ready_keys = _client_ready_cf_keys(service.client)
-            if _all_fields_materialized(fields_to_query, ready_keys, include_bots=("ua" in fields_to_query)):
+            ready_keys = _client_ready_cf_keys(service.client, table=table)
+            if _all_fields_materialized(
+                fields_to_query, ready_keys, include_bots=("ua" in fields_to_query), table=table
+            ):
                 chunks = [list(fields_to_query)]
             else:
                 # Group custom_fields that share the same ClickHouse Map bucket (cityHash64(key) % 64)
@@ -1335,7 +1436,7 @@ def _filtered_aggregates(
                         ex,
                         "count",
                         lambda: service.client.execute(
-                            f"SELECT {count_sql} AS c FROM request_facts WHERE {where_clause}", params
+                            f"SELECT {count_sql} AS c FROM {table} WHERE {where_clause}", params
                         ),
                         source="fact",
                     )
@@ -1353,6 +1454,7 @@ def _filtered_aggregates(
                             where_clause,
                             params,
                             weighted=weighted,
+                            table=table,
                         ),
                         source="fact",
                     )
@@ -1380,7 +1482,7 @@ def _filtered_aggregates(
             field_results, time_series, total_count = _run_chunked_queries()
             if can_fold_sample_prob and any(p < 1.0 for p in folded_sample_probs):
                 weighted = True
-                count_sql = _weighted_count()
+                count_sql = _weighted_count(table=table)
                 use_approx_top_k = False
                 can_fold_sample_prob = False
                 field_totals.clear()
@@ -1435,9 +1537,7 @@ def _filtered_aggregates(
 
             total_rows_result = trace.run(
                 "count",
-                lambda: service.client.execute(
-                    f"SELECT {count_sql} AS c FROM request_facts WHERE {where_clause}", params
-                ),
+                lambda: service.client.execute(f"SELECT {count_sql} AS c FROM {table} WHERE {where_clause}", params),
                 source="fact",
             )
             time_series = (
@@ -1451,6 +1551,7 @@ def _filtered_aggregates(
                         req.chart_metric or "requests",
                         where_clause,
                         params,
+                        table=table,
                     ),
                     source="fact",
                 )
@@ -1612,6 +1713,7 @@ def _dashboard_aggregates(
                     "icr": req.include_conn_requests,
                     "imd": req.include_map_data,
                     "t": request_aggregates_read_table(),
+                    "rt": request_facts_read_table(),
                 },
             )
             cached = _dashboard_memo.get_with_telemetry(cache_key)
@@ -1620,6 +1722,7 @@ def _dashboard_aggregates(
 
         def _compute_agg() -> AggregatesResponse:
             nonlocal request_watermark
+            table = request_facts_read_table()
             if cache_key is not None and (cached_inner := _dashboard_memo.get_with_telemetry(cache_key)) is not None:
                 return AggregatesResponse.with_telemetry(**cached_inner)
             if request_watermark is None:
@@ -1713,7 +1816,7 @@ def _dashboard_aggregates(
                 edge_params: dict[str, Any] = {"service_id": service.service_id}
                 edge_time_sql = _edge_time_clause(edge_slices, edge_params)
                 edge_fence = visible_publication_fence_sql(
-                    "request", client=service.client, service_id=service.service_id
+                    "request", client=service.client, service_id=service.service_id, table=table
                 )
                 edge_where_raw = f"service_id={{service_id:String}} AND {edge_fence} AND {edge_time_sql}"
                 edge_where = (
@@ -1732,10 +1835,11 @@ def _dashboard_aggregates(
                 edge_cards: dict[str, tuple[list[tuple[str, int]], int]] = {}
                 edge_ts: list[TimeSeriesPoint] = []
                 edge_total = 0
+                min_sample_prob_expr = _min_sample_prob_expr(table)
                 if edge_prewhere:
-                    exprs = ["count() AS __total_count__", f"{_MIN_SAMPLE_PROB_EXPR} AS __min_sample_prob__"]
+                    exprs = ["count() AS __total_count__", f"{min_sample_prob_expr} AS __min_sample_prob__"]
                     for f in non_virtual_edge_fields:
-                        col = _field_sql_column(f)
+                        col = _field_sql_column(f, table=table)
                         exprs.append(f"countIf({col} != '') AS `_nn_{f}`")
                         if ua_bot_limit is not None and f == "ua":
                             k_lim = max(250, ua_bot_limit + 1)
@@ -1749,7 +1853,7 @@ def _dashboard_aggregates(
                     if edge_interval_sql is not None:
                         exprs.append(f"approx_top_k(10, 50)({edge_interval_sql}) AS `__ts_buckets__`")
                     rows = service.client.execute(
-                        f"SELECT {', '.join(exprs)} FROM request_facts PREWHERE {edge_where}",
+                        f"SELECT {', '.join(exprs)} FROM {table} PREWHERE {edge_where}",
                         edge_params,
                     )
                     row = rows[0] if rows else {}
@@ -1768,8 +1872,8 @@ def _dashboard_aggregates(
                             )
                 else:
                     meta_rows = service.client.execute(
-                        f"SELECT count() AS __total_count__, {_MIN_SAMPLE_PROB_EXPR} AS __min_sample_prob__ "
-                        f"FROM request_facts WHERE {edge_where}",
+                        f"SELECT count() AS __total_count__, {min_sample_prob_expr} AS __min_sample_prob__ "
+                        f"FROM {table} WHERE {edge_where}",
                         edge_params,
                     )
                     meta_row = meta_rows[0] if meta_rows else {}
@@ -1786,6 +1890,7 @@ def _dashboard_aggregates(
                                 limit=edge_lim,
                                 prewhere=False,
                                 include_totals=True,
+                                table=table,
                             ),
                             edge_params,
                         )
@@ -1796,7 +1901,7 @@ def _dashboard_aggregates(
                     if edge_interval_sql is not None:
                         ts_rows = service.client.execute(
                             f"SELECT {edge_interval_sql} AS bucket_start, count() AS value "
-                            f"FROM request_facts WHERE {edge_where} GROUP BY bucket_start ORDER BY bucket_start",
+                            f"FROM {table} WHERE {edge_where} GROUP BY bucket_start ORDER BY bucket_start",
                             edge_params,
                         )
                         edge_ts = [
@@ -1809,12 +1914,12 @@ def _dashboard_aggregates(
                         ]
                 if parallel_projection_ts and edge_interval_sql is None:
                     edge_ts = _facts_time_series(
-                        service, None, None, norm_interval, "requests", edge_where, edge_params
+                        service, None, None, norm_interval, "requests", edge_where, edge_params, table=table
                     )
                 for vf, bkey in virtual_edge_fields:
                     vf_rows = service.client.execute(
                         f"SELECT trimBoth(sig) AS v, count() AS c, sum(count()) OVER () AS nn_total "
-                        f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
+                        f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
                         f"WHERE {edge_where} AND custom_fields['{bkey}'] != '' AND trimBoth(sig) != '' "
                         "GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
                         edge_params,
@@ -1899,7 +2004,7 @@ def _dashboard_aggregates(
 
             extra_responses: dict[str, tuple[list[tuple[Any, int]], int]] = {}
             if extra_fact_fields and is_real_ch:
-                fence = visible_publication_fence_sql("request")
+                fence = visible_publication_fence_sql("request", table=table)
                 extra_params: dict[str, Any] = {"service_id": service.service_id}
                 fact_clauses = ["service_id={service_id:String}"]
                 if start is not None:
@@ -1928,6 +2033,7 @@ def _dashboard_aggregates(
                             prewhere=True,
                             include_totals=True,
                             virtual_fields=fused_virtual_fields if idx == 0 else (),
+                            table=table,
                         ),
                     )
                     for idx, chunk in enumerate(custom_batches)
@@ -1940,7 +2046,7 @@ def _dashboard_aggregates(
                             ef,
                             f"{ef}_fallback",
                             f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
-                            f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
+                            f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
                             f"PREWHERE {fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
                             "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
                         )
@@ -2017,12 +2123,12 @@ def _dashboard_aggregates(
                             and end is not None
                         ):
                             try:
-                                fence = visible_publication_fence_sql("request")
+                                fence = visible_publication_fence_sql("request", table=table)
 
                                 def _fetch_backing(bkey: str = backing_key) -> list[dict[str, Any]]:
                                     return service.client.execute(
                                         f"SELECT custom_fields['{bkey}'] AS sig, count() AS cnt "
-                                        "FROM request_facts "
+                                        f"FROM {table} "
                                         "PREWHERE service_id={service_id:String} "
                                         "AND event_timestamp >= {start:DateTime64(3)} "
                                         "AND event_timestamp < {end:DateTime64(3)} "
@@ -2074,7 +2180,7 @@ def _dashboard_aggregates(
             elif req.chart_metric and req.chart_metric != "requests":
                 start_ts = _range_value(start_time)
                 end_ts = _range_value(end_time)
-                clauses = list(visible_fact_clauses("request"))
+                clauses = list(visible_fact_clauses("request", table=table))
                 params: dict[str, Any] = {"service_id": service.service_id}
                 if start_ts is not None and end_ts is not None:
                     clauses.append("event_timestamp >= {start:DateTime64(3)}")
@@ -2083,7 +2189,14 @@ def _dashboard_aggregates(
                 time_series = trace.run(
                     "time_series",
                     lambda: _facts_time_series(
-                        service, start_time, end_time, norm_interval, req.chart_metric, " AND ".join(clauses), params
+                        service,
+                        start_time,
+                        end_time,
+                        norm_interval,
+                        req.chart_metric,
+                        " AND ".join(clauses),
+                        params,
+                        table=table,
                     ),
                     source="fact",
                 )
@@ -2315,8 +2428,9 @@ def field_values(
     raw_filters = (
         req.filters.model_dump() if req.filters and hasattr(req.filters, "model_dump") else (req.filters or {})
     )
+    table = request_facts_read_table()
     filters_excl = {k: v for k, v in raw_filters.items() if k != req.field and normalize_filter_key(k) != key}
-    filter_clauses, filter_params = request_filter_clauses(filters_excl, service_id=service.service_id)
+    filter_clauses, filter_params = request_filter_clauses(filters_excl, service_id=service.service_id, table=table)
 
     limit = max(1, min(int(req.limit or 100), 1000))
     start = _range_value(start_time)
@@ -2410,20 +2524,20 @@ def field_values(
                     if key in _VIRTUAL_CSV_COLUMNS:
                         raw_csv_col = _VIRTUAL_CSV_COLUMNS[key]
                         edge_clauses = [
-                            *visible_fact_clauses("request"),
+                            *visible_fact_clauses("request", table=table),
                             edge_time_sql,
                             f"custom_fields['{raw_csv_col}'] != ''",
                             "trimBoth(sig) != ''",
                         ]
                         rows = service.client.execute(
-                            f"SELECT trimBoth(sig) AS v, count() AS c FROM request_facts "
+                            f"SELECT trimBoth(sig) AS v, count() AS c FROM {table} "
                             f"ARRAY JOIN splitByChar(',', custom_fields['{raw_csv_col}']) AS sig "
                             f"WHERE {' AND '.join(edge_clauses)} GROUP BY v ORDER BY c DESC, v ASC LIMIT {{limit:UInt32}}",
                             edge_params,
                         )
                         return [(r["v"], int(r["c"])) for r in rows]
-                    edge_col = _column(key, edge_params, "target_field")
-                    edge_clauses = [*visible_fact_clauses("request"), edge_time_sql, f"{edge_col} != ''"]
+                    edge_col = _column(key, edge_params, "target_field", table=table)
+                    edge_clauses = [*visible_fact_clauses("request", table=table), edge_time_sql, f"{edge_col} != ''"]
                     edge_query_limit, _ = _append_field_value_search_clause(
                         key=key,
                         search=req.search,
@@ -2436,7 +2550,7 @@ def field_values(
                     )
                     edge_params["limit"] = edge_query_limit
                     rows = service.client.execute(
-                        f"SELECT {edge_col} AS v, count() AS c FROM request_facts "
+                        f"SELECT {edge_col} AS v, count() AS c FROM {table} "
                         f"WHERE {' AND '.join(edge_clauses)} GROUP BY v ORDER BY c DESC LIMIT {{limit:UInt32}}",
                         edge_params,
                     )
@@ -2480,7 +2594,7 @@ def field_values(
     if key in _VIRTUAL_CSV_COLUMNS:
         raw_csv_col = _VIRTUAL_CSV_COLUMNS[key]
         clauses = [
-            *visible_fact_clauses("request"),
+            *visible_fact_clauses("request", table=table),
             *filter_clauses,
             f"custom_fields['{raw_csv_col}'] != ''",
             "trimBoth(sig) != ''",
@@ -2496,7 +2610,7 @@ def field_values(
             clauses.append("trimBoth(sig) ILIKE {search_pat:String}")
         where_clause = " AND ".join(clauses)
         rows = service.client.execute(
-            f"SELECT trimBoth(sig) AS v, count() AS c FROM request_facts "
+            f"SELECT trimBoth(sig) AS v, count() AS c FROM {table} "
             f"ARRAY JOIN splitByChar(',', custom_fields['{raw_csv_col}']) AS sig "
             f"WHERE {where_clause} GROUP BY v ORDER BY c DESC, v ASC LIMIT {{limit:UInt32}}",
             params,
@@ -2506,8 +2620,8 @@ def field_values(
         )
         return FieldValuesResponse.with_telemetry(values=[FieldTopEntry(**v) for v in vals_sig], field=req.field)
 
-    sql_col = _column(key, params, "target_field")
-    clauses = [*visible_fact_clauses("request"), *filter_clauses, f"{sql_col} != ''"]
+    sql_col = _column(key, params, "target_field", table=table)
+    clauses = [*visible_fact_clauses("request", table=table), *filter_clauses, f"{sql_col} != ''"]
 
     if start is not None:
         clauses.append("event_timestamp >= {start:DateTime64(3)}")
@@ -2529,7 +2643,7 @@ def field_values(
     params["limit"] = query_limit
     where_clause = " AND ".join(clauses)
     rows = service.client.execute(
-        f"SELECT {sql_col} AS v, count() AS c FROM request_facts "
+        f"SELECT {sql_col} AS v, count() AS c FROM {table} "
         f"WHERE {where_clause} GROUP BY v ORDER BY c DESC LIMIT {{limit:UInt32}}",
         params,
     )

@@ -84,6 +84,7 @@ def _isolated_chdb() -> Iterator[Any]:
     chdb_session = pytest.importorskip("chdb.session")
     db_name = f"rf_v2_{uuid4().hex[:12]}"
     with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
         db.query(f"CREATE DATABASE {db_name}")
         db.query(f"USE {db_name}")
         try:
@@ -632,3 +633,611 @@ def test_shared_v2_helpers_fences_ipv6_filters_and_sampling_on_chdb(monkeypatch:
         assert "custom_fields['sample_prob']" in rewritten
         weights = {r["event_id"]: float(r["w"]) for r in client.execute(rewritten, params)}
         assert weights == {_E1: 4.0, _E2: 1.0, _E3: 1.0}
+
+
+def _strip_v2_typed_custom_fields(db: Any) -> None:
+    """Drop all typed _cf_* keys from request_facts_v2.custom_fields so tests prove readers never fall back to Map."""
+    from backend.high_scale._common import _V2_TYPED_CF_KEYS
+
+    keys_sql = ", ".join(_sql_str(k) for k in sorted(_V2_TYPED_CF_KEYS))
+    db.query(
+        "ALTER TABLE request_facts_v2 UPDATE "
+        f"custom_fields = mapFilter((k, v) -> k NOT IN ({keys_sql}), custom_fields) "
+        "WHERE 1 SETTINGS mutations_sync = 1"
+    )
+
+
+def _seed_v1_and_backfill_wave1a(db: Any, client: _EmbeddedMigrationClient, *, service_id: str) -> tuple[str, str]:
+    now = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+    h1 = now - timedelta(hours=1)
+    t1 = h1.strftime("%Y-%m-%d %H:10:00.250")
+    t2 = h1.strftime("%Y-%m-%d %H:11:00.500")
+    t3 = h1.strftime("%Y-%m-%d %H:12:00.750")
+    t4 = h1.strftime("%Y-%m-%d %H:13:00.000")
+    large_retrans = str((2**63) - 1)
+    common_str = {
+        "cache": "MISS",
+        "pop": "SJC",
+        "oip": "198.51.100.10",
+        "ua": "Mozilla/5.0 Googlebot/2.1",
+        "waf_sig": "SQLI, XSS",
+        "ngwaf_bot": "goodbot",
+        "ngwaf_bot_category": "search",
+        "tenant_id": "acme",
+    }
+
+    def _row(
+        eid: str,
+        ts: str,
+        bid: str,
+        *,
+        pub: str = "visible",
+        ip: str = "1.2.3.4",
+        country: str = "US",
+        url: str = "/api/v1",
+        cf: dict[str, str],
+        capture_v1: int = 0xFFFFFFFF,
+    ) -> dict[str, Any]:
+        overrides: dict[str, Any] = {
+            "publication_state": pub,
+            "client_ip": ip,
+            "country": country,
+            "url": url,
+            "capture_v1": capture_v1,
+            "custom_fields": cf,
+        }
+        for k, v in cf.items():
+            if f"_cf_{k}" in mig.REQUEST_FACTS_V2_COLUMNS:
+                overrides[f"_cf_{k}"] = v
+        return _base_v1_row(service_id, eid, ts, bid, **overrides)
+
+    r1_cf = {
+        **common_str,
+        "status": "200",
+        "asn": "64500",
+        "resp_bytes": "1000",
+        "req_bytes": "200",
+        "req_header_bytes": "50",
+        "edge": "true",
+        "waf": "false",
+        "is_bot": "true",
+        "is_ssl": "true",
+        "bytes": "5000",
+        "retrans": large_retrans,
+        "edge_score_exec_us": "-1234",
+        "edge_score": "0.75",
+        "tcp_rtt": "40",
+        "ottfb": "12000",
+        "ttfb": "0.020",
+        "ottlb": "18000",
+        "elapsed": "25000",
+        "obytes": "1500",
+        "ost": "200",
+        "conn_requests": "1",
+        "ttl": "120.6",
+        "age": "0.4",
+        "sample_prob": "1",
+        "_fla_encoding_captured_v1": "1",
+        "_fla_insight_capture_v1": "7",
+    }
+    r2_cf = {
+        **common_str,
+        "cache": "HIT",
+        "pop": "IAD",
+        "oip": "198.51.100.20",
+        "tenant_id": "beta",
+        "status": "502",
+        "asn": "64501",
+        "resp_bytes": "4000",
+        "req_bytes": "400",
+        "req_header_bytes": "100",
+        "edge": "false",
+        "waf": "true",
+        "is_bot": "0",
+        "is_ssl": "false",
+        "bytes": "10000",
+        "retrans": "42",
+        "edge_score_exec_us": "500",
+        "edge_score": "1.25",
+        "tcp_rtt": "120",
+        "ttfb": "0.050",
+        "ottlb": "40000",
+        "elapsed": "80000",
+        "obytes": "3000",
+        "ost": "502",
+        "conn_requests": "4",
+        "ttl": "60.2",
+        "age": "5.8",
+        "sample_prob": "0.5",
+        "_fla_encoding_captured_v1": "0",
+        "_fla_insight_capture_v1": "0",
+    }
+    r3_cf = {
+        **common_str,
+        "cache": "MISS",
+        "pop": "SJC",
+        "oip": "198.51.100.10",
+        "tenant_id": "acme",
+        "status": "404",
+        "asn": "64500",
+        "resp_bytes": "200",
+        "edge": "1",
+        "ttfb": "0.010",
+        "elapsed": "15000",
+        "ost": "404",
+        "conn_requests": "10",
+        "sample_prob": "1",
+        "waf_sig": "XSS",
+    }
+    # Row 4 has NULLs across typed numeric/bool columns and IPv6 client_ip.
+    r4_cf = {"cache": "PASS", "pop": "FRA", "tenant_id": "gamma"}
+    # Row 5 belongs to unpublished batch _B2 and must stay hidden on both v1 and v2.
+    r5_cf = {**r2_cf, "status": "503", "ost": "503", "elapsed": "999000"}
+
+    _insert_v1_rows(
+        db,
+        [
+            _row(_E1, t1, _B1, ip="1.2.3.4", country="US", url="/a", cf=r1_cf),
+            _row(_E2, t2, _B1, ip="1.2.3.5", country="CA", url="/b", cf=r2_cf),
+            _row(_E3, t3, _B1, ip="2001:db8::1", country="US", url="/a", cf=r3_cf),
+            _row(_E4, t4, _B1, ip="2001:db8::2", country="DE", url="/null", cf=r4_cf),
+            _row(_E5, t2, _B2, pub="pending", ip="9.9.9.9", country="GB", url="/hidden", cf=r5_cf),
+        ],
+    )
+    _seed_publication(db, service_id, _B1, "visible")
+    _seed_publication(db, service_id, _B2, "pending")
+    report = mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True)
+    assert report.ok is True
+    _strip_v2_typed_custom_fields(db)
+    return h1.isoformat(), now.isoformat()
+
+
+def test_v2_typed_cf_key_sets_match_schema_and_common_filters_parity_on_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_STRING_CF_KEYS
+    from backend.high_scale import _common
+
+    with _isolated_chdb() as db:
+        _exec_ddl_file(db, "publication_schema.sql", only_table="high_scale_batch_publications")
+        described = {
+            r["name"].removeprefix("_cf_"): r["type"]
+            for r in _query_json(db, f"DESCRIBE TABLE {mig.TARGET_TABLE}")
+            if r["name"].startswith("_cf_")
+        }
+        assert set(described) == set(REQUEST_FACTS_V2_STRING_CF_KEYS) | _common._V2_TYPED_CF_KEYS
+        assert not (set(REQUEST_FACTS_V2_STRING_CF_KEYS) & _common._V2_TYPED_CF_KEYS)
+        for key in REQUEST_FACTS_V2_STRING_CF_KEYS:
+            assert described[key] in {"String", "LowCardinality(String)"}
+        for key in _common._V2_BOOL_NON_NULL_KEYS:
+            assert described[key] == "UInt8"
+        for key in _common._V2_BOOL_NULL_KEYS:
+            assert described[key] == "Nullable(UInt8)"
+        for key in _common._V2_INT_NON_NULL_KEYS:
+            assert described[key] == "UInt32"
+        for key in _common._V2_INT_NULL_KEYS:
+            assert described[key] in {
+                "Nullable(UInt8)",
+                "Nullable(UInt16)",
+                "Nullable(UInt32)",
+                "Nullable(UInt64)",
+                "Nullable(Int64)",
+            }
+        for key in _common._V2_FLOAT_NULL_KEYS:
+            assert described[key] == "Nullable(Float64)"
+
+        client = _EmbeddedMigrationClient(db)
+        svc_id = "svc-w1a-flt"
+        _seed_v1_and_backfill_wave1a(db, client, service_id=svc_id)
+        monkeypatch.setattr(_common, "_custom_filter_types", lambda _sid: {})
+
+        from backend.high_scale._common import build_published_facts_where
+
+        def _query_ids(flt: dict[str, Any], table: str | None) -> tuple[list[str], str]:
+            where_sql, params = build_published_facts_where(svc_id, None, None, flt, table=table)
+            src = table or "request_facts"
+            rows = client.execute(
+                f"SELECT toString(event_id) AS event_id FROM {src} WHERE {where_sql} ORDER BY event_id",
+                params,
+            )
+            return [r["event_id"] for r in rows], where_sql
+
+        cases: list[tuple[dict[str, Any], list[str]]] = [
+            ({"status": {"values": ["200"]}}, [_E1]),
+            ({"status": {"values": [200, "404"]}}, [_E1, _E3]),
+            ({"status": {"values": ["200", None]}}, [_E1, _E4]),
+            ({"status": {"values": ["200", "abc"]}}, [_E1]),
+            ({"status": {"values": ["abc"]}}, []),
+            ({"status": {"mode": "exclude", "values": ["200"]}}, [_E2, _E3, _E4]),
+            ({"status": {"mode": "exclude", "values": ["200", None]}}, [_E2, _E3]),
+            ({"status": {"mode": "exclude", "values": ["abc"]}}, [_E1, _E2, _E3, _E4]),
+            ({"status": {"mode": ">=", "values": [400]}}, [_E2, _E3]),
+            ({"status": {"mode": "<", "values": [400]}}, [_E1]),
+            ({"status": {"mode": ">=", "values": [500, None]}}, [_E2, _E4]),
+            ({"status": {"mode": "~", "values": ["^50"]}}, [_E2]),
+            ({"status": {"mode": "!~", "values": ["^50"]}}, [_E1, _E3, _E4]),
+            ({"status": {"mode": "~", "values": ["^2", None]}}, [_E1, _E4]),
+            ({"asn": {"values": ["64500"]}}, [_E1, _E3]),
+            ({"asn": {"mode": "exclude", "values": ["64501"]}}, [_E1, _E3, _E4]),
+            ({"retrans": {"values": [str((2**63) - 1)]}}, [_E1]),
+            ({"edge_score_exec_us": {"values": ["-1234"]}}, [_E1]),
+            ({"edge_score_exec_us": {"mode": "<", "values": [0]}}, [_E1]),
+            ({"resp_bytes": {"mode": ">", "values": [500]}}, [_E1, _E2]),
+            ({"tcp_rtt": {"mode": ">=", "values": [100]}}, [_E2]),
+            ({"ottfb": {"mode": ">", "values": [10000]}}, [_E1]),
+            ({"ttfb": {"mode": ">=", "values": [0.02]}}, [_E1, _E2]),
+            ({"elapsed": {"mode": ">=", "values": [25000]}}, [_E1, _E2]),
+            ({"sample_prob": {"mode": "<", "values": [1]}}, [_E2]),
+            ({"edge": {"values": ["true"]}}, [_E1, _E3]),
+            ({"edge": {"values": ["1"]}}, [_E1, _E3]),
+            ({"edge": {"values": ["false", None]}}, [_E2, _E4]),
+            ({"edge": {"mode": "exclude", "values": ["true"]}}, [_E2, _E4]),
+            ({"edge": {"values": ["maybe"]}}, []),
+            ({"waf": {"values": ["true"]}}, [_E2]),
+            ({"waf": {"mode": "exclude", "values": ["true"]}}, [_E1, _E3, _E4]),
+            ({"_fla_encoding_captured_v1": {"values": ["1"]}}, [_E1]),
+            ({"_fla_insight_capture_v1": {"values": ["7"]}}, [_E1]),
+            ({"_fla_insight_capture_v1": {"mode": ">", "values": [0]}}, [_E1]),
+            ({"conn_requests": {"values": ["1"]}}, [_E1]),
+            ({"conn_requests": {"values": ["2-5"]}}, [_E2]),
+            ({"conn_requests": {"values": ["6-20"]}}, [_E3]),
+            ({"conn_requests": {"values": ["21+"]}}, []),
+            ({"conn_requests": {"mode": "exclude", "values": ["2-5"]}}, [_E1, _E3, _E4]),
+            ({"conn_requests": {"mode": "exclude", "values": ["1", "2-5", None]}}, [_E3]),
+            ({"ttl": {"values": ["121"]}}, [_E1]),
+            ({"ttl": {"values": ["60", None]}}, [_E2, _E3, _E4]),
+            ({"ttl": {"mode": "exclude", "values": ["121"]}}, [_E2, _E3, _E4]),
+            ({"age": {"values": ["0"]}}, [_E1]),
+            ({"age": {"values": ["6"]}}, [_E2]),
+            ({"ttl": {"mode": "~", "values": ["^12"]}}, [_E1]),
+            ({"pop": {"values": ["SJC"]}}, [_E1, _E3]),
+            ({"cache": {"values": ["HIT"]}}, [_E2]),
+            ({"waf_sig_ind": {"values": ["XSS"]}}, [_E1, _E2, _E3]),
+            ({"tenant_id": {"values": ["acme"]}}, [_E1, _E3]),
+            ({"client_ip": {"values": ["2001:db8::1"]}}, [_E3]),
+            ({"client_ip": {"mode": "~", "values": [r"^1\.2\.3\."]}}, [_E1, _E2]),
+        ]
+        for flt, expected in cases:
+            v1_ids, v1_sql = _query_ids(flt, None)
+            v2_ids, v2_sql = _query_ids(flt, "request_facts_v2")
+            assert v1_ids == expected, f"v1 mismatch for {flt}: {v1_ids} != {expected} ({v1_sql})"
+            assert v2_ids == expected, f"v2 mismatch for {flt}: {v2_ids} != {expected} ({v2_sql})"
+            assert "`_cf_" not in v1_sql, f"v1 leaked _cf_ column for {flt}: {v1_sql}"
+            if any(k in _common._V2_TYPED_CF_KEYS for k in flt):
+                assert "`_cf_" in v2_sql or v2_sql.endswith(("AND (0 = 1)", "AND (1 = 1)")), (
+                    f"v2 failed to read typed _cf_ column for {flt}: {v2_sql}"
+                )
+                assert "custom_fields[" not in v2_sql, f"v2 unexpectedly touched custom_fields for {flt}: {v2_sql}"
+            elif any(k in REQUEST_FACTS_V2_STRING_CF_KEYS or k == "tenant_id" for k in flt):
+                assert "custom_fields[" in v2_sql, f"v2 string/custom key should keep custom_fields for {flt}: {v2_sql}"
+
+        # v2 stores _fla_encoding_captured_v1 (UInt8) and _fla_insight_capture_v1 (UInt32) as DEFAULT 0.
+        v1_enc0, _ = _query_ids({"_fla_encoding_captured_v1": {"values": ["0"]}}, None)
+        v2_enc0, _ = _query_ids({"_fla_encoding_captured_v1": {"values": ["0"]}}, "request_facts_v2")
+        assert v1_enc0 == [_E2]
+        assert v2_enc0 == [_E2, _E3, _E4]
+        v1_ins_none, _ = _query_ids({"_fla_insight_capture_v1": {"values": [None]}}, None)
+        v2_ins_none, _ = _query_ids({"_fla_insight_capture_v1": {"values": [None]}}, "request_facts_v2")
+        assert v1_ins_none == [_E3, _E4]
+        assert v2_ins_none == []
+
+        # Non-catalog boolean key (is_bot) stores normalized 1/0/NULL on v2.
+        v2_bot_true, _ = _query_ids({"is_bot": {"values": ["true"]}}, "request_facts_v2")
+        v2_bot_false, _ = _query_ids({"is_bot": {"values": ["0"]}}, "request_facts_v2")
+        v2_bot_regex, _ = _query_ids({"is_bot": {"mode": "~", "values": ["^tr"]}}, "request_facts_v2")
+        assert v2_bot_true == [_E1]
+        assert v2_bot_false == [_E2]
+        assert v2_bot_regex == [_E1]
+
+        # Custom field SQL types (BIGINT / DOUBLE / BOOLEAN) on promoted typed columns work directly on v2.
+        monkeypatch.setattr(
+            _common,
+            "_custom_filter_types",
+            lambda _sid: {"bytes": "BIGINT", "edge_score": "DOUBLE", "is_ssl": "BOOLEAN"},
+        )
+        assert _query_ids({"bytes": {"values": [5000]}}, "request_facts_v2")[0] == [_E1]
+        assert _query_ids({"bytes": {"mode": ">", "values": [6000]}}, "request_facts_v2")[0] == [_E2]
+        assert _query_ids({"edge_score": {"values": [0.75]}}, "request_facts_v2")[0] == [_E1]
+        assert _query_ids({"edge_score": {"mode": "exclude", "values": [0.75]}}, "request_facts_v2")[0] == [
+            _E2,
+            _E3,
+            _E4,
+        ]
+        assert _query_ids({"is_ssl": {"values": ["1"]}}, "request_facts_v2")[0] == [_E1]
+        assert _query_ids({"is_ssl": {"values": ["false"]}}, "request_facts_v2")[0] == [_E2]
+
+
+def test_origin_and_dashboard_wave1a_v2_parity_on_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_STRING_CF_KEYS
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.high_scale import origin as hs_origin
+    from backend.high_scale.archive import ServingWatermark
+    from backend.high_scale.ingest_controller import HighScaleService
+    from backend.models.analytics import AggregatesRequest, FieldValuesRequest, OriginAggregatesRequest
+
+    with _isolated_chdb() as db:
+        _exec_ddl_file(db, "publication_schema.sql", only_table="high_scale_batch_publications")
+        _exec_ddl_file(db, "origin_schema.sql")
+        _exec_ddl_file(db, "request_schema.sql", only_table="request_aggregates")
+        seed_client = _EmbeddedMigrationClient(db)
+        svc_id = "svc-w1a-e2e"
+        start_iso, end_iso = _seed_v1_and_backfill_wave1a(db, seed_client, service_id=svc_id)
+
+        client = _EmbeddedMigrationClient(db)
+        wm = ServingWatermark(
+            service_id=svc_id,
+            domain="request",
+            owner_epoch=1,
+            coverage_start=datetime.fromisoformat(start_iso),
+            coverage_end=datetime.fromisoformat(end_iso),
+            last_accepted_cursor=None,
+            last_archived_event_id=None,
+            last_visible_event_id=None,
+            exact=True,
+        )
+        service = HighScaleService(service_id=svc_id, client=client, cursor_secret=b"k" * 32, request_watermark=wm)
+        hs_origin._origin_memo.cache.clear()
+        hs_origin._legacy_requests_hour_cache.clear()
+        hs_dashboard._dashboard_memo.cache.clear()
+        hs_dashboard._header_metrics_cache._cache.clear()
+        hs_dashboard._far_edges.clear()
+
+        def _strip_timings(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                return {
+                    k: _strip_timings(v)
+                    for k, v in obj.items()
+                    if k not in ("section_timings", "debug_queries", "debug_calls", "debug_sqlite", "response_cache")
+                }
+            if isinstance(obj, list):
+                return [_strip_timings(x) for x in obj]
+            return obj
+
+        def _has_row_pub_state(sql: str) -> bool:
+            return any(
+                tok in sql
+                for tok in ("publication_state='visible'", "publication_state = 'visible'", "publication_state !=")
+            )
+
+        # 1. origin.py: _check_legacy_requests, _facts_scope_sql, and full origin_aggregates parity.
+        all_sections = {
+            "summary",
+            "timeseries",
+            "slow_urls",
+            "status_codes",
+            "path_breakdown",
+            "pop_latency",
+            "ip_health",
+        }
+        origin_req = OriginAggregatesRequest(
+            filters={"status": {"values": ["200", "502"]}},
+            bucket_minutes=1,
+            slow_urls_min_requests=1,
+        )
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+        client.executed.clear()
+        assert hs_origin._check_legacy_requests(service, start_iso, end_iso, is_real_ch=False) == []
+        assert "FROM request_facts " in client.executed[-1]
+        v1_sum_scope = hs_origin._facts_scope_sql(service, start_iso, end_iso, None, summary_only=True)
+        assert "FROM request_facts " in v1_sum_scope.base
+        v1_origin = _strip_timings(
+            hs_origin.origin_aggregates(service, origin_req, start_iso, end_iso, sections=all_sections)
+        )
+
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        hs_origin._origin_memo.cache.clear()
+        client.executed.clear()
+        assert hs_origin._check_legacy_requests(service, start_iso, end_iso, is_real_ch=False) == []
+        assert "FROM request_facts_v2 " in client.executed[-1]
+        assert not _has_row_pub_state(client.executed[-1])
+        assert hs_origin._check_legacy_requests(service, start_iso, end_iso, is_real_ch=True) == []
+        v2_sum_scope = hs_origin._facts_scope_sql(service, start_iso, end_iso, None, summary_only=True)
+        assert "FROM request_facts_v2 " in v2_sum_scope.base
+        assert "`_cf_ottfb`" in v2_sum_scope.base
+        assert "`_cf_ttfb`" in v2_sum_scope.base
+        client.executed.clear()
+        v2_origin = _strip_timings(
+            hs_origin.origin_aggregates(service, origin_req, start_iso, end_iso, sections=all_sections)
+        )
+        assert v2_origin == v1_origin
+        assert v2_origin["has_data"] is True
+        # r2 has cache='HIT' and ottfb=NULL (origin='none'), so only r1 (ost=200) contributes to origin_error_rate.
+        assert v2_origin["summary"]["origin_error_rate"] == pytest.approx(0.0)
+        assert all("request_facts_v2" in q and not _has_row_pub_state(q) for q in client.executed)
+
+        # Verify ottfb=NULL falls back to ttfb*1e6 when cache=HIT/MISS on v2, and edge_s uses multiIf on _cf_edge.
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+        v1_origin_all = _strip_timings(
+            hs_origin.origin_aggregates(
+                service,
+                OriginAggregatesRequest(
+                    filters={"cache": {"values": ["MISS", "HIT", "PASS"]}},
+                    bucket_minutes=1,
+                    slow_urls_min_requests=1,
+                ),
+                start_iso,
+                end_iso,
+                sections=all_sections,
+            )
+        )
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        v2_origin_all = _strip_timings(
+            hs_origin.origin_aggregates(
+                service,
+                OriginAggregatesRequest(
+                    filters={"cache": {"values": ["MISS", "HIT", "PASS"]}},
+                    bucket_minutes=1,
+                    slow_urls_min_requests=1,
+                ),
+                start_iso,
+                end_iso,
+                sections=all_sections,
+            )
+        )
+        assert v2_origin_all == v1_origin_all
+        # r1 contributes ottfb=12ms and r3 (ottfb=NULL, cache=MISS) falls back to ttfb=10ms; CH quantile returns 12ms.
+        assert v2_origin_all["summary"]["total_misses"] == 2
+        assert v2_origin_all["summary"]["ottfb_p50_ms"] == pytest.approx(12.0)
+        assert v2_origin_all["path_breakdown"]["shielding_detected"] is False
+
+        # 2. dashboard.py: _header_tables, _source_extents, _published_edge, _field_sql_column, metrics, exact cards.
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+        assert hs_dashboard._header_tables()["request"] == "request_facts"
+        v1_ext = hs_dashboard._query_all_source_extents(client, svc_id, include_rum=False)
+
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        assert hs_dashboard._header_tables()["request"] == "request_facts_v2"
+        client.executed.clear()
+        v2_ext = hs_dashboard._query_all_source_extents(client, svc_id, include_rum=False)
+        assert v2_ext == v1_ext
+        assert v2_ext["request"][0] == 4
+        assert all(not _has_row_pub_state(q) for q in client.executed)
+
+        req_src = hs_dashboard._ExtentSource("request", "request_facts_v2", "request")
+        client.executed.clear()
+        edge_latest = hs_dashboard._published_edge(
+            client, req_src, {"service_id": svc_id, "domain_0": "request"}, "domain_0", "DESC"
+        )
+        assert edge_latest is not None
+        assert not _has_row_pub_state(client.executed[-1])
+
+        assert hs_dashboard._field_sql_column("ip", table="request_facts_v2") == (
+            hs_dashboard.REQUEST_FACTS_V2_CLIENT_IP_SQL
+        )
+        assert (
+            hs_dashboard._field_sql_column("status", table="request_facts_v2") == "ifNull(toString(`_cf_status`), '')"
+        )
+        assert hs_dashboard._field_sql_column("edge", table="request_facts_v2").startswith("multiIf(`_cf_edge` = 1")
+        assert hs_dashboard._field_sql_column("ttl", table="request_facts_v2").startswith("if(isFinite(`_cf_ttl`)")
+        assert hs_dashboard._field_sql_column("cache", table="request_facts_v2") == "custom_fields['cache']"
+        assert hs_dashboard._field_sql_column("tenant_id", table="request_facts_v2") == "custom_fields['tenant_id']"
+
+        # _client_ready_cf_keys and _all_fields_materialized recognize v2 typed columns as not needing Map rewrites.
+        assert hs_dashboard._all_fields_materialized(
+            ["status", "edge", "cache"],
+            frozenset({"cache", "ngwaf_bot", "ngwaf_bot_category"}),
+            include_bots=True,
+            table="request_facts_v2",
+        )
+        assert not hs_dashboard._all_fields_materialized(
+            ["status", "cache"],
+            frozenset({"status"}),
+            include_bots=False,
+            table="request_facts_v2",
+        )
+        from tests.high_scale._ch_test_helpers import FakeRealCHClient
+
+        fake_real = FakeRealCHClient(materialized_cf=True)
+        assert (
+            hs_dashboard._client_ready_cf_keys(fake_real, table="request_facts_v2") == REQUEST_FACTS_V2_STRING_CF_KEYS
+        )
+
+        # Every _facts_time_series metric matches v1 identically on chdb (both exact and real-CH TDigest modes).
+        metrics = (
+            "requests",
+            "5xx",
+            "4xx",
+            "hit_rate",
+            "p50_latency",
+            "p95_latency",
+            "p99_latency",
+            "ttfb",
+            "ttfb_ms",
+            "req_size",
+            "throughput",
+        )
+        v1_w, v1_p = hs_dashboard.request_filter_clauses({}, service_id=svc_id, table="request_facts")
+        v2_w, v2_p = hs_dashboard.request_filter_clauses({}, service_id=svc_id, table="request_facts_v2")
+        v1_full_w = " AND ".join([*hs_dashboard.visible_fact_clauses("request", table="request_facts"), *v1_w])
+        v2_full_w = " AND ".join([*hs_dashboard.visible_fact_clauses("request", table="request_facts_v2"), *v2_w])
+        v1_params = {"service_id": svc_id, **v1_p}
+        v2_params = {"service_id": svc_id, **v2_p}
+        for metric in metrics:
+            v1_pts, v1_cnt = hs_dashboard._facts_time_series_with_count(
+                service,
+                start_iso,
+                end_iso,
+                "1 minute",
+                metric,
+                v1_full_w,
+                v1_params,
+                weighted=True,
+                table="request_facts",
+            )
+            v2_pts, v2_cnt = hs_dashboard._facts_time_series_with_count(
+                service,
+                start_iso,
+                end_iso,
+                "1 minute",
+                metric,
+                v2_full_w,
+                v2_params,
+                weighted=True,
+                table="request_facts_v2",
+            )
+            assert v2_cnt == v1_cnt == 5, f"weighted count mismatch for {metric}: {v2_cnt} vs {v1_cnt}"
+            assert [(p.time, p.value) for p in v2_pts] == [(p.time, p.value) for p in v1_pts], (
+                f"metric {metric} mismatch"
+            )
+            _, v2_tdigest = hs_dashboard._facts_time_series_exprs(
+                "1 minute", metric, is_real_ch=True, table="request_facts_v2"
+            )
+            td_rows = client.execute(
+                f"SELECT toStartOfMinute(event_timestamp) AS bucket_start, {v2_tdigest} AS value "
+                f"FROM request_facts_v2 WHERE {v2_full_w} GROUP BY bucket_start ORDER BY bucket_start",
+                v2_params,
+            )
+            assert len(td_rows) == 4
+
+        # _exact_card_sql with weighted=True, prewhere=True, include_bots=True, and virtual_fields runs cleanly on v2.
+        card_sql = hs_dashboard._exact_card_sql(
+            ["status", "edge", "cache", "tenant_id"],
+            v2_full_w,
+            limit=10,
+            prewhere=True,
+            weighted=True,
+            include_bots=True,
+            include_totals=True,
+            virtual_fields=(("waf_sig_ind", "waf_sig"),),
+            table="request_facts_v2",
+        )
+        assert ", `_cf_sample_prob`" in card_sql
+        assert "FROM request_facts_v2 " in card_sql
+        card_rows = client.execute(card_sql, v2_params)
+        by_field: dict[str, dict[str, int]] = {}
+        for cr in card_rows:
+            by_field.setdefault(cr["field_name"], {})[cr["v"]] = int(cr["c"])
+        assert by_field["status"] == {"502": 2, "200": 1, "404": 1}
+        assert by_field["edge"] == {"false": 2, "true": 2}
+        assert by_field["waf_sig_ind"] == {"XSS": 4, "SQLI": 3}
+        assert by_field["tenant_id"] == {"acme": 2, "beta": 2, "gamma": 1}
+
+        # dashboard_aggregates (weighted filtered) and field_values match v1 identically.
+        agg_req = AggregatesRequest(
+            filters={"status": {"mode": "exclude", "values": ["999"]}},
+            fields=["status", "edge", "ip", "ttl", "cache", "waf_sig_ind", "tenant_id"],
+            chart_interval="1 minute",
+            chart_metric="requests",
+        )
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+        hs_dashboard._dashboard_memo.cache.clear()
+        v1_agg = _strip_timings(hs_dashboard.dashboard_aggregates(service, agg_req, start_iso, end_iso).model_dump())
+
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        hs_dashboard._dashboard_memo.cache.clear()
+        client.executed.clear()
+        v2_agg = _strip_timings(hs_dashboard.dashboard_aggregates(service, agg_req, start_iso, end_iso).model_dump())
+        assert v2_agg == v1_agg
+        assert v2_agg["total_rows"] == 5
+        assert v2_agg["approx"] is True
+        assert all("request_facts_v2" in q and not _has_row_pub_state(q) for q in client.executed)
+
+        for field_name in ("status", "edge", "ip", "ttl", "cache", "waf_sig_ind", "tenant_id"):
+            fv_req = FieldValuesRequest(field=field_name, filters={"pop": {"values": ["SJC", "IAD", "FRA"]}})
+            monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+            v1_fv = _strip_timings(hs_dashboard.field_values(service, fv_req, start_iso, end_iso).model_dump())
+            monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+            client.executed.clear()
+            v2_fv = _strip_timings(hs_dashboard.field_values(service, fv_req, start_iso, end_iso).model_dump())
+            assert v2_fv == v1_fv, f"field_values mismatch for {field_name}"
+            assert all("request_facts_v2" in q and not _has_row_pub_state(q) for q in client.executed)
