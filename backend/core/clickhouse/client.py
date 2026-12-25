@@ -45,6 +45,8 @@ from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     PUBLICATION_HEARTBEAT_S,
     REQUEST_AGGREGATES_V2_TABLE,
+    REQUEST_FACTS_TABLE,
+    REQUEST_FACTS_V2_STRING_CF_KEYS,
     REQUEST_FACTS_V2_TABLE,
     Artifact,
     ClickHouseError,
@@ -54,7 +56,9 @@ from backend.core.clickhouse.constants import (
     agg_v2_read_enabled,
     perf_dims_v2_dual_write_enabled,
     perf_dims_v2_read_enabled,
+    request_facts_read_table,
     request_facts_v2_dual_write_enabled,
+    request_facts_v2_read_enabled,
 )
 from backend.core.clickhouse.constants import (
     _SYSTEM_MATERIALIZED_CF_SPECS as _SYSTEM_MATERIALIZED_CF_SPECS,
@@ -151,7 +155,11 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
 
 def _domain_tables(domain: str) -> tuple[str, ...]:
     tables = _DOMAIN_TABLES.get(domain, ())
-    if domain == "request" and REQUEST_FACTS_V2_TABLE not in tables and request_facts_v2_dual_write_enabled():
+    if (
+        domain == "request"
+        and REQUEST_FACTS_V2_TABLE not in tables
+        and (request_facts_v2_dual_write_enabled() or request_facts_v2_read_enabled())
+    ):
         return (*tables, REQUEST_FACTS_V2_TABLE)
     if (
         domain == "request_aggregate"
@@ -186,7 +194,10 @@ MATERIALIZED_CMCD_COLS: frozenset[str] = frozenset(
     }
 )
 _CF_LITERAL_RE = re.compile(r"custom_fields\['([a-zA-Z0-9_]+)'\]")
-_REQUEST_FACTS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-9_])")
+_REQUEST_FACTS_V1_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-9_])")
+_REQUEST_FACTS_V2_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts_v2(?![A-Za-z0-9_])")
+_REQUEST_FACTS_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?:_v2)?(?![A-Za-z0-9_])")
+_STRING_CF_CH_TYPES = frozenset({"String", "LowCardinality(String)"})
 _CF_PARAM_RE = re.compile(r"custom_fields\[\{([a-zA-Z0-9_]+):String\}\]")
 _SQL_STRING_LIT_RE = re.compile(r"'(?:\\.|''|[^'\\])*'")
 # Tables whose rows a batch's materialized views or repairs derive, so deleting the batch must clear them too.
@@ -248,16 +259,34 @@ def has_non_publication_subquery(sql: str) -> bool:
     return "SELECT" in _PUB_FENCE_DELTA_RE.sub("", sql)
 
 
+def _materialized_cf_allowlist(table: str) -> frozenset[str]:
+    return REQUEST_FACTS_V2_STRING_CF_KEYS if table == REQUEST_FACTS_V2_TABLE else _MATERIALIZED_CF_KEYS
+
+
 def rewrite_materialized_cf_sql(
     sql: str,
     params: Mapping[str, Any] | None = None,
     *,
     ready_keys: frozenset[str] | set[str] | None = None,
+    table: str | None = None,
 ) -> str:
-    """Rewrite known ``custom_fields[...]`` lookups on ``request_facts`` to materialized ``_cf_*`` columns."""
+    """Rewrite known ``custom_fields[...]`` lookups to materialized ``_cf_*`` columns.
+
+    When targeting ``request_facts_v2`` (explicitly, via SQL reference, or for a table-less fragment
+    while ``HIGH_SCALE_REQUEST_FACTS_V2_READ`` is enabled), only String / LowCardinality(String)
+    columns are rewritten so typed columns and dropped ``_cf_ts_ms`` keep ``Map(String, String)`` semantics.
+    """
     if "custom_fields[" not in sql:
         return sql
-    allowed = _MATERIALIZED_CF_KEYS if ready_keys is None else (_MATERIALIZED_CF_KEYS & ready_keys)
+    sql_nostr = _SQL_STRING_LIT_RE.sub("''", sql)
+    effective_v2 = table == REQUEST_FACTS_V2_TABLE or bool(_REQUEST_FACTS_V2_WORD_RE.search(sql_nostr))
+    if effective_v2:
+        base_allowed = REQUEST_FACTS_V2_STRING_CF_KEYS
+    elif table is None and request_facts_v2_read_enabled() and not _REQUEST_FACTS_V1_WORD_RE.search(sql_nostr):
+        base_allowed = REQUEST_FACTS_V2_STRING_CF_KEYS
+    else:
+        base_allowed = _MATERIALIZED_CF_KEYS
+    allowed = base_allowed if ready_keys is None else (base_allowed & ready_keys)
     if not allowed:
         return sql
     sql = _CF_LITERAL_RE.sub(
@@ -321,6 +350,9 @@ class ClickHouseClient:
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cf_materialized_refreshing: bool = False
         self._cf_materialized_flight: threading.Event | None = None
+        self._cf_materialized_v2_cache: tuple[float, frozenset[str]] | None = None
+        self._cf_materialized_v2_refreshing: bool = False
+        self._cf_materialized_v2_flight: threading.Event | None = None
         self._cmcd_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cmcd_materialized_refreshing: bool = False
         self._cmcd_materialized_flight: threading.Event | None = None
@@ -512,62 +544,88 @@ class ClickHouseClient:
                 self._pub_fence_table_replicated = self._replicated_profile()
         return self._pub_fence_table_replicated
 
-    def _refresh_materialized_cf_keys_bg(self) -> None:
+    @staticmethod
+    def _cf_cache_attrs(table: str) -> tuple[str, str, str]:
+        if table == REQUEST_FACTS_V2_TABLE:
+            return ("_cf_materialized_v2_cache", "_cf_materialized_v2_refreshing", "_cf_materialized_v2_flight")
+        return ("_cf_materialized_cache", "_cf_materialized_refreshing", "_cf_materialized_flight")
+
+    @staticmethod
+    def _resolve_request_facts_table(table: str | None) -> str:
+        target = request_facts_read_table() if table is None else table
+        if target not in (REQUEST_FACTS_TABLE, REQUEST_FACTS_V2_TABLE):
+            raise ValueError(f"unsupported request facts table: {target!r}")
+        return target
+
+    def _refresh_materialized_cf_keys_bg(self, table: str = REQUEST_FACTS_TABLE) -> None:
+        cache_attr, refreshing_attr, _ = self._cf_cache_attrs(table)
         try:
-            ready_keys = self._probe_materialized_cf_keys()
+            ready_keys = self._probe_materialized_cf_keys(table=table)
             with self._pub_fence_lock:
-                self._cf_materialized_cache = (time.monotonic(), ready_keys)
+                setattr(self, cache_attr, (time.monotonic(), ready_keys))
         finally:
             with self._pub_fence_lock:
-                self._cf_materialized_refreshing = False
+                setattr(self, refreshing_attr, False)
 
-    def _ready_materialized_cf_keys(self) -> frozenset[str]:
+    def _ready_materialized_cf_keys(self, table: str | None = None) -> frozenset[str]:
+        target = self._resolve_request_facts_table(table)
+        allowlist = _materialized_cf_allowlist(target)
         if isinstance(self._http._transport, httpx.MockTransport):
-            return _MATERIALIZED_CF_KEYS if getattr(self, "_enable_cf_rewrite_in_tests", False) else frozenset()
+            return allowlist if getattr(self, "_enable_cf_rewrite_in_tests", False) else frozenset()
         if os.getenv("PYTEST_CURRENT_TEST") and not getattr(self, "_enable_cf_rewrite_in_tests", False):
             return frozenset()
+        cache_attr, refreshing_attr, flight_attr = self._cf_cache_attrs(target)
         with self._pub_fence_lock:
             now = time.monotonic()
-            if self._cf_materialized_cache is not None:
-                cached_at, cached_val = self._cf_materialized_cache
+            cached = getattr(self, cache_attr)
+            if cached is not None:
+                cached_at, cached_val = cached
                 if isinstance(cached_val, frozenset):
-                    ttl = 600.0 if cached_val >= _MATERIALIZED_CF_KEYS else 60.0
-                    if (now - cached_at) >= ttl and not self._cf_materialized_refreshing:
-                        self._cf_materialized_refreshing = True
+                    ttl = 600.0 if cached_val >= allowlist else 60.0
+                    if (now - cached_at) >= ttl and not getattr(self, refreshing_attr):
+                        setattr(self, refreshing_attr, True)
                         threading.Thread(
                             target=self._refresh_materialized_cf_keys_bg,
-                            name="ch-cf-mat-swr",
+                            args=(target,),
+                            name="ch-cf-mat-swr" if target == REQUEST_FACTS_TABLE else "ch-cf-mat-v2-swr",
                             daemon=True,
                         ).start()
                     return cached_val
-            flight = self._cf_materialized_flight
+            flight = getattr(self, flight_attr)
             leader = flight is None
             if flight is None:
-                flight = self._cf_materialized_flight = threading.Event()
+                flight = threading.Event()
+                setattr(self, flight_attr, flight)
         if not leader:
             flight.wait()
             with self._pub_fence_lock:
-                cached = self._cf_materialized_cache
+                cached = getattr(self, cache_attr)
             return cached[1] if cached is not None else frozenset()
         ready_keys: frozenset[str] = frozenset()
         try:
-            ready_keys = self._probe_materialized_cf_keys()
+            ready_keys = self._probe_materialized_cf_keys(table=target)
         finally:
             with self._pub_fence_lock:
-                self._cf_materialized_cache = (time.monotonic(), ready_keys)
-                self._cf_materialized_flight = None
+                setattr(self, cache_attr, (time.monotonic(), ready_keys))
+                setattr(self, flight_attr, None)
             flight.set()
         return ready_keys
 
-    def _probe_materialized_cf_keys(self) -> frozenset[str]:
+    def _probe_materialized_cf_keys(self, table: str | None = None) -> frozenset[str]:
+        target = self._resolve_request_facts_table(table)
+        is_v2 = target == REQUEST_FACTS_V2_TABLE
+        allowlist = _materialized_cf_allowlist(target)
+        col_select = (
+            "name, type, default_kind, default_expression" if is_v2 else "name, default_kind, default_expression"
+        )
         try:
             col_rows = (
                 self._request(
                     "execute",
                     data={
                         "query": (
-                            "SELECT name, default_kind, default_expression FROM system.columns "
-                            "WHERE database = currentDatabase() AND table = 'request_facts' AND name LIKE '_cf_%'"
+                            f"SELECT {col_select} FROM system.columns "
+                            f"WHERE database = currentDatabase() AND table = '{target}' AND name LIKE '_cf_%'"
                         ),
                     },
                     settings=None,
@@ -577,7 +635,9 @@ class ClickHouseClient:
             present_cols = {
                 str(r["name"]).removeprefix("_cf_")
                 for r in col_rows
-                if isinstance(r, Mapping) and str(r.get("name") or "").startswith("_cf_")
+                if isinstance(r, Mapping)
+                and str(r.get("name") or "").startswith("_cf_")
+                and (not is_v2 or str(r.get("type") or "") in _STRING_CF_CH_TYPES)
             }
             mut_rows = (
                 self._request(
@@ -585,7 +645,7 @@ class ClickHouseClient:
                     data={
                         "query": (
                             "SELECT command FROM system.mutations "
-                            "WHERE database = currentDatabase() AND table = 'request_facts' "
+                            f"WHERE database = currentDatabase() AND table = '{target}' "
                             "AND is_done = 0 AND command LIKE '%MATERIALIZE COLUMN%'"
                         ),
                     },
@@ -604,7 +664,7 @@ class ClickHouseClient:
                         "query": (
                             "SELECT count() AS active_parts "
                             "FROM system.parts "
-                            "WHERE database = currentDatabase() AND table = 'request_facts' AND active = 1"
+                            f"WHERE database = currentDatabase() AND table = '{target}' AND active = 1"
                         ),
                     },
                     settings=None,
@@ -623,7 +683,7 @@ class ClickHouseClient:
                         "query": (
                             "SELECT column, count() AS with_col "
                             "FROM system.parts_columns "
-                            "WHERE database = currentDatabase() AND table = 'request_facts' "
+                            f"WHERE database = currentDatabase() AND table = '{target}' "
                             "AND active = 1 AND column LIKE '_cf_%' "
                             "GROUP BY column"
                         ),
@@ -644,7 +704,7 @@ class ClickHouseClient:
                 }
                 # Old parts predate this marker. ClickHouse evaluates its map lookup lazily on
                 # those parts (missing = ''), while new parts can read just the stored mask.
-                if any(
+                if not is_v2 and any(
                     isinstance(r, Mapping)
                     and r.get("name") == "_cf__fla_insight_capture_v1"
                     and r.get("default_kind") == "MATERIALIZED"
@@ -668,12 +728,13 @@ class ClickHouseClient:
                 candidate = present_cols & (part_ready | direct_default_ready)
             else:
                 candidate = present_cols
-            return frozenset((candidate - mutating_cols) & _MATERIALIZED_CF_KEYS)
+            return frozenset((candidate - mutating_cols) & allowlist)
         except Exception:
             return frozenset()
 
-    def _has_materialized_cf_columns(self) -> bool:
-        return self._ready_materialized_cf_keys() >= _MATERIALIZED_CF_KEYS
+    def _has_materialized_cf_columns(self, table: str | None = None) -> bool:
+        target = self._resolve_request_facts_table(table)
+        return self._ready_materialized_cf_keys(table=target) >= _materialized_cf_allowlist(target)
 
     def _refresh_materialized_cmcd_cols_bg(self) -> None:
         try:
@@ -850,8 +911,11 @@ class ClickHouseClient:
             sql = _PUB_FENCE_RE.sub(_replace_fence, sql)
 
         upper_sql = sql.lstrip().upper()
-        upper_sql_nostr = _SQL_STRING_LIT_RE.sub("''", upper_sql)
-        is_fact_query = bool(_REQUEST_FACTS_WORD_RE.search(sql)) and upper_sql.startswith(("SELECT", "WITH", "/*"))
+        sql_nostr = _SQL_STRING_LIT_RE.sub("''", sql)
+        upper_sql_nostr = sql_nostr.lstrip().upper()
+        is_fact_query = bool(_REQUEST_FACTS_WORD_RE.search(sql_nostr)) and upper_sql.startswith(
+            ("SELECT", "WITH", "/*")
+        )
         is_where_fragment = not upper_sql.startswith(
             ("SELECT", "WITH", "/*", "INSERT", "ALTER", "CREATE", "DROP", "OPTIMIZE", "SYSTEM", "TRUNCATE")
         )
@@ -872,16 +936,21 @@ class ClickHouseClient:
             and "SELECT custom_fields FROM" not in sql
             and "SELECT event_timestamp, custom_fields FROM" not in sql
         ):
+            target_table = (
+                REQUEST_FACTS_V2_TABLE
+                if _REQUEST_FACTS_V2_WORD_RE.search(sql_nostr)
+                else (request_facts_read_table() if is_where_fragment else REQUEST_FACTS_TABLE)
+            )
             overridden_checker = (
                 type(self)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns
             )
             ready_keys = (
-                (_MATERIALIZED_CF_KEYS if self._has_materialized_cf_columns() else frozenset())
+                (_materialized_cf_allowlist(target_table) if self._has_materialized_cf_columns() else frozenset())
                 if overridden_checker
-                else self._ready_materialized_cf_keys()
+                else self._ready_materialized_cf_keys(table=target_table)
             )
             if ready_keys:
-                sql = rewrite_materialized_cf_sql(sql, params, ready_keys=ready_keys)
+                sql = rewrite_materialized_cf_sql(sql, params, ready_keys=ready_keys, table=target_table)
         return sql
 
     def execute(

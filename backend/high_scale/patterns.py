@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from backend.core.clickhouse.constants import request_facts_read_table
 from backend.core.share_db import scrub_ip_text
 from backend.high_scale._common import visible_fact_clauses
 from backend.high_scale.ingest_controller.service import HighScaleService
@@ -53,7 +54,7 @@ def get_patterns(
             groupArraySample(20)(toUnixTimestamp(event_timestamp)) as sample_timestamps,
             countIf(event_timestamp >= {{window_start:DateTime64(3)}}) as w_count,
             countIf(event_timestamp < {{window_start:DateTime64(3)}}) as b_count
-        FROM request_facts
+        FROM {request_facts_read_table()}
         PREWHERE {scope}
         GROUP BY url
         ORDER BY count() DESC

@@ -66,11 +66,77 @@ CLICKHOUSE_FACT_COLUMNS = (
 ROLLUP_HOUR_DIMENSIONS = ("cache", "status")
 REQUEST_FACTS_TABLE = "request_facts"
 REQUEST_FACTS_V2_TABLE = "request_facts_v2"
+# Only String / LowCardinality(String) _cf_* columns preserve Map(String, String) semantics on request_facts_v2.
+REQUEST_FACTS_V2_STRING_CF_KEYS: frozenset[str] = (
+    frozenset(
+        {
+            "_bot_name",
+            "backend",
+            "c_speed",
+            "c_type",
+            "cache",
+            "cc_flags",
+            "cid",
+            "city",
+            "content_type",
+            "digest",
+            "edge_cookie_compliance",
+            "edge_score_reason",
+            "edge_sid",
+            "fastly_error",
+            "host",
+            "io_input_format",
+            "io_output_format",
+            "ja3",
+            "ja4",
+            "method",
+            "ngwaf_bot",
+            "ngwaf_bot_category",
+            "ngwaf_wellknown_bot",
+            "oip",
+            "p_desc",
+            "p_type",
+            "pop",
+            "prid",
+            "proto",
+            "protocol",
+            "referer",
+            "region",
+            "resp_header_content_encoding",
+            "resp_vary",
+            "rid",
+            "server_region",
+            "span_id",
+            "tls",
+            "tls_cipher",
+            "tls_ciphers_sha",
+            "tls_version",
+            "trace_id",
+            "transport",
+            "ua",
+            "waf_blocked_rules",
+            "waf_logged_rules",
+            "waf_req_id",
+            "waf_sig",
+        }
+    )
+    & _MATERIALIZED_CF_KEYS
+)
 
 
 def request_facts_v2_dual_write_enabled() -> bool:
     """True when ``request`` writes, deletes, and reap checks also cover ``request_facts_v2``."""
     return _env_flag_enabled("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE")
+
+
+def request_facts_v2_read_enabled() -> bool:
+    """True when ``request`` SQL reads target ``request_facts_v2``."""
+    return _env_flag_enabled("HIGH_SCALE_REQUEST_FACTS_V2_READ")
+
+
+def request_facts_read_table() -> str:
+    """Return the active source table for ``request`` reads."""
+    return REQUEST_FACTS_V2_TABLE if request_facts_v2_read_enabled() else REQUEST_FACTS_TABLE
 
 
 REQUEST_AGGREGATES_TABLE = "request_aggregates"
