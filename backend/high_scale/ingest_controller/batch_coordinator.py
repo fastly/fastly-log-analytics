@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from backend.high_scale.cmcd import project_cmcd
     from backend.high_scale.query_service import DecodeResult
-    from backend.high_scale.request_projections import build_request_projections
+    from backend.high_scale.request_projections import RequestProjections, build_request_projections
 
 from backend.core.clickhouse.constants import assets_rollup_write_enabled
 from backend.high_scale._native import (
@@ -1155,8 +1155,10 @@ class HighScaleIngestController:
 
             if total_accepted == 0:
                 ngwaf_bots: dict[str, tuple[Any, Any, Any]] = {}
+                emit_assets = False
                 finalized = None
             else:
+                emit_assets = assets_rollup_write_enabled()
                 surviving_waf_ids = list(
                     dict.fromkeys(wid for idx in healthy_indices for wid in prepared.sources[idx].waf_req_ids)
                 )
@@ -1168,11 +1170,14 @@ class HighScaleIngestController:
                     ngwaf_bots=ngwaf_bots,
                     max_chunk_bytes=max_chunk_bytes,
                     emit_v2=emit_v2,
+                    emit_projections=True,
+                    emit_assets_rollup=emit_assets,
                 )
                 if (
                     finalized is None
                     or finalized.min_ts is None
                     or finalized.max_ts is None
+                    or finalized.projections is None
                     or finalized.row_count != total_accepted
                     or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != total_accepted)
                 ):
@@ -1222,7 +1227,7 @@ class HighScaleIngestController:
             max_ts=finalized.max_ts,
             rb_zstd_chunks_v2=finalized.rb_zstd_chunks_v2,
         )
-        slim_rows = finalized.slim_rows
+        cmcd_events = finalized.cmcd_events
         try:
             if claim_fence is not None:
                 claim_fence()
@@ -1243,30 +1248,33 @@ class HighScaleIngestController:
                 domain,
                 publication_id,
                 owner_epoch,
-                slim_rows,
+                (),
                 source_keys=object_keys,
+                projections=finalized.projections,
+                row_count=finalized.row_count,
+                emit_assets_rollup=emit_assets,
             )
             cmcd_ok, cmcd_err = self._publish_cmcd_projection(
                 service_id,
                 build_batch_id_from_manifest_id(f"{publication_id}:cmcd"),
                 owner_epoch,
-                slim_rows,
+                cmcd_events,
                 source_keys=object_keys,
                 before_visible=claim_fence,
             )
             derived_ok = agg_ok and cmcd_ok
             derived_err = agg_err or cmcd_err or "derived publication failed"
         except _StaleSourceClaimError:
-            slim_rows.clear()
+            cmcd_events.clear()
             released.update(object_keys)
             raise
         except Exception as exc:
-            slim_rows.clear()
+            cmcd_events.clear()
             self._fail_deferred_sources(
                 service_id, object_keys, owner_epoch, str(exc), tokens_by_key, released=released
             )
             raise
-        slim_rows.clear()
+        cmcd_events.clear()
         if not derived_ok:
             manifest = self._pin_deferred_sources_on_publication(
                 service_id=service_id,
@@ -1632,17 +1640,26 @@ class HighScaleIngestController:
         events: Sequence[dict[str, Any]],
         *,
         source_keys: Sequence[str] = (),
+        projections: RequestProjections | None = None,
+        row_count: int | None = None,
+        emit_assets_rollup: bool | None = None,
     ) -> tuple[bool, str | None]:
-        if self._aggregates is None or not events:
+        effective_row_count = len(events) if row_count is None else row_count
+        if (
+            self._aggregates is None
+            or (projections is None and not events)
+            or (projections is not None and effective_row_count == 0)
+        ):
             return True, None
         try:
             normalized_keys = tuple(sorted({k for k in source_keys if k}))
-            event_tuple: tuple[dict[str, Any], ...] = tuple(events)
             batches_to_publish: list[HighScaleBatch] = []
             epoch_str = str(owner_epoch)
             if domain == "request":
-                projections = build_request_projections(event_tuple)
-                if projections.dimension_counts:
+                resolved_projections = (
+                    projections if projections is not None else build_request_projections(tuple(events))
+                )
+                if resolved_projections.dimension_counts:
                     agg_id = build_batch_id_from_manifest_id(f"{manifest_id}:{domain}_aggregate")
                     batches_to_publish.append(
                         HighScaleBatch(
@@ -1650,24 +1667,25 @@ class HighScaleIngestController:
                             service_id,
                             f"{domain}_aggregate",
                             epoch_str,
-                            projections.dimension_counts,
+                            resolved_projections.dimension_counts,
                             source_keys=normalized_keys,
                         )
                     )
                 sub_domains: list[tuple[str, tuple[dict[str, Any], ...]]] = [
-                    ("origin_summary", projections.origin.summary_rows),
-                    ("origin_dimensions", projections.origin.dimension_rows),
-                    ("performance_dimensions", projections.performance.dimension_rows),
-                    ("performance_summary", projections.performance.summary_rows),
-                    ("performance_scatter", projections.performance.scatter_rows),
-                    ("security_dimensions", projections.security.dimension_rows),
-                    ("network_dimensions", projections.network.dimension_rows),
+                    ("origin_summary", resolved_projections.origin.summary_rows),
+                    ("origin_dimensions", resolved_projections.origin.dimension_rows),
+                    ("performance_dimensions", resolved_projections.performance.dimension_rows),
+                    ("performance_summary", resolved_projections.performance.summary_rows),
+                    ("performance_scatter", resolved_projections.performance.scatter_rows),
+                    ("security_dimensions", resolved_projections.security.dimension_rows),
+                    ("network_dimensions", resolved_projections.network.dimension_rows),
                 ]
-                if assets_rollup_write_enabled():
+                include_assets = assets_rollup_write_enabled() if emit_assets_rollup is None else emit_assets_rollup
+                if include_assets:
                     sub_domains.extend(
                         [
-                            ("assets_dims", projections.assets.dimension_rows),
-                            ("assets_hotspots", projections.assets.hotspot_rows),
+                            ("assets_dims", resolved_projections.assets.dimension_rows),
+                            ("assets_hotspots", resolved_projections.assets.hotspot_rows),
                         ]
                     )
                 for sub_domain, rows in sub_domains:
@@ -1683,9 +1701,9 @@ class HighScaleIngestController:
                                 source_keys=normalized_keys,
                             )
                         )
-                del projections
+                del resolved_projections
             else:
-                counts = compute_dimension_counts(domain, event_tuple)
+                counts = compute_dimension_counts(domain, tuple(events))
                 if counts:
                     agg_id = build_batch_id_from_manifest_id(f"{manifest_id}:{domain}_aggregate")
                     batches_to_publish.append(
@@ -1700,7 +1718,7 @@ class HighScaleIngestController:
                     )
             can_parallel_publish = (
                 len(batches_to_publish) > 1
-                and len(event_tuple) >= 2000
+                and effective_row_count >= 2000
                 and "InMemory" not in type(getattr(self._aggregates, "_manifests", None)).__name__
             )
             publish_many = getattr(self._aggregates, "publish_many", None)

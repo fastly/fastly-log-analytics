@@ -1,10 +1,13 @@
 //! Native high-scale ClickHouse RowBinary + zstd encoder for request_facts batches.
 
+mod blake2b;
 mod phase_b;
+mod projections;
 mod sha1;
 
 use ahash::{AHashMap, AHashSet};
 use phase_b::{HsFastPrepared, HsFastPreparedBatch};
+use projections::{ProjectionConfig, ProjectionConfigJson};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -36,6 +39,8 @@ struct Config {
     projection_keys: Vec<String>,
     #[serde(default)]
     promoted_v2_types: Vec<u8>,
+    #[serde(default)]
+    projection_config: Option<ProjectionConfigJson>,
 }
 
 struct InsightSlot {
@@ -66,6 +71,7 @@ pub struct HsFastHandle {
     request_key_actions: AHashMap<String, u8>,
     vcl_enum_decode: Vec<(String, AHashMap<String, String>)>,
     projection_keys: AHashSet<String>,
+    projection_config: Option<ProjectionConfig>,
     compressor: Mutex<zstd::bulk::Compressor<'static>>,
 }
 
@@ -812,6 +818,10 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
         })
         .collect();
     let waf_rule_bits = cfg.waf_rule_fields.iter().map(|(_, bit)| *bit).collect();
+    let projection_config = match cfg.projection_config {
+        Some(raw) => Some(ProjectionConfig::from_json(raw)?),
+        None => None,
+    };
     let compressor = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
     Ok(HsFastHandle {
         event_ns,
@@ -838,6 +848,7 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
             .map(|(k, m)| (k, m.into_iter().collect()))
             .collect(),
         projection_keys: cfg.projection_keys.into_iter().collect(),
+        projection_config,
         compressor: Mutex::new(compressor),
     })
 }
@@ -1138,9 +1149,15 @@ fn encode_with_handle(
     Ok(zstd_out)
 }
 
+pub(crate) const FINALIZE_FLAG_EMIT_V2: u32 = 1 << 0;
+pub(crate) const FINALIZE_FLAG_EMIT_PROJECTIONS: u32 = 1 << 1;
+pub(crate) const FINALIZE_FLAG_EMIT_ASSETS_ROLLUP: u32 = 1 << 2;
+const ALL_FINALIZE_FLAGS: u32 =
+    FINALIZE_FLAG_EMIT_V2 | FINALIZE_FLAG_EMIT_PROJECTIONS | FINALIZE_FLAG_EMIT_ASSETS_ROLLUP;
+
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    5
+    6
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
@@ -1549,12 +1566,59 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v5(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
+    let flags = if emit_v2 != 0 {
+        FINALIZE_FLAG_EMIT_V2
+    } else {
+        0
+    };
+    hs_fast_finalize_request_batch_v6(
+        handle,
+        prepared,
+        source_indices_ptr,
+        source_indices_len,
+        batch_uuid_16,
+        ngwaf_map_ptr,
+        ngwaf_map_len,
+        max_chunk_bytes,
+        flags,
+        out_ptr,
+        out_len,
+    )
+}
+
+/// Phase C step 2: finalizes surviving `source_indices` into one SHA-256 digest, pre-split v1
+/// RowBinary+zstd chunks, optional v2 chunks (`bit 0`), and either fused `projections` +
+/// `cmcd_events` (`bit 1`, with optional assets rollup on `bit 2`, omitting `slim_rows`) or
+/// legacy `slim_rows`.
+///
+/// Envelope: `[meta_len: u32 LE][meta_json][v1_zstd_0..][v2_zstd_0..]`.
+///
+/// # Safety
+/// `handle` and `prepared` must be live pointers, `source_indices_ptr` must be valid for
+/// `source_indices_len` entries, `batch_uuid_16` must point to 16 bytes, `ngwaf_map_ptr` may be
+/// null if `ngwaf_map_len == 0`, and `out_ptr`/`out_len` must be writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_finalize_request_batch_v6(
+    handle: *const HsFastHandle,
+    prepared: *const HsFastPreparedBatch,
+    source_indices_ptr: *const usize,
+    source_indices_len: usize,
+    batch_uuid_16: *const u8,
+    ngwaf_map_ptr: *const u8,
+    ngwaf_map_len: usize,
+    max_chunk_bytes: usize,
+    flags: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
     if handle.is_null()
         || prepared.is_null()
         || source_indices_ptr.is_null()
         || source_indices_len == 0
         || batch_uuid_16.is_null()
         || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
+        || (flags & !ALL_FINALIZE_FLAGS) != 0
         || out_ptr.is_null()
         || out_len.is_null()
     {
@@ -1578,7 +1642,7 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v5(
         &batch_uuid_raw,
         ngwaf_bytes,
         max_chunk_bytes,
-        emit_v2 != 0,
+        flags,
     ) {
         Ok(envelope) => {
             write_owned_buf(envelope, out_ptr, out_len);
@@ -1651,8 +1715,8 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_5() {
-        assert_eq!(hs_fast_version(), 5);
+    fn hs_fast_abi_version_is_6() {
+        assert_eq!(hs_fast_version(), 6);
     }
 
     #[test]

@@ -12,10 +12,13 @@ import sys
 import threading
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from backend.high_scale.request_projections import RequestProjections
 
 from pydantic_core import from_json as _fast_from_json
 from pydantic_core import to_json as _fast_to_json
@@ -181,7 +184,10 @@ def _find_library() -> Path | None:
     return None
 
 
-_HS_FAST_ABI_VERSION = 5
+_HS_FAST_ABI_VERSION = 6
+FINALIZE_FLAG_EMIT_V2 = 1 << 0
+FINALIZE_FLAG_EMIT_PROJECTIONS = 1 << 1
+FINALIZE_FLAG_EMIT_ASSETS_ROLLUP = 1 << 2
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_CHUNK_BYTES = 17 * 512 * 1024
 _NGWAF_CORE_AND_EXTRA_PROJECTION_KEYS = (
@@ -229,9 +235,32 @@ def _build_handle_config_bytes() -> bytes:
         from backend.high_scale.archive.clickhouse_batch import _EVENT_NAMESPACE as cb_ns
 
         _EVENT_NAMESPACE = cb_ns
+    from backend.core.cache_state import _BASE_PREFIXES, _BASE_STATES, _SUFFIXES, _UNKNOWN
     from backend.core.log_fields import LOG_FIELD_CATALOG
-    from backend.high_scale._common import _VCL_ENUM_DECODE_MAP
-    from backend.high_scale.ingest_controller.service import _REQUEST_DIMENSION_SPECS
+    from backend.high_scale._common import (
+        _BOOLEAN_DIMENSIONS,
+        _ROUNDED_INT_DIMENSIONS,
+        _SENTINEL_EMPTY_VALUES,
+        _VCL_ENUM_DECODE_MAP,
+        _VIRTUAL_CSV_COLUMNS,
+        HIST_BOUNDS,
+        HIST_BUCKETS,
+    )
+    from backend.high_scale.ingest_controller.service import (
+        _ASSET_TYPE_BY_EXT,
+        _COMPRESSED_ENCODINGS,
+        _COMPRESSIBLE_EXT_SET,
+        _REQUEST_DIMENSION_SPECS,
+        ASSETS_ROLLUP_SEMANTIC_VERSION,
+    )
+    from backend.high_scale.origin import ORIGIN_SEMANTIC_VERSION
+    from backend.high_scale.performance import (
+        DIMENSIONS_SEMANTIC_VERSION,
+        SCATTER_SAMPLE_SIZE,
+        SCATTER_SEMANTIC_VERSION,
+        TTL_SEMANTIC_VERSION,
+        WATERFALL_SEMANTIC_VERSION,
+    )
     from backend.high_scale.query import (
         _FIELD_ALIASES,
         _PASSTHROUGH_NON_CATALOG_KEYS,
@@ -254,6 +283,65 @@ def _build_handle_config_bytes() -> bytes:
         if action != 6:
             request_key_actions[k] = action
 
+    vcl_enum_maps: list[dict[str, str]] = []
+    vcl_enum_idx: dict[str, int] = {}
+    for dim_name, mapping in _VCL_ENUM_DECODE_MAP.items():
+        vcl_enum_idx[dim_name] = len(vcl_enum_maps)
+        vcl_enum_maps.append(dict(mapping))
+
+    dimension_specs: list[list[Any]] = []
+    for dim, src, _is_plain in _REQUEST_DIMENSION_SPECS:
+        enum_idx: int | None = None
+        if dim in _VIRTUAL_CSV_COLUMNS:
+            rule_tag = 1
+        elif dim == "conn_requests":
+            rule_tag = 2
+        elif dim in _BOOLEAN_DIMENSIONS:
+            rule_tag = 3
+        elif dim in _ROUNDED_INT_DIMENSIONS:
+            rule_tag = 4
+        elif dim in vcl_enum_idx:
+            rule_tag = 5
+            enum_idx = vcl_enum_idx[dim]
+        elif dim == "content_type":
+            rule_tag = 6
+        elif dim == "cc_flags":
+            rule_tag = 7
+        elif dim == "resp_vary":
+            rule_tag = 8
+        else:
+            rule_tag = 0
+        dimension_specs.append([dim, src, rule_tag, enum_idx])
+
+    projection_config: dict[str, Any] = {
+        "dimension_specs": dimension_specs,
+        "sentinel_empty_values": sorted(_SENTINEL_EMPTY_VALUES),
+        "vcl_enum_maps": vcl_enum_maps,
+        "cache_state": {
+            "suffixes": [[tok, flag] for tok, flag in _SUFFIXES.items()],
+            "base_states": {k: {"outcome": v[0], "origin": v[1]} for k, v in _BASE_STATES.items()},
+            "base_prefixes": [[k, {"outcome": v[0], "origin": v[1]}] for k, v in _BASE_PREFIXES.items()],
+            "unknown_state": {"outcome": _UNKNOWN[0], "origin": _UNKNOWN[1]},
+        },
+        "assets": {
+            "asset_type_by_ext": dict(_ASSET_TYPE_BY_EXT),
+            "compressed_encodings": sorted(_COMPRESSED_ENCODINGS),
+            "compressible_exts": sorted(_COMPRESSIBLE_EXT_SET),
+            "semantic_version": ASSETS_ROLLUP_SEMANTIC_VERSION,
+        },
+        "ttl_bit": _BITS["ttl"],
+        "hist_bounds": list(HIST_BOUNDS),
+        "hist_buckets": HIST_BUCKETS,
+        "versions": {
+            "origin": ORIGIN_SEMANTIC_VERSION,
+            "perf_dimensions": DIMENSIONS_SEMANTIC_VERSION,
+            "perf_scatter_sample_size": SCATTER_SAMPLE_SIZE,
+            "perf_scatter": SCATTER_SEMANTIC_VERSION,
+            "perf_waterfall": WATERFALL_SEMANTIC_VERSION,
+            "perf_ttl": TTL_SEMANTIC_VERSION,
+        },
+    }
+
     projection_keys = sorted(
         {
             *_NGWAF_CORE_AND_EXTRA_PROJECTION_KEYS,
@@ -270,6 +358,7 @@ def _build_handle_config_bytes() -> bytes:
             "request_key_actions": request_key_actions,
             "vcl_enum_decode": list(_VCL_ENUM_DECODE_MAP.items()),
             "projection_keys": projection_keys,
+            "projection_config": projection_config,
         }
     )
 
@@ -330,6 +419,20 @@ def _bind_abi(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.hs_fast_finalize_request_batch_v5.restype = ctypes.c_int32
+    lib.hs_fast_finalize_request_batch_v6.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.hs_fast_finalize_request_batch_v6.restype = ctypes.c_int32
 
 
 def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
@@ -631,7 +734,7 @@ class PreparedRequestObject:
 
 @dataclass(frozen=True)
 class FinalizedRequestObject:
-    """Outputs of Phase B step 2: pre-split zstd RowBinary chunks, digest, bounds, and slim dicts."""
+    """Outputs of Phase B/C step 2: pre-split zstd RowBinary chunks, digest, bounds, and projections or slim dicts."""
 
     rb_zstd_chunks: tuple[tuple[bytes, int], ...]
     chunk_uncomp_bytes: tuple[int, ...]
@@ -639,9 +742,11 @@ class FinalizedRequestObject:
     row_count: int
     min_ts: datetime | None
     max_ts: datetime | None
-    slim_rows: list[dict[str, Any]]
+    slim_rows: list[dict[str, Any]] = field(default_factory=list)
     rb_zstd_chunks_v2: tuple[tuple[bytes, int], ...] = ()
     chunk_uncomp_bytes_v2: tuple[int, ...] = ()
+    projections: RequestProjections | None = None
+    cmcd_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _take_native_bytes(lib: ctypes.CDLL, ptr: ctypes.c_void_p, length: ctypes.c_size_t) -> bytes:
@@ -778,6 +883,38 @@ def prepare_request_object(
     return PreparedRequestObject(batch)
 
 
+def _build_request_projections_from_native(raw: Mapping[str, Any]) -> RequestProjections:
+    from backend.high_scale.network import NetworkProjection
+    from backend.high_scale.origin import OriginProjection
+    from backend.high_scale.performance import PerformanceProjection
+    from backend.high_scale.request_projections import AssetsProjection, RequestProjections
+    from backend.high_scale.security import SecurityProjection
+
+    origin = raw["origin"]
+    perf = raw["performance"]
+    sec = raw["security"]
+    net = raw["network"]
+    assets = raw["assets"]
+    return RequestProjections(
+        dimension_counts=tuple(raw["dimension_counts"]),
+        origin=OriginProjection(
+            summary_rows=tuple(origin["summary_rows"]),
+            dimension_rows=tuple(origin["dimension_rows"]),
+        ),
+        performance=PerformanceProjection(
+            dimension_rows=tuple(perf["dimension_rows"]),
+            summary_rows=tuple(perf["summary_rows"]),
+            scatter_rows=tuple(perf["scatter_rows"]),
+        ),
+        security=SecurityProjection(dimension_rows=tuple(sec["dimension_rows"])),
+        network=NetworkProjection(dimension_rows=tuple(net["dimension_rows"])),
+        assets=AssetsProjection(
+            dimension_rows=tuple(assets["dimension_rows"]),
+            hotspot_rows=tuple(assets["hotspot_rows"]),
+        ),
+    )
+
+
 def finalize_request_batch(
     prepared: PreparedRequestBatch,
     source_indices: Sequence[int],
@@ -786,8 +923,10 @@ def finalize_request_batch(
     ngwaf_bots: Mapping[str, tuple[Any, Any, Any]] | None = None,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
     emit_v2: bool = False,
+    emit_projections: bool = False,
+    emit_assets_rollup: bool = False,
 ) -> FinalizedRequestObject | None:
-    """Run Phase B.2 step 2 in Rust for surviving ``source_indices`` without re-preparing."""
+    """Run Phase B/C step 2 in Rust for surviving ``source_indices`` without re-preparing."""
     ptr = prepared._ptr
     if ptr is None or not ptr.value:
         raise ValueError("PreparedRequestBatch is already closed")
@@ -796,9 +935,16 @@ def finalize_request_batch(
     indices_arr = (ctypes.c_size_t * len(source_indices))(*source_indices)
     batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
     ngwaf_bytes = _fast_to_json({str(k): list(v) for k, v in ngwaf_bots.items()}) if ngwaf_bots else b""
+    flags = 0
+    if emit_v2:
+        flags |= FINALIZE_FLAG_EMIT_V2
+    if emit_projections:
+        flags |= FINALIZE_FLAG_EMIT_PROJECTIONS
+    if emit_projections and emit_assets_rollup:
+        flags |= FINALIZE_FLAG_EMIT_ASSETS_ROLLUP
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
-    rc = prepared._lib.hs_fast_finalize_request_batch_v5(
+    rc = prepared._lib.hs_fast_finalize_request_batch_v6(
         prepared._handle,
         ptr,
         indices_arr,
@@ -807,7 +953,7 @@ def finalize_request_batch(
         ngwaf_bytes if ngwaf_bytes else None,
         len(ngwaf_bytes),
         max(0, int(max_chunk_bytes)),
-        1 if emit_v2 else 0,
+        flags,
         ctypes.byref(out_ptr),
         ctypes.byref(out_len),
     )
@@ -842,6 +988,22 @@ def finalize_request_batch(
         return None
     min_ms = meta["min_ts_ms"]
     max_ms = meta["max_ts_ms"]
+    if emit_projections:
+        if "slim_rows" in meta or "projections" not in meta or "cmcd_events" not in meta:
+            return None
+        return FinalizedRequestObject(
+            rb_zstd_chunks=tuple(chunks),
+            chunk_uncomp_bytes=tuple(uncomp_sizes),
+            digest=str(meta["digest"]),
+            row_count=int(meta["row_count"]),
+            min_ts=None if min_ms is None else _EPOCH + timedelta(milliseconds=int(min_ms)),
+            max_ts=None if max_ms is None else _EPOCH + timedelta(milliseconds=int(max_ms)),
+            slim_rows=[],
+            rb_zstd_chunks_v2=tuple(chunks_v2),
+            chunk_uncomp_bytes_v2=tuple(uncomp_sizes_v2),
+            projections=_build_request_projections_from_native(meta["projections"]),
+            cmcd_events=meta["cmcd_events"],
+        )
     return FinalizedRequestObject(
         rb_zstd_chunks=tuple(chunks),
         chunk_uncomp_bytes=tuple(uncomp_sizes),
@@ -862,6 +1024,8 @@ def finalize_request_object(
     ngwaf_bots: Mapping[str, tuple[Any, Any, Any]] | None = None,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
     emit_v2: bool = False,
+    emit_projections: bool = False,
+    emit_assets_rollup: bool = False,
 ) -> FinalizedRequestObject | None:
     """Single-source wrapper around ``finalize_request_batch``."""
     return finalize_request_batch(
@@ -871,4 +1035,6 @@ def finalize_request_object(
         ngwaf_bots=ngwaf_bots,
         max_chunk_bytes=max_chunk_bytes,
         emit_v2=emit_v2,
+        emit_projections=emit_projections,
+        emit_assets_rollup=emit_assets_rollup,
     )
