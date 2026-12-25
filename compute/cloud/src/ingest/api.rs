@@ -896,7 +896,7 @@ fn hour_files<R: Runtime>(
             None => day += 1,
         }
     }
-    let cache = lister.finish(dataset == "request");
+    let (cache, stream_state) = lister.finish_with_state(dataset == "request");
     let complete = day >= day_count;
     let next_cursor = if complete {
         Value::Null
@@ -920,7 +920,9 @@ fn hour_files<R: Runtime>(
         page["cache"] = cache;
     }
     if include_summaries && complete {
-        if let Some(summary_files) = inline_summary_files(store, (from, to), &raw_objects) {
+        if let Some(summary_files) =
+            inline_summary_files(store, (from, to), &raw_objects, stream_state.as_ref())
+        {
             page["summary_files"] = Value::Array(summary_files);
             page["summary_semantics"] = summary_semantics();
         }
@@ -954,6 +956,7 @@ fn store_cached_bundle_list<R: Runtime>(
     runtime: &R,
     service: &Service,
     dataset: &str,
+    day: i64,
     key: &str,
     bundles: &[Object],
 ) {
@@ -961,7 +964,7 @@ fn store_cached_bundle_list<R: Runtime>(
         return;
     }
     if let Ok(body) = serde_json::to_vec(bundles) {
-        let surrogate = super::bundle::bundle_list_surrogate(&service.service_id, dataset);
+        let surrogate = super::bundle::bundle_list_surrogate(&service.service_id, dataset, day);
         let _ = runtime.core_cache_put(
             key,
             &[surrogate.as_str()],
@@ -1032,6 +1035,7 @@ fn fetch_bundle_days<R: Runtime>(
                                     store.runtime,
                                     store.service,
                                     dataset,
+                                    at,
                                     &bundle_list_cache_key(ns, at),
                                     &objects,
                                 );
@@ -1054,6 +1058,7 @@ fn inline_summary_files<R: Runtime>(
     store: &Store<'_, R>,
     (from, to): (i64, i64),
     raw_objects: &[Object],
+    stream_state: Option<&super::listing::OwnedStreamState>,
 ) -> Option<Vec<Value>> {
     use super::{bundle, summary};
     let runtime = store.runtime;
@@ -1073,13 +1078,20 @@ fn inline_summary_files<R: Runtime>(
     }
     let first_hour = (from - 3600) - (from - 3600).rem_euclid(3600);
     let last_hour = (to - 1) - (to - 1).rem_euclid(3600);
-    let mut lister = super::listing::Lister::new(
+    let mut lister = super::listing::Lister::for_stream_with_state(
         store,
         service,
         &windows_root,
         true,
         (first_hour, last_hour),
         &mut calls,
+        (
+            super::WATERMARK_KEY,
+            super::PLAN_KEY,
+            service.log_period,
+            service.log_retention_days,
+        ),
+        stream_state.map(super::listing::OwnedStreamState::as_borrowed),
     );
     let bundle_ns = bundle_list_ns(service, "request", &bundles_root);
     let mut bundles_by_day: std::collections::BTreeMap<usize, Vec<Object>> = Default::default();
@@ -2904,7 +2916,7 @@ mod tests {
         assert!(rt.cache.borrow().contains_key(&bundle_key));
         assert_eq!(
             rt.cache_tags.borrow().get(&bundle_key).map(Vec::as_slice),
-            Some(&["fla-bundle-svc-1-cmcd_summary".to_owned()][..])
+            Some(&[format!("fla-bundle-svc-1-cmcd_summary-{day}")][..])
         );
         assert_eq!(
             rt.cache_ttls.borrow().get(&bundle_key).copied(),
@@ -3506,7 +3518,8 @@ mod tests {
         .expect("first request summary");
         assert_eq!(first["files"].as_array().unwrap().len(), 1);
         assert!(rt.cache.borrow().contains_key(&bundle_key));
-        let surrogate = super::super::bundle::bundle_list_surrogate(&svc.service_id, "request");
+        let surrogate =
+            super::super::bundle::bundle_list_surrogate(&svc.service_id, "request", day);
         assert_eq!(
             rt.cache_tags.borrow().get(&bundle_key).map(Vec::as_slice),
             Some(&[surrogate.clone()][..])
@@ -3543,6 +3556,7 @@ mod tests {
                 size: 10,
                 last_modified: None,
             }],
+            None,
         )
         .expect("inline hit");
         assert_eq!(Value::Array(inline_res), first["files"]);
@@ -3661,7 +3675,7 @@ mod tests {
 
         let store_inline = open(&rt_inline, &svc, Instant::now()).expect("store");
         let inline_res =
-            inline_summary_files(&store_inline, (from, to), &raw_objects).expect("inline");
+            inline_summary_files(&store_inline, (from, to), &raw_objects, None).expect("inline");
         let inline_keys: Vec<&str> = inline_res
             .iter()
             .map(|f| f["key"].as_str().unwrap())
@@ -3705,5 +3719,95 @@ mod tests {
             "expected one bounded parallel prefetch round"
         );
         assert_eq!(rt_tight.fos_many_batches.borrow()[0].len(), 2);
+    }
+
+    #[test]
+    fn hour_files_inline_summaries_reuses_stream_state_and_tags_bundle_days_individually() {
+        let now = 1_800_000_000u64;
+        let d1 = day_start(now as i64 - 2 * 86_400);
+        let d0 = d1 - 86_400;
+        let from = d0 + 3600;
+        let to = d1 + 7200;
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let raw_root = processed_prefix(&svc);
+        let windows_root = super::super::summary::summary_prefix(&prefix, "request");
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "request");
+        let digest = Sha256::digest(format!("bucket\n{bundles_root}").as_bytes());
+        let ns = hex::encode(&digest[..8]);
+
+        let rt = MockRt::new(now);
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.into(),
+            (1, json!({"manifest_gen": 3, "run_id": "r-ok"})),
+        );
+        rt.kv.borrow_mut().insert(
+            super::super::PLAN_KEY.into(),
+            (1, json!({"plan_id": "r-ok"})),
+        );
+        for day in [d0, d1] {
+            let h = day + 3600;
+            rt.keys.borrow_mut().insert(format!(
+                "{raw_root}{}window={h}-{}-r1-n5.parquet",
+                hour_dir(h),
+                h + 60
+            ));
+            rt.keys.borrow_mut().insert(format!(
+                "{windows_root}{}summary={h}-{}-r1-n5.parquet",
+                hour_dir(h),
+                h + 60
+            ));
+        }
+
+        let store = open(&rt, &svc, Instant::now()).expect("store");
+        let (page, _) = hour_files(
+            &store,
+            (&raw_root, "request", None, None),
+            (from, to),
+            (0, None),
+            b"secret-value-0123456789abcdef0123",
+            true,
+            (FILES_PAGE, MAX_LIST_CALLS),
+            None,
+        )
+        .expect("hour_files with inline summaries");
+        assert_eq!(page["complete"], true);
+        assert_eq!(page["summary_files"].as_array().unwrap().len(), 2);
+
+        let wm_reads = rt
+            .kv_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.as_str() == WATERMARK_KEY)
+            .count();
+        let plan_reads = rt
+            .kv_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.as_str() == super::super::PLAN_KEY)
+            .count();
+        assert_eq!(wm_reads, 1, "inline_summary_files must reuse WATERMARK_KEY");
+        assert_eq!(plan_reads, 1, "inline_summary_files must reuse PLAN_KEY");
+
+        let key_d0 = bundle_list_cache_key(&ns, d0);
+        let key_d1 = bundle_list_cache_key(&ns, d1);
+        let tag_d0 = super::super::bundle::bundle_list_surrogate(&svc.service_id, "request", d0);
+        let tag_d1 = super::super::bundle::bundle_list_surrogate(&svc.service_id, "request", d1);
+        assert_ne!(tag_d0, tag_d1);
+        assert_eq!(
+            rt.cache_tags.borrow().get(&key_d0).map(Vec::as_slice),
+            Some(&[tag_d0.clone()][..])
+        );
+        assert_eq!(
+            rt.cache_tags.borrow().get(&key_d1).map(Vec::as_slice),
+            Some(&[tag_d1.clone()][..])
+        );
+
+        rt.core_cache_purge(&tag_d1).expect("purge day 1");
+        assert!(
+            rt.cache.borrow().contains_key(&key_d0),
+            "closed day 0 cache must survive purging day 1"
+        );
+        assert!(!rt.cache.borrow().contains_key(&key_d1));
     }
 }

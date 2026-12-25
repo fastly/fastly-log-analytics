@@ -4543,6 +4543,9 @@ fn dispatch(
                 stage.more_pending,
                 stage.duration_ms,
             );
+            if !matches!(stage.outcome, "busy" | "error") {
+                jobs.ingest.last_version = service_version.clone();
+            }
             // A scheduled ingest is logged even when it found nothing: its row carries the
             // idle ticks and keeps the once-per-period cadence visible.
             stages.push(stage);
@@ -4636,6 +4639,9 @@ fn dispatch(
                 .filter(|_| !matches!(stage.outcome, "busy" | "error") && !stage.more_pending)
             {
                 jobs.rum.record_success(period, mirror.rum_log_period_s);
+            }
+            if !matches!(stage.outcome, "busy" | "error") {
+                jobs.rum.last_version = service_version.clone();
             }
             // In run order: a RUM step that went first precedes the request row.
             stages.insert(if rum_first { ingest_at } else { stages.len() }, stage);
@@ -4853,7 +4859,8 @@ fn dispatch(
     let rum_idle_ok = !has_rum
         || (cron_state.jobs.rum.service_id.as_deref() == Some(svc.service_id.as_str())
             && cron_state.jobs.rum.last_success_period_s
-                == Some(schedule::period_s(mirror.rum_log_period_s)));
+                == Some(schedule::period_s(mirror.rum_log_period_s))
+            && cron_state.jobs.rum.last_version.as_deref() == service_version.as_deref());
     let steady_state_idle = cached_sched.is_some()
         && !manual
         && cron_record.is_some()
@@ -4861,6 +4868,7 @@ fn dispatch(
         && cron_state.jobs.ingest.idle_streak >= 1
         && cron_state.jobs.ingest.last_success_period_s
             == Some(schedule::period_s(u64::from(svc.log_period)))
+        && cron_state.jobs.ingest.last_version.as_deref() == service_version.as_deref()
         && rum_idle_ok
         && next_rum_first.is_none_or(|next| next == cron_state.rum_first)
         && outcome == "idle"
@@ -6607,6 +6615,183 @@ mod audit_outbox_tests {
         assert_eq!(rt.cron_writes.get(), 1);
         assert!(done.deferred_idle.is_empty());
         assert_eq!(rt.kv.borrow()["cron:state"].1["rum_first"], false);
+    }
+
+    #[test]
+    fn idle_batching_flushes_first_tick_after_service_version_change() {
+        struct VersionedTickRt {
+            kv: RefCell<BTreeMap<String, (String, Value)>>,
+            cron_writes: Cell<u32>,
+            next_gen: Cell<u32>,
+            now_s: Cell<u64>,
+            version: &'static str,
+        }
+        impl crate::setup::SetupStores for VersionedTickRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for VersionedTickRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                Ok(Some(match key {
+                    "install_name" => "i".into(),
+                    "public_base_url" => "https://example.test".into(),
+                    _ => "x".into(),
+                }))
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("s".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                self.now_s.get()
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Err("unused".into())
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Err("unused".into())
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                Some(self.version.to_owned())
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
+                    generation: generation.clone(),
+                    value: value.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
+                    return Ok(false);
+                }
+                if key == "cron:state" {
+                    self.cron_writes.set(self.cron_writes.get() + 1);
+                }
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(key.into(), (self.next_gen.get().to_string(), value.clone()));
+                Ok(true)
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                Ok(FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+        let setup = |ingest_ver: &str, rum_ver: &str, rum_enabled: bool| {
+            let mut svc = service();
+            svc.rum.enabled = rum_enabled;
+            svc.rum.log_period = 120;
+            let mut cron = CronState {
+                backfill_active: Some(false),
+                ..Default::default()
+            };
+            cron.jobs.ingest.idle_streak = 1;
+            cron.jobs.ingest.last_success_period_s = Some(120);
+            cron.jobs.ingest.last_version = Some(ingest_ver.to_owned());
+            cron.jobs.rum.service_id = Some("svc".to_owned());
+            cron.jobs.rum.last_success_period_s = Some(120);
+            cron.jobs.rum.last_version = Some(rum_ver.to_owned());
+            cron.jobs.raw_delete.last_run = Some(1_700_000_000);
+            cron.jobs.raw_delete.last_version = Some("2".to_owned());
+            cron.jobs.maint.last_run = Some(1_700_000_000);
+            cron.jobs.maint.next_check_at = Some(1_700_000_300);
+            let rt = VersionedTickRt {
+                kv: RefCell::new(BTreeMap::new()),
+                cron_writes: Cell::new(0),
+                next_gen: Cell::new(1),
+                now_s: Cell::new(1_700_000_000),
+                version: "2",
+            };
+            rt.kv.borrow_mut().insert(
+                "admin:install".into(),
+                ("1".into(), json!({"service_id": "svc", "fence": 0})),
+            );
+            rt.kv.borrow_mut().insert(
+                "svc:svc".into(),
+                ("1".into(), serde_json::to_value(svc).unwrap()),
+            );
+            rt.kv.borrow_mut().insert(
+                "cron:state".into(),
+                ("1".into(), serde_json::to_value(cron).unwrap()),
+            );
+            rt
+        };
+        let run_dispatch = |rt: &VersionedTickRt, cron_gen: &str| {
+            let carried = std::cell::Cell::new(false);
+            let sched = schedule::Sched {
+                cron_generation: Some(cron_gen.to_owned()),
+                ..Default::default()
+            };
+            dispatch(
+                rt,
+                "clock",
+                "clock",
+                "cron-ver",
+                true,
+                (0, 0),
+                &carried,
+                Some(&sched),
+                std::time::Instant::now(),
+            )
+            .unwrap()
+        };
+
+        // First idle tick after deploy flushes request_ingest and records the new version.
+        let rt = setup("1", "2", false);
+        let first = run_dispatch(&rt, "1");
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert!(first.deferred_idle.is_empty());
+        assert_eq!(
+            rt.kv.borrow()["cron:state"].1["jobs"]["ingest"]["last_version"],
+            "2"
+        );
+        // Next idle tick on the same version resumes deferring KV writes.
+        rt.now_s.set(1_700_000_120);
+        let second = run_dispatch(&rt, "2");
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert_eq!(second.deferred_idle.len(), 1);
+
+        // With RUM enabled, stale rum.last_version also flushes immediately and updates.
+        let rt = setup("2", "1", true);
+        let first_rum = run_dispatch(&rt, "1");
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert!(first_rum.deferred_idle.is_empty());
+        assert_eq!(
+            rt.kv.borrow()["cron:state"].1["jobs"]["rum"]["last_version"],
+            "2"
+        );
+        rt.now_s.set(1_700_000_120);
+        let second_rum = run_dispatch(&rt, "2");
+        assert_eq!(rt.cron_writes.get(), 1);
+        assert_eq!(second_rum.deferred_idle.len(), 1);
     }
 
     #[test]

@@ -659,6 +659,181 @@ def test_sessions_packed_key_parity_and_fallback_in_chdb(tmp_path) -> None:
         db.close()
 
 
+def test_sessions_packed_ipv6_parity_and_fallback_in_chdb() -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import sessions as hs_sessions
+
+    db_name = f"hs_sess_v6_{uuid4().hex[:12]}"
+    with chdb.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            db.query(
+                """
+                CREATE TABLE request_facts (
+                    service_id String,
+                    publication_state String,
+                    batch_id UUID,
+                    event_timestamp DateTime64(3, 'UTC'),
+                    client_ip String,
+                    url String,
+                    country String,
+                    custom_fields Map(String, String),
+                    cmcd Map(String, String)
+                ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+                """
+            )
+            bid = "00000000-0000-4000-8000-000000000001"
+            db.query(
+                f"""
+                INSERT INTO request_facts VALUES
+                ('mix', 'visible', '{bid}', '2026-09-15 10:00:10.000', '2.0.0.1', '/a', 'US', {{'ja4':'jb'}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 10:00:10.000', '0.0.0.0', '/b', 'US', {{'ja4':'ja'}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 10:00:10.000', '::ffff:2.0.0.1', '/c', 'US', {{'ja4':'jb'}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 10:00:10.000', '2001:db8::1', '/d', 'US', {{'ja4':'ja'}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 10:00:10.000', '2001:db8::1', '/e', 'US', {{'ja4':''}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 10:31:00.000', '2001:db8::1', '/f', 'US', {{'ja4':'ja'}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 11:00:00.000', '2001:db8::1', '/g', 'US', {{'ja4':'ja'}}, {{}}),
+                ('mix', 'visible', '{bid}', '2026-09-15 10:00:20.000', '::1', '/h', 'US', {{'ja4':'jb'}}, {{}}),
+                ('fb_zero', 'visible', '{bid}', '2026-09-15 10:00:10.000', '::', '/a', 'US', {{'ja4':'ja'}}, {{}}),
+                ('fb_noncanon', 'visible', '{bid}', '2026-09-15 10:00:10.000', '2001:0db8::1', '/a', 'US', {{'ja4':'ja'}}, {{}}),
+                ('fb_empty', 'visible', '{bid}', '2026-09-15 10:00:10.000', '', '/a', 'US', {{'ja4':'ja'}}, {{}}),
+                ('fb_bad', 'visible', '{bid}', '2026-09-15 10:00:10.000', 'not-an-ip', '/a', 'US', {{'ja4':'ja'}}, {{}})
+                """
+            )
+            base_s = int(datetime(2026, 9, 15, 10, 0, 0, tzinfo=UTC).timestamp())
+            end_s = int(datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC).timestamp())
+            where_mix = "service_id = 'mix' AND publication_state = 'visible'"
+            ja4s = ["", "ja", "jb"]
+
+            def _bind(sql: str, params: dict[str, Any]) -> str:
+                out = (
+                    sql.replace("{min_reqs_flag:UInt32}", "100")
+                    .replace("{min_4xx_pct_flag:Float64}", "40.0")
+                    .replace("{limit:UInt32}", "100")
+                    .replace("{offset:UInt32}", "0")
+                )
+                for k, v in params.items():
+                    escaped = v.replace("'", "\\'")
+                    out = out.replace(f"{{{k}:String}}", f"'{escaped}'")
+                return out
+
+            for sort_by, sort_dir in (
+                ("session_start", "desc"),
+                ("session_end", "asc"),
+                ("req_count", "desc"),
+                ("ip", "asc"),
+                ("ja4", "desc"),
+            ):
+                packed = hs_sessions._build_packed_sessions_page_sql(
+                    where_mix,
+                    ja4_values=ja4s,
+                    base_s=base_s,
+                    end_s=end_s,
+                    sort_by=sort_by,
+                    sort_dir=sort_dir,
+                    allow_ipv6=True,
+                )
+                assert packed is not None
+                packed_sql, ja4_params = packed
+                packed_rows = json.loads(str(db.query(_bind(packed_sql, ja4_params), "JSON")))["data"]
+                assert packed_rows and all(int(r["needs_fallback"]) == 0 for r in packed_rows)
+                got = [
+                    (
+                        r["ip"],
+                        ja4s[int(r["jid"])],
+                        r["session_start"],
+                        r["session_end"],
+                        int(r["req_count"]),
+                        int(r["total_sessions"]),
+                    )
+                    for r in packed_rows
+                ]
+                ref_sql = (
+                    hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
+                        where=where_mix, request_timestamp="event_timestamp"
+                    )
+                    + " SELECT ip, ja4, session_start, session_end, req_count, count() OVER () AS total_sessions "
+                    f"FROM flagged_sessions ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
+                    "LIMIT 100 OFFSET 0"
+                )
+                ref_rows = json.loads(str(db.query(_bind(ref_sql, {}), "JSON")))["data"]
+                exp = [
+                    (
+                        r["ip"],
+                        r["ja4"],
+                        r["session_start"],
+                        r["session_end"],
+                        int(r["req_count"]),
+                        int(r["total_sessions"]),
+                    )
+                    for r in ref_rows
+                ]
+                assert got == exp, f"mismatch for sort={sort_by} {sort_dir}: {got} != {exp}"
+
+            for fb_sid in ("fb_zero", "fb_noncanon", "fb_empty", "fb_bad"):
+                packed_fb = hs_sessions._build_packed_sessions_page_sql(
+                    f"service_id = '{fb_sid}' AND publication_state = 'visible'",
+                    ja4_values=ja4s,
+                    base_s=base_s,
+                    end_s=end_s,
+                    sort_by="session_start",
+                    sort_dir="desc",
+                    allow_ipv6=True,
+                )
+                assert packed_fb is not None
+                fb_rows = json.loads(str(db.query(_bind(*packed_fb), "JSON")))["data"]
+                assert fb_rows and int(fb_rows[0]["needs_fallback"]) == 1, f"{fb_sid} did not trigger fallback"
+
+            # Unseen JA4 triggers needs_fallback=1.
+            packed_unk = hs_sessions._build_packed_sessions_page_sql(
+                where_mix,
+                ja4_values=["ja"],
+                base_s=base_s,
+                end_s=end_s,
+                sort_by="session_start",
+                sort_dir="desc",
+                allow_ipv6=True,
+            )
+            assert packed_unk is not None
+            unk_rows = json.loads(str(db.query(_bind(*packed_unk), "JSON")))["data"]
+            assert unk_rows and int(unk_rows[0]["needs_fallback"]) == 1
+
+            # Out-of-range timestamp triggers needs_fallback=1.
+            packed_oor = hs_sessions._build_packed_sessions_page_sql(
+                where_mix,
+                ja4_values=ja4s,
+                base_s=end_s,
+                end_s=end_s + 3600,
+                sort_by="session_start",
+                sort_dir="desc",
+                allow_ipv6=True,
+            )
+            assert packed_oor is not None
+            oor_rows = json.loads(str(db.query(_bind(*packed_oor), "JSON")))["data"]
+            assert oor_rows and int(oor_rows[0]["needs_fallback"]) == 1
+
+            # Too many gap-bucket bits for UInt32 skips packed IPv6 cleanly.
+            assert (
+                hs_sessions._build_packed_sessions_page_sql(
+                    where_mix,
+                    ja4_values=[f"j{i}" for i in range(hs_sessions._MAX_PACKED_JA4)],
+                    base_s=base_s,
+                    end_s=base_s + (1 << 23) * 1800,
+                    sort_by="session_start",
+                    sort_dir="desc",
+                    allow_ipv6=True,
+                )
+                is None
+            )
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
 def test_sessions_packed_fallback_reruns_general_page_sql() -> None:
     from backend.high_scale.sessions import sessions_endpoint
 
@@ -1017,7 +1192,7 @@ def test_sessions_ja4_dict_cache_isolation_watermark_callable_and_invalidation()
     assert counts_wm["ja4_dict"] == 2
 
 
-def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sessions_ja4_dict_uses_rollup_and_packs_ipv6(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.high_scale import sessions as hs_sessions
 
     hs_sessions._ja4_dict_cache.clear()
@@ -1026,7 +1201,7 @@ def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pyt
     monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
     pending = PendingBatchSnapshot(datetime(2026, 9, 15, 4, tzinfo=UTC), {})
 
-    # Short (<2h) unfiltered minute-aligned window reads request_aggregates_v2 and skips packed scan on IPv6.
+    # Short (<2h) unfiltered minute-aligned window reads request_aggregates_v2 and packs IPv6 instead of skipping.
     seen_v6: list[str] = []
 
     def _ipv6_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1035,20 +1210,20 @@ def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pyt
             return [{"ja4": "", "has_ipv6": 1}, {"ja4": "j1", "has_ipv6": 0}]
         if "needs_fallback_row" in sql:
             seen_v6.append("packed")
-            return []
-        if "sessions:page" in sql:
-            seen_v6.append("general")
             return [
                 {
                     "ip": "2001:db8::1",
-                    "ja4": "j1",
+                    "jid": 1,
                     "session_start": "2026-09-15 00:00:00.000",
                     "session_end": "2026-09-15 00:00:00.000",
                     "req_count": 1,
                     "total_sessions": 1,
-                    "any_ja4": 1,
+                    "needs_fallback": 0,
                 }
             ]
+        if "sessions:page" in sql:
+            seen_v6.append("general")
+            return []
         if "sessions:enrich" in sql:
             seen_v6.append("enrich")
             return [{"row_idx": 0, "en_unique_urls": 1, "en_country": "US"}]
@@ -1062,8 +1237,9 @@ def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pyt
         "2026-09-15T00:00:00Z",
         "2026-09-15T01:00:00Z",
     )
-    assert seen_v6 == ["ja4_dict", "general", "enrich"]
+    assert seen_v6 == ["ja4_dict", "packed", "enrich"]
     assert res_v6["sessions"][0]["ip"] == "2001:db8::1"
+    assert res_v6["sessions"][0]["ja4"] == "j1"
     ja4_sql, ja4_params = next((sql, params) for sql, params, _ in client_v6.calls if "sessions:ja4_dict" in sql)
     assert "FROM request_facts" not in ja4_sql
     assert "FROM request_aggregates_v2 " in ja4_sql
@@ -1072,8 +1248,11 @@ def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pyt
     assert "domain='request_aggregate'" in ja4_sql
     assert ja4_params["start"] == datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
     assert ja4_params["end"] == datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
+    packed_v6_sql = next(sql for sql, _, _ in client_v6.calls if "needs_fallback_row" in sql)
+    assert "IPv6StringToNumOrDefault(client_ip)" in packed_v6_sql
+    assert "toUInt128(0)" in packed_v6_sql
 
-    # Second call with a different sort reuses cached has_ipv6=True without rerunning ja4_dict or packed.
+    # Second call with a different sort reuses cached has_ipv6=True without rerunning ja4_dict.
     seen_v6.clear()
     hs_sessions.sessions_endpoint(
         svc_v6,  # type: ignore[arg-type]
@@ -1081,7 +1260,7 @@ def test_sessions_ja4_dict_uses_rollup_and_skips_packed_on_ipv6(monkeypatch: pyt
         "2026-09-15T00:00:00Z",
         "2026-09-15T01:00:00Z",
     )
-    assert seen_v6 == ["general", "enrich"]
+    assert seen_v6 == ["packed", "enrich"]
 
     # >=2h window with edge minutes uses hourly_rollup_sql (1h_v2) + request_aggregates_v2 edge branch.
     def _long_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:

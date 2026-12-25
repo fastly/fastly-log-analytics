@@ -22,6 +22,107 @@ use std::{
 const SECRET_BUNDLE_KEY: &str = "flp_bundle";
 const CONFIG_BUNDLE_KEY: &str = "fla_config_bundle";
 const MAX_RAW_SECRET_READS: u32 = 24;
+
+#[derive(Default)]
+struct ReqKvMemo {
+    entries: RefCell<BTreeMap<String, Option<crate::admin::Record>>>,
+}
+
+impl ReqKvMemo {
+    fn get(&self, key: &str) -> Option<Option<crate::admin::Record>> {
+        self.entries.borrow().get(key).cloned()
+    }
+
+    fn insert(&self, key: &str, record: Option<crate::admin::Record>) {
+        if !crate::shell::is_cacheable_kv_key(key) {
+            self.entries.borrow_mut().insert(key.into(), record);
+        }
+    }
+
+    fn invalidate(&self, key: &str) {
+        self.entries.borrow_mut().remove(key);
+    }
+
+    fn get_with(
+        &self,
+        key: &str,
+        fetch: impl FnOnce() -> Result<Option<crate::admin::Record>, String>,
+    ) -> Result<Option<crate::admin::Record>, String> {
+        if !crate::shell::is_cacheable_kv_key(key) {
+            if let Some(cached) = self.get(key) {
+                return Ok(cached);
+            }
+        }
+        let record = fetch()?;
+        self.insert(key, record.clone());
+        Ok(record)
+    }
+
+    fn bypass_with<T>(&self, key: &str, fetch: impl FnOnce() -> T) -> T {
+        self.invalidate(key);
+        fetch()
+    }
+}
+
+fn resolve_admin_get_many<'a>(
+    keys: &[&'a str],
+    mut lookup_cacheable: impl FnMut(&str) -> Option<Option<crate::admin::Record>>,
+    req_memo: &ReqKvMemo,
+    fetch_batch: impl FnOnce(
+        &[&'a str],
+        &mut Vec<Option<Result<Option<crate::admin::Record>, String>>>,
+        &[usize],
+    ),
+) -> Vec<Result<Option<crate::admin::Record>, String>> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut results: Vec<Option<Result<Option<crate::admin::Record>, String>>> =
+        vec![None; keys.len()];
+    let mut pending = Vec::with_capacity(keys.len());
+    let mut non_cacheable_dups: BTreeMap<&'a str, (usize, Vec<usize>)> = BTreeMap::new();
+    for (idx, &key) in keys.iter().enumerate() {
+        if crate::shell::is_cacheable_kv_key(key) {
+            if let Some(cached) = lookup_cacheable(key) {
+                results[idx] = Some(Ok(cached));
+                continue;
+            }
+        } else if let Some(cached) = req_memo.get(key) {
+            results[idx] = Some(Ok(cached));
+            continue;
+        } else if let Some((_, dups)) = non_cacheable_dups.get_mut(key) {
+            dups.push(idx);
+            continue;
+        } else {
+            non_cacheable_dups.insert(key, (idx, Vec::new()));
+        }
+        pending.push(idx);
+    }
+    if !pending.is_empty() {
+        fetch_batch(keys, &mut results, &pending);
+        for &idx in &pending {
+            let key = keys[idx];
+            if !crate::shell::is_cacheable_kv_key(key) {
+                if let Some(Ok(record)) = &results[idx] {
+                    req_memo.insert(key, record.clone());
+                }
+            }
+        }
+        for (first_idx, dups) in non_cacheable_dups.into_values() {
+            if !dups.is_empty() {
+                let value = results[first_idx].clone();
+                for dup_idx in dups {
+                    results[dup_idx] = value.clone();
+                }
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|slot| slot.unwrap_or_else(|| Err("admin_state_lookup_failed".into())))
+        .collect()
+}
+
 pub struct FastlyRuntime {
     config: Option<ConfigStore>,
     secrets: SecretStore,
@@ -36,6 +137,7 @@ pub struct FastlyRuntime {
     bundle_from_edge: std::cell::Cell<bool>,
     bundle_map: RefCell<BTreeMap<String, String>>,
     kv_cache: RefCell<BTreeMap<String, Option<crate::admin::Record>>>,
+    req_kv_memo: ReqKvMemo,
     kv_coord_mem: RefCell<BTreeMap<String, KvCoordState>>,
     admin_writes: RefCell<BTreeMap<String, u64>>,
     usage: crate::telemetry::usage::UsageAgg,
@@ -87,6 +189,7 @@ impl FastlyRuntime {
             bundle_from_edge: Default::default(),
             bundle_map: RefCell::new(BTreeMap::new()),
             kv_cache: RefCell::new(BTreeMap::new()),
+            req_kv_memo: ReqKvMemo::default(),
             kv_coord_mem: RefCell::new(BTreeMap::new()),
             admin_writes: RefCell::new(BTreeMap::new()),
             usage: Default::default(),
@@ -319,6 +422,7 @@ impl FastlyRuntime {
 
     fn kv_core_cache_invalidate(&self, key: &str) {
         self.kv_cache.borrow_mut().remove(key);
+        self.req_kv_memo.invalidate(key);
         if !Self::is_cacheable_kv_key(key)
             || self.cache_ops.get() + 8 >= crate::shell::CACHE_OP_BUDGET
         {
@@ -363,6 +467,7 @@ impl FastlyRuntime {
         token: &str,
         prefetched_local: Option<Option<crate::admin::Record>>,
     ) -> Result<Option<crate::admin::Record>, String> {
+        self.req_kv_memo.invalidate(key);
         self.budget.charge()?;
         self.kv_ops.set(self.kv_ops.get().saturating_add(1));
         self.record_kv_class(false);
@@ -1138,8 +1243,7 @@ impl Runtime for FastlyRuntime {
         Ok(missing)
     }
     fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
-        let cacheable = Self::is_cacheable_kv_key(key);
-        if cacheable {
+        if Self::is_cacheable_kv_key(key) {
             if let Some(cached) = self.kv_cache.borrow().get(key) {
                 return Ok(cached.clone());
             }
@@ -1149,119 +1253,112 @@ impl Runtime for FastlyRuntime {
                     .insert(key.into(), cached.clone());
                 return Ok(cached);
             }
+            return self.admin_get_direct(key);
         }
-        self.admin_get_direct(key)
+        self.req_kv_memo
+            .get_with(key, || self.admin_get_direct(key))
     }
     fn admin_get_direct(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
-        let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
-        for attempt in 0..2 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            self.charge_kv_class_b()?;
-            match kv.lookup(key) {
-                Ok(response) => return self.finish_kv_lookup(key, response),
-                Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
-                    return self.kv_lookup_miss(key);
-                }
-                Err(_) if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET => {
-                    continue
-                }
-                Err(_) => break,
-            }
-        }
-        self.kv_lookup_fallback(key)
-    }
-    fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<crate::admin::Record>, String>> {
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        let mut results: Vec<Option<Result<Option<crate::admin::Record>, String>>> =
-            vec![None; keys.len()];
-        let mut pending = Vec::with_capacity(keys.len());
-        for (idx, &key) in keys.iter().enumerate() {
-            if Self::is_cacheable_kv_key(key) {
-                if let Some(cached) = self.kv_cache.borrow().get(key) {
-                    results[idx] = Some(Ok(cached.clone()));
-                    continue;
-                }
-                if let Some(cached) = self.kv_core_cache_get(key) {
-                    self.kv_cache
-                        .borrow_mut()
-                        .insert(key.into(), cached.clone());
-                    results[idx] = Some(Ok(cached));
-                    continue;
-                }
-            }
-            pending.push(idx);
-        }
-        if !pending.is_empty() {
-            let Some(kv) = self.kv.as_ref() else {
-                return results
-                    .into_iter()
-                    .map(|slot| slot.unwrap_or_else(|| Err("kv_store_unavailable".into())))
-                    .collect();
-            };
-            enum Launch {
-                Handle(fastly::kv_store::PendingLookupHandle),
-                Done(Result<Option<crate::admin::Record>, String>),
-                Failed,
-            }
-            let mut fallbacks = Vec::new();
+        self.req_kv_memo.bypass_with(key, || {
+            let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
             for attempt in 0..2 {
-                if pending.is_empty() {
-                    break;
-                }
                 if attempt > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                let mut launched = Vec::with_capacity(pending.len());
-                for idx in pending.drain(..) {
-                    let key = keys[idx];
-                    if let Err(err) = self.charge_kv_class_b() {
-                        launched.push((idx, Launch::Done(Err(err))));
-                        continue;
+                self.charge_kv_class_b()?;
+                match kv.lookup(key) {
+                    Ok(response) => return self.finish_kv_lookup(key, response),
+                    Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
+                        return self.kv_lookup_miss(key);
                     }
-                    let launch = match kv.build_lookup().execute_async(key) {
-                        Ok(handle) => Launch::Handle(handle),
-                        Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
-                            Launch::Done(self.kv_lookup_miss(key))
+                    Err(_) if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET => {
+                        continue
+                    }
+                    Err(_) => break,
+                }
+            }
+            self.kv_lookup_fallback(key)
+        })
+    }
+    fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<crate::admin::Record>, String>> {
+        resolve_admin_get_many(
+            keys,
+            |key| {
+                if let Some(cached) = self.kv_cache.borrow().get(key) {
+                    return Some(cached.clone());
+                }
+                let cached = self.kv_core_cache_get(key)?;
+                self.kv_cache
+                    .borrow_mut()
+                    .insert(key.into(), cached.clone());
+                Some(cached)
+            },
+            &self.req_kv_memo,
+            |keys, results, pending| {
+                let Some(kv) = self.kv.as_ref() else {
+                    for &idx in pending {
+                        results[idx] = Some(Err("kv_store_unavailable".into()));
+                    }
+                    return;
+                };
+                enum Launch {
+                    Handle(fastly::kv_store::PendingLookupHandle),
+                    Done(Result<Option<crate::admin::Record>, String>),
+                    Failed,
+                }
+                let mut pending = pending.to_vec();
+                let mut fallbacks = Vec::new();
+                for attempt in 0..2 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    let mut launched = Vec::with_capacity(pending.len());
+                    for idx in pending.drain(..) {
+                        let key = keys[idx];
+                        if let Err(err) = self.charge_kv_class_b() {
+                            launched.push((idx, Launch::Done(Err(err))));
+                            continue;
                         }
-                        Err(_) => Launch::Failed,
-                    };
-                    launched.push((idx, launch));
-                }
-                let mut failed = Vec::new();
-                for (idx, launch) in launched {
-                    let key = keys[idx];
-                    match launch {
-                        Launch::Done(res) => results[idx] = Some(res),
-                        Launch::Failed => failed.push(idx),
-                        Launch::Handle(handle) => match kv.pending_lookup_wait(handle) {
-                            Ok(response) => {
-                                results[idx] = Some(self.finish_kv_lookup(key, response));
-                            }
+                        let launch = match kv.build_lookup().execute_async(key) {
+                            Ok(handle) => Launch::Handle(handle),
                             Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
-                                results[idx] = Some(self.kv_lookup_miss(key));
+                                Launch::Done(self.kv_lookup_miss(key))
                             }
-                            Err(_) => failed.push(idx),
-                        },
+                            Err(_) => Launch::Failed,
+                        };
+                        launched.push((idx, launch));
+                    }
+                    let mut failed = Vec::new();
+                    for (idx, launch) in launched {
+                        let key = keys[idx];
+                        match launch {
+                            Launch::Done(res) => results[idx] = Some(res),
+                            Launch::Failed => failed.push(idx),
+                            Launch::Handle(handle) => match kv.pending_lookup_wait(handle) {
+                                Ok(response) => {
+                                    results[idx] = Some(self.finish_kv_lookup(key, response));
+                                }
+                                Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
+                                    results[idx] = Some(self.kv_lookup_miss(key));
+                                }
+                                Err(_) => failed.push(idx),
+                            },
+                        }
+                    }
+                    if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET {
+                        pending = failed;
+                    } else {
+                        fallbacks = failed;
                     }
                 }
-                if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET {
-                    pending = failed;
-                } else {
-                    fallbacks = failed;
+                for idx in fallbacks {
+                    results[idx] = Some(self.kv_lookup_fallback(keys[idx]));
                 }
-            }
-            for idx in fallbacks {
-                results[idx] = Some(self.kv_lookup_fallback(keys[idx]));
-            }
-        }
-        results
-            .into_iter()
-            .map(|slot| slot.unwrap_or_else(|| Err("admin_state_lookup_failed".into())))
-            .collect()
+            },
+        )
     }
     fn admin_cas(
         &self,
@@ -1279,6 +1376,7 @@ impl Runtime for FastlyRuntime {
         value: &Value,
     ) -> Result<(bool, Option<String>), String> {
         use fastly::kv_store::{InsertMode, KVStoreError};
+        self.req_kv_memo.invalidate(key);
         let now = compute_common::runtime::now_ms;
         let coordinated = Self::is_coordinated_kv_key(key);
         let coord = if coordinated {
@@ -1436,6 +1534,7 @@ impl Runtime for FastlyRuntime {
         Err("admin_state_write_failed".into())
     }
     fn admin_delete_fresh(&self, key: &str, token: &str) -> Result<(), String> {
+        self.req_kv_memo.invalidate(key);
         let store = self.required("kv_store_id")?;
         let path = format!(
             "/resources/stores/kv/{store}/keys/{}",
@@ -1478,7 +1577,11 @@ impl Runtime for FastlyRuntime {
         Ok(())
     }
     fn mark_kv_stale(&self, key: &str, generation: &str) {
-        if !Self::is_coordinated_kv_key(key) || generation.is_empty() {
+        if generation.is_empty() {
+            return;
+        }
+        self.req_kv_memo.invalidate(key);
+        if !Self::is_coordinated_kv_key(key) {
             return;
         }
         let now_ms = compute_common::runtime::now_ms();
@@ -2268,6 +2371,7 @@ impl Runtime for FastlyRuntime {
         ))
     }
     fn kv_delete(&self, key: &str) -> Result<(), String> {
+        self.req_kv_memo.invalidate(key);
         let now = compute_common::runtime::now_ms;
         let coord = self.kv_coord_get(key);
         let last_write = self
@@ -3337,6 +3441,199 @@ mod platform_metrics_tests {
 
         let err = read_bounded(&data[..], 19_999, "too_large", "unavail").unwrap_err();
         assert_eq!(err, "too_large");
+    }
+}
+
+#[cfg(test)]
+mod req_kv_memo_tests {
+    use super::{resolve_admin_get_many, ReqKvMemo};
+    use crate::admin::Record;
+    use serde_json::json;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
+
+    fn rec(gen: &str, n: u64) -> Record {
+        Record {
+            generation: gen.into(),
+            value: json!({ "n": n }),
+        }
+    }
+
+    #[test]
+    fn memoizes_non_cacheable_keys_without_touching_core_cache() {
+        let memo = ReqKvMemo::default();
+        let kv_reads = Cell::new(0u32);
+        let core_cache_ops = Cell::new(0u32);
+        let current = RefCell::new(Some(rec("1", 10)));
+        let keys = [
+            "ingest:watermark",
+            "ingest:plan",
+            "summary:request_bundle_state",
+            "cron:state",
+            "auth:state",
+        ];
+
+        for key in keys {
+            let first = memo
+                .get_with(key, || {
+                    kv_reads.set(kv_reads.get() + 1);
+                    Ok(current.borrow().clone())
+                })
+                .unwrap();
+            let second = memo
+                .get_with(key, || {
+                    kv_reads.set(kv_reads.get() + 1);
+                    Ok(Some(rec("9", 99)))
+                })
+                .unwrap();
+            assert_eq!(first, Some(rec("1", 10)), "{key}");
+            assert_eq!(second, Some(rec("1", 10)), "{key}");
+            assert_eq!(core_cache_ops.get(), 0, "{key}");
+        }
+        assert_eq!(kv_reads.get(), keys.len() as u32);
+
+        // Cacheable keys must never be stored in the non-cacheable request memo.
+        let cached = memo
+            .get_with("svc:abc", || {
+                kv_reads.set(kv_reads.get() + 1);
+                Ok(Some(rec("1", 1)))
+            })
+            .unwrap();
+        assert_eq!(cached, Some(rec("1", 1)));
+        assert_eq!(memo.get("svc:abc"), None);
+    }
+
+    #[test]
+    fn memoizes_misses_and_does_not_memoize_errors() {
+        let memo = ReqKvMemo::default();
+        let kv_reads = Cell::new(0u32);
+
+        let first = memo
+            .get_with("ingest:plan", || {
+                kv_reads.set(kv_reads.get() + 1);
+                Ok(None)
+            })
+            .unwrap();
+        let second = memo
+            .get_with("ingest:plan", || {
+                kv_reads.set(kv_reads.get() + 1);
+                Ok(Some(rec("2", 2)))
+            })
+            .unwrap();
+        assert_eq!(first, None);
+        assert_eq!(second, None);
+        assert_eq!(kv_reads.get(), 1);
+
+        let err = memo.get_with("cron:state", || {
+            kv_reads.set(kv_reads.get() + 1);
+            Err("transient".into())
+        });
+        assert_eq!(err.unwrap_err(), "transient");
+        let recovered = memo
+            .get_with("cron:state", || {
+                kv_reads.set(kv_reads.get() + 1);
+                Ok(Some(rec("3", 3)))
+            })
+            .unwrap();
+        assert_eq!(recovered, Some(rec("3", 3)));
+        assert_eq!(kv_reads.get(), 3);
+    }
+
+    #[test]
+    fn invalidation_and_bypass_force_fresh_reads() {
+        let memo = ReqKvMemo::default();
+        let kv_reads = Cell::new(0u32);
+        let store = RefCell::new(BTreeMap::from([(
+            "ingest:watermark".to_owned(),
+            rec("1", 1),
+        )]));
+        let read = |key: &str| {
+            memo.get_with(key, || {
+                kv_reads.set(kv_reads.get() + 1);
+                Ok(store.borrow().get(key).cloned())
+            })
+            .unwrap()
+        };
+
+        assert_eq!(read("ingest:watermark"), Some(rec("1", 1)));
+        assert_eq!(kv_reads.get(), 1);
+
+        // Simulated direct/fresh bypass invalidates without repopulating the memo.
+        store
+            .borrow_mut()
+            .insert("ingest:watermark".into(), rec("2", 2));
+        let direct = memo.bypass_with("ingest:watermark", || {
+            kv_reads.set(kv_reads.get() + 1);
+            store.borrow().get("ingest:watermark").cloned()
+        });
+        assert_eq!(direct, Some(rec("2", 2)));
+        assert_eq!(memo.get("ingest:watermark"), None);
+        assert_eq!(read("ingest:watermark"), Some(rec("2", 2)));
+        assert_eq!(kv_reads.get(), 3);
+
+        // Simulated mutation invalidation clears the memoized entry.
+        store
+            .borrow_mut()
+            .insert("ingest:watermark".into(), rec("3", 3));
+        memo.invalidate("ingest:watermark");
+        assert_eq!(read("ingest:watermark"), Some(rec("3", 3)));
+        assert_eq!(kv_reads.get(), 4);
+    }
+
+    #[test]
+    fn resolve_admin_get_many_reuses_and_dedups_non_cacheable_keys() {
+        let memo = ReqKvMemo::default();
+        let fetched = RefCell::new(Vec::<String>::new());
+        let core_cache_ops = Cell::new(0u32);
+
+        let first = resolve_admin_get_many(
+            &[
+                "ingest:watermark",
+                "ingest:watermark",
+                "svc:1",
+                "cron:state",
+            ],
+            |key| {
+                core_cache_ops.set(core_cache_ops.get() + 1);
+                (key == "svc:1").then(|| Some(rec("s1", 99)))
+            },
+            &memo,
+            |keys, results, pending| {
+                for &idx in pending {
+                    let key = keys[idx];
+                    fetched.borrow_mut().push(key.to_owned());
+                    results[idx] = Some(Ok((key == "ingest:watermark").then(|| rec("w1", 7))));
+                }
+            },
+        );
+        assert_eq!(
+            fetched.borrow().as_slice(),
+            ["ingest:watermark", "cron:state"]
+        );
+        assert_eq!(core_cache_ops.get(), 1);
+        assert_eq!(first[0].as_ref().unwrap(), &Some(rec("w1", 7)));
+        assert_eq!(first[1].as_ref().unwrap(), &Some(rec("w1", 7)));
+        assert_eq!(first[2].as_ref().unwrap(), &Some(rec("s1", 99)));
+        assert_eq!(first[3].as_ref().unwrap(), &None);
+
+        fetched.borrow_mut().clear();
+        let second = resolve_admin_get_many(
+            &["ingest:watermark", "cron:state"],
+            |_| {
+                core_cache_ops.set(core_cache_ops.get() + 1);
+                None
+            },
+            &memo,
+            |keys, _, pending| {
+                for &idx in pending {
+                    fetched.borrow_mut().push(keys[idx].to_owned());
+                }
+            },
+        );
+        assert!(fetched.borrow().is_empty());
+        assert_eq!(core_cache_ops.get(), 1);
+        assert_eq!(second[0].as_ref().unwrap(), &Some(rec("w1", 7)));
+        assert_eq!(second[1].as_ref().unwrap(), &None);
     }
 }
 

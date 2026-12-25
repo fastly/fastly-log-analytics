@@ -2371,7 +2371,7 @@ fn rum_bundle_uses_rum_watermark_period_min_and_purges_bundle_list_cache() {
     assert_eq!(bundle::parse_name(&open_key).unwrap().count, 2);
     assert_eq!(
         fake.purged_tags.borrow().as_slice(),
-        &[bundle::bundle_list_surrogate(SID, "rum")]
+        &[bundle::bundle_list_surrogate(SID, "rum", BASE)]
     );
 
     // An idle follow-up pass writes nothing and issues zero purges.
