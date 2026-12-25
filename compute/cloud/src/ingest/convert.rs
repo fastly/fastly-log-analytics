@@ -1502,127 +1502,10 @@ pub fn decode_enum_value<'a>(field_id: &str, value: &'a str) -> &'a str {
     lookup_enum_decode(field_id, value).unwrap_or(value)
 }
 
-fn is_media_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-')
-}
-
-fn strip_plus_suffix_match(sub: &str, target: &str) -> bool {
-    if sub.len() >= target.len() && sub[..target.len()].eq_ignore_ascii_case(target) {
-        return true;
-    }
-    if let Some((prefix, rest)) = sub.rsplit_once('+') {
-        return !prefix.is_empty()
-            && prefix.bytes().all(is_media_token_byte)
-            && rest.len() >= target.len()
-            && rest[..target.len()].eq_ignore_ascii_case(target);
-    }
-    false
-}
+pub use compute_common::str::normalize_content_type;
 
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
-/// Classifies a raw `Content-Type` header into a low-cardinality category; idempotent.
-pub fn normalize_content_type(raw: &str) -> &'static str {
-    let s = raw.trim();
-    if s.is_empty() {
-        return "";
-    }
-    for label in [
-        "html", "json", "js", "css", "image", "video", "font", "xml", "text", "binary", "other",
-    ] {
-        if s.eq_ignore_ascii_case(label) {
-            return label;
-        }
-    }
-    if starts_with_ci(s, "text/html") || starts_with_ci(s, "application/xhtml") {
-        return "html";
-    }
-    if let Some(sub) = s
-        .get(..12)
-        .filter(|p| p.eq_ignore_ascii_case("application/"))
-        .and_then(|_| s.get(12..))
-    {
-        if strip_plus_suffix_match(sub, "json") {
-            return "json";
-        }
-        if let Some(rest) = sub
-            .get(..2)
-            .filter(|p| p.eq_ignore_ascii_case("x-"))
-            .and_then(|_| sub.get(2..))
-            .or(Some(sub))
-        {
-            if starts_with_ci(rest, "javascript") || starts_with_ci(rest, "ecmascript") {
-                return "js";
-            }
-        }
-        if starts_with_ci(sub, "font")
-            || starts_with_ci(sub, "x-font")
-            || starts_with_ci(sub, "vnd.ms-fontobject")
-            || starts_with_ci(sub, "woff2")
-            || starts_with_ci(sub, "woff")
-            || starts_with_ci(sub, "ttf")
-            || starts_with_ci(sub, "otf")
-        {
-            return "font";
-        }
-        if let Some((prefix, rest)) = sub.rsplit_once('-') {
-            if prefix.bytes().all(is_media_token_byte)
-                && (starts_with_ci(rest, "woff2")
-                    || starts_with_ci(rest, "woff")
-                    || starts_with_ci(rest, "ttf")
-                    || starts_with_ci(rest, "otf"))
-            {
-                return "font";
-            }
-        }
-        if strip_plus_suffix_match(sub, "xml") {
-            return "xml";
-        }
-        if starts_with_ci(sub, "octet-stream")
-            || starts_with_ci(sub, "pdf")
-            || starts_with_ci(sub, "zip")
-            || starts_with_ci(sub, "gzip")
-            || starts_with_ci(sub, "wasm")
-        {
-            return "binary";
-        }
-    }
-    if let Some(sub) = s
-        .get(..5)
-        .filter(|p| p.eq_ignore_ascii_case("text/"))
-        .and_then(|_| s.get(5..))
-    {
-        if starts_with_ci(sub, "json") {
-            return "json";
-        }
-        let js_sub = sub
-            .get(..2)
-            .filter(|p| p.eq_ignore_ascii_case("x-"))
-            .and_then(|_| sub.get(2..))
-            .unwrap_or(sub);
-        if starts_with_ci(js_sub, "javascript") || starts_with_ci(js_sub, "ecmascript") {
-            return "js";
-        }
-        if starts_with_ci(sub, "css") {
-            return "css";
-        }
-        if starts_with_ci(sub, "xml") {
-            return "xml";
-        }
-        return "text";
-    }
-    if starts_with_ci(s, "image/") {
-        return "image";
-    }
-    if starts_with_ci(s, "video/") {
-        return "video";
-    }
-    if starts_with_ci(s, "font/") {
-        return "font";
-    }
-    "other"
 }
 
 /// Extracts canonical `Cache-Control` directive tokens in fixed order; idempotent.
@@ -3394,17 +3277,47 @@ mod tests {
         for (raw, expected) in [
             ("", ""),
             ("   ", ""),
+            ("-", ""),
+            ("(null)", ""),
+            ("NULL", ""),
+            ("None", ""),
+            ("unknown", ""),
             ("text/html; charset=utf-8", "html"),
             ("Application/VND.api+JSON", "json"),
+            ("application/ndjson", "json"),
             ("application/x-javascript", "js"),
+            ("text/typescript", "js"),
             ("text/css", "css"),
             ("image/webp", "image"),
             ("video/mp4", "video"),
+            ("application/vnd.apple.mpegurl", "video"),
+            ("application/x-mpegurl", "video"),
+            ("audio/mpegurl", "video"),
+            ("audio/x-mpegurl", "video"),
+            ("application/dash+xml", "video"),
+            ("application/vnd.ms-sstr+xml", "video"),
+            ("audio/mpeg", "audio"),
             ("application/font-woff2", "font"),
             ("application/atom+xml", "xml"),
+            ("application/x-www-form-urlencoded", "form"),
+            ("multipart/form-data; boundary=abc", "form"),
             ("text/plain", "text"),
+            ("application/yaml", "text"),
+            ("application/toml", "text"),
+            ("application/graphql", "text"),
             ("application/octet-stream", "binary"),
+            ("application/protobuf", "binary"),
+            ("application/grpc+proto", "binary"),
+            ("application/zstd", "binary"),
+            ("application/vnd.apache.parquet", "binary"),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "binary",
+            ),
+            ("application/dns-message", "binary"),
+            ("application/x-x509-ca-cert", "binary"),
             ("application/x-custom", "other"),
+            ("application/x-custom; foo=a+json", "other"),
         ] {
             let got = super::normalize_content_type(raw);
             assert_eq!(got, expected, "{raw}");

@@ -30,7 +30,7 @@ from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
@@ -40,6 +40,7 @@ from backend.core.clickhouse.constants import (
     perf_dims_v2_dual_write_enabled,
     request_facts_v2_dual_write_enabled,
 )
+from backend.high_scale._common import visible_publication_fence_sql
 from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
 
@@ -47,6 +48,10 @@ logger = logging.getLogger("backend.high_scale.publication_reaper")
 
 VisibleReceipts = Callable[[str, frozenset[str]], set[str]]
 ZeroRowsChecker = Callable[[str, str, str], bool]
+DuplicateOrphanChecker = Callable[[str, str, str, str], bool]
+
+_MAX_DUPLICATE_ORPHAN_ROWS = 100_000
+_NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
 
 _TERMINAL_SOURCE_STATUSES = frozenset({"acknowledged", "source_deleted"})
 _DURABLE_DIRECT_SOURCE_STATUSES = frozenset({"appended", "acknowledged", "source_deleted"})
@@ -219,6 +224,112 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     return has_no_rows
 
 
+def _is_int(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def clickhouse_batch_is_duplicate_orphan(
+    client: Any, *, max_rows: int = _MAX_DUPLICATE_ORPHAN_ROWS
+) -> DuplicateOrphanChecker:
+    """Verify a pending ``request`` batch's rows are 100% duplicated in other visible batches; fail closed otherwise."""
+
+    def is_duplicate_orphan(service_id: str, domain: str, generation: str, batch_uuid: str) -> bool:
+        if domain != "request" or not service_id or not generation or max_rows <= 0:
+            return False
+        tables = _publication_tables_for_domain(domain)
+        if not tables:
+            return False
+        uid = str(uuid.UUID(batch_uuid))
+        receipt_rows = client.execute(
+            "SELECT count() AS receipt_rows, "
+            "countIf(publication_state = 'visible') AS visible_receipt_rows, "
+            "argMax(publication_state, manifest_version) AS latest_publication_state, "
+            "argMax(visible_rows, manifest_version) AS latest_visible_rows, "
+            "argMax(quorum_acked, manifest_version) AS latest_quorum_acked "
+            "FROM high_scale_batch_publications "
+            "WHERE service_id={service_id:String} AND domain='request' "
+            "AND generation={generation:String} AND batch_id={batch_id:String}",
+            {"service_id": service_id, "generation": generation, "batch_id": uid},
+        )
+        if not isinstance(receipt_rows, list) or len(receipt_rows) != 1 or not isinstance(receipt_rows[0], dict):
+            return False
+        receipt = receipt_rows[0]
+        receipt_count = receipt.get("receipt_rows")
+        visible_receipt_rows = receipt.get("visible_receipt_rows")
+        visible_rows = receipt.get("latest_visible_rows")
+        quorum_acked = receipt.get("latest_quorum_acked")
+        if (
+            not _is_int(receipt_count)
+            or receipt_count < 1
+            or not _is_int(visible_receipt_rows)
+            or visible_receipt_rows != 0
+            or receipt.get("latest_publication_state") != "pending"
+            or not _is_int(visible_rows)
+            or visible_rows != 0
+            or not _is_int(quorum_acked)
+            or quorum_acked != 0
+        ):
+            return False
+
+        saw_any_rows = False
+        for table in tables:
+            stats = client.execute(
+                "SELECT count() AS total_rows, "
+                f"countIf(trimBoth(ifNull(toString(event_id), '')) IN ('', '{_NIL_EVENT_ID}')) AS invalid_rows "
+                f"FROM `{table}` "
+                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+                {"service_id": service_id, "batch_id": uid},
+            )
+            if not isinstance(stats, list) or len(stats) != 1 or not isinstance(stats[0], dict):
+                return False
+            total_rows = stats[0].get("total_rows")
+            invalid_rows = stats[0].get("invalid_rows")
+            if not _is_int(total_rows) or not _is_int(invalid_rows):
+                return False
+            if total_rows == 0:
+                continue
+            if total_rows < 0 or total_rows > max_rows or invalid_rows != 0:
+                return False
+            saw_any_rows = True
+
+            visible_fence = visible_publication_fence_sql("request", table=table)
+            check = client.execute(
+                "WITH orphan AS ("
+                f"SELECT event_id, event_timestamp FROM `{table}` "
+                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}"
+                "), bounds AS ("
+                "SELECT min(event_timestamp) - INTERVAL 1 DAY AS min_ts, "
+                "max(event_timestamp) + INTERVAL 1 DAY AS max_ts FROM orphan"
+                ") "
+                "SELECT count() AS orphan_rows, "
+                "countIf(event_id NOT IN ("
+                f"SELECT event_id FROM `{table}` "
+                "WHERE service_id={service_id:String} "
+                "AND batch_id != {batch_id:UUID} "
+                "AND event_timestamp >= (SELECT min_ts FROM bounds) "
+                "AND event_timestamp <= (SELECT max_ts FROM bounds) "
+                f"AND {visible_fence} "
+                "AND isNotNull(event_id) "
+                "AND event_id IN (SELECT event_id FROM orphan)"
+                ")) AS unmatched_rows FROM orphan",
+                {"service_id": service_id, "batch_id": uid},
+            )
+            if not isinstance(check, list) or len(check) != 1 or not isinstance(check[0], dict):
+                return False
+            orphan_rows = check[0].get("orphan_rows")
+            unmatched_rows = check[0].get("unmatched_rows")
+            if (
+                not _is_int(orphan_rows)
+                or not _is_int(unmatched_rows)
+                or orphan_rows != total_rows
+                or unmatched_rows != 0
+            ):
+                return False
+        return saw_any_rows
+
+    return is_duplicate_orphan
+
+
 @dataclass(frozen=True)
 class ReapResult:
     superseded: tuple[str, ...]
@@ -243,6 +354,7 @@ class PublicationReaper:
         control: Any,
         visible_receipts: VisibleReceipts,
         zero_rows_checker: ZeroRowsChecker | None = None,
+        duplicate_orphan_checker: DuplicateOrphanChecker | None = None,
         grace_seconds: float = 3600.0,
         max_age_seconds: float | None = None,
         interval_seconds: float = 600.0,
@@ -252,6 +364,7 @@ class PublicationReaper:
         self._control = control
         self._visible_receipts = visible_receipts
         self._zero_rows_checker = zero_rows_checker
+        self._duplicate_orphan_checker = duplicate_orphan_checker
         self.grace_seconds = grace_seconds
         self.max_age_seconds = max_age_seconds
         self._interval_seconds = interval_seconds
@@ -385,6 +498,26 @@ class PublicationReaper:
                     "kept": result.kept,
                 },
             )
+
+    def _is_duplicate_orphan(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
+        if self._duplicate_orphan_checker is None or domain != "request":
+            return False
+        batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
+        try:
+            matched = bool(self._duplicate_orphan_checker(service_id, domain, generation, batch_uuid))
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper duplicate-orphan check failed",
+                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                exc_info=True,
+            )
+            return False
+        if matched:
+            logger.info(
+                "high-scale publication reaper matched duplicate orphan batch",
+                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id, "batch_uuid": batch_uuid},
+            )
+        return matched
 
     def _has_zero_clickhouse_rows(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
         if self._zero_rows_checker is None:
@@ -691,10 +824,13 @@ class PublicationReaper:
                 service_id,
                 [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
             )
-            for batch_id, _info, disposition in zero_row_checks:
+            for batch_id, info, disposition in zero_row_checks:
                 if batch_id not in zero_row_batches:
-                    kept["clickhouse_rows_present"] += 1
-                    unprovable.append(batch_id)
+                    if self._is_duplicate_orphan(service_id, info["domain"], info["generation"], batch_id):
+                        direct_proven.append(batch_id)
+                    else:
+                        kept["clickhouse_rows_present"] += 1
+                        unprovable.append(batch_id)
                 elif disposition == "auto_abandon":
                     auto_abandoned.append(batch_id)
                 else:
@@ -811,6 +947,7 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
         control=control,
         visible_receipts=clickhouse_visible_receipts(clickhouse),
         zero_rows_checker=clickhouse_batch_has_no_rows(clickhouse),
+        duplicate_orphan_checker=clickhouse_batch_is_duplicate_orphan(clickhouse),
         grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
         max_age_seconds=float(raw_max_age) if raw_max_age else None,
         interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),
@@ -850,10 +987,14 @@ def _main(argv: Sequence[str] | None) -> int:
     zero_rows_checker: ZeroRowsChecker | None = None
     try:
         zero_rows_checker = _zero_rows_checker_from_environment()
+        zero_client = getattr(zero_rows_checker, "_clickhouse_client", None)
         reaper = PublicationReaper(
             control=PostgresControlPlane(),
             visible_receipts=visible_receipts,
             zero_rows_checker=zero_rows_checker,
+            duplicate_orphan_checker=(
+                clickhouse_batch_is_duplicate_orphan(zero_client) if zero_client is not None else None
+            ),
         )
         by_domain: Counter[str] = Counter()
         abandoned_by_domain: Counter[str] = Counter()

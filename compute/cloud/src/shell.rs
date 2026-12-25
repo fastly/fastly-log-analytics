@@ -513,6 +513,18 @@ pub trait Runtime: SetupStores {
     ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
         self.admin_fos(request).map(|response| (response, None))
     }
+    /// Like [`Self::admin_fos_etag`], sending every request concurrently where the runtime
+    /// allows; results keep request order. The default calls [`Self::admin_fos_etag`]
+    /// sequentially.
+    fn admin_fos_etag_many(
+        &self,
+        requests: Vec<crate::admin::FosRequest<'_>>,
+    ) -> Vec<Result<(crate::admin::FosResponse, Option<String>), String>> {
+        requests
+            .into_iter()
+            .map(|request| self.admin_fos_etag(request))
+            .collect()
+    }
     fn vcpu_ms(&self) -> u64 {
         0
     }

@@ -1505,19 +1505,23 @@ pub(super) fn asset_type<'a>(
     }
     let ct = content_type.unwrap_or("");
     let url = url.unwrap_or("");
-    if contains_ci(ct, "javascript") || ends_with_ci(url, ".js") {
+    if ct == "js" || contains_ci(ct, "javascript") || ends_with_ci(url, ".js") {
         "JavaScript"
-    } else if contains_ci(ct, "text/css") || ends_with_ci(url, ".css") {
+    } else if ct == "css" || contains_ci(ct, "text/css") || ends_with_ci(url, ".css") {
         "CSS"
-    } else if starts_with_ci(ct, "image/") {
+    } else if ct == "image" || starts_with_ci(ct, "image/") {
         "Image"
-    } else if starts_with_ci(ct, "font/") || contains_ci(url, ".woff") {
+    } else if ct == "font" || starts_with_ci(ct, "font/") || contains_ci(url, ".woff") {
         "Font"
-    } else if starts_with_ci(ct, "video/") || starts_with_ci(ct, "audio/") {
+    } else if ct == "video"
+        || ct == "audio"
+        || starts_with_ci(ct, "video/")
+        || starts_with_ci(ct, "audio/")
+    {
         "Media"
-    } else if contains_ci(ct, "application/json") {
+    } else if ct == "json" || contains_ci(ct, "application/json") {
         "JSON"
-    } else if contains_ci(ct, "text/html") {
+    } else if ct == "html" || contains_ci(ct, "text/html") {
         "HTML"
     } else {
         "Other"
@@ -1899,5 +1903,40 @@ impl SpaceSaving {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asset_type;
+
+    #[test]
+    fn asset_type_accepts_canonical_labels_and_legacy_mime_prefixes() {
+        for (ct, expected) in [
+            ("js", "JavaScript"),
+            ("application/javascript", "JavaScript"),
+            ("css", "CSS"),
+            ("text/css; charset=utf-8", "CSS"),
+            ("image", "Image"),
+            ("image/webp", "Image"),
+            ("font", "Font"),
+            ("font/woff2", "Font"),
+            ("video", "Media"),
+            ("audio", "Media"),
+            ("video/mp4", "Media"),
+            ("audio/mpeg", "Media"),
+            ("json", "JSON"),
+            ("application/json", "JSON"),
+            ("html", "HTML"),
+            ("text/html; charset=utf-8", "HTML"),
+            ("other", "Other"),
+            ("form", "Other"),
+        ] {
+            assert_eq!(asset_type(None, Some(ct), Some("/path")), expected, "{ct}");
+        }
+        assert_eq!(
+            asset_type(Some("Custom"), Some("js"), Some("/a.js")),
+            "Custom"
+        );
     }
 }

@@ -264,8 +264,8 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
     );
   }
   if (needNet) aggCols.push(...NETWORK_COUNTS);
-  const urlImgExt = `(${[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"].map((ext) => `ends_with(url_lc, '${ext}')`).join(" OR ")})`;
-  const isImageExpr = `(starts_with(content_type, 'image/') OR (content_type = '' AND ${urlImgExt}))`;
+  const urlImgExt = `(${[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico"].map((ext) => `ends_with(url_lc, '${ext}')`).join(" OR ")})`;
+  const isImageExpr = `(content_type = 'image' OR starts_with(content_type, 'image/') OR (content_type = '' AND ${urlImgExt}))`;
   if (needIo) {
     aggCols.push(
       `COUNT(*) FILTER (WHERE ${isImageExpr}) AS images`,
@@ -435,12 +435,13 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
       WHEN ends_with(url_lc, '.gif') THEN 'gif'
       WHEN ends_with(url_lc, '.svg') THEN 'svg'
       WHEN ends_with(url_lc, '.webp') THEN 'webp'
+      WHEN ends_with(url_lc, '.avif') THEN 'avif'
       WHEN ends_with(url_lc, '.ico') THEN 'ico'
       ELSE NULL END`;
     const formats = await query(`SELECT COALESCE(
       output_format,
       CASE WHEN starts_with(content_type, 'image/') THEN NULLIF(split_part(content_type, '/', 2), '') END,
-      CASE WHEN content_type = '' THEN ${urlImgFmt} END
+      CASE WHEN content_type IN ('', 'image') THEN ${urlImgFmt} END
     ) AS format,
       COUNT(*) AS count FROM normalized WHERE output_format IS NOT NULL OR ${isImageExpr}
       GROUP BY 1 HAVING format IS NOT NULL AND format != '' ORDER BY count DESC`);
@@ -455,7 +456,7 @@ export async function queryValueSummary(params: ValueQueryParams = {}): Promise<
     result.io.optimization_opportunities = (await query(`SELECT url, COUNT(*) AS request_count,
       SUM(body_bytes) AS total_bytes, AVG(body_bytes) / 1024.0 AS avg_kb FROM normalized
       WHERE (content_type IN ('image/jpeg', 'image/jpg', 'image/png', 'image/gif')
-          OR (content_type = '' AND ${urlRasterExt}))
+          OR (content_type IN ('', 'image') AND ${urlRasterExt}))
         AND output_format IS NULL AND body_bytes > ${IO_LARGE_IMAGE_THRESHOLD_BYTES}
       GROUP BY url ORDER BY total_bytes DESC LIMIT 20`))
       .map((row) => ({ url: String(row.url ?? ""), request_count: count(row, "request_count"),
@@ -545,8 +546,8 @@ export async function queryValueSummaryChunked(
   const convMap = new Map<string, { input_format: string; output_format: string; count: number; ratio_sum: number; ratio_count: number }>();
   const count = (row: Record<string, unknown>, key: string) => Number(row[key] ?? 0);
 
-  const urlImgExt = `(${[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"].map((ext) => `ends_with(url_lc, '${ext}')`).join(" OR ")})`;
-  const isImageExpr = `(starts_with(content_type, 'image/') OR (content_type = '' AND ${urlImgExt}))`;
+  const urlImgExt = `(${[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico"].map((ext) => `ends_with(url_lc, '${ext}')`).join(" OR ")})`;
+  const isImageExpr = `(content_type = 'image' OR starts_with(content_type, 'image/') OR (content_type = '' AND ${urlImgExt}))`;
 
   await streamChunks(async (engine) => {
     const types = new Map<string, DuckDBColumnType>(
@@ -763,12 +764,13 @@ export async function queryValueSummaryChunked(
         WHEN ends_with(url_lc, '.gif') THEN 'gif'
         WHEN ends_with(url_lc, '.svg') THEN 'svg'
         WHEN ends_with(url_lc, '.webp') THEN 'webp'
+        WHEN ends_with(url_lc, '.avif') THEN 'avif'
         WHEN ends_with(url_lc, '.ico') THEN 'ico'
         ELSE NULL END`;
       const fmts = await query(`SELECT COALESCE(
         output_format,
         CASE WHEN starts_with(content_type, 'image/') THEN NULLIF(split_part(content_type, '/', 2), '') END,
-        CASE WHEN content_type = '' THEN ${urlImgFmt} END
+        CASE WHEN content_type IN ('', 'image') THEN ${urlImgFmt} END
       ) AS format, COUNT(*) AS count FROM normalized WHERE output_format IS NOT NULL OR ${isImageExpr}
         GROUP BY 1 HAVING format IS NOT NULL AND format != ''`);
       for (const r of fmts) {
@@ -778,7 +780,7 @@ export async function queryValueSummaryChunked(
       const urlRasterExt = `(${[".jpg", ".jpeg", ".png", ".gif"].map((ext) => `ends_with(url_lc, '${ext}')`).join(" OR ")})`;
       const opts = await query(`SELECT url, COUNT(*) AS request_count, SUM(body_bytes) AS total_bytes FROM normalized
         WHERE (content_type IN ('image/jpeg', 'image/jpg', 'image/png', 'image/gif')
-            OR (content_type = '' AND ${urlRasterExt}))
+            OR (content_type IN ('', 'image') AND ${urlRasterExt}))
           AND output_format IS NULL AND body_bytes > ${IO_LARGE_IMAGE_THRESHOLD_BYTES}
         GROUP BY url`);
       for (const r of opts) {

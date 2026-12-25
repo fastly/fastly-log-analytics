@@ -181,6 +181,7 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
     result = security.security_aggregates(_service(client), req, start_s, end_s, sections={"bot_efficiency", "proxies"})
 
     bot_sql = next(sql for sql, _ in client.calls if "/* hs_security:bot_efficiency */" in sql)
+    assert bot_sql.count("FROM request_facts") == 1
     assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in bot_sql
     assert "NOT match(lower(custom_fields['ua'])" not in bot_sql
     assert "lower(extract(custom_fields['referer']" in bot_sql
@@ -279,7 +280,9 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "FROM base WHERE is_w" not in ip_out_sql
-    assert "IN (SELECT client_ip FROM request_facts PREWHERE " in ip_out_sql
+    assert "IN (SELECT client_ip" not in ip_out_sql
+    assert ip_out_sql.count("FROM request_facts") == 1
+    assert "client_ip != ''" in ip_out_sql
 
     ip_abuse_sql, _ = _build_ip_abuse(
         {"content_discovery", "credential_enumeration", "session_harvesting", "orphaned_deep_crawl"},
@@ -325,3 +328,247 @@ def test_insights_metadata_queries_use_prewhere_and_ch248_safe_sql(monkeypatch: 
     for sql, _ in client.calls:
         assert ":Array(String)}" not in sql
         assert "} BY " not in sql
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("is_real_ch", [True, False])
+def test_security_bot_efficiency_single_pass_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    is_real_ch: bool,
+) -> None:
+    import json
+
+    from backend.repositories.security import summarize_bot_efficiency_rows
+    from tests.high_scale.test_request_facts_v2_migration import _isolated_chdb
+
+    monkeypatch.setattr(security, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+    monkeypatch.setattr(security, "is_real_clickhouse_client", lambda _c: is_real_ch)
+
+    start = datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def _ch_params_to_sql(sql: str, params: dict[str, Any]) -> str:
+        rendered = sql
+        for k, v in params.items():
+            if isinstance(v, datetime):
+                lit = f"toDateTime64('{v.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+                rendered = rendered.replace(f"{{{k}:DateTime64(3)}}", lit)
+            else:
+                esc = str(v).replace("\\", "\\\\").replace("'", "\\'")
+                rendered = rendered.replace(f"{{{k}:String}}", f"'{esc}'")
+        return rendered
+
+    with _isolated_chdb() as db:
+
+        class _ChdbClient(ClickHouseClient):
+            def __init__(self) -> None:
+                self._http = SimpleNamespace(_transport=object())
+
+            def execute(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                captured.append((query, dict(params or {})))
+                sql = _ch_params_to_sql(query, dict(params or {}))
+                raw = db.query(sql, fmt="JSONEachRow").bytes().decode("utf-8")
+                return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        def _insert_row(
+            ordinal: int,
+            *,
+            svc: str = "svc-insights-sec",
+            ts: str = "2026-12-20 12:00:00",
+            ip: str = "198.51.100.1",
+            ua: str = "",
+            referer: str = "",
+            resp_bytes: str = "100",
+        ) -> str:
+            def _s(val: str) -> str:
+                return "'" + val.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+            return (
+                f"(generateUUIDv4(), generateUUIDv4(), {_s(svc)}, toDateTime64({_s(ts)}, 3, 'UTC'), "
+                f"toDateTime64({_s(ts)}, 3, 'UTC'), {ordinal}, {_s(ip)}, 'US', '/', "
+                f"map('ua', {_s(ua)}, 'referer', {_s(referer)}, 'resp_bytes', {_s(resp_bytes)}))"
+            )
+
+        values = [
+            # Empty UA with huge resp_bytes and valid referer: counts in site_* and ref, never consumes a top-2000 UA slot.
+            _insert_row(1, ip="198.51.100.10", ua="", referer="https://www.openai.com/chat", resp_bytes="9999999"),
+            # Duplicate IP for same ref stem -> deduped to 1 distinct IP.
+            _insert_row(2, ip="198.51.100.10", ua="Mozilla/5.0", referer="https://openai.com/x", resp_bytes="50"),
+            _insert_row(3, ip="198.51.100.11", ua="Mozilla/5.0", referer="https://www.openai.com/y", resp_bytes="50"),
+            # Bot UA with referer: counts in ua and site_*, excluded from ref.
+            _insert_row(
+                4, ip="198.51.100.12", ua="GPTBot/1.0", referer="https://www.ignoredbot.com/", resp_bytes="500000"
+            ),
+            _insert_row(
+                5,
+                ip="198.51.100.13",
+                ua="Mozilla/5.0 Crawler",
+                referer="https://www.ignoredbot2.com/",
+                resp_bytes="400000",
+            ),
+            # -user / -externalfetcher prefix extraction and empty-prefix fallback to referer.
+            _insert_row(6, ip="198.51.100.14", ua="ChatGPT-User/1.0", referer="", resp_bytes="300000"),
+            _insert_row(7, ip="198.51.100.15", ua="Claude-ExternalFetcher/1.0", referer="-", resp_bytes="250000"),
+            _insert_row(
+                8, ip="198.51.100.16", ua="Mozilla/5.0 -user", referer="https://www.fallback.org/p", resp_bytes="200000"
+            ),
+            # Empty client_ip excluded from ref, kept in ua and site_*.
+            _insert_row(9, ip="", ua="Perplexity-User/1.0", referer="https://www.noip.org/p", resp_bytes="150000"),
+            # Non-matching referers and unparseable resp_bytes.
+            _insert_row(10, ip="198.51.100.17", ua="Mozilla/5.0 BadRef", referer="-", resp_bytes="not-a-number"),
+            _insert_row(11, ip="198.51.100.18", ua="Mozilla/5.0 BadUrl", referer="not-a-url", resp_bytes=""),
+            # Out-of-window and wrong service_id rows must be excluded.
+            _insert_row(
+                12,
+                svc="other-svc",
+                ip="198.51.100.19",
+                ua="GPTBot/1.0",
+                referer="https://www.wrongsvc.com/",
+                resp_bytes="888888",
+            ),
+            _insert_row(
+                13,
+                ts="2026-12-20 10:59:59",
+                ip="198.51.100.20",
+                ua="GPTBot/1.0",
+                referer="https://www.early.com/",
+                resp_bytes="777777",
+            ),
+            _insert_row(
+                14,
+                ts="2026-12-20 14:00:00",
+                ip="198.51.100.21",
+                ua="GPTBot/1.0",
+                referer="https://www.late.com/",
+                resp_bytes="666666",
+            ),
+        ]
+        # 2,005 distinct non-empty UAs with unique resp_bytes (1001..3005) to test the exact top-2000 cutoff.
+        for i in range(2005):
+            values.append(
+                _insert_row(
+                    100 + i, ip=f"203.0.113.{i % 250}", ua=f"TailClient/{i}", referer="", resp_bytes=str(1001 + i)
+                )
+            )
+
+        db.query(
+            "INSERT INTO request_facts "
+            "(event_id, batch_id, service_id, event_timestamp, ingest_timestamp, line_ordinal, client_ip, country, url, custom_fields) "
+            "VALUES " + ", ".join(values)
+        )
+
+        client = _ChdbClient()
+        req = SimpleNamespace(filters={})
+        scope = security._scope(_service(client), req, start.isoformat(), end.isoformat())
+        fused_summary = security._bot_efficiency(_service(client), scope)
+
+        assert len(captured) == 1
+        bot_sql, bot_params = captured[0]
+        assert bot_sql.count("FROM request_facts") == 1
+        assert ("PREWHERE " in bot_sql) is is_real_ch
+
+        rendered_fused = _ch_params_to_sql(bot_sql, bot_params)
+        fused_rows = [
+            json.loads(line)
+            for line in db.query(rendered_fused, fmt="JSONEachRow").bytes().decode("utf-8").splitlines()
+            if line.strip()
+        ]
+        explain_fused = db.query(f"EXPLAIN indexes = 1 {rendered_fused}").bytes().decode("utf-8")
+        assert explain_fused.count("ReadFromMergeTree") == 1
+
+        where_kw = "PREWHERE" if is_real_ch else "WHERE"
+        uniq_fn = "uniqCombined64" if is_real_ch else "uniqExact"
+        ref_where = (
+            "WHERE client_ip != '' AND ("
+            "(custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0"
+            ") AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], "
+            "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
+            if is_real_ch
+            else "WHERE __WHERE__ AND client_ip != '' AND ("
+            "(custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0"
+            ") AND NOT match(lower(custom_fields['ua']), "
+            "'(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
+        )
+        ref_stem_expr = (
+            "ifNull(nullIf(if(positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0, "
+            "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), ''), ''), "
+            "lower(extract(custom_fields['referer'], '(?i)https?://(?:www\\\\.)?([^/.:;\\\\s]+)')))"
+            if is_real_ch
+            else "ifNull(nullIf(if(positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0, "
+            "extract(lower(custom_fields['ua']), '([a-z0-9]+)-(?:user|externalfetcher)'), ''), ''), "
+            "extract(lower(custom_fields['referer']), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)'))"
+        )
+        ref_from = (
+            f"FROM request_facts PREWHERE __WHERE__ {ref_where}" if is_real_ch else f"FROM request_facts {ref_where}"
+        )
+        ref_sql = _ch_params_to_sql(
+            f"""
+            WITH ua_all AS (
+                SELECT custom_fields['ua'] AS key, count() AS cnt,
+                       ifNull(sum(toInt64OrZero(custom_fields['resp_bytes'])), 0) AS resp_bytes,
+                       sum(count()) OVER () AS site_cnt,
+                       ifNull(sum(sum(toInt64OrZero(custom_fields['resp_bytes']))) OVER (), 0) AS site_resp_bytes
+                FROM request_facts {where_kw} __WHERE__ GROUP BY key
+            ),
+            ua_agg AS (
+                SELECT 'ua' AS kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes
+                FROM ua_all WHERE key != '' ORDER BY resp_bytes DESC, cnt DESC LIMIT 2000
+            ),
+            ref_extracted AS (
+                SELECT client_ip AS ip, {ref_stem_expr} AS ref_stem {ref_from}
+            ),
+            ref_agg AS (
+                SELECT 'ref' AS kind, ref_stem AS key, {uniq_fn}(ip) AS cnt,
+                       toInt64(0) AS resp_bytes, toUInt64(0) AS site_cnt, toInt64(0) AS site_resp_bytes
+                FROM ref_extracted WHERE ref_stem != '' GROUP BY ref_stem
+            )
+            SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ua_agg
+            UNION ALL SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ref_agg
+            """.replace("__WHERE__", scope.where),
+            scope.params,
+        )
+        explain_ref = db.query(f"EXPLAIN indexes = 1 {ref_sql}").bytes().decode("utf-8")
+        assert explain_ref.count("ReadFromMergeTree") == 2
+
+        ref_rows = [
+            json.loads(line)
+            for line in db.query(ref_sql, fmt="JSONEachRow").bytes().decode("utf-8").splitlines()
+            if line.strip()
+        ]
+
+        def _norm(rows: list[dict[str, Any]]) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
+            ua = sorted(
+                (r["key"], int(r["cnt"]), int(r["resp_bytes"]), int(r["site_cnt"]), int(r["site_resp_bytes"]))
+                for r in rows
+                if r["kind"] == "ua"
+            )
+            ref = sorted(
+                (r["key"], int(r["cnt"]), int(r["resp_bytes"]), int(r["site_cnt"]), int(r["site_resp_bytes"]))
+                for r in rows
+                if r["kind"] == "ref"
+            )
+            return ua, ref
+
+        fused_ua, fused_ref = _norm(fused_rows)
+        ref_ua, ref_ref = _norm(ref_rows)
+        assert len(fused_ua) == 2000
+        assert fused_ua == ref_ua
+        assert fused_ref == ref_ref
+        assert fused_ref == [
+            ("chatgpt", 1, 0, 0, 0),
+            ("claude", 1, 0, 0, 0),
+            ("fallback", 1, 0, 0, 0),
+            ("openai", 2, 0, 0, 0),
+        ]
+
+        ref_ua_row = next(r for r in ref_rows if r["kind"] == "ua")
+        site_row = [("site", "", int(ref_ua_row["site_cnt"]), int(ref_ua_row["site_resp_bytes"]))]
+        ref_tagged = site_row + [(str(r["kind"]), str(r["key"]), int(r["cnt"]), int(r["resp_bytes"])) for r in ref_rows]
+        assert fused_summary == summarize_bot_efficiency_rows(ref_tagged)

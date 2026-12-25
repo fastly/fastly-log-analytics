@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from collections.abc import Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -234,12 +235,23 @@ def _setup_perf_facts(db: Any, service_id: str) -> None:
     db.query("SET session_timezone='UTC', date_time_input_format='best_effort'")
 
 
+@contextmanager
+def _isolated_chdb() -> Iterator[Any]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"hs_30d_gs_{uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            yield db
+        finally:
+            db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")
+
+
 @pytest.mark.parametrize("metric", ["ttfb", "ttlb"])
-def test_origin_facts_grouping_sets_parity_and_query_reduction(tmp_path: Path, metric: str) -> None:
-    chdb = pytest.importorskip("chdb.session")
+def test_origin_facts_grouping_sets_parity_and_query_reduction(metric: str) -> None:
     _origin_memo.cache.clear()
-    db = chdb.Session(str(tmp_path))
-    try:
+    with _isolated_chdb() as db:
         _setup_origin_facts(db, "svc-orig")
         base_client = _CountingCHClient(db)
         real_client = _RealLikeCHClient(db)
@@ -265,8 +277,6 @@ def test_origin_facts_grouping_sets_parity_and_query_reduction(tmp_path: Path, m
         }
         expected = origin_aggregates(base_svc, req, "2026-12-01T00:00:00Z", "2026-12-01T00:10:00Z", sections=sections)
         actual = origin_aggregates(real_svc, req, "2026-12-01T00:00:00Z", "2026-12-01T00:10:00Z", sections=sections)
-    finally:
-        db.close()
 
     assert len(base_client.calls) == 7
     assert len(real_client.calls) == 2
@@ -281,11 +291,9 @@ def test_origin_facts_grouping_sets_parity_and_query_reduction(tmp_path: Path, m
     assert no_lat_ip["p50_ms"] is None and no_lat_ip["p95_ms"] is None
 
 
-def test_origin_facts_grouping_sets_respects_missing_capture_bits_and_empty_window(tmp_path: Path) -> None:
-    chdb = pytest.importorskip("chdb.session")
+def test_origin_facts_grouping_sets_respects_missing_capture_bits_and_empty_window() -> None:
     _origin_memo.cache.clear()
-    db = chdb.Session(str(tmp_path))
-    try:
+    with _isolated_chdb() as db:
         missing_oip_mask = ALL_CAPTURED & ~_BITS["oip"]
         _setup_origin_facts(db, "svc-cap", capture_mask=missing_oip_mask)
         base_client = _CountingCHClient(db)
@@ -331,19 +339,15 @@ def test_origin_facts_grouping_sets_respects_missing_capture_bits_and_empty_wind
         )
         assert _strip_timing(empty_act) == _strip_timing(empty_exp)
         assert empty_act["has_data"] is False
-    finally:
-        db.close()
 
 
 @pytest.mark.parametrize("sort_by", ["p50", "p95"])
 def test_performance_facts_grouping_sets_parity_and_query_reduction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sort_by: str
+    monkeypatch: pytest.MonkeyPatch, sort_by: str
 ) -> None:
-    chdb = pytest.importorskip("chdb.session")
     monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda *_: {})
     _perf_memo.cache.clear()
-    db = chdb.Session(str(tmp_path))
-    try:
+    with _isolated_chdb() as db:
         _setup_perf_facts(db, "svc-perf")
         base_client = _CountingCHClient(db)
         real_client = _RealLikeCHClient(db)
@@ -403,8 +407,6 @@ def test_performance_facts_grouping_sets_parity_and_query_reduction(
         _assert_no_grouping_alias_collision(real_client.calls[0])
         assert [{k: v for k, v in r.items() if k != "dimension"} for r in hist_batch["url"]] == hist_urls
         assert [{k: v for k, v in r.items() if k != "dimension"} for r in hist_batch["asn"]] == hist_asns
-    finally:
-        db.close()
 
     exp_dump = expected.model_dump(exclude={"section_timings", "response_cache"})
     act_dump = actual.model_dump(exclude={"section_timings", "response_cache"})
@@ -471,10 +473,8 @@ def test_performance_projection_legacy_fallback_batches_urls_and_asns() -> None:
     assert [r.asn for r in res.top_asns] == [13335]
 
 
-def test_visible_receipts_uses_non_final_argmax_on_replacing_merge_tree(tmp_path: Path) -> None:
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session(str(tmp_path))
-    try:
+def test_visible_receipts_uses_non_final_argmax_on_replacing_merge_tree() -> None:
+    with _isolated_chdb() as db:
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
             "service_id String, domain String, generation String, batch_id String, "
@@ -499,8 +499,6 @@ def test_visible_receipts_uses_non_final_argmax_on_replacing_merge_tree(tmp_path
         wanted = frozenset({b_promoted, b_pending, b_other_svc})
         assert receipts("svc-a", wanted) == {b_promoted}
         assert receipts.with_rows("svc-a", wanted) == {b_promoted: 42}  # type: ignore[attr-defined]
-    finally:
-        db.close()
 
     assert len(client.calls) == 2
     for sql in client.calls:
@@ -509,7 +507,7 @@ def test_visible_receipts_uses_non_final_argmax_on_replacing_merge_tree(tmp_path
         assert "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
 
 
-def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_tree(tmp_path: Path) -> None:
+def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_tree() -> None:
     from backend.high_scale._common import (
         VISIBLE_PUBLICATION_FENCE_SQL,
         build_published_projection_where,
@@ -520,9 +518,7 @@ def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_t
         visible_rollup_publication_fence_sql,
     )
 
-    chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session(str(tmp_path))
-    try:
+    with _isolated_chdb() as db:
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
             "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
@@ -620,5 +616,3 @@ def test_shared_publication_predicates_match_final_on_unmerged_replacing_merge_t
         assert " FINAL" not in unpub_pred
         assert _query_uuid(final_unpublished) == expected_unpublished
         assert _query_uuid(unpub_pred) == expected_unpublished
-    finally:
-        db.close()

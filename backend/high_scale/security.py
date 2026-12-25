@@ -891,62 +891,62 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
     pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
 
     def _build_bot_eff_sql(sample_clause: str) -> str:
+        has_ref_ua = (
+            "positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+            "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0"
+        )
         if is_real_ch:
-            ref_extracted_sql = (
-                "SELECT client_ip AS ip, "
-                "ifNull("
-                "nullIf("
-                "if(positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-                "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0, "
-                "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), "
-                "''), ''), "
-                "lower(extract(custom_fields['referer'], '(?i)https?://(?:www\\\\.)?([^/.:;\\\\s]+)'))) AS ref_stem "
-                f"FROM request_facts PREWHERE __WHERE__{sample_clause} "
-                "WHERE client_ip != '' AND ("
-                "(custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
-                "OR positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-                "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0"
-                ") AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], "
+            ref_cond = (
+                f"client_ip != '' AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+                f"OR {has_ref_ua}) AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], "
                 "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
             )
+            ref_stem = (
+                f"ifNull(nullIf(if({has_ref_ua}, "
+                "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), ''), ''), "
+                "lower(extract(custom_fields['referer'], '(?i)https?://(?:www\\\\.)?([^/.:;\\\\s]+)')))"
+            )
         else:
-            ref_extracted_sql = (
-                "SELECT client_ip AS ip, "
-                "ifNull("
-                "nullIf("
-                "if(positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-                "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0, "
-                "extract(lower(custom_fields['ua']), '([a-z0-9]+)-(?:user|externalfetcher)'), "
-                "''), ''), "
-                "extract(lower(custom_fields['referer']), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')) AS ref_stem "
-                "FROM request_facts WHERE __WHERE__ AND client_ip != '' AND ("
-                "(custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
-                "OR positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-                "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0"
-                ") AND NOT match(lower(custom_fields['ua']), '(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
+            ref_cond = (
+                f"client_ip != '' AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+                f"OR {has_ref_ua}) AND NOT match(lower(custom_fields['ua']), "
+                "'(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
+            )
+            ref_stem = (
+                f"ifNull(nullIf(if({has_ref_ua}, "
+                "extract(lower(custom_fields['ua']), '([a-z0-9]+)-(?:user|externalfetcher)'), ''), ''), "
+                "extract(lower(custom_fields['referer']), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)'))"
             )
         return f"""
-    WITH ua_all AS (
-        SELECT custom_fields['ua'] AS key, count() AS cnt,
-               ifNull(sum(toInt64OrZero(custom_fields['resp_bytes'])), 0) AS resp_bytes,
-               sum(count()) OVER () AS site_cnt,
-               ifNull(sum(sum(toInt64OrZero(custom_fields['resp_bytes']))) OVER (), 0) AS site_resp_bytes
-        FROM request_facts {where_kw} __WHERE__{sample_clause} GROUP BY key
-    ),
-    ua_agg AS (
-        SELECT 'ua' AS kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes
-        FROM ua_all WHERE key != '' ORDER BY resp_bytes DESC, cnt DESC LIMIT 2000
-    ),
-    ref_extracted AS (
-        {ref_extracted_sql}
-    ),
-    ref_agg AS (
-        SELECT 'ref' AS kind, ref_stem AS key, {uniq_fn}(ip) AS cnt,
-               toInt64(0) AS resp_bytes, toUInt64(0) AS site_cnt, toInt64(0) AS site_resp_bytes
-        FROM ref_extracted WHERE ref_stem != '' GROUP BY ref_stem
+    SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes
+    FROM (
+        SELECT
+            if(startsWith(pkey, '0'), 'ua', 'ref') AS kind,
+            substring(pkey, 2) AS key,
+            if(startsWith(pkey, '0'), cnt, ref_ips) AS cnt,
+            if(startsWith(pkey, '0'), resp_bytes, toInt64(0)) AS resp_bytes,
+            if(startsWith(pkey, '0'), sumIf(cnt, startsWith(pkey, '0')) OVER (), toUInt64(0)) AS site_cnt,
+            if(startsWith(pkey, '0'), ifNull(sumIf(resp_bytes, startsWith(pkey, '0')) OVER (), 0), toInt64(0)) AS site_resp_bytes,
+            row_number() OVER (PARTITION BY startsWith(pkey, '0'), substring(pkey, 2) != '' ORDER BY resp_bytes DESC, cnt DESC) AS rn
+        FROM (
+            SELECT
+                concat(if(is_ref = 0, '0', '1'), if(is_ref = 0, ua, ref_stem)) AS pkey,
+                count() AS cnt,
+                ifNull(sumIf(rb, is_ref = 0), 0) AS resp_bytes,
+                {uniq_fn}If(ip, is_ref = 1) AS ref_ips
+            FROM (
+                SELECT
+                    custom_fields['ua'] AS ua,
+                    toInt64OrZero(custom_fields['resp_bytes']) AS rb,
+                    client_ip AS ip,
+                    if({ref_cond}, {ref_stem}, '') AS ref_stem
+                FROM request_facts {where_kw} __WHERE__{sample_clause}
+            )
+            ARRAY JOIN if(ref_stem != '', [toUInt8(0), toUInt8(1)], [toUInt8(0)]) AS is_ref
+            GROUP BY pkey
+        )
     )
-    SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ua_agg
-    UNION ALL SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ref_agg
+    WHERE kind = 'ref' OR (key != '' AND rn <= 2000)
     """
 
     rows = _run(service, scope, "bot_efficiency", _build_bot_eff_sql(pk_sample))

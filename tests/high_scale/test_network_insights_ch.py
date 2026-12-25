@@ -322,7 +322,9 @@ def test_insights_baseline_sampling_pushed_pre_filters_and_standalone_fixes() ->
     ip_out_sql, _ = _build_ip_outlier(
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
-    assert ip_out_sql.index("client_ip IN (SELECT client_ip") < ip_out_sql.index("FROM base")
+    assert "IN (SELECT client_ip" not in ip_out_sql
+    assert ip_out_sql.count("FROM request_facts") == 1
+    assert "client_ip != ''" in ip_out_sql
     assert "intDiv(toUnixTimestamp(event_timestamp)" not in ip_out_sql
 
     ip_abuse_sql, _ = _build_ip_abuse(

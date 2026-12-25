@@ -163,6 +163,122 @@ export type FilteredRollupFilter = { field: FilteredRollupField; value: string }
 const FILTERED_ROLLUP_FIELD_SET = new Set<string>(FILTERED_ROLLUP_FIELDS);
 const HOUR_MS = 3_600_000;
 
+const NORMALIZED_CONTENT_TYPES = new Set([
+  "html",
+  "json",
+  "js",
+  "css",
+  "image",
+  "video",
+  "audio",
+  "font",
+  "xml",
+  "text",
+  "binary",
+  "form",
+  "other",
+]);
+const MISSING_CONTENT_TYPE_SENTINELS = new Set(["", "-", "(null)", "null", "none", "unknown"]);
+const JSON_CONTENT_TYPES = new Set([
+  "application/json",
+  "text/json",
+  "application/ndjson",
+  "application/x-ndjson",
+  "application/json-seq",
+  "application/csp-report",
+  "model/gltf+json",
+]);
+const VIDEO_CONTENT_TYPES = new Set([
+  "application/vnd.apple.mpegurl",
+  "application/x-mpegurl",
+  "audio/mpegurl",
+  "audio/x-mpegurl",
+  "application/dash+xml",
+  "application/vnd.ms-sstr+xml",
+]);
+const TEXT_CONTENT_TYPES = new Set([
+  "application/graphql",
+  "application/sql",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/sdp",
+  "message/http",
+]);
+const BINARY_CONTENT_TYPES = new Set([
+  "application/octet-stream",
+  "application/x-binary",
+  "application/pdf",
+  "application/rtf",
+  "application/epub+zip",
+  "application/zip",
+  "application/x-zip-compressed",
+  "application/gzip",
+  "application/x-gzip",
+  "application/x-tar",
+  "application/x-bzip2",
+  "application/x-xz",
+  "application/x-7z-compressed",
+  "application/zstd",
+  "application/x-zstd",
+  "application/x-rar-compressed",
+  "application/brotli",
+  "application/wasm",
+  "application/protobuf",
+  "application/x-protobuf",
+  "application/msgpack",
+  "application/x-msgpack",
+  "application/cbor",
+  "application/avro",
+  "application/parquet",
+  "application/vnd.apache.parquet",
+  "application/java-archive",
+  "application/x-msdownload",
+  "application/x-apple-diskimage",
+  "application/vnd.android.package-archive",
+  "application/msword",
+  "application/vnd.ms-excel",
+  "application/vnd.ms-powerpoint",
+  "application/x-shockwave-flash",
+  "application/ocsp-response",
+  "application/pkix-cert",
+  "application/x-x509-ca-cert",
+  "application/dns-message",
+  "model/gltf-binary",
+]);
+const BINARY_CONTENT_TYPE_PREFIXES = [
+  "application/grpc",
+  "application/vnd.openxmlformats-officedocument.",
+  "application/pgp-",
+  "application/pkcs",
+] as const;
+const APP_JSON_SUFFIX_RE = /^application\/[a-z0-9.+-]+\+json$/;
+const JS_CONTENT_TYPE_RE = /^(?:text|application)\/(?:x-)?(?:(?:java|ecma)script|typescript)$/;
+const APP_FONT_CONTENT_TYPE_RE = /^application\/(?:font|x-font|vnd\.ms-fontobject$|vnd\.ms-opentype$|(?:[a-z0-9.+-]*-)?(?:woff2?|ttf|otf)$)/;
+const APP_XML_SUFFIX_RE = /^application\/[a-z0-9.+-]+\+xml$/;
+
+/** Classifies a Content-Type header or canonical label into the 13 low-cardinality labels (or `""` for sentinels); idempotent. */
+export function normalizeContentType(raw: string): string {
+  const base = raw.split(";")[0].trim().toLowerCase();
+  if (MISSING_CONTENT_TYPE_SENTINELS.has(base)) return "";
+  if (NORMALIZED_CONTENT_TYPES.has(base)) return base;
+  if (base === "text/html" || base.startsWith("application/xhtml")) return "html";
+  if (JSON_CONTENT_TYPES.has(base) || APP_JSON_SUFFIX_RE.test(base)) return "json";
+  if (JS_CONTENT_TYPE_RE.test(base)) return "js";
+  if (base === "text/css") return "css";
+  if (base.startsWith("image/")) return "image";
+  if (base.startsWith("video/") || VIDEO_CONTENT_TYPES.has(base)) return "video";
+  if (base.startsWith("audio/")) return "audio";
+  if (base.startsWith("font/") || APP_FONT_CONTENT_TYPE_RE.test(base)) return "font";
+  if (base === "text/xml" || base === "application/xml" || APP_XML_SUFFIX_RE.test(base)) return "xml";
+  if (base.startsWith("multipart/") || base === "application/x-www-form-urlencoded") return "form";
+  if (base.startsWith("text/") || TEXT_CONTENT_TYPES.has(base)) return "text";
+  if (BINARY_CONTENT_TYPES.has(base) || BINARY_CONTENT_TYPE_PREFIXES.some((prefix) => base.startsWith(prefix))) {
+    return "binary";
+  }
+  return "other";
+}
+
 function parseRangeEpochMs(value: string | number | null | undefined): number | null {
   if (typeof value === "number") return Number.isFinite(value) ? (value < 1e12 ? value * 1000 : value) : null;
   if (typeof value !== "string" || !value.trim()) return null;
@@ -201,7 +317,7 @@ export function singleLowCardFilter(
     if (fromMs % HOUR_MS !== 0 || toMs % HOUR_MS !== 0) return null;
   }
   if (field === "content_type") {
-    const normalized = raw.split(";")[0].trim().toLowerCase();
+    const normalized = normalizeContentType(raw);
     return normalized ? { field, value: normalized } : null;
   }
   return { field: field as FilteredRollupField, value: raw };

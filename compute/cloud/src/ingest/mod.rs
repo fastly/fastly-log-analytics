@@ -652,13 +652,52 @@ fn load<R: Runtime>(
     stop: &dyn Fn() -> bool,
     assigned: std::ops::Range<i64>,
 ) -> Result<Loaded, String> {
+    load_with_prefetched(
+        store,
+        cdn_key,
+        raw_prefix,
+        key,
+        window_s,
+        planned_at,
+        decompressed_room,
+        retry,
+        dataset,
+        segment,
+        full,
+        stop,
+        assigned,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_with_prefetched<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    raw_prefix: &str,
+    key: &str,
+    window_s: i64,
+    planned_at: u64,
+    decompressed_room: u64,
+    retry: Option<&storage::Retry>,
+    dataset: &Dataset<'_>,
+    segment: convert::Segment,
+    full: Full,
+    stop: &dyn Fn() -> bool,
+    assigned: std::ops::Range<i64>,
+    prefetched: Option<Option<Vec<u8>>>,
+) -> Result<Loaded, String> {
     let object_time = raw_key_minute(key, raw_prefix).unwrap_or(planned_at as i64);
     let limit = if segment == convert::Segment::WHOLE {
         CDN_READ_LIMIT
     } else {
         SEGMENT_READ_LIMIT
     };
-    let Some(gz) = (match store.get_retrying(cdn_key, key, limit, retry) {
+    let fetched = match prefetched {
+        Some(found) => Ok(found),
+        None => store.get_retrying(cdn_key, key, limit, retry),
+    };
+    let Some(gz) = (match fetched {
         Ok(found) => found,
         Err(code) if code == "cdn_body_too_large" => {
             return Ok(Loaded {

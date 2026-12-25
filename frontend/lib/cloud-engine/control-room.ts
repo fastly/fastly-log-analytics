@@ -5,6 +5,7 @@ import {
   GENERATED_SESSION_PII_FIELDS,
   GENERATED_VIRTUAL_CSV_COLUMNS,
 } from "../generated/catalogMeta.generated";
+import { streamCloudRange } from "./chunk-runner";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { getRealtimeCursor, resetRealtimeCursors, setRealtimeCursor } from "./control-room-cursors";
 import { fetchCloudMetadata } from "./metadata-cache";
@@ -15,6 +16,8 @@ import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 export const CONTROL_ROOM_SCAN_BYTES = 8 * 1024 * 1024;
 export const CONTROL_ROOM_SCAN_FILES = 256;
 const DEFAULT_RECENT_ERROR_WINDOW_SECONDS = 300;
+const RECENT_ERROR_WINDOWS_SECONDS = [DEFAULT_RECENT_ERROR_WINDOW_SECONDS, 120, 60, 30] as const;
+const MAX_RECENT_ERROR_CHUNKS = 8;
 const RECENT_ERROR_LIMIT = 20;
 
 const CORRELATE_ALIAS_MAP: Record<string, string> = {
@@ -87,6 +90,15 @@ function computeLagSeconds(latestLogAt: string): number {
   const parsed = Date.parse(latestLogAt);
   if (!Number.isFinite(parsed)) return 0;
   return Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+}
+
+function rowTimestampMs(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.length > 0) {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) return ms;
+  }
+  return Number.NEGATIVE_INFINITY;
 }
 
 function rowTimestampIso(value: unknown, fallbackIso: string): string {
@@ -163,98 +175,138 @@ export async function cloudControlRoomRecentErrors(
 
   const runWindow = async (windowSeconds: number) => {
     const fromIso = new Date(latestMs - windowSeconds * 1000).toISOString();
-    const read = await ensureCloudRange(fromIso, toIso, request.signal, ["request"], {
-      serviceId,
-      projection: {
-        columns: ["timestamp", "ts_ms", "status", "url", "pop", "ip"],
-        maxBytes: CONTROL_ROOM_SCAN_BYTES,
-        maxFiles: CONTROL_ROOM_SCAN_FILES,
+    const fromMs = Date.parse(fromIso);
+    const toMs = Date.parse(toIso);
+    const collected: Array<{
+      sortTs: number;
+      tsMs: unknown;
+      status: number;
+      rawUrl: string;
+      pop: string;
+      rawIp: string;
+    }> = [];
+    let chunksVisited = 0;
+    let truncatedByChunkCap = false;
+
+    // Disable streamCloudRange's internal time bisection so only disjoint fileKeys
+    // chunks run here and the outer loop owns window narrowing + window_truncated.
+    const { wasChunked } = await streamCloudRange(
+      fromIso,
+      toIso,
+      request.signal,
+      ["request"],
+      {
+        serviceId,
+        projection: {
+          columns: ["timestamp", "ts_ms", "status", "url", "pop", "ip"],
+          maxBytes: CONTROL_ROOM_SCAN_BYTES,
+          maxFiles: CONTROL_ROOM_SCAN_FILES,
+        },
       },
+      async (read) => {
+        chunksVisited += 1;
+        const present = await read.getPresentColumns();
+        const hasTsMs = present.has("ts_ms");
+        const hasTimestamp = present.has("timestamp");
+        if ((!hasTsMs && !hasTimestamp) || !present.has("status")) {
+          return;
+        }
+        const urlExpr = present.has("url") ? 'COALESCE(CAST("url" AS VARCHAR), \'\')' : "''";
+        const popExpr = present.has("pop") ? 'COALESCE(CAST("pop" AS VARCHAR), \'\')' : "''";
+        const ipExpr = present.has("ip") ? 'COALESCE(CAST("ip" AS VARCHAR), \'\')' : "''";
+        const tsSelectExpr = hasTsMs ? 'CAST("ts_ms" AS DOUBLE)' : 'epoch_ms("timestamp")::DOUBLE';
+        const tsWhereExpr = hasTsMs ? '"ts_ms"' : 'epoch_ms("timestamp")';
+        const sql = `
+          SELECT
+            ${tsSelectExpr} AS ts_ms,
+            TRY_CAST("status" AS INTEGER) AS status,
+            ${urlExpr} AS url,
+            ${popExpr} AS pop,
+            ${ipExpr} AS client_ip
+          FROM requests
+          WHERE ${tsWhereExpr} >= ${fromMs}
+            AND ${tsWhereExpr} < ${toMs}
+            AND TRY_CAST("status" AS INTEGER) BETWEEN 400 AND 599
+          ORDER BY ${tsWhereExpr} DESC, TRY_CAST("status" AS INTEGER) DESC
+          LIMIT ${RECENT_ERROR_LIMIT}
+        `;
+        const rows = await read.executeSql<Record<string, unknown>>(sql, [], request.signal);
+        for (const row of rows) {
+          collected.push({
+            sortTs: rowTimestampMs(row.ts_ms),
+            tsMs: row.ts_ms,
+            status: Number(row.status ?? 0),
+            rawUrl: String(row.url ?? ""),
+            pop: String(row.pop ?? ""),
+            rawIp: String(row.client_ip ?? ""),
+          });
+        }
+      },
+      {
+        minChunkMs: windowSeconds * 1000 + 2000,
+        newestFirst: true,
+        shouldStop: () => {
+          if (chunksVisited >= MAX_RECENT_ERROR_CHUNKS) {
+            truncatedByChunkCap = true;
+            return true;
+          }
+          return false;
+        },
+      },
+    );
+
+    const ordered = wasChunked
+      ? [...collected].sort((a, b) => b.sortTs - a.sortTs || b.status - a.status).slice(0, RECENT_ERROR_LIMIT)
+      : collected.slice(0, RECENT_ERROR_LIMIT);
+    const errors = ordered.map((row, idx) => {
+      const ts = rowTimestampIso(row.tsMs, latestLogAt);
+      return {
+        event_id: `${ts}-${idx}-${String(row.status)}`,
+        timestamp: ts,
+        status: row.status,
+        url: opts.maskIps && row.rawUrl ? scrubIpText(row.rawUrl) : row.rawUrl,
+        pop: row.pop,
+        client_ip: opts.maskIps && row.rawIp ? maskIp(row.rawIp) : row.rawIp,
+      };
     });
-    try {
-      const present = await read.getPresentColumns();
-      const hasTsMs = present.has("ts_ms");
-      const hasTimestamp = present.has("timestamp");
-      if ((!hasTsMs && !hasTimestamp) || !present.has("status")) {
-        return [] as Array<{
-          event_id: string;
-          timestamp: string;
-          status: number;
-          url: string;
-          pop: string;
-          client_ip: string;
-        }>;
-      }
-      const urlExpr = present.has("url") ? 'COALESCE(CAST("url" AS VARCHAR), \'\')' : "''";
-      const popExpr = present.has("pop") ? 'COALESCE(CAST("pop" AS VARCHAR), \'\')' : "''";
-      const ipExpr = present.has("ip") ? 'COALESCE(CAST("ip" AS VARCHAR), \'\')' : "''";
-      const tsSelectExpr = hasTsMs ? 'CAST("ts_ms" AS DOUBLE)' : 'epoch_ms("timestamp")::DOUBLE';
-      const tsWhereExpr = hasTsMs ? '"ts_ms"' : 'epoch_ms("timestamp")';
-      const fromMs = Date.parse(fromIso);
-      const toMs = Date.parse(toIso);
-      const sql = `
-        SELECT
-          ${tsSelectExpr} AS ts_ms,
-          TRY_CAST("status" AS INTEGER) AS status,
-          ${urlExpr} AS url,
-          ${popExpr} AS pop,
-          ${ipExpr} AS client_ip
-        FROM requests
-        WHERE ${tsWhereExpr} >= ${fromMs}
-          AND ${tsWhereExpr} < ${toMs}
-          AND TRY_CAST("status" AS INTEGER) BETWEEN 400 AND 599
-        ORDER BY ${tsWhereExpr} DESC, TRY_CAST("status" AS INTEGER) DESC
-        LIMIT ${RECENT_ERROR_LIMIT}
-      `;
-      const rows = await read.executeSql<Record<string, unknown>>(sql, [], request.signal);
-      return rows.map((row, idx) => {
-        const ts = rowTimestampIso(row.ts_ms, latestLogAt);
-        const rawIp = String(row.client_ip ?? "");
-        const rawUrl = String(row.url ?? "");
-        return {
-          event_id: `${ts}-${idx}-${String(row.status ?? "")}`,
-          timestamp: ts,
-          status: Number(row.status ?? 0),
-          url: opts.maskIps && rawUrl ? scrubIpText(rawUrl) : rawUrl,
-          pop: String(row.pop ?? ""),
-          client_ip: opts.maskIps && rawIp ? maskIp(rawIp) : rawIp,
-        };
-      });
-    } finally {
-      read.release?.();
-    }
+    return { errors, truncated: truncatedByChunkCap };
   };
 
-  try {
-    const windowSeconds = DEFAULT_RECENT_ERROR_WINDOW_SECONDS;
-    const errors = await runWindow(windowSeconds);
-    return Response.json({
-      errors,
-      window_seconds: windowSeconds,
-      latest_log_at: latestLogAt,
-      lag_seconds: lagSeconds,
-    });
-  } catch (error) {
-    if (isForbiddenError(error)) {
+  for (const windowSeconds of RECENT_ERROR_WINDOWS_SECONDS) {
+    try {
+      const { errors, truncated } = await runWindow(windowSeconds);
       return Response.json({
-        errors: [],
-        window_seconds: 0,
+        errors,
+        window_seconds: windowSeconds,
         latest_log_at: latestLogAt,
         lag_seconds: lagSeconds,
-        pii_restricted: true,
+        ...(windowSeconds < DEFAULT_RECENT_ERROR_WINDOW_SECONDS ? { window_truncated: true } : {}),
+        ...(truncated ? { truncated: true } : {}),
       });
+    } catch (error) {
+      if (isForbiddenError(error)) {
+        return Response.json({
+          errors: [],
+          window_seconds: 0,
+          latest_log_at: latestLogAt,
+          lag_seconds: lagSeconds,
+          pii_restricted: true,
+        });
+      }
+      if (error instanceof CloudBudgetError) {
+        continue;
+      }
+      throw error;
     }
-    if (error instanceof CloudBudgetError) {
-      return Response.json({
-        errors: [],
-        window_seconds: 0,
-        latest_log_at: latestLogAt,
-        lag_seconds: lagSeconds,
-        budget_exceeded: true,
-      });
-    }
-    throw error;
   }
+
+  return Response.json({
+    errors: [],
+    window_seconds: 0,
+    latest_log_at: latestLogAt,
+    lag_seconds: lagSeconds,
+    budget_exceeded: true,
+  });
 }
 
 export async function cloudControlRoomCorrelate(
