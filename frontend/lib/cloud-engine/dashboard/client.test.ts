@@ -21,6 +21,7 @@ describe("answerRollupInWorker", () => {
   it("runs the summary read in the dashboard engine worker under the page's cache scope", async () => {
     vi.stubGlobal("Worker", FakeWorker);
     const { answerRollupInWorker } = await import("./client");
+    const { isCloudMode } = await import("../mode");
     const { dashboardCacheScope } = await import("./sources");
     const params = { start_time: "2026-11-05T00:00:00Z", end_time: "2026-11-06T00:00:00Z", sections: ["summary"] };
 
@@ -32,6 +33,7 @@ describe("answerRollupInWorker", () => {
     expect(message).toEqual({
       id: message.id, type: "rollup", path: "/api/network-health", params, serviceId: "svc-1",
       cacheScope: dashboardCacheScope(),
+      ...(isCloudMode() ? { reportTelemetry: true } : {}),
     });
     worker.onmessage!({ data: { id: message.id, type: "rollupResult", result: { served: "worker" } } });
     await expect(pending).resolves.toEqual({ served: "worker" });
