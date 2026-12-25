@@ -550,7 +550,10 @@ fn tick_requires_exact_path() {
 
 #[test]
 fn every_api_literal_in_the_shell_declares_an_auth_class() {
-    let source = include_str!("../../src/shell.rs");
+    let source = include_str!("../../src/shell.rs")
+        .split_once("\n#[cfg(test)]\nmod tests")
+        .expect("shell.rs cfg(test) module")
+        .0;
     let declared: BTreeMap<&str, Class> = DECLARED.iter().copied().collect();
     let mut found = BTreeSet::new();
     let mut rest = source;
@@ -592,7 +595,10 @@ fn every_api_literal_in_the_shell_declares_an_auth_class() {
 
 #[test]
 fn array_style_routes_are_not_missed_by_the_literal_scan() {
-    let source = include_str!("../../src/shell.rs");
+    let source = include_str!("../../src/shell.rs")
+        .split_once("\n#[cfg(test)]\nmod tests")
+        .expect("shell.rs cfg(test) module")
+        .0;
     let mut rest = source;
     while let Some(start) = rest.find("[\"api\"") {
         let after = &rest[start..];

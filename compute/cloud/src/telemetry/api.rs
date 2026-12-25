@@ -218,6 +218,7 @@ const KNOWN_SEGMENTS: &[&str] = &[
     "network",
     "cost",
     "bootstrap",
+    "shared",
     "ngwaf-workspaces",
     "ngwaf-workspace",
     "recover",

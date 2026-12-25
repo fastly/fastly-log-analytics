@@ -19,13 +19,23 @@ fn status_reads_are_cached_per_service_and_never_reach_unauthorized_callers() {
             "{path} hit skips the reads"
         );
     }
-    assert!(h
+    let mut status_keys: Vec<_> = h
         .platform
         .cache
         .borrow()
         .keys()
-        .all(|k| !k.starts_with("fla-status-") || k.contains("fixtureService")));
-    assert_eq!(status_entries(&h), 2);
+        .filter(|k| k.starts_with("fla-status-"))
+        .cloned()
+        .collect();
+    status_keys.sort();
+    assert_eq!(
+        status_keys,
+        [
+            "fla-status-fixtureService-cron-runs",
+            "fla-status-fixtureService-log-extents",
+            "fla-status-fixtureService-sync-status",
+        ]
+    );
     for path in ["/api/sync-status", "/api/cron-runs"] {
         for session in ["anonymous", "expired", "tampered"] {
             assert_eq!(h.send("GET", path, session).status, 401, "{path} {session}");
@@ -54,14 +64,36 @@ fn every_signed_in_role_reads_the_header_badge_without_cron_or_audit_history() {
             .cloned()
             .collect::<Vec<_>>();
         keys.sort();
-        assert_eq!(keys, ["configured", "request", "rum"], "{session}");
+        assert_eq!(
+            keys,
+            ["bundle_health", "configured", "request", "rum"],
+            "{session}"
+        );
         assert_eq!(badge["request"], admin["request"], "{session}");
         assert_eq!(badge["rum"], admin["rum"], "{session}");
+        let expected_bundle_health = admin["bundle_health"]["status"]
+            .as_str()
+            .map(|status| json!({ "status": status }))
+            .unwrap_or(Value::Null);
+        assert_eq!(badge["bundle_health"], expected_bundle_health, "{session}");
     }
+    let mut status_keys: Vec<_> = h
+        .platform
+        .cache
+        .borrow()
+        .keys()
+        .filter(|k| k.starts_with("fla-status-"))
+        .cloned()
+        .collect();
+    status_keys.sort();
     assert_eq!(
-        status_entries(&h),
-        2,
-        "the badge is cached beside sync-status"
+        status_keys,
+        [
+            "fla-status-fixtureService-header-badge",
+            "fla-status-fixtureService-log-extents",
+            "fla-status-fixtureService-sync-status",
+        ],
+        "the badge and log extents are cached beside sync-status"
     );
     for session in ["anonymous", "expired", "tampered"] {
         assert_eq!(

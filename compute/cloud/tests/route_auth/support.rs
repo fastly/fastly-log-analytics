@@ -429,6 +429,7 @@ pub(super) enum Class {
 }
 
 pub(super) const ROUTES: &[(&str, &str, Class)] = &[
+    ("GET", "/api/bootstrap/shared", Class::Session),
     ("GET", "/api/services", Class::Session),
     ("GET", "/api/log-fields/catalog", Class::Session),
     ("GET", "/api/rum/versions", Class::Session),
@@ -678,6 +679,7 @@ pub(super) const DECLARED: &[(&str, Class)] = &[
     ("/api/auth/register/verify", Class::Public),
     ("/api/auth/logout", Class::Public),
     ("/api/bootstrap", Class::Public),
+    ("/api/bootstrap/shared", Class::Session),
     ("/api/setup", Class::Public),
     ("/api/setup/accept", Class::Public),
     ("/api/services", Class::Session),
