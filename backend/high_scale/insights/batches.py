@@ -1308,30 +1308,17 @@ def _build_ip_outlier(
         if isinstance(ip_cands, list) and ip_cands
         else ""
     )
+    non_empty_pred = (
+        "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
+        "(req_header_bytes > 0 OR conn_requests > 0)"
+    )
     if empty_ip_cands:
         row_filter = "0 = 1"
         prewhere_clause = ip_hash_pre
     elif prewhere_clause:
-        row_filter = (
-            "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
-            "(req_header_bytes > 0 OR conn_requests > 0)"
-        )
+        row_filter = non_empty_pred
     else:
-        ip_out_win_from = _window_from(
-            filter_clause=filter_clause,
-            row_filter="client_ip != '' AND (custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '')",
-            prewhere_clause=ip_hash_pre,
-        )
-        win_ips = (
-            f"SELECT client_ip {ip_out_win_from} "
-            f"GROUP BY client_ip HAVING countIf({COLUMNS['req_header_bytes']} > 0) >= 3 "
-            f"OR countIf({COLUMNS['conn_requests']} > 0) >= 5"
-        )
-        row_filter = (
-            f"client_ip IN ({win_ips}) AND "
-            "(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
-            "(req_header_bytes > 0 OR conn_requests > 0)"
-        )
+        row_filter = non_empty_pred if ip_hash_pre else f"client_ip != '' AND {non_empty_pred}"
         prewhere_clause = ip_hash_pre
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""

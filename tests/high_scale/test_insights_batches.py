@@ -2855,7 +2855,8 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
             filter_clause="",
             row_sample_stride=20,
         )
-        assert ip_out_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 2
+        assert ip_out_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 1
+        assert "IN (SELECT client_ip" not in ip_out_fb
 
         fp_fb, _ = batches._build_fingerprint_spread(
             {"botnet_grouping", "cipher_spread"},
@@ -3232,6 +3233,65 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
     )
     assert "0 = 1" in empty_sql
     assert "win_ips" not in empty_sql
+
+    fallback_sql, _ = _build_ip_outlier(
+        {"request_size_anomaly", "connection_abuse"},
+        present={"ip", "req_header_bytes", "conn_requests"},
+        rollup_span=None,
+        filter_clause="",
+        candidates={"ip": None},
+        candidate_params={},
+    )
+    assert "IN (SELECT client_ip" not in fallback_sql
+    assert fallback_sql.count("FROM request_facts") == 1
+    assert "client_ip != ''" in fallback_sql
+
+    from chdb.session import Session
+
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    w_start = datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    b_start = w_start - timedelta(hours=12)
+    fx = _Fixture()
+    rows = [
+        fx.request(w_start - timedelta(minutes=30), ip="203.0.113.10", req_header_bytes="100"),
+        *[fx.request(w_start + timedelta(seconds=i), ip="203.0.113.10", req_header_bytes="1000") for i in range(3)],
+        fx.request(w_start - timedelta(minutes=30), ip="", req_header_bytes="100"),
+        *[fx.request(w_start + timedelta(seconds=10 + i), ip="", req_header_bytes="1000") for i in range(3)],
+        fx.request(w_start - timedelta(minutes=30), ip="198.51.100.20", req_header_bytes="100"),
+        *[
+            fx.request(w_start + timedelta(seconds=20 + i), ip="198.51.100.20", req_header_bytes="1000")
+            for i in range(2)
+        ],
+    ]
+    fx.insert("request_facts", "request", rows)
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        ch = EmbeddedInsightClient(db)
+        params: dict[str, Any] = {
+            "service_id": SERVICE,
+            "baseline_start": b_start,
+            "window_start": w_start,
+            "window_end": w_end,
+            "baseline_hours": 12.0,
+            "window_hours": 1.0,
+        }
+        cand_params: dict[str, Any] = {}
+        cand_sql, _ = _build_ip_outlier(
+            {"request_size_anomaly", "connection_abuse"},
+            present={"ip", "req_header_bytes", "conn_requests"},
+            rollup_span=None,
+            filter_clause="",
+            candidates={"ip": ["203.0.113.10"]},
+            candidate_params=cand_params,
+        )
+        fb_rows = ch.execute(fallback_sql, params)
+        cand_rows = ch.execute(cand_sql, {**params, **cand_params})
+        assert [r["ip"] for r in fb_rows] == ["203.0.113.10"]
+        assert fb_rows == cand_rows
 
 
 def test_insight_prewhere_candidate_and_guard_optimizations() -> None:

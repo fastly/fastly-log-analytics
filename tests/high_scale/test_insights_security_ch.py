@@ -279,7 +279,9 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "FROM base WHERE is_w" not in ip_out_sql
-    assert "IN (SELECT client_ip FROM request_facts PREWHERE " in ip_out_sql
+    assert "IN (SELECT client_ip" not in ip_out_sql
+    assert ip_out_sql.count("FROM request_facts") == 1
+    assert "client_ip != ''" in ip_out_sql
 
     ip_abuse_sql, _ = _build_ip_abuse(
         {"content_discovery", "credential_enumeration", "session_harvesting", "orphaned_deep_crawl"},
