@@ -191,6 +191,8 @@ class MigrationClickHouse:
             if self.on_ddl is not None:
                 self.on_ddl()
             return []
+        if "FROM request_aggregates_1h_v2_dirty" in sql:
+            return [{"dirty_at": 0}]
         if "range_start" in params:
             start, end = params["range_start"], params["range_end"]
             self.range_reads.append((str(params["service_id"]), start, end))

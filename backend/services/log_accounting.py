@@ -214,11 +214,25 @@ def _clickhouse_row_counts_per_bucket(
 
             def _read_marked_hours(params: dict[str, Any]) -> set[int]:
                 marker_sql = (
-                    "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour "
-                    "FROM request_insight_hourly_v2_repair_marker "
-                    "WHERE service_id = {service_id:String} "
-                    "  AND bucket_start >= {start:DateTime64(6, 'UTC')} "
-                    "  AND bucket_start < {end:DateTime64(6, 'UTC')}"
+                    "SELECT toUInt32(toUnixTimestamp(m.bucket_start)) AS hour "
+                    "FROM ("
+                    "  SELECT service_id, bucket_start, max(built_at) AS built_at "
+                    "  FROM request_insight_hourly_v2_repair_marker "
+                    "  WHERE service_id = {service_id:String} "
+                    "    AND bucket_start >= {start:DateTime64(6, 'UTC')} "
+                    "    AND bucket_start < {end:DateTime64(6, 'UTC')} "
+                    "  GROUP BY service_id, bucket_start"
+                    ") AS m "
+                    "LEFT JOIN ("
+                    "  SELECT service_id, bucket_start, max(dirty_at) AS dirty_at "
+                    "  FROM request_aggregates_1h_v2_dirty "
+                    "  WHERE service_id = {service_id:String} "
+                    "    AND bucket_start >= {start:DateTime64(6, 'UTC')} "
+                    "    AND bucket_start < {end:DateTime64(6, 'UTC')} "
+                    "  GROUP BY service_id, bucket_start"
+                    ") AS d "
+                    "  ON m.service_id = d.service_id AND m.bucket_start = d.bucket_start "
+                    "WHERE m.built_at > ifNull(d.dirty_at, 0)"
                 )
                 if callable(query_fn):
                     res = query_fn(marker_sql, parameters=params)

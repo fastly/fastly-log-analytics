@@ -269,7 +269,12 @@ def test_rollup_accepts_serialized_utc_bounds_without_scanning_facts(monkeypatch
                 f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') + number * 3600 AS bucket_start FROM numbers(2)), "
                 "request_insight_hourly_v2_repair_marker AS ("
                 "SELECT 'bounds' AS service_id, "
-                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') AS bucket_start) "
+                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') AS bucket_start, "
+                "toUInt64(1000) AS built_at), "
+                "request_aggregates_1h_v2_dirty AS ("
+                "SELECT 'bounds' AS service_id, "
+                f"toDateTime('{start:%Y-%m-%d %H:%M:%S}', 'UTC') AS bucket_start, "
+                "toUInt64(0) AS dirty_at) "
             )
             bound = {k: _date_value(v) if isinstance(v, datetime) else v for k, v in params.items()}
             return json.loads(str(chdb.query(fixture + sql, "JSON", params=bound)))["data"]
@@ -830,6 +835,10 @@ def test_log_accounting_mixed_sealed_and_unsealed_hours_match_request_facts(monk
 
     chdb = pytest.importorskip("chdb")
     session = chdb.session.Session()
+    db_name = "fla_acct_mixed"
+    session.query(f"DROP DATABASE IF EXISTS {db_name}")
+    session.query(f"CREATE DATABASE {db_name}")
+    session.query(f"USE {db_name}")
     base = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
     h0, h1, h2, h3 = (base + timedelta(hours=i) for i in range(4))
     end = base + timedelta(hours=4)
@@ -868,8 +877,18 @@ def test_log_accounting_mixed_sealed_and_unsealed_hours_match_request_facts(monk
             bucket_start DateTime('UTC'),
             batch_id UUID,
             repair_generation UInt64,
-            source_checksum String
+            source_checksum String,
+            built_at UInt64 DEFAULT 0
         ) ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)
+        """
+    )
+    session.query(
+        """
+        CREATE TABLE request_aggregates_1h_v2_dirty (
+            service_id String,
+            bucket_start DateTime('UTC'),
+            dirty_at UInt64
+        ) ENGINE = ReplacingMergeTree(dirty_at) ORDER BY (service_id, bucket_start)
         """
     )
 
@@ -907,12 +926,15 @@ def test_log_accounting_mixed_sealed_and_unsealed_hours_match_request_facts(monk
         f"('svc-gap', toDateTime('{_ts(h1)[:-4]}', 'UTC'), 'misc', '{b1}', 'visible', 1), "
         f"('svc-gap', toDateTime('{_ts(h2)[:-4]}', 'UTC'), 'misc', '{b2}', 'visible', 7)"
     )
-    # Only h0 and h2 carry repair markers; h1 and h3 are unsealed.
+    # Only h0 and h2 carry fresh repair markers with built_at > dirty_at; h1 and h3 are unsealed.
     session.query(
         "INSERT INTO request_insight_hourly_v2_repair_marker VALUES "
-        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), '{b0}', 1, 'ok'), "
-        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), '{b0}', 2, 'ok'), "
-        f"('svc-gap', toDateTime('{_ts(h2)[:-4]}', 'UTC'), '{b2}', 1, 'ok')"
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), '{b0}', 1, 'ok', 0), "
+        f"('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), '{b0}', 2, 'ok', 2000), "
+        f"('svc-gap', toDateTime('{_ts(h2)[:-4]}', 'UTC'), '{b2}', 1, 'ok', 2000)"
+    )
+    session.query(
+        f"INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-gap', toDateTime('{_ts(h0)[:-4]}', 'UTC'), 1500)"
     )
 
     executed: list[str] = []
@@ -1034,3 +1056,142 @@ def test_log_accounting_query_fn_merges_sealed_and_unsealed_hours(monkeypatch):
     counts = accounting._clickhouse_row_counts_per_bucket({"name": "svc-query-fn"}, start, end, "hour")
     assert counts == {h0.strftime("%Y-%m-%dT%H"): 10, h1.strftime("%Y-%m-%dT%H"): 4}
     assert len(seen) == 3
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("scenario", ["late_dirty_batch", "legacy_built_at_zero", "missing_built_at_column"])
+def test_log_accounting_unseals_dirty_legacy_or_unmigrated_hours(monkeypatch, scenario):
+    from uuid import UUID
+
+    from backend.core.clickhouse.params import _date_value
+    from backend.services import log_accounting as accounting
+
+    chdb = pytest.importorskip("chdb")
+    session = chdb.session.Session()
+    db_name = f"fla_acct_{scenario}"
+    session.query(f"DROP DATABASE IF EXISTS {db_name}")
+    session.query(f"CREATE DATABASE {db_name}")
+    session.query(f"USE {db_name}")
+    base = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    h0 = base
+    end = base + timedelta(hours=1)
+    b0 = "00000000-0000-0000-0000-000000000020"
+    b_late = "00000000-0000-0000-0000-000000000021"
+
+    session.query(
+        """
+        CREATE TABLE request_facts (
+            service_id String,
+            event_timestamp DateTime64(3, 'UTC'),
+            batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2)
+        ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+        """
+    )
+    session.query(
+        """
+        CREATE TABLE request_insight_hourly_v2_effective (
+            service_id String,
+            bucket_start DateTime('UTC'),
+            shape String,
+            batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2),
+            row_count UInt64
+        ) ENGINE = MergeTree() ORDER BY (service_id, shape, bucket_start)
+        """
+    )
+    if scenario == "missing_built_at_column":
+        session.query(
+            """
+            CREATE TABLE request_insight_hourly_v2_repair_marker (
+                service_id String,
+                bucket_start DateTime('UTC'),
+                batch_id UUID,
+                repair_generation UInt64,
+                source_checksum String
+            ) ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)
+            """
+        )
+    else:
+        session.query(
+            """
+            CREATE TABLE request_insight_hourly_v2_repair_marker (
+                service_id String,
+                bucket_start DateTime('UTC'),
+                batch_id UUID,
+                repair_generation UInt64,
+                source_checksum String,
+                built_at UInt64 DEFAULT 0
+            ) ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)
+            """
+        )
+        session.query(
+            """
+            CREATE TABLE request_aggregates_1h_v2_dirty (
+                service_id String,
+                bucket_start DateTime('UTC'),
+                dirty_at UInt64
+            ) ENGINE = ReplacingMergeTree(dirty_at) ORDER BY (service_id, bucket_start)
+            """
+        )
+
+    ts = h0.strftime("%Y-%m-%d %H:%M:%S")
+    # Rollup only has the initial 10 rows from b0; a late batch b_late adds 6 more visible rows.
+    fact_rows = [(h0 + timedelta(minutes=i), b0) for i in range(10)] + [
+        (h0 + timedelta(minutes=20 + i), b_late) for i in range(6)
+    ]
+    session.query(
+        "INSERT INTO request_facts VALUES "
+        + ", ".join(
+            f"('svc-late', toDateTime64('{dt.strftime('%Y-%m-%d %H:%M:%S')}.000', 3, 'UTC'), '{bid}', 'visible')"
+            for dt, bid in fact_rows
+        )
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_effective VALUES "
+        f"('svc-late', toDateTime('{ts}', 'UTC'), 'misc', '{b0}', 'visible', 10)"
+    )
+    if scenario == "late_dirty_batch":
+        session.query(
+            "INSERT INTO request_insight_hourly_v2_repair_marker VALUES "
+            f"('svc-late', toDateTime('{ts}', 'UTC'), '{b0}', 1, 'v2:old', 2000)"
+        )
+        session.query(
+            f"INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-late', toDateTime('{ts}', 'UTC'), 3000)"
+        )
+    elif scenario == "legacy_built_at_zero":
+        # Empty dirty table, legacy marker with built_at=0 -> must still fall back to request_facts.
+        session.query(
+            "INSERT INTO request_insight_hourly_v2_repair_marker VALUES "
+            f"('svc-late', toDateTime('{ts}', 'UTC'), '{b0}', 1, 'old', 0)"
+        )
+    else:
+        session.query(
+            "INSERT INTO request_insight_hourly_v2_repair_marker VALUES "
+            f"('svc-late', toDateTime('{ts}', 'UTC'), '{b0}', 1, 'old')"
+        )
+
+    executed: list[str] = []
+
+    class _Client:
+        def execute(self, sql: str, params=None):
+            executed.append(sql)
+            bound = {
+                k: (_date_value(v) if isinstance(v, datetime) else str(v) if isinstance(v, UUID) else v)
+                for k, v in (params or {}).items()
+            }
+            return json.loads(str(session.query(sql, "JSON", params=bound)))["data"]
+
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", _Client)
+    monkeypatch.setattr(
+        "backend.high_scale._common.visible_publication_fence_sql",
+        lambda *a, **kw: "publication_state = 'visible'",
+    )
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    counts = accounting._clickhouse_row_counts_per_bucket({"name": f"svc-late-{scenario}"}, h0, end, "hour")
+    assert counts == {}
+    accounting._CLICKHOUSE_COUNTS_CACHE.clear()
+    counts = accounting._clickhouse_row_counts_per_bucket({"name": "svc-late"}, h0, end, "hour")
+    assert counts == {h0.strftime("%Y-%m-%dT%H"): 16}
+    assert any("FROM request_facts" in q for q in executed)
+    assert not any("request_insight_hourly_v2_effective" in q for q in executed)

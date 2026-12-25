@@ -2761,6 +2761,8 @@ def test_request_schema_defines_dimension_projection_and_hourly_rollup_v2() -> N
     assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair" in request_sql
     assert "ReplicatedReplacingMergeTree(repair_generation)" in request_sql
     assert "CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker" in request_sql
+    repair_marker = _create_body(request_sql, "request_insight_hourly_v2_repair_marker")
+    assert "\n    built_at UInt64 DEFAULT 0\n" in repair_marker
     assert "CREATE VIEW IF NOT EXISTS request_insight_hourly_v2_effective" in request_sql
     assert "r.repair_generation = m.repair_generation" in request_sql
     assert "\n    `_cf_cache` LowCardinality(String) DEFAULT '',\n" in _create_body(request_sql, "request_facts")

@@ -7,7 +7,7 @@ import random
 import re
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -220,6 +220,9 @@ class _BackfillClient:
         self.calls: list[str] = []
         self.writes: list[tuple[str, dict]] = []
         self.pending_repairs: dict[tuple[datetime, str, int], dict[str, int]] = {}
+        self.dirty_at: dict[datetime, int] = {}
+        self.on_dirty_read: Callable[[int], None] | None = None
+        self._dirty_reads = 0
 
     def execute(
         self,
@@ -231,6 +234,12 @@ class _BackfillClient:
         params = params or {}
         self.calls.append(sql)
         assert params["service_id"] == "svc-1" and "svc-1" not in sql
+        if "FROM request_aggregates_1h_v2_dirty" in sql:
+            self._dirty_reads += 1
+            if self.on_dirty_read is not None:
+                self.on_dirty_read(self._dirty_reads)
+            hour = params["h_start"]
+            return [{"dirty_at": self.dirty_at.get(hour, 0)}]
         if "range_start" in params:
             start, end = params["range_start"], params["range_end"]
             if "FROM request_facts" in sql:
@@ -253,28 +262,36 @@ class _BackfillClient:
                 for shape, count in shapes.items()
             ]
         assert params["hour_end"] - params["hour_start"] == timedelta(hours=1)
+        batch_ids = [
+            str(params[key])
+            for key in sorted(
+                (k for k in params if k == "batch_id" or k.startswith("batch_id_")),
+                key=lambda k: -1 if k == "batch_id" else int(k.removeprefix("batch_id_")),
+            )
+        ]
         if sql.startswith("INSERT"):
             self.writes.append((sql, params))
             hour = params["hour_start"]
-            batch_id = str(params["batch_id"])
             generation = int(params["repair_generation"])
             if "repair_marker" in sql:
-                replacement = self.pending_repairs.get((hour, batch_id, generation))
-                if replacement is None:
-                    self.rolled.setdefault(hour, {}).pop(batch_id, None)
-                else:
-                    self.rolled.setdefault(hour, {})[batch_id] = replacement
+                for batch_id in batch_ids:
+                    replacement = self.pending_repairs.get((hour, batch_id, generation))
+                    if replacement is None:
+                        self.rolled.setdefault(hour, {}).pop(batch_id, None)
+                    else:
+                        self.rolled.setdefault(hour, {})[batch_id] = replacement
             else:
-                count = self.raw.get(hour, {}).get(batch_id, 0)
-                self.pending_repairs[(hour, batch_id, generation)] = _full(count)
+                for batch_id in batch_ids:
+                    count = self.raw.get(hour, {}).get(batch_id, 0)
+                    self.pending_repairs[(hour, batch_id, generation)] = _full(count)
             return []
         hour = params["hour_start"]
         if "FROM request_facts" in sql:
-            target_batch = params.get("batch_id")
+            targets = set(batch_ids)
             return [
                 {"batch_id": b, "row_count": str(n), "source_checksum": f"rows:{n}"}
                 for b, n in self.raw.get(hour, {}).items()
-                if target_batch is None or b == str(target_batch)
+                if not targets or b in targets
             ]
         assert "FROM request_insight_hourly" in sql
         return [
@@ -341,6 +358,186 @@ def test_backfill_apply_replaces_only_batches_that_disagree_in_bounded_statement
     assert all(params["hour_start"] == _HOUR for _, params in client.writes)
 
 
+def test_source_checksum_sql_uses_direct_siphash64_versioned() -> None:
+    sql = rollup_backfill._source_checksum_sql()
+    assert "sipHash64(" in sql
+    assert "cityHash64" not in sql
+    assert "toString(tuple(" not in sql
+    assert sql.startswith("concat('v2:',")
+
+
+def test_apply_hour_chunks_batches_and_sets_built_at_only_on_final_chunk() -> None:
+    batch_ids = [str(uuid.UUID(int=i)) for i in range(1, 6)]
+    client = _BackfillClient(raw={_HOUR: dict.fromkeys(batch_ids, 3)}, rolled={})
+    client.dirty_at[_HOUR] = 5000
+    fixed_now = datetime.fromtimestamp(4.0, tz=UTC)
+    plan = rollup_backfill.HourPlan(
+        hour=_HOUR,
+        missing=batch_ids,
+        source_checksums={bid: f"v2:3:{idx}:1" for idx, bid in enumerate(batch_ids, start=1)},
+    )
+    rollup_backfill.apply_hour(client, "svc-1", plan, batch_size=2, repair_generation=9, now=fixed_now)
+    repairs = [(sql, params) for sql, params in client.writes if "request_insight_hourly_v2_repair (" in sql]
+    markers = [(sql, params) for sql, params in client.writes if "request_insight_hourly_v2_repair_marker" in sql]
+    assert len(repairs) == 3
+    assert len(markers) == 3
+    assert "batch_id IN (" in repairs[0][0]
+    assert "batch_id IN (" in repairs[1][0]
+    assert "batch_id = toUUID({batch_id:String})" in repairs[2][0]
+    assert markers[0][1]["built_at"] == 0
+    assert markers[1][1]["built_at"] == 0
+    # max(now_ms=4000, initial_dirty_at + 1=5001) == 5001
+    assert markers[2][1]["built_at"] == 5001
+
+
+def test_apply_hour_leaves_built_at_zero_when_dirty_at_advances_during_repair() -> None:
+    batch_ids = [str(uuid.UUID(int=1)), str(uuid.UUID(int=2))]
+    client = _BackfillClient(raw={_HOUR: dict.fromkeys(batch_ids, 4)}, rolled={})
+    client.dirty_at[_HOUR] = 1000
+
+    def bump_dirty(call_num: int) -> None:
+        if call_num == 2:
+            client.dirty_at[_HOUR] = 2000
+
+    client.on_dirty_read = bump_dirty
+    plan = rollup_backfill.HourPlan(
+        hour=_HOUR,
+        missing=batch_ids,
+        source_checksums={bid: f"v2:4:{idx}:1" for idx, bid in enumerate(batch_ids, start=1)},
+    )
+    rollup_backfill.apply_hour(
+        client,
+        "svc-1",
+        plan,
+        batch_size=10,
+        repair_generation=3,
+        now=datetime.fromtimestamp(5.0, tz=UTC),
+    )
+    markers = [params for sql, params in client.writes if "request_insight_hourly_v2_repair_marker" in sql]
+    assert len(markers) == 1
+    assert markers[0]["built_at"] == 0
+
+
+def test_seal_recent_hours_batches_source_checksum_verification() -> None:
+    batch_ids = [str(uuid.UUID(int=i)) for i in range(1, 5)]
+    client = _BackfillClient(raw={_HOUR: dict.fromkeys(batch_ids, 2)}, rolled={})
+    report = rollup_backfill.seal_recent_hours(
+        client,
+        "svc-1",
+        days=1,
+        skip_recent_hours=2,
+        batch_size=10,
+        max_hours=24,
+        now=_HOUR + timedelta(hours=2, minutes=40),
+        repair_generation_factory=lambda: 7,
+    )
+    assert report.rewritten == 1
+    verify_reads = [
+        sql
+        for sql in client.calls
+        if sql.startswith("SELECT ") and "FROM request_facts" in sql and "batch_id IN (" in sql
+    ]
+    assert len(verify_reads) == 2
+    assert len(client.writes) == 2
+
+
+def test_apply_hour_chdb_multibatch_repair_and_siphash64() -> None:
+    script = r"""
+import json
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import chdb
+
+from backend.core.clickhouse.params import _date_value
+from backend.high_scale.insights import rollup_backfill
+from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS fla_r37_apply")
+session.query("USE fla_r37_apply")
+for stmt in clickhouse_single_node_ddl():
+    session.query(stmt)
+
+hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=4)
+b1, b2, b3 = (str(UUID(int=i)) for i in (1, 2, 3))
+def _ts(minutes: int) -> str:
+    return (hour + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+session.query(
+    "INSERT INTO request_facts "
+    "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+    "line_ordinal, transform_version, batch_id, publication_state, country, client_ip, url, custom_fields, `_cf_status`) VALUES "
+    f"('svc-1', '{UUID(int=11)}', '{_ts(5)}', '{_ts(5)}', 'k1', 'v1', 1, 't', '{b1}', 'visible', 'US', '1.1.1.1', '/a', map('status', '200'), '200'), "
+    f"('svc-1', '{UUID(int=12)}', '{_ts(6)}', '{_ts(6)}', 'k1', 'v1', 2, 't', '{b1}', 'visible', 'US', '1.1.1.1', '/b', map('status', '404'), '404'), "
+    f"('svc-1', '{UUID(int=13)}', '{_ts(15)}', '{_ts(15)}', 'k2', 'v1', 1, 't', '{b2}', 'visible', 'GB', '2.2.2.2', '/c', map('status', '500'), '500'), "
+    f"('svc-1', '{UUID(int=14)}', '{_ts(25)}', '{_ts(25)}', 'k3', 'v1', 1, 't', '{b3}', 'visible', 'DE', '3.3.3.3', '/d', map('status', '200'), '200')"
+)
+session.query(
+    "INSERT INTO request_aggregates_1h_v2_dirty (service_id, bucket_start, dirty_at) VALUES "
+    f"('svc-1', '{_ts(0)}', 5000)"
+)
+
+class _ChdbClient:
+    def execute(self, sql, params=None, *, settings=None):
+        del settings
+        bound = {}
+        for k, v in (params or {}).items():
+            if isinstance(v, datetime):
+                ts = v.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+                if f"{{{k}:DateTime64(3)}}" in sql:
+                    sql = sql.replace(f"{{{k}:DateTime64(3)}}", f"toDateTime64('{ts}', 3, 'UTC')")
+                else:
+                    bound[k] = _date_value(v)
+            else:
+                bound[k] = str(v)
+        res = session.query(sql, "JSON", params=bound) if not sql.lstrip().startswith("INSERT") else session.query(sql, params=bound)
+        if sql.lstrip().startswith("INSERT"):
+            return []
+        return json.loads(str(res))["data"]
+
+client = _ChdbClient()
+plan = rollup_backfill.plan_hour(client, "svc-1", hour)
+assert sorted(plan.missing) == [b1, b2, b3], plan
+assert all(cs.startswith("v2:") for cs in plan.source_checksums.values()), plan.source_checksums
+
+rollup_backfill.apply_hour(
+    client,
+    "svc-1",
+    plan,
+    batch_size=2,
+    repair_generation=1,
+    now=datetime.fromtimestamp(4.0, tz=UTC),
+)
+
+markers = client.execute(
+    "SELECT toString(batch_id) AS batch_id, source_checksum, built_at "
+    "FROM request_insight_hourly_v2_repair_marker FINAL ORDER BY batch_id"
+)
+assert len(markers) == 3, markers
+by_batch = {r["batch_id"]: r for r in markers}
+assert by_batch[b1]["built_at"] == 0
+assert by_batch[b2]["built_at"] == 0
+assert by_batch[b3]["built_at"] == 5001
+assert {k: v["source_checksum"] for k, v in by_batch.items()} == plan.source_checksums
+
+eff = client.execute(
+    "SELECT toString(batch_id) AS batch_id, toUInt64(sum(row_count)) AS rows "
+    "FROM request_insight_hourly_v2_effective WHERE shape = 'misc' GROUP BY batch_id ORDER BY batch_id"
+)
+assert [(r["batch_id"], int(r["rows"])) for r in eff] == [(b1, 2), (b2, 1), (b3, 1)], eff
+repaired_cs = client.execute(
+    "SELECT toString(batch_id) AS batch_id, any(source_checksum) AS cs "
+    "FROM request_insight_hourly_v2_repair FINAL GROUP BY batch_id ORDER BY batch_id"
+)
+assert {r["batch_id"]: r["cs"] for r in repaired_cs} == plan.source_checksums
+
+verified = rollup_backfill.plan_hour(client, "svc-1", hour)
+assert verified.ok == [b1, b2, b3] and not verified.to_insert and not verified.to_delete
+print("CHDB_APPLY_HOUR_OK")
+"""
+    _run_chdb_script(script, marker="CHDB_APPLY_HOUR_OK")
+
+
 def test_backfill_is_resumable_and_bounded() -> None:
     done = _BackfillClient(raw={_HOUR: {_A: 5}}, rolled={_HOUR: {_A: _full(5)}})
     _run_backfill(done, apply=True)
@@ -396,6 +593,8 @@ class _ReplacementRaceClient:
         settings: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         params = params or {}
+        if "FROM request_aggregates_1h_v2_dirty" in sql:
+            return [{"dirty_at": 0}]
         if settings:
             self.tokens.append(settings["insert_deduplication_token"])
         if self.before_execute is not None:

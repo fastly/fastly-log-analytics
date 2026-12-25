@@ -17,12 +17,13 @@ import argparse
 import hashlib
 import re
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
 
+from backend.high_scale.hourly_rollup import HOURLY_V2_DIRTY_TABLE
 from backend.utils.date_utils import floor_utc_hour
 
 from .rollup import ROLLUP_INSERT_COLUMNS, ROLLUP_SHAPES, ROLLUP_TABLE, rollup_select_sql
@@ -153,6 +154,50 @@ def source_batch_checksum(client: _Client, service_id: str, hour: datetime, batc
     return str(rows[0]["source_checksum"]) if rows else "absent"
 
 
+def source_batch_checksums(
+    client: _Client,
+    service_id: str,
+    hour: datetime,
+    batch_ids: Sequence[str],
+) -> dict[str, str]:
+    normalized = list(dict.fromkeys(str(UUID(raw_batch_id)) for raw_batch_id in batch_ids))
+    if not normalized:
+        return {}
+    if len(normalized) == 1:
+        bid = normalized[0]
+        return {bid: source_batch_checksum(client, service_id, hour, bid)}
+    params: dict[str, Any] = {
+        "service_id": service_id,
+        "hour_start": hour,
+        "hour_end": hour + timedelta(hours=1),
+    }
+    placeholders: list[str] = []
+    for idx, bid in enumerate(normalized):
+        params[f"batch_id_{idx}"] = bid
+        placeholders.append(f"toUUID({{batch_id_{idx}:String}})")
+    rows = client.execute(
+        f"SELECT toString(batch_id) AS batch_id, {_source_checksum_sql()} AS source_checksum "
+        "FROM request_facts "
+        f"WHERE {_hour_range('event_timestamp')} AND batch_id IN ({', '.join(placeholders)}) "
+        "GROUP BY batch_id",
+        params,
+    )
+    found = {str(row["batch_id"]): str(row["source_checksum"]) for row in rows}
+    return {bid: found.get(bid, "absent") for bid in normalized}
+
+
+def _read_hour_dirty_at(client: _Client, service_id: str, hour_start: datetime) -> int:
+    rows = (
+        client.execute(
+            f"SELECT max(dirty_at) AS dirty_at FROM {HOURLY_V2_DIRTY_TABLE} "
+            "WHERE service_id={service_id:String} AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')})",
+            {"service_id": service_id, "h_start": floor_utc_hour(hour_start.astimezone(UTC))},
+        )
+        or []
+    )
+    return int(rows[0].get("dirty_at") or 0) if rows else 0
+
+
 def plan_hours(client: _Client, service_id: str, hours: Sequence[datetime]) -> list[HourPlan]:
     """Plan a retained-history migration with two aggregate reads instead of one pair per hour."""
     if not hours:
@@ -192,29 +237,46 @@ def plan_hours(client: _Client, service_id: str, hours: Sequence[datetime]) -> l
 
 
 def _source_checksum_sql() -> str:
+    # v2 checksum hashes columns directly with sipHash64 to avoid per-row toString(tuple(...)) allocations.
     source = (
-        "cityHash64(toString(tuple(publication_state, url, country, "
+        "sipHash64(publication_state, url, country, "
         "custom_fields['status'], custom_fields['cache'], custom_fields['transport'], custom_fields['ost'], "
         "custom_fields['p_type'], custom_fields['method'], custom_fields['c_type'], custom_fields['c_speed'], "
         "custom_fields['city'], custom_fields['region'], custom_fields['asn'], custom_fields['ua'], "
-        "custom_fields['referer'], custom_fields['waf_sig'], custom_fields['sample_prob'])))"
+        "custom_fields['referer'], custom_fields['waf_sig'], custom_fields['sample_prob'])"
     )
-    return f"concat(toString(count()), ':', toString(sum({source})), ':', toString(groupBitXor({source})))"
+    return f"concat('v2:', toString(count()), ':', toString(sum({source})), ':', toString(groupBitXor({source})))"
 
 
 def _deduplication_token(
     service_id: str,
     hour: datetime,
-    batch_id: str,
-    source_checksum: str,
+    batch_items: Sequence[tuple[str, str]],
     repair_generation: int,
     operation: str,
 ) -> str:
-    value = (
-        f"insights-v2-repair:{operation}:{service_id}:{hour.isoformat()}:{batch_id}:"
-        f"{source_checksum}:{repair_generation}"
-    )
+    if len(batch_items) == 1:
+        batch_id, source_checksum = batch_items[0]
+        body = f"{batch_id}:{source_checksum}"
+    else:
+        body = ",".join(f"{batch_id}={source_checksum}" for batch_id, source_checksum in batch_items)
+    value = f"insights-v2-repair:{operation}:{service_id}:{hour.isoformat()}:{body}:{repair_generation}"
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _build_batch_params(
+    chunk: Sequence[str],
+    source_checksums: Mapping[str, str],
+) -> tuple[dict[str, str], list[str], list[str]]:
+    batch_params: dict[str, str] = {}
+    id_exprs: list[str] = []
+    cs_exprs: list[str] = []
+    for idx, batch_id in enumerate(chunk):
+        batch_params[f"batch_id_{idx}"] = batch_id
+        batch_params[f"source_checksum_{idx}"] = source_checksums.get(batch_id, "absent")
+        id_exprs.append(f"toUUID({{batch_id_{idx}:String}})")
+        cs_exprs.append(f"{{source_checksum_{idx}:String}}")
+    return batch_params, id_exprs, cs_exprs
 
 
 def apply_hour(
@@ -226,66 +288,151 @@ def apply_hour(
     repair_generation: int = 0,
     before_mutation: Callable[[], object] | None = None,
     source_checksum_reader: Callable[[str], str] | None = None,
+    source_checksums_reader: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
+    now: datetime | None = None,
 ) -> None:
     if repair_generation < 0:
         raise ValueError("repair_generation must be non-negative")
-    for raw_batch_id in plan.to_delete + plan.missing:
-        batch_id = str(UUID(raw_batch_id))
-        source_checksum = plan.source_checksums.get(batch_id, "absent")
-        params = {
-            "service_id": service_id,
-            "hour_start": plan.hour,
-            "hour_end": plan.hour + timedelta(hours=1),
-            "batch_id": batch_id,
-            "repair_generation": repair_generation,
-            "source_checksum": source_checksum,
-        }
-        expected_source_checksum = source_checksum
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    repair_batches = list(dict.fromkeys(str(UUID(raw_batch_id)) for raw_batch_id in plan.to_delete + plan.missing))
+    if not repair_batches:
+        return
+    expected_checksums = {bid: plan.source_checksums.get(bid, "absent") for bid in repair_batches}
+    insert_set = {str(UUID(raw_batch_id)) for raw_batch_id in plan.to_insert}
+    hour_end = plan.hour + timedelta(hours=1)
+    initial_dirty_at = _read_hour_dirty_at(client, service_id, plan.hour)
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    candidate_built_at = max(1, int(current.timestamp() * 1000), initial_dirty_at + 1)
 
-        def verify_source_snapshot() -> None:
-            if source_checksum_reader is None:
-                return
-            actual = source_checksum_reader(batch_id)
-            if actual != expected_source_checksum:
+    def verify_source_snapshot(target_batches: Sequence[str]) -> None:
+        if source_checksums_reader is not None:
+            actuals = source_checksums_reader(target_batches)
+            for batch_id in target_batches:
+                if actuals.get(batch_id, "absent") != expected_checksums[batch_id]:
+                    raise RuntimeError(
+                        f"Insights repair source snapshot changed for {service_id} at {plan.hour:%FT%TZ}"
+                    )
+            return
+        if source_checksum_reader is None:
+            return
+        for batch_id in target_batches:
+            if source_checksum_reader(batch_id) != expected_checksums[batch_id]:
                 raise RuntimeError(f"Insights repair source snapshot changed for {service_id} at {plan.hour:%FT%TZ}")
 
-        if batch_id in plan.to_insert:
+    for start_idx in range(0, len(repair_batches), batch_size):
+        chunk = repair_batches[start_idx : start_idx + batch_size]
+        is_last_chunk = start_idx + batch_size >= len(repair_batches)
+        insert_chunk = [bid for bid in chunk if bid in insert_set]
+
+        if insert_chunk:
             if before_mutation is not None:
                 before_mutation()
-            verify_source_snapshot()
-            where = f"{_hour_range('event_timestamp')} AND batch_id = toUUID({{batch_id:String}})"
+            verify_source_snapshot(insert_chunk)
+            insert_items = [(bid, expected_checksums[bid]) for bid in insert_chunk]
+            if len(insert_chunk) == 1:
+                batch_id, source_checksum = insert_items[0]
+                insert_params: dict[str, Any] = {
+                    "service_id": service_id,
+                    "hour_start": plan.hour,
+                    "hour_end": hour_end,
+                    "batch_id": batch_id,
+                    "repair_generation": repair_generation,
+                    "source_checksum": source_checksum,
+                }
+                where = f"{_hour_range('event_timestamp')} AND batch_id = toUUID({{batch_id:String}})"
+                insert_sql = (
+                    f"INSERT INTO {ROLLUP_REPAIR_TABLE} "
+                    f"({ROLLUP_INSERT_COLUMNS}, repair_generation, source_checksum) "
+                    f"SELECT *, {{repair_generation:UInt64}}, {{source_checksum:String}} "
+                    f"FROM ({rollup_select_sql(where)})"
+                )
+            else:
+                batch_params, id_exprs, cs_exprs = _build_batch_params(insert_chunk, expected_checksums)
+                insert_params = {
+                    "service_id": service_id,
+                    "hour_start": plan.hour,
+                    "hour_end": hour_end,
+                    "repair_generation": repair_generation,
+                    **batch_params,
+                }
+                in_sql = ", ".join(id_exprs)
+                cs_sql = ", ".join(cs_exprs)
+                where = f"{_hour_range('event_timestamp')} AND batch_id IN ({in_sql})"
+                insert_sql = (
+                    f"INSERT INTO {ROLLUP_REPAIR_TABLE} "
+                    f"({ROLLUP_INSERT_COLUMNS}, repair_generation, source_checksum) "
+                    f"SELECT r.*, {{repair_generation:UInt64}}, "
+                    f"transform(r.batch_id, [{in_sql}], [{cs_sql}], 'absent') "
+                    f"FROM ({rollup_select_sql(where)}) AS r"
+                )
             client.execute(
-                f"INSERT INTO {ROLLUP_REPAIR_TABLE} "
-                f"({ROLLUP_INSERT_COLUMNS}, repair_generation, source_checksum) "
-                f"SELECT *, {{repair_generation:UInt64}}, {{source_checksum:String}} "
-                f"FROM ({rollup_select_sql(where)})",
-                params,
+                insert_sql,
+                insert_params,
                 settings={
                     "insert_deduplication_token": _deduplication_token(
                         service_id,
                         plan.hour,
-                        batch_id,
-                        source_checksum,
+                        insert_items,
                         repair_generation,
                         "rows",
                     )
                 },
             )
+
         if before_mutation is not None:
             before_mutation()
-        verify_source_snapshot()
+        verify_source_snapshot(chunk)
+        # Only the final chunk may advance built_at, and only if dirty_at stayed unchanged during repair.
+        chunk_built_at = 0
+        if is_last_chunk and _read_hour_dirty_at(client, service_id, plan.hour) == initial_dirty_at:
+            chunk_built_at = candidate_built_at
+        marker_items = [(bid, expected_checksums[bid]) for bid in chunk]
+        if len(chunk) == 1:
+            batch_id, source_checksum = marker_items[0]
+            marker_params: dict[str, Any] = {
+                "service_id": service_id,
+                "hour_start": plan.hour,
+                "hour_end": hour_end,
+                "batch_id": batch_id,
+                "repair_generation": repair_generation,
+                "source_checksum": source_checksum,
+                "built_at": chunk_built_at,
+            }
+            marker_sql = (
+                f"INSERT INTO {ROLLUP_REPAIR_MARKER_TABLE} "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) "
+                "SELECT {service_id:String}, {hour_start:DateTime64(3)}, toUUID({batch_id:String}), "
+                "{repair_generation:UInt64}, {source_checksum:String}, {built_at:UInt64}"
+            )
+        else:
+            batch_params, id_exprs, cs_exprs = _build_batch_params(chunk, expected_checksums)
+            marker_params = {
+                "service_id": service_id,
+                "hour_start": plan.hour,
+                "hour_end": hour_end,
+                "repair_generation": repair_generation,
+                "built_at": chunk_built_at,
+                **batch_params,
+            }
+            pairs_sql = ", ".join(
+                f"({id_expr}, {cs_expr})" for id_expr, cs_expr in zip(id_exprs, cs_exprs, strict=True)
+            )
+            marker_sql = (
+                f"INSERT INTO {ROLLUP_REPAIR_MARKER_TABLE} "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) "
+                "SELECT {service_id:String}, {hour_start:DateTime64(3)}, p.1, "
+                "{repair_generation:UInt64}, p.2, {built_at:UInt64} "
+                f"FROM (SELECT arrayJoin([{pairs_sql}]) AS p)"
+            )
         client.execute(
-            f"INSERT INTO {ROLLUP_REPAIR_MARKER_TABLE} "
-            "(service_id, bucket_start, batch_id, repair_generation, source_checksum) "
-            "SELECT {service_id:String}, {hour_start:DateTime64(3)}, toUUID({batch_id:String}), "
-            "{repair_generation:UInt64}, {source_checksum:String}",
-            params,
+            marker_sql,
+            marker_params,
             settings={
                 "insert_deduplication_token": _deduplication_token(
                     service_id,
                     plan.hour,
-                    batch_id,
-                    source_checksum,
+                    marker_items,
                     repair_generation,
                     "marker",
                 )
@@ -341,8 +488,11 @@ def seal_recent_hours(
         if max_hours is not None and rewritten >= max_hours:
             break
 
-        def _read_source_checksum(batch_id: str, hour_start: datetime = plan.hour) -> str:
-            return source_batch_checksum(client, service_id, hour_start, batch_id)
+        def _read_source_checksums(
+            batch_ids: Sequence[str],
+            hour_start: datetime = plan.hour,
+        ) -> dict[str, str]:
+            return source_batch_checksums(client, service_id, hour_start, batch_ids)
 
         apply_hour(
             client,
@@ -350,7 +500,8 @@ def seal_recent_hours(
             plan,
             batch_size,
             repair_generation=repair_generation_factory(),
-            source_checksum_reader=_read_source_checksum,
+            source_checksums_reader=_read_source_checksums,
+            now=now,
         )
         rewritten += 1
     return SealReport(scanned=len(plans), rewritten=rewritten, skipped_clean=skipped_clean, plans=tuple(plans))
