@@ -1109,7 +1109,9 @@ def test_origin_and_dashboard_wave1a_v2_parity_on_chdb(monkeypatch: pytest.Monke
             hs_dashboard._field_sql_column("status", table="request_facts_v2") == "ifNull(toString(`_cf_status`), '')"
         )
         assert hs_dashboard._field_sql_column("edge", table="request_facts_v2").startswith("multiIf(`_cf_edge` = 1")
-        assert hs_dashboard._field_sql_column("ttl", table="request_facts_v2").startswith("if(isFinite(`_cf_ttl`)")
+        assert hs_dashboard._field_sql_column("ttl", table="request_facts_v2").startswith(
+            "ifNull(if(isFinite(`_cf_ttl`)"
+        )
         assert hs_dashboard._field_sql_column("cache", table="request_facts_v2") == "custom_fields['cache']"
         assert hs_dashboard._field_sql_column("tenant_id", table="request_facts_v2") == "custom_fields['tenant_id']"
 
