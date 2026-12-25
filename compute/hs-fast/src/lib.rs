@@ -1,6 +1,7 @@
 //! Native high-scale ClickHouse RowBinary + zstd encoder for request_facts batches.
 
 mod blake2b;
+mod derived_rb;
 mod phase_b;
 mod projections;
 mod sha1;
@@ -13,7 +14,6 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::slice;
-use std::sync::Mutex;
 
 const MAX_JSON_DEPTH: usize = 128;
 
@@ -72,7 +72,7 @@ pub struct HsFastHandle {
     vcl_enum_decode: Vec<(String, AHashMap<String, String>)>,
     projection_keys: AHashSet<String>,
     projection_config: Option<ProjectionConfig>,
-    compressor: Mutex<zstd::bulk::Compressor<'static>>,
+    zstd_level: i32,
 }
 
 #[derive(Deserialize)]
@@ -822,7 +822,7 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
         Some(raw) => Some(ProjectionConfig::from_json(raw)?),
         None => None,
     };
-    let compressor = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
+    let _ = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
     Ok(HsFastHandle {
         event_ns,
         key_meta,
@@ -849,7 +849,7 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
             .collect(),
         projection_keys: cfg.projection_keys.into_iter().collect(),
         projection_config,
-        compressor: Mutex::new(compressor),
+        zstd_level: cfg.zstd_level,
     })
 }
 
@@ -1141,23 +1141,22 @@ fn encode_with_handle(
         );
     }
 
-    let mut zstd_out = Vec::with_capacity(zstd::zstd_safe::compress_bound(rb.len()));
-    let mut compressor = handle.compressor.lock().map_err(|_| "zstd_lock_poisoned")?;
-    compressor
-        .compress_to_buffer(&rb, &mut zstd_out)
-        .map_err(|_| "zstd_compress_failed")?;
-    Ok(zstd_out)
+    derived_rb::compress_zstd(handle.zstd_level, &rb)
 }
 
 pub(crate) const FINALIZE_FLAG_EMIT_V2: u32 = 1 << 0;
 pub(crate) const FINALIZE_FLAG_EMIT_PROJECTIONS: u32 = 1 << 1;
 pub(crate) const FINALIZE_FLAG_EMIT_ASSETS_ROLLUP: u32 = 1 << 2;
-const ALL_FINALIZE_FLAGS: u32 =
+pub(crate) const FINALIZE_FLAG_EMIT_DERIVED_RB: u32 = 1 << 3;
+pub(crate) const FINALIZE_FLAG_OMIT_PROJECTIONS_JSON: u32 = 1 << 4;
+const ALL_FINALIZE_FLAGS_V6: u32 =
     FINALIZE_FLAG_EMIT_V2 | FINALIZE_FLAG_EMIT_PROJECTIONS | FINALIZE_FLAG_EMIT_ASSETS_ROLLUP;
+const ALL_FINALIZE_FLAGS_V7: u32 =
+    ALL_FINALIZE_FLAGS_V6 | FINALIZE_FLAG_EMIT_DERIVED_RB | FINALIZE_FLAG_OMIT_PROJECTIONS_JSON;
 
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    6
+    7
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
@@ -1618,7 +1617,7 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v6(
         || source_indices_len == 0
         || batch_uuid_16.is_null()
         || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
-        || (flags & !ALL_FINALIZE_FLAGS) != 0
+        || (flags & !ALL_FINALIZE_FLAGS_V6) != 0
         || out_ptr.is_null()
         || out_len.is_null()
     {
@@ -1641,6 +1640,86 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v6(
         source_indices,
         &batch_uuid_raw,
         ngwaf_bytes,
+        &[],
+        max_chunk_bytes,
+        flags,
+    ) {
+        Ok(envelope) => {
+            write_owned_buf(envelope, out_ptr, out_len);
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
+/// Phase C/D step 2 (ABI v7): adds optional pre-encoded RowBinary+zstd chunks and canonical
+/// SHA-256 batch digests for derived aggregate tables and `cmcd_projection_facts` (`bit 3`),
+/// plus optional omission of JSON `projections`/`cmcd_events` payloads (`bit 4`).
+///
+/// Envelope: `[meta_len: u32 LE][meta_json][v1_zstd_0..][v2_zstd_0..][derived_zstd_0..]`.
+///
+/// # Safety
+/// `handle` and `prepared` must be live pointers, `source_indices_ptr` must be valid for
+/// `source_indices_len` entries, `batch_uuid_16` must point to 16 bytes, `ngwaf_map_ptr` and
+/// `derived_batch_uuids_ptr` may be null if their lengths are 0, and `out_ptr`/`out_len` must be writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_finalize_request_batch_v7(
+    handle: *const HsFastHandle,
+    prepared: *const HsFastPreparedBatch,
+    source_indices_ptr: *const usize,
+    source_indices_len: usize,
+    batch_uuid_16: *const u8,
+    ngwaf_map_ptr: *const u8,
+    ngwaf_map_len: usize,
+    derived_batch_uuids_ptr: *const u8,
+    derived_batch_uuids_len: usize,
+    max_chunk_bytes: usize,
+    flags: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
+    let emit_derived_rb = (flags & FINALIZE_FLAG_EMIT_DERIVED_RB) != 0;
+    let omit_proj_json = (flags & FINALIZE_FLAG_OMIT_PROJECTIONS_JSON) != 0;
+    if handle.is_null()
+        || prepared.is_null()
+        || source_indices_ptr.is_null()
+        || source_indices_len == 0
+        || batch_uuid_16.is_null()
+        || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
+        || (derived_batch_uuids_ptr.is_null() && derived_batch_uuids_len > 0)
+        || (flags & !ALL_FINALIZE_FLAGS_V7) != 0
+        || (emit_derived_rb && !emit_projections)
+        || (omit_proj_json && !emit_derived_rb)
+        || out_ptr.is_null()
+        || out_len.is_null()
+    {
+        return 1;
+    }
+    *out_ptr = std::ptr::null_mut();
+    *out_len = 0;
+
+    let source_indices = slice::from_raw_parts(source_indices_ptr, source_indices_len);
+    let uuid_slice = slice::from_raw_parts(batch_uuid_16, 16);
+    let batch_uuid_raw: [u8; 16] = uuid_slice.try_into().unwrap();
+    let ngwaf_bytes = if ngwaf_map_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ngwaf_map_ptr, ngwaf_map_len)
+    };
+    let derived_bytes = if derived_batch_uuids_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(derived_batch_uuids_ptr, derived_batch_uuids_len)
+    };
+    match phase_b::finalize_request_batch(
+        &*handle,
+        &*prepared,
+        source_indices,
+        &batch_uuid_raw,
+        ngwaf_bytes,
+        derived_bytes,
         max_chunk_bytes,
         flags,
     ) {
@@ -1715,8 +1794,8 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_6() {
-        assert_eq!(hs_fast_version(), 6);
+    fn hs_fast_abi_version_is_7() {
+        assert_eq!(hs_fast_version(), 7);
     }
 
     #[test]

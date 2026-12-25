@@ -184,10 +184,13 @@ def _find_library() -> Path | None:
     return None
 
 
-_HS_FAST_ABI_VERSION = 6
+_HS_FAST_ABI_VERSION = 7
+_SUPPORTED_ABI_VERSIONS = (6, 7)
 FINALIZE_FLAG_EMIT_V2 = 1 << 0
 FINALIZE_FLAG_EMIT_PROJECTIONS = 1 << 1
 FINALIZE_FLAG_EMIT_ASSETS_ROLLUP = 1 << 2
+FINALIZE_FLAG_EMIT_DERIVED_RB = 1 << 3
+FINALIZE_FLAG_OMIT_PROJECTIONS_JSON = 1 << 4
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_CHUNK_BYTES = 17 * 512 * 1024
 _NGWAF_CORE_AND_EXTRA_PROJECTION_KEYS = (
@@ -363,7 +366,7 @@ def _build_handle_config_bytes() -> bytes:
     )
 
 
-def _bind_abi(lib: ctypes.CDLL) -> None:
+def _bind_abi(lib: ctypes.CDLL, abi_version: int = _HS_FAST_ABI_VERSION) -> None:
     lib.hs_fast_free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
     lib.hs_fast_free.restype = None
     lib.hs_fast_handle_create.argtypes = [
@@ -433,6 +436,23 @@ def _bind_abi(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.hs_fast_finalize_request_batch_v6.restype = ctypes.c_int32
+    if abi_version >= 7:
+        lib.hs_fast_finalize_request_batch_v7.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.hs_fast_finalize_request_batch_v7.restype = ctypes.c_int32
 
 
 def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
@@ -454,10 +474,11 @@ def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
             lib = ctypes.CDLL(str(path))
             lib.hs_fast_version.argtypes = []
             lib.hs_fast_version.restype = ctypes.c_uint32
-            if lib.hs_fast_version() != _HS_FAST_ABI_VERSION:
-                logger.warning("hs_fast library %s has unsupported ABI version", path)
+            abi_version = int(lib.hs_fast_version())
+            if abi_version not in _SUPPORTED_ABI_VERSIONS:
+                logger.warning("hs_fast library %s has unsupported ABI version %s", path, abi_version)
                 return None
-            _bind_abi(lib)
+            _bind_abi(lib, abi_version)
             cfg_bytes = _build_handle_config_bytes()
             handle = ctypes.c_void_p()
             rc = lib.hs_fast_handle_create(cfg_bytes, len(cfg_bytes), ctypes.byref(handle))
@@ -466,12 +487,17 @@ def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
                 return None
             _LIB = lib
             _HANDLE = handle
-            logger.info("Loaded native hs_fast encoder from %s", path)
+            logger.info("Loaded native hs_fast encoder (ABI v%d) from %s", abi_version, path)
         except OSError as exc:
             logger.debug("hs_fast library unavailable (%s); using Python encoder", exc)
             _LIB = None
             _HANDLE = None
         return (_LIB, _HANDLE) if _LIB is not None and _HANDLE is not None else None
+
+
+def native_abi_version() -> int:
+    loaded = _load_library()
+    return int(loaded[0].hs_fast_version()) if loaded is not None else 0
 
 
 def native_available() -> bool:
@@ -678,9 +704,11 @@ class PreparedRequestBatch:
         sources: tuple[PreparedSourceInfo, ...],
         waf_req_ids: tuple[str, ...],
         deferred_from_index: int | None,
+        abi_version: int = _HS_FAST_ABI_VERSION,
     ) -> None:
         self._lib = lib
         self._handle = handle
+        self._abi_version = abi_version
         self._prepared_free = lib.hs_fast_prepared_batch_free
         self._ptr: ctypes.c_void_p | None = ptr
         self._lock = threading.Lock()
@@ -733,8 +761,22 @@ class PreparedRequestObject:
 
 
 @dataclass(frozen=True)
+class PreEncodedDerivedTable:
+    """Pre-encoded zstd RowBinary chunk and canonical SHA-256 digest for an aggregate or CMCD table."""
+
+    domain: str
+    rb_zstd: bytes
+    uncomp_bytes: int
+    row_count: int
+    digest: str
+    min_ts: datetime
+    max_ts: datetime
+    touched_hours: tuple[datetime, ...] = ()
+
+
+@dataclass(frozen=True)
 class FinalizedRequestObject:
-    """Outputs of Phase B/C step 2: pre-split zstd RowBinary chunks, digest, bounds, and projections or slim dicts."""
+    """Outputs of Phase B/C/D step 2: pre-split zstd RowBinary chunks, digest, bounds, projections, and derived RB."""
 
     rb_zstd_chunks: tuple[tuple[bytes, int], ...]
     chunk_uncomp_bytes: tuple[int, ...]
@@ -747,6 +789,7 @@ class FinalizedRequestObject:
     chunk_uncomp_bytes_v2: tuple[int, ...] = ()
     projections: RequestProjections | None = None
     cmcd_events: list[dict[str, Any]] = field(default_factory=list)
+    derived_rb: dict[str, PreEncodedDerivedTable] = field(default_factory=dict)
 
 
 def _take_native_bytes(lib: ctypes.CDLL, ptr: ctypes.c_void_p, length: ctypes.c_size_t) -> bytes:
@@ -859,6 +902,7 @@ def prepare_request_batch(
         sources=tuple(prepared_sources),
         waf_req_ids=waf_ids,
         deferred_from_index=deferred_from,
+        abi_version=int(lib.hs_fast_version()),
     )
 
 
@@ -925,13 +969,22 @@ def finalize_request_batch(
     emit_v2: bool = False,
     emit_projections: bool = False,
     emit_assets_rollup: bool = False,
+    derived_batch_uuids: Mapping[str, str] | None = None,
+    omit_projections_json: bool = False,
 ) -> FinalizedRequestObject | None:
-    """Run Phase B/C step 2 in Rust for surviving ``source_indices`` without re-preparing."""
+    """Run Phase B/C/D step 2 in Rust for surviving ``source_indices`` without re-preparing."""
     ptr = prepared._ptr
     if ptr is None or not ptr.value:
         raise ValueError("PreparedRequestBatch is already closed")
     if not source_indices:
         raise ValueError("source_indices must be non-empty")
+    want_derived = derived_batch_uuids is not None
+    if want_derived and not emit_projections:
+        raise ValueError("derived_batch_uuids requires emit_projections=True")
+    if omit_projections_json and not want_derived:
+        raise ValueError("omit_projections_json requires derived_batch_uuids")
+    if (want_derived or omit_projections_json) and prepared._abi_version < 7:
+        return None
     indices_arr = (ctypes.c_size_t * len(source_indices))(*source_indices)
     batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
     ngwaf_bytes = _fast_to_json({str(k): list(v) for k, v in ngwaf_bots.items()}) if ngwaf_bots else b""
@@ -942,21 +995,45 @@ def finalize_request_batch(
         flags |= FINALIZE_FLAG_EMIT_PROJECTIONS
     if emit_projections and emit_assets_rollup:
         flags |= FINALIZE_FLAG_EMIT_ASSETS_ROLLUP
+    if want_derived:
+        flags |= FINALIZE_FLAG_EMIT_DERIVED_RB
+    if omit_projections_json:
+        flags |= FINALIZE_FLAG_OMIT_PROJECTIONS_JSON
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
-    rc = prepared._lib.hs_fast_finalize_request_batch_v6(
-        prepared._handle,
-        ptr,
-        indices_arr,
-        len(source_indices),
-        batch_uuid_bytes,
-        ngwaf_bytes if ngwaf_bytes else None,
-        len(ngwaf_bytes),
-        max(0, int(max_chunk_bytes)),
-        flags,
-        ctypes.byref(out_ptr),
-        ctypes.byref(out_len),
-    )
+    if prepared._abi_version >= 7:
+        derived_bytes = (
+            _fast_to_json({str(k): str(v) for k, v in derived_batch_uuids.items()}) if derived_batch_uuids else b""
+        )
+        rc = prepared._lib.hs_fast_finalize_request_batch_v7(
+            prepared._handle,
+            ptr,
+            indices_arr,
+            len(source_indices),
+            batch_uuid_bytes,
+            ngwaf_bytes if ngwaf_bytes else None,
+            len(ngwaf_bytes),
+            derived_bytes if derived_bytes else None,
+            len(derived_bytes),
+            max(0, int(max_chunk_bytes)),
+            flags,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+        )
+    else:
+        rc = prepared._lib.hs_fast_finalize_request_batch_v6(
+            prepared._handle,
+            ptr,
+            indices_arr,
+            len(source_indices),
+            batch_uuid_bytes,
+            ngwaf_bytes if ngwaf_bytes else None,
+            len(ngwaf_bytes),
+            max(0, int(max_chunk_bytes)),
+            flags,
+            ctypes.byref(out_ptr),
+            ctypes.byref(out_len),
+        )
     if rc != 0 or not out_ptr.value:
         _take_native_bytes(prepared._lib, out_ptr, out_len)
         return None
@@ -984,12 +1061,49 @@ def finalize_request_batch(
             chunks_v2.append((envelope[offset : offset + zlen], int(entry["row_count"])))
             uncomp_sizes_v2.append(int(entry["uncomp_bytes"]))
             offset += zlen
+    derived_rb: dict[str, PreEncodedDerivedTable] = {}
+    if "derived_rb" in meta:
+        for entry in meta["derived_rb"]:
+            zlen = int(entry["zstd_len"])
+            domain = str(entry["domain"])
+            hours_raw = entry.get("touched_hours_ms")
+            hours = tuple(_EPOCH + timedelta(milliseconds=int(ms)) for ms in hours_raw) if hours_raw else ()
+            derived_rb[domain] = PreEncodedDerivedTable(
+                domain=domain,
+                rb_zstd=envelope[offset : offset + zlen],
+                uncomp_bytes=int(entry["uncomp_bytes"]),
+                row_count=int(entry["row_count"]),
+                digest=str(entry["digest"]),
+                min_ts=_EPOCH + timedelta(milliseconds=int(entry["min_ts_ms"])),
+                max_ts=_EPOCH + timedelta(milliseconds=int(entry["max_ts_ms"])),
+                touched_hours=hours,
+            )
+            offset += zlen
     if offset != len(envelope):
         return None
     min_ms = meta["min_ts_ms"]
     max_ms = meta["max_ts_ms"]
     if emit_projections:
-        if "slim_rows" in meta or "projections" not in meta or "cmcd_events" not in meta:
+        if "slim_rows" in meta:
+            return None
+        if omit_projections_json:
+            if "projections" in meta or "cmcd_events" in meta:
+                return None
+            return FinalizedRequestObject(
+                rb_zstd_chunks=tuple(chunks),
+                chunk_uncomp_bytes=tuple(uncomp_sizes),
+                digest=str(meta["digest"]),
+                row_count=int(meta["row_count"]),
+                min_ts=None if min_ms is None else _EPOCH + timedelta(milliseconds=int(min_ms)),
+                max_ts=None if max_ms is None else _EPOCH + timedelta(milliseconds=int(max_ms)),
+                slim_rows=[],
+                rb_zstd_chunks_v2=tuple(chunks_v2),
+                chunk_uncomp_bytes_v2=tuple(uncomp_sizes_v2),
+                projections=None,
+                cmcd_events=[],
+                derived_rb=derived_rb,
+            )
+        if "projections" not in meta or "cmcd_events" not in meta:
             return None
         return FinalizedRequestObject(
             rb_zstd_chunks=tuple(chunks),
@@ -1003,6 +1117,7 @@ def finalize_request_batch(
             chunk_uncomp_bytes_v2=tuple(uncomp_sizes_v2),
             projections=_build_request_projections_from_native(meta["projections"]),
             cmcd_events=meta["cmcd_events"],
+            derived_rb=derived_rb,
         )
     return FinalizedRequestObject(
         rb_zstd_chunks=tuple(chunks),
@@ -1026,6 +1141,8 @@ def finalize_request_object(
     emit_v2: bool = False,
     emit_projections: bool = False,
     emit_assets_rollup: bool = False,
+    derived_batch_uuids: Mapping[str, str] | None = None,
+    omit_projections_json: bool = False,
 ) -> FinalizedRequestObject | None:
     """Single-source wrapper around ``finalize_request_batch``."""
     return finalize_request_batch(
@@ -1037,4 +1154,6 @@ def finalize_request_object(
         emit_v2=emit_v2,
         emit_projections=emit_projections,
         emit_assets_rollup=emit_assets_rollup,
+        derived_batch_uuids=derived_batch_uuids,
+        omit_projections_json=omit_projections_json,
     )

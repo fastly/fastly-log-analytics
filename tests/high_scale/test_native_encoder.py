@@ -269,7 +269,7 @@ def test_native_encoder_preserves_normalization_and_ngwaf_enrichment() -> None:
     _assert_parity(rows)
 
 
-@pytest.mark.parametrize("abi_version", [1, 2, 3, 4, 5, 7])
+@pytest.mark.parametrize("abi_version", [1, 2, 3, 4, 5, 8])
 def test_load_library_rejects_mismatched_abi_version(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, abi_version: int
 ) -> None:

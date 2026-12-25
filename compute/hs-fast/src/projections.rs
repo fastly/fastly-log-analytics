@@ -1,11 +1,15 @@
 //! Phase C single-pass fused request projection builder matching `backend/high_scale/request_projections.py`.
 
 use crate::blake2b::blake2b_64_be;
+use crate::derived_rb::{
+    finalize_derived_output, write_rb_arr_f64, write_rb_arr_u32, write_rb_dt_s, write_rb_f64,
+    write_rb_opt_f64, DerivedRbOutput, DigestWriter,
+};
 use crate::phase_b::{
     json_scalar_to_py_str, normalize_cc_flags, normalize_content_type, normalize_resp_vary,
     try_py_float, write_json_str, write_pydantic_float, JsonValue, NgwafEntry, PreparedRow,
 };
-use crate::{format_i64_stack, format_u64_stack, HsFastHandle};
+use crate::{format_i64_stack, format_u64_stack, write_str, HsFastHandle};
 use ahash::{AHashMap, AHashSet};
 use serde::Deserialize;
 use std::collections::BinaryHeap;
@@ -306,7 +310,7 @@ fn trim_ascii_ws(s: &str) -> &str {
 }
 
 #[inline]
-fn py_strip(s: &str) -> &str {
+pub(crate) fn py_strip(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\x1c'..='\x1f'))
 }
 
@@ -1324,276 +1328,606 @@ impl<'a> ProjectionAccumulator<'a> {
         Ok(())
     }
 
-    pub(crate) fn write_json(mut self, out: &mut Vec<u8>) {
+    pub(crate) fn finish(
+        mut self,
+        mut json_out: Option<&mut Vec<u8>>,
+        derived_uuids: &AHashMap<String, [u8; 16]>,
+        service_id: &str,
+        zstd_level: i32,
+    ) -> Result<Vec<DerivedRbOutput>, &'static str> {
         let mut nbuf = [0u8; 20];
-        out.extend_from_slice(b"{\"dimension_counts\":[");
-        let mut first = true;
-        if let Some(small) = self.dim_small.take() {
-            for ((di, val, bkt_ms), count) in small.entries {
-                if !first {
-                    out.push(b',');
+        let mut outputs: Vec<DerivedRbOutput> = Vec::with_capacity(derived_uuids.len());
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"{\"dimension_counts\":[");
+        }
+        // 1. request_aggregate (dimension_counts)
+        {
+            let uuid_opt = derived_uuids.get("request_aggregate").copied();
+            let mut rb_priority = Vec::new();
+            let mut rb_rest = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            let mut hours: AHashSet<i64> = AHashSet::new();
+            let mut first = true;
+            let mut emit_dim = |dim_name: &str,
+                                val: &str,
+                                bkt_ms: i64,
+                                bkt_iso: &str,
+                                count: u64,
+                                out_opt: Option<&mut Vec<u8>>|
+             -> Result<(), &'static str> {
+                if let Some(out) = out_opt {
+                    if !first {
+                        out.push(b',');
+                    }
+                    first = false;
+                    write_dim_count_row(out, dim_name, val, bkt_iso, count, &mut nbuf);
                 }
-                first = false;
-                let dim_name = &self.cfg.dimension_specs[di].dimension;
-                let bkt_iso = self.bucket_iso(bkt_ms).to_owned();
-                write_dim_count_row(out, dim_name, &val, &bkt_iso, count, &mut nbuf);
-            }
-        } else {
-            let mut norm_buf = Vec::with_capacity(8);
-            for (bkt_ms, counters) in std::mem::take(&mut self.dim_large_buckets) {
-                let bkt_iso = self.bucket_iso(bkt_ms).to_owned();
-                for (di, counter) in counters.into_iter().enumerate() {
-                    let spec = &self.cfg.dimension_specs[di];
-                    if spec.rule == DimRule::Plain {
-                        for (val, cnt) in counter.entries {
-                            if self.cfg.sentinels.contains(&val) {
-                                continue;
-                            }
-                            let stripped = py_strip(&val);
-                            if stripped.len() != val.len() && self.cfg.sentinels.contains(stripped)
-                            {
-                                continue;
-                            }
-                            if !first {
-                                out.push(b',');
-                            }
-                            first = false;
-                            write_dim_count_row(
-                                out,
-                                &spec.dimension,
-                                &val,
-                                &bkt_iso,
-                                cnt,
-                                &mut nbuf,
-                            );
-                        }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    let target = if matches!(dim_name, "cache" | "status") {
+                        &mut rb_priority
                     } else {
-                        let mut col_counts: OrderedCounter<String> = OrderedCounter::new();
-                        for (val, cnt) in counter.entries {
-                            if self.cfg.sentinels.contains(&val) {
-                                continue;
+                        &mut rb_rest
+                    };
+                    write_str(target, service_id);
+                    write_rb_dt_s(target, bkt_ms)?;
+                    write_str(target, dim_name);
+                    write_str(target, val);
+                    target.extend_from_slice(&count.to_le_bytes());
+                    target.extend_from_slice(uuid_rb);
+                    target.push(2u8);
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", bkt_iso);
+                        d.u64_field("count", count);
+                        d.str_field("dimension", dim_name);
+                        d.str_field("value", val);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(bkt_ms);
+                    max_ms = max_ms.max(bkt_ms);
+                    hours.insert(bkt_ms.div_euclid(3_600_000) * 3_600_000);
+                }
+                Ok(())
+            };
+            if let Some(small) = self.dim_small.take() {
+                for ((di, val, bkt_ms), count) in small.entries {
+                    let dim_name = &self.cfg.dimension_specs[di].dimension;
+                    let bkt_iso = self.bucket_iso(bkt_ms).to_owned();
+                    emit_dim(
+                        dim_name,
+                        &val,
+                        bkt_ms,
+                        &bkt_iso,
+                        count,
+                        json_out.as_deref_mut(),
+                    )?;
+                }
+            } else {
+                let mut norm_buf = Vec::with_capacity(8);
+                for (bkt_ms, counters) in std::mem::take(&mut self.dim_large_buckets) {
+                    let bkt_iso = self.bucket_iso(bkt_ms).to_owned();
+                    for (di, counter) in counters.into_iter().enumerate() {
+                        let spec = &self.cfg.dimension_specs[di];
+                        if spec.rule == DimRule::Plain {
+                            for (val, cnt) in counter.entries {
+                                if self.cfg.sentinels.contains(&val) {
+                                    continue;
+                                }
+                                let stripped = py_strip(&val);
+                                if stripped.len() != val.len()
+                                    && self.cfg.sentinels.contains(stripped)
+                                {
+                                    continue;
+                                }
+                                emit_dim(
+                                    &spec.dimension,
+                                    &val,
+                                    bkt_ms,
+                                    &bkt_iso,
+                                    cnt,
+                                    json_out.as_deref_mut(),
+                                )?;
                             }
-                            normalize_dim_str(self.cfg, spec.rule, &val, &mut norm_buf);
-                            for norm in &norm_buf {
-                                col_counts.add(norm.clone(), cnt);
+                        } else {
+                            let mut col_counts: OrderedCounter<String> = OrderedCounter::new();
+                            for (val, cnt) in counter.entries {
+                                if self.cfg.sentinels.contains(&val) {
+                                    continue;
+                                }
+                                normalize_dim_str(self.cfg, spec.rule, &val, &mut norm_buf);
+                                for norm in &norm_buf {
+                                    col_counts.add(norm.clone(), cnt);
+                                }
                             }
-                        }
-                        for (val, cnt) in col_counts.entries {
-                            if !first {
-                                out.push(b',');
+                            for (val, cnt) in col_counts.entries {
+                                emit_dim(
+                                    &spec.dimension,
+                                    &val,
+                                    bkt_ms,
+                                    &bkt_iso,
+                                    cnt,
+                                    json_out.as_deref_mut(),
+                                )?;
                             }
-                            first = false;
-                            write_dim_count_row(
-                                out,
-                                &spec.dimension,
-                                &val,
-                                &bkt_iso,
-                                cnt,
-                                &mut nbuf,
-                            );
                         }
                     }
                 }
             }
+            if let Some(d) = dw {
+                rb_priority.extend_from_slice(&rb_rest);
+                let mut sorted_hours: Vec<i64> = hours.into_iter().collect();
+                sorted_hours.sort_unstable();
+                if let Some(res) = finalize_derived_output(
+                    "request_aggregate",
+                    d,
+                    rb_priority,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    Some(sorted_hours),
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
-        out.extend_from_slice(b"],\"origin\":{\"summary_rows\":[");
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"],\"origin\":{\"summary_rows\":[");
+        }
 
-        // origin.summary_rows
+        // 2. origin.summary_rows
         let mut origin_sums: Vec<(i64, OriginAcc)> = self.origin_summaries.into_iter().collect();
         origin_sums.sort_unstable_by_key(|(bkt, _)| *bkt);
         let mut origin_captured: AHashMap<i64, u32> = AHashMap::with_capacity(origin_sums.len());
-        for (i, (bkt_ms, acc)) in origin_sums.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            origin_captured.insert(*bkt_ms, acc.captured);
-            self.origin_dims
-                .entry((*bkt_ms, "_capture", String::new()))
-                .or_default();
-            let bkt_iso = format_bucket_iso(*bkt_ms);
-            let [lat_p50, lat_p75, lat_p95, lat_p99] =
-                percentiles_into(&acc.latencies, [0.50, 0.75, 0.95, 0.99]);
-            let [ttlb_p50, ttlb_p95] = percentiles_into(&acc.ttlb_values, [0.50, 0.95]);
-            let [overhead_p50] = percentiles_into(&acc.overhead_values, [0.50]);
-            let [bytes_p50] = percentiles_into(&acc.byte_values, [0.50]);
-            let lat_sk = sketch(self.cfg, &acc.latencies);
-            let ttlb_sk = sketch(self.cfg, &acc.ttlb_values);
-            let overhead_sk = sketch(self.cfg, &acc.overhead_values);
-            let bytes_sk = sketch(self.cfg, &acc.byte_values);
+        {
+            let uuid_opt = derived_uuids.get("origin_summary").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            let origin_sem_ver_u8 =
+                u8::try_from(self.cfg.origin_sem_ver).map_err(|_| "semantic_version_overflow")?;
+            for (i, (bkt_ms, acc)) in origin_sums.iter().enumerate() {
+                origin_captured.insert(*bkt_ms, acc.captured);
+                self.origin_dims
+                    .entry((*bkt_ms, "_capture", String::new()))
+                    .or_default();
+                let bkt_iso = format_bucket_iso(*bkt_ms);
+                let [lat_p50, lat_p75, lat_p95, lat_p99] =
+                    percentiles_into(&acc.latencies, [0.50, 0.75, 0.95, 0.99]);
+                let [ttlb_p50, ttlb_p95] = percentiles_into(&acc.ttlb_values, [0.50, 0.95]);
+                let [overhead_p50] = percentiles_into(&acc.overhead_values, [0.50]);
+                let [bytes_p50] = percentiles_into(&acc.byte_values, [0.50]);
+                let lat_sk = sketch(self.cfg, &acc.latencies);
+                let ttlb_sk = sketch(self.cfg, &acc.ttlb_values);
+                let overhead_sk = sketch(self.cfg, &acc.overhead_values);
+                let bytes_sk = sketch(self.cfg, &acc.byte_values);
 
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"capture_v1\":");
-            out.extend_from_slice(format_u64_stack(acc.captured as u64, &mut nbuf));
-            out.extend_from_slice(b",\"requests\":");
-            out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-            out.extend_from_slice(b",\"misses\":");
-            out.extend_from_slice(format_u64_stack(acc.misses, &mut nbuf));
-            out.extend_from_slice(b",\"passes\":");
-            out.extend_from_slice(format_u64_stack(acc.passes, &mut nbuf));
-            out.extend_from_slice(b",\"origin_5xx\":");
-            out.extend_from_slice(format_u64_stack(acc.origin_5xx, &mut nbuf));
-            out.extend_from_slice(b",\"status_count\":");
-            out.extend_from_slice(format_u64_stack(acc.status_count, &mut nbuf));
-            out.extend_from_slice(b",\"origin_bytes\":");
-            out.extend_from_slice(acc.origin_bytes.to_string().as_bytes());
-            out.extend_from_slice(b",\"latency_count\":");
-            out.extend_from_slice(format_u64_stack(acc.latencies.len() as u64, &mut nbuf));
-            out.extend_from_slice(b",\"ttlb_count\":");
-            out.extend_from_slice(format_u64_stack(acc.ttlb_values.len() as u64, &mut nbuf));
-            out.extend_from_slice(b",\"overhead_count\":");
-            out.extend_from_slice(format_u64_stack(
-                acc.overhead_values.len() as u64,
-                &mut nbuf,
-            ));
-            out.extend_from_slice(b",\"origin_bytes_count\":");
-            out.extend_from_slice(format_u64_stack(acc.byte_values.len() as u64, &mut nbuf));
-            out.extend_from_slice(b",\"latency_p50_us\":");
-            write_opt_float(out, lat_p50);
-            out.extend_from_slice(b",\"latency_p75_us\":");
-            write_opt_float(out, lat_p75);
-            out.extend_from_slice(b",\"latency_p95_us\":");
-            write_opt_float(out, lat_p95);
-            out.extend_from_slice(b",\"latency_p99_us\":");
-            write_opt_float(out, lat_p99);
-            out.extend_from_slice(b",\"ttlb_p50_us\":");
-            write_opt_float(out, ttlb_p50);
-            out.extend_from_slice(b",\"ttlb_p95_us\":");
-            write_opt_float(out, ttlb_p95);
-            out.extend_from_slice(b",\"cdn_overhead_p50_us\":");
-            write_opt_float(out, overhead_p50);
-            out.extend_from_slice(b",\"origin_bytes_p50\":");
-            write_opt_float(out, bytes_p50);
-            out.extend_from_slice(b",\"latency_sk_v\":");
-            write_f64_list(out, &lat_sk.0);
-            out.extend_from_slice(b",\"latency_sk_w\":");
-            write_u64_list(out, &lat_sk.1, &mut nbuf);
-            out.extend_from_slice(b",\"ttlb_sk_v\":");
-            write_f64_list(out, &ttlb_sk.0);
-            out.extend_from_slice(b",\"ttlb_sk_w\":");
-            write_u64_list(out, &ttlb_sk.1, &mut nbuf);
-            out.extend_from_slice(b",\"overhead_sk_v\":");
-            write_f64_list(out, &overhead_sk.0);
-            out.extend_from_slice(b",\"overhead_sk_w\":");
-            write_u64_list(out, &overhead_sk.1, &mut nbuf);
-            out.extend_from_slice(b",\"origin_bytes_sk_v\":");
-            write_f64_list(out, &bytes_sk.0);
-            out.extend_from_slice(b",\"origin_bytes_sk_w\":");
-            write_u64_list(out, &bytes_sk.1, &mut nbuf);
-            out.extend_from_slice(b",\"semantic_version\":");
-            out.extend_from_slice(format_u64_stack(self.cfg.origin_sem_ver as u64, &mut nbuf));
-            out.push(b'}');
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"capture_v1\":");
+                    out.extend_from_slice(format_u64_stack(acc.captured as u64, &mut nbuf));
+                    out.extend_from_slice(b",\"requests\":");
+                    out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                    out.extend_from_slice(b",\"misses\":");
+                    out.extend_from_slice(format_u64_stack(acc.misses, &mut nbuf));
+                    out.extend_from_slice(b",\"passes\":");
+                    out.extend_from_slice(format_u64_stack(acc.passes, &mut nbuf));
+                    out.extend_from_slice(b",\"origin_5xx\":");
+                    out.extend_from_slice(format_u64_stack(acc.origin_5xx, &mut nbuf));
+                    out.extend_from_slice(b",\"status_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.status_count, &mut nbuf));
+                    out.extend_from_slice(b",\"origin_bytes\":");
+                    out.extend_from_slice(acc.origin_bytes.to_string().as_bytes());
+                    out.extend_from_slice(b",\"latency_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.latencies.len() as u64, &mut nbuf));
+                    out.extend_from_slice(b",\"ttlb_count\":");
+                    out.extend_from_slice(format_u64_stack(
+                        acc.ttlb_values.len() as u64,
+                        &mut nbuf,
+                    ));
+                    out.extend_from_slice(b",\"overhead_count\":");
+                    out.extend_from_slice(format_u64_stack(
+                        acc.overhead_values.len() as u64,
+                        &mut nbuf,
+                    ));
+                    out.extend_from_slice(b",\"origin_bytes_count\":");
+                    out.extend_from_slice(format_u64_stack(
+                        acc.byte_values.len() as u64,
+                        &mut nbuf,
+                    ));
+                    out.extend_from_slice(b",\"latency_p50_us\":");
+                    write_opt_float(out, lat_p50);
+                    out.extend_from_slice(b",\"latency_p75_us\":");
+                    write_opt_float(out, lat_p75);
+                    out.extend_from_slice(b",\"latency_p95_us\":");
+                    write_opt_float(out, lat_p95);
+                    out.extend_from_slice(b",\"latency_p99_us\":");
+                    write_opt_float(out, lat_p99);
+                    out.extend_from_slice(b",\"ttlb_p50_us\":");
+                    write_opt_float(out, ttlb_p50);
+                    out.extend_from_slice(b",\"ttlb_p95_us\":");
+                    write_opt_float(out, ttlb_p95);
+                    out.extend_from_slice(b",\"cdn_overhead_p50_us\":");
+                    write_opt_float(out, overhead_p50);
+                    out.extend_from_slice(b",\"origin_bytes_p50\":");
+                    write_opt_float(out, bytes_p50);
+                    out.extend_from_slice(b",\"latency_sk_v\":");
+                    write_f64_list(out, &lat_sk.0);
+                    out.extend_from_slice(b",\"latency_sk_w\":");
+                    write_u64_list(out, &lat_sk.1, &mut nbuf);
+                    out.extend_from_slice(b",\"ttlb_sk_v\":");
+                    write_f64_list(out, &ttlb_sk.0);
+                    out.extend_from_slice(b",\"ttlb_sk_w\":");
+                    write_u64_list(out, &ttlb_sk.1, &mut nbuf);
+                    out.extend_from_slice(b",\"overhead_sk_v\":");
+                    write_f64_list(out, &overhead_sk.0);
+                    out.extend_from_slice(b",\"overhead_sk_w\":");
+                    write_u64_list(out, &overhead_sk.1, &mut nbuf);
+                    out.extend_from_slice(b",\"origin_bytes_sk_v\":");
+                    write_f64_list(out, &bytes_sk.0);
+                    out.extend_from_slice(b",\"origin_bytes_sk_w\":");
+                    write_u64_list(out, &bytes_sk.1, &mut nbuf);
+                    out.extend_from_slice(b",\"semantic_version\":");
+                    out.extend_from_slice(format_u64_stack(
+                        self.cfg.origin_sem_ver as u64,
+                        &mut nbuf,
+                    ));
+                    out.push(b'}');
+                }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    let origin_bytes_u64 =
+                        u64::try_from(acc.origin_bytes).map_err(|_| "origin_bytes_overflow")?;
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, *bkt_ms)?;
+                    rb.extend_from_slice(&acc.captured.to_le_bytes());
+                    rb.extend_from_slice(&acc.requests.to_le_bytes());
+                    rb.extend_from_slice(&acc.misses.to_le_bytes());
+                    rb.extend_from_slice(&acc.passes.to_le_bytes());
+                    rb.extend_from_slice(&acc.origin_5xx.to_le_bytes());
+                    rb.extend_from_slice(&acc.status_count.to_le_bytes());
+                    rb.extend_from_slice(&origin_bytes_u64.to_le_bytes());
+                    rb.extend_from_slice(&(acc.latencies.len() as u64).to_le_bytes());
+                    rb.extend_from_slice(&(acc.ttlb_values.len() as u64).to_le_bytes());
+                    rb.extend_from_slice(&(acc.overhead_values.len() as u64).to_le_bytes());
+                    rb.extend_from_slice(&(acc.byte_values.len() as u64).to_le_bytes());
+                    write_rb_opt_f64(&mut rb, lat_p50)?;
+                    write_rb_opt_f64(&mut rb, lat_p75)?;
+                    write_rb_opt_f64(&mut rb, lat_p95)?;
+                    write_rb_opt_f64(&mut rb, lat_p99)?;
+                    write_rb_opt_f64(&mut rb, ttlb_p50)?;
+                    write_rb_opt_f64(&mut rb, ttlb_p95)?;
+                    write_rb_opt_f64(&mut rb, overhead_p50)?;
+                    write_rb_opt_f64(&mut rb, bytes_p50)?;
+                    write_rb_arr_f64(&mut rb, &lat_sk.0)?;
+                    write_rb_arr_u32(&mut rb, &lat_sk.1)?;
+                    write_rb_arr_f64(&mut rb, &ttlb_sk.0)?;
+                    write_rb_arr_u32(&mut rb, &ttlb_sk.1)?;
+                    write_rb_arr_f64(&mut rb, &overhead_sk.0)?;
+                    write_rb_arr_u32(&mut rb, &overhead_sk.1)?;
+                    write_rb_arr_f64(&mut rb, &bytes_sk.0)?;
+                    write_rb_arr_u32(&mut rb, &bytes_sk.1)?;
+                    rb.push(origin_sem_ver_u8);
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.u64_field("capture_v1", acc.captured as u64);
+                        d.opt_f64_field("cdn_overhead_p50_us", overhead_p50);
+                        d.u64_field("latency_count", acc.latencies.len() as u64);
+                        d.opt_f64_field("latency_p50_us", lat_p50);
+                        d.opt_f64_field("latency_p75_us", lat_p75);
+                        d.opt_f64_field("latency_p95_us", lat_p95);
+                        d.opt_f64_field("latency_p99_us", lat_p99);
+                        d.f64_list_field("latency_sk_v", &lat_sk.0);
+                        d.u64_list_field("latency_sk_w", &lat_sk.1);
+                        d.u64_field("misses", acc.misses);
+                        d.u64_field("origin_5xx", acc.origin_5xx);
+                        d.u64_field("origin_bytes", origin_bytes_u64);
+                        d.u64_field("origin_bytes_count", acc.byte_values.len() as u64);
+                        d.opt_f64_field("origin_bytes_p50", bytes_p50);
+                        d.f64_list_field("origin_bytes_sk_v", &bytes_sk.0);
+                        d.u64_list_field("origin_bytes_sk_w", &bytes_sk.1);
+                        d.u64_field("overhead_count", acc.overhead_values.len() as u64);
+                        d.f64_list_field("overhead_sk_v", &overhead_sk.0);
+                        d.u64_list_field("overhead_sk_w", &overhead_sk.1);
+                        d.u64_field("passes", acc.passes);
+                        d.u64_field("requests", acc.requests);
+                        d.u64_field("semantic_version", self.cfg.origin_sem_ver as u64);
+                        d.u64_field("status_count", acc.status_count);
+                        d.u64_field("ttlb_count", acc.ttlb_values.len() as u64);
+                        d.opt_f64_field("ttlb_p50_us", ttlb_p50);
+                        d.opt_f64_field("ttlb_p95_us", ttlb_p95);
+                        d.f64_list_field("ttlb_sk_v", &ttlb_sk.0);
+                        d.u64_list_field("ttlb_sk_w", &ttlb_sk.1);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(*bkt_ms);
+                    max_ms = max_ms.max(*bkt_ms);
+                }
+            }
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "origin_summary",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
         origin_sums.clear();
 
-        // origin.dimension_rows
-        out.extend_from_slice(b"],\"dimension_rows\":[");
+        // 3. origin.dimension_rows
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"],\"dimension_rows\":[");
+        }
         let mut origin_dims: Vec<(OriginDimKey, OriginAcc)> =
             self.origin_dims.into_iter().collect();
         origin_dims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (i, ((bkt_ms, dim, val), acc)) in origin_dims.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+        {
+            let uuid_opt = derived_uuids.get("origin_dimensions").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            let origin_sem_ver_u8 =
+                u8::try_from(self.cfg.origin_sem_ver).map_err(|_| "semantic_version_overflow")?;
+            for (i, ((bkt_ms, dim, val), acc)) in origin_dims.iter().enumerate() {
+                let bkt_iso = format_bucket_iso(*bkt_ms);
+                let cap = origin_captured.get(bkt_ms).copied().unwrap_or(u32::MAX);
+                let [p50, p95, p99] = percentiles_into(&acc.latencies, [0.50, 0.95, 0.99]);
+                let sk = sketch(self.cfg, &acc.latencies);
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"capture_v1\":");
+                    out.extend_from_slice(format_u64_stack(cap as u64, &mut nbuf));
+                    out.extend_from_slice(b",\"dimension\":");
+                    write_json_str(out, dim);
+                    out.extend_from_slice(b",\"value\":");
+                    write_json_str(out, val);
+                    out.extend_from_slice(b",\"requests\":");
+                    out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                    out.extend_from_slice(b",\"origin_5xx\":");
+                    out.extend_from_slice(format_u64_stack(acc.origin_5xx, &mut nbuf));
+                    out.extend_from_slice(b",\"origin_bytes\":");
+                    out.extend_from_slice(acc.origin_bytes.to_string().as_bytes());
+                    out.extend_from_slice(b",\"latency_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.latencies.len() as u64, &mut nbuf));
+                    out.extend_from_slice(b",\"latency_p50_us\":");
+                    write_opt_float(out, p50);
+                    out.extend_from_slice(b",\"latency_p95_us\":");
+                    write_opt_float(out, p95);
+                    out.extend_from_slice(b",\"latency_p99_us\":");
+                    write_opt_float(out, p99);
+                    out.extend_from_slice(b",\"latency_sk_v\":");
+                    write_f64_list(out, &sk.0);
+                    out.extend_from_slice(b",\"latency_sk_w\":");
+                    write_u64_list(out, &sk.1, &mut nbuf);
+                    out.extend_from_slice(b",\"semantic_version\":");
+                    out.extend_from_slice(format_u64_stack(
+                        self.cfg.origin_sem_ver as u64,
+                        &mut nbuf,
+                    ));
+                    out.push(b'}');
+                }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    let origin_bytes_u64 =
+                        u64::try_from(acc.origin_bytes).map_err(|_| "origin_bytes_overflow")?;
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, *bkt_ms)?;
+                    rb.extend_from_slice(&cap.to_le_bytes());
+                    write_str(&mut rb, dim);
+                    write_str(&mut rb, val);
+                    rb.extend_from_slice(&acc.requests.to_le_bytes());
+                    rb.extend_from_slice(&acc.origin_5xx.to_le_bytes());
+                    rb.extend_from_slice(&origin_bytes_u64.to_le_bytes());
+                    rb.extend_from_slice(&(acc.latencies.len() as u64).to_le_bytes());
+                    write_rb_opt_f64(&mut rb, p50)?;
+                    write_rb_opt_f64(&mut rb, p95)?;
+                    write_rb_opt_f64(&mut rb, p99)?;
+                    write_rb_arr_f64(&mut rb, &sk.0)?;
+                    write_rb_arr_u32(&mut rb, &sk.1)?;
+                    rb.push(origin_sem_ver_u8);
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.u64_field("capture_v1", cap as u64);
+                        d.str_field("dimension", dim);
+                        d.u64_field("latency_count", acc.latencies.len() as u64);
+                        d.opt_f64_field("latency_p50_us", p50);
+                        d.opt_f64_field("latency_p95_us", p95);
+                        d.opt_f64_field("latency_p99_us", p99);
+                        d.f64_list_field("latency_sk_v", &sk.0);
+                        d.u64_list_field("latency_sk_w", &sk.1);
+                        d.u64_field("origin_5xx", acc.origin_5xx);
+                        d.u64_field("origin_bytes", origin_bytes_u64);
+                        d.u64_field("requests", acc.requests);
+                        d.u64_field("semantic_version", self.cfg.origin_sem_ver as u64);
+                        d.str_field("value", val);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(*bkt_ms);
+                    max_ms = max_ms.max(*bkt_ms);
+                }
             }
-            let bkt_iso = format_bucket_iso(*bkt_ms);
-            let cap = origin_captured.get(bkt_ms).copied().unwrap_or(u32::MAX);
-            let [p50, p95, p99] = percentiles_into(&acc.latencies, [0.50, 0.95, 0.99]);
-            let sk = sketch(self.cfg, &acc.latencies);
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"capture_v1\":");
-            out.extend_from_slice(format_u64_stack(cap as u64, &mut nbuf));
-            out.extend_from_slice(b",\"dimension\":");
-            write_json_str(out, dim);
-            out.extend_from_slice(b",\"value\":");
-            write_json_str(out, val);
-            out.extend_from_slice(b",\"requests\":");
-            out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-            out.extend_from_slice(b",\"origin_5xx\":");
-            out.extend_from_slice(format_u64_stack(acc.origin_5xx, &mut nbuf));
-            out.extend_from_slice(b",\"origin_bytes\":");
-            out.extend_from_slice(acc.origin_bytes.to_string().as_bytes());
-            out.extend_from_slice(b",\"latency_count\":");
-            out.extend_from_slice(format_u64_stack(acc.latencies.len() as u64, &mut nbuf));
-            out.extend_from_slice(b",\"latency_p50_us\":");
-            write_opt_float(out, p50);
-            out.extend_from_slice(b",\"latency_p95_us\":");
-            write_opt_float(out, p95);
-            out.extend_from_slice(b",\"latency_p99_us\":");
-            write_opt_float(out, p99);
-            out.extend_from_slice(b",\"latency_sk_v\":");
-            write_f64_list(out, &sk.0);
-            out.extend_from_slice(b",\"latency_sk_w\":");
-            write_u64_list(out, &sk.1, &mut nbuf);
-            out.extend_from_slice(b",\"semantic_version\":");
-            out.extend_from_slice(format_u64_stack(self.cfg.origin_sem_ver as u64, &mut nbuf));
-            out.push(b'}');
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "origin_dimensions",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
 
-        // performance.dimension_rows
-        out.extend_from_slice(b"]},\"performance\":{\"dimension_rows\":[");
+        // 4. performance.dimension_rows
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"]},\"performance\":{\"dimension_rows\":[");
+        }
         let mut perf_dims: Vec<(PerfDimKey, PerfDimAcc)> = self.perf_dims.into_iter().collect();
         perf_dims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (i, ((bkt_ms, dim, val), acc)) in perf_dims.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
-            }
-            let bkt_iso = format_bucket_iso(*bkt_ms);
-            let [p50, p95, p99] = percentiles_into(&acc.latencies, [0.50, 0.95, 0.99]);
-            let sk = sketch(self.cfg, &acc.latencies);
-            let (sum_opt, min_opt, max_opt) = if acc.latencies.is_empty() {
-                (None, None, None)
-            } else {
-                let mut sum = 0.0;
-                let mut mn = f64::INFINITY;
-                let mut mx = f64::NEG_INFINITY;
-                for &v in &acc.latencies {
-                    sum += v;
-                    if v < mn {
-                        mn = v;
+        {
+            let uuid_opt = derived_uuids.get("performance_dimensions").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            let perf_dims_ver_u8 = u8::try_from(self.cfg.perf_dims_sem_ver)
+                .map_err(|_| "semantic_version_overflow")?;
+            for (i, ((bkt_ms, dim, val), acc)) in perf_dims.iter().enumerate() {
+                let bkt_iso = format_bucket_iso(*bkt_ms);
+                let [p50, p95, p99] = percentiles_into(&acc.latencies, [0.50, 0.95, 0.99]);
+                let sk = sketch(self.cfg, &acc.latencies);
+                let (sum_opt, min_opt, max_opt) = if acc.latencies.is_empty() {
+                    (None, None, None)
+                } else {
+                    let mut sum = 0.0;
+                    let mut mn = f64::INFINITY;
+                    let mut mx = f64::NEG_INFINITY;
+                    for &v in &acc.latencies {
+                        sum += v;
+                        if v < mn {
+                            mn = v;
+                        }
+                        if v > mx {
+                            mx = v;
+                        }
                     }
-                    if v > mx {
-                        mx = v;
+                    (Some(sum), Some(mn), Some(mx))
+                };
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
                     }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"dimension\":");
+                    write_json_str(out, dim);
+                    out.extend_from_slice(b",\"value\":");
+                    write_json_str(out, val);
+                    out.extend_from_slice(b",\"requests\":");
+                    out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                    out.extend_from_slice(b",\"latency_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.latencies.len() as u64, &mut nbuf));
+                    out.extend_from_slice(b",\"latency_sum_ms\":");
+                    write_opt_float(out, sum_opt);
+                    out.extend_from_slice(b",\"latency_p50_ms\":");
+                    write_opt_float(out, p50);
+                    out.extend_from_slice(b",\"latency_p95_ms\":");
+                    write_opt_float(out, p95);
+                    out.extend_from_slice(b",\"latency_p99_ms\":");
+                    write_opt_float(out, p99);
+                    out.extend_from_slice(b",\"latency_min_us\":");
+                    write_opt_float(out, min_opt);
+                    out.extend_from_slice(b",\"latency_max_us\":");
+                    write_opt_float(out, max_opt);
+                    out.extend_from_slice(b",\"latency_sk_v\":");
+                    write_f64_list(out, &sk.0);
+                    out.extend_from_slice(b",\"latency_sk_w\":");
+                    write_u64_list(out, &sk.1, &mut nbuf);
+                    out.extend_from_slice(b",\"semantic_version\":");
+                    out.extend_from_slice(format_u64_stack(
+                        self.cfg.perf_dims_sem_ver as u64,
+                        &mut nbuf,
+                    ));
+                    out.push(b'}');
                 }
-                (Some(sum), Some(mn), Some(mx))
-            };
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"dimension\":");
-            write_json_str(out, dim);
-            out.extend_from_slice(b",\"value\":");
-            write_json_str(out, val);
-            out.extend_from_slice(b",\"requests\":");
-            out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-            out.extend_from_slice(b",\"latency_count\":");
-            out.extend_from_slice(format_u64_stack(acc.latencies.len() as u64, &mut nbuf));
-            out.extend_from_slice(b",\"latency_sum_ms\":");
-            write_opt_float(out, sum_opt);
-            out.extend_from_slice(b",\"latency_p50_ms\":");
-            write_opt_float(out, p50);
-            out.extend_from_slice(b",\"latency_p95_ms\":");
-            write_opt_float(out, p95);
-            out.extend_from_slice(b",\"latency_p99_ms\":");
-            write_opt_float(out, p99);
-            out.extend_from_slice(b",\"latency_min_us\":");
-            write_opt_float(out, min_opt);
-            out.extend_from_slice(b",\"latency_max_us\":");
-            write_opt_float(out, max_opt);
-            out.extend_from_slice(b",\"latency_sk_v\":");
-            write_f64_list(out, &sk.0);
-            out.extend_from_slice(b",\"latency_sk_w\":");
-            write_u64_list(out, &sk.1, &mut nbuf);
-            out.extend_from_slice(b",\"semantic_version\":");
-            out.extend_from_slice(format_u64_stack(
-                self.cfg.perf_dims_sem_ver as u64,
-                &mut nbuf,
-            ));
-            out.push(b'}');
+                if let Some(ref uuid_rb) = uuid_opt {
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, *bkt_ms)?;
+                    write_str(&mut rb, dim);
+                    write_str(&mut rb, val);
+                    rb.extend_from_slice(&acc.requests.to_le_bytes());
+                    rb.extend_from_slice(&(acc.latencies.len() as u64).to_le_bytes());
+                    write_rb_opt_f64(&mut rb, sum_opt)?;
+                    write_rb_opt_f64(&mut rb, p50)?;
+                    write_rb_opt_f64(&mut rb, p95)?;
+                    write_rb_opt_f64(&mut rb, p99)?;
+                    write_rb_opt_f64(&mut rb, min_opt)?;
+                    write_rb_opt_f64(&mut rb, max_opt)?;
+                    write_rb_arr_f64(&mut rb, &sk.0)?;
+                    write_rb_arr_u32(&mut rb, &sk.1)?;
+                    rb.push(perf_dims_ver_u8);
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.str_field("dimension", dim);
+                        d.u64_field("latency_count", acc.latencies.len() as u64);
+                        d.opt_f64_field("latency_max_us", max_opt);
+                        d.opt_f64_field("latency_min_us", min_opt);
+                        d.opt_f64_field("latency_p50_ms", p50);
+                        d.opt_f64_field("latency_p95_ms", p95);
+                        d.opt_f64_field("latency_p99_ms", p99);
+                        d.f64_list_field("latency_sk_v", &sk.0);
+                        d.u64_list_field("latency_sk_w", &sk.1);
+                        d.opt_f64_field("latency_sum_ms", sum_opt);
+                        d.u64_field("requests", acc.requests);
+                        d.u64_field("semantic_version", self.cfg.perf_dims_sem_ver as u64);
+                        d.str_field("value", val);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(*bkt_ms);
+                    max_ms = max_ms.max(*bkt_ms);
+                }
+            }
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "performance_dimensions",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
 
-        // performance.summary_rows
-        out.extend_from_slice(b"],\"summary_rows\":[");
+        // 5. performance.summary_rows
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"],\"summary_rows\":[");
+        }
         let mut perf_sums: Vec<(i64, WaterfallSums)> = self
             .perf_waterfalls
             .into_iter()
@@ -1602,155 +1936,408 @@ impl<'a> ProjectionAccumulator<'a> {
             })
             .collect();
         perf_sums.sort_unstable_by_key(|(bkt, _)| *bkt);
-        for (i, (bkt_ms, s)) in perf_sums.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+        {
+            let uuid_opt = derived_uuids.get("performance_summary").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            let wf_ver_u8 = u8::try_from(self.cfg.perf_waterfall_sem_ver)
+                .map_err(|_| "semantic_version_overflow")?;
+            let ttl_ver_u8 =
+                u8::try_from(self.cfg.perf_ttl_sem_ver).map_err(|_| "semantic_version_overflow")?;
+            for (i, (bkt_ms, s)) in perf_sums.iter().enumerate() {
+                let bkt_iso = format_bucket_iso(*bkt_ms);
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"component_count\":");
+                    out.extend_from_slice(format_u64_stack(s.count, &mut nbuf));
+                    out.extend_from_slice(b",\"first_byte_count\":");
+                    out.extend_from_slice(format_u64_stack(s.first_byte_count, &mut nbuf));
+                    out.extend_from_slice(b",\"last_byte_count\":");
+                    out.extend_from_slice(format_u64_stack(s.last_byte_count, &mut nbuf));
+                    out.extend_from_slice(b",\"semantic_version\":");
+                    out.extend_from_slice(format_u64_stack(
+                        self.cfg.perf_waterfall_sem_ver as u64,
+                        &mut nbuf,
+                    ));
+                    out.extend_from_slice(b",\"edge_processing_sum_ms\":");
+                    write_pydantic_float(out, s.edge_processing);
+                    out.extend_from_slice(b",\"origin_wait_sum_ms\":");
+                    write_pydantic_float(out, s.origin_wait);
+                    out.extend_from_slice(b",\"origin_download_sum_ms\":");
+                    write_pydantic_float(out, s.origin_download);
+                    out.extend_from_slice(b",\"client_download_sum_ms\":");
+                    write_pydantic_float(out, s.client_download);
+                    out.extend_from_slice(b",\"ttl_lt_60s\":");
+                    out.extend_from_slice(format_u64_stack(s.ttl_lt_60s, &mut nbuf));
+                    out.extend_from_slice(b",\"ttl_1m_1h\":");
+                    out.extend_from_slice(format_u64_stack(s.ttl_1m_1h, &mut nbuf));
+                    out.extend_from_slice(b",\"ttl_1h_1d\":");
+                    out.extend_from_slice(format_u64_stack(s.ttl_1h_1d, &mut nbuf));
+                    out.extend_from_slice(b",\"ttl_gt_1d\":");
+                    out.extend_from_slice(format_u64_stack(s.ttl_gt_1d, &mut nbuf));
+                    out.extend_from_slice(b",\"ttl_semantic_version\":");
+                    out.extend_from_slice(format_u64_stack(
+                        self.cfg.perf_ttl_sem_ver as u64,
+                        &mut nbuf,
+                    ));
+                    out.push(b'}');
+                }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, *bkt_ms)?;
+                    rb.extend_from_slice(&s.count.to_le_bytes());
+                    rb.extend_from_slice(&s.first_byte_count.to_le_bytes());
+                    rb.extend_from_slice(&s.last_byte_count.to_le_bytes());
+                    rb.push(wf_ver_u8);
+                    write_rb_f64(&mut rb, s.edge_processing)?;
+                    write_rb_f64(&mut rb, s.origin_wait)?;
+                    write_rb_f64(&mut rb, s.origin_download)?;
+                    write_rb_f64(&mut rb, s.client_download)?;
+                    rb.extend_from_slice(&s.ttl_lt_60s.to_le_bytes());
+                    rb.extend_from_slice(&s.ttl_1m_1h.to_le_bytes());
+                    rb.extend_from_slice(&s.ttl_1h_1d.to_le_bytes());
+                    rb.extend_from_slice(&s.ttl_gt_1d.to_le_bytes());
+                    rb.push(ttl_ver_u8);
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.f64_field("client_download_sum_ms", s.client_download);
+                        d.u64_field("component_count", s.count);
+                        d.f64_field("edge_processing_sum_ms", s.edge_processing);
+                        d.u64_field("first_byte_count", s.first_byte_count);
+                        d.u64_field("last_byte_count", s.last_byte_count);
+                        d.f64_field("origin_download_sum_ms", s.origin_download);
+                        d.f64_field("origin_wait_sum_ms", s.origin_wait);
+                        d.u64_field("semantic_version", self.cfg.perf_waterfall_sem_ver as u64);
+                        d.u64_field("ttl_1h_1d", s.ttl_1h_1d);
+                        d.u64_field("ttl_1m_1h", s.ttl_1m_1h);
+                        d.u64_field("ttl_gt_1d", s.ttl_gt_1d);
+                        d.u64_field("ttl_lt_60s", s.ttl_lt_60s);
+                        d.u64_field("ttl_semantic_version", self.cfg.perf_ttl_sem_ver as u64);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(*bkt_ms);
+                    max_ms = max_ms.max(*bkt_ms);
+                }
             }
-            let bkt_iso = format_bucket_iso(*bkt_ms);
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"component_count\":");
-            out.extend_from_slice(format_u64_stack(s.count, &mut nbuf));
-            out.extend_from_slice(b",\"first_byte_count\":");
-            out.extend_from_slice(format_u64_stack(s.first_byte_count, &mut nbuf));
-            out.extend_from_slice(b",\"last_byte_count\":");
-            out.extend_from_slice(format_u64_stack(s.last_byte_count, &mut nbuf));
-            out.extend_from_slice(b",\"semantic_version\":");
-            out.extend_from_slice(format_u64_stack(
-                self.cfg.perf_waterfall_sem_ver as u64,
-                &mut nbuf,
-            ));
-            out.extend_from_slice(b",\"edge_processing_sum_ms\":");
-            write_pydantic_float(out, s.edge_processing);
-            out.extend_from_slice(b",\"origin_wait_sum_ms\":");
-            write_pydantic_float(out, s.origin_wait);
-            out.extend_from_slice(b",\"origin_download_sum_ms\":");
-            write_pydantic_float(out, s.origin_download);
-            out.extend_from_slice(b",\"client_download_sum_ms\":");
-            write_pydantic_float(out, s.client_download);
-            out.extend_from_slice(b",\"ttl_lt_60s\":");
-            out.extend_from_slice(format_u64_stack(s.ttl_lt_60s, &mut nbuf));
-            out.extend_from_slice(b",\"ttl_1m_1h\":");
-            out.extend_from_slice(format_u64_stack(s.ttl_1m_1h, &mut nbuf));
-            out.extend_from_slice(b",\"ttl_1h_1d\":");
-            out.extend_from_slice(format_u64_stack(s.ttl_1h_1d, &mut nbuf));
-            out.extend_from_slice(b",\"ttl_gt_1d\":");
-            out.extend_from_slice(format_u64_stack(s.ttl_gt_1d, &mut nbuf));
-            out.extend_from_slice(b",\"ttl_semantic_version\":");
-            out.extend_from_slice(format_u64_stack(
-                self.cfg.perf_ttl_sem_ver as u64,
-                &mut nbuf,
-            ));
-            out.push(b'}');
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "performance_summary",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
 
-        // performance.scatter_rows
-        out.extend_from_slice(b"],\"scatter_rows\":[");
+        // 6. performance.scatter_rows
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"],\"scatter_rows\":[");
+        }
         let scatter = self.perf_scatter.into_sorted_vec();
-        for (i, entry) in scatter.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+        {
+            let uuid_opt = derived_uuids.get("performance_scatter").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            let scatter_ver_u8 = u8::try_from(self.cfg.perf_scatter_sem_ver)
+                .map_err(|_| "semantic_version_overflow")?;
+            for (i, entry) in scatter.iter().enumerate() {
+                let bkt_iso = format_bucket_iso(entry.bkt_ms);
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"sample_key\":");
+                    out.extend_from_slice(format_u64_stack(entry.sample_key, &mut nbuf));
+                    out.extend_from_slice(b",\"origin_ms\":");
+                    write_pydantic_float(out, entry.origin_ms);
+                    out.extend_from_slice(b",\"edge_ms\":");
+                    write_pydantic_float(out, entry.edge_ms);
+                    out.extend_from_slice(b",\"cache\":");
+                    write_json_str(out, &entry.cache);
+                    out.extend_from_slice(b",\"semantic_version\":");
+                    out.extend_from_slice(format_u64_stack(
+                        self.cfg.perf_scatter_sem_ver as u64,
+                        &mut nbuf,
+                    ));
+                    out.push(b'}');
+                }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, entry.bkt_ms)?;
+                    rb.extend_from_slice(&entry.sample_key.to_le_bytes());
+                    write_rb_f64(&mut rb, entry.origin_ms)?;
+                    write_rb_f64(&mut rb, entry.edge_ms)?;
+                    write_str(&mut rb, &entry.cache);
+                    rb.push(scatter_ver_u8);
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.str_field("cache", &entry.cache);
+                        d.f64_field("edge_ms", entry.edge_ms);
+                        d.f64_field("origin_ms", entry.origin_ms);
+                        d.u64_field("sample_key", entry.sample_key);
+                        d.u64_field("semantic_version", self.cfg.perf_scatter_sem_ver as u64);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(entry.bkt_ms);
+                    max_ms = max_ms.max(entry.bkt_ms);
+                }
             }
-            let bkt_iso = format_bucket_iso(entry.bkt_ms);
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"sample_key\":");
-            out.extend_from_slice(format_u64_stack(entry.sample_key, &mut nbuf));
-            out.extend_from_slice(b",\"origin_ms\":");
-            write_pydantic_float(out, entry.origin_ms);
-            out.extend_from_slice(b",\"edge_ms\":");
-            write_pydantic_float(out, entry.edge_ms);
-            out.extend_from_slice(b",\"cache\":");
-            write_json_str(out, &entry.cache);
-            out.extend_from_slice(b",\"semantic_version\":");
-            out.extend_from_slice(format_u64_stack(
-                self.cfg.perf_scatter_sem_ver as u64,
-                &mut nbuf,
-            ));
-            out.push(b'}');
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "performance_scatter",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
 
-        // security.dimension_rows
-        out.extend_from_slice(b"]},\"security\":{\"dimension_rows\":[");
+        // 7. security.dimension_rows
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"]},\"security\":{\"dimension_rows\":[");
+        }
         let mut sec_dims: Vec<((i64, String), SecurityAcc)> = self.sec_dims.into_iter().collect();
         sec_dims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (i, ((bkt_ms, bot), acc)) in sec_dims.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+        {
+            let uuid_opt = derived_uuids.get("security_dimensions").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            for (i, ((bkt_ms, bot), acc)) in sec_dims.iter().enumerate() {
+                let bkt_iso = format_bucket_iso(*bkt_ms);
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"dimension\":\"ngwaf_bot\",\"value\":");
+                    write_json_str(out, bot);
+                    out.extend_from_slice(b",\"requests\":");
+                    out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                    out.extend_from_slice(b",\"wellknown_bot_name\":");
+                    write_json_str(out, &acc.wellknown_bot_name);
+                    out.extend_from_slice(b",\"bot_category\":");
+                    write_json_str(out, &acc.bot_category);
+                    out.extend_from_slice(b",\"verified_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.verified_count, &mut nbuf));
+                    out.extend_from_slice(b",\"impersonator_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.impersonator_count, &mut nbuf));
+                    out.extend_from_slice(b",\"unverified_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.unverified_count, &mut nbuf));
+                    out.push(b'}');
+                }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, *bkt_ms)?;
+                    write_str(&mut rb, "ngwaf_bot");
+                    write_str(&mut rb, bot);
+                    rb.extend_from_slice(&acc.requests.to_le_bytes());
+                    write_str(&mut rb, &acc.wellknown_bot_name);
+                    write_str(&mut rb, &acc.bot_category);
+                    rb.extend_from_slice(&acc.verified_count.to_le_bytes());
+                    rb.extend_from_slice(&acc.impersonator_count.to_le_bytes());
+                    rb.extend_from_slice(&acc.unverified_count.to_le_bytes());
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bot_category", &acc.bot_category);
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.str_field("dimension", "ngwaf_bot");
+                        d.u64_field("impersonator_count", acc.impersonator_count);
+                        d.u64_field("requests", acc.requests);
+                        d.u64_field("unverified_count", acc.unverified_count);
+                        d.str_field("value", bot);
+                        d.u64_field("verified_count", acc.verified_count);
+                        d.str_field("wellknown_bot_name", &acc.wellknown_bot_name);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(*bkt_ms);
+                    max_ms = max_ms.max(*bkt_ms);
+                }
             }
-            let bkt_iso = format_bucket_iso(*bkt_ms);
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"dimension\":\"ngwaf_bot\",\"value\":");
-            write_json_str(out, bot);
-            out.extend_from_slice(b",\"requests\":");
-            out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-            out.extend_from_slice(b",\"wellknown_bot_name\":");
-            write_json_str(out, &acc.wellknown_bot_name);
-            out.extend_from_slice(b",\"bot_category\":");
-            write_json_str(out, &acc.bot_category);
-            out.extend_from_slice(b",\"verified_count\":");
-            out.extend_from_slice(format_u64_stack(acc.verified_count, &mut nbuf));
-            out.extend_from_slice(b",\"impersonator_count\":");
-            out.extend_from_slice(format_u64_stack(acc.impersonator_count, &mut nbuf));
-            out.extend_from_slice(b",\"unverified_count\":");
-            out.extend_from_slice(format_u64_stack(acc.unverified_count, &mut nbuf));
-            out.push(b'}');
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "security_dimensions",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
 
-        // network.dimension_rows
-        out.extend_from_slice(b"]},\"network\":{\"dimension_rows\":[");
+        // 8. network.dimension_rows (exact current DDL column set)
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"]},\"network\":{\"dimension_rows\":[");
+        }
         let mut net_dims: Vec<(NetDimKey, NetworkAcc)> = self.net_dims.into_iter().collect();
         net_dims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (i, ((bkt_ms, dim, val, c_speed), acc)) in net_dims.iter().enumerate() {
-            if i > 0 {
-                out.push(b',');
+        {
+            let uuid_opt = derived_uuids.get("network_dimensions").copied();
+            let mut rb = Vec::new();
+            let mut dw = uuid_opt.map(|_| DigestWriter::new());
+            let mut row_count: usize = 0;
+            let mut min_ms: i64 = i64::MAX;
+            let mut max_ms: i64 = i64::MIN;
+            for (i, ((bkt_ms, dim, val, c_speed), acc)) in net_dims.iter().enumerate() {
+                let bkt_iso = format_bucket_iso(*bkt_ms);
+                let [rtt_p50, rtt_p95, rtt_p99] =
+                    percentiles_into(&acc.tcp_rtts, [0.50, 0.95, 0.99]);
+                let [ttfb_p50, ttfb_p95] = percentiles_into(&acc.ttfbs, [0.50, 0.95]);
+                let rtt_sum_opt = if acc.tcp_rtts.is_empty() {
+                    None
+                } else {
+                    Some(acc.tcp_rtts.iter().sum::<f64>())
+                };
+                let ploss_sum_opt = (acc.ploss_count > 0).then_some(acc.ploss_sum);
+                if let Some(out) = json_out.as_deref_mut() {
+                    if i > 0 {
+                        out.push(b',');
+                    }
+                    out.extend_from_slice(b"{\"bucket_start\":");
+                    write_json_str(out, &bkt_iso);
+                    out.extend_from_slice(b",\"dimension\":");
+                    write_json_str(out, dim);
+                    out.extend_from_slice(b",\"value\":");
+                    write_json_str(out, val);
+                    out.extend_from_slice(b",\"c_speed\":");
+                    write_json_str(out, c_speed);
+                    out.extend_from_slice(b",\"requests\":");
+                    out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                    out.extend_from_slice(b",\"errors\":");
+                    out.extend_from_slice(format_u64_stack(acc.errors, &mut nbuf));
+                    out.extend_from_slice(b",\"tcp_rtt_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.tcp_rtts.len() as u64, &mut nbuf));
+                    out.extend_from_slice(b",\"tcp_rtt_sum\":");
+                    write_opt_float(out, rtt_sum_opt);
+                    out.extend_from_slice(b",\"tcp_rtt_p50_us\":");
+                    write_opt_float(out, rtt_p50);
+                    out.extend_from_slice(b",\"tcp_rtt_p95_us\":");
+                    write_opt_float(out, rtt_p95);
+                    out.extend_from_slice(b",\"tcp_rtt_p99_us\":");
+                    write_opt_float(out, rtt_p99);
+                    out.extend_from_slice(b",\"ploss_sum\":");
+                    write_opt_float(out, ploss_sum_opt);
+                    out.extend_from_slice(b",\"ploss_count\":");
+                    out.extend_from_slice(format_u64_stack(acc.ploss_count, &mut nbuf));
+                    out.extend_from_slice(b",\"ttfb_p50_us\":");
+                    write_opt_float(out, ttfb_p50);
+                    out.extend_from_slice(b",\"ttfb_p95_us\":");
+                    write_opt_float(out, ttfb_p95);
+                    out.push(b'}');
+                }
+                if let Some(ref uuid_rb) = uuid_opt {
+                    write_str(&mut rb, service_id);
+                    write_rb_dt_s(&mut rb, *bkt_ms)?;
+                    write_str(&mut rb, dim);
+                    write_str(&mut rb, val);
+                    write_str(&mut rb, c_speed);
+                    rb.extend_from_slice(&acc.requests.to_le_bytes());
+                    rb.extend_from_slice(&acc.errors.to_le_bytes());
+                    rb.extend_from_slice(&(acc.tcp_rtts.len() as u64).to_le_bytes());
+                    write_rb_opt_f64(&mut rb, rtt_sum_opt)?;
+                    write_rb_opt_f64(&mut rb, rtt_p50)?;
+                    write_rb_opt_f64(&mut rb, rtt_p95)?;
+                    write_rb_opt_f64(&mut rb, rtt_p99)?;
+                    write_rb_opt_f64(&mut rb, ploss_sum_opt)?;
+                    rb.extend_from_slice(&acc.ploss_count.to_le_bytes());
+                    write_rb_opt_f64(&mut rb, ttfb_p50)?;
+                    write_rb_opt_f64(&mut rb, ttfb_p95)?;
+                    rb.extend_from_slice(uuid_rb);
+                    rb.push(2u8);
+
+                    if let Some(ref mut d) = dw {
+                        d.begin_row();
+                        d.str_field("bucket_start", &bkt_iso);
+                        d.str_field("c_speed", c_speed);
+                        d.str_field("dimension", dim);
+                        d.u64_field("errors", acc.errors);
+                        d.u64_field("ploss_count", acc.ploss_count);
+                        d.opt_f64_field("ploss_sum", ploss_sum_opt);
+                        d.u64_field("requests", acc.requests);
+                        d.u64_field("tcp_rtt_count", acc.tcp_rtts.len() as u64);
+                        d.opt_f64_field("tcp_rtt_p50_us", rtt_p50);
+                        d.opt_f64_field("tcp_rtt_p95_us", rtt_p95);
+                        d.opt_f64_field("tcp_rtt_p99_us", rtt_p99);
+                        d.opt_f64_field("tcp_rtt_sum", rtt_sum_opt);
+                        d.opt_f64_field("ttfb_p50_us", ttfb_p50);
+                        d.opt_f64_field("ttfb_p95_us", ttfb_p95);
+                        d.str_field("value", val);
+                        d.end_row();
+                    }
+                    row_count += 1;
+                    min_ms = min_ms.min(*bkt_ms);
+                    max_ms = max_ms.max(*bkt_ms);
+                }
             }
-            let bkt_iso = format_bucket_iso(*bkt_ms);
-            let [rtt_p50, rtt_p95, rtt_p99] = percentiles_into(&acc.tcp_rtts, [0.50, 0.95, 0.99]);
-            let [ttfb_p50, ttfb_p95] = percentiles_into(&acc.ttfbs, [0.50, 0.95]);
-            let rtt_sum_opt = if acc.tcp_rtts.is_empty() {
-                None
-            } else {
-                Some(acc.tcp_rtts.iter().sum::<f64>())
-            };
-            let ploss_sum_opt = (acc.ploss_count > 0).then_some(acc.ploss_sum);
-            out.extend_from_slice(b"{\"bucket_start\":");
-            write_json_str(out, &bkt_iso);
-            out.extend_from_slice(b",\"dimension\":");
-            write_json_str(out, dim);
-            out.extend_from_slice(b",\"value\":");
-            write_json_str(out, val);
-            out.extend_from_slice(b",\"c_speed\":");
-            write_json_str(out, c_speed);
-            out.extend_from_slice(b",\"requests\":");
-            out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-            out.extend_from_slice(b",\"errors\":");
-            out.extend_from_slice(format_u64_stack(acc.errors, &mut nbuf));
-            out.extend_from_slice(b",\"tcp_rtt_count\":");
-            out.extend_from_slice(format_u64_stack(acc.tcp_rtts.len() as u64, &mut nbuf));
-            out.extend_from_slice(b",\"tcp_rtt_sum\":");
-            write_opt_float(out, rtt_sum_opt);
-            out.extend_from_slice(b",\"tcp_rtt_p50_us\":");
-            write_opt_float(out, rtt_p50);
-            out.extend_from_slice(b",\"tcp_rtt_p95_us\":");
-            write_opt_float(out, rtt_p95);
-            out.extend_from_slice(b",\"tcp_rtt_p99_us\":");
-            write_opt_float(out, rtt_p99);
-            out.extend_from_slice(b",\"ploss_sum\":");
-            write_opt_float(out, ploss_sum_opt);
-            out.extend_from_slice(b",\"ploss_count\":");
-            out.extend_from_slice(format_u64_stack(acc.ploss_count, &mut nbuf));
-            out.extend_from_slice(b",\"ttfb_p50_us\":");
-            write_opt_float(out, ttfb_p50);
-            out.extend_from_slice(b",\"ttfb_p95_us\":");
-            write_opt_float(out, ttfb_p95);
-            out.push(b'}');
+            if let Some(d) = dw {
+                if let Some(res) = finalize_derived_output(
+                    "network_dimensions",
+                    d,
+                    rb,
+                    row_count,
+                    min_ms,
+                    max_ms,
+                    None,
+                    zstd_level,
+                )? {
+                    outputs.push(res);
+                }
+            }
         }
 
-        // assets
-        out.extend_from_slice(b"]},\"assets\":{\"dimension_rows\":[");
+        // 9 & 10. assets
+        if let Some(out) = json_out.as_deref_mut() {
+            out.extend_from_slice(b"]},\"assets\":{\"dimension_rows\":[");
+        }
         if self.emit_assets {
+            let assets_ver_u8 = u8::try_from(self.cfg.assets.semantic_version)
+                .map_err(|_| "semantic_version_overflow")?;
             let present_buckets: AHashSet<i64> = self.assets_dims.keys().map(|k| k.0).collect();
             for bkt_ms in self.assets_seen_buckets {
                 if !present_buckets.contains(&bkt_ms) {
@@ -1763,82 +2350,228 @@ impl<'a> ProjectionAccumulator<'a> {
             let mut assets_dims: Vec<(AssetsDimKey, AssetsDimAcc)> =
                 self.assets_dims.into_iter().collect();
             assets_dims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            for (
-                i,
-                ((bkt_ms, asset_type, cache_status, enc_norm, is_compressed, is_compressible), acc),
-            ) in assets_dims.iter().enumerate()
             {
-                if i > 0 {
-                    out.push(b',');
+                let uuid_opt = derived_uuids.get("assets_dims").copied();
+                let mut rb = Vec::new();
+                let mut dw = uuid_opt.map(|_| DigestWriter::new());
+                let mut row_count: usize = 0;
+                let mut min_ms: i64 = i64::MAX;
+                let mut max_ms: i64 = i64::MIN;
+                for (
+                    i,
+                    (
+                        (
+                            bkt_ms,
+                            asset_type,
+                            cache_status,
+                            enc_norm,
+                            is_compressed,
+                            is_compressible,
+                        ),
+                        acc,
+                    ),
+                ) in assets_dims.iter().enumerate()
+                {
+                    let bkt_iso = format_bucket_iso(*bkt_ms);
+                    if let Some(out) = json_out.as_deref_mut() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(b"{\"bucket_start\":");
+                        write_json_str(out, &bkt_iso);
+                        out.extend_from_slice(b",\"asset_type\":");
+                        write_json_str(out, asset_type);
+                        out.extend_from_slice(b",\"cache_status\":");
+                        write_json_str(out, cache_status);
+                        out.extend_from_slice(b",\"content_encoding_norm\":");
+                        write_json_str(out, enc_norm);
+                        out.extend_from_slice(b",\"is_compressed\":");
+                        out.push(b'0' + *is_compressed);
+                        out.extend_from_slice(b",\"is_compressible\":");
+                        out.push(b'0' + *is_compressible);
+                        out.extend_from_slice(b",\"requests\":");
+                        out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                        out.extend_from_slice(b",\"bytes\":");
+                        out.extend_from_slice(format_u64_stack(acc.bytes, &mut nbuf));
+                        out.extend_from_slice(b",\"missing_ttl\":");
+                        out.extend_from_slice(format_u64_stack(acc.missing_ttl, &mut nbuf));
+                        out.extend_from_slice(b",\"missing_encoding\":");
+                        out.extend_from_slice(format_u64_stack(acc.missing_encoding, &mut nbuf));
+                        out.extend_from_slice(b",\"capture_v1\":");
+                        out.extend_from_slice(format_u64_stack(acc.capture_v1 as u64, &mut nbuf));
+                        out.extend_from_slice(b",\"semantic_version\":");
+                        out.extend_from_slice(format_u64_stack(
+                            self.cfg.assets.semantic_version as u64,
+                            &mut nbuf,
+                        ));
+                        out.push(b'}');
+                    }
+                    if let Some(ref uuid_rb) = uuid_opt {
+                        write_str(&mut rb, service_id);
+                        write_rb_dt_s(&mut rb, *bkt_ms)?;
+                        write_str(&mut rb, asset_type);
+                        write_str(&mut rb, cache_status);
+                        write_str(&mut rb, enc_norm);
+                        rb.push(*is_compressed);
+                        rb.push(*is_compressible);
+                        rb.extend_from_slice(&acc.requests.to_le_bytes());
+                        rb.extend_from_slice(&acc.bytes.to_le_bytes());
+                        rb.extend_from_slice(&acc.missing_ttl.to_le_bytes());
+                        rb.extend_from_slice(&acc.missing_encoding.to_le_bytes());
+                        rb.extend_from_slice(&acc.capture_v1.to_le_bytes());
+                        rb.push(assets_ver_u8);
+                        rb.extend_from_slice(uuid_rb);
+                        rb.push(2u8);
+
+                        if let Some(ref mut d) = dw {
+                            d.begin_row();
+                            d.str_field("asset_type", asset_type);
+                            d.str_field("bucket_start", &bkt_iso);
+                            d.u64_field("bytes", acc.bytes);
+                            d.str_field("cache_status", cache_status);
+                            d.u64_field("capture_v1", acc.capture_v1 as u64);
+                            d.str_field("content_encoding_norm", enc_norm);
+                            d.u64_field("is_compressed", *is_compressed as u64);
+                            d.u64_field("is_compressible", *is_compressible as u64);
+                            d.u64_field("missing_encoding", acc.missing_encoding);
+                            d.u64_field("missing_ttl", acc.missing_ttl);
+                            d.u64_field("requests", acc.requests);
+                            d.u64_field(
+                                "semantic_version",
+                                self.cfg.assets.semantic_version as u64,
+                            );
+                            d.end_row();
+                        }
+                        row_count += 1;
+                        min_ms = min_ms.min(*bkt_ms);
+                        max_ms = max_ms.max(*bkt_ms);
+                    }
                 }
-                let bkt_iso = format_bucket_iso(*bkt_ms);
-                out.extend_from_slice(b"{\"bucket_start\":");
-                write_json_str(out, &bkt_iso);
-                out.extend_from_slice(b",\"asset_type\":");
-                write_json_str(out, asset_type);
-                out.extend_from_slice(b",\"cache_status\":");
-                write_json_str(out, cache_status);
-                out.extend_from_slice(b",\"content_encoding_norm\":");
-                write_json_str(out, enc_norm);
-                out.extend_from_slice(b",\"is_compressed\":");
-                out.push(b'0' + *is_compressed);
-                out.extend_from_slice(b",\"is_compressible\":");
-                out.push(b'0' + *is_compressible);
-                out.extend_from_slice(b",\"requests\":");
-                out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-                out.extend_from_slice(b",\"bytes\":");
-                out.extend_from_slice(format_u64_stack(acc.bytes, &mut nbuf));
-                out.extend_from_slice(b",\"missing_ttl\":");
-                out.extend_from_slice(format_u64_stack(acc.missing_ttl, &mut nbuf));
-                out.extend_from_slice(b",\"missing_encoding\":");
-                out.extend_from_slice(format_u64_stack(acc.missing_encoding, &mut nbuf));
-                out.extend_from_slice(b",\"capture_v1\":");
-                out.extend_from_slice(format_u64_stack(acc.capture_v1 as u64, &mut nbuf));
-                out.extend_from_slice(b",\"semantic_version\":");
-                out.extend_from_slice(format_u64_stack(
-                    self.cfg.assets.semantic_version as u64,
-                    &mut nbuf,
-                ));
-                out.push(b'}');
+                if let Some(d) = dw {
+                    if let Some(res) = finalize_derived_output(
+                        "assets_dims",
+                        d,
+                        rb,
+                        row_count,
+                        min_ms,
+                        max_ms,
+                        None,
+                        zstd_level,
+                    )? {
+                        outputs.push(res);
+                    }
+                }
             }
-            out.extend_from_slice(b"],\"hotspot_rows\":[");
+            if let Some(out) = json_out.as_deref_mut() {
+                out.extend_from_slice(b"],\"hotspot_rows\":[");
+            }
             let mut hotspots: Vec<(AssetsHotspotKey, AssetsHotspotAcc)> =
                 self.assets_hotspots.into_iter().collect();
             hotspots.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            for (i, ((bkt_ms, kind, url, status, asset_type), acc)) in hotspots.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
+            {
+                let uuid_opt = derived_uuids.get("assets_hotspots").copied();
+                let mut rb = Vec::new();
+                let mut dw = uuid_opt.map(|_| DigestWriter::new());
+                let mut row_count: usize = 0;
+                let mut min_ms: i64 = i64::MAX;
+                let mut max_ms: i64 = i64::MIN;
+                for (i, ((bkt_ms, kind, url, status, asset_type), acc)) in
+                    hotspots.iter().enumerate()
+                {
+                    let bkt_iso = format_bucket_iso(*bkt_ms);
+                    if let Some(out) = json_out.as_deref_mut() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(b"{\"bucket_start\":");
+                        write_json_str(out, &bkt_iso);
+                        out.extend_from_slice(b",\"kind\":");
+                        write_json_str(out, kind);
+                        out.extend_from_slice(b",\"url\":");
+                        write_json_str(out, url);
+                        out.extend_from_slice(b",\"status\":");
+                        out.extend_from_slice(format_i64_stack(*status as i64, &mut nbuf));
+                        out.extend_from_slice(b",\"asset_type\":");
+                        write_json_str(out, asset_type);
+                        out.extend_from_slice(b",\"requests\":");
+                        out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
+                        out.extend_from_slice(b",\"bytes\":");
+                        out.extend_from_slice(format_u64_stack(acc.bytes, &mut nbuf));
+                        out.extend_from_slice(b",\"ttl_sum\":");
+                        write_pydantic_float(out, acc.ttl_sum);
+                        out.extend_from_slice(b",\"ttl_count\":");
+                        out.extend_from_slice(format_u64_stack(acc.ttl_count, &mut nbuf));
+                        out.extend_from_slice(b",\"semantic_version\":");
+                        out.extend_from_slice(format_u64_stack(
+                            self.cfg.assets.semantic_version as u64,
+                            &mut nbuf,
+                        ));
+                        out.push(b'}');
+                    }
+                    if let Some(ref uuid_rb) = uuid_opt {
+                        let kind_code: u8 = match *kind {
+                            "large" => 1u8,
+                            "low_ttl" => 2u8,
+                            _ => return Err("bad_asset_kind"),
+                        };
+                        write_str(&mut rb, service_id);
+                        write_rb_dt_s(&mut rb, *bkt_ms)?;
+                        rb.push(kind_code);
+                        write_str(&mut rb, url);
+                        rb.extend_from_slice(&status.to_le_bytes());
+                        write_str(&mut rb, asset_type);
+                        rb.extend_from_slice(&acc.requests.to_le_bytes());
+                        rb.extend_from_slice(&acc.bytes.to_le_bytes());
+                        write_rb_f64(&mut rb, acc.ttl_sum)?;
+                        rb.extend_from_slice(&acc.ttl_count.to_le_bytes());
+                        rb.push(assets_ver_u8);
+                        rb.extend_from_slice(uuid_rb);
+                        rb.push(2u8);
+
+                        if let Some(ref mut d) = dw {
+                            d.begin_row();
+                            d.str_field("asset_type", asset_type);
+                            d.str_field("bucket_start", &bkt_iso);
+                            d.u64_field("bytes", acc.bytes);
+                            d.str_field("kind", kind);
+                            d.u64_field("requests", acc.requests);
+                            d.u64_field(
+                                "semantic_version",
+                                self.cfg.assets.semantic_version as u64,
+                            );
+                            d.i64_field("status", *status as i64);
+                            d.u64_field("ttl_count", acc.ttl_count);
+                            d.f64_field("ttl_sum", acc.ttl_sum);
+                            d.str_field("url", url);
+                            d.end_row();
+                        }
+                        row_count += 1;
+                        min_ms = min_ms.min(*bkt_ms);
+                        max_ms = max_ms.max(*bkt_ms);
+                    }
                 }
-                let bkt_iso = format_bucket_iso(*bkt_ms);
-                out.extend_from_slice(b"{\"bucket_start\":");
-                write_json_str(out, &bkt_iso);
-                out.extend_from_slice(b",\"kind\":");
-                write_json_str(out, kind);
-                out.extend_from_slice(b",\"url\":");
-                write_json_str(out, url);
-                out.extend_from_slice(b",\"status\":");
-                out.extend_from_slice(format_i64_stack(*status as i64, &mut nbuf));
-                out.extend_from_slice(b",\"asset_type\":");
-                write_json_str(out, asset_type);
-                out.extend_from_slice(b",\"requests\":");
-                out.extend_from_slice(format_u64_stack(acc.requests, &mut nbuf));
-                out.extend_from_slice(b",\"bytes\":");
-                out.extend_from_slice(format_u64_stack(acc.bytes, &mut nbuf));
-                out.extend_from_slice(b",\"ttl_sum\":");
-                write_pydantic_float(out, acc.ttl_sum);
-                out.extend_from_slice(b",\"ttl_count\":");
-                out.extend_from_slice(format_u64_stack(acc.ttl_count, &mut nbuf));
-                out.extend_from_slice(b",\"semantic_version\":");
-                out.extend_from_slice(format_u64_stack(
-                    self.cfg.assets.semantic_version as u64,
-                    &mut nbuf,
-                ));
-                out.push(b'}');
+                if let Some(d) = dw {
+                    if let Some(res) = finalize_derived_output(
+                        "assets_hotspots",
+                        d,
+                        rb,
+                        row_count,
+                        min_ms,
+                        max_ms,
+                        None,
+                        zstd_level,
+                    )? {
+                        outputs.push(res);
+                    }
+                }
             }
-            out.extend_from_slice(b"]}}");
-        } else {
+            if let Some(out) = json_out.as_deref_mut() {
+                out.extend_from_slice(b"]}}");
+            }
+        } else if let Some(out) = json_out {
             out.extend_from_slice(b"],\"hotspot_rows\":[]}}");
         }
+        Ok(outputs)
     }
 }
 
