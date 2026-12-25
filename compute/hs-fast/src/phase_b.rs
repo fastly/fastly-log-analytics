@@ -1,13 +1,18 @@
 //! Phase B single-pass request-object decode, normalize, identity, enrichment,
 //! digest, pre-split RowBinary+zstd encoding, and slim projection emission.
 
+use crate::derived_rb::{
+    compress_zstd, parse_derived_batch_uuids, sha256_hex_prefixed, CmcdTableEncoder,
+    DerivedRbOutput,
+};
 use crate::projections::ProjectionAccumulator;
 use crate::sha1;
 use crate::{
     format_i64_stack, format_u64_stack, is_cmcd_key, parse_raw_retrans_with_depth, write_str,
-    write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_PROJECTIONS,
-    FINALIZE_FLAG_EMIT_V2, FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP,
-    FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF, NO_PROMOTED,
+    write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_DERIVED_RB,
+    FINALIZE_FLAG_EMIT_PROJECTIONS, FINALIZE_FLAG_EMIT_V2, FINALIZE_FLAG_OMIT_PROJECTIONS_JSON,
+    FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP, FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE,
+    FLAG_WAF, NO_PROMOTED,
 };
 use ahash::{AHashMap, AHashSet};
 use flate2::bufread::GzDecoder;
@@ -106,6 +111,7 @@ impl JsonValue {
 pub(crate) struct PreparedRow {
     pub(crate) event: AHashMap<String, JsonValue>,
     pub(crate) event_id: String,
+    base_event_ms: Option<i64>,
     event_ms: Option<i64>,
     ingest_ms: Option<i64>,
     ingest_invalid: bool,
@@ -911,7 +917,7 @@ pub(crate) fn write_json_str(out: &mut Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
-fn write_canonical_json_value(out: &mut Vec<u8>, val: &JsonValue) {
+pub(crate) fn write_canonical_json_value(out: &mut Vec<u8>, val: &JsonValue) {
     match val {
         JsonValue::Null => out.extend_from_slice(b"null"),
         JsonValue::Bool(true) => out.extend_from_slice(b"true"),
@@ -1832,6 +1838,7 @@ fn prepare_single_source(
         rows.push(PreparedRow {
             event,
             event_id,
+            base_event_ms,
             event_ms,
             ingest_ms,
             ingest_invalid,
@@ -2748,22 +2755,31 @@ fn write_chunks_meta(out: &mut Vec<u8>, chunk_meta: &[(usize, usize, usize)], nb
 }
 
 /// Finalizes surviving `source_indices` into a single length-prefixed binary envelope:
-/// `[meta_len: u32 LE][meta_json_utf8][v1_zstd_chunk_0..][v2_zstd_chunk_0..]`
+/// `[meta_len: u32 LE][meta_json_utf8][v1_zstd_chunk_0..][v2_zstd_chunk_0..][derived_zstd_0..]`
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_request_batch(
     handle: &HsFastHandle,
     prepared: &HsFastPreparedBatch,
     source_indices: &[usize],
     batch_uuid_raw: &[u8; 16],
     ngwaf_bytes: &[u8],
+    derived_batch_uuids_bytes: &[u8],
     max_chunk_bytes: usize,
     flags: u32,
 ) -> Result<Vec<u8>, &'static str> {
     let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
     let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
     let emit_assets_rollup = emit_projections && (flags & FINALIZE_FLAG_EMIT_ASSETS_ROLLUP) != 0;
+    let emit_derived_rb = emit_projections && (flags & FINALIZE_FLAG_EMIT_DERIVED_RB) != 0;
+    let omit_proj_json = emit_derived_rb && (flags & FINALIZE_FLAG_OMIT_PROJECTIONS_JSON) != 0;
     if emit_v2 && handle.promoted_v2_types.len() != handle.n_promoted {
         return Err("missing_v2_types");
     }
+    let derived_uuids = if emit_derived_rb {
+        parse_derived_batch_uuids(derived_batch_uuids_bytes)?
+    } else {
+        AHashMap::new()
+    };
     let mut seen_indices: AHashSet<usize> = AHashSet::with_capacity(source_indices.len());
     let mut total_rows: usize = 0;
     for &idx in source_indices {
@@ -2795,12 +2811,20 @@ pub(crate) fn finalize_request_batch(
         v.push(b'[');
         v
     };
-    let mut cmcd_json = if emit_projections {
+    let mut cmcd_json = if emit_projections && !omit_proj_json {
         vec![b'[']
     } else {
         Vec::new()
     };
     let mut cmcd_count: usize = 0;
+    let mut cmcd_enc = if emit_derived_rb {
+        derived_uuids
+            .get("cmcd")
+            .copied()
+            .map(CmcdTableEncoder::new)
+    } else {
+        None
+    };
     let mut proj_acc = if emit_projections {
         Some(ProjectionAccumulator::new(
             handle,
@@ -2832,8 +2856,8 @@ pub(crate) fn finalize_request_batch(
     let mut unknown_map: AHashMap<String, OwnedFieldVal> = AHashMap::with_capacity(16);
     let mut keys_buf: Vec<String> = Vec::with_capacity(16);
 
-    let flush_chunk = |compressor: &mut zstd::bulk::Compressor<'static>,
-                       rb_slice: &[u8],
+    let zstd_level = handle.zstd_level;
+    let flush_chunk = |rb_slice: &[u8],
                        rows_in_chunk: usize,
                        blobs: &mut Vec<u8>,
                        meta: &mut Vec<(usize, usize, usize)>|
@@ -2841,16 +2865,12 @@ pub(crate) fn finalize_request_batch(
         if rows_in_chunk == 0 {
             return Ok(());
         }
-        let mut comp = Vec::with_capacity(zstd::zstd_safe::compress_bound(rb_slice.len()));
-        compressor
-            .compress_to_buffer(rb_slice, &mut comp)
-            .map_err(|_| "zstd_compress_failed")?;
+        let comp = compress_zstd(zstd_level, rb_slice)?;
         meta.push((rows_in_chunk, rb_slice.len(), comp.len()));
         blobs.extend_from_slice(&comp);
         Ok(())
     };
 
-    let mut compressor = handle.compressor.lock().map_err(|_| "zstd_lock_poisoned")?;
     let mut global_row_idx: usize = 0;
     for &src_idx in source_indices {
         let source = &prepared.sources[src_idx];
@@ -2881,11 +2901,17 @@ pub(crate) fn finalize_request_batch(
                 let has_cmcd =
                     matches!(row.event.get("cmcd"), Some(JsonValue::Obj(m)) if !m.is_empty());
                 if has_cmcd {
-                    if cmcd_count > 0 {
-                        cmcd_json.push(b',');
+                    if !omit_proj_json {
+                        if cmcd_count > 0 {
+                            cmcd_json.push(b',');
+                        }
+                        cmcd_count += 1;
+                        write_slim_row(&mut cmcd_json, handle, row, ngwaf);
                     }
-                    cmcd_count += 1;
-                    write_slim_row(&mut cmcd_json, handle, row, ngwaf);
+                    if let Some(ref mut enc) = cmcd_enc {
+                        let base_ms = row.base_event_ms.ok_or("bad_timestamp")?;
+                        enc.push_row(handle, &prepared.service_id, row, base_ms)?;
+                    }
                 }
             } else {
                 write_slim_row(&mut slim_json, handle, row, ngwaf);
@@ -2915,7 +2941,6 @@ pub(crate) fn finalize_request_batch(
             )?;
             if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
                 flush_chunk(
-                    &mut compressor,
                     &chunk_rb[..row_start],
                     chunk_row_count,
                     &mut zstd_blobs,
@@ -2929,7 +2954,6 @@ pub(crate) fn finalize_request_batch(
             if emit_v2 {
                 if chunk_row_count_v2 > 0 && chunk_rb_v2.len() > chunk_limit {
                     flush_chunk(
-                        &mut compressor,
                         &chunk_rb_v2[..row_start_v2],
                         chunk_row_count_v2,
                         &mut zstd_blobs_v2,
@@ -2943,43 +2967,52 @@ pub(crate) fn finalize_request_batch(
             }
         }
     }
-    flush_chunk(
-        &mut compressor,
-        &chunk_rb,
-        chunk_row_count,
-        &mut zstd_blobs,
-        &mut chunk_meta,
-    )?;
+    flush_chunk(&chunk_rb, chunk_row_count, &mut zstd_blobs, &mut chunk_meta)?;
     if emit_v2 {
         flush_chunk(
-            &mut compressor,
             &chunk_rb_v2,
             chunk_row_count_v2,
             &mut zstd_blobs_v2,
             &mut chunk_meta_v2,
         )?;
     }
-    drop(compressor);
     if emit_projections {
-        cmcd_json.push(b']');
+        if !omit_proj_json {
+            cmcd_json.push(b']');
+        }
     } else {
         slim_json.push(b']');
     }
 
-    let digest_bytes = digest_hasher.finalize();
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut digest_hex = [0u8; 64];
-    for (i, &b) in digest_bytes.iter().enumerate() {
-        digest_hex[i * 2] = HEX[(b >> 4) as usize];
-        digest_hex[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    let digest_hex = sha256_hex_prefixed(&digest_hasher.finalize());
+    let mut proj_json = Vec::new();
+    let mut derived_outputs: Vec<DerivedRbOutput> = Vec::new();
+    if let Some(acc) = proj_acc {
+        let json_opt = if omit_proj_json {
+            None
+        } else {
+            Some(&mut proj_json)
+        };
+        derived_outputs = acc.finish(json_opt, &derived_uuids, &prepared.service_id, zstd_level)?;
+        if let Some(enc) = cmcd_enc {
+            if let Some(cmcd_out) = enc.finish(zstd_level)? {
+                derived_outputs.push(cmcd_out);
+            }
+        }
     }
 
+    let derived_blobs_len: usize = derived_outputs.iter().map(|d| d.zstd_blob.len()).sum();
     let mut meta = Vec::with_capacity(
-        slim_json.len() + cmcd_json.len() + (chunk_meta.len() + chunk_meta_v2.len()) * 64 + 512,
+        slim_json.len()
+            + cmcd_json.len()
+            + proj_json.len()
+            + (chunk_meta.len() + chunk_meta_v2.len()) * 64
+            + derived_outputs.len() * 256
+            + 512,
     );
-    meta.extend_from_slice(b"{\"digest\":\"sha256:");
-    meta.extend_from_slice(&digest_hex);
-    meta.extend_from_slice(b"\",\"row_count\":");
+    meta.extend_from_slice(b"{\"digest\":");
+    write_json_str(&mut meta, &digest_hex);
+    meta.extend_from_slice(b",\"row_count\":");
     let mut nbuf = [0u8; 20];
     meta.extend_from_slice(format_u64_stack(total_rows as u64, &mut nbuf));
     meta.extend_from_slice(b",\"min_ts_ms\":");
@@ -2998,11 +3031,23 @@ pub(crate) fn finalize_request_batch(
         meta.extend_from_slice(b",\"chunks_v2\":");
         write_chunks_meta(&mut meta, &chunk_meta_v2, &mut nbuf);
     }
-    if let Some(acc) = proj_acc {
-        meta.extend_from_slice(b",\"projections\":");
-        acc.write_json(&mut meta);
-        meta.extend_from_slice(b",\"cmcd_events\":");
-        meta.extend_from_slice(&cmcd_json);
+    if emit_projections {
+        if !omit_proj_json {
+            meta.extend_from_slice(b",\"projections\":");
+            meta.extend_from_slice(&proj_json);
+            meta.extend_from_slice(b",\"cmcd_events\":");
+            meta.extend_from_slice(&cmcd_json);
+        }
+        if emit_derived_rb {
+            meta.extend_from_slice(b",\"derived_rb\":[");
+            for (i, d) in derived_outputs.iter().enumerate() {
+                if i > 0 {
+                    meta.push(b',');
+                }
+                d.write_meta_json(&mut meta, &mut nbuf);
+            }
+            meta.push(b']');
+        }
     } else {
         meta.extend_from_slice(b",\"slim_rows\":");
         meta.extend_from_slice(&slim_json);
@@ -3010,11 +3055,16 @@ pub(crate) fn finalize_request_batch(
     meta.push(b'}');
 
     let meta_len = u32::try_from(meta.len()).map_err(|_| "meta_too_large")?;
-    let mut envelope = Vec::with_capacity(4 + meta.len() + zstd_blobs.len() + zstd_blobs_v2.len());
+    let mut envelope = Vec::with_capacity(
+        4 + meta.len() + zstd_blobs.len() + zstd_blobs_v2.len() + derived_blobs_len,
+    );
     envelope.extend_from_slice(&meta_len.to_le_bytes());
     envelope.extend_from_slice(&meta);
     envelope.extend_from_slice(&zstd_blobs);
     envelope.extend_from_slice(&zstd_blobs_v2);
+    for d in &derived_outputs {
+        envelope.extend_from_slice(&d.zstd_blob);
+    }
     Ok(envelope)
 }
 
@@ -3031,6 +3081,7 @@ pub(crate) fn finalize_request_object(
         &[0],
         batch_uuid_raw,
         ngwaf_bytes,
+        &[],
         max_chunk_bytes,
         0,
     )
