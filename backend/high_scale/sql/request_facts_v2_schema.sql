@@ -116,11 +116,11 @@ CREATE TABLE IF NOT EXISTS request_facts_v2
     `_cf_waf_sig` String CODEC(ZSTD(1)),
 -- CF_MATERIALIZED_END
     INDEX idx_capture_v1 capture_v1 TYPE minmax GRANULARITY 1,
-    INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
+    INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_mat_cf_trace_id _cf_trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_facts_v2', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)

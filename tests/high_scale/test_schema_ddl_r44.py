@@ -1,0 +1,335 @@
+"""Real chDB verification for R44 ClickHouse DDL hygiene and online-safe ALTERs."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+
+from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+pytestmark = pytest.mark.no_postgres
+
+SQL_ROOT = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+TARGET_FILES = (
+    "request_schema.sql",
+    "request_facts_v2_schema.sql",
+    "rum_schema.sql",
+    "network_schema.sql",
+)
+TTL_DROP_TABLES = (
+    "request_facts",
+    "request_aggregates",
+    "request_aggregates_v2",
+    "request_insight_hourly_v2",
+    "request_insight_hourly_v2_repair",
+    "request_insight_hourly_v2_repair_marker",
+    "request_facts_v2",
+    "rum_vitals_facts",
+    "rum_error_facts",
+    "network_minute_dimensions",
+)
+EXPECTED_NETWORK_COLUMNS = (
+    "service_id",
+    "bucket_start",
+    "dimension",
+    "value",
+    "c_speed",
+    "requests",
+    "errors",
+    "tcp_rtt_count",
+    "tcp_rtt_sum",
+    "tcp_rtt_p50_us",
+    "tcp_rtt_p95_us",
+    "tcp_rtt_p99_us",
+    "ploss_sum",
+    "ploss_count",
+    "ttfb_p50_us",
+    "ttfb_p95_us",
+    "batch_id",
+    "publication_state",
+)
+ONLINE_SAFE_ALTERS = (
+    "ALTER TABLE request_facts MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE request_facts DROP INDEX idx_publication_state",
+    "ALTER TABLE request_facts DROP INDEX idx_mat_cf_rid",
+    "ALTER TABLE request_facts ADD INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 4",
+    "ALTER TABLE request_facts DROP INDEX idx_mat_cf_edge_sid",
+    "ALTER TABLE request_facts ADD INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 4",
+    "ALTER TABLE request_facts DROP INDEX idx_client_ip",
+    "ALTER TABLE request_facts ADD INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4",
+    "ALTER TABLE request_facts MODIFY COLUMN event_timestamp DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1))",
+    "ALTER TABLE request_facts MODIFY COLUMN ingest_timestamp DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1))",
+    "ALTER TABLE request_facts MODIFY COLUMN line_ordinal UInt64 CODEC(Delta, ZSTD(1))",
+    "ALTER TABLE request_aggregates MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE request_aggregates_v2 MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE request_insight_hourly_v2 MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE request_insight_hourly_v2_repair MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE request_insight_hourly_v2_repair_marker MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE request_facts_v2 DROP INDEX idx_mat_cf_rid",
+    "ALTER TABLE request_facts_v2 ADD INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 4",
+    "ALTER TABLE request_facts_v2 DROP INDEX idx_mat_cf_edge_sid",
+    "ALTER TABLE request_facts_v2 ADD INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 4",
+    "ALTER TABLE request_facts_v2 DROP INDEX idx_client_ip",
+    "ALTER TABLE request_facts_v2 ADD INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4",
+    "ALTER TABLE rum_vitals_facts DROP INDEX idx_publication_state",
+    "ALTER TABLE rum_vitals_facts MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE rum_error_facts DROP INDEX idx_publication_state",
+    "ALTER TABLE rum_error_facts MODIFY SETTING ttl_only_drop_parts = 1",
+    "ALTER TABLE network_minute_dimensions MODIFY COLUMN bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1))",
+    "ALTER TABLE network_minute_dimensions ADD INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1",
+    "ALTER TABLE network_minute_dimensions MODIFY SETTING ttl_only_drop_parts = 1",
+)
+
+
+@contextmanager
+def _isolated_chdb() -> Iterator[tuple[Any, str]]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"r44_ddl_{uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            yield db, db_name
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def _query_json(db: Any, sql: str) -> list[dict[str, Any]]:
+    return json.loads(str(db.query(sql, "JSON")))["data"]
+
+
+def _statements(filename: str) -> list[str]:
+    ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
+    cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
+    return [stmt.strip() for stmt in cleaned.split(";") if stmt.strip()]
+
+
+def _indices_by_table(db: Any, db_name: str) -> dict[str, dict[str, tuple[str, int]]]:
+    rows = _query_json(
+        db,
+        f"SELECT table, name, type_full, granularity FROM system.data_skipping_indices WHERE database = '{db_name}'",
+    )
+    out: dict[str, dict[str, tuple[str, int]]] = {}
+    for row in rows:
+        out.setdefault(row["table"], {})[row["name"]] = (row["type_full"], int(row["granularity"]))
+    return out
+
+
+def _codecs_for_table(db: Any, db_name: str, table: str) -> dict[str, str]:
+    rows = _query_json(
+        db,
+        f"SELECT name, compression_codec FROM system.columns WHERE database = '{db_name}' AND table = '{table}'",
+    )
+    return {row["name"]: row["compression_codec"] for row in rows}
+
+
+def _create_queries(db: Any, db_name: str) -> dict[str, str]:
+    rows = _query_json(db, f"SELECT name, create_table_query FROM system.tables WHERE database = '{db_name}'")
+    return {row["name"]: row["create_table_query"] for row in rows}
+
+
+def test_r44_schema_files_static_invariants() -> None:
+    for filename in TARGET_FILES:
+        text = (SQL_ROOT / filename).read_text("utf-8")
+        assert "idx_publication_state" not in text, filename
+        assert "ALTER TABLE" not in text, filename
+
+    req_sql = (SQL_ROOT / "request_schema.sql").read_text("utf-8")
+    assert "publication_state Enum8('pending' = 1, 'visible' = 2)," in req_sql
+    assert "CODEC(DoubleDelta, ZSTD(1))" in req_sql
+    assert "line_ordinal UInt64 CODEC(Delta, ZSTD(1))," in req_sql
+    # Keep hot _cf_* columns unforced in v1 until benchmarked.
+    rf_cf_block = re.search(r"-- CF_MATERIALIZED_BEGIN(.*?)-- CF_MATERIALIZED_END", req_sql, re.S)
+    assert rf_cf_block is not None
+    assert "CODEC(" not in rf_cf_block.group(1)
+
+
+def test_r44_all_four_sql_files_execute_in_chdb() -> None:
+    with _isolated_chdb() as (db, db_name):
+        for filename in TARGET_FILES:
+            for stmt in _statements(filename):
+                db.query(stmt)
+
+        indices = _indices_by_table(db, db_name)
+        for table_indices in indices.values():
+            assert "idx_publication_state" not in table_indices
+
+        for table in ("request_facts", "request_facts_v2"):
+            assert indices[table]["idx_mat_cf_rid"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_mat_cf_edge_sid"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_mat_cf_trace_id"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_client_ip"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+
+        for table in ("request_aggregates_v2", "rum_vitals_facts", "rum_error_facts", "network_minute_dimensions"):
+            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+
+        rf_codecs = _codecs_for_table(db, db_name, "request_facts")
+        assert rf_codecs["event_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
+        assert rf_codecs["ingest_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
+        assert rf_codecs["line_ordinal"] == "CODEC(Delta(8), ZSTD(1))"
+        assert "publication_state" in rf_codecs
+
+        net_codecs = _codecs_for_table(db, db_name, "network_minute_dimensions")
+        assert tuple(net_codecs) == EXPECTED_NETWORK_COLUMNS
+        assert net_codecs["bucket_start"] == "CODEC(Delta(4), ZSTD(1))"
+
+        queries = _create_queries(db, db_name)
+        for table in TTL_DROP_TABLES:
+            assert "ttl_only_drop_parts = 1" in queries[table], table
+        for table in ("request_aggregates_1h_v2", "request_aggregates_1h_v2_marker", "request_aggregates_1h_v2_dirty"):
+            assert "ttl_only_drop_parts" not in queries[table], table
+
+
+def test_r44_online_safe_alters_apply_cleanly_in_chdb() -> None:
+    for stmt in ONLINE_SAFE_ALTERS:
+        upper = stmt.upper()
+        assert "MATERIALIZE INDEX" not in upper
+        assert "OPTIMIZE " not in upper
+
+    pre_r44_request = """
+    CREATE TABLE request_facts (
+        service_id LowCardinality(String),
+        event_timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+        ingest_timestamp DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+        line_ordinal UInt64,
+        batch_id UUID,
+        publication_state Enum8('pending' = 1, 'visible' = 2),
+        client_ip String,
+        _cf_rid String DEFAULT '',
+        _cf_edge_sid LowCardinality(String) DEFAULT '',
+        INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_publication_state publication_state TYPE minmax GRANULARITY 1,
+        INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMMDD(event_timestamp)
+    ORDER BY (service_id, event_timestamp)
+    TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
+    SETTINGS index_granularity = 8192
+    """
+    pre_r44_request_v2 = """
+    CREATE TABLE request_facts_v2 (
+        service_id LowCardinality(String),
+        event_timestamp DateTime64(3, 'UTC') CODEC(DoubleDelta, ZSTD(1)),
+        batch_id UUID,
+        client_ip Nullable(IPv6) CODEC(ZSTD(1)),
+        _cf_rid String CODEC(ZSTD(1)),
+        _cf_edge_sid String CODEC(ZSTD(1)),
+        INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMMDD(event_timestamp)
+    ORDER BY (service_id, event_timestamp)
+    TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
+    SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
+    """
+    pre_r44_daily_template = """
+    CREATE TABLE {table} (
+        service_id LowCardinality(String),
+        bucket_start DateTime('UTC')
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMMDD(bucket_start)
+    ORDER BY (service_id, bucket_start)
+    TTL bucket_start + INTERVAL 30 DAY
+    """
+    pre_r44_rum_template = """
+    CREATE TABLE {table} (
+        service_id LowCardinality(String),
+        event_timestamp DateTime64(3, 'UTC'),
+        batch_id UUID,
+        publication_state Enum8('pending' = 1, 'visible' = 2),
+        INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
+        INDEX idx_publication_state publication_state TYPE minmax GRANULARITY 1
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMMDD(event_timestamp)
+    ORDER BY (service_id, event_timestamp)
+    TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
+    """
+    pre_r44_network = """
+    CREATE TABLE network_minute_dimensions (
+        service_id LowCardinality(String),
+        bucket_start DateTime('UTC'),
+        batch_id UUID,
+        publication_state Enum8('pending' = 1, 'visible' = 2)
+    ) ENGINE = MergeTree()
+    PARTITION BY toYYYYMMDD(bucket_start)
+    ORDER BY (service_id, bucket_start, batch_id)
+    TTL bucket_start + INTERVAL 30 DAY
+    """
+
+    with _isolated_chdb() as (db, db_name):
+        db.query(pre_r44_request)
+        db.query(pre_r44_request_v2)
+        for table in (
+            "request_aggregates",
+            "request_aggregates_v2",
+            "request_insight_hourly_v2",
+            "request_insight_hourly_v2_repair",
+            "request_insight_hourly_v2_repair_marker",
+        ):
+            db.query(pre_r44_daily_template.format(table=table))
+        for table in ("rum_vitals_facts", "rum_error_facts"):
+            db.query(pre_r44_rum_template.format(table=table))
+        db.query(pre_r44_network)
+
+        # Seed one row in request_facts and network_minute_dimensions so we also confirm zero mutations.
+        db.query(
+            "INSERT INTO request_facts (service_id, event_timestamp, ingest_timestamp, line_ordinal, batch_id, publication_state, client_ip) "
+            "VALUES ('svc', toDateTime64('2026-12-25 12:00:00.123', 3, 'UTC'), toDateTime64('2026-12-25 12:00:01.000', 3, 'UTC'), 1, generateUUIDv4(), 'visible', '1.2.3.4')"
+        )
+        db.query(
+            "INSERT INTO network_minute_dimensions (service_id, bucket_start, batch_id, publication_state) "
+            "VALUES ('svc', toDateTime('2026-12-25 12:00:00', 'UTC'), generateUUIDv4(), 'visible')"
+        )
+
+        for stmt in ONLINE_SAFE_ALTERS:
+            db.query(stmt)
+
+        mutations = _query_json(db, f"SELECT table, command FROM system.mutations WHERE database = '{db_name}'")
+        # ClickHouse emits lightweight DROP INDEX mutations to unlink index sidecar files; no column/index rewrites.
+        assert sorted((m["table"], m["command"]) for m in mutations) == sorted(
+            [
+                ("request_facts", "(DROP INDEX idx_publication_state)"),
+                ("request_facts", "(DROP INDEX idx_mat_cf_rid)"),
+                ("request_facts", "(DROP INDEX idx_mat_cf_edge_sid)"),
+                ("request_facts", "(DROP INDEX idx_client_ip)"),
+                ("request_facts_v2", "(DROP INDEX idx_mat_cf_rid)"),
+                ("request_facts_v2", "(DROP INDEX idx_mat_cf_edge_sid)"),
+                ("request_facts_v2", "(DROP INDEX idx_client_ip)"),
+                ("rum_vitals_facts", "(DROP INDEX idx_publication_state)"),
+                ("rum_error_facts", "(DROP INDEX idx_publication_state)"),
+            ]
+        )
+
+        indices = _indices_by_table(db, db_name)
+        for table_indices in indices.values():
+            assert "idx_publication_state" not in table_indices
+        for table in ("request_facts", "request_facts_v2"):
+            assert indices[table]["idx_mat_cf_rid"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_mat_cf_edge_sid"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_client_ip"] == ("bloom_filter(0.01)", 4)
+            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+        assert indices["network_minute_dimensions"]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+
+        rf_codecs = _codecs_for_table(db, db_name, "request_facts")
+        assert rf_codecs["event_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
+        assert rf_codecs["ingest_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
+        assert rf_codecs["line_ordinal"] == "CODEC(Delta(8), ZSTD(1))"
+        net_codecs = _codecs_for_table(db, db_name, "network_minute_dimensions")
+        assert net_codecs["bucket_start"] == "CODEC(Delta(4), ZSTD(1))"
+
+        queries = _create_queries(db, db_name)
+        for table in TTL_DROP_TABLES:
+            assert "ttl_only_drop_parts = 1" in queries[table], table
