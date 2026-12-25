@@ -222,6 +222,10 @@ def performance_dimensions_read_table() -> str:
 
 ASSETS_DIMS_TABLE = "assets_minute_dims"
 ASSETS_HOTSPOTS_TABLE = "assets_minute_hotspots"
+VALUE_SUMMARY_TABLE = "value_minute_summary"
+CMCD_SUMMARY_TABLE = "cmcd_minute_summary"
+CMCD_DIMS_TABLE = "cmcd_minute_dims"
+CMCD_SESSION_MINUTE_TABLE = "cmcd_session_minute"
 
 
 def assets_rollup_write_enabled() -> bool:
@@ -232,6 +236,26 @@ def assets_rollup_write_enabled() -> bool:
 def assets_rollup_read_enabled() -> bool:
     """True when unfiltered ``assets_aggregates`` reads may serve from assets minute rollups."""
     return _env_flag_enabled("HIGH_SCALE_ASSETS_ROLLUP_READ")
+
+
+def value_rollup_write_enabled() -> bool:
+    """True when request projection writes publish ``value_minute_summary``."""
+    return _env_flag_enabled("HIGH_SCALE_VALUE_ROLLUP_WRITE")
+
+
+def value_rollup_read_enabled() -> bool:
+    """True when unfiltered ``value_summary`` reads may serve from ``value_minute_summary``."""
+    return _env_flag_enabled("HIGH_SCALE_VALUE_ROLLUP_READ")
+
+
+def cmcd_rollup_write_enabled() -> bool:
+    """True when request projection writes publish ``cmcd_minute_summary``, ``cmcd_minute_dims``, and ``cmcd_session_minute``."""
+    return _env_flag_enabled("HIGH_SCALE_CMCD_ROLLUP_WRITE")
+
+
+def cmcd_rollup_read_enabled() -> bool:
+    """True when unfiltered CMCD reads may serve from CMCD minute rollups."""
+    return _env_flag_enabled("HIGH_SCALE_CMCD_ROLLUP_READ")
 
 
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
@@ -253,12 +277,16 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "rum_vitals_aggregates",
         "rum_error_aggregates",
         "cmcd_aggregates",
+        "cmcd_minute_summary",
+        "cmcd_minute_dims",
+        "cmcd_session_minute",
         "origin_minute_summary",
         "origin_minute_dimensions",
         "performance_minute_dimensions",
         "performance_minute_dimensions_v2",
         "performance_minute_summary",
         "performance_scatter_samples",
+        "value_minute_summary",
         "assets_minute_dims",
         "assets_minute_hotspots",
         "security_minute_dimensions",
@@ -372,8 +400,92 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "tcp_rtt_p99_us",
         "ttfb_p50_us",
         "ttfb_p95_us",
+        "ttfb_count",
         "ploss_sum",
         "ploss_count",
+        "cache_hits",
+        "cache_cacheable",
+        "delivery_rate_sum",
+        "delivery_rate_count",
+        "non_tq_count",
+        "retrans_pos_count",
+        "retrans_unverified_count",
+        "tcp_count",
+        "lat",
+        "lon",
+        "tcp_rtt_sk_v",
+        "tcp_rtt_sk_w",
+        "ttfb_sk_v",
+        "ttfb_sk_w",
+        "rtt_min_sk_v",
+        "rtt_min_sk_w",
+        "rtt_cong_sk_v",
+        "rtt_cong_sk_w",
+        "rtt_var_sk_v",
+        "rtt_var_sk_w",
+        "throughput_sk_v",
+        "throughput_sk_w",
+        "hit_cnt",
+        "miss_cnt",
+        "pass_cnt",
+        "synth_cnt",
+        "origin_cnt",
+        "shield_hit",
+        "shield_cacheable",
+        "bandwidth_saved",
+        "total_bytes",
+        "sum_hit_elapsed",
+        "cnt_hit_elapsed",
+        "sum_miss_elapsed",
+        "cnt_miss_elapsed",
+        "elapsed_hist",
+        "waf_sample_cnt",
+        "waf_inspected",
+        "waf_blocked",
+        "waf_logged",
+        "waf_passed",
+        "waf_sig_cnt",
+        "proto_sample_cnt",
+        "http3_cnt",
+        "h2_cnt",
+        "h11_cnt",
+        "tls_sample_cnt",
+        "tls_cnt",
+        "ipv6_sample_cnt",
+        "ipv6_cnt",
+        "bot_requests",
+        "verified_bots",
+        "ua_cnt",
+        "ot",
+        "events",
+        "presence_bits",
+        "bs_true_cnt",
+        "su_true_cnt",
+        "br_sum",
+        "br_cnt",
+        "bl_sum",
+        "bl_cnt",
+        "util_sum",
+        "util_cnt",
+        "bl_hist",
+        "mtp_hist",
+        "sid_h",
+        "cid",
+        "sf",
+        "st",
+        "first_ts_ms",
+        "last_ts_ms",
+        "ladder_mask",
+        "br_sum_v",
+        "br_cnt_v",
+        "br_sum_all",
+        "br_cnt_all",
+        "bl_sum_v",
+        "bl_cnt_v",
+        "bl_sum_all",
+        "bl_cnt_all",
+        "mtp_hist_v",
+        "mtp_hist_all",
         "component_count",
         "first_byte_count",
         "last_byte_count",

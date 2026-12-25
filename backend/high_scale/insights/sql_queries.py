@@ -383,6 +383,7 @@ def build_pk_time_sample_clause(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
 ) -> str:
     """Build a granule-skipping PK time-sample PREWHERE suffix (falling back to modulo when bounds are omitted)."""
     b_eff = 1 if window_only else b_stride
@@ -405,7 +406,21 @@ def build_pk_time_sample_clause(
         raise ValueError("window_start and window_end are required when bounds are present")
     w_ts = _to_utc_epoch_s(window_start)
     e_ts = _to_utc_epoch_s(window_end)
-    w_windows = _pk_range_windows(w_ts, e_ts, w_stride) if w_stride > 1 else []
+    w_windows: list[tuple[int, int]] = []
+    if w_stride > 1:
+        if window_rollup_span is not None and _to_utc_epoch_s(window_rollup_span[0]) < _to_utc_epoch_s(
+            window_rollup_span[1]
+        ):
+            wr_s = _to_utc_epoch_s(window_rollup_span[0])
+            wr_e = _to_utc_epoch_s(window_rollup_span[1])
+            uncovered_w_hi = min(e_ts, wr_s)
+            uncovered_w_lo = max(w_ts, wr_e)
+            if w_ts < uncovered_w_hi:
+                w_windows.extend(_pk_range_windows(w_ts, uncovered_w_hi, w_stride))
+            if uncovered_w_lo < e_ts:
+                w_windows.extend(_pk_range_windows(uncovered_w_lo, e_ts, w_stride))
+        else:
+            w_windows = _pk_range_windows(w_ts, e_ts, w_stride)
 
     b_windows: list[tuple[int, int]] = []
     if b_eff > 1:
@@ -430,11 +445,9 @@ def build_pk_time_sample_clause(
     if w_stride > 1 and window_only:
         return f" AND {_pk_range_or_expr(w_windows)}" if w_windows else ""
     if w_stride > 1:
-        return (
-            f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(w_windows)})"
-            if w_windows
-            else ""
-        )
+        if w_windows:
+            return f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(w_windows)})"
+        return " AND event_timestamp < {window_start:DateTime64(3)}" if window_rollup_span is not None else ""
     if b_windows:
         return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(b_windows)})"
     return " AND event_timestamp >= {window_start:DateTime64(3)}" if rollup_span is not None else ""
@@ -1023,7 +1036,7 @@ DETECTIONS: dict[str, Detection] = {
         ),
         row_filter="ip != ''",
         prewhere=_PROBE_PREWHERE,
-        baseline_sampled=True,
+        window_only=True,
     ),
     "credential_enumeration": Detection(
         ("ip", "url", "status"),
@@ -1480,16 +1493,26 @@ def _base_sql(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
                 f"{pre_order}{where_filter}"
             )
-        else:
+        elif insight_id == "low_and_slow":
             ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
             entity_sample = (
                 f" AND {ip_non_empty} AND cityHash64({_column_expr('ip', target)}) % {max(1, row_sample_stride)} = 0"
-                if insight_id == "low_and_slow" and row_sample_stride > 1
+                if row_sample_stride > 1
                 else ""
             )
+            # Filter scope, window bounds, and client_ip hash in PREWHERE before ZSTD url substring scanning.
+            where_parts = [f"({prewhere_sql})"]
+            if row_filter_sql:
+                where_parts.append(f"({row_filter_sql})")
+            from_clause = (
+                f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{entity_sample}"
+                f" WHERE {' AND '.join(where_parts)}"
+            )
+        else:
             from_clause = (
                 f"FROM {target} PREWHERE {prewhere_sql} WHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{entity_sample}{row_filter}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{row_filter}"
             )
     else:
         where_clause = f" WHERE ({row_filter_sql})" if row_filter_sql else ""

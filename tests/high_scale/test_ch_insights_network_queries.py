@@ -99,15 +99,20 @@ def test_probe_prewhere_excludes_pcre_and_keeps_match_in_row_filter() -> None:
         det = DETECTIONS[insight_id]
         assert det.prewhere == _PROBE_PREWHERE
         sql = _base_sql(det, insight_id)
-        pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
-        assert pre is not None
-        assert pre.group(1) == _PROBE_PREWHERE
-        assert "match(" not in pre.group(1)
         if insight_id == "new_probe_urls":
+            pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
+            assert pre is not None
+            assert pre.group(1) == _PROBE_PREWHERE
+            assert "match(" not in pre.group(1)
             assert "match(url, {probe_regex:String})" in det.row_filter
             assert sql.count("match(url, {probe_regex:String})") == 1
             assert sql.index("WHERE ") < sql.index("match(url, {probe_regex:String})")
         else:
+            ls_pre, ls_where = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (", 1)
+            assert "service_id=" in ls_pre
+            assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+            assert _PROBE_PREWHERE not in ls_pre
+            assert _PROBE_PREWHERE in ls_where
             assert det.row_filter == "ip != ''"
             assert "match(" not in sql
             assert "{probe_regex:String}" not in sql

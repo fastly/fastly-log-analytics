@@ -834,6 +834,96 @@ def test_sessions_packed_ipv6_parity_and_fallback_in_chdb() -> None:
             db.query(f"DROP DATABASE IF EXISTS {db_name}")
 
 
+def test_sessions_packed_ipv6_v2_binary_mask_edge_cases_in_chdb() -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import sessions as hs_sessions
+
+    db_name = f"hs_sess_v2_mask_{uuid4().hex[:12]}"
+    with chdb.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            db.query(
+                """
+                CREATE TABLE request_facts_v2 (
+                    service_id LowCardinality(String),
+                    event_timestamp DateTime64(3, 'UTC'),
+                    client_ip Nullable(IPv6),
+                    custom_fields Map(String, String)
+                ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+                """
+            )
+            db.query(
+                """
+                INSERT INTO request_facts_v2 VALUES
+                ('ok', '2026-09-15 10:00:10.000', toIPv6OrNull('1.2.3.4'), {'ja4':'ja'}),
+                ('ok', '2026-09-15 10:00:11.000', toIPv6OrNull('0.0.0.0'), {'ja4':'ja'}),
+                ('ok', '2026-09-15 10:00:12.000', toIPv6OrNull('::ffff:1.2.3.4'), {'ja4':'ja'}),
+                ('ok', '2026-09-15 10:00:13.000', toIPv6OrNull('::ffff:0.0.0.0'), {'ja4':'ja'}),
+                ('ok', '2026-09-15 10:00:14.000', toIPv6OrNull('::1'), {'ja4':'ja'}),
+                ('ok', '2026-09-15 10:00:15.000', toIPv6OrNull('2001:db8::1'), {'ja4':'ja'}),
+                ('fb_zero', '2026-09-15 10:00:10.000', toIPv6OrNull('::'), {'ja4':'ja'}),
+                ('fb_null', '2026-09-15 10:00:10.000', NULL, {'ja4':'ja'})
+                """
+            )
+            base_s = int(datetime(2026, 9, 15, 10, 0, 0, tzinfo=UTC).timestamp())
+            end_s = int(datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC).timestamp())
+
+            def _bind(sql: str, params: dict[str, Any]) -> str:
+                out = (
+                    sql.replace("{min_reqs_flag:UInt32}", "100")
+                    .replace("{min_4xx_pct_flag:Float64}", "40.0")
+                    .replace("{limit:UInt32}", "100")
+                    .replace("{offset:UInt32}", "0")
+                )
+                for k, v in params.items():
+                    out = out.replace(f"{{{k}:String}}", f"'{v}'")
+                return out
+
+            packed_ok = hs_sessions._build_packed_sessions_page_sql(
+                "service_id = 'ok'",
+                ja4_values=["ja"],
+                base_s=base_s,
+                end_s=end_s,
+                sort_by="ip",
+                sort_dir="ASC",
+                allow_ipv6=True,
+                table="request_facts_v2",
+            )
+            assert packed_ok is not None
+            ok_sql, ok_params = packed_ok
+            assert "startsWith(IPv6NumToString(" not in ok_sql
+            assert "bitAnd(_ip128_raw," in ok_sql
+            rows = json.loads(str(db.query(_bind(ok_sql, ok_params), "JSON")))["data"]
+            assert [(r["ip"], int(r["req_count"]), int(r["needs_fallback"])) for r in rows] == [
+                ("0.0.0.0", 2, 0),
+                ("1.2.3.4", 2, 0),
+                ("2001:db8::1", 1, 0),
+                ("::1", 1, 0),
+            ]
+
+            for sid in ("fb_zero", "fb_null"):
+                packed_fb = hs_sessions._build_packed_sessions_page_sql(
+                    f"service_id = '{sid}'",
+                    ja4_values=["ja"],
+                    base_s=base_s,
+                    end_s=end_s,
+                    sort_by="ip",
+                    sort_dir="ASC",
+                    allow_ipv6=True,
+                    table="request_facts_v2",
+                )
+                assert packed_fb is not None
+                fb_rows = json.loads(str(db.query(_bind(*packed_fb), "JSON")))["data"]
+                assert fb_rows and int(fb_rows[0]["needs_fallback"]) == 1, f"{sid} did not trigger fallback"
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
 def test_sessions_packed_fallback_reruns_general_page_sql() -> None:
     from backend.high_scale.sessions import sessions_endpoint
 
@@ -1249,7 +1339,8 @@ def test_sessions_ja4_dict_uses_rollup_and_packs_ipv6(monkeypatch: pytest.Monkey
     assert ja4_params["start"] == datetime(2026, 9, 15, 0, 0, tzinfo=UTC)
     assert ja4_params["end"] == datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
     packed_v6_sql = next(sql for sql, _, _ in client_v6.calls if "needs_fallback_row" in sql)
-    assert "IPv6StringToNumOrDefault(client_ip)" in packed_v6_sql
+    assert packed_v6_sql.count("IPv6StringToNumOrDefault(client_ip)") == 1
+    assert packed_v6_sql.count("position(client_ip, ':') = 0") == 1
     assert "toUInt128(0)" in packed_v6_sql
 
     # Second call with a different sort reuses cached has_ipv6=True without rerunning ja4_dict.

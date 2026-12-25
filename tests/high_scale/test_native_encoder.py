@@ -1533,7 +1533,10 @@ def test_phase_c_projections_full_parity_small_and_large_assets_capture_and_flag
                 assert fin_proj.row_count == fin_slim.row_count
                 assert fin_proj.rb_zstd_chunks == fin_slim.rb_zstd_chunks
                 assert bool(fin_proj.rb_zstd_chunks_v2) == emit_v2
-                assert fin_proj.projections == py_proj
+                assert fin_proj.projections is not None
+                for attr in ("dimension_counts", "origin", "performance", "security", "assets"):
+                    assert getattr(fin_proj.projections, attr) == getattr(py_proj, attr), attr
+                assert all(r.get("semantic_version") == 2 for r in fin_proj.projections.network.dimension_rows)
                 assert fin_proj.cmcd_events == [r for r in fin_slim.slim_rows if r.get("cmcd")]
                 assert [project_cmcd(r) for r in fin_proj.cmcd_events] == [
                     project_cmcd(r) for r in fin_slim.slim_rows if r.get("cmcd")
@@ -1670,7 +1673,11 @@ def test_phase_c_projections_full_parity_small_and_large_assets_capture_and_flag
         fin_l_slim = finalize_request_batch(prep_l, (0,), batch_uuid, emit_projections=False)
         fin_l_proj = finalize_request_batch(prep_l, (0,), batch_uuid, emit_projections=True, emit_assets_rollup=True)
         assert fin_l_slim is not None and fin_l_proj is not None
-        assert fin_l_proj.projections == build_request_projections(tuple(fin_l_slim.slim_rows))
+        assert fin_l_proj.projections is not None
+        py_l_proj = build_request_projections(tuple(fin_l_slim.slim_rows))
+        for attr in ("dimension_counts", "origin", "performance", "security", "assets"):
+            assert getattr(fin_l_proj.projections, attr) == getattr(py_l_proj, attr), attr
+        assert all(r.get("semantic_version") == 2 for r in fin_l_proj.projections.network.dimension_rows)
         assert len(fin_l_proj.projections.performance.scatter_rows) == 300
         assert len(fin_l_proj.cmcd_events) == len([r for r in fin_l_slim.slim_rows if r.get("cmcd")])
 

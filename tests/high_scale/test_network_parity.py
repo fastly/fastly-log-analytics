@@ -974,8 +974,10 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     resp = network_health(
         svc, NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=30), start_s, end_s
     )
-    assert len(health_client.calls) == 6
-    assert len(health_client.matching("AS lat")) == 2
+    assert len(health_client.calls) == 7
+    lat_calls = [sql for sql, _ in health_client.matching("AS lat")]
+    assert len(lat_calls) == 3
+    assert "line_ordinal % 10 = 0" in lat_calls[1]
     assert resp.leaderboard[0].p95_rtt_us == 90000.0
     assert resp.leaderboard[0].p99_rtt_us == 120000.0
     assert resp.leaderboard[0].c_speed_mix == {"broadband": 0.8, "cable": 0.2}

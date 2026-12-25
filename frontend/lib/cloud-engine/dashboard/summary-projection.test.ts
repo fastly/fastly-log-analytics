@@ -370,6 +370,113 @@ describe("readSummaryProjection", () => {
     expect(dataRanges(separateSource.net, separate)).toHaveLength(2);
   });
 
+  it("collapses 5 non-adjacent ranges on a >1 MiB bundle to avoid HTTP 206 fan-out while preserving sparse large-bundle projection", async () => {
+    const buildMultiGap = (sections: { group: string; payloadBytes: number }[]) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{
+        key: "flp_summary_layout",
+        value: JSON.stringify({ v: 1, rg: sections.map((s) => [s.group]) }),
+      }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: sections.map((s) => s.group) },
+        { name: "bucket", type: "TIMESTAMP", data: sections.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: sections.map(() => "") },
+        { name: "value", type: "STRING", data: sections.map(() => "") },
+        { name: "truncated", type: "BOOLEAN", data: sections.map(() => false) },
+        { name: "requests", type: "INT64", data: sections.map((_, i) => BigInt(i + 1)) },
+        { name: "payload", type: "STRING", data: sections.map((s) => "x".repeat(s.payloadBytes)) },
+      ],
+    });
+    const wantedSpec = defineSummarySpec({
+      groups: ["ins_source", "series5", "dims", "quality", "transport"],
+      columns: ["requests", "payload"],
+    });
+
+    // ~1.15 MiB bundle (> default 1 MiB wholeBelowBytes) with 5 wanted row groups separated by 160 KiB gaps
+    // spanning > 60% of the file: falls back to whole using the already-fetched footer tail (1 range fetch).
+    const fiveGapBundle = buildMultiGap([
+      { group: "ins_source", payloadBytes: 30 * 1024 },
+      { group: "value", payloadBytes: 160 * 1024 },
+      { group: "series5", payloadBytes: 30 * 1024 },
+      { group: "urls", payloadBytes: 160 * 1024 },
+      { group: "dims", payloadBytes: 30 * 1024 },
+      { group: "origin", payloadBytes: 160 * 1024 },
+      { group: "quality", payloadBytes: 30 * 1024 },
+      { group: "filtered_rollups", payloadBytes: 160 * 1024 },
+      { group: "transport", payloadBytes: 30 * 1024 },
+      { group: "asset_urls", payloadBytes: 360 * 1024 },
+    ]);
+    expect(fiveGapBundle.byteLength).toBeGreaterThan(1024 * 1024);
+    const fiveGapSource = fakeSource(fiveGapBundle);
+    const fiveGapRead = await readSummaryProjection(fiveGapSource, manifestFile(fiveGapBundle), wantedSpec);
+    expect(fiveGapRead.whole).toBe(true);
+    expect(fiveGapSource.net.whole).toEqual([]);
+    expect(dataRanges(fiveGapSource.net, fiveGapBundle)).toHaveLength(1);
+    expect(fiveGapRead.downloadedBytes).toBe(fiveGapBundle.byteLength);
+    expect(new Uint8Array(fiveGapRead.parts[0])).toEqual(new Uint8Array(fiveGapBundle));
+
+    // ~2.5 MiB bundle with 5 non-adjacent ranges spanning < 60% of the file: coalesces into 1 contiguous range
+    // without downloading the large unneeded tail.
+    const mediumBundle = buildMultiGap([
+      { group: "ins_source", payloadBytes: 30 * 1024 },
+      { group: "value", payloadBytes: 160 * 1024 },
+      { group: "series5", payloadBytes: 30 * 1024 },
+      { group: "urls", payloadBytes: 160 * 1024 },
+      { group: "dims", payloadBytes: 30 * 1024 },
+      { group: "origin", payloadBytes: 160 * 1024 },
+      { group: "quality", payloadBytes: 30 * 1024 },
+      { group: "filtered_rollups", payloadBytes: 160 * 1024 },
+      { group: "transport", payloadBytes: 30 * 1024 },
+      { group: "asset_urls", payloadBytes: 1700 * 1024 },
+    ]);
+    const mediumSource = fakeSource(mediumBundle);
+    const mediumRead = await readSummaryProjection(mediumSource, manifestFile(mediumBundle), wantedSpec);
+    expect(mediumRead.whole).toBe(false);
+    expect(dataRanges(mediumSource.net, mediumBundle)).toHaveLength(1);
+    expect(await groupRows(mediumRead.parts, wantedSpec, ["bundle", "requests"]))
+      .toEqual(await groupRows([mediumBundle], wantedSpec, ["bundle", "requests"]));
+
+    // ~3.8 MiB bundle with 2 tight pairs separated by a 2.2 MiB gap: merges the small gaps into 2 ranges.
+    const clusteredSpec = defineSummarySpec({
+      groups: ["ins_source", "series5", "quality", "transport"],
+      columns: ["requests", "payload"],
+    });
+    const clusteredBundle = buildMultiGap([
+      { group: "ins_source", payloadBytes: 40 * 1024 },
+      { group: "value", payloadBytes: 160 * 1024 },
+      { group: "series5", payloadBytes: 40 * 1024 },
+      { group: "urls", payloadBytes: 2200 * 1024 },
+      { group: "quality", payloadBytes: 40 * 1024 },
+      { group: "filtered_rollups", payloadBytes: 160 * 1024 },
+      { group: "transport", payloadBytes: 40 * 1024 },
+      { group: "asset_urls", payloadBytes: 1200 * 1024 },
+    ]);
+    const clusteredSource = fakeSource(clusteredBundle);
+    const clusteredRead = await readSummaryProjection(clusteredSource, manifestFile(clusteredBundle), clusteredSpec);
+    expect(clusteredRead.whole).toBe(false);
+    expect(dataRanges(clusteredSource.net, clusteredBundle)).toHaveLength(2);
+    expect(await groupRows(clusteredRead.parts, clusteredSpec, ["bundle", "requests"]))
+      .toEqual(await groupRows([clusteredBundle], clusteredSpec, ["bundle", "requests"]));
+
+    // > 4 MiB bundle with 4 widely separated ranges whose merges exceed 60%: stays ranged rather than fetching whole.
+    const largeSparseBundle = buildMultiGap([
+      { group: "ins_source", payloadBytes: 40 * 1024 },
+      { group: "value", payloadBytes: 1200 * 1024 },
+      { group: "series5", payloadBytes: 40 * 1024 },
+      { group: "urls", payloadBytes: 1200 * 1024 },
+      { group: "quality", payloadBytes: 40 * 1024 },
+      { group: "filtered_rollups", payloadBytes: 1200 * 1024 },
+      { group: "transport", payloadBytes: 40 * 1024 },
+      { group: "asset_urls", payloadBytes: 900 * 1024 },
+    ]);
+    expect(largeSparseBundle.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const largeSparseSource = fakeSource(largeSparseBundle);
+    const largeSparseRead = await readSummaryProjection(largeSparseSource, manifestFile(largeSparseBundle), clusteredSpec);
+    expect(largeSparseRead.whole).toBe(false);
+    expect(dataRanges(largeSparseSource.net, largeSparseBundle)).toHaveLength(4);
+  });
+
   it("reads hour bundles up to 1 MiB whole in one request to avoid multi-range HTTP 206 fan-out", async () => {
     expect(summaryProjectionLimits.wholeBelowBytes).toBe(1024 * 1024);
     const source = fakeSource(layoutBytes);

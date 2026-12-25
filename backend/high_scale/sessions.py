@@ -236,27 +236,39 @@ def _build_packed_sessions_page_sql(
     ja4_ids_sql = ", ".join(str(i) for i in range(len(ja4_values)))
     max_s = base_s + (1 << g_bits) * 1800
     packed_sort_by = "jid" if sort_by == "ja4" else sort_by
+    gap_buckets_with = ""
     if allow_ipv6:
         if 1 + j_bits + g_bits > 32:
             return None
         v4_shift = j_bits + g_bits
         unknown_jg = unknown_jid << g_bits
         if is_v2:
-            ip_non_null = "ifNull(client_ip, toIPv6('::'))"
+            # Constant-folded via toIPv6 so byte order matches reinterpretAsUInt128 on any host endianness.
+            v4_mapped_mask = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('ffff:ffff:ffff:ffff:ffff:ffff::')))"
+            v4_mapped_prefix = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('::ffff:0.0.0.0')))"
+            gap_buckets_with = (
+                "\n        WITH\n"
+                "            ifNull(client_ip, toIPv6('::')) AS _ip_nn,\n"
+                "            reinterpretAsUInt128(reinterpretAsFixedString(_ip_nn)) AS _ip128_raw"
+            )
             in_range_sql = (
                 f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
                 f"                AND event_timestamp < toDateTime({max_s}, 'UTC')"
             )
-            ip128_expr = f"reinterpretAsUInt128(reinterpretAsFixedString({ip_non_null}))"
-            is_v4_expr = f"startsWith(IPv6NumToString({ip_non_null}), '::ffff:')"
+            ip128_expr = "_ip128_raw"
+            is_v4_expr = f"bitAnd(_ip128_raw, {v4_mapped_mask}) = {v4_mapped_prefix}"
         else:
-            in_range_sql = (
-                f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
+            gap_buckets_with = (
+                "\n        WITH\n"
+                "            position(client_ip, ':') = 0 AS _is_v4,\n"
+                "            IPv6StringToNumOrDefault(client_ip) AS _ip16,\n"
+                f"            event_timestamp >= toDateTime({base_s}, 'UTC')\n"
                 f"                AND event_timestamp < toDateTime({max_s}, 'UTC')\n"
-                "                AND (position(client_ip, ':') = 0 OR IPv6NumToString(IPv6StringToNumOrDefault(client_ip)) = client_ip)"
+                "                AND (_is_v4 OR IPv6NumToString(_ip16) = client_ip) AS _in_range"
             )
-            ip128_expr = "reinterpretAsUInt128(IPv6StringToNumOrDefault(client_ip))"
-            is_v4_expr = "position(client_ip, ':') = 0"
+            in_range_sql = "_in_range"
+            ip128_expr = "reinterpretAsUInt128(_ip16)"
+            is_v4_expr = "_is_v4"
         gap_buckets_select = f"""
             if(
                 {in_range_sql},
@@ -316,7 +328,7 @@ def _build_packed_sessions_page_sql(
         jid_expr = f"bitAnd(pk, {j_mask})"
         needs_fallback_expr = f"toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid})"
     sql = f"""/* sessions:page */
-    WITH gap_buckets AS (
+    WITH gap_buckets AS ({gap_buckets_with}
         SELECT{gap_buckets_select},
             min(event_timestamp) AS b_min,
             max(event_timestamp) AS b_max,

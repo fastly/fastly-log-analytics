@@ -360,8 +360,8 @@ def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:
     assert "group_rollup_batches" not in queries
     assert "group_rollup_standalone" not in queries
     assert "group_window_perf" not in queries
-    # Includes rollup_repair_markers pre-check (avoids FINAL on request_insight_hourly_v2_effective).
-    assert len(client.calls) <= 32, f"Expected <= 32 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
+    # Includes baseline + window rollup_repair_markers/coverage pre-checks (avoids FINAL and raw window scans).
+    assert len(client.calls) <= 34, f"Expected <= 34 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
     assert evaluator._MULTIPLEX_GROUPS == ()
     assert evaluator._MAX_WORKERS == 2
     assert evaluator._BACKGROUND_MAX_WORKERS == 2
@@ -2453,7 +2453,8 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
             row_sample_stride=20,
         )
         assert "cityHash64(client_ip) % 20 = 0" in low_168
-        assert "event_timestamp >= {window_start:DateTime64(3)} OR ((event_timestamp >= toDateTime(" in low_168
+        assert "baseline_start" not in low_168
+        assert "event_timestamp >= {window_start:DateTime64(3)}" in low_168
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
 
@@ -3337,7 +3338,8 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     assert "if(custom_fields['rtt_var'] != ''" in nah_sql
     assert "if(custom_fields['retrans'] != ''" in nah_sql
 
-    # low_and_slow keeps time-free probe PREWHERE while enforcing scope and client_ip sample in WHERE.
+    # low_and_slow is window-only and evaluates scope, time bounds, and client_ip sample in PREWHERE
+    # before ZSTD url substring scanning in WHERE.
     ls_sql = sql_queries._base_sql(
         sql_queries.DETECTIONS["low_and_slow"],
         "low_and_slow",
@@ -3348,11 +3350,13 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
         window_end=now,
         row_sample_stride=4,
     )
-    ls_pre, ls_where = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert ls_pre.startswith("multiSearchAnyCaseInsensitive(url,")
-    assert "service_id=" not in ls_pre
-    assert "service_id=" in ls_where
-    assert "client_ip != '' AND cityHash64(client_ip) % 4 = 0" in ls_where
+    ls_pre, ls_where = ls_sql.split("PREWHERE ", 1)[1].split(" WHERE (", 1)
+    assert "service_id=" in ls_pre
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+    assert "baseline_start" not in ls_pre
+    assert "multiSearchAnyCaseInsensitive(url," not in ls_pre
+    assert "client_ip != '' AND cityHash64(client_ip) % 4 = 0" in ls_pre
+    assert "multiSearchAnyCaseInsensitive(url," in ls_where
 
     # Sampled batch_beaconing pushes hash predicate into PREWHERE and scans base once.
     bcn_sql, _ = _build_beaconing(

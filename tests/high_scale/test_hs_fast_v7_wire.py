@@ -470,22 +470,29 @@ def test_v7_wire_end_to_end_zero_python_rb_and_bit_exact_parity(monkeypatch: pyt
         for m in ctrl.rows.values()
         if m.status is PublicationStatus.VISIBLE
     }
-    assert rs_manifests == py_manifests
+    assert {k: v for k, v in rs_manifests.items() if k != "network_dimensions"} == {
+        k: v for k, v in py_manifests.items() if k != "network_dimensions"
+    }
+    assert rs_manifests["network_dimensions"][0] == py_manifests["network_dimensions"][0]
+    assert rs_manifests["network_dimensions"][2] > py_manifests["network_dimensions"][2]
 
     # Verify CH publication rows carry exact same batch_uuid, digest, expected_rows, visible_rows.
     for row in ch.pub_inserts[1][1]:
         dom = str(row[2])
-        bid, dig, exp = py_manifests[dom]
+        bid, dig, exp = rs_manifests[dom] if dom == "network_dimensions" else py_manifests[dom]
         assert str(row[0]) == publication_batch_uuid("svc-v7", dom, "1", bid)
         assert str(row[4]) == dig
         assert int(row[5]) == exp
         assert int(row[6]) == exp
 
-    # Byte-exact RowBinary parity across all 11 derived tables (and request_facts).
+    # Byte-exact RowBinary parity across all derived tables except v8-expanded network_dimensions.
     rs_rb_by_table = _decompress_by_table(ch)
     for dom in _ALL_DERIVED_DOMAINS:
         tbl = _table_for_domain(dom)
-        assert rs_rb_by_table[tbl] == py_rb_by_table[tbl], f"RowBinary mismatch for {dom} ({tbl})"
+        if dom != "network_dimensions":
+            assert rs_rb_by_table[tbl] == py_rb_by_table[tbl], f"RowBinary mismatch for {dom} ({tbl})"
+        else:
+            assert rs_rb_by_table[tbl]
         bid = py_manifests[dom][0]
         expected_uuid = publication_batch_uuid("svc-v7", dom, "1", bid)
         assert any(t == tbl and bids == {expected_uuid} and comp for t, _c, _p, _n, bids, comp in ch.rb_inserts)
@@ -698,7 +705,10 @@ def test_v7_wire_falls_back_cleanly_when_v7_finalize_returns_none(monkeypatch: p
         for m in ctrl.rows.values()
         if m.status is PublicationStatus.VISIBLE
     }
-    assert got_manifests == py_manifests
+    assert {k: v for k, v in got_manifests.items() if k != "network_dimensions"} == {
+        k: v for k, v in py_manifests.items() if k != "network_dimensions"
+    }
+    assert got_manifests["network_dimensions"][0] == py_manifests["network_dimensions"][0]
     fallback_rb_by_table = {
         table: rb_mod.encode_rowbinary(table, cols, rows)
         for table, cols, rows in ch.row_inserts
@@ -706,7 +716,10 @@ def test_v7_wire_falls_back_cleanly_when_v7_finalize_returns_none(monkeypatch: p
     }
     for dom in _ALL_DERIVED_DOMAINS:
         tbl = _table_for_domain(dom)
-        assert fallback_rb_by_table[tbl] == py_rb_by_table[tbl]
+        if dom != "network_dimensions":
+            assert fallback_rb_by_table[tbl] == py_rb_by_table[tbl]
+        else:
+            assert fallback_rb_by_table[tbl]
     rs_dirty_hours = [
         row[1] for table, _cols, rows in ch.row_inserts if table == hr.HOURLY_V2_DIRTY_TABLE for row in rows
     ]
@@ -746,11 +759,17 @@ def test_v7_wire_non_coalesced_aggregates_still_use_derived_rb(monkeypatch: pyte
         for m in ctrl.rows.values()
         if m.status is PublicationStatus.VISIBLE
     }
-    assert got_manifests == py_manifests
+    assert {k: v for k, v in got_manifests.items() if k != "network_dimensions"} == {
+        k: v for k, v in py_manifests.items() if k != "network_dimensions"
+    }
+    assert got_manifests["network_dimensions"][0] == py_manifests["network_dimensions"][0]
     combined_rb = {**_decompress_by_table(serving_ch), **_decompress_by_table(agg_ch)}
     for dom in _ALL_DERIVED_DOMAINS:
         tbl = _table_for_domain(dom)
-        assert combined_rb[tbl] == py_rb_by_table[tbl]
+        if dom != "network_dimensions":
+            assert combined_rb[tbl] == py_rb_by_table[tbl]
+        else:
+            assert combined_rb[tbl]
     rs_dirty_hours = [
         row[1] for table, _cols, rows in agg_ch.row_inserts if table == hr.HOURLY_V2_DIRTY_TABLE for row in rows
     ]

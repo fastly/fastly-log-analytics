@@ -82,10 +82,12 @@ _SCHEMA_FILES = [
     "cmcd_schema.sql",
     "rum_aggregate_schema.sql",
     "cmcd_aggregate_schema.sql",
+    "cmcd_rollup_schema.sql",
     "origin_schema.sql",
     "network_schema.sql",
     "security_schema.sql",
     "performance_schema.sql",
+    "value_schema.sql",
     "assets_schema.sql",
     "slo_burn_mv.sql",
 ]
@@ -106,6 +108,9 @@ def prepare_schema_sql(content: str, *, replicated: bool | None = None) -> str:
     )
     content = re.sub(r"ReplicatedMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "MergeTree()", content)
     content = re.sub(r"ReplicatedSummingMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "SummingMergeTree()", content)
+    content = re.sub(
+        r"ReplicatedAggregatingMergeTree\('/clickhouse/[^']+',\s*'[^']+'\)", "AggregatingMergeTree()", content
+    )
     return re.sub(
         r"ReplicatedReplacingMergeTree\(([^)]+)\)\n\s*\('[^']+',\s*'[^']+'\)", r"ReplacingMergeTree(\1)", content
     )
@@ -225,11 +230,70 @@ def _ensure_performance_summary_ttl_columns(client: HttpClickHouseClient, log: l
         log.warning("Failed to add TTL columns to performance_minute_summary: %s", exc)
 
 
+_NETWORK_DIMENSION_R45_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("bytes", "UInt64 DEFAULT 0"),
+    ("cache_hits", "UInt64 DEFAULT 0"),
+    ("cache_cacheable", "UInt64 DEFAULT 0"),
+    ("delivery_rate_sum", "Float64 DEFAULT 0"),
+    ("delivery_rate_count", "UInt64 DEFAULT 0"),
+    ("non_tq_count", "UInt64 DEFAULT 0"),
+    ("retrans_pos_count", "UInt64 DEFAULT 0"),
+    ("retrans_unverified_count", "UInt64 DEFAULT 0"),
+    ("tcp_count", "UInt64 DEFAULT 0"),
+    ("lat", "Nullable(Float64) DEFAULT NULL"),
+    ("lon", "Nullable(Float64) DEFAULT NULL"),
+    ("ttfb_count", "UInt64 DEFAULT 0"),
+    ("tcp_rtt_sk_v", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+    ("tcp_rtt_sk_w", "Array(UInt32) DEFAULT [] CODEC(ZSTD(1))"),
+    ("ttfb_sk_v", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+    ("ttfb_sk_w", "Array(UInt32) DEFAULT [] CODEC(ZSTD(1))"),
+    ("rtt_min_sk_v", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+    ("rtt_min_sk_w", "Array(UInt32) DEFAULT [] CODEC(ZSTD(1))"),
+    ("rtt_cong_sk_v", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+    ("rtt_cong_sk_w", "Array(UInt32) DEFAULT [] CODEC(ZSTD(1))"),
+    ("rtt_var_sk_v", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+    ("rtt_var_sk_w", "Array(UInt32) DEFAULT [] CODEC(ZSTD(1))"),
+    ("throughput_sk_v", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+    ("throughput_sk_w", "Array(UInt32) DEFAULT [] CODEC(ZSTD(1))"),
+    ("semantic_version", "UInt8 DEFAULT 1"),
+)
+
+
+def _ensure_network_dimension_columns(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        rows = (
+            client.execute(
+                "SELECT name FROM system.columns "
+                "WHERE database = currentDatabase() AND table = 'network_minute_dimensions'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect network_minute_dimensions columns: %s", exc)
+        return
+    if not rows:
+        return
+    existing = {str(row.get("name") or "") for row in rows if isinstance(row, Mapping)}
+    alters = [
+        f"ADD COLUMN IF NOT EXISTS `{name}` {col_type}"
+        for name, col_type in _NETWORK_DIMENSION_R45_COLUMNS
+        if name not in existing
+    ]
+    if not alters:
+        return
+    try:
+        client.execute(f"ALTER TABLE network_minute_dimensions {', '.join(alters)}")
+        log.info("Added %d R45 columns to network_minute_dimensions", len(alters))
+    except Exception as exc:
+        log.warning("Failed to add R45 columns to network_minute_dimensions: %s", exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
     _ensure_publication_table_ttl(client, active_log)
     _ensure_performance_summary_ttl_columns(client, active_log)
+    _ensure_network_dimension_columns(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (

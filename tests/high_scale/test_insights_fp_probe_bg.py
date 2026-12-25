@@ -57,9 +57,10 @@ def test_fingerprint_spread_samples_long_baseline_and_168h_window() -> None:
     assert "countIf(is_w AND p_type != 'hosting') * 12 AS res_w_reqs" in sql_168_720
 
 
-def test_low_and_slow_samples_baseline_only_while_keeping_probe_prewhere() -> None:
+def test_low_and_slow_is_window_only_with_pk_prewhere_before_probe_filter() -> None:
     det = DETECTIONS["low_and_slow"]
-    assert det.baseline_sampled is True
+    assert det.window_only is True
+    assert det.baseline_sampled is False
     assert det.window_sampled is False
 
     now = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
@@ -74,8 +75,14 @@ def test_low_and_slow_samples_baseline_only_while_keeping_probe_prewhere() -> No
         window_start=w_start,
         window_end=now,
     )
-    assert f"PREWHERE {_PROBE_PREWHERE}" in sql_168
-    assert "event_timestamp >= {window_start:DateTime64(3)} OR ((event_timestamp >= toDateTime(" in sql_168
+    ls_pre, ls_where = sql_168.split("PREWHERE ", 1)[1].split(" WHERE (", 1)
+    assert "service_id=" in ls_pre
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+    assert "baseline_start" not in sql_168
+    assert _PROBE_PREWHERE not in ls_pre
+    assert _PROBE_PREWHERE in ls_where
+    assert "toDateTime(" not in sql_168
+    assert "intDiv(toUnixTimestamp(event_timestamp)" not in sql_168
 
     b_start_10 = w_start - timedelta(hours=10)
     sql_10 = _base_sql(
@@ -87,7 +94,9 @@ def test_low_and_slow_samples_baseline_only_while_keeping_probe_prewhere() -> No
         window_start=now - timedelta(hours=2),
         window_end=now,
     )
-    assert f"PREWHERE {_PROBE_PREWHERE}" in sql_10
+    ls_pre_10, ls_where_10 = sql_10.split("PREWHERE ", 1)[1].split(" WHERE (", 1)
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre_10
+    assert _PROBE_PREWHERE in ls_where_10
     assert "toDateTime(" not in sql_10
     assert "intDiv(toUnixTimestamp(event_timestamp)" not in sql_10
 

@@ -20,10 +20,15 @@ if TYPE_CHECKING:
     from backend.high_scale.query_service import DecodeResult
     from backend.high_scale.request_projections import RequestProjections, build_request_projections
 
-from backend.core.clickhouse.constants import assets_rollup_write_enabled
+from backend.core.clickhouse.constants import (
+    assets_rollup_write_enabled,
+    cmcd_rollup_write_enabled,
+    value_rollup_write_enabled,
+)
 from backend.high_scale._native import (
     PreEncodedDerivedTable,
     finalize_request_batch,
+    native_abi_version,
     native_available,
     prepare_request_batch,
 )
@@ -1178,7 +1183,8 @@ class HighScaleIngestController:
             can_coalesce_serving = isinstance(serving_adapter, BaseClickHouseBatchAdapter)
             agg_adapter = getattr(self._aggregates, "_client", None) if self._aggregates is not None else None
             can_use_derived_rb = (
-                isinstance(serving_adapter, BaseClickHouseBatchAdapter)
+                native_abi_version() >= 8
+                and isinstance(serving_adapter, BaseClickHouseBatchAdapter)
                 and callable(getattr(serving_adapter._client, "insert_rowbinary", None))
                 and (
                     self._aggregates is None
@@ -1195,9 +1201,13 @@ class HighScaleIngestController:
             if total_accepted == 0:
                 ngwaf_bots: dict[str, tuple[Any, Any, Any]] = {}
                 emit_assets = False
+                emit_value = False
+                emit_cmcd_rollup = False
                 finalized = None
             else:
                 emit_assets = assets_rollup_write_enabled()
+                emit_value = value_rollup_write_enabled()
+                emit_cmcd_rollup = cmcd_rollup_write_enabled()
                 surviving_waf_ids = list(
                     dict.fromkeys(wid for idx in healthy_indices for wid in prepared.sources[idx].waf_req_ids)
                 )
@@ -1212,6 +1222,8 @@ class HighScaleIngestController:
                     "security_dimensions",
                     "network_dimensions",
                     *(("assets_dims", "assets_hotspots") if emit_assets else ()),
+                    *(("value_summary",) if emit_value else ()),
+                    *(("cmcd_summary", "cmcd_dims", "cmcd_session_minute") if emit_cmcd_rollup else ()),
                     "cmcd",
                 )
                 finalized = None
@@ -1236,6 +1248,8 @@ class HighScaleIngestController:
                         emit_assets_rollup=emit_assets,
                         derived_batch_uuids=derived_batch_uuids,
                         omit_projections_json=True,
+                        emit_value_rollup=emit_value,
+                        emit_cmcd_rollup=emit_cmcd_rollup,
                     )
                     used_derived_rb = finalized is not None
                 if finalized is None:

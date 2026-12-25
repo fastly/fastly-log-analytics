@@ -1,18 +1,21 @@
 //! Phase B single-pass request-object decode, normalize, identity, enrichment,
 //! digest, pre-split RowBinary+zstd encoding, and slim projection emission.
 
+use crate::cmcd_rollup::CmcdRollupAccumulator;
 use crate::derived_rb::{
     compress_zstd, parse_derived_batch_uuids, sha256_hex_prefixed, CmcdTableEncoder,
     DerivedRbOutput,
 };
 use crate::projections::ProjectionAccumulator;
 use crate::sha1;
+use crate::value_rollup::ValueRollupAccumulator;
 use crate::{
     format_i64_stack, format_u64_stack, is_cmcd_key, parse_raw_retrans_with_depth, write_str,
-    write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_DERIVED_RB,
-    FINALIZE_FLAG_EMIT_PROJECTIONS, FINALIZE_FLAG_EMIT_V2, FINALIZE_FLAG_OMIT_PROJECTIONS_JSON,
-    FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP, FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE,
-    FLAG_WAF, NO_PROMOTED,
+    write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_CMCD_ROLLUP,
+    FINALIZE_FLAG_EMIT_DERIVED_RB, FINALIZE_FLAG_EMIT_PROJECTIONS, FINALIZE_FLAG_EMIT_V2,
+    FINALIZE_FLAG_EMIT_VALUE_ROLLUP, FINALIZE_FLAG_OMIT_PROJECTIONS_JSON, FLAG_CORE,
+    FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP, FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF,
+    NO_PROMOTED,
 };
 use ahash::{AHashMap, AHashSet};
 use flate2::bufread::GzDecoder;
@@ -2766,12 +2769,15 @@ pub(crate) fn finalize_request_batch(
     derived_batch_uuids_bytes: &[u8],
     max_chunk_bytes: usize,
     flags: u32,
+    network_v2: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
     let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
     let emit_assets_rollup = emit_projections && (flags & FINALIZE_FLAG_EMIT_ASSETS_ROLLUP) != 0;
     let emit_derived_rb = emit_projections && (flags & FINALIZE_FLAG_EMIT_DERIVED_RB) != 0;
     let omit_proj_json = emit_derived_rb && (flags & FINALIZE_FLAG_OMIT_PROJECTIONS_JSON) != 0;
+    let emit_value_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_VALUE_ROLLUP) != 0;
+    let emit_cmcd_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_CMCD_ROLLUP) != 0;
     if emit_v2 && handle.promoted_v2_types.len() != handle.n_promoted {
         return Err("missing_v2_types");
     }
@@ -2830,10 +2836,25 @@ pub(crate) fn finalize_request_batch(
             handle,
             total_rows,
             emit_assets_rollup,
+            network_v2,
         )?)
     } else {
         None
     };
+    let mut value_acc = if emit_value_rollup && derived_uuids.contains_key("value_summary") {
+        let cfg = handle
+            .projection_config
+            .as_ref()
+            .ok_or("missing_projection_config")?;
+        Some(ValueRollupAccumulator::new(cfg))
+    } else {
+        None
+    };
+    let want_cmcd_rollup = emit_cmcd_rollup
+        && (derived_uuids.contains_key("cmcd_summary")
+            || derived_uuids.contains_key("cmcd_dims")
+            || derived_uuids.contains_key("cmcd_session_minute"));
+    let mut cmcd_rollup_acc = want_cmcd_rollup.then(CmcdRollupAccumulator::new);
 
     let mut chunk_rb = Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024));
     let mut chunk_row_count: usize = 0;
@@ -2898,6 +2919,9 @@ pub(crate) fn finalize_request_batch(
             write_digest_row(&mut digest_hasher, &mut digest_buf, row, ngwaf);
             if let Some(ref mut acc) = proj_acc {
                 acc.accumulate(row, event_ms, row_idx, ngwaf)?;
+                if let Some(ref mut vacc) = value_acc {
+                    vacc.push_row(row, event_ms);
+                }
                 let has_cmcd =
                     matches!(row.event.get("cmcd"), Some(JsonValue::Obj(m)) if !m.is_empty());
                 if has_cmcd {
@@ -2911,6 +2935,9 @@ pub(crate) fn finalize_request_batch(
                     if let Some(ref mut enc) = cmcd_enc {
                         let base_ms = row.base_event_ms.ok_or("bad_timestamp")?;
                         enc.push_row(handle, &prepared.service_id, row, base_ms)?;
+                    }
+                    if let Some(ref mut cacc) = cmcd_rollup_acc {
+                        cacc.push_row(row, event_ms)?;
                     }
                 }
             } else {
@@ -2999,6 +3026,21 @@ pub(crate) fn finalize_request_batch(
                 derived_outputs.push(cmcd_out);
             }
         }
+        if let Some(vacc) = value_acc {
+            if let Some(val_uuid) = derived_uuids.get("value_summary") {
+                if let Some(val_out) = vacc.finish(&prepared.service_id, val_uuid, zstd_level)? {
+                    derived_outputs.push(val_out);
+                }
+            }
+        }
+        if let Some(cacc) = cmcd_rollup_acc {
+            cacc.finish(
+                &prepared.service_id,
+                &derived_uuids,
+                zstd_level,
+                &mut derived_outputs,
+            )?;
+        }
     }
 
     let derived_blobs_len: usize = derived_outputs.iter().map(|d| d.zstd_blob.len()).sum();
@@ -3084,5 +3126,6 @@ pub(crate) fn finalize_request_object(
         &[],
         max_chunk_bytes,
         0,
+        false,
     )
 }
