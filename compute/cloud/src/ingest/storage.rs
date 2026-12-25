@@ -426,12 +426,70 @@ impl<R: Runtime> Store<'_, R> {
         self.put_verified_retrying(key, body, None)
     }
 
+    fn settle_verified_put(
+        md5: &str,
+        result: Result<(crate::admin::FosResponse, Option<String>), String>,
+    ) -> Result<Sent, String> {
+        let (response, etag) = match result {
+            Ok(pair) => pair,
+            Err(err) if crate::admin::transport::retryable_transport(&err) => {
+                let wait = (err == "backend_deadline").then_some(Duration::ZERO);
+                return Ok(Sent::Transient(err, wait));
+            }
+            Err(err) => return Err(err),
+        };
+        let error = format!("put_http_{}", response.status);
+        if transient_status(response.status, &response.body) {
+            return Ok(Sent::Transient(error, response.retry_after));
+        }
+        if !(200..300).contains(&response.status) {
+            return Ok(Sent::Done(Err(error)));
+        }
+        let stored = etag.as_deref().and_then(normalize_etag).as_deref() == Some(md5);
+        Ok(Sent::Done(if stored {
+            Ok(md5.to_owned())
+        } else {
+            Err("etag_mismatch".into())
+        }))
+    }
+
+    fn retry_single_verified_put(
+        &self,
+        key: &str,
+        mut body: Vec<u8>,
+        md5: &str,
+        content_md5: &str,
+        retry: Option<&Retry>,
+    ) -> Result<String, String> {
+        loop {
+            let can_retry = retry.is_some_and(|r| r.spare.get() > 0)
+                && body.len() <= RETRYABLE_PUT_PAYLOAD_LIMIT;
+            let small_payload = body.len() <= RETRYABLE_PUT_PAYLOAD_LIMIT;
+            let attempt = if can_retry {
+                body.clone()
+            } else {
+                std::mem::take(&mut body)
+            };
+            let result = self.runtime.admin_fos_etag(FosRequest {
+                body: attempt,
+                timeout: self.attempt_timeout(can_retry, small_payload),
+                content_md5: Some(content_md5),
+                ..self.request("PUT", key)
+            });
+            match Self::settle_verified_put(md5, result)? {
+                Sent::Done(result) => return result,
+                Sent::Transient(_, wait) if can_retry && self.retry_wait(retry, wait) => continue,
+                Sent::Transient(error, _) => return Err(error),
+            }
+        }
+    }
+
     /// [`Self::put_verified`], sent once more after a transient answer while `retry` has a spare
     /// call. The body is kept for that only while a retry is possible.
     pub fn put_verified_retrying(
         &self,
         key: &str,
-        mut body: Vec<u8>,
+        body: Vec<u8>,
         retry: Option<&Retry>,
     ) -> Result<String, String> {
         use base64::Engine;
@@ -439,49 +497,92 @@ impl<R: Runtime> Store<'_, R> {
         let digest = Md5::digest(&body);
         let md5 = hex::encode(digest);
         let content_md5 = base64::engine::general_purpose::STANDARD.encode(digest);
-        let send = |body: Vec<u8>, can_retry: bool| -> Result<Sent, String> {
+        self.retry_single_verified_put(key, body, &md5, &content_md5, retry)
+    }
+
+    /// Sends multiple verified single PUTs concurrently where the runtime allows, checking each
+    /// returned `ETag` against its body's MD5. If any entry fails transiently while `retry` has a
+    /// spare call (and the body fits [`RETRYABLE_PUT_PAYLOAD_LIMIT`]), only the failed entry is
+    /// retried sequentially via [`Self::admin_fos_etag`].
+    pub fn put_verified_many_retrying(
+        &self,
+        items: Vec<(&str, Vec<u8>)>,
+        retry: Option<&Retry>,
+    ) -> Result<Vec<String>, String> {
+        use base64::Engine;
+        use md5::{Digest, Md5};
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (key, body) = items.into_iter().next().expect("len == 1");
+            return self
+                .put_verified_retrying(key, body, retry)
+                .map(|md5| vec![md5]);
+        }
+        let mut keys = Vec::with_capacity(items.len());
+        let mut md5s = Vec::with_capacity(items.len());
+        let mut content_md5s = Vec::with_capacity(items.len());
+        let mut saved: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
+        let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+        let mut timeouts = Vec::with_capacity(items.len());
+        let spare_available = retry.is_some_and(|r| r.spare.get() > 0);
+        for (key, body) in items {
+            let digest = Md5::digest(&body);
             let small_payload = body.len() <= RETRYABLE_PUT_PAYLOAD_LIMIT;
-            let (response, etag) = match self.runtime.admin_fos_etag(FosRequest {
+            let can_retry = spare_available && small_payload;
+            keys.push(key);
+            md5s.push(hex::encode(digest));
+            content_md5s.push(base64::engine::general_purpose::STANDARD.encode(digest));
+            saved.push(can_retry.then(|| body.clone()));
+            bodies.push(body);
+            timeouts.push(self.attempt_timeout(can_retry, small_payload));
+        }
+        let requests = keys
+            .iter()
+            .zip(bodies)
+            .zip(&content_md5s)
+            .zip(timeouts)
+            .map(|(((&key, body), content_md5), timeout)| FosRequest {
                 body,
-                timeout: self.attempt_timeout(can_retry, small_payload),
-                content_md5: Some(&content_md5),
+                timeout,
+                content_md5: Some(content_md5.as_str()),
                 ..self.request("PUT", key)
-            }) {
-                Ok(pair) => pair,
-                Err(err) if crate::admin::transport::retryable_transport(&err) => {
-                    let wait = (err == "backend_deadline").then_some(Duration::ZERO);
-                    return Ok(Sent::Transient(err, wait));
+            })
+            .collect();
+        let responses = self.runtime.admin_fos_etag_many(requests);
+        if responses.len() != keys.len() {
+            return Err("put_many_response_mismatch".into());
+        }
+        let mut outcomes: Vec<Option<String>> = vec![None; keys.len()];
+        let mut pending_retries: Vec<(usize, String, Option<Duration>)> = Vec::new();
+        for (index, result) in responses.into_iter().enumerate() {
+            match Self::settle_verified_put(&md5s[index], result)? {
+                Sent::Done(Ok(md5)) => {
+                    saved[index] = None;
+                    outcomes[index] = Some(md5);
                 }
-                Err(err) => return Err(err),
-            };
-            let error = format!("put_http_{}", response.status);
-            if transient_status(response.status, &response.body) {
-                return Ok(Sent::Transient(error, response.retry_after));
-            }
-            if !(200..300).contains(&response.status) {
-                return Ok(Sent::Done(Err(error)));
-            }
-            let stored = etag.as_deref().and_then(normalize_etag).as_deref() == Some(md5.as_str());
-            Ok(Sent::Done(if stored {
-                Ok(md5.clone())
-            } else {
-                Err("etag_mismatch".into())
-            }))
-        };
-        loop {
-            let can_retry = retry.is_some_and(|r| r.spare.get() > 0)
-                && body.len() <= RETRYABLE_PUT_PAYLOAD_LIMIT;
-            let attempt = if can_retry {
-                body.clone()
-            } else {
-                std::mem::take(&mut body)
-            };
-            match send(attempt, can_retry)? {
-                Sent::Done(result) => return result,
-                Sent::Transient(_, wait) if can_retry && self.retry_wait(retry, wait) => continue,
-                Sent::Transient(error, _) => return Err(error),
+                Sent::Done(Err(err)) => return Err(err),
+                Sent::Transient(err, wait) => pending_retries.push((index, err, wait)),
             }
         }
+        for (index, err, wait) in pending_retries {
+            let Some(body) = saved[index].take() else {
+                return Err(err);
+            };
+            if !self.retry_wait(retry, wait) {
+                return Err(err);
+            }
+            let md5 = self.retry_single_verified_put(
+                keys[index],
+                body,
+                &md5s[index],
+                &content_md5s[index],
+                retry,
+            )?;
+            outcomes[index] = Some(md5);
+        }
+        Ok(outcomes.into_iter().flatten().collect())
     }
 
     /// Starts a multipart upload of `key` and returns its upload id.
@@ -563,7 +664,7 @@ impl<R: Runtime> Store<'_, R> {
 
     /// Spends `retry`'s spare call after waiting out `retry_after` (or [`RETRY_DELAY`]), unless
     /// none is left or the wait would end past its stop.
-    fn retry_wait(&self, retry: Option<&Retry>, retry_after: Option<Duration>) -> bool {
+    pub(super) fn retry_wait(&self, retry: Option<&Retry>, retry_after: Option<Duration>) -> bool {
         let Some(retry) = retry.filter(|r| r.spare.get() > 0) else {
             return false;
         };
@@ -1458,5 +1559,167 @@ mod tests {
         let p2 = results[2].as_ref().unwrap();
         assert_eq!(p2.objects[0].key, "d2/b");
         assert_eq!(p2.next_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn put_verified_many_retrying_preserves_etags_and_retries_only_failed_entry() {
+        use md5::{Digest, Md5};
+        use std::cell::RefCell;
+
+        struct PutManyRt {
+            many_batches: RefCell<Vec<Vec<String>>>,
+            single_calls: RefCell<Vec<String>>,
+            fail_many: RefCell<Vec<(String, u16)>>,
+        }
+        impl crate::setup::SetupStores for PutManyRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        impl Runtime for PutManyRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_wait(&self, _: u64) {}
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.single_calls.borrow_mut().push(request.key.to_owned());
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                Ok((
+                    FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(etag),
+                ))
+            }
+            fn admin_fos_etag_many(
+                &self,
+                requests: Vec<FosRequest<'_>>,
+            ) -> Vec<Result<(FosResponse, Option<String>), String>> {
+                self.many_batches
+                    .borrow_mut()
+                    .push(requests.iter().map(|r| r.key.to_owned()).collect());
+                let fails = self.fail_many.borrow();
+                requests
+                    .into_iter()
+                    .map(|req| {
+                        if let Some((_, status)) = fails.iter().find(|(k, _)| k == req.key) {
+                            return Ok((
+                                FosResponse {
+                                    status: *status,
+                                    body: Vec::new(),
+                                    cdn_cache: None,
+                                    retry_after: None,
+                                },
+                                None,
+                            ));
+                        }
+                        let etag = format!("\"{}\"", hex::encode(Md5::digest(&req.body)));
+                        Ok((
+                            FosResponse {
+                                status: 200,
+                                body: Vec::new(),
+                                cdn_cache: None,
+                                retry_after: None,
+                            },
+                            Some(etag),
+                        ))
+                    })
+                    .collect()
+            }
+        }
+
+        let svc = service();
+        let b0 = b"summary-bytes".to_vec();
+        let b1 = b"cmcd-bytes".to_vec();
+        let e0 = hex::encode(Md5::digest(&b0));
+        let e1 = hex::encode(Md5::digest(&b1));
+
+        let rt = PutManyRt {
+            many_batches: RefCell::new(Vec::new()),
+            single_calls: RefCell::new(Vec::new()),
+            fail_many: RefCell::new(vec![("cmcd.parquet".into(), 503)]),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let retry = Retry::new(1, WALL_STOP);
+        let got = store
+            .put_verified_many_retrying(
+                vec![("sum.parquet", b0.clone()), ("cmcd.parquet", b1.clone())],
+                Some(&retry),
+            )
+            .unwrap();
+        assert_eq!(got, vec![e0, e1]);
+        assert_eq!(
+            *rt.many_batches.borrow(),
+            vec![vec!["sum.parquet".to_owned(), "cmcd.parquet".to_owned()]]
+        );
+        assert_eq!(*rt.single_calls.borrow(), vec!["cmcd.parquet".to_owned()]);
+        assert_eq!(retry.used(), 1);
+
+        let rt_hard = PutManyRt {
+            many_batches: RefCell::new(Vec::new()),
+            single_calls: RefCell::new(Vec::new()),
+            fail_many: RefCell::new(vec![
+                ("sum.parquet".into(), 403),
+                ("cmcd.parquet".into(), 503),
+            ]),
+        };
+        let store_hard = Store {
+            runtime: &rt_hard,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let retry_hard = Retry::new(1, WALL_STOP);
+        assert_eq!(
+            store_hard.put_verified_many_retrying(
+                vec![("sum.parquet", b0), ("cmcd.parquet", b1)],
+                Some(&retry_hard),
+            ),
+            Err("put_http_403".to_owned())
+        );
+        assert!(rt_hard.single_calls.borrow().is_empty());
+        assert_eq!(retry_hard.used(), 0);
     }
 }

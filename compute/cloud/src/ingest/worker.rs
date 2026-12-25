@@ -52,6 +52,10 @@ pub const SAMPLE_BYTES: usize = 512;
 pub const HEAP_SPLIT_MIB: u32 = 80;
 /// Cumulative Arrow RecordBatch array memory budget across loaded objects in a multi-object shard.
 pub const MAX_BATCH_ARROW_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum speculative raw GETs kept in flight ahead of the key currently being decoded.
+const RAW_PREFETCH_AHEAD: usize = 3;
+/// Calls kept free before prefetching raw GETs: manifest PUT, spare retry, and one window+summary pair.
+const RAW_PREFETCH_RESERVE: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ShardRequest {
@@ -531,7 +535,16 @@ fn convert_shard<R: Runtime>(
         (true, 1) | (false, _) => Full::Hold,
         (true, _) => Full::Split,
     };
-    for key in &shard.keys {
+    let _release_unread = {
+        struct ReleaseUnread<'a, R: Runtime>(&'a R);
+        impl<R: Runtime> Drop for ReleaseUnread<'_, R> {
+            fn drop(&mut self) {
+                self.0.release_unread();
+            }
+        }
+        ReleaseUnread(runtime)
+    };
+    for index in 0..shard.keys.len() {
         if runtime.admin_elapsed(store.started) >= stop {
             return Err("worker_wall".into());
         }
@@ -543,15 +556,34 @@ fn convert_shard<R: Runtime>(
             0 => convert::MAX_DECOMPRESSED_BYTES,
             held => MAX_BATCH_DECOMPRESSED_BYTES.saturating_sub(held),
         };
-        let item = load(
+        let remaining = &shard.keys[index..];
+        let ahead = if shard.keys.len() > 1 && !segmenting {
+            let unread = runtime.admin_unread(&store.service.service_id);
+            let unread_in_remaining = remaining
+                .iter()
+                .filter(|k| unread.contains_key(k.as_str()))
+                .count();
+            prefetch_ahead(
+                remaining.len(),
+                runtime.admin_remaining_calls(),
+                unread_in_remaining,
+                decompressed,
+                arrow_bytes,
+                runtime.heap_mib(),
+            )
+        } else {
+            0
+        };
+        let item = load_shard_key(
             store,
             cdn_key,
             &raw_prefix,
-            key,
+            remaining,
+            ahead,
             shard.window_s,
             planned_at,
             room,
-            Some(&retry),
+            &retry,
             dataset,
             segment,
             full,
@@ -593,6 +625,7 @@ fn convert_shard<R: Runtime>(
             }
         }
     }
+    drop(_release_unread);
     // Each window owns its batches, so they are freed as soon as its files are written.
     // Keyed by (table, window start).
     let mut by_window: BTreeMap<(usize, i64), Vec<RecordBatch>> = BTreeMap::new();
@@ -836,6 +869,144 @@ fn convert_shard<R: Runtime>(
     }))
 }
 
+fn prefetch_ahead(
+    remaining_keys: usize,
+    remaining_calls: u32,
+    unread_in_remaining: usize,
+    decompressed: u64,
+    arrow_bytes: usize,
+    heap_mib: Option<u32>,
+) -> usize {
+    let after = remaining_keys.saturating_sub(1);
+    if after == 0 {
+        return 0;
+    }
+    let unstarted = remaining_keys.saturating_sub(unread_in_remaining);
+    if remaining_calls < unstarted as u32 + RAW_PREFETCH_RESERVE {
+        return 0;
+    }
+    let limit_bytes = super::storage::CDN_READ_LIMIT as u64;
+    let limit_mib = (super::storage::CDN_READ_LIMIT / (1024 * 1024)) as u32;
+    let heap_ahead = heap_mib.map_or(RAW_PREFETCH_AHEAD, |mib| {
+        (HEAP_SPLIT_MIB.saturating_sub(mib) / limit_mib) as usize
+    });
+    let arrow_ahead =
+        MAX_BATCH_ARROW_BYTES.saturating_sub(arrow_bytes) / super::storage::CDN_READ_LIMIT;
+    let decomp_ahead = if decompressed == 0 {
+        RAW_PREFETCH_AHEAD
+    } else {
+        (MAX_BATCH_DECOMPRESSED_BYTES.saturating_sub(decompressed) / limit_bytes) as usize
+    };
+    RAW_PREFETCH_AHEAD
+        .min(after)
+        .min(heap_ahead)
+        .min(arrow_ahead)
+        .min(decomp_ahead)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_shard_key<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    raw_prefix: &str,
+    remaining: &[String],
+    ahead: usize,
+    window_s: i64,
+    planned_at: u64,
+    decompressed_room: u64,
+    retry: &Retry,
+    dataset: &super::Dataset<'_>,
+    segment: convert::Segment,
+    full: Full,
+    stop: &dyn Fn() -> bool,
+    assigned: std::ops::Range<i64>,
+) -> Result<Loaded, String> {
+    let key = &remaining[0];
+    if ahead == 0 {
+        return load(
+            store,
+            cdn_key,
+            raw_prefix,
+            key,
+            window_s,
+            planned_at,
+            decompressed_room,
+            Some(retry),
+            dataset,
+            segment,
+            full,
+            stop,
+            assigned,
+        );
+    }
+    let batch: Vec<(String, usize)> = remaining[..=ahead]
+        .iter()
+        .map(|k| (k.clone(), super::storage::CDN_READ_LIMIT))
+        .collect();
+    let timeout = crate::admin::transport::request_timeout(
+        crate::admin::transport::FOS_TIMEOUT,
+        store.runtime.admin_elapsed(store.started),
+    );
+    let (prefetched, fallback_retry) = match store
+        .runtime
+        .admin_cdn_get_many(&store.service.service_id, &batch, cdn_key, timeout)
+        .into_iter()
+        .next()
+    {
+        Some(Ok(resp))
+            if resp.status == 200 && resp.body.len() <= super::storage::CDN_READ_LIMIT =>
+        {
+            (Some(Some(resp.body)), Some(retry))
+        }
+        Some(Ok(resp)) if resp.status == 404 => (Some(None), Some(retry)),
+        Some(Err(err)) if err == "cdn_body_too_large" => {
+            return Ok(Loaded {
+                key: key.clone(),
+                gz_size: 0,
+                decompressed: 0,
+                outcome: Outcome::Failed("raw_object_too_large"),
+            });
+        }
+        Some(Err(err)) if err == "backend_budget_exhausted" => return Err(err),
+        Some(Ok(resp)) if resp.status == 200 => (None, None),
+        Some(Ok(resp)) if super::storage::transient_status(resp.status, &resp.body) => {
+            if store.retry_wait(Some(retry), resp.retry_after) {
+                (None, None)
+            } else {
+                return Err(format!("get_http_{}", resp.status));
+            }
+        }
+        Some(Ok(resp)) => return Err(format!("get_http_{}", resp.status)),
+        Some(Err(err)) if crate::admin::transport::retryable_transport(&err) => {
+            if store.retry_wait(
+                Some(retry),
+                (err == "backend_deadline").then_some(Duration::ZERO),
+            ) {
+                (None, None)
+            } else {
+                return Err(err);
+            }
+        }
+        Some(Err(_)) | None => (None, None),
+    };
+    super::load_with_prefetched(
+        store,
+        cdn_key,
+        raw_prefix,
+        key,
+        window_s,
+        planned_at,
+        decompressed_room,
+        fallback_retry,
+        dataset,
+        segment,
+        full,
+        stop,
+        assigned,
+        prefetched,
+    )
+}
+
 /// Encodes a request window's summary and optional CMCD summary, drops the Arrow batches, and
 /// only then PUTs them so `put_verified_retrying` never overlaps Arrow buffers with its retry copy.
 #[allow(clippy::too_many_arguments)]
@@ -875,25 +1046,42 @@ fn put_request_summaries<R: Runtime>(
     };
     drop(batch_refs);
     drop(batches);
-    let summary_output = if let Some((summary_key, bytes, size)) = summary_bytes {
-        *remaining_puts = remaining_puts.saturating_sub(1);
-        let md5 = store.put_verified_retrying(summary_key, bytes, Some(retry))?;
-        Some(Output {
-            key: summary_key.to_owned(),
-            rows,
-            bytes: size,
-            md5,
-            metadata: None,
-        })
-    } else {
-        None
-    };
-    if let Some((cmcd_key, bytes)) = cmcd_bytes {
-        may_put()?;
-        *remaining_puts = remaining_puts.saturating_sub(1);
-        store.put_verified_retrying(cmcd_key, bytes, Some(retry))?;
+    match (summary_bytes, cmcd_bytes) {
+        (Some((summary_key, s_bytes, size)), Some((cmcd_key, c_bytes))) => {
+            may_put()?;
+            *remaining_puts = remaining_puts.saturating_sub(2);
+            let mut md5s = store.put_verified_many_retrying(
+                vec![(summary_key, s_bytes), (cmcd_key, c_bytes)],
+                Some(retry),
+            )?;
+            let md5 = md5s.remove(0);
+            Ok(Some(Output {
+                key: summary_key.to_owned(),
+                rows,
+                bytes: size,
+                md5,
+                metadata: None,
+            }))
+        }
+        (Some((summary_key, s_bytes, size)), None) => {
+            *remaining_puts = remaining_puts.saturating_sub(1);
+            let md5 = store.put_verified_retrying(summary_key, s_bytes, Some(retry))?;
+            Ok(Some(Output {
+                key: summary_key.to_owned(),
+                rows,
+                bytes: size,
+                md5,
+                metadata: None,
+            }))
+        }
+        (None, Some((cmcd_key, c_bytes))) => {
+            may_put()?;
+            *remaining_puts = remaining_puts.saturating_sub(1);
+            store.put_verified_retrying(cmcd_key, c_bytes, Some(retry))?;
+            Ok(None)
+        }
+        (None, None) => Ok(None),
     }
-    Ok(summary_output)
 }
 
 /// Uploads `bytes` as `PART_BYTES` multipart parts, each checked by its ETag, and returns the
@@ -1565,5 +1753,445 @@ mod tests {
                 ("processed/cmcd/c.parquet".to_owned(), 0),
             ]
         );
+    }
+
+    #[test]
+    fn put_request_summaries_batches_etag_puts_and_retries_only_failed_key() {
+        use arrow_array::StringArray;
+        use arrow_schema::{DataType, Field, Schema};
+        use md5::{Digest, Md5};
+        use std::{cell::RefCell, sync::Arc};
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("ts_ms", DataType::Int64, false),
+            Field::new("cmcd_sid", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![1_700_000_040_000i64])),
+                Arc::new(StringArray::from(vec![Some("sess-1")])),
+            ],
+        )
+        .unwrap();
+        let col_weak = Arc::downgrade(batch.column(0));
+
+        struct ConcurrentPutRt {
+            weak: std::sync::Weak<dyn arrow_array::Array>,
+            many_calls: RefCell<Vec<Vec<(String, usize)>>>,
+            single_calls: RefCell<Vec<(String, usize)>>,
+            expected_summary_md5: RefCell<String>,
+        }
+        impl SetupStores for ConcurrentPutRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        impl Runtime for ConcurrentPutRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_wait(&self, _: u64) {}
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.single_calls
+                    .borrow_mut()
+                    .push((request.key.to_owned(), self.weak.strong_count()));
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                Ok((
+                    FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(etag),
+                ))
+            }
+            fn admin_fos_etag_many(
+                &self,
+                requests: Vec<crate::admin::FosRequest<'_>>,
+            ) -> Vec<Result<(FosResponse, Option<String>), String>> {
+                self.many_calls.borrow_mut().push(
+                    requests
+                        .iter()
+                        .map(|r| (r.key.to_owned(), self.weak.strong_count()))
+                        .collect(),
+                );
+                requests
+                    .into_iter()
+                    .map(|req| {
+                        let md5 = hex::encode(Md5::digest(&req.body));
+                        if req.key.ends_with("s.parquet") {
+                            *self.expected_summary_md5.borrow_mut() = md5.clone();
+                            Ok((
+                                FosResponse {
+                                    status: 200,
+                                    body: Vec::new(),
+                                    cdn_cache: None,
+                                    retry_after: None,
+                                },
+                                Some(format!("\"{md5}\"")),
+                            ))
+                        } else {
+                            Ok((
+                                FosResponse {
+                                    status: 503,
+                                    body: Vec::new(),
+                                    cdn_cache: None,
+                                    retry_after: None,
+                                },
+                                None,
+                            ))
+                        }
+                    })
+                    .collect()
+            }
+        }
+
+        let rt = ConcurrentPutRt {
+            weak: col_weak,
+            many_calls: RefCell::new(Vec::new()),
+            single_calls: RefCell::new(Vec::new()),
+            expected_summary_md5: RefCell::new(String::new()),
+        };
+        let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let retry = Retry::new(1, Duration::from_secs(10));
+        let mut remaining_puts = 2;
+        let out = put_request_summaries(
+            &store,
+            vec![batch],
+            1_700_000_040,
+            1,
+            Some("processed/summary/s.parquet"),
+            Some("processed/cmcd/c.parquet"),
+            &retry,
+            &std::cell::Cell::new(0),
+            &mut remaining_puts,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .expect("summary output");
+        assert_eq!(out.md5, *rt.expected_summary_md5.borrow());
+        assert_eq!(remaining_puts, 0);
+        assert_eq!(retry.used(), 1);
+        assert_eq!(
+            *rt.many_calls.borrow(),
+            vec![vec![
+                ("processed/summary/s.parquet".to_owned(), 0),
+                ("processed/cmcd/c.parquet".to_owned(), 0),
+            ]]
+        );
+        assert_eq!(
+            *rt.single_calls.borrow(),
+            vec![("processed/cmcd/c.parquet".to_owned(), 0)]
+        );
+    }
+
+    #[test]
+    fn prefetch_ahead_respects_call_budget_heap_arrow_and_decompressed_limits() {
+        let mib = 1024 * 1024usize;
+        assert_eq!(prefetch_ahead(1, 32, 0, 0, 0, Some(20)), 0);
+        assert_eq!(prefetch_ahead(5, 32, 0, 0, 0, Some(20)), RAW_PREFETCH_AHEAD);
+        assert_eq!(prefetch_ahead(3, 32, 0, 0, 0, Some(20)), 2);
+        // Tight call budget leaves room for manifest + spare retry + 1 window/summary pair.
+        assert_eq!(prefetch_ahead(5, 8, 0, 0, 0, Some(20)), 0);
+        // Already-unread keys reduce unstarted count so remaining budget still allows pipelining.
+        assert_eq!(prefetch_ahead(5, 8, 2, 0, 0, Some(20)), 3);
+        // Conservative 8 MiB per prefetched object against HEAP_SPLIT_MIB (80 MiB).
+        assert_eq!(prefetch_ahead(5, 32, 0, 0, 0, Some(72)), 1);
+        assert_eq!(prefetch_ahead(5, 32, 0, 0, 0, Some(73)), 0);
+        // Arrow and decompressed budgets clamp prefetching before split limits.
+        assert_eq!(
+            prefetch_ahead(5, 32, 0, 0, MAX_BATCH_ARROW_BYTES - 8 * mib, None),
+            1
+        );
+        assert_eq!(
+            prefetch_ahead(5, 32, 0, 0, MAX_BATCH_ARROW_BYTES - 7 * mib, None),
+            0
+        );
+        assert_eq!(
+            prefetch_ahead(
+                5,
+                32,
+                0,
+                MAX_BATCH_DECOMPRESSED_BYTES - 8 * mib as u64,
+                0,
+                None,
+            ),
+            1
+        );
+        assert_eq!(
+            prefetch_ahead(
+                5,
+                32,
+                0,
+                MAX_BATCH_DECOMPRESSED_BYTES - 7 * mib as u64,
+                0,
+                None,
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn multi_object_shard_prefetches_and_falls_back_cleanly_on_error_or_oversized_body() {
+        use std::cell::{Cell, RefCell};
+
+        struct PrefetchRt {
+            objects: BTreeMap<String, Vec<u8>>,
+            many_calls: RefCell<Vec<Vec<String>>>,
+            single_calls: RefCell<Vec<String>>,
+            unread: RefCell<BTreeMap<String, usize>>,
+            released: Cell<u32>,
+            remaining: Cell<u32>,
+        }
+        impl SetupStores for PrefetchRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PrefetchRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                Ok(Some(format!("secret-{name}")))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([1u8; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_200
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                Some("svc1".into())
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                Some("1".into())
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_unread(&self, _service_id: &str) -> BTreeMap<String, usize> {
+                self.unread.borrow().clone()
+            }
+            fn release_unread(&self) {
+                self.released.set(self.released.get() + 1);
+                self.unread.borrow_mut().clear();
+            }
+            fn admin_cdn_get(
+                &self,
+                _service_id: &str,
+                key: &str,
+                _cdn_key: &str,
+                _max_bytes: usize,
+                _timeout: Duration,
+            ) -> Result<FosResponse, String> {
+                self.single_calls.borrow_mut().push(key.to_owned());
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                Ok(FosResponse {
+                    status: 200,
+                    body: self.objects[key].clone(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn admin_cdn_get_many(
+                &self,
+                _service_id: &str,
+                keys: &[(String, usize)],
+                _cdn_key: &str,
+                _timeout: Duration,
+            ) -> Vec<Result<FosResponse, String>> {
+                self.many_calls
+                    .borrow_mut()
+                    .push(keys.iter().map(|(k, _)| k.clone()).collect());
+                let first = &keys[0].0;
+                self.unread.borrow_mut().remove(first);
+                for (k, lim) in &keys[1..] {
+                    self.unread.borrow_mut().insert(k.clone(), *lim);
+                }
+                let mut out = Vec::with_capacity(keys.len());
+                if first.ends_with("obj-1.zst") {
+                    out.push(Err("mock_prefetch_error".into()));
+                } else if first.ends_with("obj-2.zst") {
+                    out.push(Ok(FosResponse {
+                        status: 200,
+                        body: vec![0u8; super::super::storage::CDN_READ_LIMIT + 1],
+                        cdn_cache: None,
+                        retry_after: None,
+                    }));
+                } else if first.ends_with("obj-3.zst") {
+                    out.push(Err("cdn_body_too_large".into()));
+                } else {
+                    out.push(Ok(FosResponse {
+                        status: 200,
+                        body: self.objects[first].clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }));
+                }
+                out.extend(
+                    keys[1..]
+                        .iter()
+                        .map(|_| Err(crate::shell::PREFETCH_UNREAD.to_owned())),
+                );
+                out
+            }
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                use md5::{Digest, Md5};
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                Ok((
+                    FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(etag),
+                ))
+            }
+        }
+
+        let mut objects = BTreeMap::new();
+        let mut keys = Vec::new();
+        for i in 0..5u64 {
+            let key =
+                format!("raw/request/year=2023/month=11/day=14/hour=22/minute=14/obj-{i}.zst");
+            let raw = format!("{{\"ts_ms\":1700000040000,\"req_id\":\"r{i}\"}}\n");
+            objects.insert(
+                key.clone(),
+                zstd::stream::encode_all(raw.as_bytes(), 1).unwrap(),
+            );
+            keys.push(key);
+        }
+        let rt = PrefetchRt {
+            objects,
+            many_calls: RefCell::new(Vec::new()),
+            single_calls: RefCell::new(Vec::new()),
+            unread: RefCell::new(BTreeMap::new()),
+            released: Cell::new(0),
+            remaining: Cell::new(32),
+        };
+        let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: String::new(),
+            secret_key: String::new(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let schema = convert::RequestSchema::new(Vec::new());
+        let shard = ShardRequest {
+            service_id: "svc1".into(),
+            region: "us-east-1".into(),
+            bucket: "bucket-a".into(),
+            prefix: String::new(),
+            plan_id: "0123456789ab".into(),
+            shard: "0".into(),
+            attempt: 1,
+            stream: "request".into(),
+            table: "request".into(),
+            schema: schema.hash().into(),
+            custom: Vec::new(),
+            window_s: 60,
+            keys: keys.clone(),
+            stop_ms: 20_000,
+            lease_until: 0,
+            created_at: rt.now(),
+            segment: None,
+            segment_bytes: 0,
+        };
+        let Done::Written(result) = convert_shard(
+            &store,
+            "ck",
+            &shard,
+            &super::super::Dataset::Request(&schema),
+            Duration::from_secs(20),
+            &Default::default(),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Done::Written");
+        };
+        assert_eq!(
+            *rt.many_calls.borrow(),
+            vec![
+                keys[0..=3].to_vec(),
+                keys[1..=3].to_vec(),
+                keys[2..=4].to_vec(),
+                keys[3..=4].to_vec(),
+            ]
+        );
+        // obj-1 (error) and obj-2 (oversized 200) fell back to single-key GET; obj-3 returned
+        // raw_object_too_large directly; obj-4 ran without prefetch since it was last.
+        assert_eq!(
+            *rt.single_calls.borrow(),
+            vec![keys[1].clone(), keys[2].clone(), keys[4].clone()]
+        );
+        assert_eq!(result.objects[3].status, "failed");
+        assert_eq!(
+            result.objects[3].reason.as_deref(),
+            Some("raw_object_too_large")
+        );
+        assert_eq!(result.objects[0].rows, 1);
+        assert_eq!(result.objects[1].rows, 1);
+        assert_eq!(result.objects[2].rows, 1);
+        assert_eq!(result.objects[4].rows, 1);
+        assert_eq!(rt.released.get(), 1);
     }
 }

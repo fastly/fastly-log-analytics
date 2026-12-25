@@ -1654,6 +1654,15 @@ impl Runtime for FastlyRuntime {
         requests: Vec<crate::admin::FosRequest<'_>>,
     ) -> Vec<Result<crate::admin::FosResponse, String>> {
         self.fos_many(requests)
+            .into_iter()
+            .map(|result| result.map(|(response, _)| response))
+            .collect()
+    }
+    fn admin_fos_etag_many(
+        &self,
+        requests: Vec<crate::admin::FosRequest<'_>>,
+    ) -> Vec<Result<(crate::admin::FosResponse, Option<String>), String>> {
+        self.fos_many(requests)
     }
     fn admin_fos_etag(
         &self,
@@ -2863,7 +2872,7 @@ impl FastlyRuntime {
     fn fos_many(
         &self,
         requests: Vec<crate::admin::FosRequest<'_>>,
-    ) -> Vec<Result<crate::admin::FosResponse, String>> {
+    ) -> Vec<Result<(crate::admin::FosResponse, Option<String>), String>> {
         let started = Instant::now();
         let sent: Vec<_> = requests
             .into_iter()
@@ -2912,7 +2921,7 @@ impl FastlyRuntime {
                     bytes_read,
                 };
                 self.fos_record(&input, &call, result.as_ref().err());
-                result.map(|(response, _)| response)
+                result
             })
             .collect()
     }
