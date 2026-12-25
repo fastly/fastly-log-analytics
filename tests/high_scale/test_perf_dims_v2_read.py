@@ -527,3 +527,48 @@ def test_chdb_parity_v1_vs_v2_only_tables(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert [r["value"] for r in off_payload["hybrid_batch"]["url"]] == ["/api"]
     assert [r["value"] for r in off_payload["hybrid_batch"]["asn"]] == ["64500"]
     assert on_payload == off_payload
+
+
+def test_aggregate_batch_adapter_perf_dims_skips_v1_only_when_flag_false_and_v2_read_write_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", "true")
+    client = _PerfDualWriteClient(counts={PERFORMANCE_DIMENSIONS_V2_TABLE: [2]})
+
+    receipt = AggregateBatchAdapter(client).insert(_make_perf_dims_batch())
+
+    assert receipt.rows_inserted == 2
+    assert PERFORMANCE_DIMENSIONS_TABLE not in client.table_inserts
+    assert PERFORMANCE_DIMENSIONS_V2_TABLE in client.table_inserts
+    assert all(f"`{PERFORMANCE_DIMENSIONS_TABLE}`" not in sql for sql, _ in client.executed)
+    assert client.events == [
+        "pub:pending:v1",
+        PERFORMANCE_DIMENSIONS_V2_TABLE,
+        f"count:{PERFORMANCE_DIMENSIONS_V2_TABLE}",
+        "pub:visible:v2",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("v2_dual_write", "v2_read"),
+    [("false", "true"), ("true", "false"), ("false", "false")],
+)
+def test_aggregate_batch_adapter_perf_dims_keeps_v1_write_if_v2_not_both_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_dual_write: str,
+    v2_read: str,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", v2_dual_write)
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", v2_read)
+    counts = {PERFORMANCE_DIMENSIONS_TABLE: [2]}
+    if v2_dual_write == "true":
+        counts[PERFORMANCE_DIMENSIONS_V2_TABLE] = [2]
+    client = _PerfDualWriteClient(counts=counts)
+
+    receipt = AggregateBatchAdapter(client).insert(_make_perf_dims_batch())
+
+    assert receipt.rows_inserted == 2
+    assert PERFORMANCE_DIMENSIONS_TABLE in client.table_inserts

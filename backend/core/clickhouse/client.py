@@ -120,6 +120,21 @@ def _safe_count(value: Any) -> int:
         return 0
 
 
+def _parse_written_rows(summary: Mapping[str, Any]) -> int | None:
+    if "written_rows" not in summary:
+        return None
+    raw = summary["written_rows"]
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+    return None
+
+
 _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "request": ("request_facts",),
     "request_aggregate": ("request_aggregates",),
@@ -918,7 +933,7 @@ class ClickHouseClient:
         *,
         batch_ids: set[str] | None = None,
         compressed: bool = False,
-    ) -> None:
+    ) -> int | None:
         """Insert a pre-encoded ClickHouse RowBinary batch without automatic retry."""
         if table not in CLICKHOUSE_ALLOWED_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
@@ -929,7 +944,7 @@ class ClickHouseClient:
         ):
             raise ValueError("ClickHouse columns must be unique internal identifiers")
         if rows_written <= 0 or not body:
-            return
+            return None
         headers: dict[str, str] | None = None
         if compressed:
             headers = {"Content-Encoding": "zstd"}
@@ -940,9 +955,18 @@ class ClickHouseClient:
         sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT RowBinary"
         if batch_ids:
             self._invalidate_empty_stale_batches(table, batch_ids)
-        self._request("insert", sql=sql, content=body, headers=headers, rows_written=rows_written)
+        written_out: list[int | None] = []
+        self._request(
+            "insert",
+            sql=sql,
+            content=body,
+            headers=headers,
+            rows_written=rows_written,
+            written_rows_out=written_out,
+        )
+        return written_out[0] if written_out else None
 
-    def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> None:
+    def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> int | None:
         """Insert a caller-bounded batch synchronously, without any automatic retry."""
         if table not in CLICKHOUSE_ALLOWED_TABLES:
             raise ValueError("ClickHouse table is not internally allowlisted")
@@ -955,7 +979,7 @@ class ClickHouseClient:
         if any(len(row) != len(columns) for row in rows):
             raise ValueError("ClickHouse row width does not match columns")
         if not rows:
-            return
+            return None
         is_mock = "MockTransport" in type(self._http._transport).__name__
         use_rowbinary = (
             not is_mock
@@ -980,8 +1004,16 @@ class ClickHouseClient:
                 sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT RowBinary"
                 if batch_ids:
                     self._invalidate_empty_stale_batches(table, batch_ids)
-                self._request("insert", sql=sql, content=content, headers=headers, rows_written=len(rows))
-                return
+                written_out: list[int | None] = []
+                self._request(
+                    "insert",
+                    sql=sql,
+                    content=content,
+                    headers=headers,
+                    rows_written=len(rows),
+                    written_rows_out=written_out,
+                )
+                return written_out[0] if written_out else None
         try:
             chunks: list[bytes] = []
             for row in rows:
@@ -1010,7 +1042,16 @@ class ClickHouseClient:
         sql = f"INSERT INTO `{table}` ({quoted_columns}) FORMAT JSONCompactEachRow"
         if batch_ids:
             self._invalidate_empty_stale_batches(table, batch_ids)
-        self._request("insert", sql=sql, content=content, headers=headers, rows_written=len(rows))
+        written_out = []
+        self._request(
+            "insert",
+            sql=sql,
+            content=content,
+            headers=headers,
+            rows_written=len(rows),
+            written_rows_out=written_out,
+        )
+        return written_out[0] if written_out else None
 
     def delete_batch_rows(self, table: str, batch_id: str) -> None:
         """Synchronously remove a failed high-scale batch before a retry."""
@@ -1095,6 +1136,7 @@ class ClickHouseClient:
         headers: dict[str, str] | None = None,
         rows_written: int = 0,
         settings: Mapping[str, str] | None = None,
+        written_rows_out: list[int | None] | None = None,
     ) -> list[dict]:
         started = time.perf_counter()
         query_id = uuid4().hex
@@ -1282,6 +1324,8 @@ class ClickHouseClient:
                     summary = json_compat.loads(summary_header)
                     stats["rows_read"] = _safe_count(summary.get("read_rows"))
                     stats["bytes_read"] = _safe_count(summary.get("read_bytes"))
+                    if written_rows_out is not None and isinstance(summary, Mapping):
+                        written_rows_out.append(_parse_written_rows(summary))
                 except (ValueError, AttributeError):
                     pass
             stats.update(outcome="success", rows_written=rows_written)

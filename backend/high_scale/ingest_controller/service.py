@@ -24,8 +24,10 @@ from backend.core.clickhouse.constants import (
     REQUEST_AGGREGATES_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
+    agg_v2_read_enabled,
     assets_rollup_read_enabled,
     perf_dims_v2_dual_write_enabled,
+    perf_dims_v2_read_enabled,
     request_aggregates_read_table,
 )
 from backend.core.sql_validator import escape_sql_literal
@@ -81,6 +83,7 @@ from backend.high_scale.archive import (
     ServingWatermark,
     _batch_uuid,
 )
+from backend.high_scale.archive.clickhouse_batch import _PreparedTableInsert
 from backend.high_scale.capture import capture_mask
 from backend.models.analytics import AssetsAggregatesResponse, AssetsRequest
 from backend.repositories.utils.response_cache import (
@@ -92,6 +95,7 @@ from backend.repositories.utils.response_cache import (
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import ensure_utc, parse_iso_utc
+from backend.utils.runtime_modes import agg_v1_write_enabled, perf_dims_v1_write_enabled
 
 logger = logging.getLogger("backend.high_scale.ingest_controller")
 
@@ -741,20 +745,33 @@ def _bucket_start(value: Any) -> datetime:
 
 class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
     def insert(self, batch: HighScaleBatch) -> InsertReceipt:
-        if batch.domain not in _AGGREGATE_TABLES and batch.domain not in _ORIGIN_COLUMNS:
-            raise ValueError(f"unsupported aggregate domain: {batch.domain}")
-        if not batch.rows:
-            raise ValueError("aggregate batch must contain at least one row")
         batch_uuid = _batch_uuid(batch)
         with self._batch_lock(batch_uuid):
             return self._insert_locked(batch, batch_uuid)
 
-    def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
+    def _prepare_batch_insert(self, batch: HighScaleBatch, batch_uuid: str) -> _PreparedTableInsert:
+        if batch.domain not in _AGGREGATE_TABLES and batch.domain not in _ORIGIN_COLUMNS:
+            raise ValueError(f"unsupported aggregate domain: {batch.domain}")
+        if not batch.rows:
+            raise ValueError("aggregate batch must contain at least one row")
         secondary_tables: tuple[str, ...] = ()
         if batch.domain in _ORIGIN_COLUMNS:
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
-            if batch.domain == "performance_dimensions" and perf_dims_v2_dual_write_enabled():
-                secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
+            if batch.domain == "performance_dimensions":
+                v2_write = perf_dims_v2_dual_write_enabled()
+                v2_read = perf_dims_v2_read_enabled()
+                if not perf_dims_v1_write_enabled():
+                    if v2_write and v2_read:
+                        table = PERFORMANCE_DIMENSIONS_V2_TABLE
+                    else:
+                        logger.warning(
+                            "HIGH_SCALE_PERF_DIMS_V1_WRITE=false ignored unless "
+                            "HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE and HIGH_SCALE_PERF_DIMS_V2_READ are both enabled"
+                        )
+                        if v2_write:
+                            secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
+                elif v2_write:
+                    secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
             defaults: dict[str, Any] = (
                 {
@@ -808,7 +825,19 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
 
                 from backend.high_scale.hourly_rollup import mark_hours_dirty
 
-                if agg_v2_dual_write_enabled():
+                v2_write = agg_v2_dual_write_enabled()
+                v2_read = agg_v2_read_enabled()
+                if not agg_v1_write_enabled():
+                    if v2_write and v2_read:
+                        table = REQUEST_AGGREGATES_V2_TABLE
+                    else:
+                        logger.warning(
+                            "HIGH_SCALE_AGG_V1_WRITE=false ignored unless "
+                            "HIGH_SCALE_AGG_V2_DUAL_WRITE and HIGH_SCALE_AGG_V2_READ are both enabled"
+                        )
+                        if v2_write:
+                            secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
+                elif v2_write:
                     secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
                 touched_hours = [_bucket_start(row["bucket_start"]) for row in ordered]
                 orig_before_visible = batch.before_visible
@@ -819,13 +848,24 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                         orig_before_visible()
 
                 batch = replace(batch, before_visible=_mark_dirty_then_fence)
-        return self._publish_table_rows(
+        return _PreparedTableInsert(
             table=table,
             columns=columns,
             mapped_rows=mapped_rows,
             batch=batch,
             batch_uuid=batch_uuid,
             secondary_tables=secondary_tables,
+        )
+
+    def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
+        prepared = self._prepare_batch_insert(batch, batch_uuid)
+        return self._publish_table_rows(
+            table=prepared.table,
+            columns=prepared.columns,
+            mapped_rows=prepared.mapped_rows,
+            batch=prepared.batch,
+            batch_uuid=prepared.batch_uuid,
+            secondary_tables=prepared.secondary_tables,
         )
 
 

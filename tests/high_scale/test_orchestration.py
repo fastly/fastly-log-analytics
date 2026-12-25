@@ -5106,6 +5106,101 @@ def test_clickhouse_adapter_estimates_request_facts_chunks_from_raw_json_and_spl
     assert len(over_encoded) == len(over_client.rb_calls) + 1
 
 
+@pytest.mark.no_postgres
+def test_request_facts_default_max_chunk_bytes_is_8_5_mib_and_summary_verifies_only_clean_inserts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import zstandard as zstd
+
+    from backend import config
+    from backend.core.clickhouse import ClickHouseClient
+
+    monkeypatch.delenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", raising=False)
+    monkeypatch.setenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")
+    assert clickhouse_batch_module._DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES == int(8.5 * 1024 * 1024)
+    assert clickhouse_batch_module._insert_chunk_limits("request_facts") == (8704, int(8.5 * 1024 * 1024))
+
+    # ClickHouseClient returns parsed X-ClickHouse-Summary written_rows for insert_rows & insert_rowbinary.
+    settings = config.ClickHouseConfig(host="127.0.0.1", port=8123, user="u", password="p", database="db", secure=False)
+    headers_seq = iter(
+        [
+            {"X-ClickHouse-Summary": '{"read_rows":"0","written_rows":"2"}'},
+            {"X-ClickHouse-Summary": '{"read_rows":"0","written_rows":3}'},
+            {"X-ClickHouse-Summary": '{"read_rows":"0"}'},
+            {"X-ClickHouse-Summary": '{"read_rows":"0","written_rows":"invalid"}'},
+            {"X-ClickHouse-Summary": '{"read_rows":"0","written_rows":true}'},
+            {},
+        ]
+    )
+    ch_http = ClickHouseClient(settings, transport=httpx.MockTransport(lambda _req: httpx.Response(200, headers=next(headers_seq))))
+    try:
+        assert ch_http.insert_rows("request_aggregates", ["service_id"], [("s",), ("s",)]) == 2
+        assert ch_http.insert_rowbinary("request_aggregates", ["service_id"], b"abc", 3) == 3
+        assert ch_http.insert_rows("request_aggregates", ["service_id"], [("s",)]) is None
+        assert ch_http.insert_rows("request_aggregates", ["service_id"], [("s",)]) is None
+        assert ch_http.insert_rows("request_aggregates", ["service_id"], [("s",)]) is None
+        assert ch_http.insert_rows("request_aggregates", ["service_id"], [("s",)]) is None
+    finally:
+        ch_http.close()
+
+    # Clean native RowBinary insert with exact written_rows skips SELECT count(); Code: 241 split forces fallback.
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    base_row = _request_batch().rows[0]
+    rows = tuple({**base_row, "event_id": f"evt-sum-{i}", "line_ordinal": i} for i in range(8))
+    cols = ["service_id", "event_id", "event_timestamp", "batch_id", "publication_state"]
+
+    class _SummaryRowBinaryFake(_RowBinaryFakeClickHouse):
+        def __init__(self, *, fail_code_above_rows: tuple[int, int] | None = None, return_written: bool = True) -> None:
+            super().__init__(fail_code_above_rows=fail_code_above_rows)
+            self.return_written = return_written
+            self.count_queries = 0
+
+        def insert_rowbinary(self, table, columns, body, rows_written, *, batch_ids=None, compressed=False):
+            super().insert_rowbinary(table, columns, body, rows_written, batch_ids=batch_ids, compressed=compressed)
+            return rows_written if self.return_written else None
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "SELECT count() AS row_count FROM `request_facts`" in sql:
+                self.count_queries += 1
+            return super().execute(sql, params)
+
+    clean = _SummaryRowBinaryFake(return_written=True)
+    b_clean = HighScaleBatch("svc:request:sum-clean", "svc", "request", "4", rows)
+    assert (
+        ClickHouseBatchAdapter(clean)
+        ._publish_table_rows(
+            table="request_facts",
+            columns=cols,
+            mapped_rows=None,
+            batch=b_clean,
+            batch_uuid=clickhouse_batch_module._batch_uuid(b_clean),
+            native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 100)), ts, ts),
+        )
+        .rows_inserted
+        == 8
+    )
+    assert clean.count_queries == 0
+
+    split = _SummaryRowBinaryFake(fail_code_above_rows=(4, 241), return_written=True)
+    b_split = HighScaleBatch("svc:request:sum-split", "svc", "request", "4", rows)
+    assert (
+        ClickHouseBatchAdapter(split)
+        ._publish_table_rows(
+            table="request_facts",
+            columns=cols,
+            mapped_rows=None,
+            batch=b_split,
+            batch_uuid=clickhouse_batch_module._batch_uuid(b_split),
+            native_rb_encoder=lambda chunk: (compressor.compress(b"x" * (len(chunk) * 100)), ts, ts),
+        )
+        .rows_inserted
+        == 8
+    )
+    assert split.count_queries == 1
+
+
 def test_request_lister_backscans_current_minute_when_forward_terminal_cursor_is_empty() -> None:
     terminal_cursor = (
         f"{TERMINAL_SOURCE_CURSOR_PREFIX}"

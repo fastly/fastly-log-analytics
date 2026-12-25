@@ -2927,6 +2927,42 @@ def test_performance_summary_ttl_columns_upgrade_is_safe_and_idempotent(tmp_path
 
 
 @pytest.mark.no_postgres
+def test_promote_cf_columns_and_mvs_tolerates_absent_mvs_and_sql(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from backend.high_scale.archive import clickhouse_batch
+
+    executed: list[str] = []
+
+    class _EmptyMvClient:
+        def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+            executed.append(sql)
+            return []
+
+    clickhouse_batch.promote_cf_columns_and_mvs(_EmptyMvClient())  # type: ignore[arg-type]
+    assert not any("ALTER TABLE" in sql and "MODIFY QUERY" in sql for sql in executed)
+
+    class _LegacyMvClient:
+        def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+            executed.append(sql)
+            if "engine = 'MaterializedView'" in sql:
+                return [
+                    {
+                        "name": "request_insight_hourly_v2_mv",
+                        "as_select": "SELECT custom_fields['status'] FROM request_facts",
+                    }
+                ]
+            return []
+
+    # Simulate Track 1 removing the MV definition from request_schema.sql.
+    executed.clear()
+    monkeypatch.setattr(clickhouse_batch, "_MV_QUERY_FILES", {"request_insight_hourly_v2_mv": "missing_schema.sql"})
+    clickhouse_batch.promote_cf_columns_and_mvs(_LegacyMvClient())  # type: ignore[arg-type]
+    assert not any("ALTER TABLE" in sql and "MODIFY QUERY" in sql for sql in executed)
+    assert clickhouse_batch._extract_mv_select_sql("nonexistent_mv") is None
+
+
+@pytest.mark.no_postgres
 def test_request_schema_defines_request_aggregates_v2_without_projection() -> None:
     request_sql = (SQL_ROOT / "request_schema.sql").read_text()
     start = request_sql.index("CREATE TABLE IF NOT EXISTS request_aggregates_v2\n")
